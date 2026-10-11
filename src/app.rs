@@ -58,6 +58,7 @@ pub struct CockpitApp {
     /// Tabs alive last frame; scans of tabs that disappear are cancelled.
     known_tabs: HashSet<TabId>,
     automation: Option<crate::automation::Automation>,
+    window_title: String,
 }
 
 impl CockpitApp {
@@ -105,6 +106,7 @@ impl CockpitApp {
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
             automation: crate::automation::Automation::from_env(),
+            window_title: String::new(),
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
@@ -1480,6 +1482,12 @@ impl CockpitApp {
 impl eframe::App for CockpitApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if std::env::var_os("COCKPIT_DEBUG_REPAINT").is_some() {
+            let causes = ctx.repaint_causes();
+            if !causes.is_empty() {
+                eprintln!("repaint: {causes:?}");
+            }
+        }
         self.apply_config(&ctx);
         self.process_events();
         self.refresh_mounts();
@@ -1537,8 +1545,12 @@ impl eframe::App for CockpitApp {
         self.recompute_visible();
         self.update_watches();
 
+        // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Cockpit", self.ws.tab().location.display());
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
         self.save_state(false);
 
         let busy = self.ws.all_tabs().any(|t| matches!(t.listing.state, ScanState::Loading | ScanState::Partial))
