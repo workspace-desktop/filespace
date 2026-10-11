@@ -6,6 +6,7 @@
 //! rounding, animation and tooltip settings into both of egui's per-theme styles.
 
 use crate::config::{Config, ThemeChoice};
+use crate::desktop::DesktopSettings;
 use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, vec2};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -192,11 +193,90 @@ impl Theme {
         }
     }
 
+    /// "System": libadwaita's palette (GNOME 47+ / libadwaita 1.6) with the desktop accent.
+    /// Selection is the accent at ~30% over the background with the text unchanged, as in
+    /// GTK 4 list views; the focus cursor and accent controls use the accent itself.
+    pub fn system(dark: bool, accent: Color32) -> Theme {
+        let a = |c: Color32, alpha: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
+        let rgb = Color32::from_rgb;
+        if dark {
+            let bg = rgb(0x1d, 0x1d, 0x20); // view
+            let text = Color32::WHITE;
+            Theme {
+                name: SYSTEM_SCHEME.into(),
+                dark: true,
+                bg,
+                surface: rgb(0x2e, 0x2e, 0x32), // sidebar / headerbar
+                popup: rgb(0x36, 0x36, 0x3a),
+                text,
+                text_dim: mix(bg, text, 0.55),
+                accent,
+                selection: a(accent, 0.30),
+                selection_text: text,
+                cursor: accent,
+                hover: a(Color32::WHITE, 0.06),
+                alt_row: a(Color32::WHITE, 0.02),
+                separator: rgb(0x3a, 0x3a, 0x3e), // ≈ white 10% over the sidebar; opaque so lines look the same on every surface
+                folder: rgb(0x43, 0x8d, 0xe6),
+                error: rgb(0xff, 0x7b, 0x63),
+                warning: rgb(0xf8, 0xe4, 0x5c),
+                success: rgb(0x78, 0xe9, 0xab),
+                usage: accent,
+                corner_radius: 6,
+                row_height: 36.0,
+                window_buttons_left: vec![],
+                window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
+            }
+        } else {
+            let bg = Color32::WHITE; // view
+            let text = mix(bg, Color32::BLACK, 0.8); // #000000cc over white
+            Theme {
+                name: SYSTEM_SCHEME.into(),
+                dark: false,
+                bg,
+                surface: rgb(0xeb, 0xeb, 0xed),
+                popup: Color32::WHITE,
+                text,
+                text_dim: mix(bg, Color32::BLACK, 0.55),
+                accent,
+                selection: a(accent, 0.25),
+                selection_text: text,
+                cursor: accent,
+                hover: a(Color32::BLACK, 0.05),
+                alt_row: a(Color32::BLACK, 0.025),
+                separator: rgb(0xdc, 0xdc, 0xdf), // ≈ black 12% over white
+                folder: rgb(0x43, 0x8d, 0xe6),
+                error: rgb(0xc0, 0x1c, 0x28),
+                warning: rgb(0x9c, 0x6e, 0x03),
+                success: rgb(0x1b, 0x85, 0x53),
+                usage: accent,
+                corner_radius: 6,
+                row_height: 36.0,
+                window_buttons_left: vec![],
+                window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
+            }
+        }
+    }
+
     /// Built-in schemes (plus any user schemes loaded from the config dir via [`all_schemes`]).
+    /// "System" appears twice (dark and light variant) with the default GNOME blue accent;
+    /// [`apply`] rebuilds it with the desktop's accent.
     pub fn builtin() -> Vec<Theme> {
-        vec![Theme::cockpit_dark(), Theme::midnight(), Theme::graphite(), Theme::cockpit_light(), Theme::paper()]
+        let blue = Color32::from_rgb(0x35, 0x84, 0xe4);
+        vec![
+            Theme::system(true, blue),
+            Theme::cockpit_dark(),
+            Theme::midnight(),
+            Theme::graphite(),
+            Theme::system(false, blue),
+            Theme::cockpit_light(),
+            Theme::paper(),
+        ]
     }
 }
+
+/// Name of the desktop-following scheme (the default for both dark and light mode).
+pub const SYSTEM_SCHEME: &str = "System";
 
 // ---------------------------------------------------------------------- user schemes
 
@@ -250,7 +330,17 @@ impl ThemeFile {
         }
         let builtins = Theme::builtin();
         let mut t = match &self.base {
-            Some(b) => builtins.iter().find(|t| t.name.eq_ignore_ascii_case(b)).cloned().ok_or(format!("unknown base \"{b}\""))?,
+            Some(b) => {
+                let named = |t: &&Theme| t.name.eq_ignore_ascii_case(b);
+                // "System" exists in both brightnesses: prefer the one matching `dark`
+                builtins
+                    .iter()
+                    .filter(named)
+                    .find(|t| self.dark.is_none_or(|d| d == t.dark))
+                    .or_else(|| builtins.iter().find(named))
+                    .cloned()
+                    .ok_or(format!("unknown base \"{b}\""))?
+            }
             None if self.dark == Some(false) => Theme::cockpit_light(),
             None => Theme::cockpit_dark(),
         };
@@ -333,10 +423,17 @@ pub fn all_schemes() -> Vec<Theme> {
     all
 }
 
-/// Names of every available scheme (built-ins first, then user schemes). For the Options popup.
+/// Names of every available scheme (built-ins first, then user schemes), without duplicates.
+/// For the Options popup.
 #[allow(dead_code)]
 pub fn scheme_names() -> Vec<String> {
-    all_schemes().into_iter().map(|t| t.name).collect()
+    let mut out: Vec<String> = Vec::new();
+    for t in all_schemes() {
+        if !out.contains(&t.name) {
+            out.push(t.name);
+        }
+    }
+    out
 }
 
 /// Names of schemes of one brightness (for the separate dark / light scheme options).
@@ -345,24 +442,46 @@ pub fn scheme_names_for(dark: bool) -> Vec<String> {
     all_schemes().into_iter().filter(|t| t.dark == dark).map(|t| t.name).collect()
 }
 
-/// Find a scheme by name (case-insensitive), falling back to the default of that brightness.
+/// Find a scheme by name (case-insensitive; the variant of the requested brightness wins),
+/// falling back to the System scheme of that brightness.
 pub fn find_scheme(name: &str, dark: bool) -> Theme {
-    all_schemes()
-        .into_iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))
-        .unwrap_or_else(|| if dark { Theme::cockpit_dark() } else { Theme::cockpit_light() })
+    let all = all_schemes();
+    let named = |t: &&Theme| t.name.eq_ignore_ascii_case(name);
+    all.iter()
+        .filter(named)
+        .find(|t| t.dark == dark)
+        .or_else(|| all.iter().find(named))
+        .cloned()
+        .unwrap_or_else(|| Theme::system(dark, Color32::from_rgb(0x35, 0x84, 0xe4)))
 }
 
 // ---------------------------------------------------------------------- metrics
 
-/// Row height for a density (0 compact / 1 normal / 2 comfortable), scaled with the UI font.
+/// Reference UI font size: GNOME's 11 pt at 96 dpi.
+const REF_FONT: f32 = 11.0 * 96.0 / 72.0;
+
+/// Row height for a density (0 compact / 1 normal / 2 comfortable), scaled with the UI font:
+/// ≈ 30 / 36 / 42 px at the GNOME default 14.7 px text (Nautilus-like).
 pub fn row_height_for(density: u8, font_size: f32) -> f32 {
     let base = match density {
-        0 => 20.0,
-        1 => 22.0,
-        _ => 26.0,
+        0 => 30.0,
+        1 => 36.0,
+        _ => 42.0,
     };
-    (base + (font_size - 13.0) * 1.4).round().max(16.0)
+    (base * font_size / REF_FONT).round().max(18.0)
+}
+
+/// The UI font size in effect: the desktop's when following the system, else the config's.
+pub fn effective_font_size(cfg: &Config, desktop: &DesktopSettings) -> f32 {
+    let fs = if cfg.ui_font_follow_system { desktop.ui_font_px() } else { cfg.ui_font_size };
+    // half-point steps match the Options slider (step 0.5), so opening it never snaps the
+    // value and silently turns "Use system font size" off; 14.67 → 14.5 is imperceptible
+    ((fs * 2.0).round() / 2.0).clamp(8.0, 32.0)
+}
+
+/// Wheel scroll distance per notch in points: about three rows at speed 1.0.
+pub fn wheel_step(row_height: f32, speed: f32) -> f32 {
+    3.0 * row_height * speed.clamp(0.25, 4.0)
 }
 
 /// Linear blend of two colors (alpha included), `t` in 0..=1.
@@ -371,11 +490,20 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
+/// `c` with opacity `alpha` (0..1), unmultiplied.
+fn tint(c: Color32, alpha: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round().clamp(0.0, 255.0) as u8)
+}
+
 fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     let mut v = if t.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let r = if cfg.rounded_corners { CornerRadius::same(t.corner_radius.max(3)) } else { CornerRadius::ZERO };
-    let big_r = if cfg.rounded_corners { CornerRadius::same(6) } else { CornerRadius::ZERO };
+    let rounded = cfg.rounded_corners;
+    let r = if rounded { CornerRadius::same(t.corner_radius.max(3)) } else { CornerRadius::ZERO };
+    // libadwaita: popovers and windows 12, buttons 6
+    let big_r = if rounded { CornerRadius::same(12) } else { CornerRadius::ZERO };
     let shade = if t.dark { Color32::BLACK } else { Color32::WHITE };
+    // libadwaita draws controls as translucent currentColor over whatever is behind them
+    let fg = if t.dark { Color32::WHITE } else { Color32::from_rgb(0, 0, 6) };
 
     v.dark_mode = t.dark;
     v.override_text_color = None;
@@ -385,11 +513,11 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, t.separator);
     v.window_corner_radius = big_r;
     v.menu_corner_radius = big_r;
-    v.window_shadow = Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 35 }) };
-    v.popup_shadow = Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if t.dark { 70 } else { 25 }) };
+    v.window_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if t.dark { 110 } else { 40 }) };
+    v.popup_shadow = Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 30 }) };
     v.window_highlight_topmost = false;
     v.extreme_bg_color = mix(t.bg, shade, if t.dark { 0.28 } else { 0.7 });
-    v.text_edit_bg_color = Some(v.extreme_bg_color);
+    v.text_edit_bg_color = Some(mix(t.bg, fg, if t.dark { 0.08 } else { 0.06 }));
     v.faint_bg_color = mix(t.bg, t.text, 0.03);
     v.code_bg_color = t.surface;
     v.hyperlink_color = t.accent;
@@ -404,6 +532,7 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.indent_has_left_vline = false;
     v.slider_trailing_fill = true;
     v.image_loading_spinners = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.surface;
@@ -412,67 +541,73 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     w.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
     w.noninteractive.corner_radius = r;
 
-    w.inactive.bg_fill = mix(t.surface, t.text, 0.10);
-    w.inactive.weak_bg_fill = mix(t.surface, t.text, 0.06);
+    w.inactive.bg_fill = tint(fg, 0.14);
+    w.inactive.weak_bg_fill = tint(fg, 0.09);
     w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, t.text);
     w.inactive.corner_radius = r;
     w.inactive.expansion = 0.0;
 
-    w.hovered.bg_fill = mix(t.surface, t.text, 0.16);
-    w.hovered.weak_bg_fill = mix(t.surface, t.text, 0.12);
-    w.hovered.bg_stroke = Stroke::new(1.0, mix(t.separator, t.text, 0.25));
-    w.hovered.fg_stroke = Stroke::new(1.5, mix(t.text, Color32::from_gray(if t.dark { 255 } else { 0 }), 0.3));
+    w.hovered.bg_fill = tint(fg, 0.20);
+    w.hovered.weak_bg_fill = tint(fg, 0.14);
+    w.hovered.bg_stroke = Stroke::NONE;
+    w.hovered.fg_stroke = Stroke::new(1.5, t.text);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
 
-    w.active.bg_fill = mix(t.surface, t.accent, 0.45);
-    w.active.weak_bg_fill = mix(t.surface, t.text, 0.18);
-    w.active.bg_stroke = Stroke::new(1.0, t.accent);
+    w.active.bg_fill = t.accent;
+    w.active.weak_bg_fill = tint(fg, 0.26);
+    w.active.bg_stroke = Stroke::new(1.0, tint(t.accent, 0.6));
     w.active.fg_stroke = Stroke::new(1.5, t.text);
     w.active.corner_radius = r;
     w.active.expansion = 0.0;
 
-    w.open.bg_fill = mix(t.surface, t.text, 0.12);
-    w.open.weak_bg_fill = mix(t.surface, t.text, 0.10);
-    w.open.bg_stroke = Stroke::new(1.0, t.separator);
+    w.open.bg_fill = tint(fg, 0.16);
+    w.open.weak_bg_fill = tint(fg, 0.12);
+    w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0, t.text);
     w.open.corner_radius = r;
     v
 }
 
-fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme) {
-    let fs = cfg.ui_font_size.clamp(8.0, 32.0);
+fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mono: f32) {
     style.text_styles = [
         (TextStyle::Small, FontId::proportional((fs * 0.82).round())),
         (TextStyle::Body, FontId::proportional(fs)),
         (TextStyle::Button, FontId::proportional(fs)),
-        (TextStyle::Monospace, FontId::monospace((fs - 0.5).max(8.0))),
-        (TextStyle::Heading, FontId::proportional((fs * 1.3).round())),
+        (TextStyle::Monospace, FontId::monospace(mono)),
+        (TextStyle::Heading, FontId::proportional((fs * 1.36).round())),
     ]
     .into();
 
+    // libadwaita-like spacing at 14.7 px text, scaled with the font
     let (item, pad, interact_h, menu_m, win_m, indent) = match cfg.density {
-        0 => (vec2(6.0, 2.0), vec2(5.0, 1.0), 18.0, 4, 8, 14.0),
-        1 => (vec2(8.0, 3.0), vec2(6.0, 2.0), 20.0, 5, 10, 16.0),
-        _ => (vec2(8.0, 5.0), vec2(8.0, 4.0), 24.0, 7, 12, 18.0),
+        0 => (vec2(6.0, 4.0), vec2(8.0, 4.0), 28.0, 4, 10, 16.0),
+        1 => (vec2(8.0, 6.0), vec2(10.0, 7.0), 32.0, 6, 12, 18.0),
+        _ => (vec2(10.0, 8.0), vec2(12.0, 8.0), 36.0, 8, 14, 20.0),
     };
-    let scale = fs / 13.0;
+    let scale = fs / REF_FONT;
     let s = &mut style.spacing;
-    s.item_spacing = item;
-    s.button_padding = pad;
-    s.interact_size = vec2(36.0 * scale, (interact_h * scale).round());
+    s.item_spacing = (item * scale).round();
+    s.button_padding = (pad * scale).round();
+    s.interact_size = vec2((40.0 * scale).round(), (interact_h * scale).round());
     s.menu_margin = Margin::same(menu_m);
     s.window_margin = Margin::same(win_m);
-    s.indent = indent;
-    s.icon_width = (14.0 * scale).round();
-    s.icon_width_inner = (8.0 * scale).round();
-    s.icon_spacing = 4.0;
-    s.combo_height = 300.0;
+    s.menu_spacing = 4.0;
+    s.indent = (indent * scale).round();
+    s.icon_width = (16.0 * scale).round();
+    s.icon_width_inner = (9.0 * scale).round();
+    s.icon_spacing = (6.0 * scale).round();
+    s.combo_height = 360.0;
+    s.slider_width = (160.0 * scale).round();
+    s.combo_width = (160.0 * scale).round();
+    s.text_edit_width = (240.0 * scale).round();
+    s.scroll = egui::style::ScrollStyle { bar_width: 8.0, floating_width: 3.0, ..egui::style::ScrollStyle::floating() };
 
     let animate = cfg.animations;
-    style.animation_time = if animate { 1.0 / 12.0 } else { 0.0 };
-    style.scroll_animation = if animate { egui::style::ScrollAnimation::default() } else { egui::style::ScrollAnimation::none() };
+    style.animation_time = if animate { 1.0 / 10.0 } else { 0.0 };
+    style.scroll_animation =
+        if animate { egui::style::ScrollAnimation::new(2400.0, egui::Rangef::new(0.08, 0.2)) } else { egui::style::ScrollAnimation::none() };
 
     if cfg.show_tooltips {
         style.interaction.tooltip_delay = 0.5;
@@ -489,31 +624,55 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme) {
     style.visuals = visuals_for(t, cfg);
 }
 
-/// Finalize a scheme with config-dependent metrics.
-fn with_metrics(mut t: Theme, cfg: &Config) -> Theme {
+/// Finalize a scheme with config-dependent metrics and desktop data.
+fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) -> Theme {
+    if t.name == SYSTEM_SCHEME {
+        let [r, g, b] = desktop.accent;
+        t = Theme::system(t.dark, Color32::from_rgb(r, g, b));
+    }
     t.corner_radius = if cfg.rounded_corners { t.corner_radius.max(3) } else { 0 };
-    t.row_height = row_height_for(cfg.density, cfg.ui_font_size);
+    t.row_height = row_height_for(cfg.density, fs);
+    t.window_buttons_left = desktop.buttons_left.clone();
+    t.window_buttons_right = desktop.buttons_right.clone();
     t
 }
 
-/// Resolve the theme for the current config + system preference and apply egui visuals,
-/// fonts sizes, spacing (density) and rounding. Called when config changes.
+/// Whether dark mode is in effect for `cfg` on this desktop.
+pub fn resolve_dark(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> bool {
+    match cfg.theme {
+        ThemeChoice::Dark => true,
+        ThemeChoice::Light => false,
+        ThemeChoice::FollowSystem => {
+            desktop.prefer_dark.unwrap_or_else(|| ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true))
+        }
+    }
+}
+
+/// Resolve the theme for the current config + desktop settings and apply egui visuals, font
+/// sizes, spacing (density), rounding and wheel scroll speed. Called when either changes.
 ///
 /// egui keeps separate dark and light styles: the dark one receives `cfg.dark_scheme`, the
 /// light one `cfg.light_scheme`, and the active egui theme is set to the resolved choice so
-/// popups/menus and the main window always agree.
-pub fn apply(ctx: &egui::Context, cfg: &Config, system_dark: bool) -> Theme {
-    let dark = match cfg.theme {
-        ThemeChoice::Dark => true,
-        ThemeChoice::Light => false,
-        ThemeChoice::FollowSystem => system_dark,
-    };
-    let dark_t = with_metrics(find_scheme(&cfg.dark_scheme, true), cfg);
-    let light_t = with_metrics(find_scheme(&cfg.light_scheme, false), cfg);
-    ctx.style_mut_of(egui::Theme::Dark, |s| configure_style(s, cfg, &dark_t));
-    ctx.style_mut_of(egui::Theme::Light, |s| configure_style(s, cfg, &light_t));
+/// popups/menus and the main window always agree. The "System" scheme takes the desktop's
+/// accent color; every scheme takes the desktop's window-button layout.
+pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Theme {
+    let dark = resolve_dark(ctx, cfg, desktop);
+    let fs = effective_font_size(cfg, desktop);
+    let mono = if cfg.ui_font_follow_system && desktop.font_size_pt > 0.0 {
+        fs * desktop.mono_size_pt / desktop.font_size_pt
+    } else {
+        fs - 0.5
+    }
+    .clamp(8.0, 40.0);
+    let dark_t = with_metrics(find_scheme(&cfg.dark_scheme, true), cfg, desktop, fs);
+    let light_t = with_metrics(find_scheme(&cfg.light_scheme, false), cfg, desktop, fs);
+    ctx.style_mut_of(egui::Theme::Dark, |s| configure_style(s, cfg, &dark_t, fs, mono));
+    ctx.style_mut_of(egui::Theme::Light, |s| configure_style(s, cfg, &light_t, fs, mono));
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
-    if dark { dark_t } else { light_t }
+    let t = if dark { dark_t } else { light_t };
+    let step = wheel_step(t.row_height, cfg.scroll_speed);
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
+    t
 }
 
 #[cfg(test)]
@@ -546,18 +705,53 @@ mod tests {
 
     #[test]
     fn builtin_names_unique() {
-        let names: Vec<String> = Theme::builtin().into_iter().map(|t| t.name).collect();
+        // unique per brightness ("System" has a dark and a light variant)
+        let names: Vec<(String, bool)> = Theme::builtin().into_iter().map(|t| (t.name, t.dark)).collect();
         let mut d = names.clone();
         d.sort();
         d.dedup();
         assert_eq!(d.len(), names.len());
+        assert_eq!(scheme_names().iter().filter(|n| *n == SYSTEM_SCHEME).count(), 1);
+    }
+
+    #[test]
+    fn system_scheme_by_brightness() {
+        assert!(find_scheme("System", true).dark);
+        assert!(!find_scheme("system", false).dark);
+        assert_eq!(find_scheme("Paper", true).name, "Paper");
+        assert!(!find_scheme("no such scheme", false).dark);
+        let f: ThemeFile = serde_json::from_str(r#"{"name":"Mine","dark":false,"base":"System"}"#).unwrap();
+        assert_eq!(f.to_theme().unwrap().bg, Theme::system(false, Color32::WHITE).bg);
     }
 
     #[test]
     fn row_heights() {
-        assert_eq!(row_height_for(0, 13.0), 20.0);
-        assert_eq!(row_height_for(1, 13.0), 22.0);
-        assert_eq!(row_height_for(2, 13.0), 26.0);
-        assert!(row_height_for(1, 18.0) > 22.0);
+        let fs = 11.0 * 96.0 / 72.0;
+        assert_eq!(row_height_for(0, fs), 30.0);
+        assert_eq!(row_height_for(1, fs), 36.0);
+        assert_eq!(row_height_for(2, fs), 42.0);
+        assert!(row_height_for(1, 18.0) > 36.0);
+        assert!((wheel_step(36.0, 1.0) - 108.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn apply_uses_desktop() {
+        let ctx = egui::Context::default();
+        let desktop = DesktopSettings {
+            accent: [0xed, 0x5b, 0x00],
+            prefer_dark: Some(false),
+            buttons_left: vec![],
+            buttons_right: vec!["close".into()],
+            ..Default::default()
+        };
+        let t = apply(&ctx, &Config::default(), &desktop);
+        assert!(!t.dark);
+        assert_eq!(t.name, SYSTEM_SCHEME);
+        assert_eq!(t.accent, Color32::from_rgb(0xed, 0x5b, 0x00));
+        assert_eq!(t.window_buttons_right, vec!["close".to_string()]);
+        assert_eq!(t.row_height, 36.0);
+        assert!(ctx.options(|o| o.input_options.line_scroll_speed) > 100.0);
+        let cfg = Config { ui_font_follow_system: false, ui_font_size: 20.0, ..Config::default() };
+        assert_eq!(effective_font_size(&cfg, &desktop), 20.0);
     }
 }

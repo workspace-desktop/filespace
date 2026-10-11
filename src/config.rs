@@ -73,7 +73,13 @@ pub struct Config {
     /// Name of the color scheme (see theme.rs).
     pub dark_scheme: String,
     pub light_scheme: String,
+    /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
+    /// to the desktop font size, so readers can always use it as the effective size.
     pub ui_font_size: f32,
+    /// Use the desktop's interface font size (GNOME "Adwaita Sans 11" → ≈14.7 px).
+    pub ui_font_follow_system: bool,
+    /// Mouse-wheel scroll speed multiplier (1.0 ≈ three rows per wheel notch).
+    pub scroll_speed: f32,
     pub inspector_font_size: f32,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
@@ -116,16 +122,25 @@ pub struct Config {
     pub keymap: Keymap,
     /// Favorite command ids shown at the top of the palette.
     pub favorite_commands: Vec<crate::commands::CommandId>,
+    /// Version of the appearance defaults this file was written with (0 = before the
+    /// native-look defaults; see [`Config::migrate_appearance`]). Missing → 0.
+    #[serde(default)]
+    pub appearance_version: u32,
 }
+
+/// Current [`Config::appearance_version`].
+pub const APPEARANCE_VERSION: u32 = 1;
 
 impl Default for Config {
     fn default() -> Self {
         Config {
             schema_version: SCHEMA_VERSION,
             theme: ThemeChoice::FollowSystem,
-            dark_scheme: "Cockpit Dark".into(),
-            light_scheme: "Cockpit Light".into(),
+            dark_scheme: "System".into(),
+            light_scheme: "System".into(),
             ui_font_size: 13.0,
+            ui_font_follow_system: true,
+            scroll_speed: 1.0,
             inspector_font_size: 13.0,
             density: 1,
             rounded_corners: true,
@@ -158,7 +173,28 @@ impl Default for Config {
             search_ignore: vec![".git".into(), ".svn".into(), ".hg".into(), "node_modules".into(), "target".into()],
             keymap: Keymap::default(),
             favorite_commands: vec![],
+            appearance_version: APPEARANCE_VERSION,
         }
+    }
+}
+
+impl Config {
+    /// One-time upgrade of configs saved before the native-look defaults: the old default
+    /// schemes become "System" and the old default font size (13) follows the desktop.
+    /// Returns true if anything changed.
+    pub fn migrate_appearance(&mut self) -> bool {
+        if self.appearance_version >= APPEARANCE_VERSION {
+            return false;
+        }
+        if self.dark_scheme == "Cockpit Dark" {
+            self.dark_scheme = "System".into();
+        }
+        if self.light_scheme == "Cockpit Light" {
+            self.light_scheme = "System".into();
+        }
+        self.ui_font_follow_system = self.ui_font_size == 13.0;
+        self.appearance_version = APPEARANCE_VERSION;
+        true
     }
 }
 
@@ -333,6 +369,21 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn old_appearance_migrates_once() {
+        let mut c: Config =
+            serde_json::from_str(r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#).unwrap();
+        assert_eq!(c.appearance_version, 0);
+        assert!(c.migrate_appearance());
+        assert_eq!((c.dark_scheme.as_str(), c.light_scheme.as_str()), ("System", "Paper"));
+        assert!(c.ui_font_follow_system);
+        assert!(!c.migrate_appearance());
+        let mut big: Config = serde_json::from_str(r#"{"ui_font_size":16.0}"#).unwrap();
+        big.migrate_appearance();
+        assert!(!big.ui_font_follow_system);
+        assert!(!Config::default().migrate_appearance());
     }
 
     #[test]
