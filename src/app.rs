@@ -55,6 +55,8 @@ pub struct CockpitApp {
     /// Tab whose next listing should start an inline rename on `select_after_load[0]`.
     rename_after_load: Option<TabId>,
     watched: HashSet<PathBuf>,
+    /// Tabs alive last frame; scans of tabs that disappear are cancelled.
+    known_tabs: HashSet<TabId>,
 }
 
 impl CockpitApp {
@@ -100,7 +102,10 @@ impl CockpitApp {
             select_after_load: Vec::new(),
             rename_after_load: None,
             watched: HashSet::new(),
+            known_tabs: HashSet::new(),
         };
+        // parse .desktop files off the UI thread so the first "Open With" is instant
+        std::thread::spawn(launch::warm_cache);
         for err in [cfg_err, user_err].into_iter().flatten() {
             app.toast_err(err);
         }
@@ -1085,6 +1090,11 @@ impl CockpitApp {
         if tdir.is_dir() {
             want.insert(tdir);
         }
+        let alive: HashSet<TabId> = self.ws.all_tabs().map(|t| t.id).collect();
+        for gone in self.known_tabs.difference(&alive) {
+            self.dirs.cancel(*gone);
+        }
+        self.known_tabs = alive;
         if want != self.watched {
             self.dirs.set_watched(&want);
             self.watched = want;
