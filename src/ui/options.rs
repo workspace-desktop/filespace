@@ -3,9 +3,9 @@
 //! Integration, Key Bindings with conflict display). Edits a draft and applies live.
 
 use crate::commands::{Chord, CommandId};
-use crate::config::{ClickMode, Config, InspectorDock, ThemeChoice};
+use crate::config::{ClickMode, Config, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
-use crate::model::{GroupBy, SortKey, ViewMode};
+use crate::model::{GroupBy, SortKey};
 use crate::ui::palette;
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, Ui, vec2};
@@ -269,17 +269,29 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Files,
-            "Default view",
-            "View mode for folders without saved settings",
+            "Display newly opened folders as",
+            "Keep the current view when you open another folder, or always use one view. Folders with a saved view always use it.",
             Kind::Choice(
-                |c| match c.default_view.mode {
-                    ViewMode::Details => 0,
-                    ViewMode::List => 1,
-                    ViewMode::Grid => 2,
-                    ViewMode::Tree => 3,
+                |c| match c.new_folder_view {
+                    NewFolderView::KeepCurrent => 0,
+                    NewFolderView::Details => 1,
+                    NewFolderView::List => 2,
+                    NewFolderView::Icons => 3,
+                    NewFolderView::Tree => 4,
                 },
-                |c, v| c.default_view.mode = [ViewMode::Details, ViewMode::List, ViewMode::Grid, ViewMode::Tree][v],
-                &["Details", "List", "Icons", "Tree"],
+                |c, v| {
+                    c.new_folder_view = [
+                        NewFolderView::KeepCurrent,
+                        NewFolderView::Details,
+                        NewFolderView::List,
+                        NewFolderView::Icons,
+                        NewFolderView::Tree,
+                    ][v];
+                    if let Some(m) = c.new_folder_view.mode() {
+                        c.default_view.mode = m;
+                    }
+                },
+                &["Keep current view", "Details", "List", "Icons", "Tree"],
             ),
         ),
         s(

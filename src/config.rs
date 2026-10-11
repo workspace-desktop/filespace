@@ -31,6 +31,31 @@ pub enum ClickMode {
     Single,
 }
 
+/// How folders without a saved view are displayed when you open them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum NewFolderView {
+    /// Keep the view (mode, sort, zoom, grouping) of the tab you navigate from.
+    #[default]
+    KeepCurrent,
+    Details,
+    List,
+    Icons,
+    Tree,
+}
+
+impl NewFolderView {
+    pub fn mode(self) -> Option<crate::model::ViewMode> {
+        use crate::model::ViewMode;
+        match self {
+            NewFolderView::KeepCurrent => None,
+            NewFolderView::Details => Some(ViewMode::Details),
+            NewFolderView::List => Some(ViewMode::List),
+            NewFolderView::Icons => Some(ViewMode::Grid),
+            NewFolderView::Tree => Some(ViewMode::Tree),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum InspectorDock {
     #[default]
@@ -75,6 +100,8 @@ pub struct Config {
     /// Asset (thumbnail/preview) cache budget in megabytes.
     pub asset_cache_mb: u32,
     pub default_view: ViewPrefs,
+    /// "Display newly opened folders as": keep the current view or always use one mode.
+    pub new_folder_view: NewFolderView,
     // layout
     pub show_sidebar: bool,
     pub sidebar_width: f32,
@@ -121,6 +148,7 @@ impl Default for Config {
             track_recents: true,
             asset_cache_mb: 256,
             default_view: ViewPrefs::default(),
+            new_folder_view: NewFolderView::KeepCurrent,
             show_sidebar: true,
             sidebar_width: 200.0,
             show_inspector: false,
@@ -183,19 +211,24 @@ impl UserData {
 
     /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
     pub fn prefs_for(&self, dir: &Path, default: &ViewPrefs) -> ViewPrefs {
+        self.rule_for(dir).unwrap_or_else(|| default.clone())
+    }
+
+    /// Saved view for `dir`: exact folder rule, else the nearest recursive ancestor rule.
+    pub fn rule_for(&self, dir: &Path) -> Option<ViewPrefs> {
         if let Some(r) = self.folder_rules.get(dir) {
-            return r.prefs.clone();
+            return Some(r.prefs.clone());
         }
         let mut cur = dir.parent();
         while let Some(p) = cur {
             if let Some(r) = self.folder_rules.get(p) {
                 if r.recursive {
-                    return r.prefs.clone();
+                    return Some(r.prefs.clone());
                 }
             }
             cur = p.parent();
         }
-        default.clone()
+        None
     }
 
     pub fn is_bookmarked(&self, p: &Path) -> bool {

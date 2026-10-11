@@ -148,6 +148,8 @@ pub enum Action {
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
     EmptyTrashNow,
+    /// Change the "Display newly opened folders as" option.
+    SetNewFolderView(crate::config::NewFolderView),
     FocusPanel(PanelId),
     ActivateTab { panel: PanelId, index: usize },
     CloseTabAt { panel: PanelId, index: usize },

@@ -269,7 +269,7 @@ impl CockpitApp {
                 dest = Destination::NewTab;
             }
         }
-        let prefs = self.user.prefs_for(&path, &self.cfg.default_view);
+        let prefs = self.prefs_for_new_location(&path, Some(tab_id));
         let result = match dest {
             Destination::CurrentTab => {
                 let t = self.tab_mut(tab_id)?;
@@ -338,6 +338,24 @@ impl CockpitApp {
         result
     }
 
+    /// View for a folder being opened: its saved view if any; otherwise, per the
+    /// "Display newly opened folders as" option, the view of the tab we come from or a
+    /// fixed mode.
+    fn prefs_for_new_location(&self, path: &Path, from: Option<TabId>) -> crate::model::ViewPrefs {
+        if let Some(saved) = self.user.rule_for(path) {
+            return saved;
+        }
+        let current = from.and_then(|id| self.ws.all_tabs().find(|t| t.id == id)).map(|t| t.prefs.clone());
+        match self.cfg.new_folder_view.mode() {
+            None => current.unwrap_or_else(|| self.cfg.default_view.clone()),
+            Some(mode) => {
+                let mut p = current.unwrap_or_else(|| self.cfg.default_view.clone());
+                p.mode = mode;
+                p
+            }
+        }
+    }
+
     /// Back/Forward. Skips history entries that no longer exist; a locked tab opens the
     /// target in a new tab instead of moving.
     fn history_step(&mut self, delta: isize) {
@@ -363,7 +381,7 @@ impl CockpitApp {
             self.navigate(Some(tab_id), target, Destination::NewTab);
             return;
         }
-        let prefs = self.user.prefs_for(&target, &self.cfg.default_view);
+        let prefs = self.prefs_for_new_location(&target, Some(tab_id));
         let t = self.ws.tab_mut();
         let came_from = t.location.clone();
         remember_cursor(t);
@@ -1020,6 +1038,13 @@ impl CockpitApp {
                     t.pending_cursor = Some(path.clone());
                     set_cursor_if_present(t, &path);
                 }
+            }
+            Action::SetNewFolderView(v) => {
+                self.cfg.new_folder_view = v;
+                if let Some(m) = v.mode() {
+                    self.cfg.default_view.mode = m;
+                }
+                self.cfg_dirty = true;
             }
             Action::EmptyTrashNow => {
                 let reload = vec![self.current_dir()];
