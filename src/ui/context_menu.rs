@@ -83,7 +83,9 @@ fn mime_for(ctx: &egui::Context, path: &Path) -> String {
     if let Some(m) = ctx.data(|d| d.get_temp::<String>(id)) {
         return m;
     }
-    let m = launch::mime_of(path);
+    // Extension-based only: the menu must never touch the disk (slow/hung mounts). The
+    // "Other Application…" dialog sniffs contents in the background for extensionless files.
+    let m = mime_guess::from_path(path).first_raw().unwrap_or("application/octet-stream").to_string();
     ctx.data_mut(|d| d.insert_temp(id, m.clone()));
     m
 }
