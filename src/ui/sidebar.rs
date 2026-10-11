@@ -84,12 +84,12 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
             let open = section(ui, sh, "bookmarks", "Bookmarks", |ui, sh| {
                 let bookmarks = sh.user.bookmarks.clone();
                 if bookmarks.is_empty() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), sh.theme.row_height), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), sidebar_row_h(sh.theme)), Sense::hover());
                     ui.painter().text(
                         pos2(rect.left() + 12.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         "Drag folders here",
-                        FontId::proportional(sh.cfg.ui_font_size * 0.88),
+                        FontId::proportional(ui_fs(ui) * 0.88),
                         sh.theme.text_dim.gamma_multiply(0.8),
                     );
                 }
@@ -167,12 +167,14 @@ fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: imp
     let id = Id::new(("qa-section", key));
     let collapsed = ui.ctx().data_mut(|d| *d.get_persisted_mut_or_default::<bool>(id));
     let t = sh.theme;
-    let h = (sh.cfg.ui_font_size * 1.75).round();
+    // section header: a little air above, label sitting close to its rows (like Nautilus)
+    ui.add_space(4.0);
+    let h = (ui_fs(ui) * 2.0).round().max(28.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let hovered = resp.hovered();
     let color = if hovered { t.text } else { t.text_dim };
     let caret = if collapsed { ph::CARET_RIGHT } else { ph::CARET_DOWN };
-    let small = FontId::proportional((sh.cfg.ui_font_size * 0.78).round());
+    let small = FontId::proportional((ui_fs(ui) * 0.78).round());
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &title.to_uppercase(),
@@ -180,7 +182,7 @@ fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: imp
         egui::TextFormat { font_id: small.clone(), color, extra_letter_spacing: 0.8, ..Default::default() },
     );
     let galley = ui.painter().layout_job(job);
-    let text_pos = pos2(rect.left() + 12.0, rect.center().y + 2.0 - galley.size().y / 2.0);
+    let text_pos = pos2(rect.left() + 16.0, rect.center().y + 2.0 - galley.size().y / 2.0);
     ui.painter().galley(text_pos, galley.clone(), color);
     if hovered || collapsed {
         ui.painter().text(
@@ -216,15 +218,15 @@ struct RowSpec {
 
 fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Response {
     let t = sh.theme;
-    let h = t.row_height;
+    let h = sidebar_row_h(t);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click());
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), spec.active, drag_over);
     let fg = if spec.active { t.selection_text } else if spec.dim { t.text_dim } else { t.text };
     let icon_color = if spec.active && !spec.warn { t.selection_text } else { spec.icon_color };
-    let fs = sh.cfg.ui_font_size;
-    let icon_x = rect.left() + 14.0;
+    let fs = ui_fs(ui);
+    let icon_x = rect.left() + 16.0;
     let icon_center = pos2(icon_x + fs * 0.55, rect.center().y);
     let sys = if spec.sys.is_empty() { None } else { sh.assets.icons.named_icon(spec.sys, sidebar_icon_px(fs)) };
     match sys {
@@ -238,15 +240,15 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
     if spec.link {
         link_overlay(ui.painter(), icon_center, fs, t, spec.active);
     }
-    let text_x = icon_x + fs * 1.1 + 8.0;
+    let text_x = icon_x + fs * 1.1 + 12.0;
     let galley = elided(ui, &spec.label, FontId::proportional(fs), fg, rect.right() - 8.0 - text_x);
     ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, fg);
     resp
 }
 
 fn paint_row_bg(ui: &egui::Ui, t: &Theme, rect: Rect, hovered: bool, active: bool, drag_over: bool) {
-    let r = rect.shrink2(vec2(5.0, 1.0));
-    let radius = t.corner_radius;
+    let r = rect.shrink2(vec2(6.0, 1.0));
+    let radius = t.corner_radius.max(6);
     if active {
         ui.painter().rect_filled(r, radius, t.selection);
     } else if hovered {
@@ -386,7 +388,7 @@ fn bookmark_drop_target(ui: &mut egui::Ui, sh: &mut Shared, rect: Rect, over_row
                 pos2(r.right() - 8.0, r.center().y),
                 egui::Align2::RIGHT_CENTER,
                 "Add bookmark",
-                FontId::proportional(sh.cfg.ui_font_size * 0.85),
+                FontId::proportional(ui_fs(ui) * 0.85),
                 t.accent,
             );
         }
@@ -403,9 +405,9 @@ fn bookmark_drop_target(ui: &mut egui::Ui, sh: &mut Shared, rect: Rect, over_row
 
 fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let t = sh.theme;
-    let fs = sh.cfg.ui_font_size;
+    let fs = ui_fs(ui);
     let small = FontId::proportional((fs * 0.8).round());
-    let line_h = t.row_height;
+    let line_h = sidebar_row_h(t);
     let h = line_h + small.size + 9.0;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let id = Id::new(("qa-drive", &m.mount_point));
@@ -415,7 +417,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
 
     let fg = if active { t.selection_text } else { t.text };
     let dim = if active { t.selection_text.gamma_multiply(0.8) } else { t.text_dim };
-    let icon_x = rect.left() + 14.0;
+    let icon_x = rect.left() + 16.0;
     let first_y = rect.top() + line_h / 2.0 + 1.0;
     let icon = if m.removable { ph::USB } else if m.mount_point == Path::new("/") { ph::HARD_DRIVES } else { ph::HARD_DRIVE };
     let sys: &[&str] = if m.removable {
@@ -435,7 +437,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
             ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs + 2.0), c);
         }
     }
-    let text_x = icon_x + fs * 1.1 + 8.0;
+    let text_x = icon_x + fs * 1.1 + 12.0;
 
     // eject button on the right for removable media
     let mut right = rect.right() - 10.0;
@@ -556,6 +558,16 @@ fn place_icon(label: &str, path: &Path) -> &'static str {
 /// Theme icon size for sidebar rows (symbolic icons are drawn on a 16 px grid).
 fn sidebar_icon_px(fs: f32) -> f32 {
     (fs + 2.0).round().max(16.0)
+}
+
+/// Body font size of `ui` (the effective UI font, whether configured or from the desktop).
+fn ui_fs(ui: &egui::Ui) -> f32 {
+    egui::TextStyle::Body.resolve(ui.style()).size
+}
+
+/// Sidebar row height: Nautilus-like 36–40 px rows regardless of the list density.
+fn sidebar_row_h(t: &Theme) -> f32 {
+    t.row_height.clamp(36.0, 40.0)
 }
 
 /// Nautilus-style symbolic icon names for a place row.

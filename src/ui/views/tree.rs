@@ -5,8 +5,7 @@
 use super::*;
 use crate::ui::icons;
 
-const INDENT: f32 = 16.0;
-
+const INDENT: f32 = 20.0;
 
 fn set_expanded(tab: &mut Tab, sh: &Shared, path: &Path, expand: bool) {
     if expand {
@@ -34,6 +33,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let theme = sh.theme;
     let row_h = env.row_h;
     let n = items.len();
+    let icon = row_icon_size(row_h);
     let page = ((ui.available_height() / row_h).floor() as usize).saturating_sub(1).max(1);
 
     // keyboard: Right/Left expand/collapse, everything else linear
@@ -88,11 +88,11 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             let e = items[k];
             let d = depth(k);
             let rect = rect_of(k, width).translate(origin.to_vec2());
-            let indent = rect.left() + 4.0 + d as f32 * INDENT;
+            let indent = rect.left() + 6.0 + d as f32 * INDENT;
             let resp = ui.interact(rect, Id::new(("row", tab.id, &e.path)), Sense::click_and_drag());
-            let caret_rect = Rect::from_center_size(egui::pos2(indent + 8.0, rect.center().y), vec2(16.0, row_h));
-            let icon_rect = Rect::from_center_size(egui::pos2(indent + 26.0, rect.center().y), vec2(16.0, 16.0));
-            let text_x = icon_rect.right() + 7.0;
+            let caret_rect = Rect::from_center_size(egui::pos2(indent + 10.0, rect.center().y), vec2(20.0, row_h));
+            let icon_rect = Rect::from_center_size(egui::pos2(indent + 24.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+            let text_x = icon_rect.right() + 10.0;
             let text_w = (rect.right() - text_x - 8.0).max(8.0);
             let name = env.display_name(e);
             let cut = env.is_cut(&e.path);
@@ -117,10 +117,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 drop: out.drop_ok,
                 alt: alternating && k % 2 == 1,
             };
-            paint_item_bg(&painter, rect.shrink2(vec2(2.0, 0.0)), look, env.focused, theme, 3.0);
+            paint_item_bg(&painter, rect.shrink2(vec2(4.0, 1.0)), look, env.focused, theme, 6.0);
             // indentation guides
             for level in 0..d {
-                let x = rect.left() + 4.0 + level as f32 * INDENT + 8.0;
+                let x = rect.left() + 6.0 + level as f32 * INDENT + 10.0;
                 painter.vline(x, rect.y_range(), Stroke::new(1.0, theme.separator));
             }
             if e.is_dir() {
@@ -128,13 +128,13 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let glyph = if expanded { egui_phosphor::regular::CARET_DOWN } else { egui_phosphor::regular::CARET_RIGHT };
                 let c = if selected { theme.selection_text } else { theme.text_dim };
                 let c = if loading { c.gamma_multiply(0.5) } else { c };
-                painter.text(caret_rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(12.0), c);
+                painter.text(caret_rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), c);
             }
             let mut ip = painter.clone();
             if cut {
                 ip.multiply_opacity(0.45);
             }
-            icons::paint_entry_icon(&ip, icon_rect, e, sh, 16.0);
+            icons::paint_entry_icon(&ip, icon_rect, e, sh, icon);
             if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                 let er = Rect::from_x_y_ranges(text_x - 4.0..=rect.right() - 4.0, rect.y_range().shrink(1.0));
                 rename_editor(ui, sh, tab, er, &env.font);

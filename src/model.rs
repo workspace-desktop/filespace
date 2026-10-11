@@ -188,7 +188,7 @@ pub struct ViewPrefs {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { mode: ViewMode::Details, sort: SortSpec::default(), group: GroupBy::None, zoom: 64.0 }
+        ViewPrefs { mode: ViewMode::Details, sort: SortSpec::default(), group: GroupBy::None, zoom: 96.0 }
     }
 }
 

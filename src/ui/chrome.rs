@@ -1,0 +1,417 @@
+//! Client-side window decorations (CSD), libadwaita style.
+//!
+//! The window has no server/compositor decorations: the top row of the UI is the header bar.
+//! This module provides the pieces every header needs: drag-to-move and double-click-to-maximize
+//! on empty header space, round window buttons laid out from the desktop's button layout
+//! (`Theme::window_buttons_left/right`), invisible resize borders on the window edges, and
+//! rounded window corners (Wayland: the viewport is transparent and every surface touching a
+//! window corner is painted with [`corners`]).
+//!
+//! Environment overrides: `COCKPIT_SYSTEM_DECORATIONS=1` gives the window back to the window
+//! manager (server-side decorations, no custom buttons); `COCKPIT_ROUNDED=0|1` forces square /
+//! rounded corners (default: rounded on Wayland, square on X11 where a compositor isn't
+//! guaranteed).
+
+use crate::commands::CommandId;
+use crate::ui::{Shared, Theme};
+use egui::viewport::ResizeDirection;
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2};
+use egui_phosphor::regular as ph;
+use std::sync::OnceLock;
+
+/// Height of the window header row (tab strips, sidebar and inspector headers).
+pub const HEADER_H: f32 = 46.0;
+/// Corner radius of the window when it is floating (libadwaita uses 12–15 px).
+pub const WINDOW_RADIUS: f32 = 12.0;
+/// Size of a header button (flat, rounded).
+pub const BUTTON: f32 = 34.0;
+/// Diameter of the round window-control circle.
+const CONTROL_D: f32 = 24.0;
+/// Horizontal space per window control (circle + gap).
+const CONTROL_STEP: f32 = 30.0;
+/// Width of the invisible resize border along the window edges (inside the window).
+const RESIZE_EDGE: f32 = 5.0;
+/// Size of the corner resize zones.
+const RESIZE_CORNER: f32 = 10.0;
+
+fn env_flag(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    Some(!matches!(v.trim(), "" | "0" | "false" | "no" | "off"))
+}
+
+/// Whether Cockpit draws its own decorations.
+pub fn csd() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| !env_flag("COCKPIT_SYSTEM_DECORATIONS").unwrap_or(false))
+}
+
+/// Whether the window is transparent with rounded corners (only meaningful with CSD).
+pub fn rounded_supported() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        csd()
+            && env_flag("COCKPIT_ROUNDED").unwrap_or_else(|| {
+                std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+            })
+    })
+}
+
+/// Viewport options for the main window (used by `main.rs`).
+pub fn viewport(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    builder.with_decorations(!csd()).with_transparent(rounded_supported())
+}
+
+/// Clear color of the window: fully transparent so the rounded corners show the desktop.
+/// Every pixel inside the window is painted by the UI, so this is invisible otherwise.
+pub fn clear_color() -> [f32; 4] {
+    [0.0; 4]
+}
+
+fn maximized(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
+}
+
+/// Current window corner radius (0 when maximized/fullscreen or unsupported).
+pub fn window_radius(ctx: &egui::Context) -> f32 {
+    if rounded_supported() && !maximized(ctx) { WINDOW_RADIUS } else { 0.0 }
+}
+
+/// Corner radius for `rect`: the window radius on each corner of `rect` that coincides with a
+/// corner of the window, 0 elsewhere. Use for every fill that may touch a window corner.
+pub fn corners(ctx: &egui::Context, rect: Rect) -> CornerRadius {
+    let r = window_radius(ctx);
+    if r <= 0.0 {
+        return CornerRadius::ZERO;
+    }
+    let win = ctx.content_rect();
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let (l, rt, t, b) = (near(rect.left(), win.left()), near(rect.right(), win.right()), near(rect.top(), win.top()), near(rect.bottom(), win.bottom()));
+    let v = r as u8;
+    CornerRadius {
+        nw: if l && t { v } else { 0 },
+        ne: if rt && t { v } else { 0 },
+        sw: if l && b { v } else { 0 },
+        se: if rt && b { v } else { 0 },
+    }
+}
+
+/// Corner radius for a docked surface, given which window corners it touches.
+pub fn corners_at(ctx: &egui::Context, nw: bool, ne: bool, sw: bool, se: bool) -> CornerRadius {
+    let v = window_radius(ctx) as u8;
+    let f = |b: bool| if b { v } else { 0 };
+    CornerRadius { nw: f(nw), ne: f(ne), sw: f(sw), se: f(se) }
+}
+
+/// Header bar background.
+pub fn header_bg(theme: &Theme) -> Color32 {
+    theme.surface
+}
+
+/// Hover / pressed fill for flat header buttons.
+pub fn button_fill(theme: &Theme, hovered: bool, pressed: bool) -> Option<Color32> {
+    let k = if pressed {
+        0.16
+    } else if hovered {
+        0.08
+    } else {
+        return None;
+    };
+    Some(theme.text.gamma_multiply(k))
+}
+
+// ================================================================================== drag region
+
+/// Make `rect` a window drag handle: drag moves the window, double-click toggles maximize.
+/// Returns the response (callers attach context menus).
+pub fn drag_region(ui: &Ui, rect: Rect, id: Id) -> Response {
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
+    if csd() {
+        handle_window_drag(ui, &resp);
+    }
+    resp
+}
+
+/// Window move / maximize behaviour for any header widget response.
+pub fn handle_window_drag(ui: &Ui, resp: &Response) {
+    if resp.drag_started_by(egui::PointerButton::Primary) {
+        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let m = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!m));
+    }
+}
+
+// ================================================================================== window buttons
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+fn controls(names: &[String]) -> Vec<Control> {
+    names
+        .iter()
+        .filter_map(|n| match n.trim() {
+            "minimize" => Some(Control::Minimize),
+            "maximize" => Some(Control::Maximize),
+            "close" => Some(Control::Close),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Width taken by the window controls of one side (0 when there are none or without CSD).
+pub fn controls_width(names: &[String]) -> f32 {
+    if !csd() {
+        return 0.0;
+    }
+    let n = controls(names).len();
+    if n == 0 { 0.0 } else { n as f32 * CONTROL_STEP }
+}
+
+/// Draw the window controls listed in `names` in a row starting at `x` (left edge), centered on
+/// `cy`. Returns the right edge.
+pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32) -> f32 {
+    if !csd() {
+        return x;
+    }
+    let ctx = ui.ctx().clone();
+    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    let mut x = x;
+    for c in controls(names) {
+        let hit = Rect::from_center_size(pos2(x + CONTROL_STEP / 2.0, cy), vec2(CONTROL_STEP, BUTTON));
+        x += CONTROL_STEP;
+        let id = Id::new(("cockpit-window-control", c as u8));
+        let resp = ui.interact(hit, id, Sense::click());
+        let circle = Rect::from_center_size(hit.center(), vec2(CONTROL_D, CONTROL_D));
+        let pressed = resp.is_pointer_button_down_on();
+        let k = if pressed { 0.28 } else if resp.hovered() { 0.18 } else { 0.10 };
+        let p = ui.painter();
+        p.circle_filled(circle.center(), CONTROL_D / 2.0, theme.text.gamma_multiply(k));
+        let fg = theme.text;
+        let stroke = Stroke::new(1.3, fg);
+        let o = circle.center();
+        let s = 4.0; // half size of the 8 px glyph
+        match c {
+            Control::Close => {
+                p.line_segment([o + vec2(-s, -s), o + vec2(s, s)], stroke);
+                p.line_segment([o + vec2(-s, s), o + vec2(s, -s)], stroke);
+            }
+            Control::Minimize => {
+                p.line_segment([o + vec2(-s, 0.5), o + vec2(s, 0.5)], stroke);
+            }
+            Control::Maximize if is_max => {
+                // restore: two overlapping squares
+                let back = Rect::from_min_size(o + vec2(-s + 2.0, -s - 0.5), vec2(2.0 * s - 2.0, 2.0 * s - 2.0));
+                let front = Rect::from_min_size(o + vec2(-s, -s + 1.5), vec2(2.0 * s - 2.0, 2.0 * s - 2.0));
+                p.rect_stroke(back, 1.0, stroke, StrokeKind::Middle);
+                p.rect_filled(front.expand(1.0), 1.0, theme.text.gamma_multiply(k).blend_over(header_bg(theme)));
+                p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+            }
+            Control::Maximize => {
+                p.rect_stroke(Rect::from_center_size(o, vec2(2.0 * s, 2.0 * s)), 1.5, stroke, StrokeKind::Middle);
+            }
+        }
+        if resp.clicked() {
+            match c {
+                Control::Close => ctx.send_viewport_cmd(ViewportCommand::Close),
+                Control::Minimize => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
+                Control::Maximize => ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_max)),
+            }
+        }
+        let tip = match c {
+            Control::Close => "Close",
+            Control::Minimize => "Minimize",
+            Control::Maximize if is_max => "Restore",
+            Control::Maximize => "Maximize",
+        };
+        resp.on_hover_text(tip);
+    }
+    x
+}
+
+trait BlendOver {
+    fn blend_over(self, bg: Color32) -> Color32;
+}
+
+impl BlendOver for Color32 {
+    /// Premultiplied `self` composited over an opaque `bg`.
+    fn blend_over(self, bg: Color32) -> Color32 {
+        let a = self.a() as f32 / 255.0;
+        let c = |s: u8, d: u8| (s as f32 + d as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(c(self.r(), bg.r()), c(self.g(), bg.g()), c(self.b(), bg.b()))
+    }
+}
+
+// ================================================================================== header buttons
+
+/// Flat rounded header button with a Phosphor glyph.
+pub fn header_button(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, active: bool, theme: &Theme) -> Response {
+    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let p = ui.painter();
+    let pressed = resp.is_pointer_button_down_on();
+    if active {
+        p.rect_filled(rect, 8.0, theme.text.gamma_multiply(0.12));
+    } else if let Some(c) = button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
+        p.rect_filled(rect, 8.0, c);
+    }
+    let color = if !enabled { theme.text_dim.gamma_multiply(0.45) } else { theme.text };
+    p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), color);
+    resp
+}
+
+/// Sidebar toggle + main menu buttons starting at `x`; returns the right edge.
+pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool) -> f32 {
+    let theme = sh.theme;
+    let mut x = x;
+    if with_toggle {
+        let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+        x += BUTTON + 4.0;
+        let b = header_button(ui, r, Id::new("cockpit-sidebar-toggle"), ph::SIDEBAR_SIMPLE, true, false, theme);
+        let sc = sh.shortcut(CommandId::ToggleSidebar);
+        let tip = if sh.cfg.show_sidebar { "Hide sidebar" } else { "Show sidebar" };
+        let b = if sc.is_empty() { b.on_hover_text(tip) } else { b.on_hover_text(format!("{tip}  ({sc})")) };
+        if b.clicked() {
+            sh.run(CommandId::ToggleSidebar);
+        }
+    }
+    let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+    x += BUTTON;
+    main_menu_button(ui, sh, r);
+    x
+}
+
+/// The application ("hamburger") menu.
+pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
+    let b = header_button(ui, rect, Id::new(("cockpit-main-menu", rect.min.x as i32)), ph::LIST, true, false, sh.theme);
+    let b = b.on_hover_text("Main menu");
+    egui::Popup::menu(&b).show(|ui| {
+        ui.set_min_width(240.0);
+        let item = |ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId| {
+            let mark = match checked {
+                Some(true) => format!("{}  ", ph::CHECK),
+                Some(false) => "\u{2003}  ".to_string(),
+                None => String::new(),
+            };
+            let sc = sh.shortcut(cmd);
+            let mut btn = egui::Button::new(format!("{mark}{label}"));
+            if !sc.is_empty() {
+                btn = btn.shortcut_text(egui::RichText::new(sc).weak());
+            }
+            if ui.add(btn).clicked() {
+                sh.run(cmd);
+                ui.close();
+            }
+        };
+        item(ui, sh, None, "New Window", CommandId::OpenInNewWindow);
+        item(ui, sh, None, "New Tab", CommandId::NewTab);
+        ui.separator();
+        item(ui, sh, None, "Split Right", CommandId::SplitRight);
+        item(ui, sh, None, "Split Bottom", CommandId::SplitBottom);
+        ui.separator();
+        let (side, insp) = (sh.cfg.show_sidebar, sh.cfg.show_inspector);
+        item(ui, sh, Some(side), "Sidebar", CommandId::ToggleSidebar);
+        item(ui, sh, Some(insp), "Inspector", CommandId::ToggleInspector);
+        ui.separator();
+        item(ui, sh, None, "Command Palette", CommandId::CommandPalette);
+        item(ui, sh, None, "Preferences", CommandId::Options);
+        item(ui, sh, None, "About Cockpit", CommandId::About);
+        ui.separator();
+        item(ui, sh, None, "Quit", CommandId::Quit);
+    });
+}
+
+// ================================================================================== side headers
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// Above the Quick Access sidebar: left window controls, sidebar toggle, main menu.
+    Sidebar,
+    /// Above an inspector docked on the right: right window controls.
+    Inspector,
+}
+
+/// Header-bar segment at the top of a docked side panel. Call first inside the panel's `show`.
+pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
+    let theme = sh.theme;
+    let full = ui.max_rect();
+    let rect = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
+    let ctx = ui.ctx().clone();
+    let painter = ui.painter().clone();
+    painter.rect_filled(rect, corners(&ctx, rect), header_bg(theme));
+    if side == Side::Inspector {
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme.separator));
+    }
+    let drag = drag_region(ui, rect, Id::new(("cockpit-side-header", side == Side::Sidebar)));
+    drop(drag);
+    let cy = rect.center().y;
+    match side {
+        Side::Sidebar => {
+            let x = window_controls(ui, theme, &theme.window_buttons_left, rect.left() + 8.0, cy);
+            let x = if x > rect.left() + 8.0 { x + 6.0 } else { x };
+            // toggle on the left, main menu on the right edge
+            let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+            let b = header_button(ui, r, Id::new("cockpit-sidebar-toggle"), ph::SIDEBAR_SIMPLE, true, false, theme);
+            let sc = sh.shortcut(CommandId::ToggleSidebar);
+            let b = if sc.is_empty() { b.on_hover_text("Hide sidebar") } else { b.on_hover_text(format!("Hide sidebar  ({sc})")) };
+            if b.clicked() {
+                sh.run(CommandId::ToggleSidebar);
+            }
+            let mr = Rect::from_center_size(pos2(rect.right() - 8.0 - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+            if mr.left() > r.right() + 4.0 {
+                main_menu_button(ui, sh, mr);
+            }
+        }
+        Side::Inspector => {
+            let w = controls_width(&theme.window_buttons_right);
+            window_controls(ui, theme, &theme.window_buttons_right, rect.right() - 8.0 - w, cy);
+        }
+    }
+    ui.advance_cursor_after_rect(rect);
+    ui.add_space(-ui.spacing().item_spacing.y);
+}
+
+// ================================================================================== frame + resize
+
+/// Window outline and invisible resize borders. Call last in the frame on the root `Ui` so the
+/// borders win hit-testing over panel content at the window edges.
+pub fn window_frame(ui: &mut Ui, theme: &Theme) {
+    if !csd() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let win = ctx.content_rect();
+    let radius = window_radius(&ctx);
+    if !maximized(&ctx) {
+        let c = if theme.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(46) };
+        ui.painter().rect_stroke(win, radius, Stroke::new(1.0, c), StrokeKind::Inside);
+        resize_borders(ui, win);
+    }
+}
+
+fn resize_borders(ui: &Ui, win: Rect) {
+    use ResizeDirection as D;
+    let (e, c) = (RESIZE_EDGE, RESIZE_CORNER);
+    let zones: [(D, Rect, CursorIcon); 8] = [
+        (D::North, Rect::from_min_max(pos2(win.left() + c, win.top()), pos2(win.right() - c, win.top() + e)), CursorIcon::ResizeNorth),
+        (D::South, Rect::from_min_max(pos2(win.left() + c, win.bottom() - e), pos2(win.right() - c, win.bottom())), CursorIcon::ResizeSouth),
+        (D::West, Rect::from_min_max(pos2(win.left(), win.top() + c), pos2(win.left() + e, win.bottom() - c)), CursorIcon::ResizeWest),
+        (D::East, Rect::from_min_max(pos2(win.right() - e, win.top() + c), pos2(win.right(), win.bottom() - c)), CursorIcon::ResizeEast),
+        (D::NorthWest, Rect::from_min_size(win.min, vec2(c, c)), CursorIcon::ResizeNorthWest),
+        (D::NorthEast, Rect::from_min_size(pos2(win.right() - c, win.top()), vec2(c, c)), CursorIcon::ResizeNorthEast),
+        (D::SouthWest, Rect::from_min_size(pos2(win.left(), win.bottom() - c), vec2(c, c)), CursorIcon::ResizeSouthWest),
+        (D::SouthEast, Rect::from_min_size(pos2(win.right() - c, win.bottom() - c), vec2(c, c)), CursorIcon::ResizeSouthEast),
+    ];
+    for (dir, rect, cursor) in zones {
+        let resp = ui.interact(rect, Id::new(("cockpit-resize", dir as u8)), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+        }
+    }
+}

@@ -74,16 +74,18 @@ impl Widths {
 }
 
 const MIN_NAME: f32 = 140.0;
-const HEADER_H: f32 = 24.0;
 
 /// Column x ranges (relative to the left edge) for the available width.
+/// In a narrow panel the metadata columns shrink (down to half their width) so Name keeps
+/// `MIN_NAME` and Size stays visible.
 fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
     let others: f32 = cols.iter().map(|c| w.get(*c)).sum();
-    let name_w = (avail - others).max(MIN_NAME);
+    let scale = if others > 0.0 && avail - others < MIN_NAME { ((avail - MIN_NAME) / others).clamp(0.5, 1.0) } else { 1.0 };
+    let name_w = (avail - others * scale).max(MIN_NAME);
     let mut x = 0.0;
     cols.iter()
         .map(|&c| {
-            let cw = if c == Col::Name { name_w } else { w.get(c) };
+            let cw = if c == Col::Name { name_w } else { (w.get(c) * scale).floor() };
             let r = (c, x, x + cw);
             x += cw;
             r
@@ -123,34 +125,50 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     cols.extend([Col::Modified, Col::Type, Col::Size]);
 
     let widths_id = Id::new("details_column_widths");
-    let mut widths: Widths = ui.ctx().data(|d| d.get_temp(widths_id)).unwrap_or_default();
+    let mut widths: Widths = ui.ctx().data(|d| d.get_temp(widths_id)).unwrap_or_else(|| {
+        // defaults sized for the current font so dates are not elided
+        let k = (env.small.size / 12.0).max(1.0);
+        let sample = format_date(Some(std::time::SystemTime::now()), &sh.cfg.date_format);
+        let date_w = ui.painter().layout_no_wrap(sample, env.small.clone(), Color32::WHITE).size().x;
+        let d = Widths::default();
+        Widths { folder: d.folder * k, modified: (date_w * 1.08 + 30.0).round().max(d.modified), kind: d.kind * k, size: d.size * k }
+    });
     let avail = ui.available_width();
     let lay = layout(&cols, &widths, avail);
+    let header_h = (row_h * 0.9).round().max(32.0);
+    let icon = row_icon_size(row_h);
+    // name text starts after the icon (header label aligned with it)
+    let name_text_dx = 10.0 + icon + 10.0;
 
     // ------------------------------------------------------------- header
-    let (hdr, _) = ui.allocate_exact_size(vec2(avail, HEADER_H), Sense::hover());
+    let (hdr, _) = ui.allocate_exact_size(vec2(avail, header_h), Sense::hover());
     let painter = ui.painter_at(hdr);
     painter.hline(hdr.x_range(), hdr.bottom() - 0.5, Stroke::new(1.0, theme.separator));
     for &(c, x0, x1) in &lay {
         let r = Rect::from_x_y_ranges(hdr.left() + x0..=hdr.left() + x1, hdr.y_range());
         let resp = ui.interact(r, Id::new(("details_hdr", tab.id, c as u8)), Sense::click());
-        if resp.hovered() && c.sort().is_some() {
-            painter.rect_filled(r.shrink2(vec2(1.0, 2.0)), 3.0, theme.hover);
+        let sortable = c.sort().is_some();
+        if resp.hovered() && sortable {
+            painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), 6.0, theme.hover);
         }
+        let resp = if sortable { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
         let active = c.sort().is_some_and(|(k, _)| k == tab.prefs.sort.key);
-        let color = if active { theme.text } else { theme.text_dim };
+        let color = if active || resp.hovered() { theme.text } else { theme.text_dim };
         let right = c == Col::Size;
         let (pos, align) = if right {
-            (egui::pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER)
+            (egui::pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER)
         } else {
-            (egui::pos2(r.left() + if c == Col::Name { 32.0 } else { 8.0 }, r.center().y), Align2::LEFT_CENTER)
+            (egui::pos2(r.left() + if c == Col::Name { name_text_dx } else { 10.0 }, r.center().y), Align2::LEFT_CENTER)
         };
         let tr = painter.text(pos, align, c.label(), env.small.clone(), color);
-        if active {
-            let caret = if tab.prefs.sort.ascending { egui_phosphor::regular::CARET_UP } else { egui_phosphor::regular::CARET_DOWN };
-            let cp = if right { egui::pos2(tr.left() - 4.0, r.center().y) } else { egui::pos2(tr.right() + 4.0, r.center().y) };
+        if active || (resp.hovered() && sortable) {
+            // sort arrow: the current direction, or a faint hint of what a click would do
+            let asc = if active { tab.prefs.sort.ascending } else { true };
+            let caret = if asc { egui_phosphor::regular::ARROW_UP } else { egui_phosphor::regular::ARROW_DOWN };
+            let cp = if right { egui::pos2(tr.left() - 5.0, r.center().y) } else { egui::pos2(tr.right() + 5.0, r.center().y) };
             let ca = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            painter.text(cp, ca, caret, FontId::proportional(11.0), theme.accent);
+            let cc = if active { theme.accent } else { theme.text_dim.gamma_multiply(0.7) };
+            painter.text(cp, ca, caret, FontId::proportional(env.small.size), cc);
         }
         if resp.clicked() {
             if let Some((_, cmd)) = c.sort() {
@@ -159,8 +177,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         if c != Col::Name {
             // resize handle on the left edge of each metadata column
-            painter.vline(r.left(), r.y_range().shrink(5.0), Stroke::new(1.0, theme.separator));
-            let hr = Rect::from_center_size(egui::pos2(r.left(), r.center().y), vec2(7.0, HEADER_H));
+            painter.vline(r.left(), r.y_range().shrink(8.0), Stroke::new(1.0, theme.separator));
+            let hr = Rect::from_center_size(egui::pos2(r.left(), r.center().y), vec2(7.0, header_h));
             let h = ui.interact(hr, Id::new(("details_resize", c as u8)), Sense::drag());
             if h.hovered() || h.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -220,8 +238,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
                 // name cell geometry
                 let (_, nx0, nx1) = lay[0];
-                let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + nx0 + 16.0, rect.center().y), vec2(16.0, 16.0));
-                let text_x = icon_rect.right() + 8.0;
+                let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + nx0 + 10.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+                let text_x = rect.left() + nx0 + name_text_dx;
                 let text_w = (rect.left() + nx1 - text_x - 6.0).max(10.0);
                 let cut = env.is_cut(&e.path);
                 let selected_before = tab.selection.contains(&e.path);
@@ -243,14 +261,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     drop: out.drop_ok,
                     alt: alternating && r % 2 == 1,
                 };
-                paint_item_bg(&painter, rect.shrink2(vec2(2.0, 0.0)), look, env.focused, theme, 3.0);
+                paint_item_bg(&painter, rect.shrink2(vec2(4.0, 1.0)), look, env.focused, theme, 6.0);
 
                 let faded = |c: Color32| if cut { c.gamma_multiply(0.45) } else { c };
                 let mut icon_painter = painter.clone();
                 if cut {
                     icon_painter.multiply_opacity(0.45);
                 }
-                icons::paint_entry_icon(&icon_painter, icon_rect, e, sh, 16.0);
+                icons::paint_entry_icon(&icon_painter, icon_rect, e, sh, icon);
 
                 let renaming = tab.rename.as_ref().is_some_and(|r| r.path == e.path);
                 if renaming {
@@ -269,7 +287,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
                 let dim = faded(if selected { theme.selection_text.gamma_multiply(0.8) } else { theme.text_dim });
                 for &(c, x0, x1) in &lay[1..] {
-                    let cell = Rect::from_x_y_ranges(rect.left() + x0 + 8.0..=rect.left() + x1 - 8.0, rect.y_range());
+                    let cell = Rect::from_x_y_ranges(rect.left() + x0 + 10.0..=rect.left() + x1 - 10.0, rect.y_range());
                     match c {
                         Col::Folder => {
                             let text = e.rel_parent.as_deref().unwrap_or("");
@@ -351,11 +369,11 @@ fn group_header(ui: &Ui, tab: &mut Tab, theme: &Theme, env: &ViewEnv, g: usize, 
     let resp = ui.interact(rect, Id::new(("group_hdr", tab.id, g)), Sense::click());
     let painter = ui.painter();
     if resp.hovered() {
-        painter.rect_filled(rect.shrink2(vec2(2.0, 0.0)), 3.0, theme.hover);
+        painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), 6.0, theme.hover);
     }
     let caret = if collapsed { egui_phosphor::regular::CARET_RIGHT } else { egui_phosphor::regular::CARET_DOWN };
-    painter.text(egui::pos2(rect.left() + 16.0, rect.center().y), Align2::CENTER_CENTER, caret, FontId::proportional(12.0), theme.text_dim);
-    let lr = painter.text(egui::pos2(rect.left() + 28.0, rect.center().y), Align2::LEFT_CENTER, &label, env.font.clone(), theme.text);
+    painter.text(egui::pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, caret, FontId::proportional(13.0), theme.text_dim);
+    let lr = painter.text(egui::pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, &label, env.font.clone(), theme.text);
     let cr = painter.text(egui::pos2(lr.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, count.to_string(), env.small.clone(), theme.text_dim);
     painter.hline(cr.right() + 10.0..=rect.right() - 8.0, rect.center().y, Stroke::new(1.0, theme.separator));
     if resp.clicked() {

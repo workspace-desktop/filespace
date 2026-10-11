@@ -4,7 +4,10 @@ use super::*;
 use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::icons;
 
-const PAD: f32 = 6.0;
+/// Margin around the grid.
+const PAD: f32 = 12.0;
+/// Gap between tiles.
+const GAP: f32 = 6.0;
 
 /// Convenience entry point (panel.rs uses `show_with` with the panel's own environment).
 #[allow(dead_code)]
@@ -22,10 +25,11 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let line_h = ui.fonts_mut(|f| f.row_height(&name_font));
     let small_h = ui.fonts_mut(|f| f.row_height(&env.small));
     let avail_w = (ui.available_width() - 10.0).max(60.0);
-    let min_tile_w = (zoom + 28.0).max(if zoom < 40.0 { 76.0 } else { 92.0 });
+    // tile ≈ icon + 40 px (labels need room for ~2 lines of text), like Nautilus
+    let min_tile_w = (zoom + 40.0).max(if zoom < 40.0 { 84.0 } else { 104.0 });
     let cols = (((avail_w - 2.0 * PAD) / min_tile_w).floor() as usize).max(1);
-    let tile_w = ((avail_w - 2.0 * PAD) / cols as f32).floor();
-    let tile_h = (8.0 + zoom + 6.0 + 2.0 * line_h + small_h + 8.0).round();
+    let tile_w = ((avail_w - 2.0 * PAD) / cols as f32).floor().min(min_tile_w * 1.6);
+    let tile_h = (10.0 + zoom + 8.0 + 2.0 * line_h + 2.0 + small_h + 10.0).round();
     let n = items.len();
     let n_rows = n.div_ceil(cols);
     let page_rows = ((ui.available_height() / tile_h).floor() as usize).max(1);
@@ -35,7 +39,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let rect_of = |k: usize| {
         let c = (k % cols) as f32;
         let r = (k / cols) as f32;
-        Rect::from_min_size(egui::pos2(PAD + c * tile_w + 2.0, PAD + r * tile_h + 2.0), vec2(tile_w - 4.0, tile_h - 4.0))
+        Rect::from_min_size(egui::pos2(PAD + c * tile_w + GAP / 2.0, PAD + r * tile_h + GAP / 2.0), vec2(tile_w - GAP, tile_h - GAP))
     };
     let thumbs = sh.cfg.show_thumbnails;
     let ppp = ui.ctx().pixels_per_point();
@@ -70,9 +74,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 drop: out.drop_ok,
                 alt: false,
             };
-            paint_item_bg(&painter, rect, look, env.focused, theme, 6.0);
+            paint_item_bg(&painter, rect, look, env.focused, theme, 10.0);
 
-            let icon_rect = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 6.0 + zoom / 2.0), vec2(zoom, zoom));
+            let icon_rect = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 7.0 + zoom / 2.0), vec2(zoom, zoom));
             let mut ip = painter.clone();
             if cut {
                 ip.multiply_opacity(0.45);
@@ -94,7 +98,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
             }
 
-            let name_rect = Rect::from_min_size(egui::pos2(rect.left() + 4.0, icon_rect.bottom() + 6.0), vec2(rect.width() - 8.0, 2.0 * line_h));
+            let name_rect = Rect::from_min_size(egui::pos2(rect.left() + 6.0, icon_rect.bottom() + 8.0), vec2(rect.width() - 12.0, 2.0 * line_h));
+            let mut name_h = line_h;
             if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                 let er = Rect::from_min_size(name_rect.min, vec2(name_rect.width(), line_h + 4.0));
                 rename_editor(ui, sh, tab, er, &name_font);
@@ -103,6 +108,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let accent = if selected { theme.selection_text } else { theme.accent };
                 let name = env.display_name(e);
                 let g = painter.layout_job(env.name_job(name, color, accent, &name_font, name_rect.width(), 2, Align::Center));
+                name_h = g.size().y.max(line_h);
                 // halign=Center lays out around x=0
                 painter.galley(egui::pos2(name_rect.center().x, name_rect.top()), g, color);
             }
@@ -111,7 +117,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let c = if selected { theme.selection_text.gamma_multiply(0.75) } else { theme.text_dim };
                 let c = if pending || cut { c.gamma_multiply(0.6) } else { c };
                 painter.text(
-                    egui::pos2(rect.center().x, name_rect.bottom() + 1.0),
+                    egui::pos2(rect.center().x, name_rect.top() + name_h + 2.0),
                     egui::Align2::CENTER_TOP,
                     size_text,
                     env.small.clone(),

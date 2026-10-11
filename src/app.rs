@@ -1610,26 +1610,42 @@ impl CockpitApp {
                 focused_panel: ws.focused,
             };
 
-            if sh.cfg.show_sidebar {
+            // window chrome (ui::chrome): the sidebar and a right-docked inspector get a header-bar
+            // segment on top; surfaces touching a window corner are rounded
+            use ui::chrome::{Side, corners_at, side_header};
+            let side = sh.cfg.show_sidebar;
+            let insp_right = sh.cfg.show_inspector && sh.cfg.inspector_dock == config::InspectorDock::Right;
+            let insp_bottom = sh.cfg.show_inspector && !insp_right;
+            if side {
                 let r = egui::Panel::left("sidebar")
                     .resizable(true)
                     .default_size(sh.cfg.sidebar_width)
-                    .frame(egui::Frame::new().fill(sh.theme.surface))
-                    .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws));
+                    .frame(egui::Frame::new().fill(sh.theme.surface).corner_radius(corners_at(&ctx, true, false, true, false)))
+                    .show(ui, |ui| {
+                        side_header(ui, &mut sh, Side::Sidebar);
+                        ui::sidebar::show(ui, &mut sh, ws)
+                    });
                 sizes.0 = Some(r.response.rect.width());
             }
             if sh.cfg.show_inspector {
-                let right = sh.cfg.inspector_dock == config::InspectorDock::Right;
+                let right = insp_right;
                 let panel = if right { egui::Panel::right("inspector-right") } else { egui::Panel::bottom("inspector-bottom") };
+                let radius = if right { corners_at(&ctx, false, true, false, true) } else { corners_at(&ctx, false, false, !side, true) };
                 let r = panel
                     .resizable(true)
                     .default_size(sh.cfg.inspector_size)
-                    .frame(egui::Frame::new().fill(sh.theme.bg))
-                    .show(ui, |ui| ui::inspector::show(ui, inspector, &mut sh, ws));
+                    .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
+                    .show(ui, |ui| {
+                        if right {
+                            side_header(ui, &mut sh, Side::Inspector);
+                        }
+                        ui::inspector::show(ui, inspector, &mut sh, ws)
+                    });
                 sizes.1 = Some(if right { r.response.rect.width() } else { r.response.rect.height() });
             }
+            let radius = corners_at(&ctx, !side, !insp_right, !side && !insp_bottom, !insp_right && !insp_bottom);
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(sh.theme.bg))
+                .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
 
             // popups
@@ -1685,6 +1701,7 @@ impl CockpitApp {
 
         ui::jobs::show(&ctx, &mut self.ops, &self.theme);
         self.draw_toasts(&ctx);
+        ui::chrome::window_frame(ui, &self.theme);
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -1824,6 +1841,10 @@ impl eframe::App for CockpitApp {
         if busy {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ui::chrome::clear_color()
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {

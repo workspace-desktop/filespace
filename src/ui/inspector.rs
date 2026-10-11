@@ -540,7 +540,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties {
-        let frame = egui::Frame::new().fill(sh.theme.surface).inner_margin(egui::Margin::symmetric(8, 6));
+        let frame = egui::Frame::new().fill(sh.theme.surface).inner_margin(egui::Margin::symmetric(8, 6))
+            // docked at the window's bottom-right corner (rounded with client-side decorations)
+            .corner_radius(crate::ui::chrome::corners_at(ui.ctx(), false, false, false, true));
         let body = |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
         match sh.cfg.inspector_dock {
             InspectorDock::Right => {

@@ -361,14 +361,14 @@ impl ViewEnv {
     }
 }
 
-/// Row height for Details/List/Tree, scaled by the density setting.
+/// Row height for Details/List/Tree (the theme already accounts for density and font size).
 pub fn row_height(sh: &Shared) -> f32 {
-    let f = match sh.cfg.density {
-        0 => 0.86,
-        2 => 1.18,
-        _ => 1.0,
-    };
-    (sh.theme.row_height * f).round().max(16.0)
+    sh.theme.row_height.round().max(16.0)
+}
+
+/// Icon size for a list-like row of height `row_h`.
+pub fn row_icon_size(row_h: f32) -> f32 {
+    (row_h * 0.62).round().clamp(16.0, 28.0)
 }
 
 // ============================================================================ items / rows
@@ -426,7 +426,7 @@ pub struct Look {
 
 pub fn paint_item_bg(painter: &egui::Painter, rect: Rect, look: Look, focused: bool, theme: &Theme, radius: f32) {
     if look.alt && !look.selected {
-        painter.rect_filled(rect, 0.0, theme.alt_row);
+        painter.rect_filled(rect, radius, theme.alt_row);
     }
     if look.selected {
         let c = if focused { theme.selection } else { theme.selection.gamma_multiply(0.7) };

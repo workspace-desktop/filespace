@@ -20,12 +20,15 @@ fn main() -> eframe::Result {
     });
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Cockpit")
-            .with_app_id("cockpit")
-            .with_inner_size([1200.0, 760.0])
-            .with_min_inner_size([480.0, 320.0])
-            .with_drag_and_drop(true),
+        // client-side decorations: the header bar draws the window controls (see ui::chrome)
+        viewport: ui::chrome::viewport(
+            egui::ViewportBuilder::default()
+                .with_title("Cockpit")
+                .with_app_id("cockpit")
+                .with_inner_size([1200.0, 760.0])
+                .with_min_inner_size([520.0, 360.0])
+                .with_drag_and_drop(true),
+        ),
         ..Default::default()
     };
     eframe::run_native(

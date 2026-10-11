@@ -2,6 +2,7 @@
 //! click, inactive-panel dimming, and tab drop zones (center = move into panel, edges = split).
 
 use crate::commands::Action;
+use crate::ui::panel::HeaderRole;
 use crate::ui::{Shared, TabDrag};
 use crate::workspace::{Axis, Panel, PanelId, SplitNode, Workspace};
 use egui::{CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2};
@@ -13,7 +14,7 @@ const GRAB_MARGIN: f32 = 2.0;
 /// Minimum panel extent along the split axis.
 pub const MIN_PANEL: f32 = 160.0;
 /// Height of the panel's tab strip; tab drops over it are handled by panel.rs.
-const TAB_STRIP_H: f32 = 30.0;
+const TAB_STRIP_H: f32 = crate::ui::panel::STRIP_H;
 /// Fraction of the panel used by each edge drop zone.
 const EDGE_FRAC: f32 = 0.25;
 
@@ -21,7 +22,8 @@ pub fn show(ui: &mut egui::Ui, ws: &mut Workspace, sh: &mut Shared) {
     let rect = ui.available_rect_before_wrap();
     let multi = ws.panels.len() > 1;
     let Workspace { root, panels, focused, .. } = ws;
-    let mut ctx = Ctx { panels, focused: *focused, multi, drop: None };
+    let insp_right = sh.cfg.show_inspector && sh.cfg.inspector_dock == crate::config::InspectorDock::Right;
+    let mut ctx = Ctx { panels, focused: *focused, multi, drop: None, area: rect, sidebar: sh.cfg.show_sidebar, insp_right };
     show_node(ui, root, rect, &mut ctx, sh);
     if let Some(drop) = ctx.drop {
         sh.act(drop);
@@ -34,6 +36,20 @@ struct Ctx<'a> {
     focused: PanelId,
     multi: bool,
     drop: Option<Action>,
+    /// The whole workspace rect: panels on its top edge form the window header.
+    area: Rect,
+    sidebar: bool,
+    insp_right: bool,
+}
+
+/// Which window-header duties the panel at `rect` has (only the top row of panels is part of
+/// the window header; the left-/right-most of those carry the window controls).
+fn header_role(rect: Rect, cx: &Ctx) -> HeaderRole {
+    let near = |a: f32, b: f32| (a - b).abs() < 1.0;
+    let window = near(rect.top(), cx.area.top());
+    let left = window && near(rect.left(), cx.area.left()) && !cx.sidebar;
+    let right = window && near(rect.right(), cx.area.right()) && !cx.insp_right;
+    HeaderRole { window, left_controls: left, right_controls: right, app_buttons: left }
 }
 
 fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
@@ -72,8 +88,10 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             painter.rect_filled(div, 0.0, t.surface);
             let line_color = if resp.dragged() || resp.hovered() { t.accent } else { t.separator };
             let w = if resp.dragged() || resp.hovered() { 2.0 } else { 1.0 };
+            // the window header reads as one bar: the line starts below it
+            let top = if (div.top() - cx.area.top()).abs() < 1.0 { div.top() + TAB_STRIP_H } else { div.top() };
             let (p0, p1) = match axis {
-                Axis::Horizontal => (pos2(div.center().x, div.top()), pos2(div.center().x, div.bottom())),
+                Axis::Horizontal => (pos2(div.center().x, top), pos2(div.center().x, div.bottom())),
                 Axis::Vertical => (pos2(div.left(), div.center().y), pos2(div.right(), div.center().y)),
             };
             painter.line_segment([p0, p1], Stroke::new(w, line_color));
@@ -83,7 +101,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
 
 fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
     let Some(idx) = cx.panels.iter().position(|p| p.id == id) else {
-        ui.painter().rect_filled(rect, 0.0, sh.theme.bg);
+        ui.painter().rect_filled(rect, crate::ui::chrome::corners(ui.ctx(), rect), sh.theme.bg);
         return;
     };
     let is_focused = id == cx.focused;
@@ -111,20 +129,21 @@ fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut 
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
     child.set_clip_rect(rect.intersect(ui.clip_rect()));
-    if cx.multi && !is_focused {
-        child.multiply_opacity(sh.cfg.inactive_panel_opacity.clamp(0.2, 1.0));
-    }
+    // inactive panels dim their content (panel.rs); header backgrounds stay opaque
+    let role = header_role(rect, cx);
     let panel = &mut cx.panels[idx];
     let tab_count = panel.tabs.len();
     // remembered so drops from other applications can land in the panel under the pointer
     ui.ctx().data_mut(|d| d.insert_temp(crate::ui::panel_rect_id(panel.id), rect));
-    crate::ui::panel::show(&mut child, panel, sh, is_focused);
+    crate::ui::panel::show(&mut child, panel, sh, is_focused, role);
 
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if cx.multi && is_focused {
         // 1 px accent line along the top + faint outline marks the active panel
-        painter.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, sh.theme.accent));
-        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, sh.theme.accent.gamma_multiply(0.35)), StrokeKind::Inside);
+        let radius = crate::ui::chrome::corners(ui.ctx(), rect);
+        let (x0, x1) = (rect.left() + radius.nw as f32, rect.right() - radius.ne as f32);
+        painter.line_segment([pos2(x0, rect.top()), pos2(x1, rect.top())], Stroke::new(1.0, sh.theme.accent));
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, sh.theme.accent.gamma_multiply(0.35)), StrokeKind::Inside);
     }
 
     tab_drop_zones(ui, id, rect, tab_count, cx, sh);
@@ -447,6 +466,98 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The top tab strip is the window header: dragging empty space starts a window move,
+    /// double-clicking toggles maximize, the window controls send their viewport commands, and
+    /// a bottom split's strip is not part of the header.
+    #[test]
+    fn header_bar_window_commands() {
+        use crate::config::{Config, UserData};
+        use crate::workspace::{Tab, Workspace};
+        use egui::{Event, PointerButton, RawInput, ViewportCommand, ViewportId};
+
+        let dir = std::env::temp_dir();
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = Config { show_sidebar: false, show_inspector: false, ..Config::default() };
+        let mut theme = crate::ui::theme::apply(&ctx, &cfg, &crate::desktop::DesktopSettings::default());
+        theme.window_buttons_left = vec![];
+        theme.window_buttons_right = vec!["minimize".into(), "maximize".into(), "close".into()];
+        let user = UserData::default();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let clipboard = crate::fs::clipboard::FileClipboard::default();
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 16);
+        let mut ws = Workspace::new(dir.clone(), Default::default());
+        let first = ws.focused;
+        ws.split(first, Tab::new(dir.clone(), Default::default()), Axis::Vertical, false);
+        let mut actions: Vec<Action> = Vec::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let mut t = 0.0;
+        let mut frame = |events: Vec<Event>, ws: &mut Workspace, actions: &mut Vec<Action>| -> Vec<ViewportCommand> {
+            t += 0.05;
+            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut popup = None;
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &user,
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &clipboard,
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions,
+                    open_popup: &mut popup,
+                    focused_panel: ws.focused,
+                };
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| show(ui, ws, &mut sh));
+            });
+            out.textures_delta.clear();
+            out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+        };
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        for _ in 0..3 {
+            frame(vec![], &mut ws, &mut actions);
+        }
+        if !crate::ui::chrome::csd() {
+            return; // COCKPIT_SYSTEM_DECORATIONS set: no custom header behaviour
+        }
+
+        // drag on empty header space (left of the centered title) → StartDrag
+        let p = pos2(200.0, 20.0); // right of the sidebar toggle + main menu
+        let mut cmds = Vec::new();
+        for ev in [vec![Event::PointerMoved(p)], vec![press(p, true)], vec![Event::PointerMoved(p + egui::vec2(30.0, 4.0))], vec![Event::PointerMoved(p + egui::vec2(60.0, 8.0))], vec![press(p + egui::vec2(60.0, 8.0), false)]] {
+            cmds.extend(frame(ev, &mut ws, &mut actions));
+        }
+        assert!(cmds.contains(&ViewportCommand::StartDrag), "header drag should move the window: {cmds:?}");
+
+        // double-click → maximize
+        let mut cmds = Vec::new();
+        for ev in [vec![Event::PointerMoved(p)], vec![press(p, true)], vec![press(p, false)], vec![press(p, true)], vec![press(p, false)]] {
+            cmds.extend(frame(ev, &mut ws, &mut actions));
+        }
+        assert!(cmds.contains(&ViewportCommand::Maximized(true)), "double-click should maximize: {cmds:?}");
+
+        // close button: the right-most control of the top panel
+        let close = pos2(1000.0 - 8.0 - 15.0, crate::ui::chrome::HEADER_H / 2.0);
+        let mut cmds = Vec::new();
+        for ev in [vec![Event::PointerMoved(close)], vec![press(close, true)], vec![press(close, false)]] {
+            cmds.extend(frame(ev, &mut ws, &mut actions));
+        }
+        assert!(cmds.contains(&ViewportCommand::Close), "close button: {cmds:?}");
+
+        // the bottom panel's strip is not a window header: dragging there does not move the window
+        let SplitNode::Split { a, .. } = ws.root.clone() else { panic!("expected a split") };
+        let top_rect = ctx.data(|d| d.get_temp::<Rect>(crate::ui::panel_rect_id(first_leaf(&a)))).unwrap();
+        let q = pos2(200.0, top_rect.bottom() + DIVIDER + 20.0);
+        let mut cmds = Vec::new();
+        for ev in [vec![Event::PointerMoved(q)], vec![press(q, true)], vec![Event::PointerMoved(q + egui::vec2(40.0, 0.0))], vec![press(q + egui::vec2(40.0, 0.0), false)]] {
+            cmds.extend(frame(ev, &mut ws, &mut actions));
+        }
+        assert!(!cmds.contains(&ViewportCommand::StartDrag), "bottom strip must not drag the window: {cmds:?}");
     }
 
     #[test]

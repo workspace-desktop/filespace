@@ -3,7 +3,7 @@
 use super::*;
 use crate::ui::icons;
 
-const PAD: f32 = 4.0;
+const PAD: f32 = 8.0;
 
 /// Convenience entry point (panel.rs uses `show_with` with the panel's own environment).
 #[allow(dead_code)]
@@ -17,8 +17,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let (items, _) = build_rows(tab, &entries, false);
     let theme = sh.theme;
     let row_h = env.row_h;
-    let icon = (row_h * 0.72).round().clamp(14.0, 20.0);
-    let col_w = (230.0 * (tab.prefs.zoom / 64.0).clamp(0.8, 1.6)).round();
+    let icon = row_icon_size(row_h);
+    let col_w = (260.0 * (tab.prefs.zoom / 96.0).clamp(0.75, 1.6)).round();
     let avail_h = (ui.available_height() - 12.0).max(row_h);
     let rows_per_col = (((avail_h - 2.0 * PAD) / row_h).floor() as usize).max(1);
     let n = items.len();
@@ -29,7 +29,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let rect_of = |k: usize| {
         let c = (k / rows_per_col) as f32;
         let r = (k % rows_per_col) as f32;
-        Rect::from_min_size(egui::pos2(PAD + c * col_w, PAD + r * row_h), vec2(col_w - 6.0, row_h))
+        Rect::from_min_size(egui::pos2(PAD + c * col_w, PAD + r * row_h), vec2(col_w - 8.0, row_h))
     };
 
     ui.scope(|ui| {
@@ -55,9 +55,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let e = items[k];
                         let rect = rect_of(k).translate(origin.to_vec2());
                         let resp = ui.interact(rect, Id::new(("row", tab.id, &e.path)), Sense::click_and_drag());
-                        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 4.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
-                        let text_x = icon_rect.right() + 6.0;
-                        let text_w = (rect.right() - text_x - 4.0).max(8.0);
+                        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 8.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+                        let text_x = icon_rect.right() + 10.0;
+                        let text_w = (rect.right() - text_x - 8.0).max(8.0);
                         let cut = env.is_cut(&e.path);
                         let name = env.display_name(e);
                         let pre = painter.layout_job(env.name_job(name, theme.text, theme.accent, &env.font, text_w, 1, Align::LEFT));
@@ -74,7 +74,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             drop: out.drop_ok,
                             alt: false,
                         };
-                        paint_item_bg(&painter, rect, look, env.focused, theme, 3.0);
+                        paint_item_bg(&painter, rect, look, env.focused, theme, 6.0);
                         let mut ip = painter.clone();
                         if cut {
                             ip.multiply_opacity(0.45);
