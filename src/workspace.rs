@@ -163,10 +163,11 @@ impl Tab {
     }
 
     /// Paths of the visible selection (in display order), or the cursor item if nothing is
-    /// selected. Selected items hidden by the current filter are never targeted.
+    /// selected. Selected items hidden by the current filter are never targeted. In Tree view,
+    /// items inside expanded folders count as visible.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.selection.is_empty() {
-            let v: Vec<PathBuf> = self
+            let mut v: Vec<PathBuf> = self
                 .visible
                 .order
                 .iter()
@@ -174,21 +175,59 @@ impl Tab {
                 .filter(|p| self.selection.contains(*p))
                 .cloned()
                 .collect();
+            if self.tree_active() {
+                let mut extra: Vec<PathBuf> =
+                    self.selection.iter().filter(|p| !v.contains(p) && self.in_tree(p)).cloned().collect();
+                extra.sort();
+                v.extend(extra);
+            }
             if !v.is_empty() {
                 return v;
             }
         }
-        self.cursor.iter().filter(|c| self.listing.entries.iter().any(|e| &e.path == *c)).cloned().collect()
+        self.cursor.iter().filter(|c| self.entry(c).is_some()).cloned().collect()
     }
 
     /// Number of selected items currently hidden by filters.
     pub fn hidden_selection_count(&self) -> usize {
         let visible = self.visible.order.iter().filter(|&&i| self.selection.contains(&self.listing.entries[i].path)).count();
-        self.selection.len().saturating_sub(visible)
+        let in_tree = if self.tree_active() {
+            self.selection.iter().filter(|p| !self.listing.entries.iter().any(|e| &e.path == *p) && self.in_tree(p)).count()
+        } else {
+            0
+        };
+        self.selection.len().saturating_sub(visible + in_tree)
     }
 
+    fn tree_active(&self) -> bool {
+        self.prefs.mode == crate::model::ViewMode::Tree && !self.query.flatten
+    }
+
+    /// Is `p` a child shown inside an expanded Tree folder (all ancestors expanded)?
+    fn in_tree(&self, p: &Path) -> bool {
+        let Some(parent) = p.parent() else { return false };
+        if !self.tree_expanded.contains(parent) {
+            return false;
+        }
+        let mut cur = parent;
+        while cur != self.location {
+            if !self.tree_expanded.contains(cur) {
+                return false;
+            }
+            match cur.parent() {
+                Some(up) => cur = up,
+                None => return false,
+            }
+        }
+        self.tree_children.get(parent).is_some_and(|l| l.entries.iter().any(|e| e.path == p))
+    }
+
+    /// Entry for `path` from the listing, or from an expanded Tree folder.
     pub fn entry(&self, path: &Path) -> Option<&crate::model::Entry> {
-        self.listing.entries.iter().find(|e| e.path == path)
+        self.listing.entries.iter().find(|e| e.path == path).or_else(|| {
+            let parent = path.parent()?;
+            self.tree_children.get(parent)?.entries.iter().find(|e| e.path == path)
+        })
     }
 
     pub fn cursor_entry(&self) -> Option<&crate::model::Entry> {
