@@ -306,28 +306,54 @@ struct PropItem {
     group: String,
 }
 
+/// Result slot of a background loader.
+type Pending<T> = Arc<Mutex<Option<T>>>;
+
+/// Run `f` on a new background thread; its result appears in the returned slot and a repaint
+/// is requested. One thread per dialog open, so a hung NSS lookup or network mount only
+/// leaves that dialog showing placeholders; the UI thread never blocks.
+fn spawn_loader<T: Send + 'static>(ctx: &egui::Context, name: &str, f: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
+    let slot: Pending<T> = Arc::new(Mutex::new(None));
+    let (s2, ctx) = (slot.clone(), ctx.clone());
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let v = f();
+        *s2.lock() = Some(v);
+        ctx.request_repaint();
+    });
+    slot
+}
+
+/// Session for one Properties dialog, kept in egui temp memory under (dialog id, paths).
 struct PropsSession {
-    items: Vec<PropItem>,
+    /// `None` while the background loader is still running.
+    items: Option<Vec<PropItem>>,
+    pending: Pending<Vec<PropItem>>,
     chmod_error: Option<String>,
 }
 
-fn load_props(paths: &[PathBuf], sh: &Shared) -> PropsSession {
-    let items = paths
+impl PropsSession {
+    /// Move the loader's result in once it is ready.
+    fn poll(&mut self) {
+        if self.items.is_none() {
+            self.items = self.pending.lock().take();
+        }
+    }
+}
+
+/// Metadata, MIME type and owner/group names for each path. Runs on a background thread
+/// (stat, NSS lookups and content sniffing can all block).
+fn load_prop_items(paths: &[PathBuf]) -> Vec<PropItem> {
+    paths
         .iter()
         .map(|p| match Entry::from_path(p) {
-            Ok(e) => {
-                if e.is_dir() {
-                    sh.dirs.request_stats(p);
-                }
-                PropItem {
-                    path: p.clone(),
-                    mime: launch::mime_of(p),
-                    owner: user_name(e.uid),
-                    group: group_name(e.gid),
-                    entry: Some(e),
-                    error: None,
-                }
-            }
+            Ok(e) => PropItem {
+                path: p.clone(),
+                mime: launch::mime_of(p),
+                owner: user_name(e.uid),
+                group: group_name(e.gid),
+                entry: Some(e),
+                error: None,
+            },
             Err(err) => PropItem {
                 path: p.clone(),
                 entry: None,
@@ -337,9 +363,11 @@ fn load_props(paths: &[PathBuf], sh: &Shared) -> PropsSession {
                 group: String::new(),
             },
         })
-        .collect();
-    PropsSession { items, chmod_error: None }
+        .collect()
 }
+
+/// Placeholder shown while a value is loading.
+const LOADING: &str = "…";
 
 /// User name for a uid (falls back to the number).
 pub fn user_name(uid: u32) -> String {
@@ -387,32 +415,50 @@ pub fn fmt_time(t: Option<std::time::SystemTime>, fmt: &str) -> String {
 fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
     let theme = sh.theme.clone();
     let id = Id::new("cockpit_properties");
-    let sess = session(ctx, id, || load_props(paths, sh));
+    // keyed by the paths too, so a different selection never reuses another dialog's data
+    let owned = paths.to_vec();
+    let sess = session(ctx, id.with(paths), || PropsSession {
+        items: None,
+        pending: spawn_loader(ctx, "properties", move || load_prop_items(&owned)),
+        chmod_error: None,
+    });
     let mut s = sess.lock();
+    s.poll();
     if !palette::take_key(ctx, Key::Escape).is_empty() || !palette::take_key(ctx, Key::Enter).is_empty() {
         return false;
+    }
+    let loading = s.items.is_none();
+    // recursive folder stats come from DirService (its own workers)
+    for it in s.items.iter().flatten() {
+        if it.entry.as_ref().is_some_and(|e| e.is_dir()) {
+            sh.dirs.request_stats(&it.path);
+        }
     }
     let date_fmt = sh.cfg.date_format.clone();
     let mut close = false;
     let mut chmod: Option<(u32, bool)> = None;
     let (_, outside) = palette::dialog_shell(ctx, id, &theme, 460.0, |ui| {
-        let n = s.items.len();
-        let ok: Vec<&PropItem> = s.items.iter().filter(|i| i.entry.is_some()).collect();
+        let n = paths.len();
+        let items: &[PropItem] = s.items.as_deref().unwrap_or(&[]);
+        let ok: Vec<&PropItem> = items.iter().filter(|i| i.entry.is_some()).collect();
         // header
         ui.horizontal(|ui| {
             let (glyph, color) = match (n, ok.first().and_then(|i| i.entry.as_ref())) {
                 (1, Some(e)) => icons::icon_for(e, &theme),
+                (1, None) => (ph::FILE, theme.text_dim),
                 _ => (ph::FILES, theme.text_dim),
             };
             ui.label(RichText::new(glyph).size(32.0).color(color));
             ui.vertical(|ui| {
                 let name = if n == 1 {
-                    s.items[0].path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+                    paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
                 } else {
                     format!("{n} items")
                 };
                 ui.label(RichText::new(name).heading().color(theme.text));
-                let sub = if n == 1 {
+                let sub = if loading {
+                    LOADING.to_string()
+                } else if n == 1 {
                     ok.first()
                         .and_then(|i| i.entry.as_ref())
                         .map(|e| format!("{} · {}", icons::type_label(e), ok[0].mime))
@@ -425,7 +471,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             });
         });
         ui.separator();
-        for it in s.items.iter().filter(|i| i.error.is_some()) {
+        for it in items.iter().filter(|i| i.error.is_some()) {
             ui.colored_label(
                 theme.error,
                 format!("{} {}: {}", ph::WARNING_CIRCLE, it.path.display(), it.error.as_deref().unwrap_or("")),
@@ -436,7 +482,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 ui.label(RichText::new(k).color(theme.text_dim));
             };
             // location
-            let parents: Vec<&Path> = s.items.iter().filter_map(|i| i.path.parent()).collect();
+            let parents: Vec<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
             key(ui, "Location");
             if let Some(first) = parents.first().filter(|f| parents.iter().all(|p| p == *f)) {
                 ui.label(display_path(first));
@@ -466,14 +512,22 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 }
             }
             key(ui, "Size");
-            ui.label(format!(
-                "{} ({} bytes){}",
-                fmt_size(bytes),
-                group_digits(bytes),
-                if pending { " — calculating…" } else { "" }
-            ));
+            if loading {
+                ui.label(LOADING);
+            } else {
+                ui.label(format!(
+                    "{} ({} bytes){}",
+                    fmt_size(bytes),
+                    group_digits(bytes),
+                    if pending { " — calculating…" } else { "" }
+                ));
+            }
             ui.end_row();
-            if ok.iter().any(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())) || n > 1 {
+            if loading && n > 1 {
+                key(ui, "Contains");
+                ui.label(LOADING);
+                ui.end_row();
+            } else if ok.iter().any(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())) || n > 1 {
                 key(ui, "Contains");
                 ui.label(format!(
                     "{} files, {} folders{}",
@@ -483,7 +537,13 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 ));
                 ui.end_row();
             }
-            if n == 1 {
+            if n == 1 && loading {
+                for k in ["Modified", "Created", "Accessed", "Owner", "Group"] {
+                    key(ui, k);
+                    ui.label(LOADING);
+                    ui.end_row();
+                }
+            } else if n == 1 {
                 if let Some(e) = ok.first().and_then(|i| i.entry.as_ref()) {
                     if let Some(t) = &e.link_target {
                         key(ui, "Link target");
@@ -508,6 +568,13 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 }
             }
         });
+        if loading {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Permissions").strong().color(theme.text));
+                ui.add(egui::Spinner::new().size(12.0).color(theme.text_dim));
+            });
+        }
         if !ok.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new("Permissions").strong().color(theme.text));
@@ -549,7 +616,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
     if let Some((bit, on)) = chmod {
         use std::os::unix::fs::PermissionsExt;
         let mut errors = Vec::new();
-        for it in s.items.iter_mut() {
+        for it in s.items.iter_mut().flatten() {
             let Some(e) = it.entry.as_mut() else { continue };
             let new = if on { e.mode | bit } else { e.mode & !bit };
             match std::fs::set_permissions(&it.path, std::fs::Permissions::from_mode(new)) {
@@ -585,36 +652,61 @@ fn group_digits(n: u64) -> String {
 
 // ------------------------------------------------------------------ Open With
 
+type AppList = Arc<Vec<DesktopApp>>;
+
 struct OpenWithSession {
-    mime: String,
-    apps: Arc<Vec<DesktopApp>>,
-    all: Option<Arc<Vec<DesktopApp>>>,
+    /// (MIME type, matching apps) once the background loader is done.
+    apps: Option<(String, AppList)>,
+    apps_pending: Pending<(String, AppList)>,
+    all: Option<AppList>,
+    all_pending: Option<Pending<AppList>>,
     selected: usize,
     just_opened: bool,
     scroll: bool,
     fuzzy: Fuzzy,
 }
 
+impl OpenWithSession {
+    fn poll(&mut self) {
+        if self.apps.is_none() {
+            self.apps = self.apps_pending.lock().take();
+        }
+        if self.all.is_none()
+            && let Some(p) = &self.all_pending
+        {
+            self.all = p.lock().take();
+        }
+    }
+}
+
 fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: &mut bool, filter: &mut String) -> bool {
     let theme = sh.theme.clone();
     let id = Id::new("cockpit_open_with");
-    let sess = session(ctx, id, || {
-        let mime = paths.first().map(|p| launch::mime_of(p)).unwrap_or_default();
-        OpenWithSession {
-            apps: Arc::new(launch::apps_for_mime(&mime)),
-            mime,
-            all: None,
-            selected: 0,
-            just_opened: true,
-            scroll: true,
-            fuzzy: Fuzzy::default(),
-        }
+    // MIME sniffing and the desktop-entry database load happen off the UI thread
+    let first_path = paths.first().cloned();
+    let sess = session(ctx, id.with(paths), || OpenWithSession {
+        apps: None,
+        apps_pending: spawn_loader(ctx, "open-with", move || {
+            let mime = first_path.map(|p| launch::mime_of(&p)).unwrap_or_default();
+            let apps = Arc::new(launch::apps_for_mime(&mime));
+            (mime, apps)
+        }),
+        all: None,
+        all_pending: None,
+        selected: 0,
+        just_opened: true,
+        scroll: true,
+        fuzzy: Fuzzy::default(),
     });
     let mut s = sess.lock();
-    if *show_all && s.all.is_none() {
-        s.all = Some(Arc::new(launch::all_apps()));
+    if *show_all && s.all_pending.is_none() {
+        s.all_pending = Some(spawn_loader(ctx, "open-with-all", || Arc::new(launch::all_apps())));
     }
-    let source = if *show_all { s.all.clone().unwrap_or_default() } else { s.apps.clone() };
+    s.poll();
+    let loading = if *show_all { s.all.is_none() } else { s.apps.is_none() };
+    let mime = s.apps.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| LOADING.to_string());
+    let source: AppList =
+        if *show_all { s.all.clone().unwrap_or_default() } else { s.apps.as_ref().map(|(_, a)| a.clone()).unwrap_or_default() };
     let q = filter.trim().to_string();
     let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, a) in source.iter().enumerate() {
@@ -651,7 +743,7 @@ fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: 
         ui.horizontal(|ui| {
             ui.add_space(6.0);
             ui.label(RichText::new(format!("Open {what} with…")).strong().color(theme.text));
-            ui.label(RichText::new(&s.mime).small().color(theme.text_dim));
+            ui.label(RichText::new(&mime).small().color(theme.text_dim));
         });
         let r = palette::search_field(ui, &theme, id.with("q"), filter, "Filter applications…", first);
         palette::keep_focus(&r);
@@ -661,7 +753,9 @@ fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: 
         }
         palette::list_area(ui, "open_with_list", palette::max_list_height(ctx), |ui| {
             if rows.is_empty() {
-                let msg = if source.is_empty() && !*show_all {
+                let msg = if loading {
+                    "Loading applications…"
+                } else if source.is_empty() && !*show_all {
                     "No applications registered for this type — try \"Show all applications\""
                 } else {
                     "No matches"
@@ -1179,6 +1273,47 @@ mod tests {
             }],
         }];
         assert_eq!(flatten_templates(&t), vec![("Office › Sheet".to_string(), PathBuf::from("/t/Office/Sheet.ods"))]);
+    }
+
+    #[test]
+    fn background_loaders() {
+        let ctx = egui::Context::default();
+        let d = std::env::temp_dir().join(format!("cockpit-dlg-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+        let fifo = d.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let paths = vec![d.join("a.txt"), fifo.clone(), d.join("missing")];
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock();
+        let (g2, p2) = (gate.clone(), paths.clone());
+        let mut sess = PropsSession {
+            items: None,
+            pending: spawn_loader(&ctx, "test", move || {
+                let _g = g2.lock(); // simulates a slow NSS lookup / mount
+                load_prop_items(&p2)
+            }),
+            chmod_error: None,
+        };
+        // the caller is never blocked: nothing yet while the loader is stuck
+        sess.poll();
+        assert!(sess.items.is_none());
+        drop(held);
+        let t = std::time::Instant::now();
+        while sess.items.is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            sess.poll();
+        }
+        let items = sess.items.unwrap();
+        assert_eq!(items[0].mime, "text/plain");
+        assert!(!items[0].owner.is_empty());
+        assert_eq!(items[1].mime, "inode/fifo"); // FIFO: metadata only, never opened
+        assert!(items[2].entry.is_none() && items[2].error.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -2,9 +2,12 @@
 //! images (fit / 1:1, zoom + pan, checkerboard for alpha, overview), text (bounded read,
 //! line-ending aware, virtualized), folders (child listing), plus a properties table.
 //!
-//! All filesystem work (stat, owner lookup, MIME sniffing, reading text, listing folders)
-//! happens on short-lived background threads. Each request is keyed by (path, version);
-//! a newer key cancels the older request and its result is never looked at again.
+//! All filesystem work (stat, owner/group NSS lookups, MIME sniffing, reading text, listing
+//! folders) happens on one long-lived worker thread per Inspector, fed by a channel. Only the
+//! latest request matters: the worker drains its queue and keeps the newest, and every request
+//! carries a generation tag so stale requests are skipped and stale results dropped. Each
+//! request is keyed by (path, version); a newer key cancels the older one. Special files
+//! (FIFOs, sockets, devices) are never opened: they get metadata only.
 
 use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
@@ -17,7 +20,7 @@ use egui_phosphor::regular as ph;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +64,8 @@ pub struct InspectorRuntime {
     /// Path the current zoom/pan belong to; switching files resets to fit.
     view_path: Option<PathBuf>,
     load: Option<Load>,
+    /// The background worker (spawned on first use; exits when this runtime is dropped).
+    worker: Option<Worker>,
     /// Last decoded preview, shown while a different resolution is loading.
     last_image: Option<(PathBuf, egui::TextureHandle)>,
     checker: Option<egui::TextureHandle>,
@@ -135,23 +140,65 @@ impl LineEnding {
     }
 }
 
-fn start_load(ctx: &egui::Context, key: LoadKey, is_image: bool) -> Load {
+/// One inspection request for the worker.
+struct Request {
+    generation: u64,
+    path: PathBuf,
+    is_image: bool,
+    slot: Arc<Mutex<Option<Inspection>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+/// Handle to the Inspector's single long-lived worker thread.
+struct Worker {
+    tx: crossbeam_channel::Sender<Request>,
+    /// Generation of the newest request; anything older is stale.
+    latest: Arc<AtomicU64>,
+}
+
+impl Worker {
+    fn spawn(ctx: &egui::Context) -> Worker {
+        let (tx, rx) = crossbeam_channel::unbounded::<Request>();
+        let latest = Arc::new(AtomicU64::new(0));
+        let (l2, ctx) = (latest.clone(), ctx.clone());
+        let _ = std::thread::Builder::new().name("inspector".into()).spawn(move || worker_loop(rx, l2, ctx));
+        Worker { tx, latest }
+    }
+}
+
+/// Coalescing worker: waits for a request, debounces briefly, drains the queue keeping only the
+/// newest, inspects it, and publishes the result unless a newer request arrived meanwhile.
+/// Ends when the owning [`Worker`] (its sender) is dropped.
+fn worker_loop(rx: crossbeam_channel::Receiver<Request>, latest: Arc<AtomicU64>, ctx: egui::Context) {
+    while let Ok(mut req) = rx.recv() {
+        // tiny debounce: holding an arrow key sends many requests; only the last one is served
+        std::thread::sleep(Duration::from_millis(30));
+        while let Ok(newer) = rx.try_recv() {
+            req = newer;
+        }
+        let stale = |r: &Request| r.generation != latest.load(Ordering::Acquire) || r.cancel.load(Ordering::Relaxed);
+        if stale(&req) {
+            continue;
+        }
+        let result = inspect(&req.path, req.is_image, &req.cancel);
+        if stale(&req) {
+            continue;
+        }
+        *req.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        ctx.request_repaint();
+    }
+}
+
+fn start_load(rt: &mut InspectorRuntime, ctx: &egui::Context, key: LoadKey, is_image: bool) -> Load {
     let slot = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
-    let (s2, c2, ctx2, path) = (slot.clone(), cancel.clone(), ctx.clone(), key.path.clone());
-    let _ = std::thread::Builder::new().name("inspector".into()).spawn(move || {
-        // tiny debounce: holding an arrow key spawns many requests; most get canceled here
-        std::thread::sleep(Duration::from_millis(30));
-        if c2.load(Ordering::Relaxed) {
-            return;
-        }
-        let result = inspect(&path, is_image, &c2);
-        if c2.load(Ordering::Relaxed) {
-            return;
-        }
-        *s2.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        ctx2.request_repaint();
-    });
+    let worker = rt.worker.get_or_insert_with(|| Worker::spawn(ctx));
+    let generation = worker.latest.fetch_add(1, Ordering::AcqRel) + 1;
+    let req = Request { generation, path: key.path.clone(), is_image, slot: slot.clone(), cancel: cancel.clone() };
+    if worker.tx.send(req).is_err() {
+        // the worker died (panicked); start a fresh one next time
+        rt.worker = None;
+    }
     Load { key, slot, cancel }
 }
 
@@ -189,7 +236,8 @@ fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
 fn read_text_or_hex(path: &Path, size: u64) -> Content {
     use std::io::Read;
     let mut buf = Vec::with_capacity((size as usize).min(TEXT_READ_LIMIT));
-    let res = std::fs::File::open(path).and_then(|f| f.take(TEXT_READ_LIMIT as u64).read_to_end(&mut buf));
+    // regular files only (never blocks on a FIFO / device swapped in after the stat)
+    let res = crate::fs::launch::open_regular_file(path).and_then(|f| f.take(TEXT_READ_LIMIT as u64).read_to_end(&mut buf));
     if let Err(e) = res {
         return Content::Unsupported { reason: Some(format!("Could not read: {e}")) };
     }
@@ -467,10 +515,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         None if path == tab.location => Arc::as_ptr(&tab.listing.entries) as usize as u64,
         None => 0,
     };
-    let is_image = AssetCache::is_image(&path) && hint.as_ref().is_none_or(|e| !e.is_dir());
+    // only regular files are decoded (never a FIFO / device that happens to be named *.png)
+    let is_image = AssetCache::is_image(&path) && hint.as_ref().is_none_or(|e| e.kind == EntryKind::File);
     let key = LoadKey { path: path.clone(), version };
     if state.rt.load.as_ref().map(|l| &l.key) != Some(&key) {
-        state.rt.load = Some(start_load(&ctx, key, is_image));
+        let load = start_load(&mut state.rt, &ctx, key, is_image);
+        state.rt.load = Some(load);
     }
     if state.rt.view_path.as_ref() != Some(&path) {
         state.rt.view_path = Some(path.clone());
@@ -482,6 +532,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let guard = slot.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     let insp: Option<&Inspection> = guard.as_ref().and_then(|g| g.as_ref());
     let entry: Option<Entry> = insp.and_then(|i| i.entry.clone()).or(hint);
+    let is_image = is_image && insp.and_then(|i| i.entry.as_ref()).is_none_or(|e| e.kind == EntryKind::File);
     let showing_image = is_image || matches!(insp.map(|i| &i.content), Some(Content::Image));
 
     // ---- toolbar
@@ -1252,6 +1303,57 @@ mod tests {
         assert_eq!(group_digits(0), "0");
         assert_eq!(group_digits(1234), "1,234");
         assert_eq!(group_digits(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn special_files_get_metadata_only() {
+        let d = std::env::temp_dir().join(format!("cockpit-insp-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for name in ["pipe.txt", "pipe.png", "pipe"] {
+            let p = d.join(name);
+            let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            let t = std::time::Instant::now();
+            let i = inspect(&p, name.ends_with(".png"), &AtomicBool::new(false));
+            assert!(t.elapsed() < Duration::from_millis(500), "{name} blocked");
+            assert_eq!(i.entry.as_ref().map(|e| e.kind), Some(EntryKind::Special));
+            assert_eq!(i.mime, "inode/fifo");
+            assert!(matches!(i.content, Content::Unsupported { reason: Some(_) }), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn worker_coalesces_and_drops_stale() {
+        let d = std::env::temp_dir().join(format!("cockpit-insp-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..20 {
+            std::fs::write(d.join(format!("f{i}.txt")), format!("file {i}")).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut rt = InspectorRuntime::default();
+        let loads: Vec<Load> = (0..20)
+            .map(|i| start_load(&mut rt, &ctx, LoadKey { path: d.join(format!("f{i}.txt")), version: 0 }, false))
+            .collect();
+        let last = loads.last().unwrap().slot.clone();
+        let t = std::time::Instant::now();
+        while last.lock().unwrap().is_none() {
+            assert!(t.elapsed() < Duration::from_secs(5), "worker never answered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        match &last.lock().unwrap().as_ref().unwrap().content {
+            Content::Text(doc) => assert_eq!(doc.text, "file 19"),
+            _ => panic!("expected text"),
+        }
+        // all earlier requests were coalesced away (never inspected / published)
+        let served = loads.iter().filter(|l| l.slot.lock().unwrap().is_some()).count();
+        assert!(served < 5, "{served} requests served");
+        // one worker for all of them
+        assert!(rt.worker.is_some());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

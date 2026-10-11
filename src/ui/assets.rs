@@ -25,6 +25,12 @@ pub enum Asset {
 
 /// Files larger than this are never decoded.
 const MAX_FILE_BYTES: u64 = 200 * 1024 * 1024;
+/// Largest decode accepted: RGBA8 size of the image (256 MP) and the decoder's native buffer.
+const MAX_DECODE_BYTES: u64 = 1 << 30;
+/// Longest side accepted by the decoders (also enforced via `image::Limits`).
+const MAX_SIDE: u32 = 65_535;
+/// Aggregate memory that all workers together may reserve for decodes in flight.
+const INFLIGHT_BUDGET: u64 = 2 * MAX_DECODE_BYTES;
 /// Requests not repeated for this long are dropped by the workers.
 const STALE_AFTER: Duration = Duration::from_secs(2);
 const WORKERS: usize = 3;
@@ -61,6 +67,47 @@ struct Queue {
     cv: Condvar,
     shutdown: AtomicBool,
     start: Instant,
+    mem: MemBudget,
+}
+
+/// Shared budget for decode buffers in flight across all worker threads. A decode reserves its
+/// estimated peak before allocating and waits while others hold too much; a single decode is
+/// always admitted when nothing else is in flight (each one is capped by [`MAX_DECODE_BYTES`]).
+struct MemBudget {
+    used: Mutex<u64>,
+    cv: Condvar,
+    cap: u64,
+}
+
+struct MemGuard<'a> {
+    budget: &'a MemBudget,
+    bytes: u64,
+}
+
+impl MemBudget {
+    fn new(cap: u64) -> MemBudget {
+        MemBudget { used: Mutex::new(0), cv: Condvar::new(), cap }
+    }
+
+    /// Reserve `bytes`; `None` when `cancel` became true while waiting.
+    fn acquire(&self, bytes: u64, cancel: &AtomicBool) -> Option<MemGuard<'_>> {
+        let mut used = self.used.lock();
+        while *used > 0 && *used + bytes > self.cap {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.cv.wait_for(&mut used, Duration::from_millis(100));
+        }
+        *used += bytes;
+        Some(MemGuard { budget: self, bytes })
+    }
+}
+
+impl Drop for MemGuard<'_> {
+    fn drop(&mut self) {
+        *self.budget.used.lock() -= self.bytes;
+        self.budget.cv.notify_all();
+    }
 }
 
 impl Queue {
@@ -96,6 +143,7 @@ impl AssetCache {
             cv: Condvar::new(),
             shutdown: AtomicBool::new(false),
             start: Instant::now(),
+            mem: MemBudget::new(INFLIGHT_BUDGET),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         for i in 0..WORKERS {
@@ -328,7 +376,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         let msg = if now.saturating_sub(last) > STALE_AFTER.as_millis() as u64 {
             Done::Dropped { key: job.key, epoch: job.epoch }
         } else {
-            match decode(&job.key.path, job.key.bucket) {
+            match decode(&job.key.path, job.key.bucket, &q.mem, &q.shutdown) {
                 Ok((image, dims)) => Done::Decoded { key: job.key, epoch: job.epoch, image, dims },
                 Err(msg) => Done::Failed { key: job.key, epoch: job.epoch, msg },
             }
@@ -340,17 +388,68 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
     }
 }
 
+const TOO_LARGE: &str = "Image too large";
+
+fn decode_limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(MAX_SIDE);
+    l.max_image_height = Some(MAX_SIDE);
+    l.max_alloc = Some(MAX_DECODE_BYTES);
+    l
+}
+
+fn image_err(e: image::ImageError) -> String {
+    match e {
+        image::ImageError::Limits(_) => TOO_LARGE.into(),
+        // some decoders (BMP) enforce their own size limits as format errors
+        e => {
+            let s = e.to_string();
+            if s.to_ascii_lowercase().contains("too large") { TOO_LARGE.into() } else { s }
+        }
+    }
+}
+
+/// Peak memory to reserve for decoding a `w`×`h` image whose decoder buffer is `native`
+/// bytes, or `Err("Image too large")`. Checked from the header, before any pixel allocation.
+fn decode_cost(w: u32, h: u32, native: u64) -> Result<u64, String> {
+    let rgba = w as u64 * h as u64 * 4;
+    if w == 0 || h == 0 {
+        return Err("Empty image".into());
+    }
+    if w > MAX_SIDE || h > MAX_SIDE || rgba > MAX_DECODE_BYTES || native > MAX_DECODE_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    // decoder buffer + one full-size RGBA-sized copy (orientation / conversion)
+    Ok(native + rgba)
+}
+
 /// Decode `path`, apply EXIF orientation, downscale so the longest side is at most `bucket`.
-fn decode(path: &Path, bucket: u32) -> Result<(egui::ColorImage, [u32; 2]), String> {
+///
+/// Decompression-bomb safe: only regular files are opened (never FIFOs/devices); the header
+/// is read first and images whose RGBA size exceeds [`MAX_DECODE_BYTES`] (or any side exceeds
+/// [`MAX_SIDE`]) fail with "Image too large" before pixels are allocated; `image::Limits` are
+/// set on the decoder as well; and the estimated peak is reserved from the shared `mem` budget.
+/// JPEG: the image crate's zune-jpeg wrapper exposes no scaled (DCT) decode, so JPEGs are
+/// decoded at full size (within the limits above) and then resized.
+fn decode(path: &Path, bucket: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(egui::ColorImage, [u32; 2]), String> {
     use image::ImageDecoder;
-    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    let file = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES {
         return Err("File too large to preview".into());
     }
-    let reader = image::ImageReader::open(path).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
-    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
+    if let Ok(f) = image::ImageFormat::from_path(path) {
+        reader.set_format(f); // formats without magic bytes (TGA) rely on the extension
+    }
+    let mut reader = reader.with_guessed_format().map_err(|e| e.to_string())?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().map_err(image_err)?;
+    let (w, h) = decoder.dimensions();
+    let cost = decode_cost(w, h, decoder.total_bytes())?;
+    let Some(_reserved) = mem.acquire(cost, cancel) else { return Err("Cancelled".into()) };
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    let mut img = image::DynamicImage::from_decoder(decoder).map_err(image_err)?;
     img.apply_orientation(orientation);
     let dims = [img.width(), img.height()];
     if img.width().max(img.height()) > bucket {
@@ -372,6 +471,129 @@ mod tests {
         assert_eq!(AssetCache::bucket_for(256, 512), 256);
         assert_eq!(AssetCache::bucket_for(5000, 512), 512);
         assert_eq!(AssetCache::bucket_for(1500, 4096), 2048);
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+
+    fn png_bomb(w: u32, h: u32) -> Vec<u8> {
+        let mut v = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]); // 8-bit RGBA
+        v.extend(13u32.to_be_bytes());
+        v.extend(&ihdr);
+        v.extend(crc32(&ihdr).to_be_bytes());
+        let idat = b"IDAT\x78\x9c\x03\x00\x00\x00\x00\x01".to_vec();
+        v.extend(((idat.len() - 4) as u32).to_be_bytes());
+        v.extend(&idat);
+        v.extend(crc32(&idat).to_be_bytes());
+        v
+    }
+
+    fn bmp_bomb(w: i32, h: i32) -> Vec<u8> {
+        let mut v = b"BM".to_vec();
+        v.extend(70u32.to_le_bytes()); // file size
+        v.extend([0u8; 4]);
+        v.extend(54u32.to_le_bytes()); // pixel data offset
+        v.extend(40u32.to_le_bytes()); // BITMAPINFOHEADER
+        v.extend(w.to_le_bytes());
+        v.extend(h.to_le_bytes());
+        v.extend(1u16.to_le_bytes());
+        v.extend(32u16.to_le_bytes());
+        v.extend([0u8; 24]); // BI_RGB, sizes, resolution, palette counts
+        v.extend([0u8; 16]); // a few pixels
+        v
+    }
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cockpit-assets-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn decompression_bombs_fail_fast() {
+        let d = tmp_dir("bomb");
+        let mem = MemBudget::new(INFLIGHT_BUDGET);
+        let cancel = AtomicBool::new(false);
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("huge.png", png_bomb(100_000, 100_000)),
+            ("wide.png", png_bomb(60_000, 60_000)), // within MAX_SIDE but 14 GB of RGBA
+            ("huge.bmp", bmp_bomb(100_000, 100_000)),
+            ("wide.bmp", bmp_bomb(60_000, 60_000)),
+        ];
+        for (name, bytes) in cases {
+            let p = d.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            let t = Instant::now();
+            let r = decode(&p, 256, &mem, &cancel);
+            assert!(t.elapsed() < Duration::from_millis(500), "{name} took {:?}", t.elapsed());
+            match r {
+                Err(e) => assert_eq!(e, TOO_LARGE, "{name}"),
+                Ok(_) => panic!("{name} decoded"),
+            }
+            assert_eq!(*mem.used.lock(), 0);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn decodes_normal_images_and_skips_fifos() {
+        let d = tmp_dir("ok");
+        let p = d.join("small.png");
+        image::RgbaImage::from_pixel(300, 100, image::Rgba([10, 20, 30, 255])).save(&p).unwrap();
+        let mem = MemBudget::new(INFLIGHT_BUDGET);
+        let cancel = AtomicBool::new(false);
+        let (img, dims) = decode(&p, 128, &mem, &cancel).unwrap();
+        assert_eq!(dims, [300, 100]);
+        assert_eq!(img.size[0], 128);
+        assert_eq!(*mem.used.lock(), 0);
+        // a FIFO named like an image fails immediately instead of blocking a worker
+        let fifo = d.join("pipe.png");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t = Instant::now();
+        assert!(decode(&fifo, 128, &mem, &cancel).is_err());
+        assert!(t.elapsed() < Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn memory_budget_waits_and_cancels() {
+        let mem = Arc::new(MemBudget::new(100));
+        let cancel = AtomicBool::new(false);
+        let a = mem.acquire(80, &cancel).unwrap();
+        // a single oversized reservation is admitted when nothing else is in flight
+        assert_eq!(*mem.used.lock(), 80);
+        let m2 = mem.clone();
+        let h = std::thread::spawn(move || {
+            let c = AtomicBool::new(false);
+            let g = m2.acquire(50, &c).unwrap();
+            assert_eq!(g.bytes, 50);
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!h.is_finished(), "must wait for budget");
+        drop(a);
+        h.join().unwrap();
+        assert_eq!(*mem.used.lock(), 0);
+        let _big = mem.acquire(90, &cancel).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(mem.acquire(50, &cancel).is_none());
+        assert_eq!(decode_cost(100_000, 100_000, 0), Err(TOO_LARGE.into()));
+        assert_eq!(decode_cost(16_384, 16_384, 0), Ok(1 << 30));
+        assert!(decode_cost(16_385, 16_384, 0).is_err());
     }
 
     #[test]
