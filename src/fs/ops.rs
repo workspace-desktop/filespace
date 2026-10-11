@@ -1,17 +1,36 @@
 //! Operation service (design doc 6.8): copy, move, link, trash, delete, rename, create.
 //! Requests are planned (preflight) and executed on a worker thread with per-item results.
 //! State machine: Preparing → Running ⇄ AwaitingDecision → Completed / Partial / Failed / Canceled.
-//! Cancel stops pending work but never erases evidence of completed work. A cross-device move
-//! only deletes a source after its copy fully succeeded.
+//! Cancel stops pending work but never erases evidence of completed work.
 //!
 //! Jobs run strictly one at a time, in submission order, on a single worker thread. Progress
 //! is published into a shared `Vec<JobStatus>` (throttled to ~30 Hz) and the UI is woken with
 //! `request_repaint`. A name conflict parks the worker until `resolve` (or `cancel`) is called.
+//!
+//! Safety rules (each one guards against a way of losing data):
+//! - **Source identity.** `submit` records the `lstat` identity of every item the user acted
+//!   on. Before an item is mutated (moved, renamed, trashed, deleted, linked) the worker checks
+//!   it is still the same object, unmodified; otherwise the item is skipped ("changed since it
+//!   was selected").
+//! - **Never replace by accident.** Every rename that is not an explicit user-chosen overwrite
+//!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink on file systems
+//!   without it); every copied file/folder is created exclusively.
+//! - **Receipts.** Only paths this job verifiably created (exclusive create succeeded) are
+//!   recorded as created / undoable.
+//! - **Cross-device move = copy, sync, verified cleanup.** The copy is fsynced (files and the
+//!   directory entries) before anything is removed from the source, and only entries that were
+//!   copied and are still identical (dev, inode, mtime, size) are removed, bottom-up. Anything
+//!   that changed, appeared meanwhile, or whose permissions/timestamps could not be preserved
+//!   is kept and reported.
+//! - **Overwrite is undoable.** A replaced destination goes to the Trash (exact entry recorded)
+//!   so Undo can bring it back.
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::ffi::CString;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsString};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::fs::ops_ident::{self as ident, Ident, XEnd};
 use crate::fs::templates;
 
 pub type JobId = u64;
@@ -91,13 +111,23 @@ pub struct JobStatus {
     pub done_items: u64,
     /// Item currently being processed.
     pub current: String,
-    /// Per-item failures (path, message).
+    /// Per-item failures and warnings (path, message).
     pub errors: Vec<(PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
 }
 
+/// The exact trash entry an item went to (recorded at trash time), so undo restores that
+/// entry and not merely the newest one with the same original path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashRef {
+    /// Where the item lived (canonical parent + name, the way the trash stores it).
+    pub original: PathBuf,
+    /// Trash-specific entry id (on Linux: the path of its `.trashinfo` file).
+    pub id: OsString,
+}
+
 /// Record that allows reversing a finished operation (design doc: app-level undo is optional;
-/// we support rename, move, link/create, and trash-restore where possible).
+/// we support rename, move, link/create, trash-restore and overwrite where possible).
 #[derive(Clone, Debug, PartialEq)]
 pub enum UndoRecord {
     /// (current path, original path) pairs to rename back.
@@ -106,8 +136,12 @@ pub enum UndoRecord {
     Moves(Vec<(PathBuf, PathBuf)>),
     /// Paths created by the op; undo trashes them.
     Created(Vec<PathBuf>),
-    /// Original paths that were trashed; undo restores them from the trash.
-    Trashed(Vec<PathBuf>),
+    /// Exact trash entries created by the op (trash jobs); undo restores exactly these,
+    /// never merely the newest entry with the same original path.
+    TrashEntries(Vec<TrashRef>),
+    /// A copy/move that overwrote existing items (whose old versions went to the Trash).
+    /// Undo moves `moves` back and trashes `created` first, then restores `replaced`.
+    Replaced { moves: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, replaced: Vec<TrashRef> },
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +162,7 @@ const AUTO_EXPIRE: Duration = Duration::from_secs(6);
 /// Minimum interval between progress publications (~30 Hz).
 const FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const COPY_BUF: usize = 1 << 20;
+const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
 
 /// Internal work items (requests plus undo-only tasks).
 #[derive(Clone, Debug)]
@@ -135,8 +170,32 @@ enum Task {
     Req(OpRequest),
     /// Move (current → original) back.
     MoveBack(Vec<(PathBuf, PathBuf)>),
-    /// Restore these original paths from the trash.
-    Restore(Vec<PathBuf>),
+    /// Restore exactly these trash entries.
+    RestoreExact(Vec<TrashRef>),
+    /// Undo of an overwriting copy/move (see `UndoRecord::Replaced`).
+    UndoReplaced { moves: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, replaced: Vec<TrashRef> },
+}
+
+/// `lstat` identity of each item the task will act on, taken when the user acted.
+/// `None` = the item did not exist (or could not be examined) at that moment.
+type Selection = HashMap<PathBuf, Option<Ident>>;
+
+fn capture_selection(task: &Task) -> Selection {
+    let paths: Vec<&PathBuf> = match task {
+        Task::Req(r) => match r {
+            OpRequest::Copy { sources, .. }
+            | OpRequest::Move { sources, .. }
+            | OpRequest::Link { sources, .. }
+            | OpRequest::Duplicate { sources } => sources.iter().collect(),
+            OpRequest::Trash { paths } | OpRequest::Delete { paths } => paths.iter().collect(),
+            OpRequest::Rename { items } => items.iter().map(|(p, _)| p).collect(),
+            OpRequest::CreateDir { .. } | OpRequest::CreateFile { .. } | OpRequest::FromTemplate { .. } => Vec::new(),
+        },
+        Task::MoveBack(pairs) => pairs.iter().map(|(cur, _)| cur).collect(),
+        Task::UndoReplaced { moves, created, .. } => moves.iter().map(|(cur, _)| cur).chain(created.iter()).collect(),
+        Task::RestoreExact(_) => Vec::new(),
+    };
+    paths.into_iter().map(|p| (p.clone(), Ident::lstat(p).ok())).collect()
 }
 
 struct Job {
@@ -144,6 +203,7 @@ struct Job {
     task: Task,
     /// Produce an undo record (false for undo jobs themselves).
     record_undo: bool,
+    selected: Selection,
     cancel: Arc<AtomicBool>,
     decisions: Receiver<(ConflictChoice, bool)>,
 }
@@ -204,6 +264,8 @@ impl OpService {
     fn enqueue(&mut self, task: Task, record_undo: bool, title: String) -> JobId {
         let id = self.next_id;
         self.next_id += 1;
+        // identities are captured now, while the user's view of the items is current
+        let selected = capture_selection(&task);
         let cancel = Arc::new(AtomicBool::new(false));
         let (dtx, drx) = unbounded();
         let status = JobStatus {
@@ -220,13 +282,14 @@ impl OpService {
         };
         self.shared.lock().push(Slot { status, cancel: cancel.clone(), decide: dtx, finished_at: None });
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { id, task, record_undo, cancel, decisions: drx });
+            let _ = tx.send(Job { id, task, record_undo, selected, cancel, decisions: drx });
         }
         id
     }
 
     /// Queue an operation; returns immediately. Jobs run one at a time in submission order
-    /// (so a rename then a move stay ordered), with progress in `jobs()`.
+    /// (so a rename then a move stay ordered), with progress in `jobs()`. The identity of
+    /// every source is recorded now; items that change before the job reaches them are skipped.
     pub fn submit(&mut self, req: OpRequest) -> JobId {
         let task = Task::Req(req);
         let title = title_for(&task, false);
@@ -251,7 +314,8 @@ impl OpService {
             }
             UndoRecord::Moves(pairs) => Task::MoveBack(pairs),
             UndoRecord::Created(paths) => Task::Req(OpRequest::Trash { paths }),
-            UndoRecord::Trashed(paths) => Task::Restore(paths),
+            UndoRecord::TrashEntries(refs) => Task::RestoreExact(refs),
+            UndoRecord::Replaced { moves, created, replaced } => Task::UndoReplaced { moves, created, replaced },
         };
         let title = title_for(&task, true);
         self.enqueue(task, false, title)
@@ -348,9 +412,74 @@ fn title_for(task: &Task, undo: bool) -> String {
             let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
             format!("Moving {} back", what(&p))
         }
-        Task::Restore(paths) => format!("Restoring {} from Trash", what(paths)),
+        Task::RestoreExact(refs) => {
+            let p: Vec<PathBuf> = refs.iter().map(|r| r.original.clone()).collect();
+            format!("Restoring {} from Trash", what(&p))
+        }
+        Task::UndoReplaced { replaced, .. } => {
+            let p: Vec<PathBuf> = replaced.iter().map(|r| r.original.clone()).collect();
+            format!("Restoring replaced {}", what(&p))
+        }
     };
     if undo { format!("Undo: {t}") } else { t }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trash access. Tests use an in-process fake so they never touch the user's real trash.
+
+#[cfg(not(test))]
+mod trash_bk {
+    use super::trash_msg;
+    use std::path::Path;
+    use trash::TrashItem;
+
+    pub fn delete(p: &Path) -> Result<(), String> {
+        trash::delete(p).map_err(|e| trash_msg(&e))
+    }
+
+    pub fn list() -> Result<Vec<TrashItem>, String> {
+        trash::os_limited::list().map_err(|e| trash_msg(&e))
+    }
+
+    /// Restore exactly this entry. The crate reserves the original name with an exclusive
+    /// create before moving the item back, so an existing item is never replaced.
+    pub fn restore(item: &TrashItem) -> Result<(), String> {
+        trash::os_limited::restore_all([item.clone()]).map_err(|e| trash_msg(&e))
+    }
+}
+
+#[cfg(test)]
+use tests::fake_trash as trash_bk;
+
+/// The path an item is recorded under in the trash (canonical parent + name).
+fn trash_path_of(p: &Path) -> PathBuf {
+    match (p.parent(), p.file_name()) {
+        (Some(par), Some(n)) => fs::canonicalize(if par.as_os_str().is_empty() { Path::new(".") } else { par })
+            .map(|c| c.join(n))
+            .unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    }
+}
+
+fn trash_ids(items: &[trash::TrashItem]) -> HashSet<OsString> {
+    items.iter().map(|it| it.id.clone()).collect()
+}
+
+/// For each of `originals`, the id of the single trash entry that is new since `before` (by
+/// entry id) and was trashed from exactly that path. `None` when there is no such entry or
+/// more than one (e.g. another program trashed an item of the same name concurrently): then
+/// we cannot know which one is ours, and guessing could restore someone else's item.
+fn match_new_entries(before: &HashSet<OsString>, after: &[trash::TrashItem], originals: &[PathBuf]) -> Vec<Option<OsString>> {
+    originals
+        .iter()
+        .map(|orig| {
+            let mut found = after.iter().filter(|it| !before.contains(&it.id) && it.original_path() == *orig);
+            match (found.next(), found.next()) {
+                (Some(it), None) => Some(it.id.clone()),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -368,6 +497,47 @@ impl Placed {
     }
 }
 
+/// One entry a copy created, with the identity of the source object it was copied from
+/// (taken when it was read). Recorded parents first, so reverse order is bottom-up.
+struct Copied {
+    /// Path relative to the copy root ("" = the root itself).
+    rel: PathBuf,
+    src: Ident,
+    /// Metadata (permissions/timestamps) could not be preserved: a move must keep the source.
+    keep: bool,
+}
+
+#[derive(Default)]
+struct Manifest {
+    entries: Vec<Copied>,
+}
+
+struct CopyOut {
+    /// Everything under the source was copied.
+    complete: bool,
+    /// This job created the destination root (exclusive create succeeded). Only then may it
+    /// be reported as created, recorded for undo, or cleaned up.
+    created_root: bool,
+    man: Manifest,
+}
+
+/// Result of putting a staged item in place of an existing destination.
+#[derive(PartialEq)]
+enum Swap {
+    /// The destination had disappeared meanwhile; nothing was replaced.
+    Fresh,
+    /// The old destination is in the Trash and recorded for undo.
+    Recoverable,
+    /// The old destination could not be preserved (reported).
+    Lost,
+}
+
+/// `root` joined with `rel`, where an empty `rel` means `root` itself (`join("")` would add a
+/// trailing slash, which makes `lstat` of a file fail with ENOTDIR).
+fn at(root: &Path, rel: &Path) -> PathBuf {
+    if rel.as_os_str().is_empty() { root.to_path_buf() } else { root.join(rel) }
+}
+
 struct Runner<'a> {
     shared: &'a Shared,
     ctx: &'a egui::Context,
@@ -376,40 +546,54 @@ struct Runner<'a> {
     st: JobStatus,
     last_flush: Instant,
     apply_all: Option<ConflictChoice>,
+    record_undo: bool,
+    selected: Selection,
     touched: Vec<PathBuf>,
     created: Vec<PathBuf>,
     undo_created: Vec<PathBuf>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
-    trashed: Vec<PathBuf>,
+    /// Old destinations that an overwrite moved to the trash.
+    undo_replaced: Vec<TrashRef>,
+    trashed: Vec<TrashRef>,
     /// Anything at all was changed on disk (for Failed vs Partial).
     progressed: bool,
     /// Sources whose bytes are already part of `total_bytes`.
     counted: Vec<PathBuf>,
+    /// fsync every copied file (copies that are the first half of a cross-device move).
+    durable: bool,
     buf: Vec<u8>,
 }
 
 impl<'a> Runner<'a> {
-    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>) {
-        let Some(st) = shared.lock().iter().find(|s| s.status.id == job.id).map(|s| s.status.clone()) else { return };
-        let mut r = Runner {
+    fn new(job: &Job, shared: &'a Shared, ctx: &'a egui::Context, st: JobStatus) -> Runner<'a> {
+        Runner {
             shared,
             ctx,
             cancel: job.cancel.clone(),
-            decisions: job.decisions,
+            decisions: job.decisions.clone(),
             st,
             last_flush: Instant::now(),
             apply_all: None,
+            record_undo: job.record_undo,
+            selected: job.selected.clone(),
             touched: Vec::new(),
             created: Vec::new(),
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
             undo_renames: Vec::new(),
+            undo_replaced: Vec::new(),
             trashed: Vec::new(),
             progressed: false,
             counted: Vec::new(),
+            durable: false,
             buf: Vec::new(),
-        };
+        }
+    }
+
+    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>) {
+        let Some(st) = shared.lock().iter().find(|s| s.status.id == job.id).map(|s| s.status.clone()) else { return };
+        let mut r = Runner::new(&job, shared, ctx, st);
         let fatal = if r.canceled() { None } else { r.execute(&job.task) };
         let state = r.final_state(fatal);
         let undo = if job.record_undo { r.undo_record(&job.task) } else { None };
@@ -492,6 +676,31 @@ impl<'a> Runner<'a> {
         self.flush(false);
     }
 
+    /// Is `p` still the object the user selected? Only paths captured at submit time are
+    /// checked. `strict` additionally requires unchanged content (mtime + size) for
+    /// non-directories; it is used before mutating the item. Reports and returns false on
+    /// mismatch. A selected item that has since vanished passes: the operation itself then
+    /// reports "No such file or folder".
+    fn verify(&mut self, p: &Path, strict: bool) -> bool {
+        let Some(expected) = self.selected.get(p).copied() else { return true };
+        let now = fs::symlink_metadata(p).ok();
+        let ok = match (expected, &now) {
+            (Some(e), Some(m)) => {
+                if strict {
+                    e.unchanged(m)
+                } else {
+                    e.same_object(m)
+                }
+            }
+            (None, Some(_)) => false, // appeared after the user acted
+            (_, None) => true,
+        };
+        if !ok {
+            self.err(p, CHANGED_MSG);
+        }
+        ok
+    }
+
     fn final_state(&self, fatal: Option<String>) -> JobState {
         if let Some(msg) = fatal {
             return JobState::Failed(msg);
@@ -510,21 +719,42 @@ impl<'a> Runner<'a> {
     }
 
     fn undo_record(&self, task: &Task) -> Option<UndoRecord> {
+        let replaced = || UndoRecord::Replaced {
+            moves: self.undo_moves.clone(),
+            created: self.undo_created.clone(),
+            replaced: self.undo_replaced.clone(),
+        };
         let rec = match task {
             Task::Req(OpRequest::Copy { .. })
             | Task::Req(OpRequest::Link { .. })
             | Task::Req(OpRequest::Duplicate { .. })
             | Task::Req(OpRequest::CreateDir { .. })
             | Task::Req(OpRequest::CreateFile { .. })
-            | Task::Req(OpRequest::FromTemplate { .. }) => UndoRecord::Created(self.undo_created.clone()),
-            Task::Req(OpRequest::Move { .. }) | Task::MoveBack(_) => UndoRecord::Moves(self.undo_moves.clone()),
+            | Task::Req(OpRequest::FromTemplate { .. }) => {
+                if self.undo_replaced.is_empty() {
+                    UndoRecord::Created(self.undo_created.clone())
+                } else {
+                    replaced()
+                }
+            }
+            Task::Req(OpRequest::Move { .. }) | Task::MoveBack(_) => {
+                if self.undo_replaced.is_empty() {
+                    UndoRecord::Moves(self.undo_moves.clone())
+                } else {
+                    replaced()
+                }
+            }
             Task::Req(OpRequest::Rename { .. }) => UndoRecord::Renames(self.undo_renames.clone()),
-            Task::Req(OpRequest::Trash { .. }) => UndoRecord::Trashed(self.trashed.clone()),
-            Task::Req(OpRequest::Delete { .. }) | Task::Restore(_) => return None,
+            Task::Req(OpRequest::Trash { .. }) => UndoRecord::TrashEntries(self.trashed.clone()),
+            Task::Req(OpRequest::Delete { .. }) | Task::RestoreExact(_) | Task::UndoReplaced { .. } => {
+                return None;
+            }
         };
         let empty = match &rec {
             UndoRecord::Renames(v) | UndoRecord::Moves(v) => v.is_empty(),
-            UndoRecord::Created(v) | UndoRecord::Trashed(v) => v.is_empty(),
+            UndoRecord::Created(v) => v.is_empty(),
+            UndoRecord::TrashEntries(v) => v.is_empty(),
+            UndoRecord::Replaced { moves, created, replaced } => moves.is_empty() && created.is_empty() && replaced.is_empty(),
         };
         (!empty).then_some(rec)
     }
@@ -572,8 +802,20 @@ impl<'a> Runner<'a> {
                 self.move_back(&pairs);
                 None
             }
-            Task::Restore(paths) => {
-                self.restore(&paths);
+            Task::RestoreExact(refs) => {
+                self.restore_exact(&refs);
+                None
+            }
+            Task::UndoReplaced { moves, created, replaced } => {
+                // vacate the destinations first, then bring the replaced items back
+                self.move_back(&moves);
+                if !created.is_empty() && !self.canceled() {
+                    self.trash_all(&created);
+                }
+                if !self.canceled() {
+                    let rev: Vec<TrashRef> = replaced.into_iter().rev().collect();
+                    self.restore_exact(&rev);
+                }
                 None
             }
         }
@@ -623,20 +865,20 @@ impl<'a> Runner<'a> {
     // ----- copy / move -------------------------------------------------------------------
 
     fn transfer_all(&mut self, sources: &[PathBuf], dest_dir: &Path, mv: bool) -> Option<String> {
-        match fs::metadata(dest_dir) {
-            Ok(m) if m.is_dir() => {}
+        let dest_meta = match fs::metadata(dest_dir) {
+            Ok(m) if m.is_dir() => m,
             Ok(_) => return Some(format!("“{}” is not a folder", display_name(dest_dir))),
             Err(_) => return Some(format!("Destination folder “{}” does not exist", dest_dir.display())),
-        }
+        };
+        let dest_id = (dest_meta.dev(), dest_meta.ino());
         self.touch(Some(dest_dir));
-        self.st.total_items = sources.len() as u64;
+        self.st.total_items += sources.len() as u64;
         // preflight: totals (only bytes that will actually be copied)
-        let dest_dev = fs::metadata(dest_dir).map(|m| m.dev()).ok();
         for s in sources {
             if self.canceled() {
                 return None;
             }
-            let same_dev = fs::symlink_metadata(s).ok().map(|m| m.dev()) == dest_dev;
+            let same_dev = fs::symlink_metadata(s).ok().map(|m| m.dev()) == Some(dest_meta.dev());
             if !mv || !same_dev {
                 let n = self.tree_size(s);
                 self.st.total_bytes += n;
@@ -645,7 +887,6 @@ impl<'a> Runner<'a> {
             }
         }
         self.set_state(JobState::Running);
-        let dest_norm = normalize(dest_dir);
         for src in sources {
             if self.canceled() {
                 break;
@@ -665,12 +906,32 @@ impl<'a> Runner<'a> {
                 self.item_done();
                 continue;
             };
-            if lmeta.is_dir() && is_within(dest_dir, src) {
-                self.err(src, format!("Cannot {} a folder into itself", if mv { "move" } else { "copy" }));
+            // a move mutates the source: it must be exactly what was selected; a copy only
+            // needs to be the same object
+            if !self.verify(src, mv) {
                 self.item_done();
                 continue;
             }
-            let same_parent = src.parent().map(normalize).as_ref() == Some(&dest_norm);
+            if lmeta.is_dir() {
+                match ident::dir_is_ancestor_of((lmeta.dev(), lmeta.ino()), dest_dir) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        self.err(src, format!("Cannot {} a folder into itself", if mv { "move" } else { "copy" }));
+                        self.item_done();
+                        continue;
+                    }
+                    Err(e) => {
+                        self.err(src, format!("Could not check the destination folder: {}", io_msg(&e)));
+                        self.item_done();
+                        continue;
+                    }
+                }
+            }
+            let parent = match src.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let same_parent = fs::metadata(parent).is_ok_and(|m| (m.dev(), m.ino()) == dest_id);
             if same_parent {
                 if mv {
                     // moving into the folder it already lives in: nothing to do
@@ -678,8 +939,8 @@ impl<'a> Runner<'a> {
                     continue;
                 }
                 let dst = copy_name(dest_dir, &name.to_string_lossy(), lmeta.is_dir());
-                let complete = self.copy_tree(src, &dst);
-                self.note_copied(&dst, complete);
+                let out = self.copy_tree(src, &dst, false);
+                self.note_copied(&dst, &out);
                 self.item_done();
                 continue;
             }
@@ -692,8 +953,9 @@ impl<'a> Runner<'a> {
         None
     }
 
-    fn note_copied(&mut self, dst: &Path, _complete: bool) {
-        if exists_nofollow(dst) {
+    /// Record a plain copy to a fresh path. Only a destination this job created counts.
+    fn note_copied(&mut self, dst: &Path, out: &CopyOut) {
+        if out.created_root {
             self.progressed = true;
             self.created.push(dst.to_path_buf());
             self.undo_created.push(dst.to_path_buf());
@@ -742,61 +1004,68 @@ impl<'a> Runner<'a> {
             }
             ConflictChoice::Merge => self.merge(src, dst, mv),
             ConflictChoice::Overwrite => {
-                if is_within(src, dst) {
-                    self.err(src, "Cannot replace a folder that contains the item itself");
-                    return Placed::failed();
+                // replacing a folder that contains the source would destroy the source too
+                if dmeta.is_dir() {
+                    let src_parent = src.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                    match ident::dir_is_ancestor_of((dmeta.dev(), dmeta.ino()), src_parent) {
+                        Ok(false) => {}
+                        Ok(true) => {
+                            self.err(src, "Cannot replace a folder that contains the item itself");
+                            return Placed::failed();
+                        }
+                        Err(e) => {
+                            self.err(src, format!("Could not check the folder to be replaced: {}", io_msg(&e)));
+                            return Placed::failed();
+                        }
+                    }
                 }
-                self.replace(src, dst, mv, &smeta, &dmeta)
+                self.replace(src, dst, mv, &dmeta)
             }
         }
     }
 
     /// Place `src` at the free path `dst`.
     fn place_new(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
-        if mv {
-            match rename_noreplace(src, dst) {
-                Ok(()) => {
-                    self.progressed = true;
-                    self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
-                    return Placed { complete: true, at: Some(dst.to_path_buf()) };
-                }
-                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    // appeared since we looked: go through conflict resolution again
-                    return self.transfer(src, dst, mv);
-                }
-                Err(e) => {
-                    self.io_err(src, &e);
-                    return Placed::failed();
-                }
-            }
-            // cross-device: copy, then delete the source only if the copy fully succeeded
-            self.count_uncounted(src);
-            let complete = self.copy_tree(src, dst);
-            if !complete {
-                // the source stays untouched; whatever was copied so far is kept as evidence
-                let at = exists_nofollow(dst).then(|| dst.to_path_buf());
-                self.progressed |= at.is_some();
-                return Placed { complete: false, at };
-            }
-            self.progressed = true;
-            if let Err(e) = remove_tree(src) {
-                self.err(src, format!("Copied, but the original could not be removed: {}", io_msg(&e)));
-                self.created.push(dst.to_path_buf());
-                return Placed { complete: false, at: Some(dst.to_path_buf()) };
-            }
-            self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
-            Placed { complete: true, at: Some(dst.to_path_buf()) }
-        } else {
-            let complete = self.copy_tree(src, dst);
-            if exists_nofollow(dst) {
+        if !mv {
+            let out = self.copy_tree(src, dst, false);
+            if out.created_root {
                 self.progressed = true;
                 self.undo_created.push(dst.to_path_buf());
-                Placed { complete, at: Some(dst.to_path_buf()) }
-            } else {
-                Placed { complete, at: None }
+                return Placed { complete: out.complete, at: Some(dst.to_path_buf()) };
+            }
+            return Placed::failed();
+        }
+        match rename_noreplace(src, dst) {
+            Ok(()) => {
+                self.progressed = true;
+                self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+                return Placed { complete: true, at: Some(dst.to_path_buf()) };
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // appeared since we looked: go through conflict resolution again
+                return self.transfer(src, dst, mv);
+            }
+            Err(e) => {
+                self.io_err(src, &e);
+                return Placed::failed();
             }
         }
+        // cross-device: copy (durably), then remove only what was verifiably copied
+        self.count_uncounted(src);
+        let out = self.copy_tree(src, dst, true);
+        let at = out.created_root.then(|| dst.to_path_buf());
+        self.progressed |= out.created_root;
+        if !out.complete {
+            // the source stays untouched; whatever was copied so far is kept as evidence
+            return Placed { complete: false, at };
+        }
+        if !self.finish_move(src, &out.man, dst) {
+            // the data is now split between both places: no automatic undo for this item
+            return Placed { complete: false, at };
+        }
+        self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+        Placed { complete: true, at }
     }
 
     /// Add `src`'s bytes to the total unless the preflight already counted it (moves only
@@ -812,15 +1081,26 @@ impl<'a> Runner<'a> {
 
     /// Merge folder `src` into existing folder `dst` (children may conflict in turn).
     fn merge(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
-        let mut names: Vec<_> = match fs::read_dir(src) {
-            Ok(rd) => rd.flatten().map(|e| e.file_name()).collect(),
+        let rd = match fs::read_dir(src) {
+            Ok(rd) => rd,
             Err(e) => {
                 self.io_err(src, &e);
                 return Placed::failed();
             }
         };
-        names.sort();
         let mut complete = true;
+        let mut names = Vec::new();
+        for e in rd {
+            match e {
+                Ok(e) => names.push(e.file_name()),
+                Err(e) => {
+                    // an unreadable entry is not merged: never treat the folder as done
+                    self.io_err(src, &e);
+                    complete = false;
+                }
+            }
+        }
+        names.sort();
         for n in names {
             if self.canceled() {
                 complete = false;
@@ -830,52 +1110,46 @@ impl<'a> Runner<'a> {
             complete &= p.complete;
         }
         if mv && complete {
-            let _ = fs::remove_dir(src);
+            // only an empty folder is removed; anything that arrived meanwhile keeps it
+            match fs::remove_dir(src) {
+                Ok(()) => {}
+                Err(e) if is_not_empty(&e) => self.err(src, "Folder kept: it contains items added after the move started"),
+                Err(e) => self.err(src, format!("Merged, but the original folder could not be removed: {}", io_msg(&e))),
+            }
         }
         Placed { complete, at: Some(dst.to_path_buf()) }
     }
 
-    /// Overwrite `dst` with `src`. The incoming item is staged first so `dst` is only
-    /// removed once its replacement is fully in place.
-    fn replace(&mut self, src: &Path, dst: &Path, mv: bool, smeta: &fs::Metadata, dmeta: &fs::Metadata) -> Placed {
+    /// Overwrite `dst` (whose metadata the user saw in the conflict: `dmeta`) with `src`. The
+    /// incoming item is staged next to `dst` first, so the old item is only moved away once
+    /// its replacement is fully in place.
+    fn replace(&mut self, src: &Path, dst: &Path, mv: bool, dmeta: &fs::Metadata) -> Placed {
         let parent = dst.parent().unwrap_or(Path::new("/")).to_path_buf();
-        let both_files = !smeta.is_dir() && !dmeta.is_dir();
+        let old = Ident::of(dmeta);
         if mv {
-            if both_files {
-                match fs::rename(src, dst) {
-                    Ok(()) => {
-                        self.progressed = true;
-                        self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
-                        return Placed { complete: true, at: Some(dst.to_path_buf()) };
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                    Err(e) => {
-                        self.io_err(src, &e);
-                        return Placed::failed();
-                    }
+            let tmp = temp_name(&parent, dst);
+            match rename_noreplace(src, &tmp) {
+                Ok(()) => {
+                    return match self.swap_in(&tmp, dst, &old) {
+                        Ok(_) => {
+                            self.progressed = true;
+                            self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+                            Placed { complete: true, at: Some(dst.to_path_buf()) }
+                        }
+                        Err(e) => {
+                            let mut msg = io_msg(&e);
+                            if rename_noreplace(&tmp, src).is_err() {
+                                msg = format!("{msg} (left as “{}”)", tmp.display());
+                            }
+                            self.err(src, msg);
+                            Placed::failed()
+                        }
+                    };
                 }
-            } else {
-                let tmp = temp_name(&parent, dst);
-                match rename_noreplace(src, &tmp) {
-                    Ok(()) => {
-                        return match self.swap_in(&tmp, dst) {
-                            Ok(()) => {
-                                self.progressed = true;
-                                self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
-                                Placed { complete: true, at: Some(dst.to_path_buf()) }
-                            }
-                            Err(e) => {
-                                let _ = rename_noreplace(&tmp, src);
-                                self.io_err(src, &e);
-                                Placed::failed()
-                            }
-                        };
-                    }
-                    Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
-                    Err(e) => {
-                        self.io_err(src, &e);
-                        return Placed::failed();
-                    }
+                Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
+                Err(e) => {
+                    self.io_err(src, &e);
+                    return Placed::failed();
                 }
             }
         }
@@ -884,83 +1158,139 @@ impl<'a> Runner<'a> {
         if mv {
             self.count_uncounted(src);
         }
-        if !self.copy_tree(src, &tmp) {
-            let _ = remove_tree(&tmp);
+        let out = self.copy_tree(src, &tmp, mv);
+        if !out.complete {
+            if out.created_root {
+                let _ = remove_tree(&tmp); // our own staging copy
+            }
             return Placed::failed();
         }
-        if let Err(e) = self.swap_in(&tmp, dst) {
-            let _ = remove_tree(&tmp);
-            self.io_err(src, &e);
-            return Placed::failed();
-        }
+        let swap = match self.swap_in(&tmp, dst, &old) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = remove_tree(&tmp);
+                self.io_err(src, &e);
+                return Placed::failed();
+            }
+        };
         self.progressed = true;
         if mv {
-            if let Err(e) = remove_tree(src) {
-                self.err(src, format!("Copied, but the original could not be removed: {}", io_msg(&e)));
+            if !self.finish_move(src, &out.man, dst) {
                 return Placed { complete: false, at: Some(dst.to_path_buf()) };
             }
             self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+        } else if swap != Swap::Lost {
+            // the incoming copy is ours: undo trashes it (and then restores the old item)
+            self.undo_created.push(dst.to_path_buf());
         }
-        // an overwritten item is not "created": undo must not trash it
         Placed { complete: true, at: Some(dst.to_path_buf()) }
     }
 
-    /// Replace `dst` by the staged `tmp`, keeping the old `dst` until the swap succeeded.
-    fn swap_in(&mut self, tmp: &Path, dst: &Path) -> io::Result<()> {
-        let tmeta = fs::symlink_metadata(tmp)?;
-        let dmeta = fs::symlink_metadata(dst).ok();
-        match dmeta {
-            None => rename_noreplace(tmp, dst),
-            Some(dm) if !dm.is_dir() && !tmeta.is_dir() => fs::rename(tmp, dst),
-            Some(_) => {
-                let parent = dst.parent().unwrap_or(Path::new("/"));
-                let backup = temp_name(parent, dst);
-                rename_noreplace(dst, &backup)?;
+    /// Put the staged `tmp` at `dst`, replacing the item there — which must still be the one
+    /// the user agreed to replace (`old`). The old item is moved to the Trash (exact entry
+    /// recorded for undo). If the Trash is unavailable, it is deleted as before, and that is
+    /// reported because Undo then cannot bring it back.
+    fn swap_in(&mut self, tmp: &Path, dst: &Path, old: &Ident) -> io::Result<Swap> {
+        match fs::symlink_metadata(dst) {
+            Ok(m) if old.unchanged(&m) => {}
+            Ok(_) => return Err(io::Error::other("The item to be replaced changed in the meantime; nothing was replaced")),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                rename_noreplace(tmp, dst)?;
+                return Ok(Swap::Fresh);
+            }
+            Err(e) => return Err(e),
+        }
+        match self.trash_one(dst) {
+            Ok(entry) => {
                 if let Err(e) = rename_noreplace(tmp, dst) {
-                    let _ = rename_noreplace(&backup, dst);
-                    return Err(e);
+                    // put the old item back where it was
+                    let back = match &entry {
+                        Some(r) => self.restore_ref(r).is_ok(),
+                        None => false,
+                    };
+                    let note = if back { "" } else { " (the item to be replaced is in the Trash)" };
+                    return Err(io::Error::new(e.kind(), format!("{}{note}", io_msg(&e))));
                 }
-                if let Err(e) = remove_tree(&backup) {
-                    self.err(&backup, format!("Could not remove the replaced item: {}", io_msg(&e)));
+                match entry {
+                    Some(r) => {
+                        self.undo_replaced.push(r);
+                        Ok(Swap::Recoverable)
+                    }
+                    None => {
+                        self.err(dst, "The replaced item is in the Trash, but Undo cannot restore it automatically");
+                        Ok(Swap::Lost)
+                    }
                 }
-                Ok(())
+            }
+            Err(msg) => {
+                // fallback (previous behaviour): replace without keeping the old item
+                let tmeta = fs::symlink_metadata(tmp)?;
+                let dmeta = fs::symlink_metadata(dst)?;
+                if !old.unchanged(&dmeta) {
+                    return Err(io::Error::other("The item to be replaced changed in the meantime; nothing was replaced"));
+                }
+                if !dmeta.is_dir() && !tmeta.is_dir() {
+                    // explicit user-chosen overwrite: an atomic replacing rename is intended
+                    fs::rename(tmp, dst)?;
+                } else {
+                    let parent = dst.parent().unwrap_or(Path::new("/"));
+                    let backup = temp_name(parent, dst);
+                    rename_noreplace(dst, &backup)?;
+                    if let Err(e) = rename_noreplace(tmp, dst) {
+                        let _ = rename_noreplace(&backup, dst);
+                        return Err(e);
+                    }
+                    if let Err(e) = remove_tree(&backup) {
+                        self.err(&backup, format!("Could not remove the replaced item: {}", io_msg(&e)));
+                    }
+                }
+                self.err(dst, format!("The replaced item could not be moved to the Trash ({msg}); it was deleted and Undo cannot restore it"));
+                Ok(Swap::Lost)
             }
         }
     }
 
-    /// Recursively copy `src` to the free path `dst`. Returns true if everything was copied.
-    fn copy_tree(&mut self, src: &Path, dst: &Path) -> bool {
+    /// Recursively copy `src` to the free path `dst`. `durable`: fsync each copied file (the
+    /// copy is the first half of a move). Never replaces anything at `dst`.
+    fn copy_tree(&mut self, src: &Path, dst: &Path, durable: bool) -> CopyOut {
+        let prev = std::mem::replace(&mut self.durable, durable);
+        let mut man = Manifest::default();
+        let (complete, created_root) = self.copy_rec(src, dst, Path::new(""), &mut man);
+        self.durable = prev;
+        CopyOut { complete, created_root, man }
+    }
+
+    /// Returns (everything copied, this call created `dst`).
+    fn copy_rec(&mut self, src: &Path, dst: &Path, rel: &Path, man: &mut Manifest) -> (bool, bool) {
         if self.canceled() {
-            return false;
+            return (false, false);
         }
         let meta = match fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => {
                 self.io_err(src, &e);
-                return false;
+                return (false, false);
             }
         };
         let ft = meta.file_type();
         if ft.is_symlink() {
-            let r = fs::read_link(src).and_then(|t| std::os::unix::fs::symlink(t, dst));
-            return match r {
-                Ok(()) => {
-                    set_times_nofollow(dst, &meta);
-                    true
-                }
-                Err(e) => {
-                    self.io_err(src, &e);
-                    false
-                }
-            };
+            if let Err(e) = fs::read_link(src).and_then(|t| std::os::unix::fs::symlink(t, dst)) {
+                self.io_err(src, &e);
+                return (false, false);
+            }
+            let ok = self.finish_meta(src, dst, &meta, None);
+            man.entries.push(Copied { rel: rel.to_path_buf(), src: Ident::of(&meta), keep: !ok });
+            return (true, true);
         }
         if ft.is_dir() {
             if let Err(e) = fs::create_dir(dst) {
                 self.io_err(src, &e);
-                return false;
+                return (false, false);
             }
             // make sure we can fill it even if the source folder is read-only
             let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
+            let idx = man.entries.len();
+            man.entries.push(Copied { rel: rel.to_path_buf(), src: Ident::of(&meta), keep: false });
             let mut complete = true;
             match fs::read_dir(src) {
                 Ok(rd) => {
@@ -980,7 +1310,7 @@ impl<'a> Runner<'a> {
                             complete = false;
                             break;
                         }
-                        complete &= self.copy_tree(&src.join(&n), &dst.join(&n));
+                        complete &= self.copy_rec(&src.join(&n), &dst.join(&n), &rel.join(&n), man).0;
                     }
                 }
                 Err(e) => {
@@ -988,28 +1318,41 @@ impl<'a> Runner<'a> {
                     complete = false;
                 }
             }
-            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.mode() & 0o7777));
-            set_times_nofollow(dst, &meta);
-            return complete;
+            if !self.finish_meta(src, dst, &meta, None) {
+                man.entries[idx].keep = true;
+            }
+            return (complete, true);
         }
         if ft.is_file() {
             return match self.copy_file(src, dst, &meta) {
-                Ok(()) => true,
+                Ok((id, meta_ok)) => {
+                    man.entries.push(Copied { rel: rel.to_path_buf(), src: id, keep: !meta_ok });
+                    (true, true)
+                }
                 Err(e) => {
                     if !self.canceled() {
                         self.io_err(src, &e);
                     }
-                    false
+                    (false, false)
                 }
             };
         }
         self.err(src, "Special files (sockets, pipes, devices) cannot be copied");
-        false
+        (false, false)
     }
 
-    fn copy_file(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    /// Copy one regular file to the free path `dst`. Returns the identity of the source as it
+    /// was read and whether its permissions/timestamps were preserved. On error nothing is
+    /// left at `dst`.
+    fn copy_file(&mut self, src: &Path, dst: &Path, lmeta: &fs::Metadata) -> io::Result<(Ident, bool)> {
         self.set_current(src);
-        let mut r = File::open(src)?;
+        // O_NOFOLLOW + identity check: read exactly the object that was enumerated
+        let mut r = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(src)?;
+        let before = r.metadata()?;
+        if !Ident::of(lmeta).same_object(&before) {
+            return Err(io::Error::other("The file was replaced while it was being copied"));
+        }
+        // create_new: never replaces anything; success is our receipt that this job created `dst`
         let mut w = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
         let mut buf = std::mem::take(&mut self.buf);
         if buf.len() < COPY_BUF {
@@ -1031,6 +1374,11 @@ impl<'a> Runner<'a> {
                 self.flush(false);
             }
             w.flush()?;
+            // a file written to while we read it would yield an inconsistent copy
+            let after = r.metadata()?;
+            if !Ident::of(&before).unchanged(&after) {
+                return Err(io::Error::other("The file changed while it was being copied"));
+            }
             Ok(())
         })();
         self.buf = buf;
@@ -1039,22 +1387,115 @@ impl<'a> Runner<'a> {
             let _ = fs::remove_file(dst);
             return Err(e);
         }
-        let _ = w.set_permissions(fs::Permissions::from_mode(meta.mode() & 0o7777));
-        let mut times = FileTimes::new();
-        if let Ok(t) = meta.modified() {
-            times = times.set_modified(t);
+        let meta_ok = self.finish_meta(src, dst, &before, Some((&r, &w)));
+        if self.durable
+            && let Err(e) = w.sync_all()
+        {
+            drop(w);
+            let _ = fs::remove_file(dst);
+            return Err(io::Error::new(e.kind(), format!("The copy could not be flushed to disk: {}", io_msg(&e))));
         }
-        if let Ok(t) = meta.accessed() {
-            times = times.set_accessed(t);
+        Ok((Ident::of(&before), meta_ok))
+    }
+
+    /// Copy extended attributes, permissions and timestamps from `meta`/`src` onto the fresh
+    /// copy `dst` (`files`: the open source and destination of a regular file). Failures are
+    /// reported as warnings. Returns false if permissions or timestamps were not preserved.
+    fn finish_meta(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata, files: Option<(&File, &File)>) -> bool {
+        // xattrs first: setting an ACL before the final chmod keeps mode and ACL mask consistent
+        let warns = match files {
+            Some((r, w)) => ident::copy_xattrs(XEnd::Fd(r.as_raw_fd()), XEnd::Fd(w.as_raw_fd())),
+            None => match (ident::cpath(src), ident::cpath(dst)) {
+                (Ok(s), Ok(d)) => ident::copy_xattrs(XEnd::Path(&s), XEnd::Path(&d)),
+                _ => Vec::new(),
+            },
+        };
+        for w in warns {
+            self.err(src, w);
         }
-        let _ = w.set_times(times);
-        Ok(())
+        let mut ok = true;
+        if !meta.file_type().is_symlink() {
+            let mode = fs::Permissions::from_mode(meta.mode() & 0o7777);
+            let r = match files {
+                Some((_, w)) => w.set_permissions(mode),
+                None => fs::set_permissions(dst, mode),
+            };
+            if let Err(e) = r
+                && !ident::lacks_unix_perms(dst)
+            {
+                self.err(src, format!("Permissions could not be preserved: {}", io_msg(&e)));
+                ok = false;
+            }
+        }
+        let r = match files {
+            Some((_, w)) => w.set_times(file_times(meta)),
+            None => set_times_nofollow(dst, meta),
+        };
+        if let Err(e) = r {
+            self.err(src, format!("Timestamps could not be preserved: {}", io_msg(&e)));
+            ok = false;
+        }
+        ok
+    }
+
+    /// Cross-device move, final phase: make the copy durable, then delete from the source only
+    /// the entries that were verifiably copied, bottom-up. Anything that changed or appeared
+    /// since it was copied, or whose metadata could not be preserved, is kept (and reported).
+    /// Returns true if the whole source is gone.
+    fn finish_move(&mut self, src_root: &Path, man: &Manifest, dst_root: &Path) -> bool {
+        // 1. durability: files were fsynced as they were written; now persist the directory
+        //    entries. Every copied entry lives in dst_root's parent or in a copied folder.
+        let mut dirs = vec![dst_root.parent().unwrap_or(Path::new("/")).to_path_buf()];
+        dirs.extend(man.entries.iter().filter(|e| e.src.is_dir).map(|e| at(dst_root, &e.rel)));
+        for d in &dirs {
+            if let Err(e) = ident::sync_dir(d) {
+                self.err(src_root, format!("Copied, but the copy could not be flushed to disk ({}); the original was kept", io_msg(&e)));
+                return false;
+            }
+        }
+        // 2. remove copied entries, children before their parents
+        let mut all = true;
+        for e in man.entries.iter().rev() {
+            let p = at(src_root, &e.rel);
+            if e.keep {
+                all = false; // reported when the metadata failed
+                continue;
+            }
+            let m = match fs::symlink_metadata(&p) {
+                Ok(m) => m,
+                Err(x) if x.kind() == ErrorKind::NotFound => continue, // already gone
+                Err(x) => {
+                    self.err(&p, format!("The original could not be checked ({}); it was kept", io_msg(&x)));
+                    all = false;
+                    continue;
+                }
+            };
+            if !e.src.unchanged(&m) {
+                self.err(&p, "Changed after it was copied; the original was kept");
+                all = false;
+                continue;
+            }
+            let r = if e.src.is_dir { fs::remove_dir(&p) } else { fs::remove_file(&p) };
+            if let Err(x) = r {
+                all = false;
+                if e.src.is_dir && is_not_empty(&x) {
+                    // something inside was kept; only explain the folder itself if nothing
+                    // inside it has been reported already
+                    if !self.st.errors.iter().any(|(q, _)| q.starts_with(&p)) {
+                        self.err(&p, "Folder kept: it contains items added after the move started");
+                    }
+                } else {
+                    self.err(&p, format!("Copied, but the original could not be removed: {}", io_msg(&x)));
+                }
+            }
+        }
+        all
     }
 
     // ----- duplicate / link --------------------------------------------------------------
 
     fn duplicate_all(&mut self, sources: &[PathBuf]) {
-        self.st.total_items = sources.len() as u64;
+        self.st.total_items += sources.len() as u64;
         for s in sources {
             self.st.total_bytes += self.tree_size(s);
         }
@@ -1075,9 +1516,13 @@ impl<'a> Runner<'a> {
                 self.item_done();
                 continue;
             };
+            if !self.verify(src, false) {
+                self.item_done();
+                continue;
+            }
             let dst = copy_name(parent, &name.to_string_lossy(), m.is_dir());
-            let complete = self.copy_tree(src, &dst);
-            self.note_copied(&dst, complete);
+            let out = self.copy_tree(src, &dst, false);
+            self.note_copied(&dst, &out);
             self.item_done();
         }
     }
@@ -1086,7 +1531,7 @@ impl<'a> Runner<'a> {
         if !dest_dir.is_dir() {
             return Some(format!("Destination folder “{}” does not exist", dest_dir.display()));
         }
-        self.st.total_items = sources.len() as u64;
+        self.st.total_items += sources.len() as u64;
         self.set_state(JobState::Running);
         self.touch(Some(dest_dir));
         for src in sources {
@@ -1099,6 +1544,10 @@ impl<'a> Runner<'a> {
                 self.item_done();
                 continue;
             };
+            if !self.verify(src, true) {
+                self.item_done();
+                continue;
+            }
             let target = std::path::absolute(src).unwrap_or_else(|_| src.clone());
             let mut done = false;
             for _ in 0..100 {
@@ -1130,38 +1579,83 @@ impl<'a> Runner<'a> {
     // ----- trash / delete / restore ------------------------------------------------------
 
     fn trash_all(&mut self, paths: &[PathBuf]) {
-        self.st.total_items = paths.len() as u64;
+        self.st.total_items += paths.len() as u64;
         self.set_state(JobState::Running);
+        // snapshot of the trash so the entries this job creates can be told apart exactly
+        let before = if self.record_undo { trash_bk::list().map(|v| trash_ids(&v)) } else { Err(String::new()) };
+        let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
         for p in paths {
             if self.canceled() {
                 break;
             }
             self.set_current(p);
             self.touch(p.parent());
-            // record the path the way the trash stores it (canonical parent + name)
-            let recorded = match (p.parent(), p.file_name()) {
-                (Some(par), Some(n)) => fs::canonicalize(if par.as_os_str().is_empty() { Path::new(".") } else { par })
-                    .map(|c| c.join(n))
-                    .unwrap_or_else(|_| p.clone()),
-                _ => p.clone(),
-            };
             if !exists_nofollow(p) {
                 self.err(p, "No such file or folder");
-            } else {
-                match trash::delete(p) {
+            } else if self.verify(p, true) {
+                // record the path the way the trash stores it (canonical parent + name)
+                let recorded = trash_path_of(p);
+                match trash_bk::delete(p) {
                     Ok(()) => {
                         self.progressed = true;
-                        self.trashed.push(recorded);
+                        done.push((p.clone(), recorded));
                     }
-                    Err(e) => self.err(p, format!("Could not move to Trash: {}", trash_msg(&e))),
+                    Err(m) => self.err(p, format!("Could not move to Trash: {m}")),
                 }
             }
             self.item_done();
         }
+        if !self.record_undo || done.is_empty() {
+            return;
+        }
+        let after = trash_bk::list();
+        match (before, after) {
+            (Ok(before), Ok(after)) => {
+                let originals: Vec<PathBuf> = done.iter().map(|(_, r)| r.clone()).collect();
+                let ids = match_new_entries(&before, &after, &originals);
+                for ((p, original), id) in done.into_iter().zip(ids) {
+                    match id {
+                        Some(id) => self.trashed.push(TrashRef { original, id }),
+                        None => self.err(&p, "Moved to Trash, but its Trash entry could not be identified; Undo will not restore it"),
+                    }
+                }
+            }
+            (Err(m), _) | (_, Err(m)) => {
+                for (p, _) in done {
+                    self.err(&p, format!("Moved to Trash, but the Trash could not be read ({m}); Undo will not restore it"));
+                }
+            }
+        }
+    }
+
+    /// Move `p` to the trash and identify the exact entry created for it. `Ok(None)`: it is
+    /// in the trash, but which entry is ours could not be determined.
+    fn trash_one(&mut self, p: &Path) -> Result<Option<TrashRef>, String> {
+        let original = trash_path_of(p);
+        let before = trash_bk::list().map(|v| trash_ids(&v));
+        trash_bk::delete(p)?;
+        let (Ok(before), Ok(after)) = (before, trash_bk::list()) else { return Ok(None) };
+        Ok(match_new_entries(&before, &after, std::slice::from_ref(&original))
+            .pop()
+            .flatten()
+            .map(|id| TrashRef { original, id }))
+    }
+
+    /// Restore one exact trash entry to its original path (never replacing anything there).
+    fn restore_ref(&mut self, r: &TrashRef) -> Result<(), String> {
+        let items = trash_bk::list().map_err(|m| format!("Could not read the Trash: {m}"))?;
+        let Some(it) = items.iter().find(|it| it.id == r.id) else { return Err("Not found in the Trash".into()) };
+        if it.original_path() != r.original {
+            return Err("The Trash entry no longer matches this item".into());
+        }
+        if exists_nofollow(&r.original) {
+            return Err("An item with this name already exists".into());
+        }
+        trash_bk::restore(it).map_err(|m| format!("Could not restore: {m}"))
     }
 
     fn delete_all(&mut self, paths: &[PathBuf]) {
-        self.st.total_items = paths.len() as u64;
+        self.st.total_items += paths.len() as u64;
         self.set_state(JobState::Running);
         for p in paths {
             if self.canceled() {
@@ -1169,50 +1663,39 @@ impl<'a> Runner<'a> {
             }
             self.set_current(p);
             self.touch(p.parent());
-            match remove_tree(p) {
-                Ok(()) => self.progressed = true,
-                Err(e) => self.io_err(p, &e),
+            if self.verify(p, true) {
+                match remove_tree(p) {
+                    Ok(()) => self.progressed = true,
+                    Err(e) => self.io_err(p, &e),
+                }
             }
             self.item_done();
         }
     }
 
-    fn restore(&mut self, paths: &[PathBuf]) {
-        self.st.total_items = paths.len() as u64;
+    /// Restore exactly the recorded trash entries.
+    fn restore_exact(&mut self, refs: &[TrashRef]) {
+        self.st.total_items += refs.len() as u64;
         self.set_state(JobState::Running);
-        let items = match trash::os_limited::list() {
-            Ok(v) => v,
-            Err(e) => {
-                for p in paths {
-                    self.err(p, format!("Could not read the Trash: {}", trash_msg(&e)));
-                }
-                return;
-            }
-        };
-        for p in paths {
+        for r in refs {
             if self.canceled() {
                 break;
             }
-            self.set_current(p);
-            self.touch(p.parent());
-            let best = items.iter().filter(|it| it.original_path() == *p).max_by_key(|it| it.time_deleted).cloned();
-            match best {
-                None => self.err(p, "Not found in the Trash"),
-                Some(_) if exists_nofollow(p) => self.err(p, "An item with this name already exists"),
-                Some(it) => match trash::os_limited::restore_all([it]) {
-                    Ok(()) => {
-                        self.progressed = true;
-                        self.created.push(p.clone());
-                    }
-                    Err(e) => self.err(p, format!("Could not restore: {}", trash_msg(&e))),
-                },
+            self.set_current(&r.original);
+            self.touch(r.original.parent());
+            match self.restore_ref(r) {
+                Ok(()) => {
+                    self.progressed = true;
+                    self.created.push(r.original.clone());
+                }
+                Err(m) => self.err(&r.original, m),
             }
             self.item_done();
         }
     }
 
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)]) {
-        self.st.total_items = pairs.len() as u64;
+        self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
         // reverse order so nested moves (from merges) unwind cleanly
         for (cur, orig) in pairs.iter().rev() {
@@ -1226,7 +1709,7 @@ impl<'a> Runner<'a> {
                 self.err(cur, format!("“{}” already exists", display_name(orig)));
             } else if !exists_nofollow(cur) {
                 self.err(cur, "No such file or folder");
-            } else {
+            } else if self.verify(cur, true) {
                 if let Some(par) = orig.parent() {
                     let _ = fs::create_dir_all(par);
                 }
@@ -1241,7 +1724,7 @@ impl<'a> Runner<'a> {
     // ----- rename ------------------------------------------------------------------------
 
     fn rename_all(&mut self, items: &[(PathBuf, String)]) {
-        self.st.total_items = items.len() as u64;
+        self.st.total_items += items.len() as u64;
         self.set_state(JobState::Running);
         let errs = validate_renames(items);
         struct Plan {
@@ -1266,6 +1749,10 @@ impl<'a> Runner<'a> {
             }
             if !exists_nofollow(src) {
                 self.err(src, "No such file or folder");
+                self.item_done();
+                continue;
+            }
+            if !self.verify(src, true) {
                 self.item_done();
                 continue;
             }
@@ -1349,6 +1836,10 @@ fn exists_nofollow(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
 
+fn is_not_empty(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::DirectoryNotEmpty || matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST))
+}
+
 /// Human message for an I/O error (without the "(os error N)" suffix).
 pub fn io_msg(e: &io::Error) -> String {
     let s = match e.kind() {
@@ -1366,6 +1857,7 @@ pub fn io_msg(e: &io::Error) -> String {
     }
 }
 
+#[cfg_attr(test, allow(dead_code))]
 fn trash_msg(e: &trash::Error) -> String {
     let s = e.to_string();
     if s.len() > 200 { format!("{}…", &s[..s.char_indices().nth(200).map(|(i, _)| i).unwrap_or(s.len())]) } else { s }
@@ -1376,11 +1868,15 @@ fn remove_tree(p: &Path) -> io::Result<()> {
     if m.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }
 }
 
-/// Rename that never replaces an existing destination (renameat2 RENAME_NOREPLACE, with a
-/// check-then-rename fallback on filesystems that don't support the flag).
+fn cstr(p: &Path) -> io::Result<CString> {
+    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))
+}
+
+/// Rename that never replaces an existing destination: `renameat2(RENAME_NOREPLACE)`, or on
+/// file systems without that flag the link+unlink fallback (see below).
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    let cf = CString::new(from.as_os_str().as_bytes()).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
-    let ct = CString::new(to.as_os_str().as_bytes()).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))?;
+    let cf = cstr(from)?;
+    let ct = cstr(to)?;
     // SAFETY: both pointers are valid NUL-terminated C strings for the duration of the call.
     let r = unsafe { libc::renameat2(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), libc::RENAME_NOREPLACE) };
     if r == 0 {
@@ -1388,33 +1884,74 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     }
     let e = io::Error::last_os_error();
     match e.raw_os_error() {
-        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => {
-            if exists_nofollow(to) {
-                Err(io::Error::new(ErrorKind::AlreadyExists, "Already exists"))
-            } else {
-                fs::rename(from, to)
-            }
-        }
+        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EOPNOTSUPP) => rename_noreplace_fallback(from, to),
         _ => Err(e),
     }
 }
 
+/// No-replace rename without kernel support for the flag. A check-then-rename would replace
+/// an item created between the check and the rename, so instead:
+/// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
+///   the name is taken), then the old name is unlinked;
+/// - directories cannot be hard-linked, so this fails with a clear error.
+fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
+    let m = fs::symlink_metadata(from)?;
+    if m.is_dir() {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "This file system cannot move folders without risking replacing another item",
+        ));
+    }
+    let cf = cstr(from)?;
+    let ct = cstr(to)?;
+    // SAFETY: valid C strings. Flags 0: a symlink is linked itself, not its target.
+    if unsafe { libc::linkat(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // remove the old name only if it still is the object we just linked
+    match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => {
+            if let Err(e) = fs::remove_file(from) {
+                let _ = fs::remove_file(to); // same object: undoing the link loses nothing
+                return Err(e);
+            }
+            Ok(())
+        }
+        // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
+        _ => Ok(()),
+    }
+}
+
+fn file_times(meta: &fs::Metadata) -> FileTimes {
+    let mut times = FileTimes::new();
+    if let Ok(t) = meta.modified() {
+        times = times.set_modified(t);
+    }
+    if let Ok(t) = meta.accessed() {
+        times = times.set_accessed(t);
+    }
+    times
+}
+
 /// Set atime/mtime of `p` (not following symlinks) from `meta`.
-fn set_times_nofollow(p: &Path, meta: &fs::Metadata) {
-    let Ok(c) = CString::new(p.as_os_str().as_bytes()) else { return };
+fn set_times_nofollow(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    let c = cstr(p)?;
     let ts = [
         libc::timespec { tv_sec: meta.atime() as libc::time_t, tv_nsec: meta.atime_nsec() as _ },
         libc::timespec { tv_sec: meta.mtime() as libc::time_t, tv_nsec: meta.mtime_nsec() as _ },
     ];
     // SAFETY: valid C string and a 2-element timespec array as required by utimensat.
-    unsafe {
-        libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A free hidden temporary name in `dir` derived from `like`'s file name.
+/// A free hidden temporary name in `dir` derived from `like`'s file name. (Only ever used
+/// with exclusive creation / no-replace renames, so a race cannot clobber anything.)
 fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     let base = like.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let base: String = base.chars().take(100).collect();
@@ -1461,6 +1998,7 @@ fn strip_copy_suffix(stem: &str) -> &str {
 }
 
 /// Absolute, lexically cleaned path with its longest existing prefix canonicalized.
+#[allow(dead_code)] // public helper kept for path-level checks (see `is_within`)
 pub fn normalize(p: &Path) -> PathBuf {
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
     let mut clean = PathBuf::new();
@@ -1559,8 +2097,11 @@ pub fn validate_renames(items: &[(PathBuf, String)]) -> Vec<Option<String>> {
     errs
 }
 
-/// Is `inner` equal to or inside `outer`? (Used to reject copying a folder into itself.)
-/// Compares normalized paths (absolute, `..` resolved, symlinks of existing parts resolved).
+/// Is `inner` equal to or inside `outer`, by path? Compares normalized paths (absolute, `..`
+/// resolved, symlinks of existing parts resolved). The engine itself uses the identity-based
+/// `ops_ident::dir_is_ancestor_of` (bind-mount aliases, symlinks before `..`); this remains for
+/// path-level UI checks.
+#[allow(dead_code)] // kept for API compatibility; the engine uses the identity walk
 pub fn is_within(inner: &Path, outer: &Path) -> bool {
     normalize(inner).starts_with(normalize(outer))
 }
@@ -1777,11 +2318,20 @@ mod tests {
         assert_eq!(d.state, JobState::Completed);
         assert_eq!(read(&t.p("dst/f.txt")), "new");
         assert_eq!(read(&t.p("dst/g.txt")), "new-g");
-        // overwritten items are not "created" for undo purposes
-        assert!(d.undo.is_none());
+        // the old versions went to the (fake) trash; undo trashes the incoming copies and
+        // brings the old versions back
+        let Some(UndoRecord::Replaced { moves, created, replaced }) = d.undo.clone() else { panic!("{:?}", d.undo) };
+        assert!(moves.is_empty());
+        assert_eq!(created, vec![t.p("dst/f.txt"), t.p("dst/g.txt")]);
+        assert_eq!(replaced.iter().map(|r| r.original.clone()).collect::<Vec<_>>(), created);
         // no temp files left behind
         let names: Vec<_> = fs::read_dir(t.p("dst")).unwrap().flatten().map(|e| e.file_name()).collect();
         assert_eq!(names.len(), 3, "{names:?}");
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/f.txt")), "old");
+        assert_eq!(read(&t.p("dst/g.txt")), "old-g");
     }
 
     #[test]
@@ -2037,5 +2587,401 @@ mod tests {
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.state, JobState::Canceled);
         assert_eq!(read(&t.p("dst/f")), "2");
+    }
+
+    // ----- fake trash -----------------------------------------------------------------------
+
+    /// In-process stand-in for the system trash (tests must never touch the user's trash).
+    /// Items are moved into a per-process folder under the temp dir; ids mimic `.trashinfo`
+    /// paths. Items whose name contains "notrash" are refused, to exercise fallbacks.
+    pub(super) mod fake_trash {
+        use super::super::{io_msg, rename_noreplace};
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use trash::TrashItem;
+
+        static ITEMS: Mutex<Vec<(TrashItem, PathBuf)>> = Mutex::new(Vec::new());
+        static N: AtomicU64 = AtomicU64::new(0);
+
+        /// Inside the test's own temp dir (cleaned up with it) when there is one.
+        fn root(p: &Path) -> PathBuf {
+            match p.ancestors().find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("cockpit-ops-"))) {
+                Some(t) => t.join(".faketrash"),
+                None => std::env::temp_dir().join(format!("cockpit-ops-faketrash-{}", std::process::id())),
+            }
+        }
+
+        fn items() -> std::sync::MutexGuard<'static, Vec<(TrashItem, PathBuf)>> {
+            ITEMS.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        pub fn delete(p: &Path) -> Result<(), String> {
+            let name = p.file_name().ok_or("no name")?.to_os_string();
+            if name.to_string_lossy().contains("notrash") {
+                return Err("Trash unavailable (test)".into());
+            }
+            let parent = fs::canonicalize(p.parent().ok_or("no parent")?).map_err(|e| io_msg(&e))?;
+            let root = root(&parent);
+            fs::create_dir_all(&root).map_err(|e| io_msg(&e))?;
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            let stored = root.join(n.to_string());
+            fs::rename(p, &stored).map_err(|e| io_msg(&e))?;
+            let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+            let id = root.join(format!("{n}.trashinfo")).into_os_string();
+            items().push((TrashItem { id, name, original_parent: parent, time_deleted: time }, stored));
+            Ok(())
+        }
+
+        pub fn list() -> Result<Vec<TrashItem>, String> {
+            Ok(items().iter().map(|(i, _)| i.clone()).collect())
+        }
+
+        pub fn restore(item: &TrashItem) -> Result<(), String> {
+            let mut items = items();
+            let i = items.iter().position(|(it, _)| it.id == item.id).ok_or("not in the trash")?;
+            rename_noreplace(&items[i].1, &item.original_path()).map_err(|e| io_msg(&e))?;
+            items.remove(i);
+            Ok(())
+        }
+    }
+
+    /// A runner outside the worker thread, to drive internal steps directly.
+    fn test_runner<'a>(shared: &'a Shared, ctx: &'a egui::Context) -> Runner<'a> {
+        let job = Job {
+            id: 0,
+            task: Task::RestoreExact(Vec::new()),
+            record_undo: true,
+            selected: HashMap::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            decisions: unbounded().1,
+        };
+        let st = JobStatus {
+            id: 0,
+            title: String::new(),
+            state: JobState::Running,
+            total_bytes: 0,
+            done_bytes: 0,
+            total_items: 0,
+            done_items: 0,
+            current: String::new(),
+            errors: Vec::new(),
+            skipped: Vec::new(),
+        };
+        Runner::new(&job, shared, ctx, st)
+    }
+
+    fn wait_state(s: &OpService, id: JobId, pred: impl Fn(&JobState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s.jobs().iter().any(|j| j.id == id && pred(&j.state)) {
+            assert!(Instant::now() < deadline, "timed out waiting for job state");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // ----- 1. source identity ------------------------------------------------------------------
+
+    #[test]
+    fn items_changed_after_selection_are_skipped() {
+        let t = TempDir::new("ident");
+        write(&t.p("blk/src/f"), "1");
+        write(&t.p("blk/dst/f"), "2");
+        write(&t.p("victim.txt"), "original");
+        write(&t.p("moved.txt"), "m");
+        write(&t.p("ren.txt"), "r");
+        fs::create_dir(t.p("out")).unwrap();
+        let mut s = svc();
+        // park the worker on a conflict so the next jobs are queued, not run
+        let blocker = s.submit(OpRequest::Copy { sources: vec![t.p("blk/src/f")], dest_dir: t.p("blk/dst") });
+        wait_state(&s, blocker, |st| matches!(st, JobState::AwaitingDecision(_)));
+        let del = s.submit(OpRequest::Delete { paths: vec![t.p("victim.txt")] });
+        let mv = s.submit(OpRequest::Move { sources: vec![t.p("moved.txt")], dest_dir: t.p("out") });
+        let ren = s.submit(OpRequest::Rename { items: vec![(t.p("ren.txt"), "renamed.txt".into())] });
+        let appeared = s.submit(OpRequest::Trash { paths: vec![t.p("later.txt")] });
+        // meanwhile: the selected file is replaced, another modified, one appears
+        fs::remove_file(t.p("victim.txt")).unwrap();
+        write(&t.p("victim.txt"), "someone else's new file");
+        write(&t.p("moved.txt"), "modified after selection");
+        write(&t.p("ren.txt"), "also modified");
+        write(&t.p("later.txt"), "appeared");
+        s.resolve(blocker, ConflictChoice::Skip, false);
+        // (wait_with drops other jobs' events, so wait for all, then collect them at once)
+        for id in [blocker, del, mv, ren, appeared] {
+            wait_state(&s, id, |st| st.is_finished());
+        }
+        let events = s.poll();
+        for id in [del, mv, ren, appeared] {
+            let ev = events.iter().find(|OpEvent::Finished { id: e, .. }| *e == id).expect("event");
+            let OpEvent::Finished { state, undo, .. } = ev;
+            match state {
+                JobState::Failed(m) => assert!(m.contains("changed since it was selected"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+            assert!(undo.is_none());
+        }
+        assert_eq!(read(&t.p("victim.txt")), "someone else's new file");
+        assert_eq!(read(&t.p("moved.txt")), "modified after selection");
+        assert!(!t.p("out/moved.txt").exists());
+        assert!(t.p("ren.txt").exists() && !t.p("renamed.txt").exists());
+        assert!(t.p("later.txt").exists());
+    }
+
+    // ----- 2 + 11. cross-device move cleanup -----------------------------------------------------
+
+    #[test]
+    fn move_cleanup_removes_only_verified_copies() {
+        let t = TempDir::new("cleanup");
+        write(&t.p("src/keep/a.txt"), "a");
+        write(&t.p("src/keep/b.txt"), "b");
+        write(&t.p("src/sub/c.txt"), "c");
+        write(&t.p("src/top.txt"), "top");
+        let shared = Shared::default();
+        let ctx = egui::Context::default();
+        let mut r = test_runner(&shared, &ctx);
+        let out = r.copy_tree(&t.p("src"), &t.p("dst"), true);
+        assert!(out.complete && out.created_root, "{:?}", r.st.errors);
+        // after the copy (before cleanup): one file is modified, one appears
+        write(&t.p("src/keep/a.txt"), "changed!");
+        write(&t.p("src/sub/new.txt"), "new");
+        assert!(!r.finish_move(&t.p("src"), &out.man, &t.p("dst")));
+        // changed and new entries (and the folders holding them) are kept
+        assert_eq!(read(&t.p("src/keep/a.txt")), "changed!");
+        assert_eq!(read(&t.p("src/sub/new.txt")), "new");
+        // verified copies are removed
+        assert!(!t.p("src/keep/b.txt").exists());
+        assert!(!t.p("src/sub/c.txt").exists());
+        assert!(!t.p("src/top.txt").exists());
+        // the copy is intact
+        assert_eq!(read(&t.p("dst/keep/a.txt")), "a");
+        assert_eq!(read(&t.p("dst/sub/c.txt")), "c");
+        let msgs: Vec<(PathBuf, String)> = r.st.errors.clone();
+        assert_eq!(msgs.len(), 2, "{msgs:?}");
+        assert!(msgs.iter().any(|(p, m)| *p == t.p("src/keep/a.txt") && m.contains("Changed after it was copied")));
+        assert!(msgs.iter().any(|(p, m)| *p == t.p("src/sub") && m.contains("Folder kept")));
+
+        // a single file whose copy is still identical is removed
+        write(&t.p("one.txt"), "1");
+        let out = r.copy_tree(&t.p("one.txt"), &t.p("dst/one.txt"), true);
+        assert!(r.finish_move(&t.p("one.txt"), &out.man, &t.p("dst/one.txt")));
+        assert!(!t.p("one.txt").exists());
+        assert_eq!(read(&t.p("dst/one.txt")), "1");
+    }
+
+    // ----- 3. creation receipts ------------------------------------------------------------------
+
+    #[test]
+    fn failed_copy_never_claims_existing_destination() {
+        let t = TempDir::new("receipt");
+        write(&t.p("src.txt"), "new");
+        write(&t.p("theirs.txt"), "someone else's");
+        write(&t.p("srcdir/x"), "x");
+        write(&t.p("theirdir/y"), "y");
+        let shared = Shared::default();
+        let ctx = egui::Context::default();
+        let mut r = test_runner(&shared, &ctx);
+        // the destination appeared between choosing the name and copying
+        let p = r.place_new(&t.p("src.txt"), &t.p("theirs.txt"), false);
+        assert!(!p.complete && p.at.is_none());
+        let out = r.copy_tree(&t.p("srcdir"), &t.p("theirdir"), false);
+        assert!(!out.complete && !out.created_root);
+        r.note_copied(&t.p("theirdir"), &out);
+        assert!(r.undo_created.is_empty() && r.created.is_empty() && !r.progressed);
+        assert_eq!(read(&t.p("theirs.txt")), "someone else's");
+        assert_eq!(read(&t.p("theirdir/y")), "y");
+        assert!(!t.p("theirdir/x").exists());
+    }
+
+    // ----- 4. containment by identity --------------------------------------------------------------
+
+    #[test]
+    fn containment_resolves_symlinks_before_dotdot() {
+        let t = TempDir::new("contain");
+        write(&t.p("a/f"), "1");
+        fs::create_dir(t.p("a/inner")).unwrap();
+        symlink(t.p("a/inner"), t.p("l")).unwrap();
+        symlink(t.p("a"), t.p("alias")).unwrap();
+        // "l/.." is really "a" (the symlink's target's parent), not the temp dir
+        let id = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        assert!(ident::dir_is_ancestor_of(id(&t.p("a")), &t.p("l/..")).unwrap());
+        assert!(ident::dir_is_ancestor_of(id(&t.p("a")), &t.p("alias/inner")).unwrap());
+        assert!(ident::dir_is_ancestor_of(id(&t.p("a")), &t.p("a")).unwrap());
+        assert!(!ident::dir_is_ancestor_of(id(&t.p("a")), &t.0).unwrap());
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Copy { sources: vec![t.p("a")], dest_dir: t.p("l/..") });
+        match d.state {
+            JobState::Failed(m) => assert!(m.contains("into itself"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!t.p("a/a").exists());
+        let d = run(&mut s, OpRequest::Move { sources: vec![t.p("a")], dest_dir: t.p("alias/inner") });
+        assert!(matches!(d.state, JobState::Failed(ref m) if m.contains("into itself")));
+        assert!(t.p("a/f").exists());
+    }
+
+    // ----- 8. no-replace rename fallback ---------------------------------------------------------
+
+    #[test]
+    fn noreplace_fallback_never_overwrites() {
+        let t = TempDir::new("fallback");
+        write(&t.p("a"), "A");
+        write(&t.p("b"), "B");
+        let e = rename_noreplace_fallback(&t.p("a"), &t.p("b")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!((read(&t.p("a")), read(&t.p("b"))), ("A".into(), "B".into()));
+        rename_noreplace_fallback(&t.p("a"), &t.p("c")).unwrap();
+        assert!(!t.p("a").exists());
+        assert_eq!(read(&t.p("c")), "A");
+        assert_eq!(fs::metadata(t.p("c")).unwrap().nlink(), 1);
+        symlink("nowhere", t.p("ln")).unwrap();
+        rename_noreplace_fallback(&t.p("ln"), &t.p("ln2")).unwrap();
+        assert_eq!(fs::read_link(t.p("ln2")).unwrap(), PathBuf::from("nowhere"));
+        assert!(!exists_nofollow(&t.p("ln")));
+        fs::create_dir(t.p("d")).unwrap();
+        let e = rename_noreplace_fallback(&t.p("d"), &t.p("e")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unsupported);
+        assert!(t.p("d").is_dir() && !t.p("e").exists());
+    }
+
+    // ----- 12. extended attributes -----------------------------------------------------------------
+
+    #[test]
+    fn copy_preserves_user_xattrs() {
+        let t = TempDir::new("xattr");
+        write(&t.p("src/f"), "x");
+        if ident::set_xattr_for_test(&t.p("src/f"), "user.cockpit.test", b"file").is_err()
+            || ident::set_xattr_for_test(&t.p("src"), "user.cockpit.test", b"dir").is_err()
+        {
+            return; // the temp file system has no user xattrs
+        }
+        fs::create_dir(t.p("dst")).unwrap();
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Copy { sources: vec![t.p("src")], dest_dir: t.p("dst") });
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(ident::get_xattr_for_test(&t.p("dst/src/f"), "user.cockpit.test").unwrap(), b"file");
+        assert_eq!(ident::get_xattr_for_test(&t.p("dst/src"), "user.cockpit.test").unwrap(), b"dir");
+    }
+
+    // ----- 13. overwrite keeps the old item recoverable --------------------------------------------
+
+    #[test]
+    fn move_overwrite_undo_restores_both() {
+        let t = TempDir::new("owundo");
+        write(&t.p("src/f.txt"), "incoming");
+        write(&t.p("dst/f.txt"), "old");
+        write(&t.p("src/d/x"), "new-dir");
+        write(&t.p("dst/d/y"), "old-dir");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move { sources: vec![t.p("src/d"), t.p("src/f.txt")], dest_dir: t.p("dst") });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/f.txt")), "incoming");
+        assert_eq!(read(&t.p("dst/d/x")), "new-dir");
+        assert!(!t.p("dst/d/y").exists() && !t.p("src/f.txt").exists());
+        let Some(UndoRecord::Replaced { moves, created, replaced }) = d.undo.clone() else { panic!("{:?}", d.undo) };
+        assert_eq!(moves.len(), 2);
+        assert!(created.is_empty());
+        assert_eq!(replaced.len(), 2);
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("src/f.txt")), "incoming");
+        assert_eq!(read(&t.p("dst/f.txt")), "old");
+        assert_eq!(read(&t.p("src/d/x")), "new-dir");
+        assert_eq!(read(&t.p("dst/d/y")), "old-dir");
+    }
+
+    #[test]
+    fn overwrite_without_trash_falls_back_and_reports() {
+        let t = TempDir::new("notrash");
+        write(&t.p("src/notrash.txt"), "new");
+        write(&t.p("dst/notrash.txt"), "old");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Copy { sources: vec![t.p("src/notrash.txt")], dest_dir: t.p("dst") });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+        assert_eq!(d.state, JobState::Partial);
+        assert_eq!(read(&t.p("dst/notrash.txt")), "new");
+        assert!(d.status.errors.iter().any(|(_, m)| m.contains("could not be moved to the Trash")), "{:?}", d.status.errors);
+        assert!(d.undo.is_none());
+    }
+
+    #[test]
+    fn overwrite_refuses_when_destination_changed_after_decision() {
+        let t = TempDir::new("owchanged");
+        write(&t.p("src/f"), "new");
+        write(&t.p("dst/f"), "old");
+        let shared = Shared::default();
+        let ctx = egui::Context::default();
+        let mut r = test_runner(&shared, &ctx);
+        let seen = fs::symlink_metadata(t.p("dst/f")).unwrap();
+        write(&t.p("dst/f"), "edited meanwhile");
+        let p = r.replace(&t.p("src/f"), &t.p("dst/f"), false, &seen);
+        assert!(!p.complete);
+        assert_eq!(read(&t.p("dst/f")), "edited meanwhile");
+        assert!(r.undo_replaced.is_empty());
+        // no staging leftovers
+        assert_eq!(fs::read_dir(t.p("dst")).unwrap().count(), 1);
+    }
+
+    // ----- 14. exact trash entries ---------------------------------------------------------------
+
+    #[test]
+    fn trash_undo_restores_the_exact_entry() {
+        let t = TempDir::new("trashexact");
+        write(&t.p("f.txt"), "first");
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Trash { paths: vec![t.p("f.txt")] });
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        let Some(UndoRecord::TrashEntries(refs)) = d.undo.clone() else { panic!("{:?}", d.undo) };
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].original, t.p("f.txt"));
+        // later, another item with the same path is trashed (a newer entry)
+        write(&t.p("f.txt"), "second");
+        fake_trash::delete(&t.p("f.txt")).unwrap();
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("f.txt")), "first");
+        assert!(fake_trash::list().unwrap().iter().any(|it| it.original_path() == t.p("f.txt")));
+    }
+
+    #[test]
+    fn trash_entry_matching_is_unambiguous() {
+        let item = |id: &str, parent: &str, name: &str| trash::TrashItem {
+            id: id.into(),
+            name: name.into(),
+            original_parent: parent.into(),
+            time_deleted: 0,
+        };
+        let before: HashSet<OsString> = ["old".into()].into_iter().collect();
+        let after = vec![item("old", "/d", "a"), item("n1", "/d", "a"), item("n2", "/d", "b"), item("n3", "/d", "b")];
+        let got = match_new_entries(&before, &after, &["/d/a".into(), "/d/b".into(), "/d/c".into()]);
+        // "a": only the new entry counts; "b": two new candidates → unknown; "c": none
+        assert_eq!(got, vec![Some(OsString::from("n1")), None, None]);
+    }
+
+    // ----- 15. merge errors ------------------------------------------------------------------------
+
+    #[test]
+    fn merge_reports_unremovable_source_folder() {
+        let t = TempDir::new("mergeerr");
+        write(&t.p("ro/d/a.txt"), "A");
+        write(&t.p("dst/d/b.txt"), "B");
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        if File::create(t.p("ro/probe")).is_ok() {
+            fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+            return; // running as root: permissions are not enforced
+        }
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move { sources: vec![t.p("ro/d")], dest_dir: t.p("dst") });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, false)]);
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(d.state, JobState::Partial);
+        assert!(d.status.errors.iter().any(|(p, m)| *p == t.p("ro/d") && m.contains("could not be removed")), "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/d/a.txt")), "A");
+        assert!(t.p("ro/d").is_dir());
     }
 }
