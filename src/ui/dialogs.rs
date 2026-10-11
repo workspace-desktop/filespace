@@ -1,9 +1,24 @@
 //! Small modal dialogs.
+//!
+//! The `Dialog` variants are constructed by the app with fixed fields, so per-dialog caches
+//! (metadata, application lists, list selection) live in egui temp memory via [`session`]; a
+//! cache is dropped automatically when its dialog was not shown in the previous frame, so a
+//! reopened dialog always starts fresh.
 
-use crate::commands::Action;
-use crate::ui::Shared;
-use crate::workspace::Workspace;
-use std::path::PathBuf;
+use crate::commands::{Action, CommandId};
+use crate::fs::launch::{self, DesktopApp};
+use crate::fs::search::Fuzzy;
+use crate::fs::templates::TemplateNode;
+use crate::model::Entry;
+use crate::ui::goto::{display_path, fmt_size};
+use crate::ui::palette::{self, row_colors};
+use crate::ui::{Popup, Shared, Theme, icons};
+use crate::workspace::{Destination, Workspace};
+use egui::{Id, Key, RichText, vec2};
+use egui_phosphor::regular as ph;
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub enum PromptKind {
     NewFolder { dir: PathBuf },
@@ -12,26 +27,1153 @@ pub enum PromptKind {
 }
 
 pub enum Dialog {
-    Confirm { title: String, message: String, then: Action },
+    Confirm {
+        title: String,
+        message: String,
+        then: Action,
+    },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
-    Prompt { title: String, text: String, kind: PromptKind, just_opened: bool },
+    Prompt {
+        title: String,
+        text: String,
+        kind: PromptKind,
+        just_opened: bool,
+    },
     /// Properties of one or more items: name, location, type/mime, size (+ recursive stats for
     /// folders), counts, dates, permissions (rwx grid, editable via chmod), owner/group, link target.
-    Properties { paths: Vec<PathBuf> },
+    Properties {
+        paths: Vec<PathBuf>,
+    },
     /// Choose an application for the given files (apps_for_mime + "show all").
-    OpenWith { paths: Vec<PathBuf>, show_all: bool, filter: String },
+    OpenWith {
+        paths: Vec<PathBuf>,
+        show_all: bool,
+        filter: String,
+    },
     /// Search open and recently closed tabs.
-    SearchTabs { text: String, selected: usize, just_opened: bool },
+    SearchTabs {
+        text: String,
+        selected: usize,
+        just_opened: bool,
+    },
     /// Pick / delete saved layouts.
-    Layouts { selected: usize },
+    Layouts {
+        selected: usize,
+    },
     /// Pick a template to instantiate (palette "New Document").
-    NewDocument { dir: PathBuf },
+    NewDocument {
+        dir: PathBuf,
+    },
     /// Plain message with OK.
-    Message { title: String, message: String },
+    Message {
+        title: String,
+        message: String,
+    },
+}
+
+/// Per-dialog state kept in egui temp memory. `init` runs when the dialog (identified by `id`)
+/// was not shown in the previous frame, i.e. when it is (re)opened.
+pub fn session<T: Send + 'static>(ctx: &egui::Context, id: Id, init: impl FnOnce() -> T) -> Arc<Mutex<T>> {
+    let now = ctx.cumulative_frame_nr();
+    let prev = ctx.data(|d| d.get_temp::<(u64, Arc<Mutex<T>>)>(id));
+    let s = match prev {
+        Some((frame, s)) if frame + 1 >= now => s,
+        _ => Arc::new(Mutex::new(init())),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, (now, s.clone())));
+    s
 }
 
 /// Returns false when the dialog should close.
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Workspace) -> bool {
-    let _ = (ctx, dialog, sh, ws);
-    false
+    match dialog {
+        Dialog::Confirm { title, message, then } => confirm(ctx, sh, title, message, then),
+        Dialog::Prompt { title, text, kind, just_opened } => prompt(ctx, sh, title, text, kind, just_opened),
+        Dialog::Properties { paths } => properties(ctx, sh, paths),
+        Dialog::OpenWith { paths, show_all, filter } => open_with(ctx, sh, paths, show_all, filter),
+        Dialog::SearchTabs { text, selected, just_opened } => search_tabs(ctx, sh, ws, text, selected, just_opened),
+        Dialog::Layouts { selected } => layouts(ctx, sh, selected),
+        Dialog::NewDocument { dir } => new_document(ctx, sh, dir),
+        Dialog::Message { title, message } => message_box(ctx, sh, title, message),
+    }
+}
+
+fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(18.0).color(color));
+        ui.label(RichText::new(title).heading().color(theme.text));
+    });
+    ui.add_space(6.0);
+}
+
+fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_string()).color(fg)).fill(fill).min_size(vec2(84.0, 26.0))
+}
+
+// ------------------------------------------------------------------ Confirm / Message
+
+fn is_destructive(title: &str, then: &Action) -> bool {
+    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_)) || title.to_lowercase().contains("delete")
+}
+
+fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, then: &Action) -> bool {
+    let theme = sh.theme.clone();
+    let destructive = is_destructive(title, then);
+    let enter = !palette::take_key(ctx, Key::Enter).is_empty();
+    let escape = !palette::take_key(ctx, Key::Escape).is_empty();
+    if escape {
+        return false;
+    }
+    if enter {
+        sh.act(then.clone());
+        return false;
+    }
+    let mut result: Option<bool> = None;
+    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_confirm"), &theme, 420.0, |ui| {
+        let (icon, color) = if destructive { (ph::WARNING, theme.error) } else { (ph::INFO, theme.accent) };
+        title_row(ui, &theme, icon, title, color);
+        ui.label(RichText::new(message).color(theme.text));
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = title.split_whitespace().next().filter(|_| title.len() < 24).map(|_| title).unwrap_or("OK");
+            let fill = if destructive { theme.error } else { theme.accent };
+            if ui.add(accent_button(label, fill, egui::Color32::WHITE)).on_hover_text("Enter").clicked() {
+                result = Some(true);
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
+                result = Some(false);
+            }
+        });
+    });
+    match result {
+        Some(true) => {
+            sh.act(then.clone());
+            false
+        }
+        Some(false) => false,
+        None => !outside,
+    }
+}
+
+fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str) -> bool {
+    let theme = sh.theme.clone();
+    if !palette::take_key(ctx, Key::Enter).is_empty() || !palette::take_key(ctx, Key::Escape).is_empty() {
+        return false;
+    }
+    let mut close = false;
+    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_message"), &theme, 420.0, |ui| {
+        title_row(ui, &theme, ph::INFO, title, theme.accent);
+        ui.label(RichText::new(message).color(theme.text));
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(accent_button("OK", theme.accent, egui::Color32::WHITE)).clicked() {
+                close = true;
+            }
+        });
+    });
+    !(close || outside)
+}
+
+// ------------------------------------------------------------------ Prompt
+
+/// Validate a prompt value. `Err` blocks submitting; `Ok(Some(_))` is a non-blocking warning.
+pub fn validate_prompt(kind: &PromptKind, text: &str, layouts: &[String]) -> Result<Option<String>, String> {
+    let name = text.trim();
+    if name.is_empty() {
+        return Err("Enter a name".into());
+    }
+    match kind {
+        PromptKind::NewFolder { dir } | PromptKind::NewFile { dir } => {
+            if name.contains('/') {
+                return Err("Names cannot contain '/'".into());
+            }
+            if name == "." || name == ".." {
+                return Err("\".\" and \"..\" are reserved".into());
+            }
+            if name.contains('\0') {
+                return Err("Names cannot contain NUL".into());
+            }
+            if name.len() > 255 {
+                return Err("Name is too long (max 255 bytes)".into());
+            }
+            if dir.join(name).symlink_metadata().is_ok() {
+                return Err(format!("\"{name}\" already exists here"));
+            }
+            if name.starts_with('.') {
+                return Ok(Some("Names starting with '.' are hidden".into()));
+            }
+            Ok(None)
+        }
+        PromptKind::SaveLayout => {
+            if layouts.iter().any(|l| l == name) {
+                Ok(Some(format!("Replaces the saved layout \"{name}\"")))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn prompt(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    title: &str,
+    text: &mut String,
+    kind: &PromptKind,
+    just_opened: &mut bool,
+) -> bool {
+    let theme = sh.theme.clone();
+    let layouts: Vec<String> = sh.user.layouts.keys().cloned().collect();
+    let valid = validate_prompt(kind, text, &layouts);
+    let escape = !palette::take_key(ctx, Key::Escape).is_empty();
+    if escape {
+        return false;
+    }
+    let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
+    let id = Id::new("cockpit_prompt");
+    let edit_id = id.with("edit");
+    let first = std::mem::replace(just_opened, false);
+    if first {
+        palette::set_text_cursor(ctx, edit_id, text, true);
+    }
+    let mut cancel = false;
+    let (_, outside) = palette::dialog_shell(ctx, id, &theme, 400.0, |ui| {
+        let icon = match kind {
+            PromptKind::NewFolder { .. } => ph::FOLDER_PLUS,
+            PromptKind::NewFile { .. } => ph::FILE_PLUS,
+            PromptKind::SaveLayout => ph::SQUARES_FOUR,
+        };
+        title_row(ui, &theme, icon, title, theme.accent);
+        if let PromptKind::NewFolder { dir } | PromptKind::NewFile { dir } = kind {
+            ui.label(RichText::new(format!("in {}", display_path(dir))).small().color(theme.text_dim));
+        }
+        let r = egui::TextEdit::singleline(text)
+            .id(edit_id)
+            .desired_width(f32::INFINITY)
+            .return_key(None)
+            .margin(vec2(6.0, 5.0))
+            .show(ui)
+            .response
+            .response;
+        if first || ui.ctx().memory(|m| m.focused().is_none()) {
+            r.request_focus();
+        }
+        match &valid {
+            Err(e) => {
+                ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
+            }
+            Ok(Some(w)) => {
+                ui.colored_label(theme.warning, format!("{} {w}", ph::INFO));
+            }
+            Ok(None) => {
+                ui.label(" ");
+            }
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let label = if matches!(kind, PromptKind::SaveLayout) { "Save" } else { "Create" };
+            if ui.add_enabled(valid.is_ok(), accent_button(label, theme.accent, egui::Color32::WHITE)).clicked() {
+                submit = true;
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if cancel {
+        return false;
+    }
+    if submit && valid.is_ok() {
+        let name = text.trim().to_string();
+        sh.act(match kind {
+            PromptKind::NewFolder { dir } => Action::CreateFolder { dir: dir.clone(), name },
+            PromptKind::NewFile { dir } => Action::CreateFile { dir: dir.clone(), name },
+            PromptKind::SaveLayout => Action::SaveLayout(name),
+        });
+        return false;
+    }
+    !outside
+}
+
+// ------------------------------------------------------------------ Properties
+
+struct PropItem {
+    path: PathBuf,
+    entry: Option<Entry>,
+    error: Option<String>,
+    mime: String,
+    owner: String,
+    group: String,
+}
+
+struct PropsSession {
+    items: Vec<PropItem>,
+    chmod_error: Option<String>,
+}
+
+fn load_props(paths: &[PathBuf], sh: &Shared) -> PropsSession {
+    let items = paths
+        .iter()
+        .map(|p| match Entry::from_path(p) {
+            Ok(e) => {
+                if e.is_dir() {
+                    sh.dirs.request_stats(p);
+                }
+                PropItem {
+                    path: p.clone(),
+                    mime: launch::mime_of(p),
+                    owner: user_name(e.uid),
+                    group: group_name(e.gid),
+                    entry: Some(e),
+                    error: None,
+                }
+            }
+            Err(err) => PropItem {
+                path: p.clone(),
+                entry: None,
+                error: Some(err.to_string()),
+                mime: String::new(),
+                owner: String::new(),
+                group: String::new(),
+            },
+        })
+        .collect();
+    PropsSession { items, chmod_error: None }
+}
+
+/// User name for a uid (falls back to the number).
+pub fn user_name(uid: u32) -> String {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: all pointers refer to live, correctly sized buffers owned by this frame.
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
+        // SAFETY: pw_name points into `buf`, NUL-terminated by getpwuid_r.
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned()
+    } else {
+        uid.to_string()
+    }
+}
+
+/// Group name for a gid (falls back to the number).
+pub fn group_name(gid: u32) -> String {
+    let mut buf = vec![0 as libc::c_char; 4096];
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as above.
+    let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) };
+    if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
+        // SAFETY: gr_name points into `buf`, NUL-terminated.
+        unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }.to_string_lossy().into_owned()
+    } else {
+        gid.to_string()
+    }
+}
+
+/// Format a time with the configured strftime format (never panics on bad formats).
+pub fn fmt_time(t: Option<std::time::SystemTime>, fmt: &str) -> String {
+    use std::fmt::Write;
+    let Some(t) = t else { return "—".into() };
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    let mut s = String::new();
+    if write!(s, "{}", dt.format(fmt)).is_err() {
+        s.clear();
+        let _ = write!(s, "{}", dt.format("%Y-%m-%d %H:%M"));
+    }
+    s
+}
+
+fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
+    let theme = sh.theme.clone();
+    let id = Id::new("cockpit_properties");
+    let sess = session(ctx, id, || load_props(paths, sh));
+    let mut s = sess.lock();
+    if !palette::take_key(ctx, Key::Escape).is_empty() || !palette::take_key(ctx, Key::Enter).is_empty() {
+        return false;
+    }
+    let date_fmt = sh.cfg.date_format.clone();
+    let mut close = false;
+    let mut chmod: Option<(u32, bool)> = None;
+    let (_, outside) = palette::dialog_shell(ctx, id, &theme, 460.0, |ui| {
+        let n = s.items.len();
+        let ok: Vec<&PropItem> = s.items.iter().filter(|i| i.entry.is_some()).collect();
+        // header
+        ui.horizontal(|ui| {
+            let (glyph, color) = match (n, ok.first().and_then(|i| i.entry.as_ref())) {
+                (1, Some(e)) => icons::icon_for(e, &theme),
+                _ => (ph::FILES, theme.text_dim),
+            };
+            ui.label(RichText::new(glyph).size(32.0).color(color));
+            ui.vertical(|ui| {
+                let name = if n == 1 {
+                    s.items[0].path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+                } else {
+                    format!("{n} items")
+                };
+                ui.label(RichText::new(name).heading().color(theme.text));
+                let sub = if n == 1 {
+                    ok.first()
+                        .and_then(|i| i.entry.as_ref())
+                        .map(|e| format!("{} · {}", icons::type_label(e), ok[0].mime))
+                        .unwrap_or_default()
+                } else {
+                    let dirs = ok.iter().filter(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())).count();
+                    format!("{} files, {} folders", ok.len() - dirs, dirs)
+                };
+                ui.label(RichText::new(sub).small().color(theme.text_dim));
+            });
+        });
+        ui.separator();
+        for it in s.items.iter().filter(|i| i.error.is_some()) {
+            ui.colored_label(
+                theme.error,
+                format!("{} {}: {}", ph::WARNING_CIRCLE, it.path.display(), it.error.as_deref().unwrap_or("")),
+            );
+        }
+        egui::Grid::new(id.with("grid")).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+            let key = |ui: &mut egui::Ui, k: &str| {
+                ui.label(RichText::new(k).color(theme.text_dim));
+            };
+            // location
+            let parents: Vec<&Path> = s.items.iter().filter_map(|i| i.path.parent()).collect();
+            key(ui, "Location");
+            if let Some(first) = parents.first().filter(|f| parents.iter().all(|p| p == *f)) {
+                ui.label(display_path(first));
+            } else {
+                ui.label("Multiple folders");
+            }
+            ui.end_row();
+            // size
+            let mut bytes = 0u64;
+            let (mut files, mut dirs, mut pending) = (0u64, 0u64, false);
+            for it in &ok {
+                let e = it.entry.as_ref().unwrap();
+                if e.is_dir() {
+                    dirs += 1;
+                    match sh.dirs.stats(&it.path) {
+                        Some(st) => {
+                            bytes += st.bytes;
+                            files += st.files;
+                            dirs += st.dirs;
+                            pending |= !st.done;
+                        }
+                        None => pending = true,
+                    }
+                } else {
+                    files += 1;
+                    bytes += e.size.unwrap_or(0);
+                }
+            }
+            key(ui, "Size");
+            ui.label(format!(
+                "{} ({} bytes){}",
+                fmt_size(bytes),
+                group_digits(bytes),
+                if pending { " — calculating…" } else { "" }
+            ));
+            ui.end_row();
+            if ok.iter().any(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())) || n > 1 {
+                key(ui, "Contains");
+                ui.label(format!(
+                    "{} files, {} folders{}",
+                    group_digits(files),
+                    group_digits(dirs),
+                    if pending { "…" } else { "" }
+                ));
+                ui.end_row();
+            }
+            if n == 1 {
+                if let Some(e) = ok.first().and_then(|i| i.entry.as_ref()) {
+                    if let Some(t) = &e.link_target {
+                        key(ui, "Link target");
+                        ui.label(t.display().to_string());
+                        ui.end_row();
+                    }
+                    key(ui, "Modified");
+                    ui.label(fmt_time(e.modified, &date_fmt));
+                    ui.end_row();
+                    key(ui, "Created");
+                    ui.label(fmt_time(e.created, &date_fmt));
+                    ui.end_row();
+                    key(ui, "Accessed");
+                    ui.label(fmt_time(e.accessed, &date_fmt));
+                    ui.end_row();
+                    key(ui, "Owner");
+                    ui.label(format!("{} ({})", ok[0].owner, e.uid));
+                    ui.end_row();
+                    key(ui, "Group");
+                    ui.label(format!("{} ({})", ok[0].group, e.gid));
+                    ui.end_row();
+                }
+            }
+        });
+        if !ok.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Permissions").strong().color(theme.text));
+            egui::Grid::new(id.with("perm")).num_columns(4).spacing([16.0, 3.0]).show(ui, |ui| {
+                ui.label("");
+                for h in ["Read", "Write", "Execute"] {
+                    ui.label(RichText::new(h).small().color(theme.text_dim));
+                }
+                ui.end_row();
+                for (row, who) in ["Owner", "Group", "Others"].iter().enumerate() {
+                    ui.label(RichText::new(*who).color(theme.text_dim));
+                    for (col, _) in ["r", "w", "x"].iter().enumerate() {
+                        let bit = 1u32 << (8 - (row * 3 + col));
+                        let set = ok.iter().filter(|i| i.entry.as_ref().unwrap().mode & bit != 0).count();
+                        let mut v = set == ok.len();
+                        let mixed = set > 0 && set < ok.len();
+                        if ui.add(egui::Checkbox::without_text(&mut v).indeterminate(mixed)).changed() {
+                            chmod = Some((bit, v));
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+            if n == 1 {
+                let mode = ok[0].entry.as_ref().unwrap().mode;
+                ui.label(RichText::new(format!("{:04o}  {}", mode, mode_string(mode))).monospace().color(theme.text_dim));
+            }
+        }
+        if let Some(e) = &s.chmod_error {
+            ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
+        }
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add(accent_button("Close", theme.accent, egui::Color32::WHITE)).clicked() {
+                close = true;
+            }
+        });
+    });
+    if let Some((bit, on)) = chmod {
+        use std::os::unix::fs::PermissionsExt;
+        let mut errors = Vec::new();
+        for it in s.items.iter_mut() {
+            let Some(e) = it.entry.as_mut() else { continue };
+            let new = if on { e.mode | bit } else { e.mode & !bit };
+            match std::fs::set_permissions(&it.path, std::fs::Permissions::from_mode(new)) {
+                Ok(()) => e.mode = new,
+                Err(err) => errors.push(format!("{}: {err}", it.path.display())),
+            }
+        }
+        s.chmod_error = (!errors.is_empty()).then(|| errors.join("\n"));
+    }
+    !(close || outside)
+}
+
+fn mode_string(mode: u32) -> String {
+    let mut s = String::new();
+    for i in (0..9).rev() {
+        let c = ['x', 'w', 'r'][i % 3];
+        s.push(if mode & (1 << i) != 0 { c } else { '-' });
+    }
+    s
+}
+
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ Open With
+
+struct OpenWithSession {
+    mime: String,
+    apps: Arc<Vec<DesktopApp>>,
+    all: Option<Arc<Vec<DesktopApp>>>,
+    selected: usize,
+    just_opened: bool,
+    scroll: bool,
+    fuzzy: Fuzzy,
+}
+
+fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: &mut bool, filter: &mut String) -> bool {
+    let theme = sh.theme.clone();
+    let id = Id::new("cockpit_open_with");
+    let sess = session(ctx, id, || {
+        let mime = paths.first().map(|p| launch::mime_of(p)).unwrap_or_default();
+        OpenWithSession {
+            apps: Arc::new(launch::apps_for_mime(&mime)),
+            mime,
+            all: None,
+            selected: 0,
+            just_opened: true,
+            scroll: true,
+            fuzzy: Fuzzy::default(),
+        }
+    });
+    let mut s = sess.lock();
+    if *show_all && s.all.is_none() {
+        s.all = Some(Arc::new(launch::all_apps()));
+    }
+    let source = if *show_all { s.all.clone().unwrap_or_default() } else { s.apps.clone() };
+    let q = filter.trim().to_string();
+    let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, a) in source.iter().enumerate() {
+        if q.is_empty() {
+            rows.push((i, vec![]));
+        } else if let Some((_, hl)) = s.fuzzy.indices(&q, &a.name) {
+            rows.push((i, hl));
+        } else if s.fuzzy.score(&q, &a.id).is_some() {
+            rows.push((i, vec![]));
+        }
+    }
+    let mut sel = s.selected;
+    let keys = palette::list_keys(ctx, &mut sel, rows.len());
+    s.selected = sel;
+    if keys.moved {
+        s.scroll = true;
+    }
+    if keys.escape {
+        return false;
+    }
+    let mut chosen: Option<String> = None;
+    if keys.accept.is_some() {
+        chosen = rows.get(s.selected).map(|(i, _)| source[*i].id.clone());
+    }
+    let first = std::mem::replace(&mut s.just_opened, false);
+    let scroll = std::mem::replace(&mut s.scroll, false);
+    let mut toggled = false;
+    let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
+        let what = if paths.len() == 1 {
+            paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        } else {
+            format!("{} files", paths.len())
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Open {what} with…")).strong().color(theme.text));
+            ui.label(RichText::new(&s.mime).small().color(theme.text_dim));
+        });
+        let r = palette::search_field(ui, &theme, id.with("q"), filter, "Filter applications…", first);
+        palette::keep_focus(&r);
+        if r.changed() {
+            s.selected = 0;
+            s.scroll = true;
+        }
+        palette::list_area(ui, "open_with_list", palette::max_list_height(ctx), |ui| {
+            if rows.is_empty() {
+                let msg = if source.is_empty() && !*show_all {
+                    "No applications registered for this type — try \"Show all applications\""
+                } else {
+                    "No matches"
+                };
+                palette::no_matches_row(ui, &theme, msg);
+            }
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            for (ri, (i, hl)) in rows.iter().enumerate() {
+                let a = &source[*i];
+                let selected = ri == s.selected;
+                let (resp, rect) = palette::list_row(ui, &theme, selected, 26.0, scroll);
+                let (text, dim) = row_colors(&theme, selected);
+                ui.painter().text(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    if a.terminal { ph::TERMINAL_WINDOW } else { ph::APP_WINDOW },
+                    body.clone(),
+                    dim,
+                );
+                let mut right = rect.right() - 8.0;
+                if a.is_default {
+                    right = palette::paint_chip(ui, &theme, right, rect.center().y, "default", dim) - 6.0;
+                }
+                let x1 = rect.left() + 32.0;
+                let hlc = if selected { theme.selection_text } else { theme.accent };
+                let lr = palette::paint_job_centered(
+                    ui,
+                    rect,
+                    x1,
+                    palette::highlight_job(&a.name, hl, body.clone(), text, hlc),
+                    (right - x1) * 0.6,
+                );
+                palette::paint_job_centered(
+                    ui,
+                    rect,
+                    lr.right() + 10.0,
+                    palette::plain_job(&a.id, small.clone(), dim),
+                    right - lr.right() - 16.0,
+                );
+                if resp.clicked() {
+                    chosen = Some(a.id.clone());
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            if ui.checkbox(show_all, "Show all applications").changed() {
+                toggled = true;
+            }
+        });
+        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "open"), ("Escape", "dismiss")]);
+    });
+    if toggled {
+        s.selected = 0;
+        s.scroll = true;
+    }
+    if let Some(desktop_id) = chosen {
+        sh.act(Action::OpenWithApp { paths: paths.to_vec(), desktop_id });
+        return false;
+    }
+    !outside
+}
+
+// ------------------------------------------------------------------ Search Tabs
+
+struct TabRow {
+    title: String,
+    path: PathBuf,
+    /// (panel, index) for open tabs; None for closed ones.
+    open: Option<(crate::workspace::PanelId, usize)>,
+    panel_no: usize,
+    active: bool,
+    hl: Vec<usize>,
+}
+
+struct FuzzySession {
+    fuzzy: Fuzzy,
+    scroll: bool,
+    filter: String,
+    selected: usize,
+    just_opened: bool,
+}
+
+fn fuzzy_session(ctx: &egui::Context, id: Id) -> Arc<Mutex<FuzzySession>> {
+    session(ctx, id, || FuzzySession {
+        fuzzy: Fuzzy::default(),
+        scroll: true,
+        filter: String::new(),
+        selected: 0,
+        just_opened: true,
+    })
+}
+
+fn search_tabs(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    ws: &Workspace,
+    text: &mut String,
+    selected: &mut usize,
+    just_opened: &mut bool,
+) -> bool {
+    let theme = sh.theme.clone();
+    let id = Id::new("cockpit_search_tabs");
+    let sess = fuzzy_session(ctx, id);
+    let mut s = sess.lock();
+    let q = text.trim().to_string();
+    let mut rows: Vec<TabRow> = Vec::new();
+    for (pn, pid) in ws.panel_order().iter().enumerate() {
+        let Some(p) = ws.panel(*pid) else { continue };
+        for (i, t) in p.tabs.iter().enumerate() {
+            rows.push(TabRow {
+                title: t.title(),
+                path: t.location.clone(),
+                open: Some((p.id, i)),
+                panel_no: pn + 1,
+                active: ws.focused == p.id && p.active == i,
+                hl: vec![],
+            });
+        }
+    }
+    let mut seen: Vec<PathBuf> = Vec::new();
+    for c in ws.closed_tabs.iter().rev() {
+        if seen.contains(&c.location) {
+            continue;
+        }
+        seen.push(c.location.clone());
+        let title =
+            c.location.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.location.display().to_string());
+        rows.push(TabRow { title, path: c.location.clone(), open: None, panel_no: 0, active: false, hl: vec![] });
+    }
+    if !q.is_empty() {
+        let mut scored: Vec<(u32, TabRow)> = Vec::new();
+        for mut r in rows {
+            let shown = display_path(&r.path);
+            if let Some((sc, hl)) = palette::best_score(&mut s.fuzzy, &q, &r.title, &[&shown]) {
+                r.hl = hl;
+                scored.push((sc + if r.open.is_some() { 1 } else { 0 }, r));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        rows = scored.into_iter().map(|(_, r)| r).collect();
+    }
+    let keys = palette::list_keys(ctx, selected, rows.len());
+    if keys.moved {
+        s.scroll = true;
+    }
+    if keys.escape {
+        return false;
+    }
+    let mut chosen: Option<usize> = None;
+    if keys.accept.is_some() && *selected < rows.len() {
+        chosen = Some(*selected);
+    }
+    let first = std::mem::replace(just_opened, false);
+    let scroll = std::mem::replace(&mut s.scroll, false);
+    let (_, outside) = palette::popup_shell(ctx, id, &theme, palette::POPUP_WIDTH, |ui| {
+        let r = palette::search_field_with_icon(ui, &theme, id.with("q"), text, "Search open and closed tabs…", first, ph::TABS);
+        palette::keep_focus(&r);
+        if r.changed() {
+            *selected = 0;
+            s.scroll = true;
+        }
+        palette::list_area(ui, "search_tabs_list", palette::max_list_height(ctx), |ui| {
+            if rows.is_empty() {
+                palette::no_matches_row(ui, &theme, "No matches");
+            }
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            for (i, r) in rows.iter().enumerate() {
+                let sel = i == *selected;
+                let (resp, rect) = palette::list_row(ui, &theme, sel, 26.0, scroll);
+                let (text_c, dim) = row_colors(&theme, sel);
+                let glyph = if r.open.is_some() { ph::FOLDER } else { ph::CLOCK_COUNTER_CLOCKWISE };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    body.clone(),
+                    if sel {
+                        theme.selection_text
+                    } else if r.open.is_some() {
+                        theme.folder
+                    } else {
+                        theme.text_dim
+                    },
+                );
+                let tag = match r.open {
+                    Some(_) if r.active => format!("Panel {} · current", r.panel_no),
+                    Some(_) => format!("Panel {}", r.panel_no),
+                    None => "closed".to_string(),
+                };
+                let right = palette::paint_chip(ui, &theme, rect.right() - 8.0, rect.center().y, &tag, dim) - 8.0;
+                let x1 = rect.left() + 32.0;
+                let hlc = if sel { theme.selection_text } else { theme.accent };
+                let title_c = if r.open.is_some() { text_c } else { dim };
+                let lr = palette::paint_job_centered(
+                    ui,
+                    rect,
+                    x1,
+                    palette::highlight_job(&r.title, &r.hl, body.clone(), title_c, hlc),
+                    (right - x1) * 0.5,
+                );
+                palette::paint_job_centered(
+                    ui,
+                    rect,
+                    lr.right() + 10.0,
+                    palette::plain_job(&display_path(&r.path), small.clone(), dim),
+                    right - lr.right() - 14.0,
+                );
+                if resp.clicked() {
+                    chosen = Some(i);
+                }
+            }
+        });
+        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "switch"), ("Escape", "dismiss")]);
+    });
+    if let Some(i) = chosen {
+        let r = &rows[i];
+        match r.open {
+            Some((panel, index)) => sh.act(Action::ActivateTab { panel, index }),
+            None => sh.act(Action::Navigate { tab: None, path: r.path.clone(), dest: Destination::NewTab }),
+        }
+        return false;
+    }
+    !outside
+}
+
+// ------------------------------------------------------------------ Layouts
+
+fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
+    let theme = sh.theme.clone();
+    let id = Id::new("cockpit_layouts");
+    let sess = fuzzy_session(ctx, id);
+    let mut s = sess.lock();
+    let q = s.filter.trim().to_string();
+    let mut rows: Vec<(String, String, Vec<usize>)> = Vec::new();
+    for (name, l) in sh.user.layouts.iter() {
+        let tabs: usize = l.panels.iter().map(|p| p.tabs.len()).sum();
+        let detail = format!("{} panel{}, {} tab{}", l.panels.len(), plural(l.panels.len()), tabs, plural(tabs));
+        if q.is_empty() {
+            rows.push((name.clone(), detail, vec![]));
+        } else if let Some((_, hl)) = s.fuzzy.indices(&q, name) {
+            rows.push((name.clone(), detail, hl));
+        }
+    }
+    let keys = palette::list_keys(ctx, selected, rows.len());
+    if keys.moved {
+        s.scroll = true;
+    }
+    if keys.escape {
+        return false;
+    }
+    let mut chosen: Option<String> = None;
+    if keys.accept.is_some() {
+        chosen = rows.get(*selected).map(|r| r.0.clone());
+    }
+    let first = std::mem::replace(&mut s.just_opened, false);
+    let scroll = std::mem::replace(&mut s.scroll, false);
+    let mut save_new = false;
+    let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
+        let FuzzySession { filter, .. } = &mut *s;
+        let r =
+            palette::search_field_with_icon(ui, &theme, id.with("q"), filter, "Load a saved layout…", first, ph::SQUARES_FOUR);
+        palette::keep_focus(&r);
+        if r.changed() {
+            *selected = 0;
+        }
+        palette::list_area(ui, "layouts_list", palette::max_list_height(ctx), |ui| {
+            if rows.is_empty() {
+                let msg = if sh.user.layouts.is_empty() { "No saved layouts yet" } else { "No matches" };
+                palette::no_matches_row(ui, &theme, msg);
+            }
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            let small = egui::TextStyle::Small.resolve(ui.style());
+            for (i, (name, detail, hl)) in rows.iter().enumerate() {
+                let sel = i == *selected;
+                let (resp, rect) = palette::list_row(ui, &theme, sel, 26.0, scroll);
+                let (text_c, dim) = row_colors(&theme, sel);
+                ui.painter().text(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    ph::SQUARES_FOUR,
+                    body.clone(),
+                    dim,
+                );
+                let x1 = rect.left() + 32.0;
+                let hlc = if sel { theme.selection_text } else { theme.accent };
+                let lr = palette::paint_job_centered(
+                    ui,
+                    rect,
+                    x1,
+                    palette::highlight_job(name, hl, body.clone(), text_c, hlc),
+                    rect.width() * 0.5,
+                );
+                palette::paint_job_centered(
+                    ui,
+                    rect,
+                    lr.right() + 10.0,
+                    palette::plain_job(detail, small.clone(), dim),
+                    rect.right() - lr.right() - 18.0,
+                );
+                if resp.clicked() {
+                    chosen = Some(name.clone());
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            if ui.button(format!("{} Save current layout…", ph::PLUS)).clicked() {
+                save_new = true;
+            }
+        });
+        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "load"), ("Escape", "dismiss")]);
+    });
+    if save_new {
+        *sh.open_popup = Some(Popup::Dialog(Dialog::Prompt {
+            title: "Save Layout".into(),
+            text: String::new(),
+            kind: PromptKind::SaveLayout,
+            just_opened: true,
+        }));
+        return false;
+    }
+    if let Some(name) = chosen {
+        sh.act(Action::LoadLayout(name));
+        return false;
+    }
+    !outside
+}
+
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
+}
+
+// ------------------------------------------------------------------ New Document
+
+/// Flatten the template tree into ("Folder › Name", path) pairs.
+pub fn flatten_templates(nodes: &[TemplateNode]) -> Vec<(String, PathBuf)> {
+    fn walk(nodes: &[TemplateNode], prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+        for n in nodes {
+            let label = if prefix.is_empty() { n.label.clone() } else { format!("{prefix} › {}", n.label) };
+            if n.is_dir {
+                walk(&n.children, &label, out);
+            } else {
+                out.push((label, n.path.clone()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(nodes, "", &mut out);
+    out
+}
+
+fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
+    let theme = sh.theme.clone();
+    let id = Id::new("cockpit_new_document");
+    let sess = fuzzy_session(ctx, id);
+    let mut s = sess.lock();
+    let all = flatten_templates(sh.templates);
+    let q = s.filter.trim().to_string();
+    // row 0 is always "Empty File" (template None)
+    let mut rows: Vec<(String, Option<PathBuf>, Vec<usize>)> = Vec::new();
+    if q.is_empty() || s.fuzzy.score(&q, "Empty File").is_some() {
+        let hl = if q.is_empty() { vec![] } else { s.fuzzy.indices(&q, "Empty File").map(|x| x.1).unwrap_or_default() };
+        rows.push(("Empty File".into(), None, hl));
+    }
+    for (label, path) in &all {
+        if q.is_empty() {
+            rows.push((label.clone(), Some(path.clone()), vec![]));
+        } else if let Some((_, hl)) = s.fuzzy.indices(&q, label) {
+            rows.push((label.clone(), Some(path.clone()), hl));
+        }
+    }
+    let mut sel = s.selected;
+    let keys = palette::list_keys(ctx, &mut sel, rows.len());
+    s.selected = sel;
+    if keys.moved {
+        s.scroll = true;
+    }
+    if keys.escape {
+        return false;
+    }
+    let mut chosen: Option<Option<PathBuf>> = None;
+    if keys.accept.is_some() {
+        chosen = rows.get(s.selected).map(|r| r.1.clone());
+    }
+    let first = std::mem::replace(&mut s.just_opened, false);
+    let scroll = std::mem::replace(&mut s.scroll, false);
+    let mut open_folder = false;
+    let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
+        let selected = s.selected;
+        let FuzzySession { filter, selected: sel_mut, scroll: scroll_mut, .. } = &mut *s;
+        let r = palette::search_field_with_icon(
+            ui,
+            &theme,
+            id.with("q"),
+            filter,
+            "New document from template…",
+            first,
+            ph::FILE_PLUS,
+        );
+        palette::keep_focus(&r);
+        if r.changed() {
+            *sel_mut = 0;
+            *scroll_mut = true;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("in {}", display_path(dir))).small().color(theme.text_dim));
+        });
+        palette::list_area(ui, "new_doc_list", palette::max_list_height(ctx), |ui| {
+            if rows.is_empty() {
+                palette::no_matches_row(ui, &theme, "No matches");
+            }
+            let body = egui::TextStyle::Body.resolve(ui.style());
+            for (i, (label, path, hl)) in rows.iter().enumerate() {
+                let sel = i == selected;
+                let (resp, rect) = palette::list_row(ui, &theme, sel, 26.0, scroll);
+                let (text_c, _) = row_colors(&theme, sel);
+                let (glyph, color) = match path {
+                    Some(p) => icons::icon_for(&crate::ui::goto::fake_entry(p, false), &theme),
+                    None => (ph::FILE_DASHED, theme.text_dim),
+                };
+                ui.painter().text(
+                    egui::pos2(rect.left() + 16.0, rect.center().y),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    body.clone(),
+                    if sel { theme.selection_text } else { color },
+                );
+                let hlc = if sel { theme.selection_text } else { theme.accent };
+                palette::paint_job_centered(
+                    ui,
+                    rect,
+                    rect.left() + 32.0,
+                    palette::highlight_job(label, hl, body.clone(), text_c, hlc),
+                    rect.width() - 40.0,
+                );
+                if resp.clicked() {
+                    chosen = Some(path.clone());
+                }
+            }
+        });
+        if all.is_empty() {
+            ui.add_space(4.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Put files in ~/Templates to see them here").color(theme.text_dim));
+                if ui.button(format!("{} Open Templates Folder", ph::FOLDER_OPEN)).clicked() {
+                    open_folder = true;
+                }
+            });
+            ui.add_space(4.0);
+        }
+        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "create"), ("Escape", "dismiss")]);
+    });
+    if open_folder {
+        sh.run(CommandId::OpenTemplatesFolder);
+        return false;
+    }
+    match chosen {
+        Some(Some(template)) => {
+            sh.act(Action::CreateFromTemplate { template, dir: dir.to_path_buf() });
+            false
+        }
+        Some(None) => {
+            *sh.open_popup = Some(Popup::Dialog(Dialog::Prompt {
+                title: "New Empty File".into(),
+                text: "New File".into(),
+                kind: PromptKind::NewFile { dir: dir.to_path_buf() },
+                just_opened: true,
+            }));
+            false
+        }
+        None => !outside,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_validation() {
+        let dir = std::env::temp_dir();
+        let k = PromptKind::NewFolder { dir: dir.clone() };
+        assert!(validate_prompt(&k, "", &[]).is_err());
+        assert!(validate_prompt(&k, "a/b", &[]).is_err());
+        assert!(validate_prompt(&k, "..", &[]).is_err());
+        assert!(validate_prompt(&k, "cockpit-surely-free-name-☃", &[]).unwrap().is_none());
+        assert!(validate_prompt(&PromptKind::SaveLayout, "x", &["x".into()]).unwrap().is_some());
+    }
+
+    #[test]
+    fn flatten() {
+        let t = vec![TemplateNode {
+            label: "Office".into(),
+            path: "/t/Office".into(),
+            is_dir: true,
+            children: vec![TemplateNode {
+                label: "Sheet".into(),
+                path: "/t/Office/Sheet.ods".into(),
+                is_dir: false,
+                children: vec![],
+            }],
+        }];
+        assert_eq!(flatten_templates(&t), vec![("Office › Sheet".to_string(), PathBuf::from("/t/Office/Sheet.ods"))]);
+    }
+
+    #[test]
+    fn modes() {
+        assert_eq!(mode_string(0o754), "rwxr-xr--");
+        assert_eq!(group_digits(1234567), "1,234,567");
+    }
 }

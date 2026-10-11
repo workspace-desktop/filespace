@@ -2,8 +2,482 @@
 //! search box (matches labels and descriptions), grouped (Appearance, Files, Layout,
 //! Integration, Key Bindings with conflict display). Edits a draft and applies live.
 
-use crate::config::Config;
-use crate::ui::Shared;
+use crate::commands::{Chord, CommandId};
+use crate::config::{ClickMode, Config, InspectorDock, ThemeChoice};
+use crate::fs::search::Fuzzy;
+use crate::model::{GroupBy, SortKey, ViewMode};
+use crate::ui::palette;
+use crate::ui::{Shared, Theme};
+use egui::{Id, Key, RichText, Ui, vec2};
+use egui_phosphor::regular as ph;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Appearance,
+    Files,
+    Layout,
+    Integration,
+    KeyBindings,
+}
+
+impl Category {
+    pub const ALL: [Category; 5] =
+        [Category::Appearance, Category::Files, Category::Layout, Category::Integration, Category::KeyBindings];
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Appearance => "Appearance",
+            Category::Files => "Files & Folders",
+            Category::Layout => "Layout",
+            Category::Integration => "Integration",
+            Category::KeyBindings => "Key Bindings",
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            Category::Appearance => ph::PALETTE,
+            Category::Files => ph::FOLDERS,
+            Category::Layout => ph::SQUARES_FOUR,
+            Category::Integration => ph::TERMINAL_WINDOW,
+            Category::KeyBindings => ph::KEYBOARD,
+        }
+    }
+}
+
+/// How a setting is edited.
+pub enum Kind {
+    Bool(fn(&Config) -> bool, fn(&mut Config, bool)),
+    Choice(fn(&Config) -> usize, fn(&mut Config, usize), &'static [&'static str]),
+    Slider {
+        get: fn(&Config) -> f32,
+        set: fn(&mut Config, f32),
+        min: f32,
+        max: f32,
+        step: f64,
+        suffix: &'static str,
+    },
+    Text {
+        field: fn(&mut Config) -> &mut String,
+        hint: &'static str,
+    },
+    /// Custom control drawing directly on the draft.
+    Custom(fn(&mut Ui, &mut Config, &Theme)),
+}
+
+pub struct SettingDef {
+    pub category: Category,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub kind: Kind,
+}
+
+fn s(category: Category, label: &'static str, description: &'static str, kind: Kind) -> SettingDef {
+    SettingDef { category, label, description, kind }
+}
+
+/// The table of every user-facing `Config` field (`schema_version` is internal; `keymap` is
+/// edited in the Key Bindings section).
+pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
+    use Category::*;
+    vec![
+        // ---------------- appearance
+        s(
+            Appearance,
+            "Theme",
+            "Follow the system light/dark preference or force one",
+            Kind::Choice(
+                |c| match c.theme {
+                    ThemeChoice::FollowSystem => 0,
+                    ThemeChoice::Dark => 1,
+                    ThemeChoice::Light => 2,
+                },
+                |c, v| c.theme = [ThemeChoice::FollowSystem, ThemeChoice::Dark, ThemeChoice::Light][v],
+                &["Follow system", "Dark", "Light"],
+            ),
+        ),
+        s(
+            Appearance,
+            "Dark color scheme",
+            "Color scheme used in dark mode",
+            Kind::Custom(|ui, c, _| scheme_combo(ui, "dark_scheme", &mut c.dark_scheme)),
+        ),
+        s(
+            Appearance,
+            "Light color scheme",
+            "Color scheme used in light mode",
+            Kind::Custom(|ui, c, _| scheme_combo(ui, "light_scheme", &mut c.light_scheme)),
+        ),
+        s(
+            Appearance,
+            "UI font size",
+            "Text size of the interface",
+            Kind::Slider {
+                get: |c| c.ui_font_size,
+                set: |c, v| c.ui_font_size = v,
+                min: 9.0,
+                max: 24.0,
+                step: 0.5,
+                suffix: " pt",
+            },
+        ),
+        s(
+            Appearance,
+            "Inspector font size",
+            "Text size of previews in the Inspector",
+            Kind::Slider {
+                get: |c| c.inspector_font_size,
+                set: |c, v| c.inspector_font_size = v,
+                min: 9.0,
+                max: 24.0,
+                step: 0.5,
+                suffix: " pt",
+            },
+        ),
+        s(
+            Appearance,
+            "Density",
+            "Spacing between rows and controls",
+            Kind::Choice(|c| c.density.min(2) as usize, |c, v| c.density = v as u8, &["Compact", "Normal", "Comfortable"]),
+        ),
+        s(
+            Appearance,
+            "Rounded corners",
+            "Round the corners of popups, rows and buttons",
+            Kind::Bool(|c| c.rounded_corners, |c, v| c.rounded_corners = v),
+        ),
+        s(
+            Appearance,
+            "Animations",
+            "Animate thumbnails fading in, tree expansion and scrolling",
+            Kind::Bool(|c| c.animations, |c, v| c.animations = v),
+        ),
+        s(
+            Appearance,
+            "Alternating rows",
+            "Shade every other row in Details and Tree views",
+            Kind::Bool(|c| c.alternating_rows, |c, v| c.alternating_rows = v),
+        ),
+        s(
+            Appearance,
+            "Inactive panel opacity",
+            "Dim the content of panels that do not have keyboard focus",
+            Kind::Slider {
+                get: |c| c.inactive_panel_opacity * 100.0,
+                set: |c, v| c.inactive_panel_opacity = v / 100.0,
+                min: 30.0,
+                max: 100.0,
+                step: 1.0,
+                suffix: " %",
+            },
+        ),
+        s(
+            Appearance,
+            "Tooltips",
+            "Show tooltips when hovering buttons and items",
+            Kind::Bool(|c| c.show_tooltips, |c, v| c.show_tooltips = v),
+        ),
+        // ---------------- files
+        s(
+            Files,
+            "Show hidden files",
+            "Show dotfiles and other hidden items",
+            Kind::Bool(|c| c.show_hidden, |c, v| c.show_hidden = v),
+        ),
+        s(
+            Files,
+            "Show file extensions",
+            "Show extensions in file names",
+            Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
+        ),
+        s(Files, "Folders first", "Sort folders before files", Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v)),
+        s(
+            Files,
+            "Compact paths",
+            "Shorten long paths in the breadcrumb header (…/parent/folder)",
+            Kind::Bool(|c| c.compact_paths, |c, v| c.compact_paths = v),
+        ),
+        s(
+            Files,
+            "Thumbnails",
+            "Load image and video thumbnails in views",
+            Kind::Bool(|c| c.show_thumbnails, |c, v| c.show_thumbnails = v),
+        ),
+        s(
+            Files,
+            "Click to open",
+            "Whether a single or double click opens items",
+            Kind::Choice(
+                |c| match c.click_mode {
+                    ClickMode::Double => 0,
+                    ClickMode::SingleFolders => 1,
+                    ClickMode::Single => 2,
+                },
+                |c, v| c.click_mode = [ClickMode::Double, ClickMode::SingleFolders, ClickMode::Single][v],
+                &["Double-click opens", "Single-click opens folders", "Single-click opens everything"],
+            ),
+        ),
+        s(
+            Files,
+            "Double-click background goes up",
+            "Double-clicking empty space opens the parent folder",
+            Kind::Bool(|c| c.background_double_click_up, |c, v| c.background_double_click_up = v),
+        ),
+        s(
+            Files,
+            "Confirm moving to trash",
+            "Ask before moving items to the trash",
+            Kind::Bool(|c| c.confirm_trash, |c, v| c.confirm_trash = v),
+        ),
+        s(
+            Files,
+            "Confirm permanent delete",
+            "Ask before deleting items permanently",
+            Kind::Bool(|c| c.confirm_delete, |c, v| c.confirm_delete = v),
+        ),
+        s(
+            Files,
+            "Calculate folder sizes",
+            "Compute folder sizes in the background (size column, properties)",
+            Kind::Bool(|c| c.calculate_folder_sizes, |c, v| c.calculate_folder_sizes = v),
+        ),
+        s(
+            Files,
+            "Locale dates",
+            "Format dates using your locale instead of the custom format",
+            Kind::Bool(|c| c.locale_dates, |c, v| c.locale_dates = v),
+        ),
+        s(Files, "Date format", "strftime-style format for dates, e.g. %Y-%m-%d %H:%M", Kind::Custom(date_format_control)),
+        s(
+            Files,
+            "Track recent locations",
+            "Remember visited folders for GoTo and Quick Access",
+            Kind::Bool(|c| c.track_recents, |c, v| c.track_recents = v),
+        ),
+        s(
+            Files,
+            "Asset cache size",
+            "Memory budget for thumbnails and previews",
+            Kind::Slider {
+                get: |c| c.asset_cache_mb as f32,
+                set: |c, v| c.asset_cache_mb = v.round() as u32,
+                min: 32.0,
+                max: 4096.0,
+                step: 32.0,
+                suffix: " MB",
+            },
+        ),
+        s(
+            Files,
+            "Default view",
+            "View mode for folders without saved settings",
+            Kind::Choice(
+                |c| match c.default_view.mode {
+                    ViewMode::Details => 0,
+                    ViewMode::List => 1,
+                    ViewMode::Grid => 2,
+                    ViewMode::Tree => 3,
+                },
+                |c, v| c.default_view.mode = [ViewMode::Details, ViewMode::List, ViewMode::Grid, ViewMode::Tree][v],
+                &["Details", "List", "Icons", "Tree"],
+            ),
+        ),
+        s(
+            Files,
+            "Default sort",
+            "Sort order for folders without saved settings",
+            Kind::Choice(
+                |c| match c.default_view.sort.key {
+                    SortKey::Name => 0,
+                    SortKey::Size => 1,
+                    SortKey::Modified => 2,
+                    SortKey::Created => 3,
+                    SortKey::Type => 4,
+                },
+                |c, v| {
+                    c.default_view.sort.key =
+                        [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created, SortKey::Type][v]
+                },
+                &["Name", "Size", "Date modified", "Date created", "Type"],
+            ),
+        ),
+        s(
+            Files,
+            "Default sort ascending",
+            "Sort ascending (A→Z, small→large, old→new)",
+            Kind::Bool(|c| c.default_view.sort.ascending, |c, v| c.default_view.sort.ascending = v),
+        ),
+        s(
+            Files,
+            "Default grouping",
+            "Grouping for folders without saved settings",
+            Kind::Choice(
+                |c| match c.default_view.group {
+                    GroupBy::None => 0,
+                    GroupBy::Type => 1,
+                    GroupBy::Modified => 2,
+                    GroupBy::Size => 3,
+                },
+                |c, v| c.default_view.group = [GroupBy::None, GroupBy::Type, GroupBy::Modified, GroupBy::Size][v],
+                &["None", "Type", "Date modified", "Size"],
+            ),
+        ),
+        s(
+            Files,
+            "Default icon size",
+            "Icon size (zoom) for folders without saved settings",
+            Kind::Slider {
+                get: |c| c.default_view.zoom,
+                set: |c, v| c.default_view.zoom = v,
+                min: 16.0,
+                max: 256.0,
+                step: 4.0,
+                suffix: " px",
+            },
+        ),
+        // ---------------- layout
+        s(
+            Layout,
+            "Quick Access sidebar",
+            "Show the bookmarks/places/drives sidebar",
+            Kind::Bool(|c| c.show_sidebar, |c, v| c.show_sidebar = v),
+        ),
+        s(
+            Layout,
+            "Sidebar width",
+            "Default width of the Quick Access sidebar",
+            Kind::Slider {
+                get: |c| c.sidebar_width,
+                set: |c, v| c.sidebar_width = v,
+                min: 120.0,
+                max: 480.0,
+                step: 4.0,
+                suffix: " px",
+            },
+        ),
+        s(Layout, "Inspector", "Show the Inspector preview panel", Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v)),
+        s(
+            Layout,
+            "Inspector position",
+            "Dock the Inspector on the right or at the bottom",
+            Kind::Choice(
+                |c| match c.inspector_dock {
+                    InspectorDock::Right => 0,
+                    InspectorDock::Bottom => 1,
+                },
+                |c, v| c.inspector_dock = [InspectorDock::Right, InspectorDock::Bottom][v],
+                &["Right", "Bottom"],
+            ),
+        ),
+        s(
+            Layout,
+            "Inspector size",
+            "Default width (or height when docked at the bottom) of the Inspector",
+            Kind::Slider {
+                get: |c| c.inspector_size,
+                set: |c, v| c.inspector_size = v,
+                min: 160.0,
+                max: 900.0,
+                step: 10.0,
+                suffix: " px",
+            },
+        ),
+        // ---------------- integration
+        s(
+            Integration,
+            "Terminal command",
+            "Command used by Open Terminal Here; {dir} is replaced by the folder. Empty = auto-detect",
+            Kind::Text { field: terminal_field, hint: "auto-detect (e.g. kitty --directory {dir})" },
+        ),
+        s(
+            Integration,
+            "Search ignore list",
+            "Folder names skipped when flattening/searching (comma separated)",
+            Kind::Custom(search_ignore_control),
+        ),
+        s(
+            Integration,
+            "Favorite commands",
+            "Commands pinned to the top of the Command Palette (star them there with Ctrl+D)",
+            Kind::Custom(favorites_control),
+        ),
+    ]
+});
+
+fn terminal_field(c: &mut Config) -> &mut String {
+    &mut c.terminal
+}
+
+/// Built-in color scheme names.
+pub fn scheme_names() -> Vec<String> {
+    Theme::builtin().into_iter().map(|t| t.name).collect()
+}
+
+fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
+    egui::ComboBox::from_id_salt(salt).selected_text(value.as_str()).width(200.0).show_ui(ui, |ui| {
+        for n in scheme_names() {
+            ui.selectable_value(value, n.clone(), n);
+        }
+    });
+}
+
+/// Render `fmt` with chrono without panicking on invalid specifiers.
+pub fn date_example(fmt: &str) -> Result<String, ()> {
+    use std::fmt::Write;
+    let mut s = String::new();
+    write!(s, "{}", chrono::Local::now().format(fmt)).map_err(|_| ())?;
+    Ok(s)
+}
+
+fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
+    ui.vertical(|ui| {
+        ui.add(egui::TextEdit::singleline(&mut c.date_format).desired_width(200.0).id_salt("opt_date_format"));
+        match date_example(&c.date_format) {
+            Ok(ex) => ui.label(RichText::new(format!("e.g. {ex}")).small().color(theme.text_dim)),
+            Err(()) => ui.label(RichText::new("Invalid format").small().color(theme.error)),
+        };
+    });
+}
+
+fn search_ignore_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
+    let id = Id::new("opt_search_ignore_buf");
+    let mut buf = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| c.search_ignore.join(", "));
+    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(200.0).id_salt("opt_search_ignore"));
+    if r.changed() {
+        c.search_ignore = parse_list(&buf);
+    }
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, buf));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+}
+
+/// "a, b ,,c" -> ["a", "b", "c"]
+pub fn parse_list(s: &str) -> Vec<String> {
+    s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
+}
+
+fn favorites_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
+    ui.vertical(|ui| {
+        if c.favorite_commands.is_empty() {
+            ui.label(RichText::new("None yet").color(theme.text_dim));
+        }
+        let mut remove = None;
+        for (i, id) in c.favorite_commands.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ph::STAR).color(theme.warning));
+                ui.label(id.label());
+                if ui.small_button(ph::X).on_hover_text("Remove from favorites").clicked() {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            c.favorite_commands.remove(i);
+        }
+    });
+}
 
 pub struct OptionsState {
     pub search: String,
@@ -11,16 +485,523 @@ pub struct OptionsState {
     pub just_opened: bool,
     /// Command whose binding is being captured.
     pub capturing: Option<crate::commands::CommandId>,
+    pub category: Category,
+    /// A captured chord that conflicts with other commands, awaiting confirmation:
+    /// (command, chord text, commands already using it).
+    pub pending_bind: Option<(CommandId, String, Vec<CommandId>)>,
+    /// Last error from "Open config folder".
+    pub error: Option<String>,
+    fuzzy: Fuzzy,
 }
 
 impl OptionsState {
     pub fn new(cfg: &Config) -> OptionsState {
-        OptionsState { search: String::new(), draft: cfg.clone(), just_opened: true, capturing: None }
+        OptionsState {
+            search: String::new(),
+            draft: cfg.clone(),
+            just_opened: true,
+            capturing: None,
+            category: Category::Appearance,
+            pending_bind: None,
+            error: None,
+            fuzzy: Fuzzy::default(),
+        }
     }
+}
+
+fn matches_text(fz: &mut Fuzzy, q: &str, label: &str, rest: &[&str]) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let mut hay = label.to_lowercase();
+    for r in rest {
+        hay.push(' ');
+        hay.push_str(&r.to_lowercase());
+    }
+    let ql = q.to_lowercase();
+    ql.split_whitespace().all(|w| hay.contains(w)) || fz.score(q, label).is_some()
+}
+
+fn setting_matches(fz: &mut Fuzzy, q: &str, d: &SettingDef) -> bool {
+    matches_text(fz, q, d.label, &[d.description, d.category.label()])
+}
+
+fn command_matches(fz: &mut Fuzzy, q: &str, id: CommandId, keys: &[String]) -> bool {
+    let k = keys.join(" ");
+    matches_text(fz, q, id.label(), &[id.category(), id.description(), &k, "key binding shortcut hotkey"])
+}
+
+/// Egui key -> chord key name understood by the app's key matcher.
+pub fn key_name(key: Key) -> String {
+    match key {
+        Key::ArrowLeft => "Left".into(),
+        Key::ArrowRight => "Right".into(),
+        Key::ArrowUp => "Up".into(),
+        Key::ArrowDown => "Down".into(),
+        Key::Plus => "Plus".into(),
+        Key::Equals => "Equals".into(),
+        Key::Minus => "Minus".into(),
+        Key::Comma => "Comma".into(),
+        Key::Space => "Space".into(),
+        k => k.name().to_string(),
+    }
+}
+
+enum Captured {
+    Chord(String),
+    Cancel,
+}
+
+/// While capturing a binding, swallow all key/text events; the first key press (with its
+/// modifiers) or extra mouse button becomes the chord. Escape alone cancels.
+fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
+    ctx.input_mut(|i| {
+        let mut out = None;
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, pressed, modifiers, .. } => {
+                if *pressed && out.is_none() {
+                    if *key == Key::Escape && !modifiers.any() {
+                        out = Some(Captured::Cancel);
+                    } else {
+                        let c = Chord {
+                            ctrl: modifiers.ctrl || modifiers.command,
+                            shift: modifiers.shift,
+                            alt: modifiers.alt,
+                            key: key_name(*key),
+                        };
+                        out = Some(Captured::Chord(c.display()));
+                    }
+                }
+                false
+            }
+            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+            egui::Event::PointerButton { button, pressed: true, modifiers, .. } if out.is_none() => {
+                let name = match button {
+                    egui::PointerButton::Extra1 => "Mouse4",
+                    egui::PointerButton::Extra2 => "Mouse5",
+                    _ => return true,
+                };
+                let c = Chord {
+                    ctrl: modifiers.ctrl || modifiers.command,
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    key: name.into(),
+                };
+                out = Some(Captured::Chord(c.display()));
+                false
+            }
+            _ => true,
+        });
+        out
+    })
+}
+
+fn add_binding(cfg: &mut Config, id: CommandId, chord: &str) {
+    let mut keys = cfg.keymap.keys_for(id);
+    let norm = |s: &str| Chord::parse(s).map(|c| c.display());
+    if !keys.iter().any(|k| norm(k) == norm(chord)) {
+        keys.push(chord.to_string());
+    }
+    set_keys(cfg, id, keys);
+}
+
+fn set_keys(cfg: &mut Config, id: CommandId, keys: Vec<String>) {
+    let defaults: Vec<String> = id.default_keys().iter().map(|s| s.to_string()).collect();
+    if keys == defaults {
+        cfg.keymap.overrides.remove(&id);
+    } else {
+        cfg.keymap.overrides.insert(id, keys);
+    }
+}
+
+/// Commands (other than `id`) already bound to `chord`.
+pub fn chord_conflicts(cfg: &Config, id: CommandId, chord: &str) -> Vec<CommandId> {
+    let mut tmp = cfg.keymap.clone();
+    let mut keys = tmp.keys_for(id);
+    keys.push(chord.to_string());
+    tmp.overrides.insert(id, keys);
+    let want = Chord::parse(chord).map(|c| c.display());
+    let mut out: Vec<CommandId> =
+        tmp.conflicts(id).into_iter().filter(|(c, _)| Some(c) == want.as_ref()).map(|(_, o)| o).collect();
+    out.dedup();
+    out
 }
 
 /// Returns (keep_open, Some(new_config) when the draft changed this frame).
 pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (bool, Option<Config>) {
-    let _ = (ctx, state, sh);
-    (false, None)
+    let theme = sh.theme.clone();
+    let before = state.draft.clone();
+
+    // ---- binding capture swallows the keyboard
+    if let Some(id) = state.capturing {
+        match capture_chord(ctx) {
+            Some(Captured::Cancel) => state.capturing = None,
+            Some(Captured::Chord(ch)) => {
+                state.capturing = None;
+                let conflicts = chord_conflicts(&state.draft, id, &ch);
+                if conflicts.is_empty() {
+                    add_binding(&mut state.draft, id, &ch);
+                } else {
+                    state.pending_bind = Some((id, ch, conflicts));
+                }
+            }
+            None => {}
+        }
+    } else if !palette::take_key(ctx, Key::Escape).is_empty() {
+        if state.pending_bind.take().is_none() {
+            return (false, None);
+        }
+    }
+
+    let id = Id::new("cockpit_options");
+    let just_opened = std::mem::replace(&mut state.just_opened, false);
+    let mut close = false;
+    let screen = ctx.content_rect();
+    let size = vec2((screen.width() - 48.0).min(880.0), (screen.height() - 80.0).clamp(240.0, 620.0));
+    let (_, outside) = palette::dialog_shell(ctx, id, &theme, size.x, |ui| {
+        ui.set_height(size.y);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(ph::GEAR).size(18.0).color(theme.accent));
+            ui.label(RichText::new("Options").heading().color(theme.text));
+        });
+        ui.add_space(4.0);
+        let focus_search = just_opened && state.capturing.is_none();
+        palette::search_field(ui, &theme, id.with("search"), &mut state.search, "Search options and key bindings…", focus_search);
+        let q = state.search.trim().to_string();
+        let footer_h = 36.0;
+        let body_h = (ui.available_height() - footer_h).max(80.0);
+        ui.horizontal_top(|ui| {
+            // ---- category list
+            ui.allocate_ui_with_layout(vec2(170.0, body_h), egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                ui.set_width(170.0);
+                for cat in Category::ALL {
+                    let count = if q.is_empty() {
+                        None
+                    } else if cat == Category::KeyBindings {
+                        let fz = &mut state.fuzzy;
+                        Some(
+                            CommandId::ALL
+                                .iter()
+                                .filter(|c| command_matches(fz, &q, **c, &state.draft.keymap.keys_for(**c)))
+                                .count(),
+                        )
+                    } else {
+                        let fz = &mut state.fuzzy;
+                        Some(SETTINGS.iter().filter(|d| d.category == cat && setting_matches(fz, &q, d)).count())
+                    };
+                    let mut text = format!("{}  {}", cat.icon(), cat.label());
+                    if let Some(n) = count {
+                        text.push_str(&format!("  ({n})"));
+                    }
+                    let selected = q.is_empty() && state.category == cat;
+                    let dim = count == Some(0);
+                    let rt = RichText::new(text).color(if dim { theme.text_dim } else { theme.text });
+                    if ui.add(egui::Button::selectable(selected, rt)).clicked() {
+                        state.category = cat;
+                        state.search.clear();
+                    }
+                }
+            });
+            ui.separator();
+            // ---- settings
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical().id_salt("options_scroll").max_height(body_h).auto_shrink([false, false]).show(
+                    ui,
+                    |ui| {
+                        if q.is_empty() {
+                            if state.category == Category::KeyBindings {
+                                key_bindings(ui, state, &theme, "");
+                            } else {
+                                ui.label(RichText::new(state.category.label()).heading().color(theme.text));
+                                ui.add_space(4.0);
+                                for d in SETTINGS.iter().filter(|d| d.category == state.category) {
+                                    setting_row(ui, d, &mut state.draft, &theme);
+                                }
+                            }
+                        } else {
+                            let mut any = false;
+                            for cat in Category::ALL {
+                                if cat == Category::KeyBindings {
+                                    let fz = &mut state.fuzzy;
+                                    let n = CommandId::ALL
+                                        .iter()
+                                        .filter(|c| command_matches(fz, &q, **c, &state.draft.keymap.keys_for(**c)))
+                                        .count();
+                                    if n > 0 {
+                                        any = true;
+                                        key_bindings(ui, state, &theme, &q);
+                                    }
+                                    continue;
+                                }
+                                let fz = &mut state.fuzzy;
+                                let defs: Vec<&SettingDef> =
+                                    SETTINGS.iter().filter(|d| d.category == cat && setting_matches(fz, &q, d)).collect();
+                                if defs.is_empty() {
+                                    continue;
+                                }
+                                any = true;
+                                ui.label(RichText::new(cat.label()).strong().color(theme.text_dim));
+                                for d in defs {
+                                    setting_row(ui, d, &mut state.draft, &theme);
+                                }
+                                ui.add_space(8.0);
+                            }
+                            if !any {
+                                ui.label(RichText::new("No matching options").color(theme.text_dim));
+                            }
+                        }
+                    },
+                );
+            });
+        });
+        // ---- footer
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(format!("{} Reset all to defaults", ph::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                let favs = std::mem::take(&mut state.draft.favorite_commands);
+                state.draft = Config::default();
+                state.draft.favorite_commands = favs;
+            }
+            if ui.button(format!("{} Open config folder", ph::FOLDER_OPEN)).clicked() {
+                let dir = crate::config::config_dir();
+                let r = std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::process::Command::new("xdg-open").arg(&dir).spawn().map(|_| ()));
+                state.error = r.err().map(|e| format!("Could not open {}: {e}", dir.display()));
+            }
+            if let Some(e) = &state.error {
+                ui.colored_label(theme.error, e);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let b = egui::Button::new(RichText::new("Close").color(egui::Color32::WHITE))
+                    .fill(theme.accent)
+                    .min_size(vec2(84.0, 26.0));
+                if ui.add(b).clicked() {
+                    close = true;
+                }
+                ui.label(RichText::new("Changes apply immediately").small().color(theme.text_dim));
+            });
+        });
+    });
+    let changed = state.draft != before;
+    let keep = !(close || (outside && state.capturing.is_none()));
+    (keep, changed.then(|| state.draft.clone()))
+}
+
+fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
+    ui.push_id(d.label, |ui| {
+        let w = ui.available_width();
+        let control_w = 240.0f32.min(w * 0.45);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(vec2(w - control_w - 12.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(w - control_w - 12.0);
+                ui.label(RichText::new(d.label).color(theme.text));
+                ui.label(RichText::new(d.description).small().color(theme.text_dim));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &d.kind {
+                Kind::Bool(get, set) => {
+                    let mut v = get(cfg);
+                    if toggle(ui, theme, &mut v).changed() {
+                        set(cfg, v);
+                    }
+                }
+                Kind::Choice(get, set, options) => {
+                    let cur = get(cfg).min(options.len() - 1);
+                    let mut v = cur;
+                    egui::ComboBox::from_id_salt("choice").selected_text(options[cur]).width(200.0).show_ui(ui, |ui| {
+                        for (i, o) in options.iter().enumerate() {
+                            ui.selectable_value(&mut v, i, *o);
+                        }
+                    });
+                    if v != cur {
+                        set(cfg, v);
+                    }
+                }
+                Kind::Slider { get, set, min, max, step, suffix } => {
+                    let mut v = get(cfg);
+                    let r = ui.add(egui::Slider::new(&mut v, *min..=*max).step_by(*step).suffix(*suffix));
+                    if r.changed() {
+                        set(cfg, v);
+                    }
+                }
+                Kind::Text { field, hint } => {
+                    ui.add(egui::TextEdit::singleline(field(cfg)).hint_text(*hint).desired_width(control_w));
+                }
+                Kind::Custom(f) => {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| f(ui, cfg, theme));
+                }
+            });
+        });
+        ui.add_space(6.0);
+    });
+}
+
+/// A compact on/off switch.
+pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool) -> egui::Response {
+    let size = vec2(34.0, 18.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
+    let bg = if *on { theme.accent } else { theme.separator };
+    ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
+    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, egui::Color32::WHITE);
+    resp
+}
+
+fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
+    ui.label(RichText::new("Key Bindings").heading().color(theme.text));
+    ui.label(
+        RichText::new("Click + and press a key combination to add a binding (Escape cancels). × removes a binding.")
+            .small()
+            .color(theme.text_dim),
+    );
+    ui.add_space(4.0);
+    // pending conflicting binding
+    if let Some((id, chord, others)) = state.pending_bind.clone() {
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, theme.warning)).corner_radius(4).inner_margin(8).show(ui, |ui| {
+            let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
+            ui.colored_label(
+                theme.warning,
+                format!("{} {chord} is already used by {}. Assign it to {} too?", ph::WARNING, names.join(", "), id.label()),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Assign anyway").clicked() {
+                    add_binding(&mut state.draft, id, &chord);
+                    state.pending_bind = None;
+                }
+                if ui.button(format!("Move to {}", id.label())).on_hover_text("Remove it from the other commands").clicked() {
+                    let want = Chord::parse(&chord).map(|c| c.display());
+                    for o in &others {
+                        let keys: Vec<String> = state
+                            .draft
+                            .keymap
+                            .keys_for(*o)
+                            .into_iter()
+                            .filter(|k| Chord::parse(k).map(|c| c.display()) != want)
+                            .collect();
+                        set_keys(&mut state.draft, *o, keys);
+                    }
+                    add_binding(&mut state.draft, id, &chord);
+                    state.pending_bind = None;
+                }
+                if ui.button("Cancel").clicked() {
+                    state.pending_bind = None;
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+    // chord -> commands, for conflict display
+    let mut by_chord: BTreeMap<String, Vec<CommandId>> = BTreeMap::new();
+    for (c, id) in state.draft.keymap.bindings() {
+        by_chord.entry(c.display()).or_default().push(id);
+    }
+    let mut last_cat = "";
+    for &id in CommandId::ALL {
+        let keys = state.draft.keymap.keys_for(id);
+        if !command_matches(&mut state.fuzzy, q, id, &keys) {
+            continue;
+        }
+        if id.category() != last_cat {
+            last_cat = id.category();
+            ui.add_space(4.0);
+            ui.label(RichText::new(last_cat).small().strong().color(theme.text_dim));
+        }
+        ui.push_id(id, |ui| {
+            ui.horizontal(|ui| {
+                let w = ui.available_width();
+                ui.allocate_ui_with_layout(vec2(w * 0.45, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_width(w * 0.45);
+                    ui.label(RichText::new(id.label()).color(theme.text)).on_hover_text(id.description());
+                    ui.label(RichText::new(id.description()).small().color(theme.text_dim));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let mut remove: Option<usize> = None;
+                    for (i, k) in keys.iter().enumerate() {
+                        let disp = Chord::parse(k).map(|c| c.display()).unwrap_or_else(|| k.clone());
+                        let others: Vec<CommandId> =
+                            by_chord.get(&disp).map(|v| v.iter().copied().filter(|o| *o != id).collect()).unwrap_or_default();
+                        let color = if others.is_empty() { theme.text } else { theme.warning };
+                        let r = egui::Frame::new()
+                            .stroke(egui::Stroke::new(1.0, if others.is_empty() { theme.separator } else { theme.warning }))
+                            .fill(theme.surface)
+                            .corner_radius(3)
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(k).small().color(color));
+                                if ui
+                                    .add(egui::Button::new(RichText::new(ph::X).small().color(theme.text_dim)).frame(false))
+                                    .on_hover_text("Remove binding")
+                                    .clicked()
+                                {
+                                    remove = Some(i);
+                                }
+                            })
+                            .response;
+                        if !others.is_empty() {
+                            let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
+                            r.on_hover_text(format!("Also bound to: {}", names.join(", ")));
+                        }
+                    }
+                    if let Some(i) = remove {
+                        let mut k = keys.clone();
+                        k.remove(i);
+                        set_keys(&mut state.draft, id, k);
+                    }
+                    if state.capturing == Some(id) {
+                        ui.label(RichText::new("Press keys… (Escape cancels)").small().italics().color(theme.accent));
+                    } else if ui.small_button(ph::PLUS).on_hover_text("Add a key binding").clicked() {
+                        state.capturing = Some(id);
+                        state.pending_bind = None;
+                    }
+                    if state.draft.keymap.overrides.contains_key(&id)
+                        && ui.small_button(ph::ARROW_COUNTER_CLOCKWISE).on_hover_text("Reset to default bindings").clicked()
+                    {
+                        state.draft.keymap.overrides.remove(&id);
+                    }
+                });
+            });
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_parsing() {
+        assert_eq!(parse_list(" .git, node_modules ,, target"), vec![".git", "node_modules", "target"]);
+    }
+
+    #[test]
+    fn bindings_roundtrip() {
+        let mut c = Config::default();
+        add_binding(&mut c, CommandId::NewTab, "Ctrl+Alt+Y");
+        assert!(c.keymap.keys_for(CommandId::NewTab).contains(&"Ctrl+Alt+Y".to_string()));
+        // removing the extra binding returns to defaults (no override stored)
+        let k: Vec<String> = c.keymap.keys_for(CommandId::NewTab).into_iter().filter(|k| k != "Ctrl+Alt+Y").collect();
+        set_keys(&mut c, CommandId::NewTab, k);
+        assert!(!c.keymap.overrides.contains_key(&CommandId::NewTab));
+        // Ctrl+T conflicts with New Tab
+        assert_eq!(chord_conflicts(&c, CommandId::Quit, "Ctrl+T"), vec![CommandId::NewTab]);
+        assert!(chord_conflicts(&c, CommandId::Quit, "Ctrl+Alt+F12").is_empty());
+    }
+
+    #[test]
+    fn date_examples() {
+        assert!(date_example("%Y-%m-%d").is_ok());
+        assert!(date_example("%Q").is_err());
+    }
+
+    #[test]
+    fn settings_have_text() {
+        for d in SETTINGS.iter() {
+            assert!(!d.label.is_empty() && !d.description.is_empty());
+        }
+    }
 }
