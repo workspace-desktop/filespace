@@ -117,6 +117,8 @@ impl Queue {
 }
 
 pub struct AssetCache {
+    /// Native file/folder/symbolic icons from the desktop icon theme.
+    pub icons: crate::ui::sysicons::SystemIcons,
     ctx: egui::Context,
     slots: HashMap<Key, Slot>,
     dims: HashMap<PathBuf, [u32; 2]>,
@@ -153,6 +155,7 @@ impl AssetCache {
             let _ = std::thread::Builder::new().name(format!("cockpit-thumb-{i}")).spawn(move || worker(q, tx, ctx));
         }
         AssetCache {
+            icons: crate::ui::sysicons::SystemIcons::new(ctx.clone(), "Adwaita"),
             ctx,
             slots: HashMap::new(),
             dims: HashMap::new(),
@@ -296,6 +299,7 @@ impl AssetCache {
 
     /// Integrate finished decodes (upload textures) and evict beyond budget. Once per frame.
     pub fn poll(&mut self) {
+        self.icons.poll();
         self.tick += 1;
         while let Ok(done) = self.rx.try_recv() {
             match done {

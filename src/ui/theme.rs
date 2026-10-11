@@ -42,6 +42,10 @@ pub struct Theme {
     pub corner_radius: u8,
     /// Row height for Details/List/Tree in points.
     pub row_height: f32,
+    /// Window controls from the desktop's button layout (e.g. GNOME "appmenu:close" →
+    /// left [], right ["close"]); values: "minimize", "maximize", "close".
+    pub window_buttons_left: Vec<String>,
+    pub window_buttons_right: Vec<String>,
 }
 
 impl Theme {
@@ -68,6 +72,8 @@ impl Theme {
             usage: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             corner_radius: 4,
             row_height: 22.0,
+            window_buttons_left: vec![],
+            window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
         }
     }
 
@@ -94,6 +100,8 @@ impl Theme {
             usage: Color32::from_rgb(0x0f, 0x7f, 0xa8),
             corner_radius: 4,
             row_height: 22.0,
+            window_buttons_left: vec![],
+            window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
         }
     }
 
@@ -121,6 +129,8 @@ impl Theme {
             usage: Color32::from_rgb(0x6c, 0x8e, 0xf5),
             corner_radius: 4,
             row_height: 22.0,
+            window_buttons_left: vec![],
+            window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
         }
     }
 
@@ -148,6 +158,8 @@ impl Theme {
             usage: Color32::from_rgb(0x8f, 0xa8, 0xc8),
             corner_radius: 4,
             row_height: 22.0,
+            window_buttons_left: vec![],
+            window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
         }
     }
 
@@ -175,6 +187,8 @@ impl Theme {
             usage: Color32::from_rgb(0xb4, 0x55, 0x2c),
             corner_radius: 4,
             row_height: 22.0,
+            window_buttons_left: vec![],
+            window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
         }
     }
 

@@ -4,6 +4,7 @@ mod app;
 mod automation;
 mod commands;
 mod config;
+mod desktop;
 mod fs;
 mod model;
 mod query;

@@ -15,6 +15,7 @@ pub mod options;
 pub mod palette;
 pub mod panel;
 pub mod sidebar;
+pub mod sysicons;
 pub mod theme;
 pub mod views;
 pub mod workspace_view;
