@@ -390,7 +390,7 @@ fn compare(entries: &[Entry], a: &Item, b: &Item, spec: SortSpec, folders_first:
             let n = natural_cmp(&ea.name, &eb.name);
             if spec.key == SortKey::Name && !by_score { dir(n) } else { n }
         })
-        .then_with(|| ea.path.cmp(&eb.path))
+        .then_with(|| natural_cmp(&ea.path.to_string_lossy(), &eb.path.to_string_lossy()))
         .then(a.idx.cmp(&b.idx))
 }
 

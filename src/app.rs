@@ -1548,6 +1548,12 @@ impl eframe::App for CockpitApp {
         }
     }
 
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(a) = self.automation.as_mut() {
+            a.inject(raw_input);
+        }
+    }
+
     fn on_exit(&mut self) {
         self.save_state(true);
     }

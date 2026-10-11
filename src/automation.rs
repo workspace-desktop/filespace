@@ -2,7 +2,9 @@
 //!
 //! - `COCKPIT_COMMANDS="ViewGrid,ToggleInspector"` runs command ids (comma separated) once the
 //!   first listing has loaded; `wait:N` pauses N frames between steps, `select:NAME` puts
-//!   the cursor on an item of the focused tab, `filter:TEXT` types into the filter box.
+//!   the cursor on an item of the focused tab, `filter:TEXT` types into the filter box,
+//!   `click:X:Y` / `rclick:X:Y` / `dclick:X:Y` / `move:X:Y` inject pointer input (points),
+//!   `key:NAME` / `key:ctrl+shift+NAME` inject a key press, `text:STR` injects typed text.
 //! - `COCKPIT_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
 //!   ran and the UI settled; `COCKPIT_EXIT=1` quits afterwards.
 
@@ -10,6 +12,8 @@ use crate::commands::CommandId;
 
 pub struct Automation {
     steps: Vec<Step>,
+    /// Raw input events to inject on upcoming frames (one batch per frame).
+    raw: std::collections::VecDeque<Vec<egui::Event>>,
     screenshot: Option<std::path::PathBuf>,
     exit: bool,
     frame: u64,
@@ -21,6 +25,7 @@ pub struct Automation {
 enum Step {
     Do(AutoAction),
     Wait(u64),
+    Input(Vec<Vec<egui::Event>>),
 }
 
 pub enum AutoAction {
@@ -43,6 +48,9 @@ impl Automation {
             } else if let Some(n) = part.strip_prefix("select:") {
                 steps.push(Step::Do(AutoAction::Select(n.to_string())));
                 steps.push(Step::Wait(3));
+            } else if let Some(batches) = parse_input(part) {
+                steps.push(Step::Input(batches));
+                steps.push(Step::Wait(4));
             } else if let Some(n) = part.strip_prefix("filter:") {
                 steps.push(Step::Do(AutoAction::Filter(n.to_string())));
                 steps.push(Step::Wait(3));
@@ -58,6 +66,7 @@ impl Automation {
         }
         Some(Automation {
             steps,
+            raw: Default::default(),
             screenshot: shot.map(Into::into),
             exit: std::env::var("COCKPIT_EXIT").is_ok_and(|v| v == "1"),
             frame: 0,
@@ -79,6 +88,7 @@ impl Automation {
         while !self.steps.is_empty() {
             match self.steps.remove(0) {
                 Step::Do(a) => out.push(a),
+                Step::Input(batches) => self.raw.extend(batches),
                 Step::Wait(n) => {
                     self.wait_until = self.frame + n;
                     return out;
@@ -93,6 +103,13 @@ impl Automation {
         }
         self.check_screenshot(ctx);
         out
+    }
+
+    /// Feed queued synthetic events into this frame's raw input.
+    pub fn inject(&mut self, raw: &mut egui::RawInput) {
+        if let Some(batch) = self.raw.pop_front() {
+            raw.events.extend(batch);
+        }
     }
 
     fn check_screenshot(&mut self, ctx: &egui::Context) {
@@ -120,5 +137,47 @@ impl Automation {
         if self.exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+}
+
+fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
+    let (kind, rest) = step.split_once(':')?;
+    let point = |r: &str| -> Option<egui::Pos2> {
+        let (x, y) = r.split_once(':')?;
+        Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    };
+    let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    match kind {
+        "move" => Some(vec![vec![egui::Event::PointerMoved(point(rest)?)]]),
+        "click" | "rclick" | "dclick" => {
+            let pos = point(rest)?;
+            let b = if kind == "rclick" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
+            let mut v = vec![vec![egui::Event::PointerMoved(pos)], vec![button(pos, b, true)], vec![button(pos, b, false)]];
+            if kind == "dclick" {
+                v.push(vec![button(pos, b, true)]);
+                v.push(vec![button(pos, b, false)]);
+            }
+            Some(v)
+        }
+        "text" => Some(vec![vec![egui::Event::Text(rest.to_string())]]),
+        "key" => {
+            let mut mods = egui::Modifiers::default();
+            let mut name = "";
+            for part in rest.split('+') {
+                match part.to_ascii_lowercase().as_str() {
+                    "ctrl" => {
+                        mods.ctrl = true;
+                        mods.command = true;
+                    }
+                    "shift" => mods.shift = true,
+                    "alt" => mods.alt = true,
+                    _ => name = part,
+                }
+            }
+            let key = egui::Key::from_name(name)?;
+            let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+            Some(vec![vec![ev(true)], vec![ev(false)]])
+        }
+        _ => None,
     }
 }
