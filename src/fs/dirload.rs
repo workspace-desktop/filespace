@@ -51,7 +51,8 @@ pub enum DirEvent {
     /// A (possibly partial) listing for a tab. `listing.state` is Partial while a flatten scan continues.
     Listing { tab: TabId, generation: u64, path: PathBuf, listing: Listing },
     /// Children of a folder expanded in Tree view.
-    TreeChildren { tab: TabId, dir: PathBuf, listing: Listing },
+    /// `generation` echoes the tab generation passed to `load_children`.
+    TreeChildren { tab: TabId, generation: u64, dir: PathBuf, listing: Listing },
     /// A watched directory changed on disk (coalesced, ~150 ms debounce). Reload tabs showing it.
     Changed(PathBuf),
     /// Folder statistics updated (may be sent several times while counting; `done` at the end).
@@ -75,7 +76,7 @@ impl Out {
 
 enum Job {
     Load { req: LoadRequest, latest: Arc<AtomicU64> },
-    Children { tab: TabId, dir: PathBuf },
+    Children { tab: TabId, generation: u64, dir: PathBuf },
 }
 
 #[derive(Default)]
@@ -169,9 +170,10 @@ impl DirService {
 
     /// Enumerate one folder for Tree view (non-recursive).
     /// All entries are listed (hidden ones too); the query layer filters them.
-    pub fn load_children(&self, tab: TabId, dir: PathBuf, show_hidden: bool) {
+    /// `generation` is the tab's current generation; replies carry it so stale ones are dropped.
+    pub fn load_children(&self, tab: TabId, generation: u64, dir: PathBuf, show_hidden: bool) {
         let _ = show_hidden;
-        self.submit(Job::Children { tab, dir });
+        self.submit(Job::Children { tab, generation, dir });
     }
 
     fn submit(&self, job: Job) {
@@ -289,9 +291,9 @@ fn run_job(job: Job, out: &Out) {
                 send(listing);
             }
         }
-        Job::Children { tab, dir } => {
+        Job::Children { tab, generation, dir } => {
             if let Some(listing) = list_dir(&dir, &|| false) {
-                out.send(DirEvent::TreeChildren { tab, dir, listing });
+                out.send(DirEvent::TreeChildren { tab, generation, dir, listing });
             }
         }
     }
@@ -765,7 +767,7 @@ mod tests {
         let t = TempDir::new("tree");
         tree(&t.0);
         let mut svc = DirService::new(egui::Context::default());
-        svc.load_children(TabId(4), t.0.join("a"), false);
+        svc.load_children(TabId(4), 1, t.0.join("a"), false);
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::TreeChildren { .. }));
         let DirEvent::TreeChildren { dir, listing, .. } = &evs[0] else { panic!() };
         assert_eq!(dir, &t.0.join("a"));

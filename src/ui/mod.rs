@@ -141,6 +141,11 @@ pub struct FileDrag {
     pub from_panel: PanelId,
 }
 
+/// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).
+pub fn panel_rect_id(panel: PanelId) -> egui::Id {
+    egui::Id::new(("cockpit_panel_rect", panel))
+}
+
 /// Payload for dragging a tab (egui `dnd_set_drag_payload`).
 #[derive(Clone, Copy, Debug)]
 pub struct TabDrag {

@@ -39,12 +39,15 @@ fn backend() -> Option<Backend> {
 #[derive(Default)]
 pub struct FileClipboard {
     internal: Option<ClipContents>,
+    /// Bumped on every set/clear so a finished cut-paste only clears the contents it used.
+    generation: u64,
     /// What we last offered on the system clipboard (to recognise our own data on paste).
     published: Option<ClipContents>,
 }
 
 impl FileClipboard {
     pub fn set(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        self.generation += 1;
         let c = ClipContents { paths, cut };
         self.published = publish(&c).then(|| c.clone());
         self.internal = Some(c);
@@ -53,15 +56,34 @@ impl FileClipboard {
     /// Current file clipboard contents (system clipboard preferred). May spawn a short-lived
     /// helper process (bounded by a 300 ms timeout); call on user action, not every frame.
     pub fn get(&mut self) -> Option<ClipContents> {
-        match read_system() {
-            Some(sys) if !sys.paths.is_empty() => {
+        match read_system_state() {
+            SystemClip::Files(sys) => {
                 if self.published.as_ref() == Some(&sys) || self.internal.as_ref() == Some(&sys) {
                     self.internal.clone()
                 } else {
                     Some(sys)
                 }
             }
+            // Something else (text, an image…) was copied after our files: if we had put our
+            // files on the system clipboard, they have been replaced — don't resurrect an old cut.
+            SystemClip::Other if self.published.is_some() => {
+                self.internal = None;
+                self.published = None;
+                None
+            }
             _ => self.internal.clone(),
+        }
+    }
+
+    /// Changes whenever the contents are set or cleared.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Clear only if the clipboard still holds the contents of `generation`.
+    pub fn clear_if(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.clear();
         }
     }
 
@@ -73,6 +95,7 @@ impl FileClipboard {
     /// After a cut+paste completes, clear the clipboard (also the system clipboard if it still
     /// holds what we published, so a second paste doesn't try to move vanished files).
     pub fn clear(&mut self) {
+        self.generation += 1;
         self.internal = None;
         if let Some(p) = self.published.take() {
             std::thread::spawn(move || {
@@ -297,6 +320,31 @@ fn read_type(b: Backend, mime: &str) -> Option<String> {
 }
 
 /// Read file contents from the system clipboard. `None` if no tool, no display, or no files.
+enum SystemClip {
+    /// No clipboard tool / display, or the tool failed or timed out.
+    Unavailable,
+    /// The clipboard holds something that is not a file list.
+    Other,
+    Files(ClipContents),
+}
+
+fn read_system_state() -> SystemClip {
+    let Some(b) = backend() else { return SystemClip::Unavailable };
+    let types = match b {
+        Backend::Wayland => run_capture("wl-paste", &["--list-types"], TOOL_TIMEOUT),
+        Backend::X11 => run_capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], TOOL_TIMEOUT),
+    };
+    let Some(types) = types else { return SystemClip::Unavailable };
+    if String::from_utf8_lossy(&types).trim().is_empty() {
+        // empty clipboard (e.g. owner exited): nothing replaced our data
+        return SystemClip::Unavailable;
+    }
+    match read_system() {
+        Some(c) if !c.paths.is_empty() => SystemClip::Files(c),
+        _ => SystemClip::Other,
+    }
+}
+
 fn read_system() -> Option<ClipContents> {
     let b = backend()?;
     let types = match b {

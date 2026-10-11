@@ -100,6 +100,9 @@ pub struct Tab {
     pub cursor_hint: Option<usize>,
     /// Cursor last used in each visited folder, restored on Back/Forward and re-entry.
     pub remembered_cursor: std::collections::HashMap<PathBuf, PathBuf>,
+    /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.
+    /// Empty unless the tab is in Tree view.
+    pub tree_rows: std::sync::Arc<Vec<(usize, crate::model::Entry)>>,
 }
 
 impl Tab {
@@ -131,6 +134,7 @@ impl Tab {
             pending_rename: false,
             cursor_hint: None,
             remembered_cursor: Default::default(),
+            tree_rows: Default::default(),
         }
     }
 
@@ -162,64 +166,39 @@ impl Tab {
         }
     }
 
-    /// Paths of the visible selection (in display order), or the cursor item if nothing is
-    /// selected. Selected items hidden by the current filter are never targeted. In Tree view,
-    /// items inside expanded folders count as visible.
+    /// Paths shown right now, in display order (Tree rows in Tree view).
+    pub fn visible_paths(&self) -> Box<dyn Iterator<Item = &PathBuf> + '_> {
+        if self.tree_active() {
+            Box::new(self.tree_rows.iter().map(|(_, e)| &e.path))
+        } else {
+            Box::new(self.visible.order.iter().map(|&i| &self.listing.entries[i].path))
+        }
+    }
+
+    /// Operation targets (design doc 6.4): the visible part of the selection, in display
+    /// order. When something is selected but all of it is hidden by filters, nothing is
+    /// targeted (no fallback). With no selection, the cursor item if it is visible.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.selection.is_empty() {
-            let mut v: Vec<PathBuf> = self
-                .visible
-                .order
-                .iter()
-                .map(|&i| &self.listing.entries[i].path)
-                .filter(|p| self.selection.contains(*p))
-                .cloned()
-                .collect();
-            if self.tree_active() {
-                let mut extra: Vec<PathBuf> =
-                    self.selection.iter().filter(|p| !v.contains(p) && self.in_tree(p)).cloned().collect();
-                extra.sort();
-                v.extend(extra);
-            }
-            if !v.is_empty() {
-                return v;
-            }
+            return self.visible_paths().filter(|p| self.selection.contains(*p)).cloned().collect();
         }
-        self.cursor.iter().filter(|c| self.entry(c).is_some()).cloned().collect()
+        match &self.cursor {
+            Some(c) if self.visible_paths().any(|p| p == c) => vec![c.clone()],
+            _ => Vec::new(),
+        }
     }
 
     /// Number of selected items currently hidden by filters.
     pub fn hidden_selection_count(&self) -> usize {
-        let visible = self.visible.order.iter().filter(|&&i| self.selection.contains(&self.listing.entries[i].path)).count();
-        let in_tree = if self.tree_active() {
-            self.selection.iter().filter(|p| !self.listing.entries.iter().any(|e| &e.path == *p) && self.in_tree(p)).count()
-        } else {
-            0
-        };
-        self.selection.len().saturating_sub(visible + in_tree)
+        if self.selection.is_empty() {
+            return 0;
+        }
+        let visible = self.visible_paths().filter(|p| self.selection.contains(*p)).count();
+        self.selection.len().saturating_sub(visible)
     }
 
-    fn tree_active(&self) -> bool {
+    pub fn tree_active(&self) -> bool {
         self.prefs.mode == crate::model::ViewMode::Tree && !self.query.flatten
-    }
-
-    /// Is `p` a child shown inside an expanded Tree folder (all ancestors expanded)?
-    fn in_tree(&self, p: &Path) -> bool {
-        let Some(parent) = p.parent() else { return false };
-        if !self.tree_expanded.contains(parent) {
-            return false;
-        }
-        let mut cur = parent;
-        while cur != self.location {
-            if !self.tree_expanded.contains(cur) {
-                return false;
-            }
-            match cur.parent() {
-                Some(up) => cur = up,
-                None => return false,
-            }
-        }
-        self.tree_children.get(parent).is_some_and(|l| l.entries.iter().any(|e| e.path == p))
     }
 
     /// Entry for `path` from the listing, or from an expanded Tree folder.
@@ -632,5 +611,14 @@ mod tests {
         t.selection = ["/a".into(), "/b".into()].into_iter().collect();
         assert_eq!(t.targets(), vec![PathBuf::from("/a")]);
         assert_eq!(t.hidden_selection_count(), 1);
+        // everything selected is hidden: no fallback to the cursor
+        t.selection = ["/b".into()].into_iter().collect();
+        t.cursor = Some("/a".into());
+        assert!(t.targets().is_empty());
+        // no selection: visible cursor is the target, hidden cursor is not
+        t.selection.clear();
+        assert_eq!(t.targets(), vec![PathBuf::from("/a")]);
+        t.cursor = Some("/b".into());
+        assert!(t.targets().is_empty());
     }
 }

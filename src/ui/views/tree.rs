@@ -4,45 +4,15 @@
 
 use super::*;
 use crate::ui::icons;
-use std::hash::{Hash, Hasher};
 
 const INDENT: f32 = 16.0;
 
-
-type Rows = Arc<Vec<(usize, Entry)>>;
-
-/// Tree rows, cached per tab until the listing, order, expansion or children change.
-fn cached_rows(ui: &Ui, tab: &Tab, sh: &Shared) -> Rows {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    (Arc::as_ptr(&tab.listing.entries) as usize).hash(&mut h);
-    tab.visible.order.hash(&mut h);
-    tab.tree_expanded.hash(&mut h);
-    let mut kids = 0u64;
-    for (k, l) in &tab.tree_children {
-        let mut hh = std::collections::hash_map::DefaultHasher::new();
-        k.hash(&mut hh);
-        (Arc::as_ptr(&l.entries) as usize).hash(&mut hh);
-        kids ^= hh.finish();
-    }
-    kids.hash(&mut h);
-    (sh.cfg.show_hidden, sh.cfg.folders_first, tab.query.show_files, tab.query.show_folders).hash(&mut h);
-    let key = h.finish();
-    let id = Id::new(("tree_rows", tab.id));
-    if let Some((k, rows)) = ui.ctx().data(|d| d.get_temp::<(u64, Rows)>(id)) {
-        if k == key {
-            return rows;
-        }
-    }
-    let rows: Rows = Arc::new(crate::query::tree_rows(tab, sh.cfg, &|p| sh.dirs.stats(p)));
-    ui.ctx().data_mut(|d| d.insert_temp(id, (key, rows.clone())));
-    rows
-}
 
 fn set_expanded(tab: &mut Tab, sh: &Shared, path: &Path, expand: bool) {
     if expand {
         tab.tree_expanded.insert(path.to_path_buf());
         if !tab.tree_children.contains_key(path) {
-            sh.dirs.load_children(tab.id, path.to_path_buf(), sh.cfg.show_hidden);
+            sh.dirs.load_children(tab.id, tab.generation, path.to_path_buf(), sh.cfg.show_hidden);
         }
     } else {
         tab.tree_expanded.remove(path);
@@ -58,7 +28,7 @@ pub fn show(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, focused: bool) {
 }
 
 pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
-    let rows = cached_rows(ui, tab, sh);
+    let rows = tab.tree_rows.clone();
     let items: Vec<&Entry> = rows.iter().map(|(_, e)| e).collect();
     let depth = |k: usize| rows[k].0;
     let theme = sh.theme;

@@ -116,6 +116,8 @@ fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut 
     }
     let panel = &mut cx.panels[idx];
     let tab_count = panel.tabs.len();
+    // remembered so drops from other applications can land in the panel under the pointer
+    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::panel_rect_id(panel.id), rect));
     crate::ui::panel::show(&mut child, panel, sh, is_focused);
 
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));

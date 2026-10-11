@@ -18,6 +18,40 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Result slot for work done on a helper thread, with an in-flight guard so a hung
+/// filesystem can't make us pile up threads.
+pub struct Background<T> {
+    slot: Arc<Mutex<Option<T>>>,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn new() -> Self {
+        Background { slot: Arc::new(Mutex::new(None)), busy: Arc::new(Default::default()) }
+    }
+
+    /// Run `f` on a helper thread unless a previous run is still in flight.
+    fn spawn(&self, ctx: &egui::Context, f: impl FnOnce() -> T + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (slot, busy, ctx) = (self.slot.clone(), self.busy.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let v = f();
+            if let Ok(mut s) = slot.lock() {
+                *s = Some(v);
+            }
+            busy.store(false, Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    fn take(&self) -> Option<T> {
+        self.slot.try_lock().ok().and_then(|mut s| s.take())
+    }
+}
+
 pub struct Toast {
     pub text: String,
     pub until: Instant,
@@ -39,7 +73,10 @@ pub struct CockpitApp {
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
     pub templates_scanned: Option<Instant>,
-    pub mounts: Arc<Mutex<Vec<Mount>>>,
+    mounts_bg: Background<Vec<Mount>>,
+    templates_bg: Background<(Vec<TemplateNode>, bool)>,
+    templates_dir_exists: bool,
+    egui_ctx: egui::Context,
     pub mounts_cache: Vec<Mount>,
     pub mounts_refreshed: Option<Instant>,
     pub places: Vec<(String, PathBuf)>,
@@ -52,8 +89,9 @@ pub struct CockpitApp {
     last_layout: Option<crate::workspace::Layout>,
     /// Job -> (tab that requested it, start inline rename on the created item).
     job_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
-    /// Move job created by pasting a cut; the clipboard is cleared only if it completes.
-    cut_job: Option<JobId>,
+    /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
+    /// that clipboard content is cleared only if the move completes.
+    cut_jobs: std::collections::HashMap<JobId, u64>,
     watched: HashSet<PathBuf>,
     /// Tabs alive last frame; scans of tabs that disappear are cancelled.
     known_tabs: HashSet<TabId>,
@@ -92,7 +130,10 @@ impl CockpitApp {
             toasts: Vec::new(),
             templates: Vec::new(),
             templates_scanned: None,
-            mounts: Arc::new(Mutex::new(Vec::new())),
+            mounts_bg: Background::new(),
+            templates_bg: Background::new(),
+            templates_dir_exists: false,
+            egui_ctx: ctx.clone(),
             mounts_cache: Vec::new(),
             mounts_refreshed: None,
             places: mounts::user_places(),
@@ -104,7 +145,7 @@ impl CockpitApp {
             last_save: Instant::now(),
             last_layout: None,
             job_tabs: Default::default(),
-            cut_job: None,
+            cut_jobs: Default::default(),
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
             automation: crate::automation::Automation::from_env(),
@@ -144,7 +185,8 @@ impl CockpitApp {
         let Some(tab) = self.ws.find_tab_mut(id) else { return };
         tab.generation += 1;
         tab.listing.state = ScanState::Loading;
-        tab.tree_children.clear();
+        // keep old tree children visible until the fresh replies replace them
+        let generation = tab.generation;
         let req = LoadRequest {
             tab: tab.id,
             generation: tab.generation,
@@ -160,7 +202,7 @@ impl CockpitApp {
         };
         self.dirs.load(req);
         for d in expanded {
-            self.dirs.load_children(id, d, show_hidden);
+            self.dirs.load_children(id, generation, d, show_hidden);
         }
     }
 
@@ -654,8 +696,9 @@ impl CockpitApp {
                 if let Some(c) = self.clipboard.get() {
                     let dest_dir = self.current_dir();
                     if c.cut {
+                        let clip_gen = self.clipboard.generation();
                         let job = self.submit(OpRequest::Move { sources: c.paths, dest_dir });
-                        self.cut_job = Some(job);
+                        self.cut_jobs.insert(job, clip_gen);
                     } else {
                         self.submit(OpRequest::Copy { sources: c.paths, dest_dir });
                     }
@@ -1039,14 +1082,17 @@ impl CockpitApp {
                         continue;
                     }
                     let present: HashSet<&Path> = t.listing.entries.iter().map(|e| e.path.as_path()).collect();
-                    t.selection.retain(|p| present.contains(p.as_path()));
+                    // items inside expanded Tree folders are reconciled when their children arrive
+                    let expanded = &t.tree_expanded;
+                    let keep = |p: &Path| present.contains(p) || p.parent().is_some_and(|d| expanded.contains(d));
+                    t.selection.retain(|p| keep(p));
                     if let Some(pc) = t.pending_cursor.take() {
                         if present.contains(pc.as_path()) {
                             t.cursor = Some(pc);
                             t.scroll_to_cursor = true;
                         }
                     }
-                    if t.cursor.as_deref().is_some_and(|c| !present.contains(c)) {
+                    if t.cursor.as_deref().is_some_and(|c| !keep(c)) {
                         t.cursor = None;
                         t.cursor_hint = old_cursor_index;
                     }
@@ -1067,10 +1113,10 @@ impl CockpitApp {
                         t.pending_rename = false;
                     }
                 }
-                DirEvent::TreeChildren { tab, dir, listing } => {
+                DirEvent::TreeChildren { tab, generation, dir, listing } => {
                     if let Some(t) = self.ws.find_tab_mut(tab) {
-                        // drop late replies for folders that were collapsed or left meanwhile
-                        if t.tree_expanded.contains(&dir) && dir.starts_with(&t.location) {
+                        // drop late replies: older generation, or folder collapsed/left meanwhile
+                        if t.generation == generation && t.tree_expanded.contains(&dir) && dir.starts_with(&t.location) {
                             t.tree_children.insert(dir, listing);
                             t.visible_dirty = true;
                         }
@@ -1116,10 +1162,9 @@ impl CockpitApp {
                     self.undo_stack.remove(0);
                 }
             }
-            if self.cut_job == Some(id) {
-                self.cut_job = None;
+            if let Some(clip_gen) = self.cut_jobs.remove(&id) {
                 if state == JobState::Completed {
-                    self.clipboard.clear();
+                    self.clipboard.clear_if(clip_gen);
                 }
             }
             let origin = self.job_tabs.remove(&id);
@@ -1168,30 +1213,33 @@ impl CockpitApp {
         self.assets.poll();
     }
 
+    /// Rescan ~/Templates in the background (on demand, on change, and every 30 s).
     fn refresh_templates(&mut self, force: bool) {
-        let stale = self.templates_scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
+        if let Some((nodes, exists)) = self.templates_bg.take() {
+            self.templates = nodes;
+            self.templates_dir_exists = exists;
+        }
+        let stale = self.templates_scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(30));
         if force || stale {
-            self.templates = templates::scan(&mounts::templates_dir());
             self.templates_scanned = Some(Instant::now());
+            self.templates_bg.spawn(&self.egui_ctx, || {
+                let dir = mounts::templates_dir();
+                let exists = dir.is_dir();
+                (templates::scan(&dir), exists)
+            });
         }
     }
 
     fn refresh_mounts(&mut self) {
+        if let Some(m) = self.mounts_bg.take() {
+            if m != self.mounts_cache {
+                self.mounts_cache = m;
+            }
+        }
         if self.mounts_refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.mounts_refreshed = Some(Instant::now());
-            let slot = self.mounts.clone();
             // statvfs can hang on dead network mounts: never call it on the UI thread.
-            std::thread::spawn(move || {
-                let m = mounts::list_mounts();
-                if let Ok(mut s) = slot.lock() {
-                    *s = m;
-                }
-            });
-        }
-        if let Ok(m) = self.mounts.try_lock() {
-            if *m != self.mounts_cache {
-                self.mounts_cache = m.clone();
-            }
+            self.mounts_bg.spawn(&self.egui_ctx, mounts::list_mounts);
         }
     }
 
@@ -1201,9 +1249,8 @@ impl CockpitApp {
             want.insert(t.location.clone());
             want.extend(t.tree_expanded.iter().cloned());
         }
-        let tdir = mounts::templates_dir();
-        if tdir.is_dir() {
-            want.insert(tdir);
+        if self.templates_dir_exists {
+            want.insert(mounts::templates_dir());
         }
         let alive: HashSet<TabId> = self.ws.all_tabs().map(|t| t.id).collect();
         for gone in self.known_tabs.difference(&alive) {
@@ -1223,6 +1270,11 @@ impl CockpitApp {
         for t in self.ws.all_tabs_mut() {
             if t.visible_dirty {
                 t.visible = crate::query::compute_visible(t, cfg, &stats);
+                t.tree_rows = if t.tree_active() {
+                    std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats))
+                } else {
+                    Default::default()
+                };
                 t.visible_dirty = false;
                 if let Some(i) = t.cursor_hint.take() {
                     if t.cursor.is_none() && !t.visible.order.is_empty() {
@@ -1522,13 +1574,22 @@ impl eframe::App for CockpitApp {
         }
         self.recompute_visible();
 
-        // external drops (files dragged in from other apps) copy into the focused folder
+        // External drops (files dragged in from other apps): copy into the folder of the panel
+        // under the pointer (focused panel if unknown); Shift moves, Alt links.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let dest_dir = self.current_dir();
-            let shift = ctx.input(|i| i.modifiers.shift);
+            let pointer = ctx.input(|i| i.pointer.latest_pos());
+            let target = pointer.and_then(|pos| {
+                self.ws.panels.iter().find(|p| {
+                    ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id))).is_some_and(|r| r.contains(pos))
+                })
+            });
+            let dest_dir = target.map(|p| p.tab().location.clone()).unwrap_or_else(|| self.current_dir());
+            let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
             if !dest_dir.is_dir() {
                 self.toast_err(format!("Cannot drop into {}", dest_dir.display()));
+            } else if alt {
+                self.submit(OpRequest::Link { sources: dropped, dest_dir });
             } else if shift {
                 self.submit(OpRequest::Move { sources: dropped, dest_dir });
             } else {
