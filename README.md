@@ -26,6 +26,14 @@ rename, and a searchable options window.
   with Nautilus and Dolphin. Drag and drop between panels.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
+- **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
+  `~/.local/share/nautilus/scripts` run on the selection with the `NAUTILUS_SCRIPT_*`
+  environment. Subfolders become submenus.
+- **Archives**: Extract Here (smart: a single top-level item is extracted as-is, otherwise
+  into a folder) and Compress… (zip, tar.gz, tar.xz, tar.zst, 7z) using the installed
+  `bsdtar`, `tar`, `zip`, `unzip` or `7z`. These run as cancellable background jobs.
+- **Trash**: dropping onto Trash in the sidebar trashes properly. Inside the trash you get
+  Restore and Empty Trash, and undoing a trash restores the exact entry.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and
@@ -55,6 +63,16 @@ Configuration lives in `~/.config/cockpit/`:
 
 Saves are atomic, and a `.bak` copy of the previous version is kept.
 
+## Safety
+
+- Operations re-check each item's identity (device and inode) before changing it. If
+  another program replaced a file after you selected it, Cockpit skips it.
+- Moving across filesystems syncs the copies to disk before removing anything. A source
+  that changed during the copy is kept.
+- Overwritten items go to the trash, so Undo can bring them back.
+- Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
+  devices) are never opened.
+
 ## Templates
 
 Put any file in `~/Templates` (or wherever `XDG_TEMPLATES_DIR` points) and it appears
@@ -79,4 +97,23 @@ same name. Subfolders become submenus. Hidden files and `*~` backups are ignored
 | Terminal here | F4, Ctrl+Alt+T |
 
 You can rebind everything under Options → Key Bindings.
+
+## Development
+
+```sh
+cargo test                                          # unit + headless UI tests
+python3 scripts/gen-testdata.py /tmp/cockpit-testdata  # 100k-file synthetic tree
+COCKPIT_TIMING=1 cargo run --release -- /tmp/cockpit-testdata/flat   # startup + slow-frame log
+```
+
+For visual checks, the app can drive itself and save a screenshot (see `src/automation.rs`):
+
+```sh
+XDG_CONFIG_HOME=/tmp/cfg COCKPIT_COMMANDS="ViewGrid,select:photo.png,ToggleInspector,wait:30" \
+  COCKPIT_SCREENSHOT=/tmp/shot.png COCKPIT_EXIT=1 cargo run --release -- ~/Pictures
+```
+
+Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
+`text:STR`, `click:X:Y`, `rclick:X:Y`, `dclick:X:Y`, `move:X:Y` and
+`drag:X1:Y1:X2:Y2` (coordinates in points).
 
