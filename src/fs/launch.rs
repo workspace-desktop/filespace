@@ -26,24 +26,69 @@ pub struct DesktopApp {
     pub is_default: bool,
 }
 
-/// MIME type for a path: "inode/directory" for folders, otherwise by extension (mime_guess),
-/// falling back to "application/octet-stream" (or "text/plain" if the head is valid UTF-8).
+/// MIME type for a path: "inode/directory" for folders, `inode/fifo` / `inode/socket` /
+/// `inode/chardevice` / `inode/blockdevice` for special files (which are never opened),
+/// otherwise by extension (mime_guess), falling back to "application/octet-stream" (or
+/// "text/plain" if the first [`SNIFF_BYTES`] bytes are valid UTF-8).
 pub fn mime_of(path: &Path) -> String {
-    match std::fs::metadata(path) {
-        Ok(m) if m.is_dir() => return "inode/directory".into(),
-        _ => {}
+    let meta = std::fs::metadata(path).ok();
+    if let Some(m) = &meta {
+        if m.is_dir() {
+            return "inode/directory".into();
+        }
+        if let Some(special) = special_mime(&m.file_type()) {
+            return special.into();
+        }
     }
     if let Some(m) = mime_guess::from_path(path).first_raw() {
         return m.to_string();
     }
-    if sniff_text(path) { "text/plain".into() } else { "application/octet-stream".into() }
+    if meta.is_some() && sniff_text(path) { "text/plain".into() } else { "application/octet-stream".into() }
 }
 
-/// Is the head of the file valid UTF-8 without NUL bytes?
+/// shared-mime-info type of a non-regular, non-directory file; `None` for files and folders.
+pub fn special_mime(ft: &std::fs::FileType) -> Option<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    if ft.is_file() || ft.is_dir() {
+        None
+    } else if ft.is_fifo() {
+        Some("inode/fifo")
+    } else if ft.is_socket() {
+        Some("inode/socket")
+    } else if ft.is_char_device() {
+        Some("inode/chardevice")
+    } else if ft.is_block_device() {
+        Some("inode/blockdevice")
+    } else {
+        Some("application/octet-stream")
+    }
+}
+
+/// Bytes read when sniffing a file's content type.
+pub const SNIFF_BYTES: u64 = 512;
+
+/// Open `path` for reading only if it is a regular file (symlinks followed). Never opens FIFOs,
+/// sockets or devices: the type is checked before opening, the file is opened with
+/// `O_NONBLOCK | O_NOCTTY` (defense in depth against a FIFO/device swapped in between check and
+/// open), and the type is re-checked with `fstat` on the open descriptor.
+pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let not_regular = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    if !std::fs::metadata(path)?.file_type().is_file() {
+        return Err(not_regular());
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(not_regular());
+    }
+    Ok(f)
+}
+
+/// Is the head of the (regular) file valid UTF-8 without NUL bytes?
 fn sniff_text(path: &Path) -> bool {
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut buf = Vec::with_capacity(4096);
-    if f.take(4096).read_to_end(&mut buf).is_err() {
+    let Ok(f) = open_regular_file(path) else { return false };
+    let mut buf = Vec::with_capacity(SNIFF_BYTES as usize);
+    if f.take(SNIFF_BYTES).read_to_end(&mut buf).is_err() {
         return false;
     }
     if buf.contains(&0) {
@@ -51,7 +96,7 @@ fn sniff_text(path: &Path) -> bool {
     }
     match std::str::from_utf8(&buf) {
         Ok(_) => true,
-        // a multi-byte sequence cut off by the 4 KiB window is fine
+        // a multi-byte sequence cut off by the sniff window is fine
         Err(e) => e.error_len().is_none(),
     }
 }
@@ -122,10 +167,8 @@ pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
     }
-    let d = dir.to_string_lossy();
     let argv = if !configured.trim().is_empty() {
-        let toks = split_command(configured)?;
-        toks.into_iter().map(|t| t.replace("{dir}", &d)).collect::<Vec<_>>()
+        terminal_template_argv(configured, dir)?
     } else {
         detect_terminal().ok_or("No terminal emulator found (set one in Options)")?.open_argv(dir)
     };
@@ -133,6 +176,25 @@ pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
         return Err("Empty terminal command".into());
     }
     spawn_detached(&argv, Some(dir))
+}
+
+/// Expand a user terminal template. `{dir}` is substituted only when it is an entire argument
+/// (and not a shell script, i.e. not the argument of `-c`); a `{dir}` embedded in a larger
+/// argument (`--working-directory={dir}`, `sh -c "cd {dir}; …"`) becomes `.`, which means the
+/// same thing because the terminal is started with `dir` as its working directory. The folder
+/// name is therefore never spliced into text that a shell could interpret.
+fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<String>, String> {
+    let toks = split_command(configured)?;
+    let script = shell_context(&toks).and_then(|s| s.script);
+    let d = dir.to_string_lossy();
+    Ok(toks
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            let after_c = k > 0 && toks[k - 1] == "-c";
+            if t == "{dir}" && Some(k) != script && !after_c { d.to_string() } else { t.replace("{dir}", ".") }
+        })
+        .collect())
 }
 
 /// Start a new Cockpit process showing `dir`.
@@ -413,10 +475,179 @@ fn field_codes(tok: &str) -> Vec<char> {
     v
 }
 
+/// Interpreter family of an Exec line whose arguments may be evaluated as code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellKind {
+    /// sh / bash / dash / zsh / ksh …: a `-c` script can take files as positional parameters.
+    Posix,
+    /// fish, csh, `python -c`, `env -S` …: embedded field codes cannot be made safe.
+    Other,
+}
+
+/// An Exec line that runs a shell / interpreter. Embedded file codes are only ever rewritten
+/// for the `-c` script of a POSIX shell; for [`ShellKind::Other`] `script` is `None`, so they
+/// are refused.
+struct ShellCtx {
+    /// `$0` for the script (the shell's base name).
+    prog: String,
+    /// Token index of the `-c` script (POSIX shells only).
+    script: Option<usize>,
+}
+
+const POSIX_SHELLS: &[&str] = &["sh", "bash", "rbash", "dash", "zsh", "ksh", "mksh", "lksh", "oksh", "pdksh", "ash", "yash", "posh"];
+const OTHER_SHELLS: &[&str] = &["fish", "csh", "tcsh", "nu", "elvish", "xonsh", "rc", "es", "ion", "pwsh", "osh", "ysh"];
+
+fn base_name(s: &str) -> &str {
+    s.rsplit('/').next().unwrap_or(s)
+}
+
+/// `-c`, `-lc`, `-ec` …: a short-option cluster that includes `c`.
+fn is_c_flag(t: &str) -> bool {
+    t.len() >= 2
+        && t.starts_with('-')
+        && !t.starts_with("--")
+        && t[1..].chars().all(|c| c.is_ascii_alphabetic())
+        && t[1..].contains('c')
+}
+
+/// Does this argv run a shell (directly, via `env`/`busybox`), or pass `-c` to anything?
+fn shell_context(tokens: &[String]) -> Option<ShellCtx> {
+    let mut i = 0;
+    let mut split_string = false;
+    while let Some(t) = tokens.get(i) {
+        match base_name(t) {
+            "env" => {
+                i += 1;
+                while let Some(a) = tokens.get(i) {
+                    if a.starts_with("-S") || a.starts_with("--split-string") || (a.starts_with('-') && !a.starts_with("--") && a.contains('S')) {
+                        split_string = true;
+                    }
+                    if a.starts_with('-') || a.contains('=') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "busybox" | "toybox" => i += 1,
+            _ => break,
+        }
+    }
+    let prog = tokens.get(i).map(|t| base_name(t).to_string()).unwrap_or_default();
+    let kind = if split_string {
+        ShellKind::Other
+    } else if POSIX_SHELLS.contains(&prog.as_str()) {
+        ShellKind::Posix
+    } else if OTHER_SHELLS.contains(&prog.as_str()) || tokens.iter().skip(i + 1).any(|t| t == "-c") {
+        ShellKind::Other
+    } else {
+        return None;
+    };
+    let mut script = None;
+    if kind == ShellKind::Posix {
+        // options come before the script; the first operand ends option parsing
+        let mut k = i + 1;
+        while let Some(t) = tokens.get(k) {
+            if is_c_flag(t) {
+                script = Some(k + 1).filter(|&s| s < tokens.len());
+                break;
+            }
+            if t == "-o" || t == "+o" {
+                k += 2;
+            } else if t.starts_with('-') || t.starts_with('+') {
+                k += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(ShellCtx { prog, script })
+}
+
+fn unsafe_exec() -> String {
+    "unsafe Exec line: a file field code is embedded in shell code".into()
+}
+
+/// Values spliced into shell code (`%c`, `%k`, `%i`) must not contain shell syntax.
+fn shell_safe(v: &str) -> bool {
+    v.chars().all(|c| c.is_alphanumeric() || " ._+,:@/=-".contains(c))
+}
+
+/// Rewrite the field codes of a POSIX `-c` script so that files are passed as positional
+/// parameters (`%f`/`%u` → `"$1"`, `%F`/`%U` → `"$@"`; without the extra quotes inside a
+/// double-quoted string). Returns the script and `Some(uri)` when file codes were present.
+/// Refuses codes inside single quotes, scripts mixing path and URI codes, and `%c`/`%k`/`%i`
+/// values with shell metacharacters.
+fn rewrite_script(script: &str, name: &str, icon: Option<&str>, kpath: &str) -> Result<(String, Option<bool>), String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Q {
+        Normal,
+        Single,
+        Double,
+    }
+    let mut st = Q::Normal;
+    let mut out = String::with_capacity(script.len() + 8);
+    let mut uri: Option<bool> = None;
+    let mut it = script.chars();
+    while let Some(c) = it.next() {
+        if c == '%' {
+            match it.next() {
+                None | Some('%') => out.push('%'),
+                Some(code @ ('f' | 'F' | 'u' | 'U')) => {
+                    let is_uri = matches!(code, 'u' | 'U');
+                    if uri.is_some_and(|u| u != is_uri) || st == Q::Single {
+                        return Err(unsafe_exec());
+                    }
+                    uri = Some(is_uri);
+                    let var = if matches!(code, 'f' | 'u') { "$1" } else { "$@" };
+                    if st == Q::Double {
+                        out.push_str(var);
+                    } else {
+                        out.push('"');
+                        out.push_str(var);
+                        out.push('"');
+                    }
+                }
+                Some(code @ ('c' | 'k' | 'i')) => {
+                    let v = match code {
+                        'c' => name,
+                        'k' => kpath,
+                        _ => icon.unwrap_or(""),
+                    };
+                    if !shell_safe(v) {
+                        return Err(unsafe_exec());
+                    }
+                    out.push_str(v);
+                }
+                Some(_) => {} // deprecated codes are dropped
+            }
+            continue;
+        }
+        out.push(c);
+        match (st, c) {
+            (Q::Single, '\'') | (Q::Double, '"') => st = Q::Normal,
+            (Q::Normal, '\'') => st = Q::Single,
+            (Q::Normal, '"') => st = Q::Double,
+            (Q::Normal | Q::Double, '\\') => {
+                if let Some(n) = it.next() {
+                    out.push(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((out, uri))
+}
+
 /// Expand an Exec value into one argv per process to start.
 /// `%f`/`%u` → one process per file; `%F`/`%U` → one process with all files;
 /// `%i` → `--icon <icon>`; `%c` → name; `%k` → desktop file path; `%%` → `%`.
 /// Deprecated codes are dropped. With no file field code, files are appended (one process per file).
+///
+/// Shell safety: file names are only ever passed as whole arguments. When the program is a
+/// shell (or any argument is `-c`) and a file code is embedded in a larger argument, the
+/// file names are never spliced into it: a POSIX `sh -c 'script'` gets the files as positional
+/// parameters (`sh -c '… "$1" …' sh FILE`); anything else is refused ("unsafe Exec line").
 pub fn expand_exec(exec: &str, files: &[PathBuf], name: &str, icon: Option<&str>, desktop_file: Option<&Path>) -> Result<Vec<Vec<String>>, String> {
     let mut tokens = split_exec(exec)?;
     if tokens.is_empty() {
@@ -433,10 +664,57 @@ pub fn expand_exec(exec: &str, files: &[PathBuf], name: &str, icon: Option<&str>
     let as_uri = |p: &PathBuf| crate::fs::clipboard::path_to_uri(p);
     let kpath = desktop_file.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
 
+    // Shell context: validate up front and pre-rewrite the `-c` script.
+    let shell = shell_context(&tokens);
+    let mut script: Option<(usize, String, Option<bool>)> = None;
+    if let Some(sh) = &shell {
+        let is_file_code = |c: &char| matches!(c, 'f' | 'F' | 'u' | 'U');
+        for (k, t) in tokens.iter().enumerate() {
+            let tcodes = field_codes(t);
+            let whole = matches!(t.as_str(), "%f" | "%F" | "%u" | "%U" | "%i");
+            if Some(k) == sh.script {
+                if whole {
+                    return Err(unsafe_exec()); // `sh -c %f`: the value itself would be the script
+                }
+                if tcodes.is_empty() {
+                    continue;
+                }
+                let (s, uri) = rewrite_script(t, name, icon, &kpath)?;
+                if uri.is_some() && k + 1 != tokens.len() {
+                    return Err(unsafe_exec()); // later arguments already occupy $0, $1 …
+                }
+                script = Some((k, s, uri));
+            } else if whole {
+                if k > 0 && tokens[k - 1] == "-c" {
+                    return Err(unsafe_exec()); // `python -c %f`
+                }
+            } else if tcodes.iter().any(is_file_code) {
+                return Err(unsafe_exec());
+            } else {
+                // `%c` / `%k` / `%i` embedded in an argument of a shell-like program
+                let unsafe_value = tcodes.iter().any(|c| match c {
+                    'c' => !shell_safe(name),
+                    'k' => !shell_safe(&kpath),
+                    'i' => !shell_safe(icon.unwrap_or("")),
+                    _ => false,
+                });
+                if unsafe_value {
+                    return Err(unsafe_exec());
+                }
+            }
+        }
+    }
+
     let mut out = Vec::new();
     for group in groups {
         let mut argv: Vec<String> = Vec::new();
-        for tok in &tokens {
+        for (k, tok) in tokens.iter().enumerate() {
+            if let Some((sk, s, _)) = &script
+                && *sk == k
+            {
+                argv.push(s.clone());
+                continue;
+            }
             match tok.as_str() {
                 "%F" => argv.extend(group.iter().map(as_path)),
                 "%U" => argv.extend(group.iter().map(as_uri)),
@@ -478,6 +756,11 @@ pub fn expand_exec(exec: &str, files: &[PathBuf], name: &str, icon: Option<&str>
                     }
                 }
             }
+        }
+        // `sh -c 'script' sh FILE…`: the script reads the files from "$1" / "$@"
+        if let (Some((_, _, Some(uri))), Some(sh)) = (&script, &shell) {
+            argv.push(sh.prog.clone());
+            argv.extend(group.iter().map(|p| if *uri { as_uri(p) } else { as_path(p) }));
         }
         if argv.is_empty() {
             return Err("Exec line expands to nothing".into());
@@ -935,6 +1218,112 @@ mod tests {
         let r = expand_exec("app", &files, "App", None, None).unwrap();
         assert_eq!(r, vec![s(&["app", "/tmp/a b.txt"]), s(&["app", "/tmp/c.txt"])]);
         assert!(expand_exec("", &files, "App", None, None).is_err());
+    }
+
+    /// File names that would break out of naive shell splicing.
+    fn nasty_files() -> Vec<PathBuf> {
+        [
+            "/tmp/it's here.txt",
+            "/tmp/say \"hi\".txt",
+            "/tmp/a; touch /tmp/cockpit-pwned; .txt",
+            "/tmp/$(touch /tmp/cockpit-pwned).txt",
+            "/tmp/`touch /tmp/cockpit-pwned`.txt",
+            "/tmp/line\nbreak.txt",
+            "/tmp/$HOME & | > < * ? \\ ~.txt",
+        ]
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+    }
+
+    #[test]
+    fn shell_exec_passes_files_as_positional_args() {
+        for f in nasty_files() {
+            let fs = std::slice::from_ref(&f);
+            let p = f.to_string_lossy().into_owned();
+            // embedded %f in a sh -c script: the script gets "$1", the file is a separate argument
+            let r = expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap();
+            assert_eq!(r, vec![vec!["sh".to_string(), "-c".into(), r#"printf '<%s>' "$1""#.into(), "sh".into(), p.clone()]]);
+            // ... and really runs without interpreting the name
+            let out = Command::new(&r[0][0]).args(&r[0][1..]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("<{p}>"), "{p:?}");
+            // inside a double-quoted string the quotes are not doubled
+            let r = expand_exec(r#"bash -lc 'echo "file: %f"'"#, fs, "App", None, None).unwrap();
+            assert_eq!(r[0], s(&["bash", "-lc", r#"echo "file: $1""#, "bash", &p]));
+            // env wrapper + %F → "$@"
+            let r = expand_exec(r#"/usr/bin/env FOO=1 dash -c "cat -- %F""#, &[f.clone(), f.clone()], "App", None, None).unwrap();
+            assert_eq!(r, vec![s(&["/usr/bin/env", "FOO=1", "dash", "-c", r#"cat -- "$@""#, "dash", &p, &p])]);
+            // whole-argument codes stay plain argv entries (no shell involved in the name)
+            let r = expand_exec("sh /opt/run.sh %f", fs, "App", None, None).unwrap();
+            assert_eq!(r[0], s(&["sh", "/opt/run.sh", &p]));
+            for argv in expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap() {
+                assert!(argv.iter().filter(|a| a.contains(&p)).all(|a| a == &p), "name spliced: {argv:?}");
+            }
+        }
+        assert!(!Path::new("/tmp/cockpit-pwned").exists());
+    }
+
+    #[test]
+    fn unsafe_exec_lines_are_refused() {
+        let f = vec![PathBuf::from("/tmp/x';rm -rf ~;'.txt")];
+        let bad = [
+            r#"sh -c "foo '%f'""#,             // inside single quotes
+            r#"fish -c "open %f""#,            // not a POSIX shell
+            r#"python3 -c "import os; os.system('%f')""#, // any -c interpreter
+            r#"sh -c "foo %f" extra"#,         // positional parameters already taken
+            "sh -c %f",                        // the file name would be the script
+            r#"bash --rcfile=%f"#,             // embedded in another shell argument
+            r#"env -S "sh -c 'cat %f'""#,      // env split-string
+            r#"sh -c "x %f %u""#,              // mixed path / URI
+        ];
+        for exec in &bad {
+            let r = expand_exec(exec, &f, "App", None, None);
+            assert!(r.as_ref().is_err_and(|e| e.contains("unsafe Exec line")), "{exec}: {r:?}");
+        }
+        // busybox sh is a POSIX shell: rewritten, not refused
+        let r = expand_exec(r#"busybox sh -c "cat %f""#, &f, "App", None, None).unwrap();
+        assert_eq!(r[0], s(&["busybox", "sh", "-c", r#"cat "$1""#, "sh", "/tmp/x';rm -rf ~;'.txt"]));
+        // %c with metacharacters inside a script is refused; a plain name is fine
+        assert!(expand_exec(r#"sh -c "echo %c""#, &[], "$(id)", None, None).is_err());
+        assert_eq!(expand_exec(r#"sh -c "echo %c""#, &[], "My App", None, None).unwrap()[0], s(&["sh", "-c", "echo My App"]));
+        // non-shell programs keep embedded codes (nothing interprets them)
+        let r = expand_exec("app --file=%f", &f, "App", None, None).unwrap();
+        assert_eq!(r[0], s(&["app", "--file=/tmp/x';rm -rf ~;'.txt"]));
+    }
+
+    #[test]
+    fn terminal_template_dir() {
+        let dir = Path::new("/tmp/we'ird $(dir); `x`");
+        let d = dir.to_string_lossy().into_owned();
+        assert_eq!(terminal_template_argv("kitty --directory {dir}", dir).unwrap(), s(&["kitty", "--directory", &d]));
+        // embedded: replaced by "." (the terminal starts in `dir`)
+        assert_eq!(terminal_template_argv("foot --working-directory={dir}", dir).unwrap(), s(&["foot", "--working-directory=."]));
+        assert_eq!(terminal_template_argv(r#"sh -c "cd {dir} && exec xterm""#, dir).unwrap(), s(&["sh", "-c", "cd . && exec xterm"]));
+        // a whole-argument {dir} as a shell script is not substituted either
+        assert_eq!(terminal_template_argv("sh -c {dir}", dir).unwrap(), s(&["sh", "-c", "."]));
+        assert_eq!(terminal_template_argv("xterm", dir).unwrap(), s(&["xterm"]));
+    }
+
+    #[test]
+    fn special_files_are_not_opened() {
+        let d = std::env::temp_dir().join(format!("cockpit-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let fifo = d.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let t = std::time::Instant::now();
+        assert_eq!(mime_of(&fifo), "inode/fifo");
+        assert!(open_regular_file(&fifo).is_err());
+        // an extension does not make it sniffable / openable either
+        let fifo_txt = d.join("pipe.txt");
+        let c = std::ffi::CString::new(fifo_txt.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert_eq!(mime_of(&fifo_txt), "inode/fifo");
+        assert!(t.elapsed() < Duration::from_secs(1), "opening a FIFO must not block");
+        assert_eq!(mime_of(Path::new("/dev/null")), "inode/chardevice");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

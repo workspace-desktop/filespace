@@ -11,9 +11,12 @@ use crate::ui::{Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
 use egui::{Color32, Id, Modifiers, vec2};
 use egui_phosphor::regular as ph;
+use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Maximum directory entries read for completion.
 const MAX_DIR_ENTRIES: usize = 2000;
@@ -68,6 +71,126 @@ pub struct GoItem {
 /// One cached directory listing: (name, is_dir).
 type DirList = Arc<Vec<(String, bool)>>;
 
+/// Directory listings are reused for this long by the completion worker.
+const DIR_CACHE_TTL: Duration = Duration::from_secs(3);
+/// How long the UI thread waits for fresh completions right after a keystroke (avoids a frame
+/// of stale rows for local folders; a slow folder just shows the previous results).
+const COMPLETION_WAIT: Duration = if cfg!(test) { Duration::from_secs(5) } else { Duration::from_millis(15) };
+/// Enter on a typed path: give up checking that it exists after this long.
+const VALIDATE_TIMEOUT: Duration = Duration::from_millis(300);
+/// A completion request outstanding for this long marks the worker as stuck (hung mount); the
+/// next request goes to a fresh worker.
+const WORKER_STUCK_AFTER: Duration = Duration::from_secs(1);
+/// Upper bound on completion worker threads alive at once (stuck ones included).
+const MAX_WORKERS: usize = 4;
+
+static LIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Background path completion: the worker owns the directory cache, serves only the newest
+/// request (the queue is drained and coalesced), and tags every answer with its generation so
+/// the UI ignores stale ones.
+struct Completer {
+    tx: Sender<CompletionReq>,
+    rx: Receiver<CompletionResp>,
+}
+
+struct CompletionReq {
+    generation: u64,
+    query: String,
+    base: PathBuf,
+    show_hidden: bool,
+}
+
+struct CompletionResp {
+    generation: u64,
+    items: Vec<GoItem>,
+}
+
+struct Pending {
+    generation: u64,
+    since: Instant,
+}
+
+impl Completer {
+    fn spawn(ctx: &egui::Context) -> Option<Completer> {
+        let (tx, req_rx) = crossbeam_channel::unbounded::<CompletionReq>();
+        let (resp_tx, rx) = crossbeam_channel::unbounded::<CompletionResp>();
+        let ctx = ctx.clone();
+        LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
+        let spawned = std::thread::Builder::new().name("goto-complete".into()).spawn(move || {
+            completion_worker(req_rx, resp_tx, ctx);
+            LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Completer { tx, rx })
+    }
+}
+
+fn completion_worker(rx: Receiver<CompletionReq>, tx: Sender<CompletionResp>, ctx: egui::Context) {
+    let mut cache = DirCache::default();
+    let mut fuzzy = Fuzzy::default();
+    while let Ok(mut req) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            req = newer; // only the latest request matters
+        }
+        let items = completions(&mut cache, &mut fuzzy, &req.query, &req.base, req.show_hidden);
+        if tx.send(CompletionResp { generation: req.generation, items }).is_err() {
+            return; // popup closed
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Per-worker cache of directory listings with a short TTL.
+#[derive(Default)]
+struct DirCache {
+    map: HashMap<PathBuf, (Instant, Option<DirList>)>,
+}
+
+impl DirCache {
+    fn list(&mut self, dir: &Path) -> Option<DirList> {
+        if let Some((t, v)) = self.map.get(dir)
+            && t.elapsed() < DIR_CACHE_TTL
+        {
+            return v.clone();
+        }
+        let v = std::fs::read_dir(dir).ok().map(|rd| {
+            let mut out: Vec<(String, bool)> = Vec::new();
+            for e in rd.flatten().take(MAX_DIR_ENTRIES) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let is_dir = match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => e.path().is_dir(),
+                    Ok(ft) => ft.is_dir(),
+                    Err(_) => false,
+                };
+                out.push((name, is_dir));
+            }
+            Arc::new(out)
+        });
+        if self.map.len() > 64 {
+            self.map.retain(|_, (t, _)| t.elapsed() < DIR_CACHE_TTL);
+        }
+        self.map.insert(dir.to_path_buf(), (Instant::now(), v.clone()));
+        v
+    }
+}
+
+/// Run `f` on a helper thread and wait at most `timeout` for it (`None` = timed out; the
+/// helper finishes in the background).
+fn with_timeout<T: Send + 'static>(timeout: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::Builder::new()
+        .name("goto-check".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok()
+}
+
 pub struct GoToState {
     pub text: String,
     pub selected: usize,
@@ -78,7 +201,11 @@ pub struct GoToState {
     pub error: Option<String>,
     items: Vec<GoItem>,
     computed_for: Option<String>,
-    dir_cache: HashMap<PathBuf, Option<DirList>>,
+    /// Latest typed-path completions received from the worker (shown until newer ones arrive).
+    path_items: Vec<GoItem>,
+    completer: Option<Completer>,
+    next_generation: u64,
+    pending: Option<Pending>,
     fuzzy: Fuzzy,
     scroll: bool,
     /// Put the cursor at the end of the text next frame (after Tab completion).
@@ -95,32 +222,68 @@ impl GoToState {
             error: None,
             items: Vec::new(),
             computed_for: None,
-            dir_cache: HashMap::new(),
+            path_items: Vec::new(),
+            completer: None,
+            next_generation: 0,
+            pending: None,
             fuzzy: Fuzzy::default(),
             scroll: true,
             cursor_to_end: false,
         }
     }
 
-    fn list_dir(&mut self, dir: &Path) -> Option<DirList> {
-        if let Some(v) = self.dir_cache.get(dir) {
-            return v.clone();
+    /// Ask the worker for completions of the current text (or clear them for empty text).
+    fn request_completions(&mut self, ctx: &egui::Context, show_hidden: bool) {
+        let q = self.text.trim().to_string();
+        if q.is_empty() {
+            self.path_items.clear();
+            self.pending = None;
+            return;
         }
-        let v = std::fs::read_dir(dir).ok().map(|rd| {
-            let mut out: Vec<(String, bool)> = Vec::new();
-            for e in rd.flatten().take(MAX_DIR_ENTRIES) {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let is_dir = match e.file_type() {
-                    Ok(ft) if ft.is_symlink() => e.path().is_dir(),
-                    Ok(ft) => ft.is_dir(),
-                    Err(_) => false,
-                };
-                out.push((name, is_dir));
+        // a worker stuck on a hung mount is abandoned (it exits once unblocked)
+        let stuck = self.pending.as_ref().is_some_and(|p| p.since.elapsed() > WORKER_STUCK_AFTER);
+        if stuck && LIVE_WORKERS.load(Ordering::SeqCst) < MAX_WORKERS {
+            self.completer = None;
+        }
+        if self.completer.is_none() {
+            self.completer = Completer::spawn(ctx);
+        }
+        let Some(c) = &self.completer else { return };
+        self.next_generation += 1;
+        let req = CompletionReq { generation: self.next_generation, query: q, base: self.base.clone(), show_hidden };
+        if c.tx.send(req).is_ok() {
+            let since = if stuck { Instant::now() } else { self.pending.as_ref().map(|p| p.since).unwrap_or_else(Instant::now) };
+            self.pending = Some(Pending { generation: self.next_generation, since });
+        } else {
+            self.completer = None;
+        }
+    }
+
+    /// Take the newest completions if they arrived (waiting up to `wait`). True when updated.
+    fn poll_completions(&mut self, wait: Duration) -> bool {
+        let (Some(c), Some(want)) = (&self.completer, self.pending.as_ref().map(|p| p.generation)) else { return false };
+        let deadline = Instant::now() + wait;
+        let mut changed = false;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let resp = if left.is_zero() { c.rx.try_recv().ok() } else { c.rx.recv_timeout(left).ok() };
+            let Some(resp) = resp else { return changed };
+            self.path_items = resp.items;
+            changed = true;
+            if resp.generation == want {
+                self.pending = None;
+                return true;
             }
-            Arc::new(out)
-        });
-        self.dir_cache.insert(dir.to_path_buf(), v.clone());
-        v
+            // an older answer (shown until the newest arrives); the worker is alive
+            if let Some(p) = &mut self.pending {
+                p.since = Instant::now();
+            }
+        }
+    }
+
+    /// Completions are outstanding for longer than a moment (slow or hung folder).
+    fn completion_slow(&self) -> bool {
+        self.pending.as_ref().is_some_and(|p| p.since.elapsed() > Duration::from_millis(500))
     }
 }
 
@@ -129,7 +292,18 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     let _ = ws;
     let theme = sh.theme.clone();
     if state.computed_for.as_deref() != Some(state.text.as_str()) {
+        state.computed_for = Some(state.text.clone());
+        state.selected = 0;
+        state.scroll = true;
+        state.request_completions(ctx, sh.cfg.show_hidden);
+        state.poll_completions(COMPLETION_WAIT);
         recompute(state, sh);
+    } else if state.poll_completions(Duration::ZERO) {
+        recompute(state, sh);
+        state.selected = state.selected.min(state.items.len().saturating_sub(1));
+    }
+    if state.pending.is_some() {
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 
     let keys = palette::list_keys(ctx, &mut state.selected, state.items.len());
@@ -191,6 +365,12 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
+            });
+        } else if state.completion_slow() {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.add(egui::Spinner::new().size(12.0).color(theme.text_dim));
+                ui.label(egui::RichText::new("Folder not responding…").small().color(theme.text_dim));
             });
         }
         palette::list_area(ui, "goto_list", palette::max_list_height(ctx), |ui| {
@@ -337,8 +517,16 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
 
 /// Enter: the highlighted entry, or the typed path when it exists and nothing is listed.
 /// Returns true when the popup should close.
+/// Typed-path rows that may belong to an older text are not opened by Enter; the typed path
+/// is validated instead (on a helper thread, giving up after [`VALIDATE_TIMEOUT`]).
 fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
-    if let Some(it) = state.items.get(state.selected).cloned() {
+    if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
+        recompute(state, sh);
+    }
+    let paths_current = state.pending.is_none();
+    if let Some(it) = state.items.get(state.selected).cloned()
+        && (it.section != Section::Paths || paths_current)
+    {
         open_item(sh, &it.path, it.is_dir, m);
         return true;
     }
@@ -346,14 +534,24 @@ fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
         return false;
     }
     let p = resolve_input(&state.text, &state.base);
-    match correct_case(&p) {
-        Some(real) => {
+    let p2 = p.clone();
+    let found = with_timeout(VALIDATE_TIMEOUT, move || {
+        correct_case(&p2).map(|real| {
             let is_dir = real.is_dir();
+            (real, is_dir)
+        })
+    });
+    match found {
+        Some(Some((real, is_dir))) => {
             open_item(sh, &real, is_dir, m);
             true
         }
-        None => {
+        Some(None) => {
             state.error = Some(format!("No such file or folder: {}", display_path(&p)));
+            false
+        }
+        None => {
+            state.error = Some(format!("Not responding: {}", display_path(&p)));
             false
         }
     }
@@ -406,17 +604,16 @@ pub fn display_path(p: &Path) -> String {
     p.display().to_string()
 }
 
+/// Rebuild the rows: the worker's latest typed-path completions, then bookmarks / recents /
+/// places / drives filtered by the current text (no filesystem access here).
 fn recompute(state: &mut GoToState, sh: &Shared) {
-    state.computed_for = Some(state.text.clone());
-    state.selected = 0;
-    state.scroll = true;
     let text = state.text.clone();
     let q = text.trim();
     let mut items: Vec<GoItem> = Vec::new();
 
-    // ---- typed-path completions
+    // ---- typed-path completions (from the background worker)
     if !q.is_empty() {
-        items.extend(completions(state, q, sh.cfg.show_hidden));
+        items.extend(state.path_items.iter().cloned());
     }
 
     // ---- bookmarks / recents / places / drives (fuzzy over label + path)
@@ -486,12 +683,14 @@ fn split_typed(q: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn completions(state: &mut GoToState, q: &str, show_hidden: bool) -> Vec<GoItem> {
+/// Typed-path completions for `q`. Touches the filesystem (read_dir / stat), so it only runs
+/// on the completion worker.
+fn completions(cache: &mut DirCache, fuzzy: &mut Fuzzy, q: &str, base: &Path, show_hidden: bool) -> Vec<GoItem> {
     let mut out = Vec::new();
     let unquoted = strip_quotes(q);
     if unquoted.starts_with("file://") {
         // a URI: offer the decoded path itself
-        let p = resolve_input(q, &state.base);
+        let p = resolve_input(q, base);
         if let Some(real) = correct_case(&p) {
             let is_dir = real.is_dir();
             out.push(GoItem {
@@ -509,7 +708,7 @@ fn completions(state: &mut GoToState, q: &str, show_hidden: bool) -> Vec<GoItem>
     let (dir_part, seg) = split_typed(unquoted);
     // "~" or "$VAR" alone: offer the resolved folder itself
     if dir_part.is_none() && (seg == "~" || seg.starts_with('$')) {
-        let p = resolve_input(seg, &state.base);
+        let p = resolve_input(seg, base);
         if p.is_dir() {
             out.push(GoItem {
                 section: Section::Paths,
@@ -524,11 +723,11 @@ fn completions(state: &mut GoToState, q: &str, show_hidden: bool) -> Vec<GoItem>
         return out;
     }
     let dir = match dir_part {
-        Some(d) => resolve_input(d, &state.base),
-        None => state.base.clone(),
+        Some(d) => resolve_input(d, base),
+        None => base.to_path_buf(),
     };
     let Some(dir) = correct_case(&dir) else { return out };
-    let Some(list) = state.list_dir(&dir) else { return out };
+    let Some(list) = cache.list(&dir) else { return out };
     let typed_prefix = dir_part.unwrap_or("").to_string();
     if dir_part.is_some() && seg.is_empty() {
         // "folder/": the folder itself comes first so Enter opens it; Down moves into children
@@ -559,7 +758,7 @@ fn completions(state: &mut GoToState, q: &str, show_hidden: bool) -> Vec<GoItem>
             scored.push((0, *is_dir, 0, name.clone(), (0..name.chars().count()).collect()));
         } else if nl.starts_with(&seg_l) {
             scored.push((1, *is_dir, 0, name.clone(), (0..seg.chars().count()).collect()));
-        } else if let Some((s, hl)) = state.fuzzy.indices(seg, name) {
+        } else if let Some((s, hl)) = fuzzy.indices(seg, name) {
             scored.push((2, *is_dir, s, name.clone(), hl));
         }
     }
@@ -792,6 +991,55 @@ mod tests {
         assert_eq!(split_typed("~/Doc"), (Some("~/"), "Doc"));
         assert_eq!(split_typed("abc"), (None, "abc"));
         assert_eq!(split_typed("/usr/"), (Some("/usr/"), ""));
+    }
+
+    #[test]
+    fn background_completion_latest_wins() {
+        let dir = std::env::temp_dir().join(format!("cockpit-goto-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Apple")).unwrap();
+        std::fs::create_dir_all(dir.join("Banana")).unwrap();
+        let ctx = egui::Context::default();
+        let mut st = GoToState::new(dir.clone());
+        // several keystrokes in a row: only the latest generation is applied
+        for t in ["a", "ap", "b", "ba"] {
+            st.text = t.into();
+            st.request_completions(&ctx, false);
+        }
+        let t0 = Instant::now();
+        while st.pending.is_some() {
+            st.poll_completions(Duration::from_millis(50));
+            assert!(t0.elapsed() < Duration::from_secs(5));
+        }
+        assert_eq!(st.path_items.first().map(|i| i.label.as_str()), Some("Banana"));
+        // empty text clears immediately, without the worker
+        st.text.clear();
+        st.request_completions(&ctx, false);
+        assert!(st.path_items.is_empty() && st.pending.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dir_cache_ttl() {
+        let dir = std::env::temp_dir().join(format!("cockpit-goto-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = DirCache::default();
+        assert_eq!(c.list(&dir).unwrap().len(), 0);
+        std::fs::write(dir.join("x"), "").unwrap();
+        assert_eq!(c.list(&dir).unwrap().len(), 0, "cached within the TTL");
+        c.map.get_mut(&dir).unwrap().0 -= DIR_CACHE_TTL;
+        assert_eq!(c.list(&dir).unwrap().len(), 1, "refreshed after the TTL");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn validation_times_out() {
+        assert_eq!(with_timeout(Duration::from_millis(300), || 7), Some(7));
+        let t = Instant::now();
+        let r = with_timeout(Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(2)));
+        assert!(r.is_none());
+        assert!(t.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
