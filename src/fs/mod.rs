@@ -5,5 +5,6 @@ pub mod dirload;
 pub mod launch;
 pub mod mounts;
 pub mod ops;
+mod ops_ident;
 pub mod search;
 pub mod templates;
