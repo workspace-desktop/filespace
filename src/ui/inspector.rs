@@ -1,22 +1,1262 @@
 //! Inspector (design doc 6.6): follows the focused panel's cursor unless pinned. Previews
 //! images (fit / 1:1, zoom + pan, checkerboard for alpha, overview), text (bounded read,
 //! line-ending aware, virtualized), folders (child listing), plus a properties table.
+//!
+//! All filesystem work (stat, owner lookup, MIME sniffing, reading text, listing folders)
+//! happens on short-lived background threads. Each request is keyed by (path, version);
+//! a newer key cancels the older request and its result is never looked at again.
 
-use crate::ui::Shared;
-use crate::workspace::Workspace;
-use std::path::PathBuf;
+use crate::commands::{Action, CommandId};
+use crate::config::InspectorDock;
+use crate::model::{Entry, EntryKind};
+use crate::ui::assets::{Asset, AssetCache};
+use crate::ui::{Shared, Theme};
+use crate::workspace::{Destination, Workspace};
+use egui::{Color32, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
+use egui_phosphor::regular as ph;
+use std::collections::HashMap;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Text files larger than this are not previewed as text.
+pub const TEXT_MAX_FILE: u64 = 8 * 1024 * 1024;
+/// Bytes of a text file that are read and shown.
+pub const TEXT_READ_LIMIT: usize = 512 * 1024;
+/// Bytes shown in the hex dump of binary files.
+pub const HEX_LIMIT: usize = 4096;
+/// Maximum children listed for a folder.
+pub const FOLDER_LIMIT: usize = 5000;
+/// Longest line (in chars) drawn in the text view; the rest is elided.
+const MAX_DRAWN_COLS: usize = 4000;
 
 #[derive(Default)]
 pub struct InspectorState {
     pub pinned: Option<PathBuf>,
+    /// Image zoom: image pixels → physical screen pixels (1.0 = actual size).
     pub zoom: f32,
+    /// Offset of the image center from the view center, in points.
     pub pan: egui::Vec2,
     /// Fit-to-panel mode (false = manual zoom / 1:1).
     pub fit: bool,
     pub show_properties: bool,
+    /// Hide the transparency checkerboard behind images.
+    pub hide_checkerboard: bool,
+    /// Loader / cache internals (opaque; public only so `..Default::default()` works).
+    pub rt: InspectorRuntime,
+}
+
+impl InspectorState {
+    /// The current preview request has produced a result.
+    #[cfg(test)]
+    pub fn is_loaded(&self) -> bool {
+        self.rt.load.as_ref().is_some_and(|l| l.slot.lock().map(|s| s.is_some()).unwrap_or(false))
+    }
+}
+
+#[derive(Default)]
+pub struct InspectorRuntime {
+    /// Path the current zoom/pan belong to; switching files resets to fit.
+    view_path: Option<PathBuf>,
+    load: Option<Load>,
+    /// Last decoded preview, shown while a different resolution is loading.
+    last_image: Option<(PathBuf, egui::TextureHandle)>,
+    checker: Option<egui::TextureHandle>,
+}
+
+// ---------------------------------------------------------------------- background loading
+
+#[derive(Clone, Debug, PartialEq)]
+struct LoadKey {
+    path: PathBuf,
+    version: u64,
+}
+
+struct Load {
+    key: LoadKey,
+    slot: Arc<Mutex<Option<Inspection>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Everything the worker found out about a path.
+struct Inspection {
+    entry: Option<Entry>,
+    error: Option<String>,
+    owner: String,
+    group: String,
+    mime: String,
+    content: Content,
+}
+
+enum Content {
+    Image,
+    Text(TextDoc),
+    Hex { lines: Vec<String>, total: u64 },
+    Folder { children: Vec<Entry>, truncated: bool, error: Option<String>, n_dirs: usize, n_files: usize, bytes: u64 },
+    Unsupported { reason: Option<String> },
+}
+
+pub struct TextDoc {
+    pub text: String,
+    pub lines: Vec<Range<usize>>,
+    pub ending: LineEnding,
+    pub truncated: bool,
+    pub lossy: bool,
+    /// Longest line in chars (capped), for the horizontal scroll extent.
+    pub max_cols: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEnding {
+    None,
+    Lf,
+    CrLf,
+    Cr,
+    Mixed,
+}
+
+impl LineEnding {
+    fn label(self) -> &'static str {
+        match self {
+            LineEnding::None => "",
+            LineEnding::Lf => "LF",
+            LineEnding::CrLf => "CRLF",
+            LineEnding::Cr => "CR",
+            LineEnding::Mixed => "Mixed line endings",
+        }
+    }
+}
+
+fn start_load(ctx: &egui::Context, key: LoadKey, is_image: bool) -> Load {
+    let slot = Arc::new(Mutex::new(None));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (s2, c2, ctx2, path) = (slot.clone(), cancel.clone(), ctx.clone(), key.path.clone());
+    let _ = std::thread::Builder::new().name("inspector".into()).spawn(move || {
+        // tiny debounce: holding an arrow key spawns many requests; most get canceled here
+        std::thread::sleep(Duration::from_millis(30));
+        if c2.load(Ordering::Relaxed) {
+            return;
+        }
+        let result = inspect(&path, is_image, &c2);
+        if c2.load(Ordering::Relaxed) {
+            return;
+        }
+        *s2.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        ctx2.request_repaint();
+    });
+    Load { key, slot, cancel }
+}
+
+/// Worker body. Never executes anything; only stats and reads bounded byte ranges.
+fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
+    let entry = Entry::from_path(path);
+    let (entry, error) = match entry {
+        Ok(e) => (Some(e), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let (owner, group) = entry.as_ref().map(|e| (user_name(e.uid), group_name(e.gid))).unwrap_or_default();
+    let mime = if entry.is_some() { crate::fs::launch::mime_of(path) } else { String::new() };
+    let mut out = Inspection { entry, error, owner, group, mime, content: Content::Unsupported { reason: None } };
+    let Some(e) = &out.entry else { return out };
+
+    out.content = match e.kind {
+        EntryKind::Dir => read_folder(path, cancel),
+        EntryKind::BrokenLink => Content::Unsupported { reason: Some("Broken symbolic link".into()) },
+        EntryKind::Special => Content::Unsupported { reason: Some("Special file (device, socket or pipe)".into()) },
+        EntryKind::File if is_image => Content::Image,
+        EntryKind::File => {
+            let size = e.size.unwrap_or(0);
+            if known_binary_ext(&e.ext()) || known_binary_mime(&out.mime) {
+                Content::Unsupported { reason: None }
+            } else if size > TEXT_MAX_FILE && !out.mime.starts_with("text/") {
+                Content::Unsupported { reason: Some(format!("Too large to preview ({})", crate::query::format_size(size))) }
+            } else {
+                read_text_or_hex(path, size)
+            }
+        }
+    };
+    out
+}
+
+fn read_text_or_hex(path: &Path, size: u64) -> Content {
+    use std::io::Read;
+    let mut buf = Vec::with_capacity((size as usize).min(TEXT_READ_LIMIT));
+    let res = std::fs::File::open(path).and_then(|f| f.take(TEXT_READ_LIMIT as u64).read_to_end(&mut buf));
+    if let Err(e) = res {
+        return Content::Unsupported { reason: Some(format!("Could not read: {e}")) };
+    }
+    if looks_binary(&buf) {
+        let n = buf.len().min(HEX_LIMIT);
+        return Content::Hex { lines: hex_dump(&buf[..n], 0), total: size };
+    }
+    let truncated = (buf.len() as u64) < size || size > TEXT_READ_LIMIT as u64;
+    Content::Text(decode_text(buf, truncated))
+}
+
+/// Decode bytes as UTF-8 (lossy with a flag when invalid). A multi-byte sequence cut by the
+/// read limit is dropped rather than reported as invalid.
+pub fn decode_text(mut buf: Vec<u8>, truncated: bool) -> TextDoc {
+    // strip a UTF-8 BOM
+    if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        buf.drain(..3);
+    }
+    let (text, lossy) = match String::from_utf8(buf) {
+        Ok(s) => (s, false),
+        Err(e) => {
+            let ue = e.utf8_error();
+            let mut bytes = e.into_bytes();
+            if truncated && ue.error_len().is_none() {
+                bytes.truncate(ue.valid_up_to());
+                match String::from_utf8(bytes) {
+                    Ok(s) => (s, false),
+                    Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+                }
+            } else {
+                (String::from_utf8_lossy(&bytes).into_owned(), true)
+            }
+        }
+    };
+    let (lines, ending) = split_lines(&text);
+    let max_cols = lines.iter().map(|r| text[r.clone()].chars().count().min(MAX_DRAWN_COLS)).max().unwrap_or(0);
+    TextDoc { text, lines, ending, truncated, lossy, max_cols }
+}
+
+fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
+    let rd = match std::fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(e) => {
+            return Content::Folder { children: vec![], truncated: false, error: Some(e.to_string()), n_dirs: 0, n_files: 0, bytes: 0 };
+        }
+    };
+    let mut children = Vec::new();
+    let mut truncated = false;
+    for de in rd.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if children.len() >= FOLDER_LIMIT {
+            truncated = true;
+            break;
+        }
+        if let Ok(e) = Entry::from_path(&de.path()) {
+            children.push(e);
+        }
+    }
+    children.sort_by(|a, b| b.is_dir().cmp(&a.is_dir()).then_with(|| crate::query::natural_cmp(&a.name, &b.name)));
+    let n_dirs = children.iter().filter(|e| e.is_dir()).count();
+    let n_files = children.len() - n_dirs;
+    let bytes = children.iter().filter_map(|e| e.size).sum();
+    Content::Folder { children, truncated, error: None, n_dirs, n_files, bytes }
+}
+
+fn known_binary_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "pdf" | "zip" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "tar" | "iso" | "img" | "dmg" | "deb" | "rpm"
+            | "apk" | "jar" | "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "mp4" | "mkv" | "webm" | "avi"
+            | "mov" | "wmv" | "m4v" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "epub"
+            | "psd" | "xcf" | "kra" | "blend" | "ttf" | "otf" | "woff" | "woff2" | "sqlite" | "db" | "exe" | "dll" | "msi"
+            | "appimage" | "flatpak" | "snap"
+    )
+}
+
+fn known_binary_mime(m: &str) -> bool {
+    m.starts_with("video/") || m.starts_with("audio/") || m.starts_with("font/") || m == "application/pdf" || m.contains("zip")
+}
+
+/// Heuristic: NUL bytes or many control characters in the first 8 KB mean binary.
+pub fn looks_binary(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(8192)];
+    if head.is_empty() {
+        return false;
+    }
+    if head.contains(&0) {
+        return true;
+    }
+    let ctrl = head.iter().filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b | 0x08)).count();
+    ctrl * 10 > head.len()
+}
+
+/// Split text into line ranges, recognizing `\n`, `\r\n` and lone `\r`. A trailing
+/// terminator does not produce an extra empty line. Empty text has no lines.
+pub fn split_lines(text: &str) -> (Vec<Range<usize>>, LineEnding) {
+    let b = text.as_bytes();
+    let mut lines = Vec::new();
+    let (mut lf, mut crlf, mut cr) = (false, false, false);
+    let mut start = 0;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\n' => {
+                lines.push(start..i);
+                lf = true;
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(start..i);
+                if b.get(i + 1) == Some(&b'\n') {
+                    crlf = true;
+                    i += 2;
+                } else {
+                    cr = true;
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < b.len() {
+        lines.push(start..b.len());
+    }
+    let ending = match (lf, crlf, cr) {
+        (false, false, false) => LineEnding::None,
+        (true, false, false) => LineEnding::Lf,
+        (false, true, false) => LineEnding::CrLf,
+        (false, false, true) => LineEnding::Cr,
+        _ => LineEnding::Mixed,
+    };
+    (lines, ending)
+}
+
+/// Classic hex dump: offset, 16 hex bytes (grouped by 8), ASCII column.
+pub fn hex_dump(bytes: &[u8], base: usize) -> Vec<String> {
+    bytes
+        .chunks(16)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let mut s = format!("{:08x}  ", base + i * 16);
+            for j in 0..16 {
+                match chunk.get(j) {
+                    Some(b) => s.push_str(&format!("{b:02x} ")),
+                    None => s.push_str("   "),
+                }
+                if j == 7 {
+                    s.push(' ');
+                }
+            }
+            s.push_str(" |");
+            s.extend(chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }));
+            s.push('|');
+            s
+        })
+        .collect()
+}
+
+/// "drwxr-xr-x" style string including setuid/setgid/sticky bits.
+pub fn permission_string(mode: u32, kind: EntryKind, is_symlink: bool) -> String {
+    let t = if is_symlink {
+        'l'
+    } else {
+        match kind {
+            EntryKind::Dir => 'd',
+            EntryKind::Special => 's',
+            _ => '-',
+        }
+    };
+    let bit = |m: u32, c: char| if mode & m != 0 { c } else { '-' };
+    let exec = |x: u32, special: u32, set: char| match (mode & x != 0, mode & special != 0) {
+        (true, true) => set,
+        (false, true) => set.to_ascii_uppercase(),
+        (true, false) => 'x',
+        (false, false) => '-',
+    };
+    let mut s = String::with_capacity(10);
+    s.push(t);
+    s.push(bit(0o400, 'r'));
+    s.push(bit(0o200, 'w'));
+    s.push(exec(0o100, 0o4000, 's'));
+    s.push(bit(0o040, 'r'));
+    s.push(bit(0o020, 'w'));
+    s.push(exec(0o010, 0o2000, 's'));
+    s.push(bit(0o004, 'r'));
+    s.push(bit(0o002, 'w'));
+    s.push(exec(0o001, 0o1000, 't'));
+    s
+}
+
+// ---- owner / group names (cached; resolved on worker threads)
+
+static NAMES: Mutex<Option<HashMap<(bool, u32), String>>> = Mutex::new(None);
+
+fn cached_name(group: bool, id: u32, lookup: impl FnOnce() -> Option<String>) -> String {
+    if let Some(n) = NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&(group, id)) {
+        return n.clone();
+    }
+    let n = lookup().unwrap_or_else(|| id.to_string());
+    NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert((group, id), n.clone());
+    n
+}
+
+fn user_name(uid: u32) -> String {
+    cached_name(false, uid, || {
+        let mut size = 1024usize;
+        loop {
+            let mut buf = vec![0 as libc::c_char; size];
+            // SAFETY: zeroed passwd is a valid out-param; buf outlives the call and is sized as passed.
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::passwd = std::ptr::null_mut();
+            let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
+            if rc == libc::ERANGE && size < 1 << 20 {
+                size *= 4;
+                continue;
+            }
+            if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+                return None;
+            }
+            // SAFETY: pw_name points into buf, NUL-terminated by getpwuid_r.
+            return Some(unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned());
+        }
+    })
+}
+
+fn group_name(gid: u32) -> String {
+    cached_name(true, gid, || {
+        let mut size = 1024usize;
+        loop {
+            let mut buf = vec![0 as libc::c_char; size];
+            // SAFETY: as in user_name.
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut result: *mut libc::group = std::ptr::null_mut();
+            let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) };
+            if rc == libc::ERANGE && size < 1 << 20 {
+                size *= 4;
+                continue;
+            }
+            if rc != 0 || result.is_null() || grp.gr_name.is_null() {
+                return None;
+            }
+            // SAFETY: gr_name points into buf, NUL-terminated.
+            return Some(unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }.to_string_lossy().into_owned());
+        }
+    })
+}
+
+// ---------------------------------------------------------------------- UI
+
+fn time_version(t: Option<SystemTime>) -> u64 {
+    t.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0)
 }
 
 pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: &Workspace) {
-    let _ = (state, sh, ws);
-    ui.label("Inspector");
+    let ctx = ui.ctx().clone();
+    let tab = ws.tab();
+
+    // ---- resolve the source
+    let (path, hint): (PathBuf, Option<Entry>) = if let Some(p) = &state.pinned {
+        (p.clone(), tab.entry(p).cloned())
+    } else if let Some(e) = tab.cursor_entry() {
+        (e.path.clone(), Some(e.clone()))
+    } else if let Some(c) = &tab.cursor {
+        (c.clone(), None)
+    } else {
+        (tab.location.clone(), None)
+    };
+    let version = match &hint {
+        Some(e) => time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17),
+        // folder fallback: the listing Arc changes whenever the folder reloads
+        None if path == tab.location => Arc::as_ptr(&tab.listing.entries) as usize as u64,
+        None => 0,
+    };
+    let is_image = AssetCache::is_image(&path) && hint.as_ref().is_none_or(|e| !e.is_dir());
+    let key = LoadKey { path: path.clone(), version };
+    if state.rt.load.as_ref().map(|l| &l.key) != Some(&key) {
+        state.rt.load = Some(start_load(&ctx, key, is_image));
+    }
+    if state.rt.view_path.as_ref() != Some(&path) {
+        state.rt.view_path = Some(path.clone());
+        state.fit = true;
+        state.pan = Vec2::ZERO;
+    }
+
+    let slot = state.rt.load.as_ref().map(|l| l.slot.clone());
+    let guard = slot.as_ref().map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+    let insp: Option<&Inspection> = guard.as_ref().and_then(|g| g.as_ref());
+    let entry: Option<Entry> = insp.and_then(|i| i.entry.clone()).or(hint);
+    let showing_image = is_image || matches!(insp.map(|i| &i.content), Some(Content::Image));
+
+    // ---- toolbar
+    toolbar(ui, state, sh, &path, showing_image);
+
+    // ---- properties (docked opposite to the inspector's own dock direction)
+    if state.show_properties {
+        let frame = egui::Frame::new().fill(sh.theme.surface).inner_margin(egui::Margin::symmetric(8, 6));
+        let body = |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
+        match sh.cfg.inspector_dock {
+            InspectorDock::Right => {
+                egui::Panel::bottom("inspector-properties")
+                    .resizable(true)
+                    .default_size(230.0)
+                    .min_size(60.0)
+                    .frame(frame)
+                    .show(ui, |ui| body(ui, sh));
+            }
+            InspectorDock::Bottom => {
+                egui::Panel::right("inspector-properties-side")
+                    .resizable(true)
+                    .default_size(320.0)
+                    .min_size(160.0)
+                    .frame(frame)
+                    .show(ui, |ui| body(ui, sh));
+            }
+        }
+    }
+
+    // ---- content
+    let rect = ui.available_rect_before_wrap();
+    let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("inspector-content"));
+    content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+    let ui2 = &mut content_ui;
+    if showing_image {
+        let mtime = entry.as_ref().and_then(|e| e.modified);
+        drop(guard);
+        image_view(ui2, state, sh, &path, mtime, rect);
+    } else {
+        match insp {
+            None => loading(ui2, sh.theme, rect),
+            Some(i) if i.entry.is_none() => message(ui2, sh.theme, rect, ph::WARNING_CIRCLE, i.error.as_deref().unwrap_or("Not available")),
+            Some(i) => match &i.content {
+                Content::Text(doc) => text_view(ui2, sh, doc),
+                Content::Hex { lines, total } => hex_view(ui2, sh, &path, lines, *total),
+                Content::Folder { children, truncated, error, n_dirs, n_files, bytes } => {
+                    folder_view(ui2, sh, &path, children, *truncated, error.as_deref(), (*n_dirs, *n_files, *bytes))
+                }
+                Content::Unsupported { reason } => unsupported(ui2, sh, &path, entry.as_ref(), reason.as_deref()),
+                Content::Image => {}
+            },
+        }
+    }
+    ui.advance_cursor_after_rect(rect);
+}
+
+fn tool_button(ui: &mut egui::Ui, t: &Theme, glyph: &str, selected: bool, tip: &str) -> egui::Response {
+    let s = ui.spacing().interact_size.y + 2.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(s, s), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, t.corner_radius, t.accent.gamma_multiply(0.25));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, t.corner_radius, t.hover);
+    }
+    let color = if selected { t.accent } else if resp.hovered() { t.text } else { t.text_dim };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(s * 0.62), color);
+    resp.on_hover_text(tip)
+}
+
+fn tool_text_button(ui: &mut egui::Ui, t: &Theme, text: &str, selected: bool, tip: &str) -> egui::Response {
+    let s = ui.spacing().interact_size.y + 2.0;
+    let font = FontId::proportional((s * 0.5).round());
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, t.text);
+    let (rect, resp) = ui.allocate_exact_size(vec2((galley.size().x + 10.0).max(s), s), Sense::click());
+    if selected {
+        ui.painter().rect_filled(rect, t.corner_radius, t.accent.gamma_multiply(0.25));
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, t.corner_radius, t.hover);
+    }
+    let color = if selected { t.accent } else if resp.hovered() { t.text } else { t.text_dim };
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    resp.on_hover_text(tip)
+}
+
+fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path: &Path, image: bool) {
+    let t = sh.theme;
+    let h = ui.spacing().interact_size.y + 8.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, t.surface);
+    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.separator));
+    let mut bar = ui.new_child(
+        egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let ui = &mut bar;
+    ui.spacing_mut().item_spacing.x = 2.0;
+
+    if tool_button(ui, t, ph::X, false, &tip_with_key(sh, "Close Inspector", CommandId::ToggleInspector)).clicked() {
+        sh.run(CommandId::ToggleInspector);
+    }
+    let (dock_glyph, dock_tip) = match sh.cfg.inspector_dock {
+        InspectorDock::Right => (ph::ROWS, "Dock at bottom"),
+        InspectorDock::Bottom => (ph::COLUMNS, "Dock at side"),
+    };
+    if tool_button(ui, t, dock_glyph, false, dock_tip).clicked() {
+        sh.run(CommandId::ToggleInspectorDock);
+    }
+    let pinned = state.pinned.is_some();
+    let pin_tip = if pinned { "Unpin (follow the cursor again)" } else { "Pin this item" };
+    if tool_button(ui, t, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, pinned, pin_tip).clicked() {
+        state.pinned = if pinned { None } else { Some(path.to_path_buf()) };
+    }
+    separator(ui, t);
+    if image {
+        if tool_button(ui, t, ph::CORNERS_OUT, state.fit, "Fit to panel").clicked() {
+            state.fit = true;
+            state.pan = Vec2::ZERO;
+        }
+        let one = !state.fit && (state.zoom - 1.0).abs() < 1e-3;
+        if tool_text_button(ui, t, "1:1", one, "Actual size (1 image pixel = 1 screen pixel)").clicked() {
+            state.fit = false;
+            state.zoom = 1.0;
+            state.pan = Vec2::ZERO;
+        }
+        let pct = format!("{:.0}%", state.zoom.max(0.0) * 100.0);
+        let z = tool_text_button(ui, t, &pct, false, "Zoom (mouse wheel). Click to fit");
+        if z.clicked() {
+            state.fit = true;
+            state.pan = Vec2::ZERO;
+        }
+        if tool_button(ui, t, ph::CHECKERBOARD, !state.hide_checkerboard, "Transparency checkerboard").clicked() {
+            state.hide_checkerboard = !state.hide_checkerboard;
+        }
+        separator(ui, t);
+    }
+    if tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked() {
+        state.show_properties = !state.show_properties;
+    }
+    // file name, right-aligned
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+    let avail = ui.available_width() - 6.0;
+    if avail > 30.0 {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(name).color(t.text)).truncate()).on_hover_text(path.display().to_string());
+        });
+    }
+}
+
+fn tip_with_key(sh: &Shared, label: &str, id: CommandId) -> String {
+    let k = sh.shortcut(id);
+    if k.is_empty() { label.to_string() } else { format!("{label}  ({k})") }
+}
+
+fn separator(ui: &mut egui::Ui, t: &Theme) {
+    let (r, _) = ui.allocate_exact_size(vec2(9.0, ui.spacing().interact_size.y), Sense::hover());
+    ui.painter().line_segment([pos2(r.center().x, r.top() + 3.0), pos2(r.center().x, r.bottom() - 3.0)], Stroke::new(1.0, t.separator));
+}
+
+fn loading(ui: &mut egui::Ui, t: &Theme, rect: Rect) {
+    let r = Rect::from_center_size(rect.center(), vec2(18.0, 18.0));
+    egui::Spinner::new().size(18.0).color(t.text_dim).paint_at(ui, r);
+}
+
+fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
+    let c = rect.center();
+    ui.painter().text(c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(28.0), t.text_dim);
+    let g = ui.painter().layout(text.to_string(), FontId::proportional(13.0), t.text_dim, (rect.width() - 24.0).max(40.0));
+    ui.painter().galley(pos2(c.x - g.size().x / 2.0, c.y + 8.0), g, t.text_dim);
+}
+
+fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
+    let parts: Vec<&String> = parts.iter().filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let text = parts.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("  ·  ");
+    egui::Frame::new().fill(t.surface).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(text).small().color(t.text_dim));
+    });
+}
+
+// ---- text
+
+fn mono_metrics(ui: &egui::Ui, font: &FontId) -> (f32, f32) {
+    ui.ctx().fonts_mut(|f| (f.row_height(font), f.glyph_width(font, '0')))
+}
+
+fn expand_tabs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0usize;
+    for ch in s.chars().take(MAX_DRAWN_COLS) {
+        if ch == '\t' {
+            let n = 4 - col % 4;
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+        } else if ch.is_control() {
+            out.push('\u{FFFD}');
+            col += 1;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+    out
+}
+
+fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
+    let t = sh.theme;
+    let mut notes = vec![
+        format!("{} lines", doc.lines.len()),
+        if doc.lossy { "Not valid UTF-8 (shown lossily)".into() } else { "UTF-8".into() },
+        doc.ending.label().to_string(),
+    ];
+    if doc.truncated {
+        notes.push(format!("Truncated: first {}", crate::query::format_size(TEXT_READ_LIMIT as u64)));
+    }
+    note(ui, t, &notes);
+    if doc.lines.is_empty() {
+        let r = ui.available_rect_before_wrap();
+        message(ui, t, r, ph::FILE_DASHED, "Empty file");
+        return;
+    }
+    let font = FontId::monospace(sh.cfg.inspector_font_size.clamp(6.0, 40.0));
+    let (row_h, char_w) = mono_metrics(ui, &font);
+    let digits = doc.lines.len().to_string().len().max(2);
+    let gutter = digits as f32 * char_w + 14.0;
+    let content_w = gutter + 8.0 + doc.max_cols as f32 * char_w + 16.0;
+    let gutter_bg = t.surface;
+    let line_no = t.text_dim.gamma_multiply(0.75);
+
+    let out = egui::ScrollArea::both()
+        .id_salt("inspector-text")
+        .auto_shrink([false, false])
+        .show_rows(ui, row_h, doc.lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = content_w.max(ui.available_width());
+            ui.set_min_width(w);
+            let clip = ui.clip_rect();
+            for i in range {
+                let (rect, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
+                let line = &doc.text[doc.lines[i].clone()];
+                let shown = expand_tabs(line);
+                let p = ui.painter();
+                p.text(pos2(rect.left() + gutter + 8.0, rect.top()), egui::Align2::LEFT_TOP, shown, font.clone(), t.text);
+                // sticky gutter at the visible left edge
+                let gx = clip.left().max(rect.left());
+                p.rect_filled(Rect::from_min_size(pos2(gx, rect.top()), vec2(gutter, row_h)), 0.0, gutter_bg);
+                p.text(pos2(gx + gutter - 6.0, rect.top()), egui::Align2::RIGHT_TOP, (i + 1).to_string(), font.clone(), line_no);
+            }
+        });
+    let area = out.inner_rect;
+    let resp = ui.interact(area, Id::new("inspector-text-menu"), Sense::click());
+    resp.context_menu(|ui| {
+        if ui.button(format!("{}  Copy Text", ph::COPY)).clicked() {
+            ui.ctx().copy_text(doc.text.clone());
+            ui.close();
+        }
+    });
+}
+
+fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], total: u64) {
+    let t = sh.theme;
+    ui.horizontal(|ui| {
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "Binary file · first {} of {}",
+                crate::query::format_size(HEX_LIMIT.min(total as usize) as u64),
+                crate::query::format_size(total)
+            ))
+            .small()
+            .color(t.text_dim),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT)).on_hover_text("Open with the default application").clicked() {
+                sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
+            }
+        });
+    });
+    let font = FontId::monospace((sh.cfg.inspector_font_size - 1.0).clamp(6.0, 40.0));
+    let (row_h, char_w) = mono_metrics(ui, &font);
+    let w = 80.0 * char_w + 16.0;
+    egui::ScrollArea::both().id_salt("inspector-hex").auto_shrink([false, false]).show_rows(ui, row_h, lines.len(), |ui, range| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for i in range {
+            let (rect, _) = ui.allocate_exact_size(vec2(w.max(ui.available_width()), row_h), Sense::hover());
+            let (off, rest) = lines[i].split_at(8);
+            ui.painter().text(pos2(rect.left() + 8.0, rect.top()), egui::Align2::LEFT_TOP, off, font.clone(), t.text_dim);
+            ui.painter().text(pos2(rect.left() + 8.0 + 8.0 * char_w, rect.top()), egui::Align2::LEFT_TOP, rest, font.clone(), t.text);
+        }
+    });
+}
+
+// ---- folder
+
+fn folder_view(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    path: &Path,
+    children: &[Entry],
+    truncated: bool,
+    error: Option<&str>,
+    (n_dirs, n_files, bytes): (usize, usize, u64),
+) {
+    let t = sh.theme;
+    if let Some(e) = error {
+        let r = ui.available_rect_before_wrap();
+        message(ui, t, r, ph::WARNING_CIRCLE, &format!("Cannot read folder: {e}"));
+        return;
+    }
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    let mut notes = vec![plural(n_dirs, "folder"), plural(n_files, "file")];
+    if n_files > 0 {
+        notes.push(crate::query::format_size(bytes));
+    }
+    if truncated {
+        notes.push(format!("first {FOLDER_LIMIT} shown"));
+    }
+    note(ui, t, &notes);
+    if children.is_empty() {
+        let r = ui.available_rect_before_wrap();
+        message(ui, t, r, ph::FOLDER_OPEN, "Empty folder");
+        return;
+    }
+    let fs = sh.cfg.ui_font_size;
+    let row_h = t.row_height;
+    let show_hidden = sh.cfg.show_hidden;
+    let visible: Vec<&Entry> = children.iter().filter(|e| show_hidden || !e.hidden).collect();
+    let mut clicked: Option<(PathBuf, bool)> = None;
+    egui::ScrollArea::vertical().id_salt(("inspector-folder", path)).auto_shrink([false, false]).show_rows(
+        ui,
+        row_h,
+        visible.len(),
+        |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in range {
+                let e = visible[i];
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, t.hover);
+                } else if sh.cfg.alternating_rows && i % 2 == 1 {
+                    ui.painter().rect_filled(rect, 0.0, t.alt_row);
+                }
+                let (glyph, color) = crate::ui::icons::icon_for(e, t);
+                let ix = rect.left() + 10.0 + fs * 0.55;
+                ui.painter().text(pos2(ix, rect.center().y), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(fs + 2.0), color);
+                if e.is_symlink {
+                    ui.painter().text(
+                        pos2(ix - fs * 0.4, rect.center().y + fs * 0.35),
+                        egui::Align2::CENTER_CENTER,
+                        ph::ARROW_BEND_UP_RIGHT,
+                        FontId::proportional(fs * 0.6),
+                        t.text,
+                    );
+                }
+                let size_text = if e.is_dir() { String::new() } else { e.size.map(crate::query::format_size).unwrap_or_default() };
+                let size_g = ui.painter().layout_no_wrap(size_text, FontId::proportional(fs * 0.9), t.text_dim);
+                let size_w = size_g.size().x;
+                ui.painter().galley(pos2(rect.right() - 10.0 - size_w, rect.center().y - size_g.size().y / 2.0), size_g, t.text_dim);
+                let tx = rect.left() + 10.0 + fs * 1.1 + 8.0;
+                let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), FontId::proportional(fs), if e.hidden { t.text_dim } else { t.text });
+                job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - 20.0 - size_w - tx).max(20.0));
+                let g = ui.painter().layout_job(job);
+                ui.painter().galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, t.text);
+                if resp.double_clicked() {
+                    clicked = Some((e.path.clone(), e.is_dir()));
+                }
+            }
+        },
+    );
+    if let Some((p, is_dir)) = clicked {
+        if is_dir {
+            sh.act(Action::Navigate { tab: None, path: p, dest: Destination::CurrentTab });
+        } else {
+            sh.act(Action::Reveal { path: p, dest: Destination::CurrentTab });
+        }
+    }
+}
+
+// ---- unsupported
+
+fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, reason: Option<&str>) {
+    let t = sh.theme;
+    let rect = ui.available_rect_before_wrap();
+    let (glyph, color) = entry.map(|e| crate::ui::icons::icon_for(e, t)).unwrap_or((ph::FILE, t.text_dim));
+    let c = rect.center() - vec2(0.0, 30.0);
+    ui.painter().text(c, egui::Align2::CENTER_CENTER, glyph, FontId::proportional(64.0), color);
+    let label = entry.map(crate::ui::icons::type_label).unwrap_or_default();
+    let mut y = c.y + 44.0;
+    for (text, col) in [(label, t.text), (reason.unwrap_or("No preview available").to_string(), t.text_dim)] {
+        if text.is_empty() {
+            continue;
+        }
+        let g = ui.painter().layout(text, FontId::proportional(sh.cfg.ui_font_size), col, (rect.width() - 24.0).max(40.0));
+        ui.painter().galley(pos2(c.x - g.size().x / 2.0, y), g.clone(), col);
+        y += g.size().y + 4.0;
+    }
+    let is_dir = entry.is_some_and(|e| e.is_dir());
+    if entry.is_some() && !is_dir {
+        let b = Rect::from_center_size(pos2(c.x, y + 20.0), vec2(190.0, ui.spacing().interact_size.y + 6.0));
+        let resp = ui.put(b, egui::Button::new(format!("{}  Open with default app", ph::ARROW_SQUARE_OUT)));
+        if resp.clicked() {
+            sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
+        }
+    }
+}
+
+// ---- image
+
+/// Smallest decode bucket that covers `needed` physical pixels (512 … 4096).
+pub fn decode_bucket(needed: f32) -> u32 {
+    let mut b = 512u32;
+    while (b as f32) < needed && b < 4096 {
+        b *= 2;
+    }
+    b
+}
+
+/// Zoom (image px → physical px) that fits `dims` into `view` points, never enlarging.
+pub fn fit_zoom(dims: Vec2, view: Vec2, ppp: f32) -> f32 {
+    if dims.x <= 0.0 || dims.y <= 0.0 {
+        return 1.0;
+    }
+    ((view.x / dims.x).min(view.y / dims.y) * ppp).clamp(1e-4, 1.0)
+}
+
+/// New pan so that the image point under `pointer` (relative to view center) stays fixed
+/// when the display scale changes from `old_scale` to `new_scale` (points per image px).
+pub fn zoom_pan(pan: Vec2, pointer: Vec2, old_scale: f32, new_scale: f32) -> Vec2 {
+    let u = (pointer - pan) / old_scale;
+    pointer - u * new_scale
+}
+
+/// Clamp pan so the image never leaves more empty space than necessary.
+pub fn clamp_pan(pan: Vec2, disp: Vec2, view: Vec2) -> Vec2 {
+    let mx = ((disp.x - view.x) / 2.0).max(0.0);
+    let my = ((disp.y - view.y) / 2.0).max(0.0);
+    vec2(pan.x.clamp(-mx, mx), pan.y.clamp(-my, my))
+}
+
+fn checker_texture(state: &mut InspectorState, ctx: &egui::Context) -> egui::TextureId {
+    state
+        .rt.checker
+        .get_or_insert_with(|| {
+            let (a, b) = (Color32::from_gray(255), Color32::from_gray(214));
+            let img = egui::ColorImage::new([2, 2], vec![a, b, b, a]);
+            ctx.load_texture("inspector-checker", img, egui::TextureOptions::NEAREST_REPEAT)
+        })
+        .id()
+}
+
+fn image_view(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path: &Path, mtime: Option<SystemTime>, rect: Rect) {
+    let t = sh.theme;
+    let ppp = ui.ctx().pixels_per_point();
+    let view = rect.shrink(1.0);
+    if view.width() < 8.0 || view.height() < 8.0 {
+        return;
+    }
+    if state.zoom <= 0.0 {
+        state.zoom = 1.0;
+    }
+
+    // dims first (from a previous decode) to decide the decode size
+    let known_dims = sh.assets.image_dims(path).map(|d| vec2(d[0] as f32, d[1] as f32));
+    let fit_needed = view.width().max(view.height()) * ppp;
+    let needed = match (state.fit, known_dims) {
+        (false, Some(d)) => (d.x.max(d.y) * state.zoom).min(4096.0).max(fit_needed.min(d.x.max(d.y))),
+        _ => fit_needed,
+    };
+    let asset = sh.assets.image(path, mtime, decode_bucket(needed));
+    let tex = match asset {
+        Asset::Ready { tex, .. } => {
+            state.rt.last_image = Some((path.to_path_buf(), tex.clone()));
+            Some(tex)
+        }
+        Asset::Loading => {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+            state.rt.last_image.as_ref().filter(|(p, _)| p == path).map(|(_, t)| t.clone())
+        }
+        Asset::Failed(e) => {
+            message(ui, t, rect, ph::WARNING_CIRCLE, &format!("Cannot decode image: {e}"));
+            return;
+        }
+        Asset::None => {
+            message(ui, t, rect, ph::IMAGE, "No preview available");
+            return;
+        }
+    };
+    let Some(tex) = tex else {
+        loading(ui, t, rect);
+        return;
+    };
+    let dims = known_dims.unwrap_or_else(|| tex.size_vec2());
+
+    let fitz = fit_zoom(dims, view.size(), ppp);
+    if state.fit {
+        state.zoom = fitz;
+        state.pan = Vec2::ZERO;
+    }
+    let scale = |z: f32| z / ppp; // points per image pixel
+
+    // ---- interaction
+    let id = Id::new("inspector-image");
+    let resp = ui.interact(view, id, Sense::click_and_drag());
+    let pointer = resp.hover_pos();
+    if let Some(p) = pointer {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = (scroll * 0.0025).exp() * pinch;
+        if (factor - 1.0).abs() > 1e-4 {
+            let new_zoom = (state.zoom * factor).clamp(fitz.min(0.05), 32.0);
+            let rel = p - view.center();
+            state.pan = zoom_pan(state.pan, rel, scale(state.zoom), scale(new_zoom));
+            state.zoom = new_zoom;
+            state.fit = false;
+        }
+    }
+    if resp.dragged() {
+        state.pan += resp.drag_delta();
+        state.fit = false;
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if resp.hovered() && dims.x * scale(state.zoom) > view.width() + 0.5 {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    if resp.double_clicked() {
+        if state.fit || (state.zoom - fitz).abs() < 1e-3 {
+            let rel = pointer.map(|p| p - view.center()).unwrap_or(Vec2::ZERO);
+            state.pan = zoom_pan(state.pan, rel, scale(state.zoom), scale(1.0));
+            state.zoom = 1.0;
+            state.fit = false;
+        } else {
+            state.fit = true;
+            state.zoom = fitz;
+            state.pan = Vec2::ZERO;
+        }
+    }
+    let disp = dims * scale(state.zoom);
+    state.pan = clamp_pan(state.pan, disp, view.size());
+    let img_rect = Rect::from_center_size(view.center() + state.pan, disp);
+
+    // ---- paint
+    let painter = ui.painter_at(view);
+    let shown = img_rect.intersect(view);
+    if !state.hide_checkerboard && shown.is_positive() {
+        let cell = 8.0;
+        let tint = if t.dark { Color32::from_gray(66) } else { Color32::WHITE };
+        let tex_id = checker_texture(state, ui.ctx());
+        let uv = Rect::from_min_max(
+            pos2((shown.left() - img_rect.left()) / (2.0 * cell), (shown.top() - img_rect.top()) / (2.0 * cell)),
+            pos2((shown.right() - img_rect.left()) / (2.0 * cell), (shown.bottom() - img_rect.top()) / (2.0 * cell)),
+        );
+        painter.image(tex_id, shown, uv, tint);
+    }
+    painter.image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+
+    // ---- overview mini-map when zoomed past the view
+    if disp.x > view.width() + 1.0 || disp.y > view.height() + 1.0 {
+        let max_side = (view.width().min(view.height()) * 0.28).clamp(60.0, 150.0);
+        let mscale = (max_side / dims.x).min(max_side / dims.y);
+        let msize = dims * mscale;
+        let mrect = Rect::from_min_size(view.right_bottom() - msize - vec2(8.0, 8.0), msize);
+        painter.rect_filled(mrect.expand(2.0), 2.0, t.bg.gamma_multiply(0.9));
+        painter.image(tex.id(), mrect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        // visible part of the image in minimap coordinates
+        let to_m = |p: Pos2| mrect.min + (p - img_rect.min) / disp * msize;
+        let vis = Rect::from_min_max(to_m(shown.min), to_m(shown.max));
+        painter.rect_filled(vis, 0.0, Color32::from_white_alpha(18));
+        painter.rect_stroke(vis, 0.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        painter.rect_stroke(mrect.expand(2.0), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Outside);
+        // drag / click on the overview moves the view
+        let mresp = ui.interact(mrect, id.with("overview"), Sense::click_and_drag());
+        if let Some(p) = mresp.interact_pointer_pos().filter(|_| mresp.dragged() || mresp.clicked()) {
+            let frac = (p - mrect.min) / msize; // 0..1 across the image
+            let target = img_rect.min + frac * disp; // screen point that should be centered
+            state.pan = clamp_pan(state.pan + (view.center() - target), disp, view.size());
+            state.fit = false;
+        }
+    }
+}
+
+// ---- properties
+
+fn format_time(t: Option<SystemTime>, fmt: &str) -> String {
+    match t {
+        Some(t) => {
+            let dt = chrono::DateTime::<chrono::Local>::from(t);
+            let fmt = if fmt.trim().is_empty() { "%Y-%m-%d %H:%M" } else { fmt };
+            let mut s = String::new();
+            use std::fmt::Write;
+            if write!(s, "{}", dt.format(fmt)).is_err() {
+                s = dt.format("%Y-%m-%d %H:%M").to_string();
+            }
+            s
+        }
+        None => "—".into(),
+    }
+}
+
+fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, insp: Option<&Inspection>) {
+    let t = sh.theme;
+    let mut rows: Vec<(&'static str, String)> = vec![("Path", path.display().to_string())];
+    if let Some(e) = entry {
+        let mut ty = crate::ui::icons::type_label(e);
+        if let Some(i) = insp.filter(|i| !i.mime.is_empty()) {
+            ty = format!("{ty} ({})", i.mime);
+        }
+        rows.push(("Type", ty));
+        if e.is_dir() {
+            sh.dirs.request_stats(&e.path);
+            let v = match sh.dirs.stats(&e.path) {
+                Some(s) => {
+                    let mut v = format!("{} · {} files, {} folders", crate::query::format_size(s.bytes), s.files, s.dirs);
+                    if !s.done {
+                        v.push_str(" (counting…)");
+                    }
+                    if s.errors > 0 {
+                        v.push_str(&format!(" · {} unreadable", s.errors));
+                    }
+                    v
+                }
+                None => "Calculating…".into(),
+            };
+            rows.push(("Size", v));
+        } else if let Some(s) = e.size {
+            rows.push(("Size", format!("{} ({} bytes)", crate::query::format_size(s), group_digits(s))));
+        }
+        if let Some(d) = sh.assets.image_dims(path) {
+            rows.push(("Dimensions", format!("{} × {} px", d[0], d[1])));
+        }
+        let fmt = sh.cfg.date_format.clone();
+        rows.push(("Modified", format_time(e.modified, &fmt)));
+        rows.push(("Created", format_time(e.created, &fmt)));
+        rows.push(("Accessed", format_time(e.accessed, &fmt)));
+        rows.push(("Permissions", format!("{}  {:04o}", permission_string(e.mode, e.kind, e.is_symlink), e.mode & 0o7777)));
+        match insp {
+            Some(i) if i.entry.is_some() => {
+                rows.push(("Owner", format!("{} ({})", i.owner, e.uid)));
+                rows.push(("Group", format!("{} ({})", i.group, e.gid)));
+            }
+            _ => {
+                rows.push(("Owner", e.uid.to_string()));
+                rows.push(("Group", e.gid.to_string()));
+            }
+        }
+        if let Some(target) = &e.link_target {
+            let broken = if e.kind == EntryKind::BrokenLink { " (broken)" } else { "" };
+            rows.push(("Link target", format!("{}{broken}", target.display())));
+        }
+    } else if let Some(err) = insp.and_then(|i| i.error.as_deref()) {
+        rows.push(("Error", err.to_string()));
+    }
+
+    let small = sh.cfg.ui_font_size * 0.92;
+    egui::ScrollArea::vertical().id_salt("inspector-props-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        egui::Grid::new("inspector-props-grid").num_columns(2).spacing([12.0, 4.0]).striped(false).show(ui, |ui| {
+            for (k, v) in rows {
+                ui.label(RichText::new(k).size(small).color(t.text_dim));
+                let r = ui
+                    .add(egui::Label::new(RichText::new(&v).size(small).color(t.text)).truncate().sense(Sense::click()))
+                    .on_hover_text(&v);
+                r.context_menu(|ui| {
+                    if ui.button(format!("{}  Copy", ph::COPY)).clicked() {
+                        ui.ctx().copy_text(v.clone());
+                        ui.close();
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    });
+}
+
+fn group_digits(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines_of(s: &str) -> Vec<&str> {
+        let (r, _) = split_lines(s);
+        r.into_iter().map(|r| &s[r]).collect()
+    }
+
+    #[test]
+    fn line_endings() {
+        assert_eq!(lines_of("a\nb\n"), vec!["a", "b"]);
+        assert_eq!(split_lines("a\nb\n").1, LineEnding::Lf);
+        assert_eq!(lines_of("a\r\nb\r\nc"), vec!["a", "b", "c"]);
+        assert_eq!(split_lines("a\r\nb").1, LineEnding::CrLf);
+        assert_eq!(lines_of("old\rmac\r"), vec!["old", "mac"]);
+        assert_eq!(split_lines("old\rmac").1, LineEnding::Cr);
+        assert_eq!(lines_of("x\n\ny"), vec!["x", "", "y"]);
+        assert_eq!(lines_of("x\r\r\ny\n"), vec!["x", "", "y"]);
+        assert_eq!(split_lines("x\r\r\ny\n").1, LineEnding::Mixed);
+        assert!(lines_of("").is_empty());
+        assert_eq!(split_lines("single").1, LineEnding::None);
+        assert_eq!(lines_of("\n"), vec![""]);
+    }
+
+    #[test]
+    fn hex_dump_format() {
+        let d = hex_dump(b"Hello, World!\x00\x01\x02ABC", 0);
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0], "00000000  48 65 6c 6c 6f 2c 20 57  6f 72 6c 64 21 00 01 02  |Hello, World!...|");
+        assert!(d[1].starts_with("00000010  41 42 43 "));
+        assert!(d[1].ends_with("|ABC|"));
+        assert_eq!(d[1].len(), d[0].len() - 13); // short last line keeps the ASCII column aligned
+    }
+
+    #[test]
+    fn permissions() {
+        assert_eq!(permission_string(0o755, EntryKind::Dir, false), "drwxr-xr-x");
+        assert_eq!(permission_string(0o644, EntryKind::File, false), "-rw-r--r--");
+        assert_eq!(permission_string(0o4755, EntryKind::File, false), "-rwsr-xr-x");
+        assert_eq!(permission_string(0o2644, EntryKind::File, false), "-rw-r-Sr--");
+        assert_eq!(permission_string(0o1777, EntryKind::Dir, false), "drwxrwxrwt");
+        assert_eq!(permission_string(0o1776, EntryKind::Dir, false), "drwxrwxrwT");
+        assert_eq!(permission_string(0o777, EntryKind::File, true), "lrwxrwxrwx");
+    }
+
+    #[test]
+    fn binary_sniff_and_decode() {
+        assert!(looks_binary(b"abc\0def"));
+        assert!(!looks_binary(b"plain text\nwith lines\r\n\ttab"));
+        assert!(!looks_binary(b""));
+        // truncated in the middle of "é" (C3 A9): dropped, not lossy
+        let doc = decode_text(b"caf\xC3".to_vec(), true);
+        assert_eq!(doc.text, "caf");
+        assert!(!doc.lossy);
+        let doc = decode_text(b"bad \xFF byte".to_vec(), false);
+        assert!(doc.lossy);
+        assert!(doc.text.contains('\u{FFFD}'));
+        let doc = decode_text(b"\xEF\xBB\xBFbom\r\nx".to_vec(), false);
+        assert_eq!(doc.text, "bom\r\nx");
+        assert_eq!(doc.lines.len(), 2);
+        assert_eq!(doc.ending, LineEnding::CrLf);
+    }
+
+    #[test]
+    fn image_math() {
+        assert_eq!(decode_bucket(300.0), 512);
+        assert_eq!(decode_bucket(1500.0), 2048);
+        assert_eq!(decode_bucket(99999.0), 4096);
+        // 2000x1000 image into 500x500 view at ppp 1 -> 0.25
+        assert!((fit_zoom(vec2(2000.0, 1000.0), vec2(500.0, 500.0), 1.0) - 0.25).abs() < 1e-6);
+        // never upscale
+        assert_eq!(fit_zoom(vec2(10.0, 10.0), vec2(500.0, 500.0), 2.0), 1.0);
+        // zooming around the center keeps pan at zero
+        assert_eq!(zoom_pan(Vec2::ZERO, Vec2::ZERO, 1.0, 2.0), Vec2::ZERO);
+        // point under the cursor stays fixed
+        let pan = zoom_pan(Vec2::ZERO, vec2(100.0, 0.0), 1.0, 2.0);
+        assert_eq!(pan, vec2(-100.0, 0.0));
+        assert_eq!(clamp_pan(vec2(500.0, -500.0), vec2(800.0, 300.0), vec2(400.0, 400.0)), vec2(200.0, 0.0));
+    }
+
+    #[test]
+    fn digits() {
+        assert_eq!(group_digits(0), "0");
+        assert_eq!(group_digits(1234), "1,234");
+        assert_eq!(group_digits(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn tabs_expand() {
+        assert_eq!(expand_tabs("a\tb"), "a   b");
+        assert_eq!(expand_tabs("\tx"), "    x");
+    }
 }
