@@ -1581,7 +1581,7 @@ impl eframe::App for CockpitApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state(true);
     }
 }

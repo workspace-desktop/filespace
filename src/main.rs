@@ -32,7 +32,6 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx);
-            egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(app::CockpitApp::new(cc, start)))
         }),
     )
