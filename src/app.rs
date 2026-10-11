@@ -59,6 +59,8 @@ pub struct CockpitApp {
     known_tabs: HashSet<TabId>,
     automation: Option<crate::automation::Automation>,
     window_title: String,
+    started: Instant,
+    reported_ready: bool,
 }
 
 impl CockpitApp {
@@ -107,6 +109,8 @@ impl CockpitApp {
             known_tabs: HashSet::new(),
             automation: crate::automation::Automation::from_env(),
             window_title: String::new(),
+            started: Instant::now(),
+            reported_ready: false,
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
@@ -1533,6 +1537,17 @@ impl eframe::App for CockpitApp {
         }
 
         self.draw(ui);
+        if !self.reported_ready && std::env::var_os("COCKPIT_TIMING").is_some() {
+            let t = self.ws.tab();
+            if t.listing.state == ScanState::Done && !t.visible_dirty {
+                self.reported_ready = true;
+                eprintln!(
+                    "cockpit: first listing drawn {:.1} ms after start ({} entries)",
+                    self.started.elapsed().as_secs_f64() * 1000.0,
+                    t.listing.entries.len()
+                );
+            }
+        }
 
         // execute actions emitted during drawing (actions may enqueue more actions)
         let mut guard = 0;
