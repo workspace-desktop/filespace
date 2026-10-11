@@ -1,0 +1,24 @@
+[package]
+name = "cockpit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+chrono = "0.4.45"
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+eframe = "0.36"
+egui = "0.36"
+egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
+egui_extras = { version = "0.36", features = ["all_loaders"] }
+image = "0.25.10"
+libc = "0.2.190"
+mime_guess = "2.0.5"
+notify = "8.2.0"
+nucleo-matcher = "0.3.1"
+parking_lot = "0.12.5"
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.152"
+trash = "5.2.9"
+walkdir = "2.5.0"

@@ -1,0 +1,244 @@
+//! Command registry (design doc 6.9): one source of command identity for the palette,
+//! menus, and key bindings. `CommandId`s carry no payload and act on the focused
+//! panel/tab; `Action`s carry payloads and are emitted by UI code.
+
+use crate::workspace::{Destination, PanelId, TabId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+macro_rules! commands {
+    ($( $id:ident => ($cat:literal, $label:literal, $desc:literal, [$($key:literal),*]) ),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        pub enum CommandId { $($id),* }
+
+        impl CommandId {
+            pub const ALL: &'static [CommandId] = &[$(CommandId::$id),*];
+            pub fn category(self) -> &'static str { match self { $(CommandId::$id => $cat),* } }
+            pub fn label(self) -> &'static str { match self { $(CommandId::$id => $label),* } }
+            pub fn description(self) -> &'static str { match self { $(CommandId::$id => $desc),* } }
+            pub fn default_keys(self) -> &'static [&'static str] { match self { $(CommandId::$id => &[$($key),*]),* } }
+        }
+    };
+}
+
+commands! {
+    // Navigation
+    GoBack => ("Navigation", "Back", "Go to the previous location in this tab's history", ["Alt+Left", "Backspace", "Mouse4"]),
+    GoForward => ("Navigation", "Forward", "Go to the next location in this tab's history", ["Alt+Right", "Mouse5"]),
+    GoUp => ("Navigation", "Up", "Go to the parent folder", ["Alt+Up"]),
+    GoHome => ("Navigation", "Home Folder", "Go to your home folder", ["Alt+Home"]),
+    GoTo => ("Navigation", "GoTo", "Open the GoTo popup: type a path, bookmark, or recent location", ["Ctrl+L", "Alt+D", "Ctrl+P"]),
+    OpenItem => ("Navigation", "Open", "Open the selected items (enter folders, launch files)", ["Enter"]),
+    OpenInNewTab => ("Navigation", "Open In New Tab", "Open the selected folder in a new tab", ["Ctrl+Enter"]),
+    OpenInSplitRight => ("Navigation", "Open In Right Split", "Open the selected folder in a new panel to the right", []),
+    OpenInSplitBottom => ("Navigation", "Open In Bottom Split", "Open the selected folder in a new panel below", []),
+    OpenInNewWindow => ("Navigation", "Open In New Window", "Open the selected folder in a new Cockpit window", ["Ctrl+N"]),
+    OpenContainingFolder => ("Navigation", "Open Containing Folder", "Go to the folder containing the cursor item (useful in search results)", ["Ctrl+Shift+O"]),
+    Refresh => ("Navigation", "Refresh", "Reload the folder, previews, and thumbnails", ["F5", "Ctrl+R"]),
+    // Tabs & panels
+    NewTab => ("Tabs", "New Tab", "Open a new tab at the current location", ["Ctrl+T"]),
+    CloseTab => ("Tabs", "Close Tab", "Close the current tab", ["Ctrl+W", "Ctrl+F4"]),
+    ReopenClosedTab => ("Tabs", "Reopen Closed Tab", "Reopen the most recently closed tab", ["Ctrl+Shift+T"]),
+    NextTab => ("Tabs", "Next Tab", "Switch to the next tab", ["Ctrl+Tab", "Ctrl+PageDown"]),
+    PrevTab => ("Tabs", "Previous Tab", "Switch to the previous tab", ["Ctrl+Shift+Tab", "Ctrl+PageUp"]),
+    MoveTabLeft => ("Tabs", "Shift Tab Left", "Move the current tab one position left", ["Ctrl+Shift+PageUp"]),
+    MoveTabRight => ("Tabs", "Shift Tab Right", "Move the current tab one position right", ["Ctrl+Shift+PageDown"]),
+    CloseOtherTabs => ("Tabs", "Close Other Tabs", "Close all other tabs in this panel", []),
+    CloseTabsLeft => ("Tabs", "Close Left Tabs", "Close tabs to the left of the current tab", []),
+    CloseTabsRight => ("Tabs", "Close Right Tabs", "Close tabs to the right of the current tab", []),
+    DuplicateTab => ("Tabs", "Duplicate Tab", "Duplicate the current tab", ["Ctrl+Shift+D"]),
+    ToggleTabLock => ("Tabs", "Lock Tab", "Lock/unlock the tab: navigating from a locked tab opens a new tab", []),
+    SearchTabs => ("Tabs", "Search Tabs", "Search open and recently closed tabs", ["Ctrl+Shift+A"]),
+    SplitRight => ("Panels", "Split Right", "Split the panel, opening the current location to the right", ["Ctrl+Shift+S"]),
+    SplitBottom => ("Panels", "Split Bottom", "Split the panel, opening the current location below", ["Ctrl+S"]),
+    ClosePanel => ("Panels", "Close Panel", "Close the focused panel", ["Ctrl+Shift+W"]),
+    FocusNextPanel => ("Panels", "Focus Next Panel", "Move keyboard focus to the next panel", ["F6"]),
+    FocusPrevPanel => ("Panels", "Focus Previous Panel", "Move keyboard focus to the previous panel", ["Shift+F6"]),
+    SaveLayout => ("Panels", "Save Layout", "Save the current panels and tabs as a named layout", []),
+    LoadLayout => ("Panels", "Load Layout", "Switch to a saved layout", []),
+    // View
+    ViewDetails => ("View", "Details View", "Show items in a table with columns", ["Ctrl+1"]),
+    ViewList => ("View", "List View", "Arrange names in vertical columns", ["Ctrl+2"]),
+    ViewGrid => ("View", "Icons View", "Show items as an icon/thumbnail grid", ["Ctrl+3"]),
+    ViewTree => ("View", "Tree View", "Show the folder as an expandable inline tree", ["Ctrl+4"]),
+    ZoomIn => ("View", "Zoom In", "Increase icon size", ["Ctrl+Plus", "Ctrl+Equals"]),
+    ZoomOut => ("View", "Zoom Out", "Decrease icon size", ["Ctrl+Minus"]),
+    ZoomReset => ("View", "Reset Zoom", "Reset icon size", ["Ctrl+0"]),
+    SortByName => ("View", "Sort By Name", "Sort by name (toggle direction)", []),
+    SortBySize => ("View", "Sort By Size", "Sort by size (toggle direction)", []),
+    SortByModified => ("View", "Sort By Date Modified", "Sort by modification date (toggle direction)", []),
+    SortByType => ("View", "Sort By Type", "Sort by type/extension (toggle direction)", []),
+    GroupNone => ("View", "No Grouping", "Do not group items", []),
+    GroupByType => ("View", "Group By Type", "Group items by type", []),
+    GroupByDate => ("View", "Group By Date", "Group items by modification date", []),
+    GroupBySize => ("View", "Group By Size", "Group items by size", []),
+    ToggleHidden => ("View", "Toggle Hidden Files", "Show or hide dotfiles", ["Ctrl+H"]),
+    ToggleExtensions => ("View", "Toggle File Extension", "Show or hide file extensions", []),
+    ToggleFiles => ("View", "Toggle Files", "Show or hide files", []),
+    ToggleFolders => ("View", "Toggle Folders", "Show or hide folders", []),
+    ToggleInspector => ("View", "Toggle Inspector", "Show or hide the Inspector preview", ["Space"]),
+    ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
+    ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),
+    SaveFolderView => ("View", "Save View For Folder", "Remember the current view settings for this folder", []),
+    SaveFolderViewTree => ("View", "Save View For Folder And Subfolders", "Remember the current view settings for this folder and its subfolders", []),
+    ResetFolderView => ("View", "Reset Folder View", "Forget saved view settings for this folder", []),
+    // Search / filter
+    Filter => ("Search", "Filter", "Focus the filter box (fuzzy name filter)", ["Ctrl+F"]),
+    ToggleExpand => ("Search", "Toggle Expand Folder", "Flatten all descendants into one list for searching", ["Ctrl+E"]),
+    TypeFilter => ("Search", "Filter By Type", "Choose which file types are visible", ["Ctrl+Shift+F"]),
+    ClearFilter => ("Search", "Clear Filter", "Clear filter text, type filter, and expanded mode", []),
+    // Selection
+    SelectAll => ("Selection", "Select All", "Select all visible items", ["Ctrl+A"]),
+    SelectNone => ("Selection", "Select None", "Clear the selection", []),
+    InvertSelection => ("Selection", "Invert Selection", "Invert the selection", ["Ctrl+I"]),
+    ToggleCursorSelection => ("Selection", "Toggle Cursor Selection", "Toggle selection of the item under the cursor", ["Ctrl+Space"]),
+    // File operations
+    Copy => ("Edit", "Copy", "Copy items to the clipboard", ["Ctrl+C"]),
+    Cut => ("Edit", "Cut", "Cut items to the clipboard", ["Ctrl+X"]),
+    Paste => ("Edit", "Paste", "Paste items from the clipboard into the current folder", ["Ctrl+V"]),
+    CopyPath => ("Edit", "Copy As Path", "Copy full paths (current folder if nothing is selected)", ["Ctrl+Shift+C"]),
+    CopyPathQuoted => ("Edit", "Copy As Quoted Path", "Copy shell-quoted paths", ["Ctrl+Alt+C"]),
+    CopyName => ("Edit", "Copy Name", "Copy item names", []),
+    CopyToOtherPanel => ("Edit", "Copy To Other Panel", "Copy selected items into the other panel's folder", ["Shift+F5"]),
+    MoveToOtherPanel => ("Edit", "Move To Other Panel", "Move selected items into the other panel's folder", []),
+    Rename => ("Edit", "Rename", "Rename the item (or batch rename several)", ["F2"]),
+    BatchRename => ("Edit", "Batch Rename", "Rename several items interactively", ["Ctrl+F2"]),
+    Trash => ("Edit", "Move To Trash", "Move items to the trash", ["Delete"]),
+    DeletePermanently => ("Edit", "Delete Permanently", "Delete items permanently (asks for confirmation)", ["Shift+Delete"]),
+    NewFolder => ("Edit", "New Folder", "Create a new folder", ["Ctrl+Shift+N"]),
+    NewFile => ("Edit", "New Empty File", "Create a new empty file", ["Ctrl+Alt+N"]),
+    NewFromTemplate => ("Edit", "New Document", "Create a new document from ~/Templates", []),
+    OpenTemplatesFolder => ("Edit", "Open Templates Folder", "Open the Templates folder to add your own templates", []),
+    CreateSymlink => ("Edit", "Create Link", "Create a symbolic link to the item", []),
+    Duplicate => ("Edit", "Duplicate", "Duplicate items in place", ["Ctrl+D"]),
+    Properties => ("Edit", "Properties", "Show item properties", ["Alt+Enter"]),
+    Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
+    // Tools
+    CommandPalette => ("Tools", "Command Palette", "Search and run any command", ["Ctrl+Shift+P", "F1"]),
+    OpenTerminal => ("Tools", "Open Terminal Here", "Open a terminal in the current folder", ["Ctrl+Alt+T", "F4"]),
+    OpenWith => ("Tools", "Open With…", "Choose an application to open the item", []),
+    OpenInSystemFileManager => ("Tools", "Open In System File Manager", "Show the folder in the desktop's default file manager", []),
+    AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
+    Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
+    ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
+    Quit => ("Tools", "Quit", "Quit Cockpit", ["Ctrl+Q"]),
+}
+
+/// A payload-carrying request emitted by UI code and executed by the app after rendering.
+#[derive(Clone, Debug)]
+pub enum Action {
+    Run(CommandId),
+    /// Navigate the given tab (or the focused tab when `None`).
+    Navigate { tab: Option<TabId>, path: PathBuf, dest: Destination },
+    /// Open a path: folders navigate, files launch with the default app.
+    Open { path: PathBuf, dest: Destination },
+    /// Reveal: navigate to the parent and put the cursor on the item.
+    Reveal { path: PathBuf, dest: Destination },
+    OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },
+    FocusPanel(PanelId),
+    ActivateTab { panel: PanelId, index: usize },
+    CloseTabAt { panel: PanelId, index: usize },
+    MoveTab { from: PanelId, index: usize, to: PanelId, to_index: usize },
+    /// Move a tab into a new split next to `target`.
+    SplitWithTab { from: PanelId, index: usize, target: PanelId, axis: crate::workspace::Axis, new_first: bool },
+    Copy { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Move { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Link { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    TrashPaths(Vec<PathBuf>),
+    DeletePaths(Vec<PathBuf>),
+    /// Commit an inline/batch rename: (old path, new file name).
+    RenameMany(Vec<(PathBuf, String)>),
+    CreateFolder { dir: PathBuf, name: String },
+    CreateFile { dir: PathBuf, name: String },
+    CreateFromTemplate { template: PathBuf, dir: PathBuf },
+    AddBookmark(PathBuf),
+    RemoveBookmark(PathBuf),
+    LoadLayout(String),
+    SaveLayout(String),
+    /// Ask for confirmation, then run the inner action.
+    Confirm { title: String, message: String, then: Box<Action> },
+    /// Show a transient notification.
+    Toast(String),
+}
+
+/// Parsed key chord, e.g. "Ctrl+Shift+T".
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: String,
+}
+
+impl Chord {
+    pub fn parse(s: &str) -> Option<Chord> {
+        let mut c = Chord { ctrl: false, shift: false, alt: false, key: String::new() };
+        for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => c.ctrl = true,
+                "shift" => c.shift = true,
+                "alt" => c.alt = true,
+                _ => c.key = part.to_string(),
+            }
+        }
+        if s.ends_with("++") || s == "+" {
+            c.key = "Plus".into();
+        }
+        if c.key.is_empty() { None } else { Some(c) }
+    }
+
+    pub fn display(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        s.push_str(&self.key);
+        s
+    }
+}
+
+/// User-configurable bindings: command -> list of chord strings. Missing commands use defaults.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Keymap {
+    #[serde(default)]
+    pub overrides: BTreeMap<CommandId, Vec<String>>,
+}
+
+impl Keymap {
+    pub fn keys_for(&self, id: CommandId) -> Vec<String> {
+        match self.overrides.get(&id) {
+            Some(v) => v.clone(),
+            None => id.default_keys().iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// All (chord, command) pairs in effect.
+    pub fn bindings(&self) -> Vec<(Chord, CommandId)> {
+        let mut out = Vec::new();
+        for &id in CommandId::ALL {
+            for k in self.keys_for(id) {
+                if let Some(c) = Chord::parse(&k) {
+                    out.push((c, id));
+                }
+            }
+        }
+        out
+    }
+
+    /// Commands that share a chord with `id`'s bindings (conflict display).
+    pub fn conflicts(&self, id: CommandId) -> Vec<(String, CommandId)> {
+        let mine: Vec<Chord> = self.keys_for(id).iter().filter_map(|k| Chord::parse(k)).collect();
+        self.bindings()
+            .into_iter()
+            .filter(|(c, other)| *other != id && mine.contains(c))
+            .map(|(c, o)| (c.display(), o))
+            .collect()
+    }
+}

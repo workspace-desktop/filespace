@@ -1,0 +1,311 @@
+//! Persistence service (design doc 7.7): configuration, durable user data, and session
+//! state live in separate JSON files under `$XDG_CONFIG_HOME/cockpit/`. Saves go through
+//! a temp file + atomic rename and keep a `.bak` of the previous version. Files that fail
+//! to parse are preserved as `*.invalid-<timestamp>` and defaults are loaded.
+
+use crate::commands::Keymap;
+use crate::model::ViewPrefs;
+use crate::workspace::Layout;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeChoice {
+    #[default]
+    FollowSystem,
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ClickMode {
+    /// Double-click opens (default).
+    #[default]
+    Double,
+    /// Single-click opens folders only.
+    SingleFolders,
+    /// Single-click opens everything.
+    Single,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum InspectorDock {
+    #[default]
+    Right,
+    Bottom,
+}
+
+/// User options. Every field has a serde default so old/partial files keep loading.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub schema_version: u32,
+    // appearance
+    pub theme: ThemeChoice,
+    /// Name of the color scheme (see theme.rs).
+    pub dark_scheme: String,
+    pub light_scheme: String,
+    pub ui_font_size: f32,
+    pub inspector_font_size: f32,
+    /// 0 = compact, 1 = normal, 2 = comfortable.
+    pub density: u8,
+    pub rounded_corners: bool,
+    pub animations: bool,
+    pub alternating_rows: bool,
+    /// Opacity (0..1) applied to unfocused panels' content.
+    pub inactive_panel_opacity: f32,
+    pub show_tooltips: bool,
+    // files
+    pub show_hidden: bool,
+    pub show_extensions: bool,
+    pub folders_first: bool,
+    pub compact_paths: bool,
+    pub show_thumbnails: bool,
+    pub click_mode: ClickMode,
+    pub background_double_click_up: bool,
+    pub confirm_trash: bool,
+    pub confirm_delete: bool,
+    pub calculate_folder_sizes: bool,
+    pub locale_dates: bool,
+    pub date_format: String,
+    pub track_recents: bool,
+    /// Asset (thumbnail/preview) cache budget in megabytes.
+    pub asset_cache_mb: u32,
+    pub default_view: ViewPrefs,
+    // layout
+    pub show_sidebar: bool,
+    pub sidebar_width: f32,
+    pub show_inspector: bool,
+    pub inspector_dock: InspectorDock,
+    pub inspector_size: f32,
+    // integration
+    /// Terminal command; `{dir}` is replaced with the folder. Empty = auto-detect.
+    pub terminal: String,
+    /// Directories skipped while flattening/searching.
+    pub search_ignore: Vec<String>,
+    pub keymap: Keymap,
+    /// Favorite command ids shown at the top of the palette.
+    pub favorite_commands: Vec<crate::commands::CommandId>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            schema_version: SCHEMA_VERSION,
+            theme: ThemeChoice::FollowSystem,
+            dark_scheme: "Cockpit Dark".into(),
+            light_scheme: "Cockpit Light".into(),
+            ui_font_size: 13.0,
+            inspector_font_size: 13.0,
+            density: 1,
+            rounded_corners: true,
+            animations: true,
+            alternating_rows: true,
+            inactive_panel_opacity: 0.85,
+            show_tooltips: true,
+            show_hidden: false,
+            show_extensions: true,
+            folders_first: true,
+            compact_paths: false,
+            show_thumbnails: true,
+            click_mode: ClickMode::Double,
+            background_double_click_up: true,
+            confirm_trash: false,
+            confirm_delete: true,
+            calculate_folder_sizes: true,
+            locale_dates: true,
+            date_format: "%Y-%m-%d %H:%M".into(),
+            track_recents: true,
+            asset_cache_mb: 256,
+            default_view: ViewPrefs::default(),
+            show_sidebar: true,
+            sidebar_width: 200.0,
+            show_inspector: false,
+            inspector_dock: InspectorDock::Right,
+            inspector_size: 340.0,
+            terminal: String::new(),
+            search_ignore: vec![".git".into(), ".svn".into(), ".hg".into(), "node_modules".into(), "target".into()],
+            keymap: Keymap::default(),
+            favorite_commands: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Bookmark {
+    pub path: PathBuf,
+    /// Optional display label (defaults to the folder name).
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+/// Folder view rule scope (design doc 6.3): exact folder, or folder + descendants.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FolderRule {
+    pub prefs: ViewPrefs,
+    /// Applies to descendants too.
+    pub recursive: bool,
+}
+
+/// Durable user data: bookmarks, recents, layouts, folder rules.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserData {
+    pub schema_version: u32,
+    pub bookmarks: Vec<Bookmark>,
+    /// Most recent first.
+    pub recents: Vec<PathBuf>,
+    pub layouts: BTreeMap<String, Layout>,
+    pub folder_rules: BTreeMap<PathBuf, FolderRule>,
+}
+
+impl Default for UserData {
+    fn default() -> Self {
+        UserData {
+            schema_version: SCHEMA_VERSION,
+            bookmarks: vec![],
+            recents: vec![],
+            layouts: BTreeMap::new(),
+            folder_rules: BTreeMap::new(),
+        }
+    }
+}
+
+impl UserData {
+    pub fn push_recent(&mut self, p: &Path) {
+        self.recents.retain(|r| r != p);
+        self.recents.insert(0, p.to_path_buf());
+        self.recents.truncate(50);
+    }
+
+    /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
+    pub fn prefs_for(&self, dir: &Path, default: &ViewPrefs) -> ViewPrefs {
+        if let Some(r) = self.folder_rules.get(dir) {
+            return r.prefs.clone();
+        }
+        let mut cur = dir.parent();
+        while let Some(p) = cur {
+            if let Some(r) = self.folder_rules.get(p) {
+                if r.recursive {
+                    return r.prefs.clone();
+                }
+            }
+            cur = p.parent();
+        }
+        default.clone()
+    }
+
+    pub fn is_bookmarked(&self, p: &Path) -> bool {
+        self.bookmarks.iter().any(|b| b.path == p)
+    }
+}
+
+/// Last session: window layout restored on startup.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Session {
+    pub layout: Option<Layout>,
+}
+
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cockpit")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+pub fn userdata_path() -> PathBuf {
+    config_dir().join("userdata.json")
+}
+pub fn session_path() -> PathBuf {
+    config_dir().join("session.json")
+}
+
+/// Load a JSON file; on parse error keep the broken file aside and return defaults + message.
+pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<T>(&s) {
+            Ok(v) => (v, None),
+            Err(e) => {
+                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+                let aside = path.with_extension(format!("json.invalid-{stamp}"));
+                let _ = std::fs::rename(path, &aside);
+                (
+                    T::default(),
+                    Some(format!("{} could not be read ({e}); saved as {} and defaults loaded", path.display(), aside.display())),
+                )
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (T::default(), None),
+        Err(e) => (T::default(), Some(format!("{}: {e}", path.display()))),
+    }
+}
+
+/// Atomic save: write `<path>.tmp`, fsync, back up the old file to `.bak`, rename into place.
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let data = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    if std::fs::read(path).ok().as_deref() == Some(&data[..]) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("json.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+    }
+    if path.exists() {
+        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    }
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_config_loads_with_defaults() {
+        let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
+        assert!(c.show_hidden);
+        assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn folder_rule_precedence() {
+        let mut u = UserData::default();
+        let mut grid = ViewPrefs::default();
+        grid.mode = crate::model::ViewMode::Grid;
+        let mut list = ViewPrefs::default();
+        list.mode = crate::model::ViewMode::List;
+        u.folder_rules.insert("/a".into(), FolderRule { prefs: grid.clone(), recursive: true });
+        u.folder_rules.insert("/a/b".into(), FolderRule { prefs: list.clone(), recursive: false });
+        let d = ViewPrefs::default();
+        assert_eq!(u.prefs_for(Path::new("/a/b"), &d), list);
+        assert_eq!(u.prefs_for(Path::new("/a/b/c"), &d), grid);
+        assert_eq!(u.prefs_for(Path::new("/a/x"), &d), grid);
+        assert_eq!(u.prefs_for(Path::new("/z"), &d), d);
+    }
+
+    #[test]
+    fn atomic_save_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("cockpit-test-{}", std::process::id()));
+        let p = dir.join("u.json");
+        let mut u = UserData::default();
+        u.push_recent(Path::new("/tmp"));
+        save_json(&p, &u).unwrap();
+        let (back, err): (UserData, _) = load_json(&p);
+        assert!(err.is_none());
+        assert_eq!(back, u);
+        std::fs::write(&p, "{broken").unwrap();
+        let (_d, err): (UserData, _) = load_json(&p);
+        assert!(err.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
