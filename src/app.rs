@@ -57,6 +57,7 @@ pub struct CockpitApp {
     watched: HashSet<PathBuf>,
     /// Tabs alive last frame; scans of tabs that disappear are cancelled.
     known_tabs: HashSet<TabId>,
+    automation: Option<crate::automation::Automation>,
 }
 
 impl CockpitApp {
@@ -103,6 +104,7 @@ impl CockpitApp {
             cut_job: None,
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
+            automation: crate::automation::Automation::from_env(),
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
@@ -1468,6 +1470,12 @@ impl eframe::App for CockpitApp {
         self.refresh_mounts();
         self.refresh_templates(false);
         self.handle_keys(&ctx);
+        if let Some(auto) = self.automation.as_mut() {
+            let ready = self.ws.all_tabs().all(|t| matches!(t.listing.state, ScanState::Done | ScanState::Error(_)));
+            for id in auto.tick(&ctx, ready) {
+                self.actions.push(Action::Run(id));
+            }
+        }
         self.recompute_visible();
 
         // external drops (files dragged in from other apps) copy into the focused folder

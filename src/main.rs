@@ -1,6 +1,7 @@
 //! Cockpit — a fast, keyboard- and mouse-friendly file explorer for Linux.
 
 mod app;
+mod automation;
 mod commands;
 mod config;
 mod fs;
