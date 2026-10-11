@@ -219,13 +219,29 @@ impl Keymap {
         }
     }
 
-    /// All (chord, command) pairs in effect.
+    /// All (chord, command) pairs in effect. User overrides come first and win a chord
+    /// shared with a default binding (the shadowed default is dropped).
     pub fn bindings(&self) -> Vec<(Chord, CommandId)> {
-        let mut out = Vec::new();
+        let mut out: Vec<(Chord, CommandId)> = Vec::new();
+        let push = |c: Chord, id: CommandId, out: &mut Vec<(Chord, CommandId)>| {
+            if !out.iter().any(|(oc, _)| *oc == c) {
+                out.push((c, id));
+            }
+        };
+        for (&id, keys) in &self.overrides {
+            for k in keys {
+                if let Some(c) = Chord::parse(k) {
+                    push(c, id, &mut out);
+                }
+            }
+        }
         for &id in CommandId::ALL {
-            for k in self.keys_for(id) {
-                if let Some(c) = Chord::parse(&k) {
-                    out.push((c, id));
+            if self.overrides.contains_key(&id) {
+                continue;
+            }
+            for k in id.default_keys() {
+                if let Some(c) = Chord::parse(k) {
+                    push(c, id, &mut out);
                 }
             }
         }
@@ -235,10 +251,56 @@ impl Keymap {
     /// Commands that share a chord with `id`'s bindings (conflict display).
     pub fn conflicts(&self, id: CommandId) -> Vec<(String, CommandId)> {
         let mine: Vec<Chord> = self.keys_for(id).iter().filter_map(|k| Chord::parse(k)).collect();
-        self.bindings()
-            .into_iter()
-            .filter(|(c, other)| *other != id && mine.contains(c))
-            .map(|(c, o)| (c.display(), o))
-            .collect()
+        let mut out = Vec::new();
+        for &other in CommandId::ALL {
+            if other == id {
+                continue;
+            }
+            for k in self.keys_for(other) {
+                if let Some(c) = Chord::parse(&k) {
+                    if mine.contains(&c) {
+                        out.push((c.display(), other));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_chords_unique() {
+        let k = Keymap::default();
+        let mut seen = std::collections::HashMap::new();
+        for &id in CommandId::ALL {
+            for key in id.default_keys() {
+                let c = Chord::parse(key).unwrap();
+                if let Some(prev) = seen.insert(c.clone(), id) {
+                    panic!("{key} bound to both {prev:?} and {id:?}");
+                }
+            }
+        }
+        assert!(k.conflicts(CommandId::NewTab).is_empty());
+    }
+
+    #[test]
+    fn override_wins_shared_chord() {
+        let mut k = Keymap::default();
+        k.overrides.insert(CommandId::Trash, vec!["Ctrl+T".into()]);
+        let b = k.bindings();
+        let ct = Chord::parse("Ctrl+T").unwrap();
+        assert_eq!(b.iter().find(|(c, _)| *c == ct).unwrap().1, CommandId::Trash);
+        assert_eq!(k.conflicts(CommandId::Trash), vec![("Ctrl+T".to_string(), CommandId::NewTab)]);
+    }
+
+    #[test]
+    fn chord_parse() {
+        let c = Chord::parse("Ctrl+Shift+T").unwrap();
+        assert!(c.ctrl && c.shift && !c.alt && c.key == "T");
+        assert_eq!(c.display(), "Ctrl+Shift+T");
     }
 }

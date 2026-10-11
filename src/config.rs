@@ -244,6 +244,25 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<Strin
     }
 }
 
+/// Load the config. If it fails to parse only because of key bindings / favorites (e.g. a
+/// command id from another version), drop those two fields instead of resetting everything.
+pub fn load_config(path: &Path) -> (Config, Option<String>) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if serde_json::from_str::<Config>(&text).is_err() {
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("keymap");
+                    obj.remove("favorite_commands");
+                }
+                if let Ok(c) = serde_json::from_value::<Config>(v) {
+                    return (c, Some("Some key bindings in config.json were not recognized and were reset".into()));
+                }
+            }
+        }
+    }
+    load_json(path)
+}
+
 /// Atomic save: write `<path>.tmp`, fsync, back up the old file to `.bak`, rename into place.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     use std::io::Write;
@@ -254,7 +273,7 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if std::fs::read(path).ok().as_deref() == Some(&data[..]) {
         return Ok(());
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(&data)?;
@@ -263,7 +282,13 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if path.exists() {
         let _ = std::fs::copy(path, path.with_extension("json.bak"));
     }
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -306,6 +331,18 @@ mod tests {
         std::fs::write(&p, "{broken").unwrap();
         let (_d, err): (UserData, _) = load_json(&p);
         assert!(err.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_keymap_does_not_reset_options() {
+        let dir = std::env::temp_dir().join(format!("cockpit-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, r#"{"show_hidden": true, "keymap": {"overrides": {"NoSuchCommand": ["Ctrl+K"]}}}"#).unwrap();
+        let (c, warn) = load_config(&p);
+        assert!(c.show_hidden);
+        assert!(warn.is_some());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

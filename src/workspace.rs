@@ -91,6 +91,15 @@ pub struct Tab {
     /// Listings of expanded tree folders (keyed by folder path).
     pub tree_children: std::collections::HashMap<PathBuf, Listing>,
     pub locked: bool,
+    /// Paths to select once the next completed listing arrives (after create/paste/rename).
+    pub pending_select: Vec<PathBuf>,
+    /// Start an inline rename on the single `pending_select` item (new from template).
+    pub pending_rename: bool,
+    /// Visible index the cursor had before its item vanished; the cursor moves to the
+    /// nearest surviving neighbor (design doc 6.4).
+    pub cursor_hint: Option<usize>,
+    /// Cursor last used in each visited folder, restored on Back/Forward and re-entry.
+    pub remembered_cursor: std::collections::HashMap<PathBuf, PathBuf>,
 }
 
 impl Tab {
@@ -118,6 +127,10 @@ impl Tab {
             tree_expanded: BTreeSet::new(),
             tree_children: Default::default(),
             locked: false,
+            pending_select: Vec::new(),
+            pending_rename: false,
+            cursor_hint: None,
+            remembered_cursor: Default::default(),
         }
     }
 
@@ -149,26 +162,29 @@ impl Tab {
         }
     }
 
-    /// Paths of the explicit selection, or the cursor item if nothing is selected.
+    /// Paths of the visible selection (in display order), or the cursor item if nothing is
+    /// selected. Selected items hidden by the current filter are never targeted.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.selection.is_empty() {
-            let mut v: Vec<PathBuf> = Vec::with_capacity(self.selection.len());
-            // keep display order where possible
-            for &i in &self.visible.order {
-                let p = &self.listing.entries[i].path;
-                if self.selection.contains(p) {
-                    v.push(p.clone());
-                }
+            let v: Vec<PathBuf> = self
+                .visible
+                .order
+                .iter()
+                .map(|&i| &self.listing.entries[i].path)
+                .filter(|p| self.selection.contains(*p))
+                .cloned()
+                .collect();
+            if !v.is_empty() {
+                return v;
             }
-            for p in &self.selection {
-                if !v.contains(p) {
-                    v.push(p.clone());
-                }
-            }
-            v
-        } else {
-            self.cursor.iter().cloned().collect()
         }
+        self.cursor.iter().filter(|c| self.listing.entries.iter().any(|e| &e.path == *c)).cloned().collect()
+    }
+
+    /// Number of selected items currently hidden by filters.
+    pub fn hidden_selection_count(&self) -> usize {
+        let visible = self.visible.order.iter().filter(|&&i| self.selection.contains(&self.listing.entries[i].path)).count();
+        self.selection.len().saturating_sub(visible)
     }
 
     pub fn entry(&self, path: &Path) -> Option<&crate::model::Entry> {
@@ -407,16 +423,18 @@ impl Workspace {
             return;
         }
         let t = p.tabs.remove(index);
-        if p.active >= p.tabs.len() || p.active > index {
-            p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
+        if p.active > index {
+            p.active -= 1;
         }
+        p.active = p.active.min(p.tabs.len() - 1);
         self.closed_tabs.push(t.snapshot());
         if self.closed_tabs.len() > 50 {
             self.closed_tabs.remove(0);
         }
     }
 
-    /// Move a tab from one panel to another (or reorder within a panel).
+    /// Move a tab from one panel to another (or reorder within a panel). Never drops a tab:
+    /// an unknown destination leaves everything unchanged.
     pub fn move_tab(&mut self, from: PanelId, index: usize, to: PanelId, to_index: usize) {
         if from == to {
             if let Some(p) = self.panel_mut(from) {
@@ -429,25 +447,45 @@ impl Workspace {
             }
             return;
         }
-        let Some(src) = self.panel_mut(from) else { return };
-        if index >= src.tabs.len() {
+        if self.panel(to).is_none() || self.panel(from).is_none_or(|p| index >= p.tabs.len()) {
             return;
         }
+        let src = self.panel_mut(from).expect("checked");
         let t = src.tabs.remove(index);
         let empty = src.tabs.is_empty();
         if !empty {
+            if src.active > index {
+                src.active -= 1;
+            }
             src.active = src.active.min(src.tabs.len() - 1);
         }
-        if let Some(dst) = self.panel_mut(to) {
-            let i = to_index.min(dst.tabs.len());
-            dst.tabs.insert(i, t);
-            dst.active = i;
-            self.focused = to;
-        }
-        if empty {
-            self.root.remove_leaf(from);
+        let dst = self.panel_mut(to).expect("checked");
+        let i = to_index.min(dst.tabs.len());
+        dst.tabs.insert(i, t);
+        dst.active = i;
+        self.focused = to;
+        if empty && self.root.remove_leaf(from) {
             self.panels.retain(|p| p.id != from);
         }
+    }
+
+    /// Remove tab `index` from `panel` for re-homing elsewhere (fixes `active`). Returns `None`
+    /// if that would remove the last tab of the only panel.
+    pub fn take_tab(&mut self, panel: PanelId, index: usize) -> Option<(Tab, bool)> {
+        let single = self.panels.len() <= 1;
+        let p = self.panel_mut(panel)?;
+        if index >= p.tabs.len() || (single && p.tabs.len() == 1) {
+            return None;
+        }
+        let t = p.tabs.remove(index);
+        let empty = p.tabs.is_empty();
+        if !empty {
+            if p.active > index {
+                p.active -= 1;
+            }
+            p.active = p.active.min(p.tabs.len() - 1);
+        }
+        Some((t, empty))
     }
 
     /// Serializable layout for sessions.
@@ -503,4 +541,64 @@ pub struct Layout {
     pub root: SplitNode,
     pub panels: Vec<LayoutPanel>,
     pub focused: PanelId,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ws_with(n: usize) -> Workspace {
+        let mut ws = Workspace::new("/".into(), Default::default());
+        for i in 1..n {
+            ws.panels[0].tabs.push(Tab::new(format!("/t{i}").into(), Default::default()));
+        }
+        ws
+    }
+
+    #[test]
+    fn move_tab_keeps_active_tab() {
+        let mut ws = ws_with(4);
+        let a = ws.panels[0].id;
+        ws.panels[0].active = 2;
+        let active_id = ws.panels[0].tabs[2].id;
+        let b = ws.split(a, Tab::new("/x".into(), Default::default()), Axis::Horizontal, false);
+        ws.move_tab(a, 0, b, 0);
+        let pa = ws.panel(a).unwrap();
+        assert_eq!(pa.tabs[pa.active].id, active_id);
+        assert_eq!(ws.panel(b).unwrap().tabs.len(), 2);
+    }
+
+    #[test]
+    fn move_to_unknown_panel_keeps_tab() {
+        let mut ws = ws_with(1);
+        let a = ws.panels[0].id;
+        ws.move_tab(a, 0, PanelId(999_999), 0);
+        assert_eq!(ws.panels.len(), 1);
+        assert_eq!(ws.panels[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn close_tab_before_active() {
+        let mut ws = ws_with(3);
+        let a = ws.panels[0].id;
+        ws.panels[0].active = 2;
+        let id = ws.panels[0].tabs[2].id;
+        ws.close_tab(a, 0);
+        assert_eq!(ws.panels[0].tabs[ws.panels[0].active].id, id);
+    }
+
+    #[test]
+    fn targets_ignore_filtered_selection() {
+        let mut t = Tab::new("/".into(), Default::default());
+        let mk = |n: &str| crate::model::Entry::from_path(std::path::Path::new("/")).map(|mut e| {
+            e.path = format!("/{n}").into();
+            e.name = n.into();
+            e
+        }).unwrap();
+        t.listing.entries = std::sync::Arc::new(vec![mk("a"), mk("b")]);
+        t.visible.order = vec![0];
+        t.selection = ["/a".into(), "/b".into()].into_iter().collect();
+        assert_eq!(t.targets(), vec![PathBuf::from("/a")]);
+        assert_eq!(t.hidden_selection_count(), 1);
+    }
 }
