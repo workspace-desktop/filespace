@@ -110,15 +110,37 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Appearance,
+            "Use system font size",
+            "Follow the interface font size set in the desktop's settings",
+            Kind::Bool(|c| c.ui_font_follow_system, |c, v| c.ui_font_follow_system = v),
+        ),
+        s(
+            Appearance,
             "UI font size",
-            "Text size of the interface",
+            "Text size of the interface (changing it stops following the system size)",
             Kind::Slider {
                 get: |c| c.ui_font_size,
-                set: |c, v| c.ui_font_size = v,
+                set: |c, v| {
+                    c.ui_font_size = v;
+                    c.ui_font_follow_system = false;
+                },
                 min: 9.0,
                 max: 24.0,
                 step: 0.5,
                 suffix: " pt",
+            },
+        ),
+        s(
+            Appearance,
+            "Scroll speed",
+            "Distance scrolled per mouse-wheel notch (1× ≈ three rows)",
+            Kind::Slider {
+                get: |c| c.scroll_speed,
+                set: |c, v| c.scroll_speed = v,
+                min: 0.25,
+                max: 4.0,
+                step: 0.25,
+                suffix: "×",
             },
         ),
         s(

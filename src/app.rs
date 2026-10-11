@@ -88,7 +88,11 @@ pub struct CockpitApp {
     pub places: Vec<(String, PathBuf)>,
     pub undo_stack: Vec<UndoRecord>,
     pub bindings: Vec<(Chord, CommandId)>,
-    applied_cfg: Option<(Config, bool)>,
+    /// Config + desktop settings + egui system-dark the theme was last applied for.
+    applied_cfg: Option<(Config, crate::desktop::DesktopSettings, bool)>,
+    /// Latest desktop appearance (fonts, icon theme, accent, dark mode, window buttons).
+    pub desktop: crate::desktop::DesktopSettings,
+    desktop_watcher: crate::desktop::DesktopWatcher,
     user_dirty: bool,
     cfg_dirty: bool,
     last_save: Instant,
@@ -110,7 +114,11 @@ pub struct CockpitApp {
 impl CockpitApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
         let ctx = cc.egui_ctx.clone();
-        let (cfg, cfg_err): (Config, _) = config::load_config(&config::config_path());
+        let (mut cfg, cfg_err): (Config, _) = config::load_config(&config::config_path());
+        let cfg_migrated = cfg.migrate_appearance();
+        // the first reading takes a few ms; waiting briefly avoids a flash of the fallback theme
+        let mut desktop_watcher = crate::desktop::DesktopWatcher::new(ctx.clone());
+        let desktop = desktop_watcher.wait_first(Duration::from_millis(300)).unwrap_or_default();
         let (user, user_err): (UserData, _) = config::load_json(&config::userdata_path());
         let (session, _): (Session, _) = config::load_json(&config::session_path());
 
@@ -151,8 +159,10 @@ impl CockpitApp {
             undo_stack: Vec::new(),
             bindings: Vec::new(),
             applied_cfg: None,
+            desktop: desktop.clone(),
+            desktop_watcher,
             user_dirty: false,
-            cfg_dirty: false,
+            cfg_dirty: cfg_migrated,
             last_save: Instant::now(),
             last_layout: None,
             job_tabs: Default::default(),
@@ -166,6 +176,8 @@ impl CockpitApp {
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
+        ui::install_desktop_fonts(&ctx, &desktop);
+        app.assets.icons.set_theme(&desktop.icon_theme);
         for err in [cfg_err, user_err].into_iter().flatten() {
             app.toast_err(err);
         }
@@ -1483,15 +1495,37 @@ impl CockpitApp {
         }
     }
 
+    /// Take new desktop settings (from the watcher): fonts and icon theme are reloaded only
+    /// when they changed; the theme is re-applied by `apply_config` (its key includes them).
+    fn set_desktop(&mut self, ctx: &egui::Context, d: crate::desktop::DesktopSettings) {
+        if d.font_family != self.desktop.font_family || d.mono_family != self.desktop.mono_family {
+            ui::install_desktop_fonts(ctx, &d);
+        }
+        if d.icon_theme != self.desktop.icon_theme {
+            self.assets.icons.set_theme(&d.icon_theme);
+        }
+        self.desktop = d;
+    }
+
     fn apply_config(&mut self, ctx: &egui::Context) {
+        if let Some(d) = self.desktop_watcher.poll() {
+            if d != self.desktop {
+                self.set_desktop(ctx, d);
+            }
+        }
+        // while following the desktop, cfg.ui_font_size mirrors the effective size so every
+        // reader of it (sidebar, inspector, Options slider) sees the real value
+        if self.cfg.ui_font_follow_system {
+            self.cfg.ui_font_size = ui::theme::effective_font_size(&self.cfg, &self.desktop);
+        }
         let system_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true);
         let mut cfg = self.cfg.clone();
         // panel sizes change while dragging; they don't affect styling or listings
         cfg.sidebar_width = 0.0;
         cfg.inspector_size = 0.0;
-        let key = (cfg, system_dark);
+        let key = (cfg, self.desktop.clone(), system_dark);
         if self.applied_cfg.as_ref() != Some(&key) {
-            self.theme = ui::theme::apply(ctx, &self.cfg, system_dark);
+            self.theme = ui::theme::apply(ctx, &self.cfg, &self.desktop);
             self.bindings = self.cfg.keymap.bindings();
             self.assets.set_budget(self.cfg.asset_cache_mb);
             for t in self.ws.all_tabs_mut() {

@@ -339,7 +339,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
         let cfg = Config { show_inspector: true, ..Config::default() };
-        let theme = crate::ui::theme::apply(&ctx, &cfg, true);
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &crate::desktop::DesktopSettings { prefer_dark: Some(true), ..Default::default() });
         let user = UserData { bookmarks: vec![crate::config::Bookmark { path: "/nonexistent/x".into(), label: None }], ..Default::default() };
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let clipboard = crate::fs::clipboard::FileClipboard::default();
