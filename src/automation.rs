@@ -3,7 +3,8 @@
 //! - `COCKPIT_COMMANDS="ViewGrid,ToggleInspector"` runs command ids (comma separated) once the
 //!   first listing has loaded; `wait:N` pauses N frames between steps, `select:NAME` puts
 //!   the cursor on an item of the focused tab, `filter:TEXT` types into the filter box,
-//!   `click:X:Y` / `rclick:X:Y` / `dclick:X:Y` / `move:X:Y` inject pointer input (points),
+//!   `click:X:Y` / `rclick:X:Y` / `dclick:X:Y` / `move:X:Y` / `drag:X1:Y1:X2:Y2` inject
+//!   pointer input (in points),
 //!   `key:NAME` / `key:ctrl+shift+NAME` inject a key press, `text:STR` injects typed text.
 //! - `COCKPIT_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
 //!   ran and the UI settled; `COCKPIT_EXIT=1` quits afterwards.
@@ -158,6 +159,21 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
                 v.push(vec![button(pos, b, false)]);
             }
             Some(v)
+        }
+        "drag" => {
+            // drag:X1:Y1:X2:Y2 — press, move in steps, release
+            let v: Vec<f32> = rest.split(':').filter_map(|n| n.trim().parse().ok()).collect();
+            if v.len() != 4 {
+                return None;
+            }
+            let (a, b) = (egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3]));
+            let mut out = vec![vec![egui::Event::PointerMoved(a)], vec![button(a, egui::PointerButton::Primary, true)]];
+            for i in 1..=12 {
+                out.push(vec![egui::Event::PointerMoved(a.lerp(b, i as f32 / 12.0))]);
+            }
+            out.push(vec![egui::Event::PointerMoved(b)]);
+            out.push(vec![button(b, egui::PointerButton::Primary, false)]);
+            Some(out)
         }
         "text" => Some(vec![vec![egui::Event::Text(rest.to_string())]]),
         "key" => {
