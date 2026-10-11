@@ -76,6 +76,11 @@ pub struct CockpitApp {
     mounts_bg: Background<Vec<Mount>>,
     templates_bg: Background<(Vec<TemplateNode>, bool)>,
     templates_dir_exists: bool,
+    scripts_bg: Background<Vec<crate::fs::scripts::ScriptNode>>,
+    scripts_scanned: Option<Instant>,
+    /// Messages from helper threads (trash restore/empty): (text, is_error, folders to reload).
+    bg_tx: crossbeam_channel::Sender<(String, bool, Vec<PathBuf>)>,
+    bg_rx: crossbeam_channel::Receiver<(String, bool, Vec<PathBuf>)>,
     egui_ctx: egui::Context,
     pub mounts_cache: Vec<Mount>,
     pub mounts_refreshed: Option<Instant>,
@@ -115,6 +120,7 @@ impl CockpitApp {
             (None, None) => Workspace::new(home.clone(), user.prefs_for(&home, &cfg.default_view)),
         };
 
+        let bg_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
             dirs: DirService::new(ctx.clone()),
             ops: OpService::new(ctx.clone()),
@@ -133,6 +139,10 @@ impl CockpitApp {
             mounts_bg: Background::new(),
             templates_bg: Background::new(),
             templates_dir_exists: false,
+            scripts_bg: Background::new(),
+            scripts_scanned: None,
+            bg_tx: bg_channel.0,
+            bg_rx: bg_channel.1,
             egui_ctx: ctx.clone(),
             mounts_cache: Vec::new(),
             mounts_refreshed: None,
@@ -878,6 +888,36 @@ impl CockpitApp {
                     self.actions.push(Action::AddBookmark(target));
                 }
             }
+            OpenScriptsFolder => {
+                let dir = crate::fs::scripts::scripts_dirs().into_iter().next().unwrap_or_default();
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    self.toast_err(format!("Cannot create {}: {e}", dir.display()));
+                    return;
+                }
+                self.scripts_scanned = None;
+                self.navigate(None, dir, Destination::NewTab);
+            }
+            RestoreFromTrash => {
+                let items: Vec<_> = self.targets().iter().filter_map(|p| crate::fs::trash::item_for_trashed_path(p)).collect();
+                if items.is_empty() {
+                    self.toast("Select items inside the trash to restore them");
+                    return;
+                }
+                let mut reload: Vec<PathBuf> = items.iter().filter_map(|i| i.original_path.parent().map(Path::to_path_buf)).collect();
+                reload.push(self.current_dir());
+                let n = items.len();
+                self.trash_task(
+                    move || crate::fs::trash::restore(&items).map(|_| format!("Restored {n} item{}", plural(n))),
+                    reload,
+                );
+            }
+            EmptyTrash => {
+                self.actions.push(Action::Confirm {
+                    title: "Empty Trash".into(),
+                    message: "Permanently delete all items in the trash? This cannot be undone.".into(),
+                    then: Box::new(Action::EmptyTrashNow),
+                });
+            }
             ClearRecents => {
                 self.user.recents.clear();
                 self.user_dirty = true;
@@ -939,6 +979,17 @@ impl CockpitApp {
                     let t = self.ws.tab_mut();
                     t.pending_cursor = Some(path.clone());
                     set_cursor_if_present(t, &path);
+                }
+            }
+            Action::EmptyTrashNow => {
+                let reload = vec![self.current_dir()];
+                self.trash_task(|| crate::fs::trash::empty().map(|n| format!("Emptied the trash ({n} item{})", plural(n))), reload);
+            }
+            Action::RunScript(script) => {
+                let targets = self.targets();
+                let dir = self.current_dir();
+                if let Err(e) = crate::fs::scripts::run(&script, &targets, &dir) {
+                    self.toast_err(format!("Could not run {}: {e}", script.display()));
                 }
             }
             Action::OpenWithApp { paths, desktop_id } => {
@@ -1228,6 +1279,30 @@ impl CockpitApp {
                 (templates::scan(&dir), exists)
             });
         }
+    }
+
+    /// Rescan user scripts in the background every 30 s and publish them for the menus.
+    fn refresh_scripts(&mut self) {
+        if let Some(nodes) = self.scripts_bg.take() {
+            crate::fs::scripts::set_cached(nodes);
+        }
+        if self.scripts_scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.scripts_scanned = Some(Instant::now());
+            self.scripts_bg.spawn(&self.egui_ctx, crate::fs::scripts::scan);
+        }
+    }
+
+    /// Run trash work on a helper thread; report back through `bg_rx`.
+    fn trash_task(&self, f: impl FnOnce() -> Result<String, String> + Send + 'static, reload: Vec<PathBuf>) {
+        let (tx, ctx) = (self.bg_tx.clone(), self.egui_ctx.clone());
+        std::thread::spawn(move || {
+            let msg = match f() {
+                Ok(m) => (m, false, reload),
+                Err(e) => (e, true, reload),
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
     }
 
     fn refresh_mounts(&mut self) {
@@ -1548,6 +1623,14 @@ impl eframe::App for CockpitApp {
         self.process_events();
         self.refresh_mounts();
         self.refresh_templates(false);
+        self.refresh_scripts();
+        while let Ok((msg, err, reload)) = self.bg_rx.try_recv() {
+            if err { self.toast_err(msg) } else { self.toast(msg) }
+            let ids: Vec<TabId> = self.ws.all_tabs().filter(|t| reload.contains(&t.location)).map(|t| t.id).collect();
+            for id in ids {
+                self.load_tab(id);
+            }
+        }
         self.handle_keys(&ctx);
         if let Some(auto) = self.automation.as_mut() {
             let ready = self.ws.all_tabs().all(|t| matches!(t.listing.state, ScanState::Done | ScanState::Error(_)));

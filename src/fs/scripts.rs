@@ -44,6 +44,20 @@ const MAX_DEPTH: usize = 8;
 /// The script folders in priority order: `$XDG_DATA_HOME/cockpit/scripts`, then
 /// `$XDG_DATA_HOME/nautilus/scripts`. They are returned whether or not they exist (the first
 /// one is the place to create new scripts in).
+static CACHE: std::sync::Mutex<Option<std::sync::Arc<Vec<ScriptNode>>>> = std::sync::Mutex::new(None);
+
+/// Last scanned script tree (empty until the app's background scan publishes one).
+pub fn cached() -> std::sync::Arc<Vec<ScriptNode>> {
+    CACHE.lock().ok().and_then(|c| c.clone()).unwrap_or_default()
+}
+
+/// Publish a freshly scanned script tree for menus to read.
+pub fn set_cached(nodes: Vec<ScriptNode>) {
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some(std::sync::Arc::new(nodes));
+    }
+}
+
 pub fn scripts_dirs() -> Vec<PathBuf> {
     let data = dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(".local/share"));
     vec![data.join("cockpit").join("scripts"), data.join("nautilus").join("scripts")]

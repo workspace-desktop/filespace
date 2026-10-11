@@ -98,6 +98,10 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let all_files = !files.is_empty() && files.len() == n;
     let searching = tab.query.flatten || cursor.as_ref().is_some_and(|e| e.rel_parent.is_some());
 
+    if crate::fs::trash::is_trash_dir(&tab.location) && n > 0 {
+        cmd(ui, sh, ph::ARROW_COUNTER_CLOCKWISE, CommandId::RestoreFromTrash);
+        ui.separator();
+    }
     if single_dir {
         cmd_label(ui, sh, ph::FOLDER_OPEN, "Open", CommandId::OpenItem, true);
     } else {
@@ -184,12 +188,45 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         }
     }
     cmd(ui, sh, ph::TERMINAL_WINDOW, CommandId::OpenTerminal);
+    let scripts = crate::fs::scripts::cached();
+    let theme = sh.theme.clone();
+    submenu(ui, &theme, ph::SCROLL, "Scripts", |ui| {
+        scripts_menu(ui, sh, &scripts);
+        if !scripts.is_empty() {
+            ui.separator();
+        } else {
+            ui.add_enabled(false, Button::new(RichText::new("No scripts yet").italics()));
+        }
+        cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenScriptsFolder);
+    });
     cmd(ui, sh, ph::INFO, CommandId::Properties);
+}
+
+/// Nautilus-compatible scripts: folders become submenus, clicking runs the script with
+/// the current targets.
+fn scripts_menu(ui: &mut Ui, sh: &mut Shared, nodes: &[crate::fs::scripts::ScriptNode]) {
+    let theme = sh.theme.clone();
+    for n in nodes {
+        if n.is_dir {
+            submenu(ui, &theme, ph::FOLDER, &n.label, |ui| scripts_menu(ui, sh, &n.children));
+        } else if ui.add(Button::new((icon_text(&theme, ph::SCROLL, None), n.label.clone()))).clicked() {
+            sh.act(Action::RunScript(n.path.clone()));
+            ui.close();
+        }
+    }
 }
 
 pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let theme = sh.theme.clone();
     let dir = tab.location.clone();
+    if crate::fs::trash::is_trash_dir(&dir) {
+        let b = Button::new((icon_text(sh.theme, ph::TRASH, Some(sh.theme.error)), RichText::new("Empty Trash").color(sh.theme.error)));
+        if ui.add(b).clicked() {
+            sh.run(CommandId::EmptyTrash);
+            ui.close();
+        }
+        ui.separator();
+    }
     cmd(ui, sh, ph::FOLDER_PLUS, CommandId::NewFolder);
     submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| templates_menu(ui, sh, &dir));
     cmd(ui, sh, ph::CLIPBOARD, CommandId::Paste);

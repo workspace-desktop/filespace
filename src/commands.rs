@@ -117,6 +117,9 @@ commands! {
     // Tools
     CommandPalette => ("Tools", "Command Palette", "Search and run any command", ["Ctrl+Shift+P", "F1"]),
     OpenTerminal => ("Tools", "Open Terminal Here", "Open a terminal in the current folder", ["Ctrl+Alt+T", "F4"]),
+    OpenScriptsFolder => ("Tools", "Open Scripts Folder", "Open the folder for your own scripts (shown under Scripts ▸ in the item menu; Nautilus scripts work too)", []),
+    RestoreFromTrash => ("Edit", "Restore From Trash", "Put trashed items back where they came from", []),
+    EmptyTrash => ("Edit", "Empty Trash", "Permanently delete everything in the trash", []),
     OpenWith => ("Tools", "Open With…", "Choose an application to open the item", []),
     OpenInSystemFileManager => ("Tools", "Open In System File Manager", "Show the folder in the desktop's default file manager", []),
     ClearRecents => ("Tools", "Clear Recent Locations", "Forget the list of recently visited folders", []),
@@ -138,6 +141,10 @@ pub enum Action {
     /// Reveal: navigate to the parent and put the cursor on the item.
     Reveal { path: PathBuf, dest: Destination },
     OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },
+    /// Run a user script with the current targets (Nautilus-compatible environment).
+    RunScript(PathBuf),
+    /// Empty the trash (after confirmation).
+    EmptyTrashNow,
     FocusPanel(PanelId),
     ActivateTab { panel: PanelId, index: usize },
     CloseTabAt { panel: PanelId, index: usize },
