@@ -1,12 +1,14 @@
 //! Context menus. Item menu: Open, Open With ▸, Open in New Tab/Split/Window, Cut, Copy,
-//! Paste, Copy As Path, Rename / Batch Rename, Duplicate, Create Link, Move to Trash, Delete,
-//! Compress? (no), Open Terminal Here, Bookmark, Properties. Background menu: New Folder,
+//! Paste, Copy As Path, Rename / Batch Rename, Duplicate, Create Link, Extract Here / Extract
+//! To Other Panel (archives), Compress…, Move to Trash, Delete, Open Terminal Here, Bookmark,
+//! Properties. Background menu: New Folder,
 //! New Document ▸ (from ~/Templates, Nautilus-style: subfolders as submenus, "Empty File",
 //! and "Open Templates Folder" when empty), Paste, Select All, View ▸, Sort ▸, Group ▸,
 //! Refresh, Open Terminal Here, Properties. Tab menu: close/other/left/right, duplicate,
 //! lock, open in split/window.
 
 use crate::commands::{Action, CommandId};
+use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::launch::{self, DesktopApp};
 use crate::fs::templates::TemplateNode;
 use crate::model::{GroupBy, SortKey, ViewMode};
@@ -162,6 +164,23 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     cmd(ui, sh, ph::FILES, CommandId::Duplicate);
     cmd(ui, sh, ph::LINK, CommandId::CreateSymlink);
     ui.separator();
+    // archives: name-based checks only (no disk access); tools are detected once per process
+    let tools = archive::available_tools();
+    if files.iter().any(|p| archive::is_archive(p) && tools.can_extract(p)) {
+        cmd(ui, sh, ph::ARCHIVE, CommandId::ExtractHere);
+        cmd(ui, sh, ph::ARROW_SQUARE_RIGHT, CommandId::ExtractToOtherPanel);
+    }
+    if n > 0 {
+        let can = ArchiveFormat::ALL.into_iter().any(|f| tools.can_compress(f));
+        let b = Button::new((icon_text(sh.theme, ph::FILE_ZIP, None), CommandId::Compress.label()))
+            .shortcut_text(sh.shortcut(CommandId::Compress));
+        let r = ui.add_enabled(can, b).on_disabled_hover_text("No archive program found (install zip, tar or 7-Zip)");
+        if r.clicked() {
+            sh.run(CommandId::Compress);
+            ui.close();
+        }
+        ui.separator();
+    }
     cmd(ui, sh, ph::TRASH, CommandId::Trash);
     {
         let b = Button::new((

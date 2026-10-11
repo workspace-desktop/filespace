@@ -112,6 +112,9 @@ commands! {
     OpenTemplatesFolder => ("Edit", "Open Templates Folder", "Open the Templates folder to add your own templates", []),
     CreateSymlink => ("Edit", "Create Link", "Create a symbolic link to the item", []),
     Duplicate => ("Edit", "Duplicate", "Duplicate items in place", ["Ctrl+D"]),
+    ExtractHere => ("Edit", "Extract Here", "Extract the selected archives into the current folder", []),
+    ExtractToOtherPanel => ("Edit", "Extract To Other Panel", "Extract the selected archives into the other panel's folder", []),
+    Compress => ("Edit", "Compress…", "Create an archive (zip, tar.gz, 7z…) of the selected items", []),
     Properties => ("Edit", "Properties", "Show item properties", ["Alt+Enter"]),
     Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
     // Tools
@@ -161,6 +164,10 @@ pub enum Action {
     CreateFolder { dir: PathBuf, name: String },
     CreateFile { dir: PathBuf, name: String },
     CreateFromTemplate { template: PathBuf, dir: PathBuf },
+    /// Extract archives into `dest_dir` (a tracked job).
+    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    /// Create the archive `dest` from `sources` (a tracked job).
+    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: crate::fs::archive::ArchiveFormat },
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     LoadLayout(String),

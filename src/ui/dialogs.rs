@@ -6,6 +6,7 @@
 //! reopened dialog always starts fresh.
 
 use crate::commands::{Action, CommandId};
+use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::launch::{self, DesktopApp};
 use crate::fs::search::Fuzzy;
 use crate::fs::templates::TemplateNode;
@@ -69,6 +70,14 @@ pub enum Dialog {
         title: String,
         message: String,
     },
+    /// Create an archive of `sources` in `dir`: name (without extension) and format.
+    Compress {
+        sources: Vec<PathBuf>,
+        dir: PathBuf,
+        name: String,
+        format: ArchiveFormat,
+        just_opened: bool,
+    },
 }
 
 /// Per-dialog state kept in egui temp memory. `init` runs when the dialog (identified by `id`)
@@ -95,6 +104,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
         Dialog::Layouts { selected } => layouts(ctx, sh, selected),
         Dialog::NewDocument { dir } => new_document(ctx, sh, dir),
         Dialog::Message { title, message } => message_box(ctx, sh, title, message),
+        Dialog::Compress { sources, dir, name, format, just_opened } => compress(ctx, sh, sources, dir, name, format, just_opened),
     }
 }
 
@@ -290,6 +300,136 @@ fn prompt(
             PromptKind::NewFile { dir } => Action::CreateFile { dir: dir.clone(), name },
             PromptKind::SaveLayout => Action::SaveLayout(name),
         });
+        return false;
+    }
+    !outside
+}
+
+// ------------------------------------------------------------------ Compress
+
+/// The archive file name for `name` in `format` ("photos" → "photos.zip"; an already typed
+/// matching extension is kept as is).
+pub fn archive_file_name(name: &str, format: ArchiveFormat) -> String {
+    let name = name.trim();
+    if ArchiveFormat::from_path(Path::new(name)) == Some(format) {
+        name.to_string()
+    } else {
+        format!("{name}{}", format.extension())
+    }
+}
+
+/// Validate the archive name; `Ok` is the path to create.
+pub fn validate_compress(dir: &Path, name: &str, format: ArchiveFormat) -> Result<PathBuf, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a name".into());
+    }
+    if name.contains('/') {
+        return Err("Names cannot contain '/'".into());
+    }
+    if name.contains('\0') {
+        return Err("Names cannot contain NUL".into());
+    }
+    if name == "." || name == ".." {
+        return Err("\".\" and \"..\" are reserved".into());
+    }
+    let file = archive_file_name(name, format);
+    if file.len() > 255 {
+        return Err("Name is too long (max 255 bytes)".into());
+    }
+    let path = dir.join(&file);
+    if path.symlink_metadata().is_ok() {
+        return Err(format!("\"{file}\" already exists here"));
+    }
+    Ok(path)
+}
+
+fn compress(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    sources: &[PathBuf],
+    dir: &Path,
+    name: &mut String,
+    format: &mut ArchiveFormat,
+    just_opened: &mut bool,
+) -> bool {
+    let theme = sh.theme.clone();
+    if !palette::take_key(ctx, Key::Escape).is_empty() {
+        return false;
+    }
+    let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
+    let id = Id::new("cockpit_compress");
+    let edit_id = id.with("edit");
+    let first = std::mem::replace(just_opened, false);
+    if first {
+        palette::set_text_cursor(ctx, edit_id, name, true);
+    }
+    let tools = archive::available_tools();
+    let formats: Vec<ArchiveFormat> = ArchiveFormat::ALL.into_iter().filter(|&f| tools.can_compress(f)).collect();
+    let mut cancel = false;
+    let mut valid = validate_compress(dir, name, *format);
+    let (_, outside) = palette::dialog_shell(ctx, id, &theme, 440.0, |ui| {
+        title_row(ui, &theme, ph::FILE_ZIP, "Compress", theme.accent);
+        let what = match sources {
+            [one] => format!("“{}”", one.file_name().unwrap_or_default().to_string_lossy()),
+            many => format!("{} items", many.len()),
+        };
+        ui.label(RichText::new(format!("{what} in {}", display_path(dir))).small().color(theme.text_dim));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let ext = RichText::new(format.extension()).color(theme.text_dim);
+            let ext_w = ui.fonts_mut(|f| {
+                f.layout_no_wrap(format.extension().to_string(), egui::TextStyle::Body.resolve(ui.style()), theme.text_dim).size().x
+            });
+            let r = egui::TextEdit::singleline(name)
+                .id(edit_id)
+                .desired_width((ui.available_width() - ext_w - ui.spacing().item_spacing.x).max(60.0))
+                .return_key(None)
+                .margin(vec2(6.0, 5.0))
+                .show(ui)
+                .response
+                .response;
+            if first || ui.ctx().memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            ui.label(ext);
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Format").color(theme.text));
+            egui::ComboBox::from_id_salt(id.with("format")).selected_text(format.label()).width(220.0).show_ui(ui, |ui| {
+                for f in &formats {
+                    ui.selectable_value(format, *f, f.label());
+                }
+            });
+        });
+        // the format may just have changed
+        valid = validate_compress(dir, name, *format);
+        match &valid {
+            Err(e) => {
+                ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
+            }
+            Ok(p) => {
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                let note = if file.starts_with('.') { format!("{} Creates hidden “{file}”", ph::INFO) } else { format!("Creates “{file}”") };
+                ui.label(RichText::new(note).color(theme.text_dim));
+            }
+        }
+        ui.add_space(8.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(valid.is_ok(), accent_button("Create", theme.accent, egui::Color32::WHITE)).on_hover_text("Enter").clicked() {
+                submit = true;
+            }
+            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
+                cancel = true;
+            }
+        });
+    });
+    if cancel {
+        return false;
+    }
+    if submit && let Ok(dest) = valid {
+        sh.act(Action::Compress { sources: sources.to_vec(), dest, format: *format });
         return false;
     }
     !outside
@@ -1257,6 +1397,26 @@ mod tests {
         assert!(validate_prompt(&k, "..", &[]).is_err());
         assert!(validate_prompt(&k, "cockpit-surely-free-name-☃", &[]).unwrap().is_none());
         assert!(validate_prompt(&PromptKind::SaveLayout, "x", &["x".into()]).unwrap().is_some());
+    }
+
+    #[test]
+    fn compress_validation() {
+        let dir = std::env::temp_dir();
+        assert!(validate_compress(&dir, " ", ArchiveFormat::Zip).is_err());
+        assert!(validate_compress(&dir, "a/b", ArchiveFormat::Zip).is_err());
+        assert!(validate_compress(&dir, "..", ArchiveFormat::Zip).is_err());
+        assert!(validate_compress(&dir, &"x".repeat(252), ArchiveFormat::Zip).is_err());
+        let name = "cockpit-surely-free-archive-☃";
+        assert_eq!(validate_compress(&dir, name, ArchiveFormat::TarGz).unwrap(), dir.join(format!("{name}.tar.gz")));
+        assert_eq!(archive_file_name("x.ZIP", ArchiveFormat::Zip), "x.ZIP");
+        assert_eq!(archive_file_name("x.zip", ArchiveFormat::TarXz), "x.zip.tar.xz");
+        assert_eq!(archive_file_name(".zip", ArchiveFormat::Zip), ".zip.zip");
+        // an existing target blocks
+        let taken = dir.join(format!("cockpit-compress-taken-{}.zip", std::process::id()));
+        std::fs::write(&taken, "").unwrap();
+        let stem = taken.file_stem().unwrap().to_string_lossy().into_owned();
+        assert!(validate_compress(&dir, &stem, ArchiveFormat::Zip).is_err());
+        let _ = std::fs::remove_file(taken);
     }
 
     #[test]

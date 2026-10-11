@@ -7,6 +7,7 @@ use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
 use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, UndoRecord};
 use crate::fs::templates::TemplateNode;
+use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::{launch, mounts, templates};
 use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
@@ -839,6 +840,45 @@ impl CockpitApp {
                     self.submit(OpRequest::Duplicate { sources });
                 }
             }
+            ExtractHere | ExtractToOtherPanel => {
+                let t = self.ws.tab();
+                let archives: Vec<PathBuf> = t
+                    .targets()
+                    .into_iter()
+                    .filter(|p| archive::is_archive(p) && !t.entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir()))
+                    .collect();
+                if archives.is_empty() {
+                    self.toast("Select an archive to extract");
+                    return;
+                }
+                let dest_dir = if id == ExtractHere {
+                    self.current_dir()
+                } else {
+                    match self.other_panel().and_then(|o| self.ws.panel(o)).map(|p| p.tab().location.clone()) {
+                        Some(d) => d,
+                        None => {
+                            self.toast("Split the workspace first to extract into the other panel");
+                            return;
+                        }
+                    }
+                };
+                self.actions.push(Action::Extract { archives, dest_dir });
+            }
+            Compress => {
+                let sources = self.targets();
+                let Some(dir) = sources.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
+                if sources.iter().any(|p| p.parent() != Some(dir.as_path())) {
+                    self.toast("Items to compress must be in the same folder");
+                    return;
+                }
+                let tools = archive::available_tools();
+                let Some(format) = ArchiveFormat::ALL.into_iter().find(|&f| tools.can_compress(f)) else {
+                    self.toast_err("No archive program found (install zip, tar or 7-Zip)");
+                    return;
+                };
+                let name = archive::default_archive_stem(&sources);
+                self.popup = Some(Popup::Dialog(Dialog::Compress { sources, dir, name, format, just_opened: true }));
+            }
             Properties => {
                 let mut paths = self.targets();
                 if paths.is_empty() {
@@ -1056,6 +1096,12 @@ impl CockpitApp {
             }
             Action::CreateFromTemplate { template, dir } => {
                 self.submit_for(OpRequest::FromTemplate { template, dest_dir: dir }, true);
+            }
+            Action::Extract { archives, dest_dir } => {
+                self.submit(OpRequest::Extract { archives, dest_dir });
+            }
+            Action::Compress { sources, dest, format } => {
+                self.submit(OpRequest::Compress { sources, dest, format });
             }
             Action::AddBookmark(p) => {
                 if !self.user.is_bookmarked(&p) {
@@ -1613,6 +1659,8 @@ impl CockpitApp {
 impl eframe::App for CockpitApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let frame_start = Instant::now();
+        let _frame_timer = FrameTimer(frame_start, std::env::var_os("COCKPIT_TIMING").is_some());
         if std::env::var_os("COCKPIT_DEBUG_REPAINT").is_some() {
             let causes = ctx.repaint_causes();
             if !causes.is_empty() {
@@ -1731,6 +1779,18 @@ impl eframe::App for CockpitApp {
 }
 
 // ---------------------------------------------------------------------- free helpers
+
+/// Logs slow frames (> 8 ms) when COCKPIT_TIMING is set.
+struct FrameTimer(Instant, bool);
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        if self.1 && ms > 8.0 {
+            eprintln!("cockpit: slow frame {ms:.1} ms");
+        }
+    }
+}
 
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }

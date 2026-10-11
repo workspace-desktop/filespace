@@ -859,6 +859,38 @@ mod smoke {
         }
         env.actions.clear();
 
+        // compress: Enter creates "<name><ext>" next to the sources; a taken name blocks
+        let mut dl = dialogs::Dialog::Compress {
+            sources: vec![d.join("beta.txt")],
+            dir: d.clone(),
+            name: "beta".into(),
+            format: crate::fs::archive::ArchiveFormat::Zip,
+            just_opened: true,
+        };
+        assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        match env.actions.as_slice() {
+            [Action::Compress { dest, sources, .. }] => {
+                assert_eq!(*dest, d.join("beta.zip"));
+                assert_eq!(*sources, vec![d.join("beta.txt")]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        env.actions.clear();
+        let mut dl = dialogs::Dialog::Compress {
+            sources: vec![d.join("beta.txt")],
+            dir: d.clone(),
+            name: "beta.txt".into(),
+            format: crate::fs::archive::ArchiveFormat::Zip,
+            just_opened: true,
+        };
+        std::fs::write(d.join("beta.txt.zip"), "").unwrap();
+        env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
+        assert!(env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(env.actions.is_empty());
+        assert!(!env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(env.actions.is_empty());
+
         // list dialogs render and close with Escape
         let mut all = vec![
             dialogs::Dialog::Properties { paths: vec![d.join("Alpha"), d.join("beta.txt")] },

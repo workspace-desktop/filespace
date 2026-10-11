@@ -14,7 +14,6 @@
 //! leading `/`, skips `..` members), unzip without `-:`. Tools run in their own session (no
 //! controlling terminal, stdin on /dev/null) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
-#![allow(dead_code)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -148,6 +147,7 @@ pub fn archive_stem(path: &Path) -> String {
 }
 
 /// Suggested archive file name (with ".zip") for `sources`; see [`default_archive_stem`].
+#[allow(dead_code)] // the Compress dialog edits the stem and shows the extension separately
 pub fn default_archive_name(sources: &[PathBuf]) -> String {
     format!("{}{}", default_archive_stem(sources), ArchiveFormat::Zip.extension())
 }

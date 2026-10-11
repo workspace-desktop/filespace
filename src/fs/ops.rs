@@ -38,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::ops_ident::{self as ident, Ident, XEnd};
 use crate::fs::templates;
 
@@ -59,6 +60,10 @@ pub enum OpRequest {
     CreateDir { path: PathBuf },
     CreateFile { path: PathBuf },
     FromTemplate { template: PathBuf, dest_dir: PathBuf },
+    /// Extract each archive into `dest_dir` (smart extraction, see `archive::extract`).
+    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    /// Create the archive `dest` (made unique if taken) from `sources`, which share a folder.
+    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: ArchiveFormat },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -186,7 +191,9 @@ fn capture_selection(task: &Task) -> Selection {
             OpRequest::Copy { sources, .. }
             | OpRequest::Move { sources, .. }
             | OpRequest::Link { sources, .. }
-            | OpRequest::Duplicate { sources } => sources.iter().collect(),
+            | OpRequest::Duplicate { sources }
+            | OpRequest::Compress { sources, .. } => sources.iter().collect(),
+            OpRequest::Extract { archives, .. } => archives.iter().collect(),
             OpRequest::Trash { paths } | OpRequest::Delete { paths } => paths.iter().collect(),
             OpRequest::Rename { items } => items.iter().map(|(p, _)| p).collect(),
             OpRequest::CreateDir { .. } | OpRequest::CreateFile { .. } | OpRequest::FromTemplate { .. } => Vec::new(),
@@ -407,6 +414,8 @@ fn title_for(task: &Task, undo: bool) -> String {
             OpRequest::CreateDir { path } => format!("Creating folder “{}”", display_name(path)),
             OpRequest::CreateFile { path } => format!("Creating “{}”", display_name(path)),
             OpRequest::FromTemplate { template, .. } => format!("Creating “{}”", display_name(template)),
+            OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
+            OpRequest::Compress { sources, dest, .. } => format!("Compressing {} to “{}”", what(sources), display_name(dest)),
         },
         Task::MoveBack(pairs) => {
             let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
@@ -730,7 +739,9 @@ impl<'a> Runner<'a> {
             | Task::Req(OpRequest::Duplicate { .. })
             | Task::Req(OpRequest::CreateDir { .. })
             | Task::Req(OpRequest::CreateFile { .. })
-            | Task::Req(OpRequest::FromTemplate { .. }) => {
+            | Task::Req(OpRequest::FromTemplate { .. })
+            | Task::Req(OpRequest::Extract { .. })
+            | Task::Req(OpRequest::Compress { .. }) => {
                 if self.undo_replaced.is_empty() {
                     UndoRecord::Created(self.undo_created.clone())
                 } else {
@@ -798,6 +809,8 @@ impl<'a> Runner<'a> {
                 self.item_done();
                 None
             }
+            Task::Req(OpRequest::Extract { archives, dest_dir }) => self.extract_all(&archives, &dest_dir),
+            Task::Req(OpRequest::Compress { sources, dest, format }) => self.compress(&sources, &dest, format),
             Task::MoveBack(pairs) => {
                 self.move_back(&pairs);
                 None
@@ -1805,6 +1818,85 @@ impl<'a> Runner<'a> {
             }
         }
         self.st.done_items = self.st.total_items;
+    }
+
+    // ----- archives ----------------------------------------------------------------------
+
+    /// Record a path an archive tool run produced. `archive::extract` / `compress` only ever
+    /// return a path they placed with a no-replace rename, i.e. one this job created.
+    fn note_produced(&mut self, p: PathBuf) {
+        self.progressed = true;
+        self.created.push(p.clone());
+        self.undo_created.push(p);
+    }
+
+    fn extract_all(&mut self, archives: &[PathBuf], dest_dir: &Path) -> Option<String> {
+        if !fs::metadata(dest_dir).is_ok_and(|m| m.is_dir()) {
+            return Some(format!("Destination folder “{}” does not exist", dest_dir.display()));
+        }
+        self.st.total_items += archives.len() as u64;
+        let sizes: Vec<u64> = archives.iter().map(|a| fs::metadata(a).map_or(0, |m| m.len())).collect();
+        self.st.total_bytes += sizes.iter().sum::<u64>();
+        self.touch(Some(dest_dir));
+        self.set_state(JobState::Running);
+        for (a, size) in archives.iter().zip(sizes) {
+            if self.canceled() {
+                break;
+            }
+            self.set_current(a);
+            self.flush(true); // a tool run can take long: show which archive it is on
+            // extraction only reads the archive: it must be the same object, not unmodified
+            if self.verify(a, false) {
+                // the job's cancel flag is the tool runner's: canceling kills the running tool
+                let cancel = self.cancel.clone();
+                match archive::extract(a, dest_dir, &cancel) {
+                    Ok(p) => self.note_produced(p),
+                    Err(_) if self.canceled() => break,
+                    Err(e) => self.err(a, e),
+                }
+            }
+            self.st.done_bytes += size;
+            self.item_done();
+        }
+        None
+    }
+
+    fn compress(&mut self, sources: &[PathBuf], dest: &Path, format: ArchiveFormat) -> Option<String> {
+        let Some(dest_dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Some(format!("Invalid archive name “{}”", dest.display()));
+        };
+        if !fs::metadata(dest_dir).is_ok_and(|m| m.is_dir()) {
+            return Some(format!("Destination folder “{}” does not exist", dest_dir.display()));
+        }
+        self.st.total_items = 1;
+        self.touch(Some(dest_dir));
+        self.set_state(JobState::Running);
+        self.set_current(dest);
+        self.flush(true);
+        for s in sources {
+            // reading only: same object suffices (a copy's rule)
+            if !self.verify(s, false) {
+                return None; // reported; an archive is all-or-nothing
+            }
+            // the archive (and its temp file) must not be written inside a folder it reads
+            if let Ok(m) = fs::symlink_metadata(s)
+                && m.is_dir()
+            {
+                match ident::dir_is_ancestor_of((m.dev(), m.ino()), dest_dir) {
+                    Ok(false) => {}
+                    Ok(true) => return Some(format!("Cannot put an archive of “{}” inside it", display_name(s))),
+                    Err(e) => return Some(format!("Could not check the destination folder: {}", io_msg(&e))),
+                }
+            }
+        }
+        let cancel = self.cancel.clone();
+        match archive::compress(sources, dest, format, &cancel) {
+            Ok(p) => self.note_produced(p),
+            Err(_) if self.canceled() => {}
+            Err(e) => return Some(e),
+        }
+        self.item_done();
+        None
     }
 
     // ----- create ------------------------------------------------------------------------
@@ -2983,5 +3075,103 @@ mod tests {
         assert!(d.status.errors.iter().any(|(p, m)| *p == t.p("ro/d") && m.contains("could not be removed")), "{:?}", d.status.errors);
         assert_eq!(read(&t.p("dst/d/a.txt")), "A");
         assert!(t.p("ro/d").is_dir());
+    }
+
+    // ----- 16. archives ----------------------------------------------------------------------------
+
+    /// A format some installed tool can create (zip preferred), or `None` to skip.
+    fn archive_format() -> Option<ArchiveFormat> {
+        let f = ArchiveFormat::ALL.into_iter().find(|&f| archive::available_tools().can_compress(f));
+        if f.is_none() {
+            eprintln!("skipping: no archive tool installed");
+        }
+        f
+    }
+
+    #[test]
+    fn compress_extract_roundtrip_and_undo() {
+        let Some(format) = archive_format() else { return };
+        let t = TempDir::new("arc");
+        write(&t.p("src/a/f.txt"), "hello");
+        write(&t.p("src/b.txt"), "bee");
+        fs::create_dir_all(t.p("out")).unwrap();
+        let mut s = svc();
+        let dest = t.p(&format!("out/Pack{}", format.extension()));
+        let d = run(&mut s, OpRequest::Compress { sources: vec![t.p("src/a"), t.p("src/b.txt")], dest: dest.clone(), format });
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(d.created, vec![dest.clone()]);
+        assert_eq!(d.touched, vec![t.p("out")]);
+        assert_eq!(d.undo, Some(UndoRecord::Created(vec![dest.clone()])));
+        assert!(d.status.title.starts_with("Compressing 2 items to “Pack"), "{}", d.status.title);
+        // a taken name is made unique, never replaced
+        let d2 = run(&mut s, OpRequest::Compress { sources: vec![t.p("src/b.txt")], dest: dest.clone(), format });
+        assert_eq!(d2.state, JobState::Completed);
+        assert_eq!(d2.created.len(), 1);
+        assert_ne!(d2.created[0], dest);
+
+        // several entries: extracted into a folder named after the archive
+        let d = run(&mut s, OpRequest::Extract { archives: vec![dest.clone()], dest_dir: t.p("out") });
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(d.created, vec![t.p("out/Pack")]);
+        assert_eq!(read(&t.p("out/Pack/a/f.txt")), "hello");
+        assert_eq!(read(&t.p("out/Pack/b.txt")), "bee");
+        assert_eq!(d.undo, Some(UndoRecord::Created(vec![t.p("out/Pack")])));
+        assert!(d.status.title.starts_with("Extracting “Pack"), "{}", d.status.title);
+
+        // undo removes exactly what was produced
+        let uid = s.undo(d.undo.clone().unwrap());
+        let d = wait_with(&mut s, uid, &[]);
+        assert_eq!(d.state, JobState::Completed);
+        assert!(!t.p("out/Pack").exists());
+        assert!(dest.exists());
+    }
+
+    #[test]
+    fn extract_reports_per_archive_errors() {
+        let Some(format) = archive_format() else { return };
+        let t = TempDir::new("arcerr");
+        write(&t.p("one.txt"), "1");
+        let mut s = svc();
+        let good = t.p(&format!("good{}", format.extension()));
+        assert_eq!(run(&mut s, OpRequest::Compress { sources: vec![t.p("one.txt")], dest: good.clone(), format }).state, JobState::Completed);
+        let bad = t.p(&format!("bad{}", format.extension()));
+        write(&bad, "this is not an archive");
+        fs::create_dir_all(t.p("out")).unwrap();
+        let d = run(&mut s, OpRequest::Extract { archives: vec![bad.clone(), good.clone()], dest_dir: t.p("out") });
+        assert_eq!(d.state, JobState::Partial);
+        assert_eq!(d.status.errors.len(), 1);
+        assert_eq!(d.status.errors[0].0, bad);
+        assert_eq!(d.created, vec![t.p("out/one.txt")]);
+        assert_eq!(read(&t.p("out/one.txt")), "1");
+        // nothing left behind by the failed one (no temp folders)
+        assert_eq!(fs::read_dir(t.p("out")).unwrap().count(), 1);
+        // only failures: Failed, no undo
+        let d = run(&mut s, OpRequest::Extract { archives: vec![bad], dest_dir: t.p("out") });
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert!(d.undo.is_none() && d.created.is_empty());
+        // missing destination
+        let d = run(&mut s, OpRequest::Extract { archives: vec![good], dest_dir: t.p("missing") });
+        assert!(matches!(d.state, JobState::Failed(_)));
+    }
+
+    #[test]
+    fn compress_refuses_archive_inside_source_and_changed_sources() {
+        let Some(format) = archive_format() else { return };
+        let t = TempDir::new("arcself");
+        write(&t.p("d/f.txt"), "x");
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Compress { sources: vec![t.p("d")], dest: t.p(&format!("d/self{}", format.extension())), format });
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert_eq!(fs::read_dir(t.p("d")).unwrap().count(), 1);
+        // a source replaced after selection is not archived
+        let ctx = egui::Context::default();
+        let shared = Shared::default();
+        let mut r = test_runner(&shared, &ctx);
+        r.selected.insert(t.p("d/f.txt"), Ident::lstat(&t.p("d/f.txt")).ok());
+        write(&t.p("d/g.txt"), "other");
+        fs::rename(t.p("d/g.txt"), t.p("d/f.txt")).unwrap(); // a different object (no inode reuse)
+        assert!(r.compress(&[t.p("d/f.txt")], &t.p(&format!("x{}", format.extension())), format).is_none());
+        assert!(r.st.errors.iter().any(|(_, m)| m == CHANGED_MSG));
+        assert!(r.created.is_empty() && !t.p(&format!("x{}", format.extension())).exists());
     }
 }
