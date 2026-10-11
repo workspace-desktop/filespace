@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Above this many entries filtering/sorting runs on the rayon pool.
@@ -49,8 +50,18 @@ pub fn compute_visible(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<
         let score = if text.is_empty() { 0 } else { match_score(fz, text, e, flatten)? };
         Some((i, score))
     };
+    // One matcher per fixed-size chunk: nucleo's Matcher owns a large scratch buffer, so
+    // creating one per rayon split (map_init) dominated the cost on big folders.
     let matched: Vec<(usize, u32)> = if entries.len() > PAR_THRESHOLD {
-        (0..entries.len()).into_par_iter().map_init(Fuzzy::default, filter_one).flatten().collect()
+        const CHUNK: usize = 8192;
+        let chunks: Vec<Vec<(usize, u32)>> = (0..entries.len().div_ceil(CHUNK))
+            .into_par_iter()
+            .map(|c| {
+                let mut fz = Fuzzy::default();
+                (c * CHUNK..((c + 1) * CHUNK).min(entries.len())).filter_map(|i| filter_one(&mut fz, i)).collect()
+            })
+            .collect();
+        chunks.concat()
     } else {
         let mut fz = Fuzzy::default();
         (0..entries.len()).filter_map(|i| filter_one(&mut fz, i)).collect()
@@ -115,7 +126,14 @@ pub fn compute_visible(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<
     let cmp = |a: &Item, b: &Item| {
         a.group.cmp(&b.group).then_with(|| compare(entries, a, b, spec, ff, by_score))
     };
-    if items.len() > PAR_THRESHOLD {
+    let cacheable = !by_score && labels.is_empty() && spec.key != SortKey::Size && items.len() > PAR_THRESHOLD;
+    if cacheable {
+        // Big folder, plain sort: reuse the full sorted order of this listing (cached per
+        // listing + sort spec) and keep only the matching items — a linear pass instead of
+        // a 100k-element sort on every filter keystroke.
+        let rank = sorted_rank(entries, Arc::as_ptr(&tab.listing.entries) as usize, spec, ff);
+        items.par_sort_unstable_by_key(|it| rank[it.idx]);
+    } else if items.len() > PAR_THRESHOLD {
         items.par_sort_unstable_by(cmp);
     } else {
         items.sort_unstable_by(cmp);
@@ -306,6 +324,30 @@ pub fn format_size(bytes: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
+
+/// Position of every entry in the full sorted order of a listing, cached for the most
+/// recent few (listing, sort spec) combinations.
+fn sorted_rank(entries: &[Entry], listing_id: usize, spec: SortSpec, folders_first: bool) -> Arc<Vec<u32>> {
+    type Key = (usize, usize, SortKey, bool, bool);
+    static CACHE: std::sync::Mutex<Vec<(Key, Arc<Vec<u32>>)>> = std::sync::Mutex::new(Vec::new());
+    let key: Key = (listing_id, entries.len(), spec.key, spec.ascending, folders_first);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+        return hit;
+    }
+    let mut all: Vec<Item> = (0..entries.len()).map(|idx| Item { idx, group: 0, score: 0, size: None }).collect();
+    all.par_sort_unstable_by(|a, b| compare(entries, a, b, spec, folders_first, false));
+    let mut rank = vec![0u32; entries.len()];
+    for (pos, it) in all.iter().enumerate() {
+        rank[it.idx] = pos as u32;
+    }
+    let rank = Arc::new(rank);
+    if let Ok(mut c) = CACHE.lock() {
+        c.retain(|(k, _)| *k != key);
+        c.insert(0, (key, rank.clone()));
+        c.truncate(6);
+    }
+    rank
+}
 
 #[derive(Clone, Copy)]
 struct Item {
