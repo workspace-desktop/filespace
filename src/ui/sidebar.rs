@@ -24,6 +24,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
     }
     let current = ws.tab().location.clone();
     let ctx = ui.ctx().clone();
+    sh.assets.icons.set_palette(sh.theme.text, sh.theme.accent);
 
     // gather every path we display so a single background probe covers them
     let mut probe_list: Vec<PathBuf> = sh.places.iter().map(|(_, p)| p.clone()).collect();
@@ -50,6 +51,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                     let info = probes.get(path).copied();
                     let spec = RowSpec {
                         icon: place_icon(label, path),
+                        sys: place_sys_icon(label, path),
                         icon_color: sh.theme.text_dim,
                         label: label.clone(),
                         active: *path == current,
@@ -63,6 +65,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                 if probes.get(&trash).is_some_and(|i| i.exists) {
                     let spec = RowSpec {
                         icon: ph::TRASH,
+                        sys: &["user-trash-symbolic"],
                         icon_color: sh.theme.text_dim,
                         label: "Trash".into(),
                         active: current == trash,
@@ -96,6 +99,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                     let label = b.label.clone().unwrap_or_else(|| display_name(&b.path));
                     let spec = RowSpec {
                         icon: if offline { ph::WARNING } else { ph::BOOKMARK_SIMPLE },
+                        sys: if offline { &[] } else { bookmark_sys_icon(sh.places, &b.path) },
                         icon_color: if offline { sh.theme.warning } else { sh.theme.accent },
                         label,
                         active: b.path == current,
@@ -138,6 +142,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                         let missing = info.is_some_and(|i| !i.exists);
                         let spec = RowSpec {
                             icon: ph::CLOCK_COUNTER_CLOCKWISE,
+                            sys: &["document-open-recent-symbolic"],
                             icon_color: sh.theme.text_dim,
                             label: display_name(p),
                             active: *p == current,
@@ -199,6 +204,8 @@ fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: imp
 
 struct RowSpec {
     icon: &'static str,
+    /// Theme icon names (symbolic, tinted like the label); empty = Phosphor glyph only.
+    sys: &'static [&'static str],
     icon_color: Color32,
     label: String,
     active: bool,
@@ -207,7 +214,7 @@ struct RowSpec {
     link: bool,
 }
 
-fn row(ui: &mut egui::Ui, sh: &Shared, spec: &RowSpec, id: Id) -> egui::Response {
+fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Response {
     let t = sh.theme;
     let h = t.row_height;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -219,7 +226,15 @@ fn row(ui: &mut egui::Ui, sh: &Shared, spec: &RowSpec, id: Id) -> egui::Response
     let fs = sh.cfg.ui_font_size;
     let icon_x = rect.left() + 14.0;
     let icon_center = pos2(icon_x + fs * 0.55, rect.center().y);
-    ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, spec.icon, FontId::proportional(fs + 2.0), icon_color);
+    let sys = if spec.sys.is_empty() { None } else { sh.assets.icons.named_icon(spec.sys, sidebar_icon_px(fs)) };
+    match sys {
+        Some(ic) => {
+            crate::ui::icons::paint_sys_icon(ui.painter(), &ic, icon_center, sidebar_icon_px(fs), fg);
+        }
+        None => {
+            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, spec.icon, FontId::proportional(fs + 2.0), icon_color);
+        }
+    }
     if spec.link {
         link_overlay(ui.painter(), icon_center, fs, t, spec.active);
     }
@@ -403,7 +418,23 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let icon_x = rect.left() + 14.0;
     let first_y = rect.top() + line_h / 2.0 + 1.0;
     let icon = if m.removable { ph::USB } else if m.mount_point == Path::new("/") { ph::HARD_DRIVES } else { ph::HARD_DRIVE };
-    ui.painter().text(pos2(icon_x + fs * 0.55, first_y), egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs + 2.0), if active { fg } else { t.text_dim });
+    let sys: &[&str] = if m.removable {
+        &["drive-removable-media-symbolic"]
+    } else if crate::ui::sysicons::is_network_fs(&m.fs_type) {
+        &["folder-remote-symbolic"]
+    } else {
+        &["drive-harddisk-symbolic"]
+    };
+    let icon_center = pos2(icon_x + fs * 0.55, first_y);
+    match sh.assets.icons.named_icon(sys, sidebar_icon_px(fs)) {
+        Some(ic) => {
+            crate::ui::icons::paint_sys_icon(ui.painter(), &ic, icon_center, sidebar_icon_px(fs), fg);
+        }
+        None => {
+            let c = if active { fg } else { t.text_dim };
+            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs + 2.0), c);
+        }
+    }
     let text_x = icon_x + fs * 1.1 + 8.0;
 
     // eject button on the right for removable media
@@ -519,6 +550,36 @@ fn place_icon(label: &str, path: &Path) -> &'static str {
         ph::HARD_DRIVES
     } else {
         ph::FOLDER
+    }
+}
+
+/// Theme icon size for sidebar rows (symbolic icons are drawn on a 16 px grid).
+fn sidebar_icon_px(fs: f32) -> f32 {
+    (fs + 2.0).round().max(16.0)
+}
+
+/// Nautilus-style symbolic icon names for a place row.
+fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
+    match place_icon(label, path) {
+        g if g == ph::HOUSE => &["user-home-symbolic"],
+        g if g == ph::DESKTOP => &["user-desktop-symbolic"],
+        g if g == ph::FILE_TEXT => &["folder-documents-symbolic", "folder-symbolic"],
+        g if g == ph::DOWNLOAD_SIMPLE => &["folder-download-symbolic", "folder-symbolic"],
+        g if g == ph::MUSIC_NOTES => &["folder-music-symbolic", "folder-symbolic"],
+        g if g == ph::IMAGE => &["folder-pictures-symbolic", "folder-symbolic"],
+        g if g == ph::FILM_STRIP => &["folder-videos-symbolic", "folder-symbolic"],
+        g if g == ph::FILE_DASHED => &["folder-templates-symbolic", "folder-symbolic"],
+        g if g == ph::USERS => &["folder-publicshare-symbolic", "folder-symbolic"],
+        g if g == ph::HARD_DRIVES => &["drive-harddisk-symbolic"],
+        _ => &["folder-symbolic"],
+    }
+}
+
+/// Bookmarks of XDG places keep the place icon; other bookmarks show a folder.
+fn bookmark_sys_icon(places: &[(String, PathBuf)], path: &Path) -> &'static [&'static str] {
+    match places.iter().find(|(_, p)| p == path) {
+        Some((label, p)) => place_sys_icon(label, p),
+        None => &["folder-symbolic"],
     }
 }
 

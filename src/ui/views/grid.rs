@@ -91,7 +91,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 }
             }
             if !drew {
-                icons::paint_icon(&ip, icon_rect, e, theme, (zoom * 0.92).round());
+                icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
             }
 
             let name_rect = Rect::from_min_size(egui::pos2(rect.left() + 4.0, icon_rect.bottom() + 6.0), vec2(rect.width() - 8.0, 2.0 * line_h));

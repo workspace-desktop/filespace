@@ -1,7 +1,7 @@
 //! File-type icons using Phosphor glyphs and per-category colors.
 
 use crate::model::{Entry, EntryKind};
-use crate::ui::Theme;
+use crate::ui::{Shared, Theme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use egui_phosphor::regular as ph;
 
@@ -214,9 +214,69 @@ pub fn special_folder_badge(entry: &Entry) -> Option<&'static str> {
     })
 }
 
+/// Paint `entry`'s icon from the desktop icon theme (Adwaita, Breeze, Papirus, …) fitted into a
+/// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
+/// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
+/// Symlinks get the theme's `emblem-symbolic-link` emblem (or the arrow overlay); network mount
+/// points get `folder-remote`. No file I/O: lookups and rasterization run in the background.
+pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
+    let theme = sh.theme;
+    let remote = entry.is_dir()
+        && !entry.is_symlink
+        && sh.mounts.iter().any(|m| m.mount_point == entry.path && crate::ui::sysicons::is_network_fs(&m.fs_type));
+    sh.assets.icons.set_palette(theme.text, theme.accent);
+    let icon = sh.assets.icons.entry_icon(entry, size, remote);
+    let drawn = match icon {
+        Some(ic) => paint_sys_icon(painter, &ic, rect.center(), size, theme.text),
+        None => {
+            paint_glyph(painter, rect, entry, theme, size);
+            Rect::from_center_size(rect.center(), vec2(size, size))
+        }
+    };
+    if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
+        paint_link_emblem(painter, drawn, size, sh);
+    }
+}
+
+/// Draw a theme icon fitted into a `size` square centered at `center`; symbolic icons are tinted
+/// with `tint`. Returns the painted rect.
+pub fn paint_sys_icon(painter: &Painter, icon: &crate::ui::sysicons::SysIcon, center: Pos2, size: f32, tint: Color32) -> Rect {
+    use egui::emath::GuiRounding;
+    let [w, h] = icon.tex.size();
+    let s = size / (w.max(h).max(1) as f32);
+    let ppp = painter.pixels_per_point();
+    let r = Rect::from_center_size(center, vec2(w as f32 * s, h as f32 * s));
+    let r = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size());
+    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+    painter.image(icon.tex.id(), r, uv, if icon.symbolic { tint } else { Color32::WHITE });
+    r
+}
+
+/// Link emblem at the bottom-right of an icon drawn in `icon_rect`.
+fn paint_link_emblem(painter: &Painter, icon_rect: Rect, size: f32, sh: &mut Shared) {
+    let es = (size * 0.45).clamp(10.0, 32.0).round();
+    match sh.assets.icons.named_icon(&["emblem-symbolic-link"], es) {
+        Some(ic) => {
+            let c = icon_rect.right_bottom() - vec2(es * 0.4, es * 0.4);
+            paint_sys_icon(painter, &ic, c, es, sh.theme.text);
+        }
+        None => paint_link_overlay(painter, icon_rect.left_bottom(), size, sh.theme),
+    }
+}
+
 /// Paint an entry icon centered in `rect` with glyph height `size`: fill-variant folders
 /// (with a badge for XDG folders), category glyphs for files, and a link arrow overlay for symlinks.
+#[allow(dead_code)]
 pub fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size: f32) {
+    paint_glyph(painter, rect, entry, theme, size);
+    if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
+        let c = rect.center();
+        paint_link_overlay(painter, Pos2::new(c.x - size * 0.5, c.y + size * 0.5), size, theme);
+    }
+}
+
+/// Phosphor glyph for an entry (no link overlay).
+fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size: f32) {
     let (glyph, color) = icon_for(entry, theme);
     let c = rect.center();
     if entry.is_dir() {
@@ -227,9 +287,6 @@ pub fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, s
         }
     } else {
         painter.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(size), color);
-    }
-    if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
-        paint_link_overlay(painter, Pos2::new(c.x - size * 0.5, c.y + size * 0.5), size, theme);
     }
 }
 

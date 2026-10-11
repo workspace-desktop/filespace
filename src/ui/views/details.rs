@@ -250,7 +250,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if cut {
                     icon_painter.multiply_opacity(0.45);
                 }
-                icons::paint_icon(&icon_painter, icon_rect, e, theme, 16.0);
+                icons::paint_entry_icon(&icon_painter, icon_rect, e, sh, 16.0);
 
                 let renaming = tab.rename.as_ref().is_some_and(|r| r.path == e.path);
                 if renaming {
