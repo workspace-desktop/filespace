@@ -827,6 +827,11 @@ impl CockpitApp {
                     self.actions.push(Action::AddBookmark(target));
                 }
             }
+            ClearRecents => {
+                self.user.recents.clear();
+                self.user_dirty = true;
+                self.toast("Recent locations cleared");
+            }
             Options => self.popup = Some(Popup::Options(ui::options::OptionsState::new(&self.cfg))),
             ToggleTheme => {
                 let dark = self.theme.dark;
@@ -954,6 +959,12 @@ impl CockpitApp {
                 if let Some(ws) = self.user.layouts.get(&name).and_then(Workspace::from_layout) {
                     self.ws = ws;
                     self.reload_all();
+                }
+            }
+            Action::DeleteLayout(name) => {
+                if self.user.layouts.remove(&name).is_some() {
+                    self.user_dirty = true;
+                    self.toast(format!("Deleted layout \"{name}\""));
                 }
             }
             Action::SaveLayout(name) => {
@@ -1369,9 +1380,13 @@ impl CockpitApp {
             // popups
             let mut close = false;
             let mut new_cfg = None;
+            let mut new_favs: Option<Vec<CommandId>> = None;
             match &mut self.popup {
                 Some(Popup::GoTo(s)) => close = !ui::goto::show(&ctx, s, &mut sh, ws),
-                Some(Popup::Palette(s)) => close = !ui::palette::show(&ctx, s, &mut sh, ws),
+                Some(Popup::Palette(s)) => {
+                    close = !ui::palette::show(&ctx, s, &mut sh, ws);
+                    new_favs = s.favorites_changed.clone();
+                }
                 Some(Popup::Options(s)) => {
                     let (keep, c) = ui::options::show(&ctx, s, &mut sh);
                     close = !keep;
@@ -1383,6 +1398,10 @@ impl CockpitApp {
             }
             if close {
                 self.popup = None;
+            }
+            if let Some(f) = new_favs.filter(|f| *f != self.cfg.favorite_commands) {
+                self.cfg.favorite_commands = f;
+                self.cfg_dirty = true;
             }
             if let Some(c) = new_cfg {
                 let hidden_changed = c.show_hidden != self.cfg.show_hidden;

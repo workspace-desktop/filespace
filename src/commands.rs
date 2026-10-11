@@ -119,6 +119,7 @@ commands! {
     OpenTerminal => ("Tools", "Open Terminal Here", "Open a terminal in the current folder", ["Ctrl+Alt+T", "F4"]),
     OpenWith => ("Tools", "Open With…", "Choose an application to open the item", []),
     OpenInSystemFileManager => ("Tools", "Open In System File Manager", "Show the folder in the desktop's default file manager", []),
+    ClearRecents => ("Tools", "Clear Recent Locations", "Forget the list of recently visited folders", []),
     AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
     Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
     ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
@@ -155,6 +156,7 @@ pub enum Action {
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     LoadLayout(String),
+    DeleteLayout(String),
     SaveLayout(String),
     /// Ask for confirmation, then run the inner action.
     Confirm { title: String, message: String, then: Box<Action> },

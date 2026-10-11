@@ -922,6 +922,7 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
     let first = std::mem::replace(&mut s.just_opened, false);
     let scroll = std::mem::replace(&mut s.scroll, false);
     let mut save_new = false;
+    let mut delete: Option<String> = None;
     let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
         let FuzzySession { filter, .. } = &mut *s;
         let r =
@@ -974,9 +975,18 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
             if ui.button(format!("{} Save current layout…", ph::PLUS)).clicked() {
                 save_new = true;
             }
+            if let Some(name) = rows.get(*selected).map(|r| r.0.clone()) {
+                if ui.button(format!("{} Delete \"{name}\"", ph::TRASH)).clicked() {
+                    delete = Some(name);
+                }
+            }
         });
         palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "load"), ("Escape", "dismiss")]);
     });
+    if let Some(name) = delete {
+        sh.act(Action::DeleteLayout(name));
+        *selected = 0;
+    }
     if save_new {
         *sh.open_popup = Some(Popup::Dialog(Dialog::Prompt {
             title: "Save Layout".into(),

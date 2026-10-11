@@ -408,9 +408,9 @@ fn terminal_field(c: &mut Config) -> &mut String {
     &mut c.terminal
 }
 
-/// Built-in color scheme names.
+/// Built-in and user color scheme names.
 pub fn scheme_names() -> Vec<String> {
-    Theme::builtin().into_iter().map(|t| t.name).collect()
+    crate::ui::theme::scheme_names()
 }
 
 fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
