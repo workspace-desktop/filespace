@@ -1,12 +1,460 @@
 //! Renders the split tree: draggable dividers that change `ratio` (no reload), panel focus on
 //! click, inactive-panel dimming, and tab drop zones (center = move into panel, edges = split).
 
-use crate::ui::Shared;
-use crate::workspace::Workspace;
+use crate::commands::Action;
+use crate::ui::{Shared, TabDrag};
+use crate::workspace::{Axis, Panel, PanelId, SplitNode, Workspace};
+use egui::{CursorIcon, Id, Pos2, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2};
+
+/// Gap between two panels (the divider's visible footprint).
+pub const DIVIDER: f32 = 5.0;
+/// Extra grab margin on each side of the divider.
+const GRAB_MARGIN: f32 = 2.0;
+/// Minimum panel extent along the split axis.
+pub const MIN_PANEL: f32 = 160.0;
+/// Height of the panel's tab strip; tab drops over it are handled by panel.rs.
+const TAB_STRIP_H: f32 = 30.0;
+/// Fraction of the panel used by each edge drop zone.
+const EDGE_FRAC: f32 = 0.25;
 
 pub fn show(ui: &mut egui::Ui, ws: &mut Workspace, sh: &mut Shared) {
-    let focused = ws.focused;
-    if let Some(p) = ws.panel_mut(focused) {
-        crate::ui::panel::show(ui, p, sh, true);
+    let rect = ui.available_rect_before_wrap();
+    let multi = ws.panels.len() > 1;
+    let Workspace { root, panels, focused, .. } = ws;
+    let mut ctx = Ctx { panels, focused: *focused, multi, drop: None };
+    show_node(ui, root, rect, &mut ctx, sh);
+    if let Some(drop) = ctx.drop {
+        sh.act(drop);
+    }
+    ui.advance_cursor_after_rect(rect);
+}
+
+struct Ctx<'a> {
+    panels: &'a mut Vec<Panel>,
+    focused: PanelId,
+    multi: bool,
+    drop: Option<Action>,
+}
+
+fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
+    match node {
+        SplitNode::Leaf(id) => show_leaf(ui, *id, rect, cx, sh),
+        SplitNode::Split { axis, ratio, a, b } => {
+            let axis = *axis;
+            let total = extent(rect, axis);
+            *ratio = clamp_ratio(*ratio, total, DIVIDER, MIN_PANEL);
+            let (ra, div, rb) = split_rects(rect, axis, *ratio, DIVIDER);
+            show_node(ui, a, ra, cx, sh);
+            show_node(ui, b, rb, cx, sh);
+
+            // divider (after children so it wins hit-testing over panel content at the seam)
+            let id = Id::new("cockpit-divider").with(first_leaf(a).0).with(first_leaf(b).0);
+            let grab = match axis {
+                Axis::Horizontal => div.expand2(egui::vec2(GRAB_MARGIN, 0.0)),
+                Axis::Vertical => div.expand2(egui::vec2(0.0, GRAB_MARGIN)),
+            };
+            let resp = ui.interact(grab, id, Sense::drag());
+            let cursor = match axis {
+                Axis::Horizontal => CursorIcon::ResizeHorizontal,
+                Axis::Vertical => CursorIcon::ResizeVertical,
+            };
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+                *ratio = ratio_from_pointer(rect, axis, p, DIVIDER, MIN_PANEL);
+            }
+            if resp.double_clicked() {
+                *ratio = 0.5;
+            }
+            let t = sh.theme;
+            let painter = ui.painter();
+            painter.rect_filled(div, 0.0, t.surface);
+            let line_color = if resp.dragged() || resp.hovered() { t.accent } else { t.separator };
+            let w = if resp.dragged() || resp.hovered() { 2.0 } else { 1.0 };
+            let (p0, p1) = match axis {
+                Axis::Horizontal => (pos2(div.center().x, div.top()), pos2(div.center().x, div.bottom())),
+                Axis::Vertical => (pos2(div.left(), div.center().y), pos2(div.right(), div.center().y)),
+            };
+            painter.line_segment([p0, p1], Stroke::new(w, line_color));
+        }
+    }
+}
+
+fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
+    let Some(idx) = cx.panels.iter().position(|p| p.id == id) else {
+        ui.painter().rect_filled(rect, 0.0, sh.theme.bg);
+        return;
+    };
+    let is_focused = id == cx.focused;
+    let layer = ui.layer_id();
+
+    // focus on press anywhere inside the panel (before content, so this frame's keys already
+    // target the right panel next frame)
+    let pressed_inside = ui.input(|i| {
+        i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| rect.contains(p))
+    });
+    if pressed_inside && !is_focused {
+        let on_our_layer = ui
+            .input(|i| i.pointer.press_origin())
+            .and_then(|p| ui.ctx().layer_id_at(p))
+            .is_none_or(|l| l == layer);
+        if on_our_layer {
+            sh.act(Action::FocusPanel(id));
+        }
+    }
+
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(("cockpit-panel", id.0))
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(rect.intersect(ui.clip_rect()));
+    if cx.multi && !is_focused {
+        child.multiply_opacity(sh.cfg.inactive_panel_opacity.clamp(0.2, 1.0));
+    }
+    let panel = &mut cx.panels[idx];
+    let tab_count = panel.tabs.len();
+    crate::ui::panel::show(&mut child, panel, sh, is_focused);
+
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if cx.multi && is_focused {
+        // 1 px accent line along the top + faint outline marks the active panel
+        painter.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, sh.theme.accent));
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0, sh.theme.accent.gamma_multiply(0.35)), StrokeKind::Inside);
+    }
+
+    tab_drop_zones(ui, id, rect, tab_count, cx, sh);
+}
+
+fn tab_drop_zones(ui: &mut egui::Ui, target: PanelId, rect: Rect, tab_count: usize, cx: &mut Ctx, sh: &mut Shared) {
+    let ctx = ui.ctx().clone();
+    let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else { return };
+    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    let zone_rect = Rect::from_min_max(pos2(rect.left(), rect.top() + TAB_STRIP_H), rect.max);
+    if !zone_rect.contains(pos) || zone_rect.height() < 40.0 {
+        return;
+    }
+    // a panel's only tab cannot be split off or moved onto itself
+    let source_single = cx.panels.iter().find(|p| p.id == drag.panel).is_some_and(|p| p.tabs.len() <= 1);
+    if drag.panel == target && source_single {
+        return;
+    }
+    let zone = drop_zone(zone_rect, pos, EDGE_FRAC);
+    if zone == DropZone::Center && drag.panel == target {
+        return; // moving into its own panel is a no-op; the tab strip handles reordering
+    }
+    let preview = zone_preview(zone_rect, zone);
+    let t = sh.theme;
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("cockpit-tab-drop")));
+    painter.rect_filled(preview, t.corner_radius, t.accent.gamma_multiply(0.22));
+    painter.rect_stroke(preview.shrink(1.0), t.corner_radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    let label = match zone {
+        DropZone::Center => "Move tab here",
+        DropZone::Left => "Split left",
+        DropZone::Right => "Split right",
+        DropZone::Top => "Split top",
+        DropZone::Bottom => "Split bottom",
+    };
+    painter.text(
+        preview.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(sh.cfg.ui_font_size),
+        t.text.gamma_multiply(0.9),
+    );
+
+    let released = ctx.input(|i| i.pointer.any_released());
+    if let Some(drag) = released.then(|| egui::DragAndDrop::take_payload::<TabDrag>(&ctx)).flatten() {
+        let (from, index) = (drag.panel, drag.index);
+        cx.drop = Some(match zone {
+            DropZone::Center => Action::MoveTab { from, index, to: target, to_index: tab_count },
+            DropZone::Left => Action::SplitWithTab { from, index, target, axis: Axis::Horizontal, new_first: true },
+            DropZone::Right => Action::SplitWithTab { from, index, target, axis: Axis::Horizontal, new_first: false },
+            DropZone::Top => Action::SplitWithTab { from, index, target, axis: Axis::Vertical, new_first: true },
+            DropZone::Bottom => Action::SplitWithTab { from, index, target, axis: Axis::Vertical, new_first: false },
+        });
+    }
+}
+
+fn first_leaf(n: &SplitNode) -> PanelId {
+    match n {
+        SplitNode::Leaf(p) => *p,
+        SplitNode::Split { a, .. } => first_leaf(a),
+    }
+}
+
+fn extent(r: Rect, axis: Axis) -> f32 {
+    match axis {
+        Axis::Horizontal => r.width(),
+        Axis::Vertical => r.height(),
+    }
+}
+
+// ---------------------------------------------------------------------- pure helpers
+
+/// Clamp a split ratio so both sides keep at least `min` points of `total` (minus the divider).
+/// When the space is too small for both minimums, the split is centered.
+pub fn clamp_ratio(ratio: f32, total: f32, divider: f32, min: f32) -> f32 {
+    let avail = (total - divider).max(0.0);
+    if avail <= 0.0 {
+        return 0.5;
+    }
+    if avail < 2.0 * min {
+        return 0.5;
+    }
+    let lo = min / avail;
+    let hi = 1.0 - lo;
+    if ratio.is_finite() { ratio.clamp(lo, hi) } else { 0.5 }
+}
+
+/// Split `rect` into (first, divider, second) along `axis`.
+pub fn split_rects(rect: Rect, axis: Axis, ratio: f32, divider: f32) -> (Rect, Rect, Rect) {
+    let avail = (extent(rect, axis) - divider).max(0.0);
+    let first = (avail * ratio).round();
+    match axis {
+        Axis::Horizontal => {
+            let x1 = rect.left() + first;
+            let x2 = x1 + divider;
+            (
+                Rect::from_min_max(rect.min, pos2(x1, rect.bottom())),
+                Rect::from_min_max(pos2(x1, rect.top()), pos2(x2, rect.bottom())),
+                Rect::from_min_max(pos2(x2, rect.top()), rect.max),
+            )
+        }
+        Axis::Vertical => {
+            let y1 = rect.top() + first;
+            let y2 = y1 + divider;
+            (
+                Rect::from_min_max(rect.min, pos2(rect.right(), y1)),
+                Rect::from_min_max(pos2(rect.left(), y1), pos2(rect.right(), y2)),
+                Rect::from_min_max(pos2(rect.left(), y2), rect.max),
+            )
+        }
+    }
+}
+
+/// Ratio that puts the divider's center under the pointer, clamped to the minimum sizes.
+pub fn ratio_from_pointer(rect: Rect, axis: Axis, p: Pos2, divider: f32, min: f32) -> f32 {
+    let avail = (extent(rect, axis) - divider).max(1.0);
+    let offset = match axis {
+        Axis::Horizontal => p.x - rect.left(),
+        Axis::Vertical => p.y - rect.top(),
+    } - divider / 2.0;
+    clamp_ratio(offset / avail, extent(rect, axis), divider, min)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropZone {
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Which drop zone of `r` contains `p`: the nearest edge band (width `frac` of the extent), else center.
+pub fn drop_zone(r: Rect, p: Pos2, frac: f32) -> DropZone {
+    let fx = (p.x - r.left()) / r.width().max(1.0);
+    let fy = (p.y - r.top()) / r.height().max(1.0);
+    let candidates = [
+        (fx, DropZone::Left),
+        (1.0 - fx, DropZone::Right),
+        (fy, DropZone::Top),
+        (1.0 - fy, DropZone::Bottom),
+    ];
+    let (d, z) = candidates.into_iter().fold((f32::INFINITY, DropZone::Center), |acc, c| if c.0 < acc.0 { c } else { acc });
+    if d < frac { z } else { DropZone::Center }
+}
+
+/// Rectangle highlighted for a zone: the half that the new panel would occupy, or the whole panel.
+pub fn zone_preview(r: Rect, z: DropZone) -> Rect {
+    let r = r.shrink(3.0);
+    match z {
+        DropZone::Center => r,
+        DropZone::Left => Rect::from_min_max(r.min, pos2(r.center().x, r.bottom())),
+        DropZone::Right => Rect::from_min_max(pos2(r.center().x, r.top()), r.max),
+        DropZone::Top => Rect::from_min_max(r.min, pos2(r.right(), r.center().y)),
+        DropZone::Bottom => Rect::from_min_max(pos2(r.left(), r.center().y), r.max),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ratio_clamped_to_min_sizes() {
+        // 1000 px wide, 5 px divider: each side >= 160
+        let lo = clamp_ratio(0.0, 1005.0, 5.0, 160.0);
+        let hi = clamp_ratio(1.0, 1005.0, 5.0, 160.0);
+        assert!((lo - 0.16).abs() < 1e-4);
+        assert!((hi - 0.84).abs() < 1e-4);
+        assert_eq!(clamp_ratio(0.4, 1005.0, 5.0, 160.0), 0.4);
+        // too small for both minimums -> centered
+        assert_eq!(clamp_ratio(0.1, 300.0, 5.0, 160.0), 0.5);
+        assert_eq!(clamp_ratio(f32::NAN, 1000.0, 5.0, 160.0), 0.5);
+    }
+
+    #[test]
+    fn split_rects_cover_area() {
+        let r = Rect::from_min_size(pos2(10.0, 20.0), egui::vec2(405.0, 300.0));
+        let (a, d, b) = split_rects(r, Axis::Horizontal, 0.5, 5.0);
+        assert_eq!(a.left(), 10.0);
+        assert_eq!(a.width(), 200.0);
+        assert_eq!(d.width(), 5.0);
+        assert_eq!(b.right(), r.right());
+        assert_eq!(b.width(), 200.0);
+        let (a, d, b) = split_rects(r, Axis::Vertical, 0.25, 4.0);
+        assert_eq!(a.height(), 74.0);
+        assert_eq!(d.top(), a.bottom());
+        assert_eq!(b.bottom(), r.bottom());
+    }
+
+    #[test]
+    fn pointer_ratio() {
+        let r = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(1005.0, 500.0));
+        let ratio = ratio_from_pointer(r, Axis::Horizontal, pos2(502.5, 10.0), 5.0, 160.0);
+        assert!((ratio - 0.5).abs() < 1e-4);
+        let ratio = ratio_from_pointer(r, Axis::Horizontal, pos2(5.0, 10.0), 5.0, 160.0);
+        assert!((ratio - 0.16).abs() < 1e-4);
+    }
+
+    /// Headless frames through the workspace view, sidebar, inspector and jobs overlay:
+    /// layout must not panic, the divider must be draggable, and the text preview must load.
+    #[test]
+    fn headless_smoke() {
+        use crate::config::{Config, UserData};
+        use crate::workspace::{Tab, Workspace};
+        use egui::{Event, PointerButton, RawInput};
+
+        let dir = std::env::temp_dir().join(format!("cockpit-wsview-smoke-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "one\r\ntwo\rthree\nfour\tfive\n").unwrap();
+
+        let ctx = egui::Context::default();
+        let cfg = Config { show_inspector: true, ..Config::default() };
+        let theme = crate::ui::theme::apply(&ctx, &cfg, true);
+        let user = UserData { bookmarks: vec![crate::config::Bookmark { path: "/nonexistent/x".into(), label: None }], ..Default::default() };
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let clipboard = crate::fs::clipboard::FileClipboard::default();
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 64);
+        let mut ops = crate::fs::ops::OpService::new(ctx.clone());
+        let mounts = vec![crate::model::Mount {
+            mount_point: "/".into(),
+            device: "/dev/sda1".into(),
+            fs_type: "ext4".into(),
+            label: "System".into(),
+            total: 1000,
+            free: 50,
+            removable: true,
+        }];
+        let places = vec![("Home".to_string(), dir.clone())];
+        let mut ws = Workspace::new(dir.clone(), Default::default());
+        let first = ws.focused;
+        ws.split(first, Tab::new(dir.clone(), Default::default()), Axis::Horizontal, false);
+        ws.tab_mut().cursor = Some(file.clone());
+        let mut insp = crate::ui::inspector::InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() };
+        let mut actions: Vec<Action> = Vec::new();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let mut frame = |events: Vec<Event>, t: f64, ws: &mut Workspace, insp: &mut crate::ui::inspector::InspectorState, actions: &mut Vec<Action>| {
+            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut popup = None;
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &user,
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &clipboard,
+                    templates: &[],
+                    mounts: &mounts,
+                    places: &places,
+                    assets: &mut assets,
+                    actions,
+                    open_popup: &mut popup,
+                    focused_panel: ws.focused,
+                };
+                egui::Panel::left("sidebar").default_size(200.0).show(ui, |ui| crate::ui::sidebar::show(ui, &mut sh, ws));
+                egui::Panel::right("inspector").default_size(340.0).show(ui, |ui| crate::ui::inspector::show(ui, insp, &mut sh, ws));
+                egui::CentralPanel::default().show(ui, |ui| show(ui, ws, &mut sh));
+                crate::ui::jobs::show(ui.ctx(), &mut ops, &theme);
+            });
+            out.textures_delta.clear();
+        };
+
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.016;
+            frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        }
+        let SplitNode::Split { ratio: r0, a, b, .. } = ws.root.clone() else { panic!("expected a split") };
+        assert!((r0 - 0.5).abs() < 1e-6);
+        // drag the divider 120 px to the right
+        let div_id = Id::new("cockpit-divider").with(first_leaf(&a).0).with(first_leaf(&b).0);
+        let div_rect = ctx.read_response(div_id).map(|r| r.rect).expect("divider response");
+        let start = div_rect.center();
+        let end = start + egui::vec2(120.0, 0.0);
+        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let steps = vec![
+            vec![Event::PointerMoved(start)],
+            vec![press(start, true)],
+            vec![Event::PointerMoved(start + egui::vec2(40.0, 0.0))],
+            vec![Event::PointerMoved(end)],
+            vec![press(end, false)],
+        ];
+        for ev in steps {
+            t += 0.05;
+            frame(ev, t, &mut ws, &mut insp, &mut actions);
+        }
+        let SplitNode::Split { ratio: r1, .. } = ws.root.clone() else { panic!() };
+        assert!(r1 > r0 + 0.05, "divider drag should grow the left panel ({r0} -> {r1})");
+
+        // let the inspector's background read finish
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            t += 0.02;
+            frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        }
+        assert!(insp.is_loaded(), "inspector text preview should have loaded");
+
+        // drag the left panel's only tab onto the right panel: center = move, right edge = split
+        let left = first_leaf(&a);
+        let right = first_leaf(&b);
+        let div_rect = ctx.read_response(div_id).map(|r| r.rect).unwrap();
+        for (pos, expect_split) in [(pos2(div_rect.right() + 120.0, 420.0), false), (pos2(div_rect.right() + 8.0, 420.0), true)] {
+            actions.clear();
+            t += 0.05;
+            frame(vec![Event::PointerMoved(pos), press(pos, true)], t, &mut ws, &mut insp, &mut actions);
+            egui::DragAndDrop::set_payload(&ctx, TabDrag { panel: left, index: 0 });
+            t += 0.05;
+            frame(vec![Event::PointerMoved(pos + egui::vec2(1.0, 0.0))], t, &mut ws, &mut insp, &mut actions);
+            t += 0.05;
+            frame(vec![press(pos, false)], t, &mut ws, &mut insp, &mut actions);
+            let got = actions.iter().find(|a| matches!(a, Action::MoveTab { .. } | Action::SplitWithTab { .. }));
+            match (got, expect_split) {
+                (Some(Action::MoveTab { from, to, .. }), false) => assert!(*from == left && *to == right),
+                (Some(Action::SplitWithTab { target, axis: Axis::Horizontal, new_first: true, .. }), true) => {
+                    assert_eq!(*target, right)
+                }
+                other => panic!("unexpected drop result {:?}", other.0),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zones() {
+        let r = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(400.0, 400.0));
+        assert_eq!(drop_zone(r, pos2(200.0, 200.0), 0.25), DropZone::Center);
+        assert_eq!(drop_zone(r, pos2(10.0, 200.0), 0.25), DropZone::Left);
+        assert_eq!(drop_zone(r, pos2(390.0, 200.0), 0.25), DropZone::Right);
+        assert_eq!(drop_zone(r, pos2(200.0, 20.0), 0.25), DropZone::Top);
+        assert_eq!(drop_zone(r, pos2(200.0, 395.0), 0.25), DropZone::Bottom);
+        // corner: nearest edge wins
+        assert_eq!(drop_zone(r, pos2(5.0, 50.0), 0.25), DropZone::Left);
     }
 }
