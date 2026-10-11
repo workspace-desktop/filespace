@@ -180,7 +180,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, str
         sh.run(CommandId::NewTab);
     }
     let active = panel.active;
-    er.context_menu(|ui| context_menu::tab_menu(ui, sh, pid, active, n));
+    er.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, active, n, panel.tabs.get(active)));
 
     // + button
     let plus = Rect::from_center_size(egui::pos2(strip.left() + 4.0 + tabs_w + 4.0 + plus_w / 2.0, strip.center().y + 2.0), vec2(24.0, 22.0));
@@ -270,7 +270,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, str
                 }
                 resp.dnd_set_drag_payload(TabDrag { panel: pid, index: i });
                 let resp = if sh.cfg.show_tooltips && !resp.dragged() { resp.on_hover_text(t.location.display().to_string()) } else { resp };
-                resp.context_menu(|ui| context_menu::tab_menu(ui, sh, pid, i, n));
+                resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
             }
         });
 
@@ -851,7 +851,11 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     if !tab.selection.is_empty() {
         let bytes = selection_bytes(ui, tab, sh);
         let n = tab.selection.len();
-        let text = if bytes > 0 { format!("{n} selected · {}", crate::query::format_size(bytes)) } else { format!("{n} selected") };
+        let mut text = if bytes > 0 { format!("{n} selected · {}", crate::query::format_size(bytes)) } else { format!("{n} selected") };
+        let hidden = tab.hidden_selection_count();
+        if hidden > 0 {
+            text.push_str(&format!(" ({hidden} hidden by filter)"));
+        }
         right_label(ui, &mut rx, left_end, cy, text, theme.text, font.clone());
     }
 

@@ -279,10 +279,6 @@ fn template_nodes(ui: &mut Ui, sh: &mut Shared, nodes: &[TemplateNode], dir: &Pa
     }
 }
 
-pub fn tab_menu(ui: &mut egui::Ui, sh: &mut Shared, panel: PanelId, index: usize, tab_count: usize) {
-    tab_menu_for(ui, sh, panel, index, tab_count, None);
-}
-
 /// Tab menu with access to the clicked tab (lock state, location for Copy Path / New Window).
 /// Every entry first activates the clicked tab, then runs its command.
 pub fn tab_menu_for(ui: &mut egui::Ui, sh: &mut Shared, panel: PanelId, index: usize, tab_count: usize, tab: Option<&Tab>) {

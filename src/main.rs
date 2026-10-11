@@ -31,20 +31,11 @@ fn main() -> eframe::Result {
         "Cockpit",
         options,
         Box::new(move |cc| {
-            let mut fonts = egui::FontDefinitions::default();
-            egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-            add_fill_variant(&mut fonts);
-            cc.egui_ctx.set_fonts(fonts);
+            ui::install_fonts(&cc.egui_ctx);
             egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(app::CockpitApp::new(cc, start)))
         }),
     )
-}
-
-/// Register the Phosphor "fill" variant as the named family `phosphor-fill`
-/// (select with `RichText::family(ui::icons::fill_family())`).
-fn add_fill_variant(fonts: &mut egui::FontDefinitions) {
-    egui_phosphor::add_font_bytes_as_family(fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
 }
 
 /// Accept plain paths and `file://` URIs (desktop launchers pass `%U`).

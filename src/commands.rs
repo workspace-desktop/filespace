@@ -123,6 +123,7 @@ commands! {
     AddBookmark => ("Tools", "Bookmark Folder", "Add the current folder (or selected folder) to Quick Access", ["Ctrl+Shift+B"]),
     Options => ("Tools", "Options", "Open searchable options", ["Ctrl+Comma"]),
     ToggleTheme => ("Tools", "Toggle Light/Dark", "Switch between light and dark color schemes", []),
+    About => ("Tools", "About Cockpit", "Version, tips and the most useful shortcuts", []),
     Quit => ("Tools", "Quit", "Quit Cockpit", ["Ctrl+Q"]),
 }
 

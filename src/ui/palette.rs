@@ -657,6 +657,7 @@ mod smoke {
     impl Env {
         fn new(dir: &std::path::Path) -> Env {
             let ctx = egui::Context::default();
+            crate::ui::install_fonts(&ctx);
             Env {
                 dirs: DirService::new(ctx.clone()),
                 assets: AssetCache::new(ctx.clone(), 16),
@@ -913,7 +914,7 @@ mod smoke {
             tab.cursor = Some(d.join("Alpha"));
             crate::ui::context_menu::item_menu(ui, &mut sh, &tab);
             crate::ui::context_menu::background_menu(ui, &mut sh, &tab);
-            crate::ui::context_menu::tab_menu(ui, &mut sh, ws.focused, 0, 1);
+            crate::ui::context_menu::tab_menu_for(ui, &mut sh, ws.focused, 0, 1, None);
             crate::ui::context_menu::tab_menu_for(ui, &mut sh, ws.focused, 0, 1, Some(&tab));
         })
         .drop_without_applying_deltas();

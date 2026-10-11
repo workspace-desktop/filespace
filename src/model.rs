@@ -31,6 +31,7 @@ pub struct Entry {
     pub uid: u32,
     pub gid: u32,
     /// (st_dev, st_ino) — stable identity on Linux while the file exists.
+    #[allow(dead_code)]
     pub dev_ino: (u64, u64),
     /// Name starts with '.'.
     pub hidden: bool,

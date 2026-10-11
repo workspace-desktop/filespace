@@ -834,6 +834,17 @@ impl CockpitApp {
                 self.user_dirty = true;
                 self.toast("Recent locations cleared");
             }
+            About => {
+                self.popup = Some(Popup::Dialog(Dialog::Message {
+                    title: format!("Cockpit {}", env!("CARGO_PKG_VERSION")),
+                    message: "A fast, keyboard- and mouse-friendly file manager for Linux.\n\n\
+                              Ctrl+L  GoTo a path · Ctrl+Shift+P  command palette · Ctrl+E  expand (search all subfolders)\n\
+                              Space  Inspector · F2  rename (batch rename for several) · Ctrl+S / Ctrl+Shift+S  split\n\
+                              Just start typing to filter the current folder.\n\n\
+                              Templates: files in ~/Templates appear under New Document."
+                        .into(),
+                }))
+            }
             Options => self.popup = Some(Popup::Options(ui::options::OptionsState::new(&self.cfg))),
             ToggleTheme => {
                 let dark = self.theme.dark;
@@ -1076,7 +1087,11 @@ impl CockpitApp {
                         self.load_tab(id);
                     }
                 }
-                DirEvent::Stats { dir, .. } => {
+                DirEvent::Stats { dir, stats } => {
+                    // re-sort only on final totals so rows don't jitter while counting
+                    if !stats.done {
+                        continue;
+                    }
                     for t in self.ws.all_tabs_mut() {
                         if (t.prefs.sort.key == SortKey::Size || t.prefs.group == GroupBy::Size)
                             && dir.parent() == Some(t.location.as_path())

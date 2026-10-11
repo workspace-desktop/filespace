@@ -256,13 +256,6 @@ pub enum SplitNode {
 }
 
 impl SplitNode {
-    pub fn contains(&self, id: PanelId) -> bool {
-        match self {
-            SplitNode::Leaf(p) => *p == id,
-            SplitNode::Split { a, b, .. } => a.contains(id) || b.contains(id),
-        }
-    }
-
     pub fn leaves(&self, out: &mut Vec<PanelId>) {
         match self {
             SplitNode::Leaf(p) => out.push(*p),

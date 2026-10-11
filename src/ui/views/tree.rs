@@ -3,51 +3,11 @@
 //! through `DirService::load_children`.
 
 use super::*;
-use crate::config::Config;
-use crate::model::DirStats;
 use crate::ui::icons;
 use std::hash::{Hash, Hasher};
 
 const INDENT: f32 = 16.0;
 
-/// Fallback for `crate::query::tree_rows`: top level = the tab's visible items (already
-/// filtered/sorted), children from `tab.tree_children` for folders in `tab.tree_expanded`.
-// TODO(integrator): switch to query::tree_rows
-pub fn tree_rows(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<DirStats>) -> Vec<(usize, Entry)> {
-    let _ = stats;
-    let mut out = Vec::with_capacity(tab.visible.order.len());
-    for &i in &tab.visible.order {
-        let Some(e) = tab.listing.entries.get(i) else { continue };
-        out.push((0, e.clone()));
-        if e.is_dir() && tab.tree_expanded.contains(&e.path) {
-            add_children(tab, cfg, &e.path, 1, &mut out);
-        }
-    }
-    out
-}
-
-fn add_children(tab: &Tab, cfg: &Config, dir: &Path, depth: usize, out: &mut Vec<(usize, Entry)>) {
-    if depth > 64 {
-        return;
-    }
-    let Some(l) = tab.tree_children.get(dir) else { return };
-    let mut kids: Vec<&Entry> = l
-        .entries
-        .iter()
-        .filter(|e| cfg.show_hidden || !e.hidden)
-        .filter(|e| if e.is_dir() { tab.query.show_folders } else { tab.query.show_files })
-        .collect();
-    kids.sort_by(|a, b| {
-        let d = if cfg.folders_first { b.is_dir().cmp(&a.is_dir()) } else { std::cmp::Ordering::Equal };
-        d.then_with(|| crate::query::natural_cmp(&a.name, &b.name)).then_with(|| a.path.cmp(&b.path))
-    });
-    for k in kids {
-        out.push((depth, k.clone()));
-        if k.is_dir() && tab.tree_expanded.contains(&k.path) {
-            add_children(tab, cfg, &k.path, depth + 1, out);
-        }
-    }
-}
 
 type Rows = Arc<Vec<(usize, Entry)>>;
 
@@ -73,7 +33,7 @@ fn cached_rows(ui: &Ui, tab: &Tab, sh: &Shared) -> Rows {
             return rows;
         }
     }
-    let rows: Rows = Arc::new(tree_rows(tab, sh.cfg, &|p| sh.dirs.stats(p)));
+    let rows: Rows = Arc::new(crate::query::tree_rows(tab, sh.cfg, &|p| sh.dirs.stats(p)));
     ui.ctx().data_mut(|d| d.insert_temp(id, (key, rows.clone())));
     rows
 }

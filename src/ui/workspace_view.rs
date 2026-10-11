@@ -335,6 +335,7 @@ mod tests {
         std::fs::write(&file, "one\r\ntwo\rthree\nfour\tfive\n").unwrap();
 
         let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
         let cfg = Config { show_inspector: true, ..Config::default() };
         let theme = crate::ui::theme::apply(&ctx, &cfg, true);
         let user = UserData { bookmarks: vec![crate::config::Bookmark { path: "/nonexistent/x".into(), label: None }], ..Default::default() };

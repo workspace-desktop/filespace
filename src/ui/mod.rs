@@ -30,6 +30,15 @@ use std::path::PathBuf;
 
 pub use theme::Theme;
 
+/// Default fonts plus Phosphor icons: the regular variant as a fallback in every
+/// proportional font, and the fill variant as the named family `phosphor-fill`.
+pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
+    ctx.set_fonts(fonts);
+}
+
 /// Everything UI code may read, plus the outgoing action queue.
 pub struct Shared<'a> {
     pub cfg: &'a Config,
