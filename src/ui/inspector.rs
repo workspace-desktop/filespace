@@ -877,18 +877,10 @@ fn folder_view(
                 } else if sh.cfg.alternating_rows && i % 2 == 1 {
                     ui.painter().rect_filled(rect, 0.0, t.alt_row);
                 }
-                let (glyph, color) = crate::ui::icons::icon_for(e, t);
                 let ix = rect.left() + 10.0 + fs * 0.55;
-                ui.painter().text(pos2(ix, rect.center().y), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(fs + 2.0), color);
-                if e.is_symlink {
-                    ui.painter().text(
-                        pos2(ix - fs * 0.4, rect.center().y + fs * 0.35),
-                        egui::Align2::CENTER_CENTER,
-                        ph::ARROW_BEND_UP_RIGHT,
-                        FontId::proportional(fs * 0.6),
-                        t.text,
-                    );
-                }
+                let icon_px = (fs + 2.0).round().max(16.0);
+                let icon_rect = egui::Rect::from_center_size(pos2(ix, rect.center().y), vec2(icon_px, icon_px));
+                crate::ui::icons::paint_entry_icon(ui.painter(), icon_rect, e, sh, icon_px);
                 let size_text = if e.is_dir() { String::new() } else { e.size.map(crate::query::format_size).unwrap_or_default() };
                 let size_g = ui.painter().layout_no_wrap(size_text, FontId::proportional(fs * 0.9), t.text_dim);
                 let size_w = size_g.size().x;
@@ -918,9 +910,16 @@ fn folder_view(
 fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, reason: Option<&str>) {
     let t = sh.theme;
     let rect = ui.available_rect_before_wrap();
-    let (glyph, color) = entry.map(|e| crate::ui::icons::icon_for(e, t)).unwrap_or((ph::FILE, t.text_dim));
     let c = rect.center() - vec2(0.0, 30.0);
-    ui.painter().text(c, egui::Align2::CENTER_CENTER, glyph, FontId::proportional(64.0), color);
+    match entry {
+        Some(e) => {
+            // large theme icon (Phosphor glyph while it loads)
+            crate::ui::icons::paint_entry_icon(ui.painter(), Rect::from_center_size(c, vec2(64.0, 64.0)), e, sh, 64.0);
+        }
+        None => {
+            ui.painter().text(c, egui::Align2::CENTER_CENTER, ph::FILE, FontId::proportional(64.0), t.text_dim);
+        }
+    }
     let label = entry.map(crate::ui::icons::type_label).unwrap_or_default();
     let mut y = c.y + 44.0;
     for (text, col) in [(label, t.text), (reason.unwrap_or("No preview available").to_string(), t.text_dim)] {

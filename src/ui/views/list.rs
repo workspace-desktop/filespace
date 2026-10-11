@@ -79,7 +79,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         if cut {
                             ip.multiply_opacity(0.45);
                         }
-                        icons::paint_icon(&ip, icon_rect, e, theme, icon);
+                        icons::paint_entry_icon(&ip, icon_rect, e, sh, icon);
                         if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                             let er = Rect::from_x_y_ranges(text_x - 4.0..=rect.right(), rect.y_range().shrink(1.0));
                             rename_editor(ui, sh, tab, er, &env.font);
