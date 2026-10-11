@@ -1,9 +1,14 @@
 //! File clipboard with system interop: on copy/cut we keep an internal copy and also publish
-//! `x-special/gnome-copied-files` + `text/uri-list` + plain text via `wl-copy` (Wayland) or
-//! `xclip` (X11) when available, so Nautilus/Dolphin can paste. On paste we read the system
-//! clipboard first (so files copied in other file managers paste here), falling back to internal.
+//! `x-special/gnome-copied-files` via `wl-copy` (Wayland) or `xclip` (X11) when available, so
+//! Nautilus/Dolphin/Nemo can paste. On paste we read the system clipboard first (so files
+//! copied in other file managers paste here), falling back to internal.
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ClipContents {
@@ -11,20 +16,53 @@ pub struct ClipContents {
     pub cut: bool,
 }
 
+pub const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
+pub const URI_LIST: &str = "text/uri-list";
+const TOOL_TIMEOUT: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Wayland,
+    X11,
+}
+
+fn backend() -> Option<Backend> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        Some(Backend::Wayland)
+    } else if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        Some(Backend::X11)
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 pub struct FileClipboard {
     internal: Option<ClipContents>,
+    /// What we last offered on the system clipboard (to recognise our own data on paste).
+    published: Option<ClipContents>,
 }
 
 impl FileClipboard {
     pub fn set(&mut self, paths: Vec<PathBuf>, cut: bool) {
-        self.internal = Some(ClipContents { paths, cut });
+        let c = ClipContents { paths, cut };
+        self.published = publish(&c).then(|| c.clone());
+        self.internal = Some(c);
     }
 
     /// Current file clipboard contents (system clipboard preferred). May spawn a short-lived
-    /// helper process; call on user action, not every frame.
+    /// helper process (bounded by a 300 ms timeout); call on user action, not every frame.
     pub fn get(&mut self) -> Option<ClipContents> {
-        self.internal.clone()
+        match read_system() {
+            Some(sys) if !sys.paths.is_empty() => {
+                if self.published.as_ref() == Some(&sys) || self.internal.as_ref() == Some(&sys) {
+                    self.internal.clone()
+                } else {
+                    Some(sys)
+                }
+            }
+            _ => self.internal.clone(),
+        }
     }
 
     /// Internal contents only (cheap; used to dim cut items in views).
@@ -32,13 +70,312 @@ impl FileClipboard {
         self.internal.as_ref()
     }
 
-    /// After a cut+paste completes, clear the clipboard.
+    /// After a cut+paste completes, clear the clipboard (also the system clipboard if it still
+    /// holds what we published, so a second paste doesn't try to move vanished files).
     pub fn clear(&mut self) {
         self.internal = None;
+        if let Some(p) = self.published.take() {
+            std::thread::spawn(move || {
+                if read_system().as_ref() == Some(&p) {
+                    clear_system();
+                }
+            });
+        }
     }
 }
 
 /// Shell-quote a path for POSIX shells ('...' with embedded quotes escaped).
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Encoding / decoding
+
+fn is_uri_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@')
+}
+
+/// Percent-encode raw bytes (keeps unreserved chars, sub-delims, ':', '@' and '/').
+pub fn percent_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if is_uri_safe(b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+/// Decode `%XX` escapes into raw bytes (invalid escapes are kept literally).
+pub fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `file:///abs/path` with percent-encoding. Relative paths are made absolute.
+pub fn path_to_uri(p: &Path) -> String {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    format!("file://{}", percent_encode(abs.as_os_str().as_bytes()))
+}
+
+/// Parse a `file://` URI (empty host or `localhost`) into a local path.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.trim().strip_prefix("file://")?;
+    let path = if rest.starts_with('/') {
+        rest
+    } else {
+        let slash = rest.find('/')?;
+        let host = &rest[..slash];
+        if !host.eq_ignore_ascii_case("localhost") {
+            return None;
+        }
+        &rest[slash..]
+    };
+    // drop any query/fragment
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = percent_decode(path);
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+/// `copy\nfile:///a\nfile:///b` (or `cut\n...`), no trailing newline.
+pub fn encode_gnome_copied_files(c: &ClipContents) -> String {
+    let mut s = String::from(if c.cut { "cut" } else { "copy" });
+    for p in &c.paths {
+        s.push('\n');
+        s.push_str(&path_to_uri(p));
+    }
+    s
+}
+
+/// CRLF-separated URIs.
+#[allow(dead_code)] // public helper; not wired into the UI yet
+pub fn encode_uri_list(paths: &[PathBuf]) -> String {
+    let mut s = String::new();
+    for p in paths {
+        s.push_str(&path_to_uri(p));
+        s.push_str("\r\n");
+    }
+    s
+}
+
+/// Parse `x-special/gnome-copied-files` content. Also accepts the
+/// `x-special/nautilus-clipboard\ncopy\n...` text/plain variant.
+pub fn parse_gnome_copied_files(s: &str) -> Option<ClipContents> {
+    let mut lines = s.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.is_empty());
+    let mut first = lines.next()?;
+    if first == "x-special/nautilus-clipboard" {
+        first = lines.next()?;
+    }
+    let cut = match first.trim() {
+        "cut" => true,
+        "copy" => false,
+        _ => return None,
+    };
+    let paths: Vec<PathBuf> = lines.filter_map(uri_to_path).collect();
+    Some(ClipContents { paths, cut })
+}
+
+/// Parse `text/uri-list` (comments skipped, non-file URIs ignored).
+pub fn parse_uri_list(s: &str) -> Vec<PathBuf> {
+    s.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(uri_to_path)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// System clipboard helpers
+
+/// Spawn a helper that serves `content` as `mime`; never waits on the UI thread.
+fn publish(c: &ClipContents) -> bool {
+    let Some(b) = backend() else { return false };
+    let mut cmd = match b {
+        Backend::Wayland => {
+            let mut c = Command::new("wl-copy");
+            c.args(["--type", GNOME_COPIED_FILES]);
+            c
+        }
+        Backend::X11 => {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", GNOME_COPIED_FILES, "-i"]);
+            c
+        }
+    };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let content = encode_gnome_copied_files(c);
+    let stdin = child.stdin.take();
+    std::thread::spawn(move || {
+        if let Some(mut si) = stdin {
+            let _ = si.write_all(content.as_bytes());
+        }
+        // wl-copy/xclip fork a server and exit; reap to avoid a zombie.
+        let _ = child.wait();
+    });
+    true
+}
+
+fn clear_system() {
+    let r = match backend() {
+        Some(Backend::Wayland) => Command::new("wl-copy").arg("--clear").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(),
+        Some(Backend::X11) => {
+            let r = Command::new("xclip")
+                .args(["-selection", "clipboard", "-i"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            // dropping the piped stdin gives xclip an empty selection
+            r.map(|mut c| {
+                c.stdin.take();
+                c
+            })
+        }
+        None => return,
+    };
+    if let Ok(mut c) = r {
+        let _ = c.wait();
+    }
+}
+
+/// Run a command and capture stdout, killing it after `timeout`. `None` if missing/failed.
+fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<Vec<u8>> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(buf) => {
+            let status = child.wait().ok()?;
+            status.success().then_some(buf)
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+fn read_type(b: Backend, mime: &str) -> Option<String> {
+    let bytes = match b {
+        Backend::Wayland => run_capture("wl-paste", &["--no-newline", "--type", mime], TOOL_TIMEOUT)?,
+        Backend::X11 => run_capture("xclip", &["-selection", "clipboard", "-o", "-t", mime], TOOL_TIMEOUT)?,
+    };
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Read file contents from the system clipboard. `None` if no tool, no display, or no files.
+fn read_system() -> Option<ClipContents> {
+    let b = backend()?;
+    let types = match b {
+        Backend::Wayland => run_capture("wl-paste", &["--list-types"], TOOL_TIMEOUT)?,
+        Backend::X11 => run_capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], TOOL_TIMEOUT)?,
+    };
+    let types = String::from_utf8_lossy(&types);
+    let has = |t: &str| types.lines().any(|l| l.trim() == t);
+    if has(GNOME_COPIED_FILES)
+        && let Some(c) = read_type(b, GNOME_COPIED_FILES).and_then(|s| parse_gnome_copied_files(&s)) {
+            return Some(c);
+        }
+    if has(URI_LIST) {
+        let paths = parse_uri_list(&read_type(b, URI_LIST)?);
+        return (!paths.is_empty()).then_some(ClipContents { paths, cut: false });
+    }
+    for t in ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"] {
+        if has(t) {
+            let s = read_type(b, t)?;
+            if s.starts_with("x-special/nautilus-clipboard") {
+                return parse_gnome_copied_files(&s);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_roundtrip() {
+        let p = PathBuf::from("/home/u/My Files/naïve #1%.txt");
+        let u = path_to_uri(&p);
+        assert_eq!(u, "file:///home/u/My%20Files/na%C3%AFve%20%231%25.txt");
+        assert_eq!(uri_to_path(&u), Some(p));
+        assert_eq!(uri_to_path("file://localhost/tmp/a%20b"), Some(PathBuf::from("/tmp/a b")));
+        assert_eq!(uri_to_path("file://otherhost/tmp/a"), None);
+        assert_eq!(uri_to_path("https://example.com/a"), None);
+        assert_eq!(uri_to_path("file:///tmp/100%"), Some(PathBuf::from("/tmp/100%")));
+    }
+
+    #[test]
+    fn non_utf8_roundtrip() {
+        let p = PathBuf::from(OsString::from_vec(b"/tmp/\xff\xfe.bin".to_vec()));
+        let u = path_to_uri(&p);
+        assert_eq!(u, "file:///tmp/%FF%FE.bin");
+        assert_eq!(uri_to_path(&u), Some(p));
+    }
+
+    #[test]
+    fn gnome_format() {
+        let c = ClipContents { paths: vec!["/a b".into(), "/c".into()], cut: true };
+        let s = encode_gnome_copied_files(&c);
+        assert_eq!(s, "cut\nfile:///a%20b\nfile:///c");
+        assert_eq!(parse_gnome_copied_files(&s), Some(c.clone()));
+        let c2 = ClipContents { cut: false, ..c };
+        assert_eq!(encode_gnome_copied_files(&c2), "copy\nfile:///a%20b\nfile:///c");
+        assert_eq!(parse_gnome_copied_files("copy\r\nfile:///x\r\n"), Some(ClipContents { paths: vec!["/x".into()], cut: false }));
+        assert_eq!(
+            parse_gnome_copied_files("x-special/nautilus-clipboard\ncut\nfile:///y\n"),
+            Some(ClipContents { paths: vec!["/y".into()], cut: true })
+        );
+        assert_eq!(parse_gnome_copied_files("hello"), None);
+    }
+
+    #[test]
+    fn uri_list_format() {
+        let paths = vec![PathBuf::from("/a"), PathBuf::from("/b c")];
+        let s = encode_uri_list(&paths);
+        assert_eq!(s, "file:///a\r\nfile:///b%20c\r\n");
+        assert_eq!(parse_uri_list(&s), paths);
+        assert_eq!(parse_uri_list("# comment\nhttp://x/y\nfile:///z\n"), vec![PathBuf::from("/z")]);
+    }
+
+    #[test]
+    fn shell_quoting() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
 }
