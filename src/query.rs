@@ -2,9 +2,17 @@
 //! grouping over a tab's listing. Pure function of its inputs, so views never touch I/O.
 
 use crate::config::Config;
-use crate::model::DirStats;
-use crate::workspace::{Tab, VisibleItems};
+use crate::fs::search::Fuzzy;
+use crate::model::{DirStats, Entry, GroupBy, SortKey, SortSpec, ViewMode};
+use crate::workspace::{Query, Tab, VisibleItems};
+use rayon::prelude::*;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::SystemTime;
+
+/// Above this many entries filtering/sorting runs on the rayon pool.
+const PAR_THRESHOLD: usize = 8_000;
 
 /// Recompute `VisibleItems` for a tab.
 /// - hidden entries are dropped unless `cfg.show_hidden` (also applies to flattened descendants)
@@ -17,17 +25,779 @@ use std::path::Path;
 /// - when filter text is non-empty and sort key is Name, order by fuzzy score instead
 /// - grouping by `tab.prefs.group` produces `groups` (label, start, count) with items
 ///   contiguous inside `order`
+///
+/// Details:
+/// - `type_counts` keys are "/" for folders, "" for files without extension, else the
+///   lowercase extension; sorted by count (descending), then key.
+/// - `n_dirs` / `n_files` count every item passing all filters (including items inside
+///   collapsed groups).
+/// - Groups whose label is in `tab.collapsed_groups` keep their header with the full
+///   count, but their items are omitted from `order` (so `start` may equal the next
+///   group's `start`).
 pub fn compute_visible(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<DirStats>) -> VisibleItems {
-    let _ = (cfg, stats);
-    VisibleItems { order: (0..tab.listing.entries.len()).collect(), ..Default::default() }
+    let entries: &[Entry] = &tab.listing.entries;
+    let q = &tab.query;
+    let text = q.text.trim();
+    let flatten = q.flatten;
+
+    // 1. visibility + fuzzy filter -> (index, score)
+    let filter_one = |fz: &mut Fuzzy, i: usize| -> Option<(usize, u32)> {
+        let e = &entries[i];
+        if !base_visible(e, cfg.show_hidden, q) {
+            return None;
+        }
+        let score = if text.is_empty() { 0 } else { match_score(fz, text, e, flatten)? };
+        Some((i, score))
+    };
+    let matched: Vec<(usize, u32)> = if entries.len() > PAR_THRESHOLD {
+        (0..entries.len()).into_par_iter().map_init(Fuzzy::default, filter_one).flatten().collect()
+    } else {
+        let mut fz = Fuzzy::default();
+        (0..entries.len()).filter_map(|i| filter_one(&mut fz, i)).collect()
+    };
+
+    // 2. type counts (before the type filter)
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &(i, _) in &matched {
+        *counts.entry(type_key(&entries[i])).or_default() += 1;
+    }
+    let mut type_counts: Vec<(String, usize)> = counts.into_iter().collect();
+    type_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    // 3. type filter
+    let matched: Vec<(usize, u32)> = match &q.types {
+        Some(set) => matched.into_iter().filter(|&(i, _)| set.contains(&type_key(&entries[i]))).collect(),
+        None => matched,
+    };
+    let n_dirs = matched.iter().filter(|&&(i, _)| entries[i].is_dir()).count();
+    let n_files = matched.len() - n_dirs;
+
+    // 4. group assignment
+    let grouper = Grouper::new(tab.prefs.group);
+    let mut labels: Vec<(u32, String)> = Vec::new();
+    let mut label_ids: HashMap<(u32, String), usize> = HashMap::new();
+    let need_sizes = tab.prefs.sort.key == SortKey::Size;
+    let mut items: Vec<Item> = matched
+        .into_iter()
+        .map(|(idx, score)| {
+            let e = &entries[idx];
+            let group = if grouper.by == GroupBy::None {
+                0
+            } else {
+                let key = grouper.key(e);
+                let n = label_ids.len();
+                *label_ids.entry(key.clone()).or_insert_with(|| {
+                    labels.push(key);
+                    n
+                })
+            };
+            let size = if need_sizes { size_key(e, stats) } else { None };
+            Item { idx, group, score, size }
+        })
+        .collect();
+    // rank groups by (rank, label) and remap ids to their display position
+    let mut group_order: Vec<usize> = (0..labels.len()).collect();
+    group_order.sort_by(|&a, &b| labels[a].0.cmp(&labels[b].0).then_with(|| natural_cmp(&labels[a].1, &labels[b].1)));
+    let mut rank_of = vec![0usize; labels.len()];
+    for (pos, &g) in group_order.iter().enumerate() {
+        rank_of[g] = pos;
+    }
+    for it in &mut items {
+        if !labels.is_empty() {
+            it.group = rank_of[it.group];
+        }
+    }
+
+    // 5. sort
+    let by_score = !text.is_empty() && tab.prefs.sort.key == SortKey::Name;
+    let spec = tab.prefs.sort;
+    let ff = cfg.folders_first;
+    let cmp = |a: &Item, b: &Item| {
+        a.group.cmp(&b.group).then_with(|| compare(entries, a, b, spec, ff, by_score))
+    };
+    if items.len() > PAR_THRESHOLD {
+        items.par_sort_unstable_by(cmp);
+    } else {
+        items.sort_unstable_by(cmp);
+    }
+
+    // 6. order + group headers
+    let mut order = Vec::with_capacity(items.len());
+    let mut groups = Vec::new();
+    if labels.is_empty() {
+        order.extend(items.iter().map(|it| it.idx));
+    } else {
+        let mut k = 0;
+        while k < items.len() {
+            let g = items[k].group;
+            let mut end = k;
+            while end < items.len() && items[end].group == g {
+                end += 1;
+            }
+            let label = labels[group_order[g]].1.clone();
+            let collapsed = tab.collapsed_groups.contains(&label);
+            groups.push((label, order.len(), end - k));
+            if !collapsed {
+                order.extend(items[k..end].iter().map(|it| it.idx));
+            }
+            k = end;
+        }
+    }
+
+    VisibleItems { order, groups, type_counts, n_dirs, n_files }
+}
+
+/// Rows of the inline Tree view (design doc 6.3), as `(depth, entry)` in display order: the
+/// depth-first flattening of the root listing plus `tab.tree_children` for every folder in
+/// `tab.tree_expanded`. Each level is sorted with the same comparator as `compute_visible`
+/// (no grouping, no score ordering). Hidden/files/folders/type constraints apply at every
+/// level; filter text matches names at any depth and keeps the ancestors of matches visible
+/// (folders are also kept when they contain visible descendants). In flatten mode this just
+/// returns the flat listing at depth 0 in `compute_visible` order.
+pub fn tree_rows(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<DirStats>) -> Vec<(usize, Entry)> {
+    if tab.query.flatten || tab.prefs.mode != ViewMode::Tree {
+        let v = compute_visible(tab, cfg, stats);
+        return v.order.iter().map(|&i| (0, tab.listing.entries[i].clone())).collect();
+    }
+    let mut ctx = TreeCtx { tab, cfg, stats, fz: Fuzzy::default(), text: tab.query.text.trim().to_string(), out: Vec::new() };
+    ctx.level(&tab.listing.entries, 0);
+    ctx.out
+}
+
+struct TreeCtx<'a> {
+    tab: &'a Tab,
+    cfg: &'a Config,
+    stats: &'a dyn Fn(&Path) -> Option<DirStats>,
+    fz: Fuzzy,
+    text: String,
+    out: Vec<(usize, Entry)>,
+}
+
+impl TreeCtx<'_> {
+    fn self_passes(&mut self, e: &Entry) -> bool {
+        let q = &self.tab.query;
+        if e.is_dir() && !q.show_folders || !e.is_dir() && !q.show_files {
+            return false;
+        }
+        if let Some(t) = &q.types
+            && !t.contains(&type_key(e))
+        {
+            return false;
+        }
+        self.text.is_empty() || self.fz.score(&self.text, &e.name).is_some()
+    }
+
+    /// Emit rows for one level; returns whether anything was emitted.
+    fn level(&mut self, entries: &[Entry], depth: usize) -> bool {
+        if depth > 256 {
+            return false;
+        }
+        let need_sizes = self.tab.prefs.sort.key == SortKey::Size;
+        let mut items: Vec<Item> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.cfg.show_hidden || !e.hidden)
+            .map(|(idx, e)| Item { idx, group: 0, score: 0, size: if need_sizes { size_key(e, self.stats) } else { None } })
+            .collect();
+        let spec = self.tab.prefs.sort;
+        let ff = self.cfg.folders_first;
+        items.sort_unstable_by(|a, b| compare(entries, a, b, spec, ff, false));
+        let mut any = false;
+        for it in items {
+            let e = &entries[it.idx];
+            let passes = self.self_passes(e);
+            if e.is_dir() {
+                let start = self.out.len();
+                self.out.push((depth, e.clone()));
+                let mut child_visible = false;
+                if self.tab.tree_expanded.contains(&e.path)
+                    && let Some(l) = self.tab.tree_children.get(&e.path)
+                {
+                    let children = l.entries.clone();
+                    child_visible = self.level(&children, depth + 1);
+                }
+                if passes || child_visible {
+                    any = true;
+                } else {
+                    self.out.truncate(start);
+                }
+            } else if passes {
+                self.out.push((depth, e.clone()));
+                any = true;
+            }
+        }
+        any
+    }
 }
 
 /// Natural, case-insensitive comparison ("file2" < "file10").
-pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    a.to_lowercase().cmp(&b.to_lowercase())
+/// Digit runs compare by numeric value (arbitrary length); other characters compare
+/// case-insensitively. Fully equal strings are ordered by fewer leading zeros, then by a
+/// case-sensitive byte comparison, so the result is a total order.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut zeros_tiebreak = Ordering::Equal;
+    while i < ab.len() && j < bb.len() {
+        if ab[i].is_ascii_digit() && bb[j].is_ascii_digit() {
+            let (si, sj) = (i, j);
+            while i < ab.len() && ab[i].is_ascii_digit() {
+                i += 1;
+            }
+            while j < bb.len() && bb[j].is_ascii_digit() {
+                j += 1;
+            }
+            let da = a[si..i].trim_start_matches('0');
+            let db = b[sj..j].trim_start_matches('0');
+            let o = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+            if o != Ordering::Equal {
+                return o;
+            }
+            if zeros_tiebreak == Ordering::Equal {
+                zeros_tiebreak = (i - si).cmp(&(j - sj));
+            }
+            continue;
+        }
+        let (ca, la) = next_char(a, i);
+        let (cb, lb) = next_char(b, j);
+        if ca != cb {
+            let o = fold(ca).cmp(&fold(cb));
+            if o != Ordering::Equal {
+                return o;
+            }
+        }
+        i += la;
+        j += lb;
+    }
+    (ab.len() - i).cmp(&(bb.len() - j)).then(zeros_tiebreak).then_with(|| a.cmp(b))
+}
+
+#[inline]
+fn next_char(s: &str, i: usize) -> (char, usize) {
+    let b = s.as_bytes()[i];
+    if b.is_ascii() {
+        (b as char, 1)
+    } else {
+        let c = s[i..].chars().next().unwrap_or('\0');
+        (c, c.len_utf8())
+    }
+}
+
+#[inline]
+fn fold(c: char) -> char {
+    if c.is_ascii() { c.to_ascii_lowercase() } else { c.to_lowercase().next().unwrap_or(c) }
 }
 
 /// Human-readable byte size ("1.4 MB"), base 1000 like GNOME.
+/// Below 1000 bytes: "999 B"; otherwise one decimal under 100 units ("1.4 MB", "12.0 KB")
+/// and none above ("123 MB").
 pub fn format_size(bytes: u64) -> String {
-    format!("{bytes} B")
+    const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
+    if bytes < 1000 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1000.0;
+    let mut u = 0;
+    while v >= 999.5 && u + 1 < UNITS.len() {
+        v /= 1000.0;
+        u += 1;
+    }
+    if v < 99.95 { format!("{v:.1} {}", UNITS[u]) } else { format!("{v:.0} {}", UNITS[u]) }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Item {
+    idx: usize,
+    group: usize,
+    score: u32,
+    size: Option<u64>,
+}
+
+/// Type key used by `Query::types` and `type_counts`: "/" folders, "" no extension, else ext.
+pub fn type_key(e: &Entry) -> String {
+    if e.is_dir() { "/".to_string() } else { e.ext() }
+}
+
+fn hidden_in_tree(e: &Entry) -> bool {
+    e.hidden || e.rel_parent.as_deref().is_some_and(|rp| rp.split('/').any(|c| c.starts_with('.')))
+}
+
+fn base_visible(e: &Entry, show_hidden: bool, q: &Query) -> bool {
+    if !show_hidden && hidden_in_tree(e) {
+        return false;
+    }
+    if e.is_dir() { q.show_folders } else { q.show_files }
+}
+
+fn match_score(fz: &mut Fuzzy, text: &str, e: &Entry, flatten: bool) -> Option<u32> {
+    let by_name = fz.score(text, &e.name);
+    let by_path = match (&e.rel_parent, flatten) {
+        (Some(rp), true) if !rp.is_empty() => fz.score(text, &format!("{rp}/{}", e.name)),
+        _ => None,
+    };
+    by_name.max(by_path)
+}
+
+fn size_key(e: &Entry, stats: &dyn Fn(&Path) -> Option<DirStats>) -> Option<u64> {
+    if e.is_dir() { stats(&e.path).map(|s| s.bytes) } else { e.size }
+}
+
+/// `Some` before `None` regardless of direction; `Some` values ordered by `asc`.
+fn opt_cmp<T: Ord>(a: Option<T>, b: Option<T>, asc: bool) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            if asc {
+                x.cmp(&y)
+            } else {
+                y.cmp(&x)
+            }
+        }
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn dir_rank(e: &Entry) -> u8 {
+    if e.is_dir() { 0 } else { 1 }
+}
+
+fn compare(entries: &[Entry], a: &Item, b: &Item, spec: SortSpec, folders_first: bool, by_score: bool) -> Ordering {
+    let (ea, eb) = (&entries[a.idx], &entries[b.idx]);
+    if folders_first {
+        let o = dir_rank(ea).cmp(&dir_rank(eb));
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    let asc = spec.ascending;
+    let dir = |o: Ordering| if asc { o } else { o.reverse() };
+    let primary = if by_score {
+        b.score.cmp(&a.score)
+    } else {
+        match spec.key {
+            SortKey::Name => dir(natural_cmp(&ea.name, &eb.name)),
+            SortKey::Size => opt_cmp(a.size, b.size, asc),
+            SortKey::Modified => opt_cmp(ea.modified, eb.modified, asc),
+            SortKey::Created => opt_cmp(ea.created, eb.created, asc),
+            SortKey::Type => dir(dir_rank(ea).cmp(&dir_rank(eb)).then_with(|| ea.ext().cmp(&eb.ext()))),
+        }
+    };
+    primary
+        .then_with(|| {
+            let n = natural_cmp(&ea.name, &eb.name);
+            if spec.key == SortKey::Name && !by_score { dir(n) } else { n }
+        })
+        .then_with(|| ea.path.cmp(&eb.path))
+        .then(a.idx.cmp(&b.idx))
+}
+
+struct Grouper {
+    by: GroupBy,
+    today: chrono::NaiveDate,
+}
+
+impl Grouper {
+    fn new(by: GroupBy) -> Grouper {
+        Grouper { by, today: chrono::Local::now().date_naive() }
+    }
+
+    /// (rank, label): groups are displayed by rank, then naturally by label.
+    fn key(&self, e: &Entry) -> (u32, String) {
+        match self.by {
+            GroupBy::None => (0, String::new()),
+            GroupBy::Type => type_group(e),
+            GroupBy::Modified => {
+                let (r, l) = modified_group(e.modified, self.today);
+                (r, l.to_string())
+            }
+            GroupBy::Size => {
+                let (r, l) = size_group(e);
+                (r, l.to_string())
+            }
+        }
+    }
+}
+
+fn type_group(e: &Entry) -> (u32, String) {
+    if e.is_dir() {
+        return (0, "Folders".into());
+    }
+    let ext = e.ext();
+    if ext.is_empty() { (2, "No extension".into()) } else { (1, ext.to_uppercase()) }
+}
+
+/// Date bucket relative to `today` (local time). Future dates count as "Today".
+pub fn modified_group(t: Option<SystemTime>, today: chrono::NaiveDate) -> (u32, &'static str) {
+    use chrono::Datelike;
+    let Some(t) = t else { return (6, "Unknown") };
+    let d = chrono::DateTime::<chrono::Local>::from(t).date_naive();
+    if d >= today {
+        return (0, "Today");
+    }
+    if Some(d) == today.pred_opt() {
+        return (1, "Yesterday");
+    }
+    let week_start = today - chrono::Days::new(today.weekday().num_days_from_monday() as u64);
+    if d >= week_start {
+        (2, "Earlier this week")
+    } else if d.year() == today.year() && d.month() == today.month() {
+        (3, "Earlier this month")
+    } else if d.year() == today.year() {
+        (4, "Earlier this year")
+    } else {
+        (5, "Older")
+    }
+}
+
+fn size_group(e: &Entry) -> (u32, &'static str) {
+    if e.is_dir() {
+        return (0, "Folders");
+    }
+    match e.size.unwrap_or(0) {
+        0 => (1, "Empty (0 B)"),
+        s if s < 16_000 => (2, "Tiny (< 16 KB)"),
+        s if s < 1_000_000 => (3, "Small (< 1 MB)"),
+        s if s < 128_000_000 => (4, "Medium (< 128 MB)"),
+        s if s < 1_000_000_000 => (5, "Large (< 1 GB)"),
+        _ => (6, "Huge (≥ 1 GB)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{EntryKind, Listing, ScanState, ViewPrefs};
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    fn ent(name: &str, kind: EntryKind, size: u64) -> Entry {
+        Entry {
+            path: PathBuf::from("/r").join(name),
+            name: name.to_string(),
+            kind,
+            size: if kind == EntryKind::Dir { None } else { Some(size) },
+            modified: None,
+            created: None,
+            accessed: None,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            dev_ino: (0, 0),
+            hidden: name.starts_with('.'),
+            is_symlink: false,
+            link_target: None,
+            rel_parent: None,
+        }
+    }
+    fn file(name: &str, size: u64) -> Entry {
+        ent(name, EntryKind::File, size)
+    }
+    fn dir(name: &str) -> Entry {
+        ent(name, EntryKind::Dir, 0)
+    }
+
+    fn tab_with(entries: Vec<Entry>) -> Tab {
+        let mut t = Tab::new(PathBuf::from("/r"), ViewPrefs::default());
+        t.listing = Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: 0 };
+        t
+    }
+
+    fn names(t: &Tab, v: &VisibleItems) -> Vec<String> {
+        v.order.iter().map(|&i| t.listing.entries[i].name.clone()).collect()
+    }
+
+    fn no_stats(_: &Path) -> Option<DirStats> {
+        None
+    }
+
+    fn run(t: &Tab, cfg: &Config) -> Vec<String> {
+        names(t, &compute_visible(t, cfg, &no_stats))
+    }
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["file10", "file2", "File1", "file02", "a", "B", "file1b", "file1a"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["a", "B", "File1", "file1a", "file1b", "file2", "file02", "file10"]);
+        assert_eq!(natural_cmp("x99999999999999999999999", "x100000000000000000000000"), Ordering::Less);
+        assert_eq!(natural_cmp("abc", "abc"), Ordering::Equal);
+        assert_eq!(natural_cmp("abc", "abcd"), Ordering::Less);
+        assert_ne!(natural_cmp("abc", "ABC"), Ordering::Equal);
+        assert_eq!(natural_cmp("Äpfel", "äpfel2"), Ordering::Less);
+        assert_eq!(natural_cmp("img 9.png", "img 10.png"), Ordering::Less);
+    }
+
+    #[test]
+    fn sizes_format() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1000), "1.0 KB");
+        assert_eq!(format_size(1_400_000), "1.4 MB");
+        assert_eq!(format_size(123_456_789), "123 MB");
+        assert_eq!(format_size(999_999), "1.0 MB");
+        assert_eq!(format_size(5_000_000_000_000), "5.0 TB");
+        assert_eq!(format_size(u64::MAX), "18.4 EB");
+    }
+
+    #[test]
+    fn name_sort_folders_first_and_hidden() {
+        let t = tab_with(vec![file("b.txt", 1), dir("zdir"), file("a10.txt", 1), file("a9.txt", 1), dir("Adir"), file(".hid", 1)]);
+        let mut cfg = Config::default();
+        assert_eq!(run(&t, &cfg), vec!["Adir", "zdir", "a9.txt", "a10.txt", "b.txt"]);
+        cfg.folders_first = false;
+        assert_eq!(run(&t, &cfg), vec!["a9.txt", "a10.txt", "Adir", "b.txt", "zdir"]);
+        cfg.show_hidden = true;
+        assert_eq!(run(&t, &cfg)[0], ".hid");
+    }
+
+    #[test]
+    fn descending_and_size_sort() {
+        let mut t = tab_with(vec![file("a", 5), file("b", 50), file("c", 5), dir("d1"), dir("d2"), dir("d3")]);
+        let cfg = Config::default();
+        t.prefs.sort = SortSpec { key: SortKey::Name, ascending: false };
+        assert_eq!(run(&t, &cfg), vec!["d3", "d2", "d1", "c", "b", "a"]);
+        t.prefs.sort = SortSpec { key: SortKey::Size, ascending: false };
+        let stats = |p: &Path| -> Option<DirStats> {
+            match p.file_name()?.to_str()? {
+                "d1" => Some(DirStats { bytes: 10, ..Default::default() }),
+                "d3" => Some(DirStats { bytes: 99, done: true, ..Default::default() }),
+                _ => None,
+            }
+        };
+        let v = compute_visible(&t, &cfg, &stats);
+        // pending folder (d2) sorts last among folders; equal sizes tie-break by name
+        assert_eq!(names(&t, &v), vec!["d3", "d1", "d2", "b", "a", "c"]);
+        t.prefs.sort.ascending = true;
+        let v = compute_visible(&t, &cfg, &stats);
+        assert_eq!(names(&t, &v), vec!["d1", "d3", "d2", "a", "c", "b"]);
+    }
+
+    #[test]
+    fn modified_sort_unknown_last() {
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let mut a = file("a", 0);
+        a.modified = Some(base);
+        let mut b = file("b", 0);
+        b.modified = Some(base + Duration::from_secs(10));
+        let c = file("c", 0);
+        let mut t = tab_with(vec![c, b, a]);
+        t.prefs.sort = SortSpec { key: SortKey::Modified, ascending: true };
+        let cfg = Config::default();
+        assert_eq!(run(&t, &cfg), vec!["a", "b", "c"]);
+        t.prefs.sort.ascending = false;
+        assert_eq!(run(&t, &cfg), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn type_sort() {
+        let mut t = tab_with(vec![file("z.png", 0), file("a.txt", 0), file("b.png", 0), file("noext", 0), dir("d")]);
+        t.prefs.sort = SortSpec { key: SortKey::Type, ascending: true };
+        let cfg = Config { folders_first: false, ..Config::default() };
+        assert_eq!(run(&t, &cfg), vec!["d", "noext", "b.png", "z.png", "a.txt"]);
+    }
+
+    #[test]
+    fn files_folders_toggles_and_type_counts() {
+        let mut t = tab_with(vec![file("a.png", 0), file("b.PNG", 0), file("c.txt", 0), file("Makefile", 0), dir("src"), file(".x.png", 0)]);
+        let cfg = Config::default();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(v.n_dirs, 1);
+        assert_eq!(v.n_files, 4);
+        assert_eq!(
+            v.type_counts,
+            vec![("png".to_string(), 2), ("".to_string(), 1), ("/".to_string(), 1), ("txt".to_string(), 1)]
+        );
+        // type filter does not change counts
+        t.query.types = Some(BTreeSet::from(["png".to_string(), "/".to_string()]));
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(names(&t, &v), vec!["src", "a.png", "b.PNG"]);
+        assert_eq!(v.type_counts.len(), 4);
+        t.query.types = None;
+        t.query.show_folders = false;
+        assert_eq!(run(&t, &cfg), vec!["a.png", "b.PNG", "c.txt", "Makefile"]);
+        t.query.show_folders = true;
+        t.query.show_files = false;
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(names(&t, &v), vec!["src"]);
+        assert_eq!(v.type_counts, vec![("/".to_string(), 1)]);
+    }
+
+    #[test]
+    fn fuzzy_filter_orders_by_score() {
+        let mut t = tab_with(vec![file("my_animation.rs", 0), file("main.rs", 0), file("lib.rs", 0), dir("maintenance")]);
+        let cfg = Config::default();
+        t.query.text = "main".into();
+        let got = run(&t, &cfg);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], "maintenance"); // folders first still applies
+        assert_eq!(got[1], "main.rs");
+        assert!(!got.contains(&"lib.rs".to_string()));
+        // non-name sort keeps the sort key, filter only
+        t.prefs.sort = SortSpec { key: SortKey::Name, ascending: true };
+        t.query.text = "zzz".into();
+        assert!(run(&t, &cfg).is_empty());
+    }
+
+    #[test]
+    fn flatten_matches_rel_parent_and_hides_hidden_ancestors() {
+        let mut a = file("notes.txt", 0);
+        a.rel_parent = Some("projects/cockpit".into());
+        a.path = "/r/projects/cockpit/notes.txt".into();
+        let mut b = file("notes.txt", 0);
+        b.rel_parent = Some("other".into());
+        b.path = "/r/other/notes.txt".into();
+        let mut c = file("config", 0);
+        c.rel_parent = Some(".cache/x".into());
+        c.path = "/r/.cache/x/config".into();
+        let mut t = tab_with(vec![a, b, c]);
+        t.query.flatten = true;
+        let mut cfg = Config::default();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(v.order.len(), 2);
+        t.query.text = "cockpit notes".into();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(v.order.len(), 1);
+        assert_eq!(t.listing.entries[v.order[0]].path, PathBuf::from("/r/projects/cockpit/notes.txt"));
+        t.query.text = "config".into();
+        assert!(compute_visible(&t, &cfg, &no_stats).order.is_empty());
+        cfg.show_hidden = true;
+        assert_eq!(compute_visible(&t, &cfg, &no_stats).order.len(), 1);
+    }
+
+    #[test]
+    fn group_by_type_with_collapse() {
+        let mut t = tab_with(vec![file("b.png", 0), file("a.txt", 0), file("c.png", 0), dir("d"), file("README", 0)]);
+        t.prefs.group = GroupBy::Type;
+        let cfg = Config::default();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        let labels: Vec<_> = v.groups.iter().map(|g| (g.0.as_str(), g.1, g.2)).collect();
+        assert_eq!(labels, vec![("Folders", 0, 1), ("PNG", 1, 2), ("TXT", 3, 1), ("No extension", 4, 1)]);
+        assert_eq!(names(&t, &v), vec!["d", "b.png", "c.png", "a.txt", "README"]);
+        t.collapsed_groups.insert("PNG".into());
+        let v = compute_visible(&t, &cfg, &no_stats);
+        let labels: Vec<_> = v.groups.iter().map(|g| (g.0.as_str(), g.1, g.2)).collect();
+        assert_eq!(labels, vec![("Folders", 0, 1), ("PNG", 1, 2), ("TXT", 1, 1), ("No extension", 2, 1)]);
+        assert_eq!(names(&t, &v), vec!["d", "a.txt", "README"]);
+        assert_eq!(v.n_files, 4);
+    }
+
+    #[test]
+    fn group_by_size() {
+        let mut t = tab_with(vec![
+            file("huge", 2_000_000_000),
+            file("empty", 0),
+            file("tiny", 100),
+            file("small", 500_000),
+            file("medium", 5_000_000),
+            file("large", 500_000_000),
+            dir("dir"),
+        ]);
+        t.prefs.group = GroupBy::Size;
+        let v = compute_visible(&t, &Config::default(), &no_stats);
+        let labels: Vec<_> = v.groups.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["Folders", "Empty (0 B)", "Tiny (< 16 KB)", "Small (< 1 MB)", "Medium (< 128 MB)", "Large (< 1 GB)", "Huge (≥ 1 GB)"]
+        );
+    }
+
+    #[test]
+    fn group_by_modified_buckets() {
+        use chrono::{Local, NaiveDate, TimeZone};
+        // Wednesday 2026-10-14
+        let today = NaiveDate::from_ymd_opt(2026, 10, 14).unwrap();
+        let at = |y, m, d| -> Option<SystemTime> {
+            Some(Local.with_ymd_and_hms(y, m, d, 12, 0, 0).single().unwrap().into())
+        };
+        assert_eq!(modified_group(at(2026, 10, 14), today).1, "Today");
+        assert_eq!(modified_group(at(2026, 10, 20), today).1, "Today");
+        assert_eq!(modified_group(at(2026, 10, 13), today).1, "Yesterday");
+        assert_eq!(modified_group(at(2026, 10, 12), today).1, "Earlier this week");
+        assert_eq!(modified_group(at(2026, 10, 11), today).1, "Earlier this month");
+        assert_eq!(modified_group(at(2026, 2, 1), today).1, "Earlier this year");
+        assert_eq!(modified_group(at(2025, 12, 31), today).1, "Older");
+        assert_eq!(modified_group(None, today).1, "Unknown");
+
+        let mut t = tab_with(vec![file("old", 0), file("new", 0)]);
+        let entries = Arc::make_mut(&mut t.listing.entries);
+        entries[0].modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(86400));
+        entries[1].modified = Some(SystemTime::now());
+        t.prefs.group = GroupBy::Modified;
+        let v = compute_visible(&t, &Config::default(), &no_stats);
+        let labels: Vec<_> = v.groups.iter().map(|g| g.0.as_str()).collect();
+        assert_eq!(labels, vec!["Today", "Older"]);
+    }
+
+    #[test]
+    fn large_listing_parallel_path() {
+        let entries: Vec<Entry> = (0..20_000).rev().map(|i| file(&format!("f{i}.dat"), i)).collect();
+        let mut t = tab_with(entries);
+        let cfg = Config::default();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert_eq!(v.order.len(), 20_000);
+        assert_eq!(t.listing.entries[v.order[0]].name, "f0.dat");
+        assert_eq!(t.listing.entries[v.order[19_999]].name, "f19999.dat");
+        t.query.text = "f1999".into();
+        let v = compute_visible(&t, &cfg, &no_stats);
+        assert!(v.order.len() >= 11);
+    }
+
+    #[test]
+    fn tree_rows_depth_first_and_filter_keeps_ancestors() {
+        let mut t = tab_with(vec![dir("a"), dir("b"), file("top.txt", 0)]);
+        t.prefs.mode = ViewMode::Tree;
+        let mut a_child = dir("inner");
+        a_child.path = "/r/a/inner".into();
+        let mut a_file = file("x.rs", 0);
+        a_file.path = "/r/a/x.rs".into();
+        let mut deep = file("needle.rs", 0);
+        deep.path = "/r/a/inner/needle.rs".into();
+        let l = |v: Vec<Entry>| Listing { entries: Arc::new(v), state: ScanState::Done, error_count: 0 };
+        t.tree_expanded.insert("/r/a".into());
+        t.tree_expanded.insert("/r/a/inner".into());
+        t.tree_children.insert("/r/a".into(), l(vec![a_file, a_child]));
+        t.tree_children.insert("/r/a/inner".into(), l(vec![deep]));
+        let cfg = Config::default();
+        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats).into_iter().map(|(d, e)| (d, e.name)).collect();
+        assert_eq!(
+            rows,
+            vec![
+                (0, "a".into()),
+                (1, "inner".into()),
+                (2, "needle.rs".into()),
+                (1, "x.rs".into()),
+                (0, "b".into()),
+                (0, "top.txt".into())
+            ]
+        );
+        t.query.text = "needle".into();
+        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats).into_iter().map(|(d, e)| (d, e.name)).collect();
+        assert_eq!(rows, vec![(0, "a".into()), (1, "inner".into()), (2, "needle.rs".into())]);
+    }
+
+    /// `cargo test --release perf_100k -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_100k() {
+        let entries: Vec<Entry> = (0..100_000)
+            .map(|i| {
+                let mut e = if i % 10 == 0 { dir(&format!("dir_{i}")) } else { file(&format!("file_{i}_{}.txt", i % 97), i) };
+                e.dev_ino = (0, i);
+                e
+            })
+            .collect();
+        let mut t = tab_with(entries);
+        let cfg = Config::default();
+        for text in ["", "f12", "file 99"] {
+            t.query.text = text.into();
+            let t0 = std::time::Instant::now();
+            let v = compute_visible(&t, &cfg, &no_stats);
+            eprintln!("{text:?}: {} items in {:?}", v.order.len(), t0.elapsed());
+        }
+    }
 }
