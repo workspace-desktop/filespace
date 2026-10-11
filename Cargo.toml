@@ -13,6 +13,7 @@ egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "exr", "dds", "ff", "rayon"] }
 libc = "0.2.190"
 mime_guess = "2.0.5"
+png = "0.18.1"
 notify = "8.2.0"
 nucleo-matcher = "0.3.1"
 parking_lot = "0.12.5"

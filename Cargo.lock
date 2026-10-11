@@ -723,6 +723,7 @@ dependencies = [
  "notify",
  "nucleo-matcher",
  "parking_lot",
+ "png",
  "rayon",
  "resvg",
  "serde",

@@ -7,6 +7,7 @@ pub mod assets;
 pub mod batch_rename;
 pub mod context_menu;
 pub mod dialogs;
+pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;

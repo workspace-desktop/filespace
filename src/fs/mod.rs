@@ -10,4 +10,5 @@ mod ops_ident;
 pub mod scripts;
 pub mod search;
 pub mod templates;
+pub mod thumbnailer;
 pub mod trash;
