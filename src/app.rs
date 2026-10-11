@@ -639,6 +639,10 @@ impl CockpitApp {
                 let s = if self.cfg.show_hidden { "Showing hidden files" } else { "Hiding hidden files" };
                 self.toast(s);
             }
+            ToggleFoldersFirst => {
+                self.cfg.folders_first = !self.cfg.folders_first;
+                self.cfg_dirty = true;
+            }
             ToggleExtensions => {
                 self.cfg.show_extensions = !self.cfg.show_extensions;
                 self.cfg_dirty = true;

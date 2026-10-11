@@ -74,6 +74,7 @@ commands! {
     GroupByDate => ("View", "Group By Date", "Group items by modification date", []),
     GroupBySize => ("View", "Group By Size", "Group items by size", []),
     ToggleHidden => ("View", "Toggle Hidden Files", "Show or hide dotfiles", ["Ctrl+H"]),
+    ToggleFoldersFirst => ("View", "Toggle Folders First", "Sort folders before files", []),
     ToggleExtensions => ("View", "Toggle File Extension", "Show or hide file extensions", []),
     ToggleFiles => ("View", "Toggle Files", "Show or hide files", []),
     ToggleFolders => ("View", "Toggle Folders", "Show or hide folders", []),

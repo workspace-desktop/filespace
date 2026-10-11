@@ -1,7 +1,7 @@
 //! Grid view: icon / thumbnail tiles sized by `tab.prefs.zoom`, name below (2 lines), size under it.
 
 use super::*;
-use crate::ui::assets::{Asset, AssetCache};
+use crate::ui::assets::Asset;
 use crate::ui::icons;
 
 /// Margin around the grid.
@@ -82,7 +82,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 ip.multiply_opacity(0.45);
             }
             let mut drew = false;
-            if thumbs && !e.is_dir() && AssetCache::is_image(&e.path) {
+            if thumbs && !e.is_dir() && sh.assets.can_thumbnail(&e.path) {
                 if let Asset::Ready { tex, size } = sh.assets.thumbnail(&e.path, e.modified, (zoom * ppp).round() as u32) {
                     let (w, h) = (size[0] as f32 / ppp, size[1] as f32 / ppp);
                     let s = (zoom / w.max(1.0)).min(zoom / h.max(1.0)).min(4.0);
@@ -96,6 +96,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             }
             if !drew {
                 icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
+                // folders show a peek of what's inside (thumbnails of their first images/videos)
+                if thumbs && e.is_dir() && zoom >= 48.0 {
+                    let preview = sh.assets.folder_preview(&e.path, e.modified);
+                    let folder_tex = sh.assets.icons.for_entry(e, zoom);
+                    crate::ui::folder_preview::paint_folder_preview(&ip, icon_rect, &preview, folder_tex.as_ref(), theme);
+                }
             }
 
             let name_rect = Rect::from_min_size(egui::pos2(rect.left() + 6.0, icon_rect.bottom() + 8.0), vec2(rect.width() - 12.0, 2.0 * line_h));

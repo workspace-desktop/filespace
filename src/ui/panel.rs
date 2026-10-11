@@ -884,6 +884,9 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     if switch_row(ui, theme, Id::new(("vp_hidden", tid)), sh.cfg.show_hidden, "Show hidden files") {
         sh.run(CommandId::ToggleHidden);
     }
+    if switch_row(ui, theme, Id::new(("vp_folders_first", tid)), sh.cfg.folders_first, "Folders first") {
+        sh.run(CommandId::ToggleFoldersFirst);
+    }
 
     // ---- zoom
     ui.separator();

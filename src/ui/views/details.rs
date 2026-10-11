@@ -313,7 +313,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                                         egui::pos2(cell.left() - 2.0, rect.top() + 4.0),
                                         vec2(((cell.width() + 4.0) * frac).max(2.0), rect.height() - 8.0),
                                     );
-                                    let c = if selected { theme.selection_text.gamma_multiply(0.18) } else { theme.usage.gamma_multiply(0.22) };
+                                    let c = if selected { theme.selection_text.gamma_multiply(0.18) } else { theme.usage.gamma_multiply(0.14) };
                                     painter.rect_filled(bar, 2.0, faded(c));
                                 }
                             }
@@ -400,7 +400,7 @@ fn max_visible_size(ui: &Ui, tab: &Tab, items: &[&Entry], sh: &Shared) -> u64 {
     let ptr = std::sync::Arc::as_ptr(&tab.listing.entries) as usize;
     let cached: Option<MaxCache> = ui.ctx().data(|d| d.get_temp(id));
     if let Some(c) = cached {
-        if c.entries == ptr && c.len == items.len() && c.at.elapsed() < Duration::from_millis(1000) {
+        if c.entries == ptr && c.len == items.len() && c.at.elapsed() < Duration::from_millis(250) {
             return c.max;
         }
     }
