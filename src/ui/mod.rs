@@ -32,11 +32,60 @@ pub use theme::Theme;
 
 /// Default fonts plus Phosphor icons: the regular variant as a fallback in every
 /// proportional font, and the fill variant as the named family `phosphor-fill`.
+/// System fallback fonts for other scripts (CJK, Thai, Devanagari, …) are located with
+/// fontconfig and added in the background, so startup isn't delayed by large font files.
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(base_fonts());
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let extra = system_fallback_fonts();
+        if extra.is_empty() {
+            return;
+        }
+        let mut fonts = base_fonts();
+        for (name, data) in extra {
+            fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+            for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts.families.entry(fam).or_default().push(name.clone());
+            }
+        }
+        ctx.set_fonts(fonts);
+        ctx.request_repaint();
+    });
+}
+
+fn base_fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// Ask fontconfig for the best font per script; returns (unique name, font data).
+fn system_fallback_fonts() -> Vec<(String, egui::FontData)> {
+    let mut seen: Vec<(String, u32)> = Vec::new();
+    let mut out = Vec::new();
+    for lang in ["ja", "ko", "zh-cn", "zh-tw", "ar", "he", "th", "hi", "bn", "ta", "el", "hy", "ka", "am"] {
+        let Ok(o) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}\t%{index}", &format!("sans-serif:lang={lang}")])
+            .output()
+        else {
+            return out; // no fontconfig
+        };
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let Some((file, index)) = text.split_once('\t') else { continue };
+        let index: u32 = index.trim().parse().unwrap_or(0);
+        if file.is_empty() || seen.iter().any(|(f, i)| f == file && *i == index) {
+            continue;
+        }
+        seen.push((file.to_string(), index));
+        if let Ok(bytes) = std::fs::read(file) {
+            let mut data = egui::FontData::from_owned(bytes);
+            data.index = index;
+            out.push((format!("system-fallback-{lang}"), data));
+        }
+    }
+    out
 }
 
 /// Everything UI code may read, plus the outgoing action queue.

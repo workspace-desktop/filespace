@@ -1,7 +1,8 @@
 //! Developer automation for visual checks (no effect unless the env vars are set):
 //!
 //! - `COCKPIT_COMMANDS="ViewGrid,ToggleInspector"` runs command ids (comma separated) once the
-//!   first listing has loaded; `wait:N` pauses N frames between steps.
+//!   first listing has loaded; `wait:N` pauses N frames between steps, `select:NAME` puts
+//!   the cursor on an item of the focused tab, `filter:TEXT` types into the filter box.
 //! - `COCKPIT_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
 //!   ran and the UI settled; `COCKPIT_EXIT=1` quits afterwards.
 
@@ -18,8 +19,14 @@ pub struct Automation {
 }
 
 enum Step {
-    Run(CommandId),
+    Do(AutoAction),
     Wait(u64),
+}
+
+pub enum AutoAction {
+    Run(CommandId),
+    Select(String),
+    Filter(String),
 }
 
 impl Automation {
@@ -33,10 +40,16 @@ impl Automation {
         for part in cmds.unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(n) = part.strip_prefix("wait:") {
                 steps.push(Step::Wait(n.parse().unwrap_or(10)));
+            } else if let Some(n) = part.strip_prefix("select:") {
+                steps.push(Step::Do(AutoAction::Select(n.to_string())));
+                steps.push(Step::Wait(3));
+            } else if let Some(n) = part.strip_prefix("filter:") {
+                steps.push(Step::Do(AutoAction::Filter(n.to_string())));
+                steps.push(Step::Wait(3));
             } else {
                 match serde_json::from_str::<CommandId>(&format!("\"{part}\"")) {
                     Ok(id) => {
-                        steps.push(Step::Run(id));
+                        steps.push(Step::Do(AutoAction::Run(id)));
                         steps.push(Step::Wait(3));
                     }
                     Err(_) => eprintln!("cockpit: unknown command in COCKPIT_COMMANDS: {part}"),
@@ -55,7 +68,7 @@ impl Automation {
     }
 
     /// Called once per frame; returns commands to run now. `ready` = initial listings loaded.
-    pub fn tick(&mut self, ctx: &egui::Context, ready: bool) -> Vec<CommandId> {
+    pub fn tick(&mut self, ctx: &egui::Context, ready: bool) -> Vec<AutoAction> {
         self.frame += 1;
         ctx.request_repaint();
         let mut out = Vec::new();
@@ -65,7 +78,7 @@ impl Automation {
         }
         while !self.steps.is_empty() {
             match self.steps.remove(0) {
-                Step::Run(id) => out.push(id),
+                Step::Do(a) => out.push(a),
                 Step::Wait(n) => {
                     self.wait_until = self.frame + n;
                     return out;

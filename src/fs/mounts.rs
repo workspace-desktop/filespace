@@ -214,7 +214,7 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
         ("TEMPLATES", "Templates"),
         ("PUBLICSHARE", "Public"),
     ] {
-        let path = xdg.get(key).cloned().or_else(|| fallback(key));
+        let path = xdg.get(key).cloned().or_else(|| fallback(key)).or_else(|| Some(home.join(label)));
         if let Some(p) = path {
             // xdg-user-dirs sets disabled entries to $HOME itself
             if p != home && p.is_dir() {

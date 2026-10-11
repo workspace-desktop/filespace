@@ -46,7 +46,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
             // ---- Places
             section(ui, sh, "places", "Places", |ui, sh| {
                 let places = sh.places.to_vec();
-                for (label, path) in &places {
+                for (label, path) in places.iter().filter(|(_, p)| *p != trash) {
                     let info = probes.get(path).copied();
                     let spec = RowSpec {
                         icon: place_icon(label, path),

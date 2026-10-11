@@ -1487,8 +1487,25 @@ impl eframe::App for CockpitApp {
         self.handle_keys(&ctx);
         if let Some(auto) = self.automation.as_mut() {
             let ready = self.ws.all_tabs().all(|t| matches!(t.listing.state, ScanState::Done | ScanState::Error(_)));
-            for id in auto.tick(&ctx, ready) {
-                self.actions.push(Action::Run(id));
+            for a in auto.tick(&ctx, ready) {
+                match a {
+                    crate::automation::AutoAction::Run(id) => self.actions.push(Action::Run(id)),
+                    crate::automation::AutoAction::Select(name) => {
+                        let t = self.ws.tab_mut();
+                        if let Some(e) = t.listing.entries.iter().find(|e| e.name == name) {
+                            let p = e.path.clone();
+                            t.selection = [p.clone()].into_iter().collect();
+                            t.anchor = Some(p.clone());
+                            t.cursor = Some(p);
+                            t.scroll_to_cursor = true;
+                        }
+                    }
+                    crate::automation::AutoAction::Filter(text) => {
+                        let t = self.ws.tab_mut();
+                        t.query.text = text;
+                        t.visible_dirty = true;
+                    }
+                }
             }
         }
         self.recompute_visible();
