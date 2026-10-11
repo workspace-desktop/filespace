@@ -313,7 +313,7 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         );
         ui.add_space(8.0);
 
-        egui::Grid::new(("conflict-grid", id)).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
+        egui::Grid::new(("conflict-grid", id)).striped(false).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
             side_rows(ui, t, "Incoming", &c.source, infos.0.as_ref());
             side_rows(ui, t, "Existing", &c.dest, infos.1.as_ref());
         });

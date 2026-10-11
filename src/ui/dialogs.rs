@@ -431,7 +431,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                 format!("{} {}: {}", ph::WARNING_CIRCLE, it.path.display(), it.error.as_deref().unwrap_or("")),
             );
         }
-        egui::Grid::new(id.with("grid")).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+        egui::Grid::new(id.with("grid")).striped(false).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
             let key = |ui: &mut egui::Ui, k: &str| {
                 ui.label(RichText::new(k).color(theme.text_dim));
             };
@@ -511,7 +511,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         if !ok.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new("Permissions").strong().color(theme.text));
-            egui::Grid::new(id.with("perm")).num_columns(4).spacing([16.0, 3.0]).show(ui, |ui| {
+            egui::Grid::new(id.with("perm")).striped(false).num_columns(4).spacing([16.0, 3.0]).show(ui, |ui| {
                 ui.label("");
                 for h in ["Read", "Write", "Execute"] {
                     ui.label(RichText::new(h).small().color(theme.text_dim));

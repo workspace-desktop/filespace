@@ -473,16 +473,9 @@ fn name_of(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-/// Human size (1024-based, one decimal).
+/// Human size; same formatting as the file lists.
 pub fn fmt_size(b: u64) -> String {
-    const U: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
-    let mut v = b as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < U.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+    crate::query::format_size(b)
 }
 
 /// Split typed text into (folder part as typed incl. trailing '/', last segment).
