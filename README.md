@@ -273,5 +273,5 @@ This does not delete folders or change bookmarks.
 
 ## License
 
-Cockpit is released under the [MIT License](LICENSE). `vendor/xattr` keeps its
+Cockpit is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
 upstream MIT/Apache-2.0 licenses.
