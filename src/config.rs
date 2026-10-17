@@ -41,6 +41,7 @@ pub enum NewFolderView {
     List,
     Icons,
     Tree,
+    Columns,
 }
 
 impl NewFolderView {
@@ -52,6 +53,7 @@ impl NewFolderView {
             NewFolderView::List => Some(ViewMode::List),
             NewFolderView::Icons => Some(ViewMode::Grid),
             NewFolderView::Tree => Some(ViewMode::Tree),
+            NewFolderView::Columns => Some(ViewMode::Columns),
         }
     }
 }
@@ -81,6 +83,8 @@ pub struct Config {
     /// Mouse-wheel scroll speed multiplier (1.0 ≈ three rows per wheel notch).
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
+    pub inspector_keep_playing: bool,
+    pub inspector_audio_view: crate::ui::audio_visual::AudioView,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
     pub rounded_corners: bool,
@@ -89,11 +93,14 @@ pub struct Config {
     /// Opacity (0..1) applied to unfocused panels' content.
     pub inactive_panel_opacity: f32,
     pub show_tooltips: bool,
+    pub show_diagnostics: bool,
     // files
     pub show_hidden: bool,
     pub show_extensions: bool,
     pub folders_first: bool,
     pub compact_paths: bool,
+    /// Open GoTo instead of editing the path inline when clicking the path bar.
+    pub breadcrumb_popup: bool,
     pub show_thumbnails: bool,
     pub click_mode: ClickMode,
     pub background_double_click_up: bool,
@@ -110,6 +117,8 @@ pub struct Config {
     pub new_folder_view: NewFolderView,
     // layout
     pub show_sidebar: bool,
+    /// Places hidden by the user; paths also identify virtual Recent/Starred entries.
+    pub hidden_places: Vec<PathBuf>,
     pub sidebar_width: f32,
     pub show_inspector: bool,
     pub inspector_dock: InspectorDock,
@@ -117,6 +126,10 @@ pub struct Config {
     // integration
     /// Terminal command; `{dir}` is replaced with the folder. Empty = auto-detect.
     pub terminal: String,
+    pub vcs_git: bool,
+    pub vcs_jj: bool,
+    pub vcs_breezy: bool,
+    pub vcs_mercurial: bool,
     /// Directories skipped while flattening/searching.
     pub search_ignore: Vec<String>,
     pub keymap: Keymap,
@@ -142,16 +155,20 @@ impl Default for Config {
             ui_font_follow_system: true,
             scroll_speed: 1.0,
             inspector_font_size: 13.0,
+            inspector_keep_playing: false,
+            inspector_audio_view: Default::default(),
             density: 1,
             rounded_corners: true,
             animations: true,
             alternating_rows: true,
             inactive_panel_opacity: 0.85,
             show_tooltips: true,
+            show_diagnostics: false,
             show_hidden: false,
             show_extensions: true,
             folders_first: true,
             compact_paths: false,
+            breadcrumb_popup: false,
             show_thumbnails: true,
             click_mode: ClickMode::Double,
             background_double_click_up: true,
@@ -165,11 +182,16 @@ impl Default for Config {
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,
             show_sidebar: true,
+            hidden_places: Vec::new(),
             sidebar_width: 200.0,
             show_inspector: false,
             inspector_dock: InspectorDock::Right,
             inspector_size: 340.0,
             terminal: String::new(),
+            vcs_git: false,
+            vcs_jj: false,
+            vcs_breezy: false,
+            vcs_mercurial: false,
             search_ignore: vec![".git".into(), ".svn".into(), ".hg".into(), "node_modules".into(), "target".into()],
             keymap: Keymap::default(),
             favorite_commands: vec![],
@@ -220,6 +242,7 @@ pub struct FolderRule {
 pub struct UserData {
     pub schema_version: u32,
     pub bookmarks: Vec<Bookmark>,
+    pub starred: Vec<PathBuf>,
     /// Most recent first.
     pub recents: Vec<PathBuf>,
     pub layouts: BTreeMap<String, Layout>,
@@ -231,6 +254,7 @@ impl Default for UserData {
         UserData {
             schema_version: SCHEMA_VERSION,
             bookmarks: vec![],
+            starred: vec![],
             recents: vec![],
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
@@ -280,6 +304,7 @@ pub struct Session {
 }
 
 pub fn config_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") { return PathBuf::from(path); }
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cockpit")
 }
 
@@ -368,6 +393,7 @@ mod tests {
     fn partial_config_loads_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
+        assert!(c.hidden_places.is_empty());
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
     }
 

@@ -143,6 +143,8 @@ pub enum ViewMode {
     Grid,
     /// Inline expandable tree.
     Tree,
+    /// Finder-style hierarchy, one directory per column.
+    Columns,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -151,6 +153,7 @@ pub enum SortKey {
     Name,
     Size,
     Modified,
+    Activity,
     Created,
     Type,
 }

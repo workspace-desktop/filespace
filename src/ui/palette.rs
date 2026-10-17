@@ -27,7 +27,13 @@ pub const PAGE_ROWS: usize = 8;
 /// Show a palette-style modal: centered horizontally near the top of the window, theme popup
 /// fill, subtle shadow, light backdrop. Returns the closure result and whether the backdrop
 /// (outside the popup) was clicked.
-pub fn popup_shell<R>(ctx: &egui::Context, id: Id, theme: &Theme, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+pub fn popup_shell<R>(
+    ctx: &egui::Context,
+    id: Id,
+    theme: &Theme,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
     let screen = ctx.content_rect();
     let width = width.min(screen.width() - 32.0).max(200.0);
     let top = (screen.height() * 0.08).clamp(24.0, 72.0);
@@ -46,7 +52,13 @@ pub fn popup_shell<R>(ctx: &egui::Context, id: Id, theme: &Theme, width: f32, ad
 }
 
 /// Centered modal dialog (Confirm/Prompt/Properties…), same styling as the popups.
-pub fn dialog_shell<R>(ctx: &egui::Context, id: Id, theme: &Theme, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+pub fn dialog_shell<R>(
+    ctx: &egui::Context,
+    id: Id,
+    theme: &Theme,
+    width: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
     let screen = ctx.content_rect();
     let width = width.min(screen.width() - 32.0).max(200.0);
     let resp = egui::Modal::new(id)
@@ -205,7 +217,12 @@ pub fn search_field_with_icon(
                 .frame(egui::Frame::NONE)
                 .desired_width(f32::INFINITY)
                 .return_key(None)
-                .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+                .event_filter(egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                })
                 .margin(vec2(4.0, 6.0))
                 .show(ui)
                 .response
@@ -232,7 +249,11 @@ pub fn keep_focus(resp: &Response) {
 
 /// (text, dim text) colors for a row in the given state.
 pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
-    if selected { (theme.selection_text, theme.selection_text.gamma_multiply(0.75)) } else { (theme.text, theme.text_dim) }
+    if selected {
+        (theme.selection_text, theme.selection_text.gamma_multiply(0.75))
+    } else {
+        (theme.text, theme.text_dim)
+    }
 }
 
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
@@ -458,7 +479,12 @@ struct PalRow {
     recent: bool,
 }
 
-fn palette_rows(state: &mut PaletteState, sh: &Shared, favs: &[CommandId], recent: &[CommandId]) -> Vec<PalRow> {
+fn palette_rows(
+    state: &mut PaletteState,
+    cfg: &crate::config::Config,
+    favs: &[CommandId],
+    recent: &[CommandId],
+) -> Vec<PalRow> {
     let q = state.text.trim();
     if q.is_empty() {
         let mut rows: Vec<PalRow> = Vec::new();
@@ -477,7 +503,7 @@ fn palette_rows(state: &mut PaletteState, sh: &Shared, favs: &[CommandId], recen
     }
     let mut scored: Vec<(u32, PalRow)> = Vec::new();
     for &id in CommandId::ALL {
-        let keys = sh.cfg.keymap.keys_for(id).join(" ");
+        let keys = cfg.keymap.keys_for(id).join(" ");
         let cat_label = format!("{} {}", id.category(), id.label());
         let label = state.fuzzy.indices(q, id.label());
         let mut best = label.as_ref().map(|(s, _)| s.saturating_mul(2).saturating_add(10)).unwrap_or(0);
@@ -504,12 +530,19 @@ fn palette_rows(state: &mut PaletteState, sh: &Shared, favs: &[CommandId], recen
     scored.into_iter().map(|(_, r)| r).collect()
 }
 
+#[allow(dead_code)] // consumed by the optional GPUI binary
+pub(crate) fn native_commands(text: &str, cfg: &crate::config::Config, ctx: &egui::Context) -> Vec<CommandId> {
+    let mut state = PaletteState::default();
+    state.text = text.to_owned();
+    palette_rows(&mut state, cfg, &cfg.favorite_commands, &recent_commands(ctx)).into_iter().map(|row| row.id).collect()
+}
+
 pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: &Workspace) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
     let favs: Vec<CommandId> = state.favorites_changed.clone().unwrap_or_else(|| sh.cfg.favorite_commands.clone());
     let recent = recent_commands(ctx);
-    let rows = palette_rows(state, sh, &favs, &recent);
+    let rows = palette_rows(state, sh.cfg, &favs, &recent);
 
     let keys = list_keys(ctx, &mut state.selected, rows.len());
     if keys.moved {
@@ -532,7 +565,15 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
     let scroll = std::mem::replace(&mut state.scroll, false);
     let id = Id::new("cockpit_palette");
     let ((), outside) = popup_shell(ctx, id, &theme, POPUP_WIDTH, |ui| {
-        let r = search_field_with_icon(ui, &theme, id.with("q"), &mut state.text, "Run a command…", just_opened, ph::COMMAND);
+        let r = search_field_with_icon(
+            ui,
+            &theme,
+            id.with("q"),
+            &mut state.text,
+            "Run a command…",
+            just_opened,
+            ph::COMMAND,
+        );
         keep_focus(&r);
         if r.changed() {
             state.selected = 0;
@@ -581,8 +622,11 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
                 if star.clicked() {
                     toggle_fav = Some(row.id);
                 }
-                let star =
-                    star.on_hover_text(if row.fav { "Remove from favorites (Ctrl+D)" } else { "Add to favorites (Ctrl+D)" });
+                let star = star.on_hover_text(if row.fav {
+                    "Remove from favorites (Ctrl+D)"
+                } else {
+                    "Add to favorites (Ctrl+D)"
+                });
                 let _ = star;
                 right -= 24.0;
                 // shortcut chips
@@ -601,14 +645,23 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
                     highlight_job(row.id.label(), &row.hl, body.clone(), text, hl),
                     w,
                 );
-                paint_job(ui, egui::pos2(x1, rect.top() + 19.0), plain_job(row.id.description(), small.clone(), dim), w);
+                paint_job(
+                    ui,
+                    egui::pos2(x1, rect.top() + 19.0),
+                    plain_job(row.id.description(), small.clone(), dim),
+                    w,
+                );
                 if resp.clicked() {
                     state.selected = i;
                     run = Some(row.id);
                 }
             }
         });
-        key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "run"), ("Ctrl+D", "favorite"), ("Escape", "dismiss")]);
+        key_hints(
+            ui,
+            &theme,
+            &[("Up Down", "navigate"), ("Enter", "run"), ("Ctrl+D", "favorite"), ("Escape", "dismiss")],
+        );
     });
 
     if let Some(c) = toggle_fav {
@@ -674,7 +727,11 @@ mod smoke {
         }
 
         /// Run one frame with `events`; `f` gets a Shared and the workspace.
-        fn frame<R>(&mut self, events: Vec<Event>, mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R) -> R {
+        fn frame<R>(
+            &mut self,
+            events: Vec<Event>,
+            mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R,
+        ) -> R {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
                 events,
@@ -792,8 +849,8 @@ mod smoke {
         assert!(st.pending_bind.is_some(), "Ctrl+T conflicts with New Tab");
         st.pending_bind = None;
         st.capturing = Some(CommandId::Quit);
-        let (keep, c) =
-            env.frame(vec![key(Key::F12, Modifiers::CTRL.plus(Modifiers::ALT))], |c, sh, _| options::show(c, &mut st, sh));
+        let (keep, c) = env
+            .frame(vec![key(Key::F12, Modifiers::CTRL.plus(Modifiers::ALT))], |c, sh, _| options::show(c, &mut st, sh));
         assert!(keep);
         assert!(c.unwrap().keymap.keys_for(CommandId::Quit).contains(&"Ctrl+Alt+F12".to_string()));
         // every category renders

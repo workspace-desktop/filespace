@@ -1,0 +1,19 @@
+<!doctype html><html><head><meta charset="utf-8"><style>
+body{font-family:var(--font-sans,system-ui);color:var(--foreground);font-size:14px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:0 0 18px}
+strong{font-size:17px} select{font:inherit;background:var(--secondary);color:var(--foreground);border:1px solid var(--border);border-radius:6px;padding:6px 9px}
+section{margin-bottom:22px} .name{margin-bottom:9px;font-weight:600}.row{display:grid;grid-template-columns:44px 1fr 78px;align-items:center;gap:12px;margin:8px 0}
+.track{height:15px;background:var(--secondary);border-radius:3px;overflow:hidden}.bar{height:100%;border-radius:3px;transition:width .2s}.egui{background:#668fe7}.gpui{background:#e99b4c}
+.value{font-variant-numeric:tabular-nums;text-align:right}.note{font-size:12px;line-height:1.6;color:var(--muted-foreground);margin:10px 0 0}
+@media(prefers-reduced-motion:reduce){.bar{transition:none}}
+</style></head><body>
+<div class="top"><strong>Release-build memory</strong><label><select id="metric" aria-label="Memory metric"><option value="rss">RSS</option><option value="pss">PSS</option><option value="uss">USS</option></select></label></div>
+<div id="chart"></div><p id="definition" class="note"></p>
+<p class="note">Three trials per edition on this machine, matching settings and folders. Main-process host RAM only; excludes GPU memory and helper processes. GPUI’s sampled idle CPU was higher (about 2–3% of one core versus 0.3–0.5%).</p>
+<script>
+const data=[{name:"10,000 files · Details view",egui:{rss:184.84375,pss:142.3203125,uss:132.23828125},gpui:{rss:79.8671875,pss:57.892578125,uss:51.671875}},{name:"Grid view + image inspector",egui:{rss:185.9453125,pss:142.8779296875,uss:132.71875},gpui:{rss:79.75,pss:56.9248046875,uss:50.30078125}}];
+const descriptions={rss:"RSS: all resident pages, including shared pages.",pss:"PSS: resident pages, with shared memory apportioned between processes.",uss:"USS: resident memory private to this process."};
+function render(){const metric=document.querySelector("#metric").value;const max=Math.max(...data.flatMap(d=>[d.egui[metric],d.gpui[metric]]));document.querySelector("#chart").innerHTML=data.map(d=>'<section><div class="name">'+d.name+'</div>'+["egui","gpui"].map(k=>'<div class="row"><span>'+k+'</span><div class="track"><div class="bar '+k+'" style="width:'+(100*d[k][metric]/max)+'%"></div></div><span class="value">'+d[k][metric].toFixed(1)+' MiB</span></div>').join("")+'</section>').join("");document.querySelector("#definition").textContent=descriptions[metric]}
+document.querySelector("#metric").addEventListener("change",render);render();
+console.log("Memory chart: two workloads, three memory metrics, measured trial medians.");
+</script></body></html>

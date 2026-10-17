@@ -208,6 +208,12 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             }
         }
     }
+    let paths = tab.targets();
+    let all_starred = !paths.is_empty() && paths.iter().all(|p| sh.user.starred.contains(p));
+    if entry(ui, sh, ph::STAR, if all_starred { "Remove from Starred" } else { "Add to Starred" }, Some(CommandId::ToggleStar), !paths.is_empty()) {
+        sh.act(Action::SetStarred { paths, starred: !all_starred });
+        ui.close();
+    }
     cmd(ui, sh, ph::TERMINAL_WINDOW, CommandId::OpenTerminal);
     let scripts = crate::fs::scripts::cached();
     let theme = sh.theme.clone();
@@ -259,6 +265,7 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         check_cmd(ui, sh, p.mode == ViewMode::List, "List", CommandId::ViewList);
         check_cmd(ui, sh, p.mode == ViewMode::Grid, "Icons", CommandId::ViewGrid);
         check_cmd(ui, sh, p.mode == ViewMode::Tree, "Tree", CommandId::ViewTree);
+        check_cmd(ui, sh, p.mode == ViewMode::Columns, "Columns", CommandId::ViewColumns);
         ui.separator();
         cmd(ui, sh, ph::PLUS, CommandId::ZoomIn);
         cmd(ui, sh, ph::X, CommandId::ZoomOut);

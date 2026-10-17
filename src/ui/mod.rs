@@ -3,6 +3,8 @@
 //! frame is drawn. Per-tab view state (cursor, selection, scroll, inline rename) is mutated
 //! directly by the views since it is pure UI state.
 
+pub mod wake;
+pub mod diagnostics;
 pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
@@ -12,11 +14,13 @@ pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;
+pub mod media;
 pub mod jobs;
 pub mod options;
 pub mod palette;
 pub mod panel;
 pub mod sidebar;
+pub mod source_control;
 pub mod sysicons;
 pub mod theme;
 pub mod views;
@@ -42,8 +46,10 @@ pub const BOLD_FAMILY: &str = "bold";
 /// desktop fonts and the per-script fallbacks never overwrite each other.
 #[derive(Default)]
 struct FontState {
+    /// Shared with egui font definitions: cloning an owned FontData copies the entire
+    /// font file (about 19 MiB for the CJK collection alone).
     /// Per-script fallbacks (CJK, Thai, …); `None` until loaded.
-    fallback: Option<Vec<(String, egui::FontData)>>,
+    fallback: Option<Vec<(String, std::sync::Arc<egui::FontData>)>>,
     fallback_loading: bool,
     /// Requested desktop (UI family, mono family) and the fonts loaded for it.
     desktop_key: Option<(String, String)>,
@@ -52,9 +58,9 @@ struct FontState {
 
 #[derive(Default, Clone)]
 struct DesktopFonts {
-    ui: Option<egui::FontData>,
-    ui_bold: Option<egui::FontData>,
-    mono: Option<egui::FontData>,
+    ui: Option<std::sync::Arc<egui::FontData>>,
+    ui_bold: Option<std::sync::Arc<egui::FontData>>,
+    mono: Option<std::sync::Arc<egui::FontData>>,
 }
 
 static FONTS: std::sync::Mutex<Option<FontState>> = std::sync::Mutex::new(None);
@@ -83,7 +89,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     std::thread::spawn(move || {
         let extra = system_fallback_fonts();
         with_font_state(|s| {
-            s.fallback = Some(extra);
+            s.fallback = Some(extra.into_iter().map(|(name, data)| (name, std::sync::Arc::new(data))).collect());
             s.fallback_loading = false;
         });
         ctx.set_fonts(compose_fonts());
@@ -111,9 +117,9 @@ pub fn install_desktop_fonts(ctx: &egui::Context, desktop: &crate::desktop::Desk
     std::thread::spawn(move || {
         let (ui_family, mono_family) = &key;
         let loaded = DesktopFonts {
-            ui: load_system_font(ui_family, false),
-            ui_bold: load_system_font(ui_family, true),
-            mono: load_system_font(mono_family, false),
+            ui: load_system_font(ui_family, false).map(std::sync::Arc::new),
+            ui_bold: load_system_font(ui_family, true).map(std::sync::Arc::new),
+            mono: load_system_font(mono_family, false).map(std::sync::Arc::new),
         };
         let current = with_font_state(|s| {
             let current = s.desktop_key.as_ref() == Some(&key);
@@ -136,22 +142,22 @@ fn compose_fonts() -> egui::FontDefinitions {
     egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
     let (desktop, fallback) = with_font_state(|s| (s.desktop.clone(), s.fallback.clone().unwrap_or_default()));
     if let Some(ui) = desktop.ui {
-        fonts.font_data.insert("system-ui".into(), std::sync::Arc::new(ui));
+        fonts.font_data.insert("system-ui".into(), ui);
         fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system-ui".into());
     }
     if let Some(mono) = desktop.mono {
-        fonts.font_data.insert("system-mono".into(), std::sync::Arc::new(mono));
+        fonts.font_data.insert("system-mono".into(), mono);
         fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "system-mono".into());
     }
     for (name, data) in fallback {
-        fonts.font_data.insert(name.clone(), std::sync::Arc::new(data));
+        fonts.font_data.insert(name.clone(), data);
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(fam).or_default().push(name.clone());
         }
     }
     let mut bold = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Some(b) = desktop.ui_bold {
-        fonts.font_data.insert("system-ui-bold".into(), std::sync::Arc::new(b));
+        fonts.font_data.insert("system-ui-bold".into(), b);
         bold.insert(0, "system-ui-bold".into());
     }
     fonts.families.insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
@@ -493,3 +499,7 @@ mod font_tests {
     }
 }
 
+
+pub mod audio_visual;
+
+pub mod model_preview;

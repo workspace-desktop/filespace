@@ -375,7 +375,12 @@ impl ThumbCache {
 
     /// Did a previous attempt for this exact file version fail?
     pub fn has_failed(&self, uri: &str, stamp: FileStamp) -> bool {
-        Self::read_small(&self.fail_path(uri)).is_some_and(|b| thumb_matches(&b, stamp))
+        Self::read_small(&self.fail_path(uri)).is_some_and(|b| {
+            thumb_matches(&b, stamp) && png_text_chunks(&b).is_some_and(|texts| {
+                // Retry failures recorded before the FFmpeg fallback was introduced.
+                text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
+            })
+        })
     }
 
     fn stamp_texts(uri: &str, stamp: FileStamp, mime: Option<&str>) -> Vec<(&'static str, String)> {
@@ -394,7 +399,9 @@ impl ThumbCache {
     /// Remember that thumbnailing this file version failed (1×1 PNG in `fail/cockpit/`).
     pub fn record_failure(&self, uri: &str, stamp: FileStamp, mime: Option<&str>) -> std::io::Result<()> {
         let img = image::RgbaImage::new(1, 1);
-        let png = encode_png(&img, &Self::stamp_texts(uri, stamp, mime)).map_err(std::io::Error::other)?;
+        let mut texts = Self::stamp_texts(uri, stamp, mime);
+        texts.push(("Cockpit::PreviewVersion", "2".into()));
+        let png = encode_png(&img, &texts).map_err(std::io::Error::other)?;
         write_atomic(&self.fail_path(uri), &png)
     }
 
@@ -440,8 +447,19 @@ impl ThumbCache {
         let uri = file_uri(path);
         create_private_dir(&self.scratch).map_err(|e| e.to_string())?;
         let out = temp_name(&self.scratch, "png");
-        let res = run_thumbnailer(t, path, &uri, &out, size.px(), THUMBNAILER_TIMEOUT, cancel)
+        let started = Instant::now();
+        let mut res = run_thumbnailer(t, path, &uri, &out, size.px(), THUMBNAILER_TIMEOUT, cancel)
             .and_then(|()| load_output(&out, size.px()));
+        // Some desktop thumbnailers fail on short clips. Decode the first frame directly
+        // with FFmpeg, within the original timeout, before recording a permanent failure.
+        if res.is_err() && mime.starts_with("video/") && !cancel.load(Ordering::Relaxed)
+            && let Some(fallback) = video_thumbnailer()
+            && t.name != fallback.name
+            && let Some(remaining) = THUMBNAILER_TIMEOUT.checked_sub(started.elapsed())
+        {
+            res = run_thumbnailer(fallback, path, &uri, &out, size.px(), remaining, cancel)
+                .and_then(|()| load_output(&out, size.px()));
+        }
         let _ = std::fs::remove_file(&out);
         match res {
             Ok(img) => {
@@ -844,13 +862,29 @@ impl Registry {
     /// The thumbnailer for this file name and its MIME type.
     pub fn for_path(&self, path: &Path) -> Option<(&Thumbnailer, String)> {
         let mime = self.mime_for(path)?;
-        self.for_mime(&mime).map(|t| (t, mime))
+        self.for_mime(&mime).or_else(|| mime.starts_with("video/").then(video_thumbnailer).flatten()).map(|t| (t, mime))
     }
 
     #[allow(dead_code)]
     pub fn thumbnailers(&self) -> &[Thumbnailer] {
         &self.thumbnailers
     }
+}
+
+/// Built-in video still reader when no desktop thumbnailer is installed or it fails.
+fn video_thumbnailer() -> Option<&'static Thumbnailer> {
+    static T: OnceLock<Option<Thumbnailer>> = OnceLock::new();
+    T.get_or_init(|| {
+        find_program("ffmpeg")?;
+        Some(Thumbnailer {
+            name: "cockpit-ffmpeg".into(),
+            try_exec: None,
+            exec: ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", "%i", "-frames:v", "1",
+                "-vf", "scale=%s:%s:force_original_aspect_ratio=decrease", "-threads", "1", "%o"]
+                .into_iter().map(String::from).collect(),
+            mime_types: Vec::new(),
+        })
+    }).as_ref()
 }
 
 /// The system registry, loaded once (call early from a background thread to warm it).
@@ -1029,6 +1063,9 @@ mod tests {
 
         // failure cache
         assert!(!cache.has_failed(&uri, stamp));
+        let legacy = encode_png(&image::RgbaImage::new(1, 1), &ThumbCache::stamp_texts(&uri, stamp, None)).unwrap();
+        write_atomic(&cache.fail_path(&uri), &legacy).unwrap();
+        assert!(!cache.has_failed(&uri, stamp), "old failures must retry the new reader");
         cache.record_failure(&uri, stamp, None).unwrap();
         assert!(d.join("thumbnails/fail/cockpit").join(format!("{}.png", md5_hex(uri.as_bytes()))).is_file());
         assert!(cache.has_failed(&uri, stamp));

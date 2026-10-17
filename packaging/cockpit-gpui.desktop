@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Cockpit (GPUI Experimental)
+GenericName=File Manager
+Comment=Experimental GPUI edition of Cockpit; egui is the primary application
+Exec=cockpit-gpui %U
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;browser;manager;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=cockpit-gpui

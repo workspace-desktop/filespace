@@ -1,0 +1,305 @@
+//! Finder-style directory columns. The focused directory remains the normal tab listing,
+//! so commands, selection, clipboard and the inspector keep their existing semantics.
+use super::*;
+use crate::{config::Config, fs::dirload::DirService, workspace::BrowserColumn};
+
+pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
+    if !tab.columns_active() {
+        return;
+    }
+    if changed || tab.column_current.is_none() {
+        tab.column_current = Some(BrowserColumn {
+            path: tab.location.clone(),
+            entries: Arc::new(
+                tab.visible
+                    .order
+                    .iter()
+                    .map(|&i| tab.listing.entries[i].clone())
+                    .collect(),
+            ),
+            state: tab.listing.state.clone(),
+        });
+    }
+    let next = tab
+        .cursor_entry()
+        .filter(|entry| entry.is_dir())
+        .map(|entry| entry.path.clone());
+    let different = tab.column_preview.as_ref().map(|column| &column.path) != next.as_ref();
+    if different {
+        tab.tree_expanded.clear();
+        tab.tree_children.clear();
+        tab.column_preview = None;
+        if let Some(path) = &next {
+            tab.tree_expanded.insert(path.clone());
+            tab.tree_children.insert(
+                path.clone(),
+                crate::model::Listing {
+                    state: ScanState::Loading,
+                    ..Default::default()
+                },
+            );
+            dirs.load_children(tab.id, tab.generation, path.clone(), cfg.show_hidden);
+        }
+    }
+    if different || changed {
+        if let Some(path) = next {
+            if let Some(listing) = tab.tree_children.get(&path) {
+                let mut child = Tab::new(path.clone(), tab.prefs.clone());
+                child.listing = listing.clone();
+                child.query.show_files = tab.query.show_files;
+                child.query.show_folders = tab.query.show_folders;
+                child.query.types = tab.query.types.clone();
+                let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p));
+                tab.column_preview = Some(BrowserColumn {
+                    path,
+                    entries: Arc::new(
+                        visible
+                            .order
+                            .iter()
+                            .map(|&i| listing.entries[i].clone())
+                            .collect(),
+                    ),
+                    state: listing.state.clone(),
+                });
+            }
+        }
+    }
+}
+
+pub fn frames(tab: &Tab) -> Vec<BrowserColumn> {
+    tab.column_ancestors
+        .iter()
+        .chain(tab.column_current.iter())
+        .chain(tab.column_preview.iter())
+        .cloned()
+        .collect()
+}
+
+pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
+    let columns = frames(tab);
+    let active = tab.column_ancestors.len();
+    let row_h = env.row_h;
+    let height = ui.available_height();
+    let page = ((height - 30.) / row_h).max(1.) as usize;
+    if keyboard_allowed(ui, tab, env.focused) {
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            sh.run(CommandId::GoUp);
+        }
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight))
+            && tab.cursor_entry().is_some_and(|e| e.is_dir())
+        {
+            sh.run(CommandId::OpenItem);
+        }
+    }
+    if let Some(column) = columns.get(active) {
+        let items = column.entries.iter().collect::<Vec<_>>();
+        keyboard(ui, tab, &items, env.focused, &|pos, nav| {
+            step_linear(pos, items.len(), nav, page)
+        });
+    }
+    egui::ScrollArea::horizontal()
+        .id_salt(("finder-columns", tab.id))
+        .auto_shrink([false, false])
+        .stick_to_right(true)
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 1.;
+                for (index, column) in columns.iter().enumerate() {
+                    ui.allocate_ui_with_layout(
+                        vec2(260., height),
+                        egui::Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(260.);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        column
+                                            .path
+                                            .file_name()
+                                            .unwrap_or_default()
+                                            .to_string_lossy(),
+                                    )
+                                    .strong(),
+                                )
+                                .truncate(),
+                            );
+                            ui.separator();
+                            let items = column.entries.iter().collect::<Vec<_>>();
+                            match &column.state {
+                                ScanState::Error(error) => {
+                                    ui.colored_label(sh.theme.error, error);
+                                }
+                                ScanState::Loading | ScanState::Idle => {
+                                    ui.weak("Loading…");
+                                }
+                                _ if items.is_empty() => {
+                                    ui.weak("Empty folder");
+                                }
+                                _ => {}
+                            }
+                            let mut scroll = egui::ScrollArea::vertical();
+                            if index == active && tab.scroll_to_cursor {
+                                if let Some(row) = items
+                                    .iter()
+                                    .position(|e| tab.cursor.as_ref() == Some(&e.path))
+                                {
+                                    scroll = scroll.vertical_scroll_offset(
+                                        (row as f32 * row_h - (height - 35.) / 2.).max(0.),
+                                    );
+                                    tab.scroll_to_cursor = false;
+                                }
+                            }
+                            scroll
+                                .id_salt(("finder-column", tab.id, &column.path))
+                                .auto_shrink([false, false])
+                                .max_height(height - 35.)
+                                .show_rows(ui, row_h, items.len(), |ui, range| {
+                                    for k in range {
+                                        let entry = items[k];
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            vec2(258., row_h),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if index == active {
+                                            let outcome = item_interact(
+                                                ui, sh, tab, env, &items, k, &response, rect,
+                                                rect.min,
+                                            );
+                                            if outcome.drop_ok {
+                                                drop_logic(
+                                                    ui,
+                                                    sh,
+                                                    tab,
+                                                    env,
+                                                    rect,
+                                                    Some(&entry.path),
+                                                );
+                                            }
+                                            if tab.scroll_to_cursor
+                                                && tab.cursor.as_ref() == Some(&entry.path)
+                                            {
+                                                ui.scroll_to_rect(rect, Some(Align::Center));
+                                                tab.scroll_to_cursor = false;
+                                            }
+                                        } else if response.clicked() {
+                                            sh.act(Action::SelectColumnItem {
+                                                tab: tab.id,
+                                                dir: column.path.clone(),
+                                                path: entry.path.clone(),
+                                            });
+                                        }
+                                        let selected = if index == active {
+                                            tab.selection.contains(&entry.path)
+                                                || tab.cursor.as_ref() == Some(&entry.path)
+                                        } else {
+                                            columns
+                                                .get(index + 1)
+                                                .is_some_and(|next| next.path == entry.path)
+                                        };
+                                        let p = ui.painter();
+                                        if selected || response.hovered() {
+                                            p.rect_filled(
+                                                rect,
+                                                4.,
+                                                if selected {
+                                                    sh.theme.selection
+                                                } else {
+                                                    sh.theme.hover
+                                                },
+                                            );
+                                        }
+                                        let icon = Rect::from_center_size(
+                                            egui::pos2(rect.left() + 15., rect.center().y),
+                                            vec2(20., 20.),
+                                        );
+                                        crate::ui::icons::paint_entry_icon(p, icon, entry, sh, 20.);
+                                        let text_rect = Rect::from_min_max(
+                                            egui::pos2(rect.left() + 30., rect.top()),
+                                            egui::pos2(rect.right() - 20., rect.bottom()),
+                                        );
+                                        if index == active
+                                            && tab
+                                                .rename
+                                                .as_ref()
+                                                .is_some_and(|r| r.path == entry.path)
+                                        {
+                                            rename_editor(ui, sh, tab, text_rect, &env.font);
+                                        } else {
+                                            let galley = p.layout_job(env.name_job(
+                                                env.display_name(entry),
+                                                sh.theme.text,
+                                                sh.theme.accent,
+                                                &env.font,
+                                                text_rect.width(),
+                                                1,
+                                                Align::LEFT,
+                                            ));
+                                            p.galley(
+                                                egui::pos2(
+                                                    text_rect.left(),
+                                                    rect.center().y - galley.size().y / 2.,
+                                                ),
+                                                galley,
+                                                sh.theme.text,
+                                            );
+                                        }
+                                        if entry.is_dir() {
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 12., rect.center().y),
+                                                egui::Align2::CENTER_CENTER,
+                                                egui_phosphor::regular::CARET_RIGHT,
+                                                env.font.clone(),
+                                                sh.theme.text_dim,
+                                            );
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                }
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, BrowserColumn, Tab};
+    use crate::model::{ScanState, ViewMode, ViewPrefs};
+    use std::path::Path;
+    #[test]
+    fn column_chain_descends_rewinds_and_resets_on_jump() {
+        let mut tab = Tab::new(
+            "/root".into(),
+            ViewPrefs {
+                mode: ViewMode::Columns,
+                ..Default::default()
+            },
+        );
+        tab.column_current = Some(BrowserColumn {
+            path: tab.location.clone(),
+            entries: Arc::new(vec![]),
+            state: ScanState::Done,
+        });
+        tab.column_navigate(Path::new("/root/child"));
+        assert_eq!(tab.column_ancestors.len(), 1);
+        tab.location = "/root/child".into();
+        tab.column_navigate(Path::new("/root"));
+        assert!(tab.column_ancestors.is_empty());
+        tab.location = "/root".into();
+        tab.column_current = Some(BrowserColumn {
+            path: tab.location.clone(),
+            entries: Arc::new(vec![]),
+            state: ScanState::Done,
+        });
+        tab.column_navigate(Path::new("/elsewhere"));
+        assert!(tab.column_ancestors.is_empty());
+        assert!(tab.column_current.is_none());
+    }
+    #[test]
+    fn columns_and_diagnostics_have_backwards_compatible_config() {
+        let cfg: crate::config::Config = serde_json::from_str("{}").unwrap();
+        assert!(!cfg.show_diagnostics);
+        let mode: ViewMode = serde_json::from_str("\"Columns\"").unwrap();
+        assert_eq!(mode, ViewMode::Columns);
+    }
+}

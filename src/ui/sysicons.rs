@@ -773,7 +773,7 @@ impl SystemIcons {
             });
             let index = ThemeIndex::build(&name);
             if tx.send(Loaded { epoch, index, extra }).is_ok() {
-                ctx.request_repaint();
+                crate::ui::wake::request(&ctx);
             }
         });
     }
@@ -998,7 +998,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if tx.send(Done { key: job.key, epoch: job.epoch, palette_ver: job.palette_ver, image }).is_err() {
             return;
         }
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 }
 

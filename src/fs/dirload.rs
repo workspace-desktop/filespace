@@ -44,6 +44,7 @@ pub struct LoadRequest {
     pub show_hidden: bool,
     /// Directory names skipped during flatten (e.g. ".git").
     pub ignore: Vec<String>,
+    pub starred: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,7 +70,7 @@ struct Out {
 impl Out {
     fn send(&self, ev: DirEvent) {
         if self.tx.send(ev).is_ok() {
-            self.ctx.request_repaint();
+            crate::ui::wake::request(&self.ctx);
         }
     }
 }
@@ -285,7 +286,23 @@ fn run_job(job: Job, out: &Out) {
                     out.send(DirEvent::Listing { tab: req.tab, generation, path: req.path.clone(), listing });
                 }
             };
-            if req.flatten {
+            if crate::fs::starred::is_starred(&req.path) {
+                let mut entries = Vec::new(); let mut errors = 0;
+                for path in &req.starred {
+                    if cancelled() { return; }
+                    match Entry::from_path(path) {
+                        Ok(mut e) => { e.rel_parent = path.parent().map(|p| p.display().to_string()); entries.push(e); }
+                        Err(_) => errors += 1,
+                    }
+                }
+                send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
+            } else if crate::fs::recent::is_recent(&req.path) {
+                if let Some(home) = dirs::home_dir() {
+                    crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
+                } else {
+                    send(Listing { entries: Arc::default(), state: ScanState::Error("Home folder unavailable".into()), error_count: 0 });
+                }
+            } else if req.flatten {
                 flatten_scan(&req, &cancelled, &send);
             } else if let Some(listing) = list_dir(&req.path, &cancelled) {
                 send(listing);
@@ -672,7 +689,7 @@ mod tests {
     }
 
     fn req(tab: TabId, generation: u64, path: &Path, flatten: bool) -> LoadRequest {
-        LoadRequest { tab, generation, path: path.to_path_buf(), flatten, show_hidden: false, ignore: vec!["node_modules".into()] }
+        LoadRequest { tab, generation, path: path.to_path_buf(), flatten, show_hidden: false, ignore: vec!["node_modules".into()], starred: vec![] }
     }
 
     #[test]

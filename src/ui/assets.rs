@@ -361,7 +361,7 @@ impl AssetCache {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "png"
+            "svg" | "svgz" | "blend" | "png"
                 | "jpg"
                 | "jpeg"
                 | "jpe"
@@ -557,7 +557,7 @@ impl AssetCache {
         let pending = self.slots.values().any(|s| matches!(s, Slot::Loading { .. }))
             || self.folders.values().any(|s| matches!(s, FolderSlot::Listing { .. }));
         if pending {
-            self.ctx.request_repaint_after(Duration::from_millis(300));
+            crate::ui::wake::request_after(&self.ctx, Duration::from_millis(300));
         }
     }
 
@@ -610,7 +610,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if tx.send(msg).is_err() {
             return;
         }
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 }
 
@@ -629,7 +629,7 @@ fn external_worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if tx.send(msg).is_err() {
             return;
         }
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 }
 
@@ -653,7 +653,8 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     }
     let image = AssetCache::is_image(path);
     // Inspector-sized previews of images: direct decode, the cache stops at 1024 px.
-    if key.bucket > ThumbSize::XLarge.px() && image {
+    let vector = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+    if vector || (key.bucket > ThumbSize::XLarge.px() && image) {
         return match decode_file(path, key.bucket, &q.mem, &q.shutdown) {
             Ok((rgba, dims)) => Loaded::Image(to_color_image(&rgba), Some(dims)),
             Err(e) => Loaded::Failed(e),
@@ -853,11 +854,47 @@ fn decode_file(path: &Path, max_side: u32, mem: &MemBudget, cancel: &AtomicBool)
     if meta.len() > MAX_FILE_BYTES {
         return Err("File too large to preview".into());
     }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "svg" | "svgz") { return decode_svg(file, &ext, max_side, mem, cancel); }
+    if ext == "blend" {
+        let rgba = crate::fs::blend::thumbnail(file, cancel)?;
+        let dims = [rgba.width(), rgba.height()];
+        return Ok((fit(rgba, max_side), dims));
+    }
     let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
     if let Ok(f) = image::ImageFormat::from_path(path) {
         reader.set_format(f); // formats without magic bytes (TGA) rely on the extension
     }
     decode_reader(reader, max_side, mem, cancel)
+}
+
+fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+    use std::io::Read;
+    use resvg::{usvg, tiny_skia};
+    let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else { return Err("Cancelled".into()) };
+    let reader: Box<dyn Read> = if ext == "svgz" { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
+    let mut bytes = Vec::new(); reader.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 { return Err("SVG exceeds the 16 MiB preview limit".into()); }
+    let mut options = usvg::Options::default();
+    // Previews resolve embedded images only, never arbitrary linked local files.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
+    options.fontdb = FONTS.get_or_init(|| { let mut db = usvg::fontdb::Database::new(); db.load_system_fonts(); Arc::new(db) }).clone();
+    let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| e.to_string())?;
+    if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+    let size = tree.size();
+    let dims = [size.width().ceil().max(1.) as u32, size.height().ceil().max(1.) as u32];
+    let scale = max_side as f32 / size.width().max(size.height());
+    let w = (size.width() * scale).round().clamp(1., max_side as f32) as u32;
+    let h = (size.height() * scale).round().clamp(1., max_side as f32) as u32;
+    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    let mut rgba = pixmap.take();
+    for pixel in rgba.chunks_exact_mut(4) {
+        let a = pixel[3] as u32;
+        if a > 0 { for c in &mut pixel[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8; } }
+    }
+    Ok((image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?, dims))
 }
 
 /// Decode a cached thumbnail PNG.
@@ -875,6 +912,19 @@ fn decode(path: &Path, bucket: u32, mem: &MemBudget, cancel: &AtomicBool) -> Res
 mod tests {
     use super::*;
 
+    #[test]
+    fn svg_rerasterizes_for_zoom_and_preserves_intrinsic_size() {
+        let path = std::env::temp_dir().join(format!("cockpit-svg-{}.svg", std::process::id()));
+        std::fs::write(&path, r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000" fill-opacity="0.5"/></svg>"##).unwrap();
+        let mem = MemBudget::new(INFLIGHT_BUDGET);
+        let cancel = AtomicBool::new(false);
+        for size in [128, 1024] {
+            let (image, dims) = decode_file(&path, size, &mem, &cancel).unwrap();
+            assert_eq!(dims, [40,20]); assert_eq!(image.dimensions(), (size,size/2));
+            let pixel = image.get_pixel(size/2,size/4); assert_eq!(pixel[0],255); assert!((127..=129).contains(&pixel[3]));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn buckets() {
         assert_eq!(AssetCache::bucket_for(10, 512), 64);

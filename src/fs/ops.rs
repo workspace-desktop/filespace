@@ -260,7 +260,7 @@ impl OpService {
                             s.finished_at = Some(Instant::now());
                         }
                         let _ = etx.send(OpEvent::Finished { id, state, touched_dirs: Vec::new(), created: Vec::new(), undo: None });
-                        ctx.request_repaint();
+                        crate::ui::wake::request(&ctx);
                     }
                 }
             })
@@ -628,7 +628,7 @@ impl<'a> Runner<'a> {
             }
         }
         let _ = events.send(OpEvent::Finished { id: job.id, state, touched_dirs: touched, created, undo });
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 
     fn canceled(&self) -> bool {
@@ -646,7 +646,7 @@ impl<'a> Runner<'a> {
                 s.status = self.st.clone();
             }
         }
-        self.ctx.request_repaint();
+        crate::ui::wake::request(&self.ctx);
     }
 
     fn set_state(&mut self, s: JobState) {

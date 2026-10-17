@@ -9,6 +9,7 @@
 //! - The background is interacted first (lowest), rows after it, editors last (topmost).
 
 pub mod details;
+pub mod columns;
 pub mod grid;
 pub mod list;
 pub mod tree;

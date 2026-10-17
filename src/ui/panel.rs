@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 /// Tab strip height (the window header bar for the top row of panels).
 pub const STRIP_H: f32 = chrome::HEADER_H;
 /// Location bar height.
-const LOC_H: f32 = 46.0;
+const LOC_H: f32 = chrome::TOOLBAR_H;
 const FOOTER_H: f32 = 38.0;
 /// Height of a tab in the strip.
 const TAB_H: f32 = 34.0;
@@ -40,6 +40,7 @@ pub struct HeaderRole {
     pub right_controls: bool,
     /// Draw the sidebar toggle + main menu (the sidebar, which normally has them, is hidden).
     pub app_buttons: bool,
+    pub close_panel: bool,
 }
 
 pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, role: HeaderRole) {
@@ -60,7 +61,9 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
 
     let strip = Rect::from_min_size(rect.min, vec2(rect.width(), STRIP_H));
     let header = Rect::from_min_size(pos2(rect.left(), strip.bottom()), vec2(rect.width(), LOC_H));
-    let footer = Rect::from_min_max(pos2(rect.left(), (rect.bottom() - FOOTER_H).max(header.bottom())), rect.max);
+    let repository = super::source_control::get(ui.ctx(), sh.cfg, &panel.tab().location);
+    let footer_height = FOOTER_H + if repository.is_some() { 24.0 } else { 0.0 };
+    let footer = Rect::from_min_max(pos2(rect.left(), (rect.bottom() - footer_height).max(header.bottom())), rect.max);
     let content = Rect::from_min_max(pos2(rect.left(), header.bottom()), pos2(rect.right(), footer.top()));
 
     // Backgrounds and window controls are never dimmed: the header must read as one bar.
@@ -91,7 +94,7 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
         let mut cui = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)).id_salt("content"));
         cui.set_clip_rect(content.intersect(ui.clip_rect()));
         let env = ViewEnv::new(&cui, sh, tab, focused, pid);
-        if !empty_state(&mut cui, tab, sh, &env, content) {
+        if tab.columns_active() || !empty_state(&mut cui, tab, sh, &env, content) {
             if tab.query.flatten {
                 views::details::show_with(&mut cui, tab, sh, &env);
             } else {
@@ -99,13 +102,22 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
                     ViewMode::Details => views::details::show_with(&mut cui, tab, sh, &env),
                     ViewMode::List => views::list::show_with(&mut cui, tab, sh, &env),
                     ViewMode::Grid => views::grid::show_with(&mut cui, tab, sh, &env),
+                    ViewMode::Columns => views::columns::show_with(&mut cui, tab, sh, &env),
                     ViewMode::Tree => views::tree::show_with(&mut cui, tab, sh, &env),
                 }
             }
         }
     }
 
-    footer_bar(&mut ui, tab, sh, footer, focused);
+    let controls = Rect::from_min_max(pos2(footer.left(), (footer.bottom() - FOOTER_H).max(footer.top())), footer.max);
+    if let Some(repo) = repository {
+        let status_rect = Rect::from_min_max(footer.min + vec2(8.0, 0.0), pos2(footer.right() - 8.0, controls.top()));
+        ui.scope_builder(UiBuilder::new().max_rect(status_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.add(egui::Label::new(RichText::new(repo.summary()).size(sh.cfg.ui_font_size * 0.9).color(theme.text_dim)).truncate())
+                .on_hover_text(repo.tooltip());
+        });
+    }
+    footer_bar(&mut ui, tab, sh, controls, focused);
     views::paint_drag_preview(ui.ctx(), theme, pid);
     drop(ui);
     drop(base);
@@ -133,6 +145,11 @@ fn header_edges(ui: &mut Ui, sh: &mut Shared, role: HeaderRole, strip: Rect) -> 
             chrome::window_controls(ui, theme, &theme.window_buttons_right, right - w, cy);
             right -= w + 8.0;
         }
+    }
+    if role.right_controls {
+        let menu = Rect::from_center_size(pos2(right - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+        chrome::main_menu_button(ui, sh, menu);
+        right = menu.left() - 4.0;
     }
     (left, right.max(left))
 }
@@ -208,8 +225,16 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
     let cy = strip.center().y;
     let active = panel.active;
 
-    // + button at the right end of the strip
-    let plus = Rect::from_center_size(pos2(area.1 - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+    let mut end = area.1;
+    if role.close_panel {
+        let close = Rect::from_center_size(pos2(end - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+        if tip(icon_btn(ui, close, Id::new(("pane_close", pid)), ph::X, true, false, theme), sh, "Close split pane", Some(CommandId::ClosePanel)).clicked() {
+            sh.act(Action::FocusPanel(pid));
+            sh.run(CommandId::ClosePanel);
+        }
+        end = close.left() - 4.0;
+    }
+    let plus = Rect::from_center_size(pos2(end - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
     let (left, right) = (area.0, plus.left() - 6.0);
 
     // empty strip space (behind the tabs): window drag + double-click maximize in the window
@@ -407,6 +432,10 @@ struct Crumb {
 }
 
 fn crumbs(loc: &Path) -> Vec<Crumb> {
+    if crate::fs::starred::is_starred(loc) { return vec![Crumb { label: "Starred".into(), path: loc.into(), icon: Some(ph::STAR) }]; }
+    if crate::fs::recent::is_recent(loc) {
+        return vec![Crumb { label: "Recent".into(), path: loc.into(), icon: Some(ph::CLOCK_COUNTER_CLOCKWISE) }];
+    }
     let mut out = Vec::new();
     let home = dirs::home_dir();
     let rest: &Path = match home.as_deref() {
@@ -532,18 +561,48 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     }
 }
 
-/// Nautilus-style path bar: a rounded field holding one pill button per path segment.
+/// Respect the path-bar preference for both background and current-folder clicks.
+fn edit_location(tab: &mut Tab, sh: &mut Shared) {
+    if sh.cfg.breadcrumb_popup { sh.run(CommandId::GoTo); }
+    else { tab.location_edit = Some((tab.location.display().to_string(), true)); }
+}
+
 fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let theme = sh.theme;
     let tid = tab.id;
-    // empty field area → GoTo
+    if let Some((mut text, first)) = tab.location_edit.take() {
+        let id = Id::new(("location-text", tid));
+        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let mut response = egui::TextEdit::singleline(&mut text).id(id)
+            .vertical_align(Align::Center).margin(vec2(10., 0.)).desired_width(area.width() - 20.).min_size(area.size())
+            .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
+        if first {
+            response.response.request_focus();
+            response.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+            response.state.store(ui.ctx(), id);
+        }
+        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        if enter { response.response.request_focus(); }
+        if escape { response.response.surrender_focus(); }
+        if !escape && (first || !response.response.clicked_elsewhere()) {
+            tab.location_edit = Some((text.clone(), false));
+            if enter && !text.trim().is_empty() {
+                let base = if crate::fs::starred::is_virtual(&tab.location) { dirs::home_dir().unwrap_or_default() } else { tab.location.clone() };
+                let path = if text.trim() == "starred://" { crate::fs::starred::location() } else if text.trim() == "recent://" { crate::fs::recent::location() } else { super::goto::resolve_input(&text, &base) };
+                if path == tab.location { tab.location_edit = None; }
+                else { sh.act(Action::Navigate { tab: Some(tid), path, dest: Destination::CurrentTab }); }
+            }
+        }
+        return;
+    }
+    // Empty field background starts inline editing by default.
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
     ui.painter().rect_filled(area, 8.0, theme.text.gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }));
     if bg.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
     if bg.clicked() {
-        sh.run(CommandId::GoTo);
+        edit_location(tab, sh);
     }
     let bg = tip(bg, sh, "Click to type a path", Some(CommandId::GoTo));
     bg.context_menu(|ui| crumb_menu(ui, sh, &tab.location));
@@ -650,7 +709,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             sh.act(Action::Navigate { tab: Some(tid), path: s.path.clone(), dest: Destination::CurrentTab });
         }
         if resp.clicked() && last {
-            sh.run(CommandId::GoTo);
+            edit_location(tab, sh);
         }
         if resp.middle_clicked() {
             sh.act(Action::Navigate { tab: Some(tid), path: s.path.clone(), dest: Destination::BackgroundTab });
@@ -820,6 +879,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         (ViewMode::List, "List", CommandId::ViewList),
         (ViewMode::Details, "Details", CommandId::ViewDetails),
         (ViewMode::Tree, "Tree", CommandId::ViewTree),
+        (ViewMode::Columns, "Columns", CommandId::ViewColumns),
     ];
     let items: Vec<(&str, &str)> = modes.iter().map(|(m, l, _)| (mode_icon(*m), *l)).collect();
     let sel = modes.iter().position(|(m, _, _)| *m == mode);
@@ -835,6 +895,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         (SortKey::Modified, "Modified"),
         (SortKey::Size, "Size"),
         (SortKey::Created, "Created"),
+        (SortKey::Activity, "Recent activity"),
         (SortKey::Type, "Type"),
     ];
     let mut picked: Option<SortKey> = None;
@@ -854,7 +915,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let (asc_label, desc_label) = match tab.prefs.sort.key {
         SortKey::Name | SortKey::Type => ("A → Z", "Z → A"),
         SortKey::Size => ("Smallest", "Largest"),
-        SortKey::Modified | SortKey::Created => ("Oldest", "Newest"),
+        SortKey::Modified | SortKey::Created | SortKey::Activity => ("Oldest", "Newest"),
     };
     let dir = [(ph::SORT_ASCENDING, asc_label), (ph::SORT_DESCENDING, desc_label)];
     let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
@@ -928,6 +989,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         (NewFolderView::List, "List"),
         (NewFolderView::Details, "Details"),
         (NewFolderView::Tree, "Tree"),
+        (NewFolderView::Columns, "Columns"),
     ];
     let ni: Vec<(&str, &str)> = nfv.iter().map(|(_, l)| ("", *l)).collect();
     let nsel = nfv.iter().position(|(v, _)| *v == cur);
@@ -1015,6 +1077,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
         Kind::Loading => ("", "Loading…".into(), String::new(), theme.text_dim),
         Kind::Searching => ("", "Searching…".into(), constraints.join(" · "), theme.text_dim),
         Kind::Error(m) => (ph::WARNING_CIRCLE, "This folder can't be read".into(), m.clone(), theme.error),
+        Kind::Empty if crate::fs::starred::is_starred(&tab.location) => (ph::STAR, "No starred items".into(), "Right-click a file or folder and choose Add to Starred".into(), theme.text_dim),
         Kind::Empty => (ph::FOLDER_DASHED, "This folder is empty".into(), if sh.cfg.show_hidden { String::new() } else { "Hidden files are not shown".into() }, theme.text_dim),
         Kind::NoMatch => (ph::MAGNIFYING_GLASS, "No matching items".into(), constraints.join(" · "), theme.text_dim),
     };
@@ -1235,6 +1298,7 @@ fn mode_icon(m: ViewMode) -> &'static str {
         ViewMode::List => ph::COLUMNS,
         ViewMode::Grid => ph::SQUARES_FOUR,
         ViewMode::Tree => ph::TREE_VIEW,
+        ViewMode::Columns => ph::COLUMNS,
     }
 }
 

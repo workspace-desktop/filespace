@@ -664,7 +664,7 @@ fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>
     if tx.send(last.clone()).is_err() {
         return;
     }
-    ctx.request_repaint();
+    crate::ui::wake::request(&ctx);
 
     let (ntx, nrx) = crossbeam_channel::unbounded::<()>();
     let mut children: Vec<Child> = Vec::new();
@@ -723,7 +723,7 @@ fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>
             if tx.send(s).is_err() {
                 break;
             }
-            ctx.request_repaint();
+            crate::ui::wake::request(&ctx);
         }
     }
     for mut c in children {

@@ -104,7 +104,9 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
         Dialog::Layouts { selected } => layouts(ctx, sh, selected),
         Dialog::NewDocument { dir } => new_document(ctx, sh, dir),
         Dialog::Message { title, message } => message_box(ctx, sh, title, message),
-        Dialog::Compress { sources, dir, name, format, just_opened } => compress(ctx, sh, sources, dir, name, format, just_opened),
+        Dialog::Compress { sources, dir, name, format, just_opened } => {
+            compress(ctx, sh, sources, dir, name, format, just_opened)
+        }
     }
 }
 
@@ -379,7 +381,13 @@ fn compress(
         ui.horizontal(|ui| {
             let ext = RichText::new(format.extension()).color(theme.text_dim);
             let ext_w = ui.fonts_mut(|f| {
-                f.layout_no_wrap(format.extension().to_string(), egui::TextStyle::Body.resolve(ui.style()), theme.text_dim).size().x
+                f.layout_no_wrap(
+                    format.extension().to_string(),
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    theme.text_dim,
+                )
+                .size()
+                .x
             });
             let r = egui::TextEdit::singleline(name)
                 .id(edit_id)
@@ -397,11 +405,14 @@ fn compress(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Format").color(theme.text));
-            egui::ComboBox::from_id_salt(id.with("format")).selected_text(format.label()).width(220.0).show_ui(ui, |ui| {
-                for f in &formats {
-                    ui.selectable_value(format, *f, f.label());
-                }
-            });
+            egui::ComboBox::from_id_salt(id.with("format")).selected_text(format.label()).width(220.0).show_ui(
+                ui,
+                |ui| {
+                    for f in &formats {
+                        ui.selectable_value(format, *f, f.label());
+                    }
+                },
+            );
         });
         // the format may just have changed
         valid = validate_compress(dir, name, *format);
@@ -411,13 +422,21 @@ fn compress(
             }
             Ok(p) => {
                 let file = p.file_name().unwrap_or_default().to_string_lossy();
-                let note = if file.starts_with('.') { format!("{} Creates hidden “{file}”", ph::INFO) } else { format!("Creates “{file}”") };
+                let note = if file.starts_with('.') {
+                    format!("{} Creates hidden “{file}”", ph::INFO)
+                } else {
+                    format!("Creates “{file}”")
+                };
                 ui.label(RichText::new(note).color(theme.text_dim));
             }
         }
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(valid.is_ok(), accent_button("Create", theme.accent, egui::Color32::WHITE)).on_hover_text("Enter").clicked() {
+            if ui
+                .add_enabled(valid.is_ok(), accent_button("Create", theme.accent, egui::Color32::WHITE))
+                .on_hover_text("Enter")
+                .clicked()
+            {
                 submit = true;
             }
             if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
@@ -437,13 +456,13 @@ fn compress(
 
 // ------------------------------------------------------------------ Properties
 
-struct PropItem {
-    path: PathBuf,
-    entry: Option<Entry>,
-    error: Option<String>,
-    mime: String,
-    owner: String,
-    group: String,
+pub(crate) struct PropItem {
+    pub(crate) path: PathBuf,
+    pub(crate) entry: Option<Entry>,
+    pub(crate) error: Option<String>,
+    pub(crate) mime: String,
+    pub(crate) owner: String,
+    pub(crate) group: String,
 }
 
 /// Result slot of a background loader.
@@ -452,13 +471,17 @@ type Pending<T> = Arc<Mutex<Option<T>>>;
 /// Run `f` on a new background thread; its result appears in the returned slot and a repaint
 /// is requested. One thread per dialog open, so a hung NSS lookup or network mount only
 /// leaves that dialog showing placeholders; the UI thread never blocks.
-fn spawn_loader<T: Send + 'static>(ctx: &egui::Context, name: &str, f: impl FnOnce() -> T + Send + 'static) -> Pending<T> {
+fn spawn_loader<T: Send + 'static>(
+    ctx: &egui::Context,
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Pending<T> {
     let slot: Pending<T> = Arc::new(Mutex::new(None));
     let (s2, ctx) = (slot.clone(), ctx.clone());
     let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
         let v = f();
         *s2.lock() = Some(v);
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     });
     slot
 }
@@ -482,7 +505,7 @@ impl PropsSession {
 
 /// Metadata, MIME type and owner/group names for each path. Runs on a background thread
 /// (stat, NSS lookups and content sniffing can all block).
-fn load_prop_items(paths: &[PathBuf]) -> Vec<PropItem> {
+pub(crate) fn load_prop_items(paths: &[PathBuf]) -> Vec<PropItem> {
     paths
         .iter()
         .map(|p| match Entry::from_path(p) {
@@ -740,7 +763,9 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             });
             if n == 1 {
                 let mode = ok[0].entry.as_ref().unwrap().mode;
-                ui.label(RichText::new(format!("{:04o}  {}", mode, mode_string(mode))).monospace().color(theme.text_dim));
+                ui.label(
+                    RichText::new(format!("{:04o}  {}", mode, mode_string(mode))).monospace().color(theme.text_dim),
+                );
             }
         }
         if let Some(e) = &s.chmod_error {
@@ -819,7 +844,13 @@ impl OpenWithSession {
     }
 }
 
-fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: &mut bool, filter: &mut String) -> bool {
+fn open_with(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    paths: &[PathBuf],
+    show_all: &mut bool,
+    filter: &mut String,
+) -> bool {
     let theme = sh.theme.clone();
     let id = Id::new("cockpit_open_with");
     // MIME sniffing and the desktop-entry database load happen off the UI thread
@@ -845,8 +876,11 @@ fn open_with(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], show_all: 
     s.poll();
     let loading = if *show_all { s.all.is_none() } else { s.apps.is_none() };
     let mime = s.apps.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| LOADING.to_string());
-    let source: AppList =
-        if *show_all { s.all.clone().unwrap_or_default() } else { s.apps.as_ref().map(|(_, a)| a.clone()).unwrap_or_default() };
+    let source: AppList = if *show_all {
+        s.all.clone().unwrap_or_default()
+    } else {
+        s.apps.as_ref().map(|(_, a)| a.clone()).unwrap_or_default()
+    };
     let q = filter.trim().to_string();
     let mut rows: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, a) in source.iter().enumerate() {
@@ -1023,8 +1057,11 @@ fn search_tabs(
             continue;
         }
         seen.push(c.location.clone());
-        let title =
-            c.location.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| c.location.display().to_string());
+        let title = c
+            .location
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| c.location.display().to_string());
         rows.push(TabRow { title, path: c.location.clone(), open: None, panel_no: 0, active: false, hl: vec![] });
     }
     if !q.is_empty() {
@@ -1053,7 +1090,15 @@ fn search_tabs(
     let first = std::mem::replace(just_opened, false);
     let scroll = std::mem::replace(&mut s.scroll, false);
     let (_, outside) = palette::popup_shell(ctx, id, &theme, palette::POPUP_WIDTH, |ui| {
-        let r = palette::search_field_with_icon(ui, &theme, id.with("q"), text, "Search open and closed tabs…", first, ph::TABS);
+        let r = palette::search_field_with_icon(
+            ui,
+            &theme,
+            id.with("q"),
+            text,
+            "Search open and closed tabs…",
+            first,
+            ph::TABS,
+        );
         palette::keep_focus(&r);
         if r.changed() {
             *selected = 0;
@@ -1159,8 +1204,15 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
     let mut delete: Option<String> = None;
     let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
         let FuzzySession { filter, .. } = &mut *s;
-        let r =
-            palette::search_field_with_icon(ui, &theme, id.with("q"), filter, "Load a saved layout…", first, ph::SQUARES_FOUR);
+        let r = palette::search_field_with_icon(
+            ui,
+            &theme,
+            id.with("q"),
+            filter,
+            "Load a saved layout…",
+            first,
+            ph::SQUARES_FOUR,
+        );
         palette::keep_focus(&r);
         if r.changed() {
             *selected = 0;

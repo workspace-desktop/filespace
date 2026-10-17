@@ -2,14 +2,35 @@
 name = "cockpit"
 version = "0.1.0"
 edition = "2024"
+description = "A fast, keyboard- and mouse-friendly file manager for Linux"
+license = "MIT"
+repository = "https://github.com/Silas-Vogt-Softwaresystem/Cockpit"
+readme = "README.md"
+default-run = "cockpit"
+
+[features]
+default = []
+# Optional experimental frontend; egui is the primary application.
+gpui-ui = ["dep:gpui", "dep:gpui-component", "dep:anyhow"]
+
+[[bin]]
+name = "cockpit-gpui"
+path = "src/bin/cockpit-gpui.rs"
+required-features = ["gpui-ui"]
 
 [dependencies]
+gpui = { version = "=0.2.2", optional = true }
+gpui-component = { version = "=0.5.1", optional = true }
+anyhow = { version = "1", optional = true }
+
 chrono = "0.4.45"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.36"
 egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
+flate2 = "1"
+zstd = "0.13"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm", "hdr", "exr", "dds", "ff", "rayon"] }
 libc = "0.2.190"
 mime_guess = "2.0.5"
@@ -19,6 +40,7 @@ nucleo-matcher = "0.3.1"
 parking_lot = "0.12.5"
 rayon = "1.12.0"
 resvg = "0.48.1"
+ttf-parser = "0.25.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.152"
 trash = "5.2.9"
@@ -28,3 +50,8 @@ walkdir = "2.5.0"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+# GPUI 0.2.2's utility crate uses xattr 0.2.3. New libc versions removed Linux's
+# deprecated ENOATTR alias; retain the upstream implementation with that alias fixed.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

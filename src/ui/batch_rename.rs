@@ -115,7 +115,15 @@ pub struct TokenCtx {
 impl TokenCtx {
     #[cfg(test)]
     pub fn simple(index: usize, total: usize) -> TokenCtx {
-        TokenCtx { index, total, modified: None, created: None, now: SystemTime::UNIX_EPOCH, stem: String::new(), id: 0 }
+        TokenCtx {
+            index,
+            total,
+            modified: None,
+            created: None,
+            now: SystemTime::UNIX_EPOCH,
+            stem: String::new(),
+            id: 0,
+        }
     }
 }
 
@@ -256,7 +264,9 @@ fn sentence_case(s: &str) -> String {
 /// Apply one step to `s`.
 pub fn apply_step(s: &str, step: &Step, ctx: &TokenCtx) -> String {
     match step {
-        Step::Replace { find, replace, case_sensitive } => replace_all(s, find, &expand_tokens(replace, ctx), *case_sensitive),
+        Step::Replace { find, replace, case_sensitive } => {
+            replace_all(s, find, &expand_tokens(replace, ctx), *case_sensitive)
+        }
         Step::Remove { first, last } => {
             let n = s.chars().count();
             let keep_end = n.saturating_sub(*last);
@@ -354,7 +364,8 @@ impl BatchRenameState {
                 }
             })
             .collect();
-        let items: Vec<(PathBuf, String)> = paths.into_iter().zip(meta.iter()).map(|(p, m)| (p, m.original.clone())).collect();
+        let items: Vec<(PathBuf, String)> =
+            paths.into_iter().zip(meta.iter()).map(|(p, m)| (p, m.original.clone())).collect();
         let n = items.len();
         let mut s = BatchRenameState {
             items,
@@ -418,6 +429,24 @@ impl BatchRenameState {
         self.last_edit = None;
     }
 
+    /// Coalesced model edit used by native frontends, preserving the session undo contract.
+    #[allow(dead_code)] // consumed by the optional GPUI binary
+    pub(crate) fn edit(&mut self, key: String, change: impl FnOnce(&mut Self)) {
+        let before = self.snapshot();
+        change(self);
+        if self.snapshot() != before {
+            if self.last_edit.as_ref() != Some(&key) {
+                self.undo.push(before);
+                if self.undo.len() > 200 {
+                    self.undo.remove(0);
+                }
+            }
+            self.redo.clear();
+            self.last_edit = Some(key);
+        }
+        self.recompute();
+    }
+
     pub fn undo(&mut self) {
         if let Some(s) = self.undo.pop() {
             let cur = self.snapshot();
@@ -441,6 +470,11 @@ impl BatchRenameState {
             .filter(|((_, new), m)| *new != m.original)
             .map(|((p, n), _)| (p.clone(), n.clone()))
             .collect()
+    }
+
+    #[allow(dead_code)] // consumed by the optional GPUI binary
+    pub(crate) fn validation_errors(&self) -> &[Option<String>] {
+        &self.status
     }
 
     pub fn error_count(&self) -> usize {
@@ -670,9 +704,11 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         let n_steps = state.steps.len();
         for (i, step) in state.steps.iter_mut().enumerate() {
             ui.push_id(("step", i), |ui| {
-                egui::Frame::new().fill(theme.surface).corner_radius(4).inner_margin(egui::Margin::symmetric(8, 4)).show(
-                    ui,
-                    |ui| {
+                egui::Frame::new()
+                    .fill(theme.surface)
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("{}.", i + 1)).color(theme.text_dim));
                             step_ui(ui, i, step, &theme, &mut edit);
@@ -680,7 +716,8 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 if ui.small_button(ph::X).on_hover_text("Remove step").clicked() {
                                     remove = Some(i);
                                 }
-                                if ui.add_enabled(i + 1 < n_steps, egui::Button::new(ph::CARET_DOWN).small()).clicked() {
+                                if ui.add_enabled(i + 1 < n_steps, egui::Button::new(ph::CARET_DOWN).small()).clicked()
+                                {
                                     swap = Some((i, i + 1));
                                 }
                                 if ui.add_enabled(i > 0, egui::Button::new(ph::CARET_UP).small()).clicked() {
@@ -688,8 +725,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 }
                             });
                         });
-                    },
-                );
+                    });
             });
         }
         if let Some(i) = remove {
@@ -701,7 +737,11 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             edit = Some(format!("swap{a}"));
         }
         if state.steps.is_empty() {
-            ui.label(RichText::new("Add steps above, or edit names directly in the list below.").small().color(theme.text_dim));
+            ui.label(
+                RichText::new("Add steps above, or edit names directly in the list below.")
+                    .small()
+                    .color(theme.text_dim),
+            );
         }
         ui.add_space(4.0);
         // ---- table
@@ -713,9 +753,15 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         let col_name = ((w - col_status - 40.0) * 0.33).max(120.0);
         ui.horizontal(|ui| {
             ui.add_space(col_status);
-            ui.add_sized([col_name, 16.0], egui::Label::new(RichText::new("Original").small().strong().color(theme.text_dim)));
+            ui.add_sized(
+                [col_name, 16.0],
+                egui::Label::new(RichText::new("Original").small().strong().color(theme.text_dim)),
+            );
             ui.add_space(20.0);
-            ui.add_sized([col_name, 16.0], egui::Label::new(RichText::new("New name").small().strong().color(theme.text_dim)));
+            ui.add_sized(
+                [col_name, 16.0],
+                egui::Label::new(RichText::new("New name").small().strong().color(theme.text_dim)),
+            );
             ui.label(RichText::new("Status").small().strong().color(theme.text_dim));
         });
         ui.separator();
@@ -741,11 +787,15 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             ui.add_sized([col_status, row_h], egui::Label::new(RichText::new(glyph).color(color)))
                                 .on_hover_text(tip);
                             let oc = if unchanged { theme.text_dim } else { theme.text };
-                            ui.add_sized([col_name, row_h], egui::Label::new(RichText::new(&original).color(oc)).truncate())
-                                .on_hover_text(state.items[i].0.display().to_string());
+                            ui.add_sized(
+                                [col_name, row_h],
+                                egui::Label::new(RichText::new(&original).color(oc)).truncate(),
+                            )
+                            .on_hover_text(state.items[i].0.display().to_string());
                             ui.label(RichText::new(ph::ARROW_RIGHT).color(theme.text_dim));
                             let tc = if unchanged { theme.text_dim } else { theme.text };
-                            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(col_name).text_color(tc));
+                            let r =
+                                ui.add(egui::TextEdit::singleline(&mut name).desired_width(col_name).text_color(tc));
                             if r.changed() {
                                 state.manual[i] = Some(name.clone());
                                 edit = Some(format!("row{i}"));
@@ -892,13 +942,22 @@ mod tests {
     fn dates_and_tokens() {
         let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400 * 365);
         let ctx = TokenCtx { modified: Some(t), now: t, stem: "pic".into(), id: 0xdead_beef, ..TokenCtx::simple(0, 1) };
-        let s = [Step::Date { source: DateSource::Today, format: "%Y".into(), at: InsertAt::Start, template: "{date}-".into() }];
+        let s = [Step::Date {
+            source: DateSource::Today,
+            format: "%Y".into(),
+            at: InsertAt::Start,
+            template: "{date}-".into(),
+        }];
         assert_eq!(apply_pipeline("pic.png", false, &s, true, &ctx), "1971-pic.png");
         let s = [Step::Insert { text: "{name}_{id}".into(), at: InsertAt::End }];
         assert_eq!(apply_pipeline("pic.png", false, &s, true, &ctx), "picpic_deadbeef.png");
         // invalid date formats do not panic
-        let s =
-            [Step::Date { source: DateSource::Modified, format: "%Q".into(), at: InsertAt::Start, template: "{date}".into() }];
+        let s = [Step::Date {
+            source: DateSource::Modified,
+            format: "%Q".into(),
+            at: InsertAt::Start,
+            template: "{date}".into(),
+        }];
         assert_eq!(apply_pipeline("pic.png", false, &s, true, &ctx), "pic.png");
     }
 

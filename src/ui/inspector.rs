@@ -1,6 +1,6 @@
 //! Inspector (design doc 6.6): follows the focused panel's cursor unless pinned. Previews
 //! images (fit / 1:1, zoom + pan, checkerboard for alpha, overview), text (bounded read,
-//! line-ending aware, virtualized), folders (child listing), plus a properties table.
+//! line-ending aware, virtualized), embedded audio/video, documents and folders, plus properties.
 //!
 //! All filesystem work (stat, owner/group NSS lookups, MIME sniffing, reading text, listing
 //! folders) happens on one long-lived worker thread per Inspector, fed by a channel. Only the
@@ -13,7 +13,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, chrome};
 use crate::workspace::{Destination, Workspace};
 use egui::{Color32, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use egui_phosphor::regular as ph;
@@ -49,9 +49,47 @@ pub struct InspectorState {
     pub hide_checkerboard: bool,
     /// Loader / cache internals (opaque; public only so `..Default::default()` works).
     pub rt: InspectorRuntime,
+    pub playback: Playback,
+    pub model_view: super::model_preview::ViewState,
+}
+
+#[derive(Default)]
+pub struct Playback {
+    audio: crate::ui::audio_visual::AudioVisual,
+    player: Option<crate::ui::media::Player>,
+    playing: bool,
+    volume: Option<f64>,
+    seek: Option<f64>,
+}
+
+impl Playback {
+    fn switch_file(&mut self, keep_playing: bool) {
+        self.audio = Default::default();
+        self.player = None;
+        self.seek = None;
+        if !keep_playing { self.playing = false; }
+    }
 }
 
 impl InspectorState {
+    pub fn preview_kind(&self) -> Option<&'static str> {
+        let data = self.rt.load.as_ref()?.slot.lock().ok()?;
+        Some(match &data.as_ref()?.content {
+            Content::Font(_) => "font", Content::Image => "image", Content::Model(_) => "model", Content::Text(_) => "text",
+            Content::Media { .. } => "media", Content::Preview { .. } => "document",
+            Content::Hex { .. } => "hex", Content::Folder { .. } => "folder", Content::Unsupported { .. } => "unsupported",
+        })
+    }
+    pub fn content_bytes(&self) -> u64 {
+        self.rt.load.as_ref().and_then(|load| load.slot.lock().ok()).and_then(|data| data.as_ref().map(|data| data.content.estimated_bytes())).unwrap_or(0)
+    }
+    pub fn automation_play(&mut self, playing: bool) {
+        self.playback.playing = playing;
+        self.playback.volume = Some(0.);
+        if let Some(player) = &self.playback.player { player.volume(0.); player.pause(!playing); }
+    }
+    pub fn stop_playback(&mut self) { self.playback.switch_file(false); }
+
     /// The current preview request has produced a result.
     #[cfg(test)]
     pub fn is_loaded(&self) -> bool {
@@ -69,6 +107,7 @@ pub struct InspectorRuntime {
     /// Last decoded preview, shown while a different resolution is loading.
     last_image: Option<(PathBuf, egui::TextureHandle)>,
     checker: Option<egui::TextureHandle>,
+    font_texture: Option<egui::TextureHandle>,
 }
 
 // ---------------------------------------------------------------------- background loading
@@ -92,21 +131,39 @@ impl Drop for Load {
 }
 
 /// Everything the worker found out about a path.
-struct Inspection {
-    entry: Option<Entry>,
-    error: Option<String>,
-    owner: String,
-    group: String,
-    mime: String,
-    content: Content,
+pub(crate) struct Inspection {
+    pub(crate) entry: Option<Entry>,
+    pub(crate) error: Option<String>,
+    pub(crate) owner: String,
+    pub(crate) group: String,
+    pub(crate) mime: String,
+    pub(crate) content: Content,
 }
 
-enum Content {
+pub(crate) enum Content {
     Image,
+    Model(crate::fs::mesh::Model),
+    Font(crate::fs::font::Specimen),
+    Media { video: bool },
+    Preview { title: &'static str, text: String, thumbnail: bool },
     Text(TextDoc),
     Hex { lines: Vec<String>, total: u64 },
     Folder { children: Vec<Entry>, truncated: bool, error: Option<String>, n_dirs: usize, n_files: usize, bytes: u64 },
     Unsupported { reason: Option<String> },
+}
+
+impl Content {
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::Font(font) => (font.image.pixels.len() * 4) as u64,
+            Self::Model(model) => model.estimated_bytes(),
+            Self::Text(doc) => (doc.text.capacity() + doc.lines.capacity() * std::mem::size_of::<Range<usize>>()) as u64,
+            Self::Preview { text, .. } => text.capacity() as u64,
+            Self::Hex { lines, .. } => lines.iter().map(|s| s.capacity() as u64 + std::mem::size_of::<String>() as u64).sum(),
+            Self::Folder { children, .. } => crate::ui::diagnostics::entries_bytes(children),
+            _ => 0,
+        }
+    }
 }
 
 pub struct TextDoc {
@@ -115,6 +172,7 @@ pub struct TextDoc {
     pub ending: LineEnding,
     pub truncated: bool,
     pub lossy: bool,
+    pub encoding: &'static str,
     /// Longest line in chars (capped), for the horizontal scroll extent.
     pub max_cols: usize,
 }
@@ -185,7 +243,7 @@ fn worker_loop(rx: crossbeam_channel::Receiver<Request>, latest: Arc<AtomicU64>,
             continue;
         }
         *req.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 }
 
@@ -202,8 +260,8 @@ fn start_load(rt: &mut InspectorRuntime, ctx: &egui::Context, key: LoadKey, is_i
     Load { key, slot, cancel }
 }
 
-/// Worker body. Never executes anything; only stats and reads bounded byte ranges.
-fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
+/// Worker body. Reads bounded data, optionally using installed preview helpers.
+pub(crate) fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
     let entry = Entry::from_path(path);
     let (entry, error) = match entry {
         Ok(e) => (Some(e), None),
@@ -221,7 +279,9 @@ fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
         EntryKind::File if is_image => Content::Image,
         EntryKind::File => {
             let size = e.size.unwrap_or(0);
-            if known_binary_ext(&e.ext()) || known_binary_mime(&out.mime) {
+            if let Some(content) = extended_preview(path, &out.mime, cancel) {
+                content
+            } else if known_binary_ext(&e.ext()) || known_binary_mime(&out.mime) {
                 Content::Unsupported { reason: None }
             } else if size > TEXT_MAX_FILE && !out.mime.starts_with("text/") {
                 Content::Unsupported { reason: Some(format!("Too large to preview ({})", crate::query::format_size(size))) }
@@ -233,6 +293,48 @@ fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
     out
 }
 
+/// Prefer explicit readers, then desktop thumbnailers for formats such as office documents,
+/// fonts, HEIF and RAW photos. Text and unknown binary files keep their existing previews.
+fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Content> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "obj" | "stl") {
+        return Some(match crate::fs::mesh::load(path, cancel) {
+            Ok(model) => Content::Model(model),
+            Err(reason) => Content::Unsupported { reason: Some(reason) },
+        });
+    }
+    if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
+        return Some(match crate::fs::font::load(path, cancel) {
+            Ok(font) => Content::Font(font), Err(reason) => Content::Unsupported { reason: Some(reason) },
+        });
+    }
+    let thumbnail = crate::fs::thumbnailer::registry().for_path(path).is_some();
+    let video = mime.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv");
+    let audio = mime.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac");
+    if video || audio { return Some(Content::Media { video }); }
+    let (title, result, thumbnail) = if mime == "application/pdf" || ext == "pdf" {
+        ("PDF · text from the first 10 pages", crate::fs::preview::pdf(path, cancel), thumbnail)
+    } else if crate::fs::archive::is_archive(path) || matches!(ext.as_str(), "jar" | "apk" | "epub") {
+        ("Archive contents", crate::fs::preview::archive(path, cancel), false)
+    } else if thumbnail {
+        return Some(Content::Preview { title: "Document preview", text: String::new(), thumbnail: true });
+    } else {
+        return None;
+    };
+    let text = match result {
+        Ok(result) => {
+            let mut text = result.text;
+            if text.trim().is_empty() {
+                text = if mime == "application/pdf" || ext == "pdf" { "No extractable text (this PDF may contain scanned pages)" } else { "No entries" }.into();
+            }
+            if result.truncated { text.push_str("\n… Preview truncated at 512 KB"); }
+            text
+        }
+        Err(error) => error,
+    };
+    Some(Content::Preview { title, text, thumbnail })
+}
+
 fn read_text_or_hex(path: &Path, size: u64) -> Content {
     use std::io::Read;
     let mut buf = Vec::with_capacity((size as usize).min(TEXT_READ_LIMIT));
@@ -241,7 +343,7 @@ fn read_text_or_hex(path: &Path, size: u64) -> Content {
     if let Err(e) = res {
         return Content::Unsupported { reason: Some(format!("Could not read: {e}")) };
     }
-    if looks_binary(&buf) {
+    if !buf.starts_with(&[0xFF, 0xFE]) && !buf.starts_with(&[0xFE, 0xFF]) && looks_binary(&buf) {
         let n = buf.len().min(HEX_LIMIT);
         return Content::Hex { lines: hex_dump(&buf[..n], 0), total: size };
     }
@@ -249,9 +351,23 @@ fn read_text_or_hex(path: &Path, size: u64) -> Content {
     Content::Text(decode_text(buf, truncated))
 }
 
-/// Decode bytes as UTF-8 (lossy with a flag when invalid). A multi-byte sequence cut by the
+/// Decode UTF-8 or BOM-marked UTF-16, flagging invalid sequences. A character cut by the
 /// read limit is dropped rather than reported as invalid.
 pub fn decode_text(mut buf: Vec<u8>, truncated: bool) -> TextDoc {
+    if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
+        let little = buf[0] == 0xFF;
+        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|b| {
+            if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }
+        }).collect();
+        let mut units = units;
+        // A read boundary may cut a surrogate pair in half.
+        if truncated && units.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) { units.pop(); }
+        let lossy = String::from_utf16(&units).is_err() || (!truncated && buf.len() % 2 != 0);
+        let mut doc = decode_text(String::from_utf16_lossy(&units).into_bytes(), truncated);
+        doc.lossy = lossy;
+        doc.encoding = if little { "UTF-16 LE" } else { "UTF-16 BE" };
+        return doc;
+    }
     // strip a UTF-8 BOM
     if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
         buf.drain(..3);
@@ -274,7 +390,7 @@ pub fn decode_text(mut buf: Vec<u8>, truncated: bool) -> TextDoc {
     };
     let (lines, ending) = split_lines(&text);
     let max_cols = lines.iter().map(|r| text[r.clone()].chars().count().min(MAX_DRAWN_COLS)).max().unwrap_or(0);
-    TextDoc { text, lines, ending, truncated, lossy, max_cols }
+    TextDoc { text, lines, ending, truncated, lossy, encoding: "UTF-8", max_cols }
 }
 
 fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
@@ -509,6 +625,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     } else {
         (tab.location.clone(), None)
     };
+    if crate::fs::starred::is_virtual(&path) {
+        state.playback.switch_file(sh.cfg.inspector_keep_playing);
+        state.rt.load = None;
+        state.rt.last_image = None;
+        state.rt.font_texture = None;
+        toolbar(ui, state, sh, &path, false);
+        let rect = ui.available_rect_before_wrap();
+        message(ui, sh.theme, rect, ph::INFO, "Select a file or folder to preview");
+        ui.advance_cursor_after_rect(rect);
+        return;
+    }
     let version = match &hint {
         Some(e) => time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17),
         // folder fallback: the listing Arc changes whenever the folder reloads
@@ -519,11 +646,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let is_image = AssetCache::is_image(&path) && hint.as_ref().is_none_or(|e| e.kind == EntryKind::File);
     let key = LoadKey { path: path.clone(), version };
     if state.rt.load.as_ref().map(|l| &l.key) != Some(&key) {
+        state.playback.switch_file(sh.cfg.inspector_keep_playing);
         let load = start_load(&mut state.rt, &ctx, key, is_image);
         state.rt.load = Some(load);
+        state.rt.font_texture = None;
     }
     if state.rt.view_path.as_ref() != Some(&path) {
         state.rt.view_path = Some(path.clone());
+        state.model_view = Default::default();
         state.fit = true;
         state.pan = Vec2::ZERO;
     }
@@ -573,17 +703,35 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         let mtime = entry.as_ref().and_then(|e| e.modified);
         drop(guard);
         image_view(ui2, state, sh, &path, mtime, rect);
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) {
+            ui2.painter().text(rect.left_bottom() + vec2(10., -10.), egui::Align2::LEFT_BOTTOM, "Saved Blender preview", egui::FontId::proportional(12.), sh.theme.text_dim);
+        }
     } else {
         match insp {
             None => loading(ui2, sh.theme, rect),
             Some(i) if i.entry.is_none() => message(ui2, sh.theme, rect, ph::WARNING_CIRCLE, i.error.as_deref().unwrap_or("Not available")),
             Some(i) => match &i.content {
+                Content::Media { video } => player_view(ui2, &mut state.playback, sh, &path, *video),
+                Content::Preview { title, text, thumbnail } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
                 Content::Text(doc) => text_view(ui2, sh, doc),
                 Content::Hex { lines, total } => hex_view(ui2, sh, &path, lines, *total),
                 Content::Folder { children, truncated, error, n_dirs, n_files, bytes } => {
                     folder_view(ui2, sh, &path, children, *truncated, error.as_deref(), (*n_dirs, *n_files, *bytes))
                 }
                 Content::Unsupported { reason } => unsupported(ui2, sh, &path, entry.as_ref(), reason.as_deref()),
+                Content::Font(font) => {
+                    let texture = state.rt.font_texture.get_or_insert_with(|| ui2.ctx().load_texture("inspector-font-specimen", font.image.clone(), egui::TextureOptions::LINEAR));
+                    egui::Frame::NONE.inner_margin(12.).show(ui2, |ui| {
+                        ui.heading(&font.family);
+                        ui.label(egui::RichText::new(format!("{} · {} glyphs", font.style, font.glyphs)).color(sh.theme.text_dim));
+                        ui.add_space(12.);
+                        egui::ScrollArea::vertical().id_salt("font-specimen").show(ui, |ui| {
+                            let width = ui.available_width().max(1.);
+                            ui.add(egui::Image::new((texture.id(), vec2(width, width * 820. / 1400.))).tint(sh.theme.text));
+                        });
+                    });
+                }
+                Content::Model(model) => super::model_preview::show(ui2, model, &mut state.model_view, sh.theme),
                 Content::Image => {}
             },
         }
@@ -592,20 +740,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 }
 
 fn tool_button(ui: &mut egui::Ui, t: &Theme, glyph: &str, selected: bool, tip: &str) -> egui::Response {
-    let s = ui.spacing().interact_size.y + 2.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(s, s), Sense::click());
-    if selected {
-        ui.painter().rect_filled(rect, t.corner_radius, t.accent.gamma_multiply(0.25));
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, t.corner_radius, t.hover);
-    }
-    let color = if selected { t.accent } else if resp.hovered() { t.text } else { t.text_dim };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(s * 0.62), color);
-    resp.on_hover_text(tip)
+    let (rect, _) = ui.allocate_exact_size(vec2(chrome::BUTTON, chrome::BUTTON), Sense::hover());
+    chrome::header_button(ui, rect, ui.id().with(tip), glyph, true, selected, t).on_hover_text(tip)
 }
 
 fn tool_text_button(ui: &mut egui::Ui, t: &Theme, text: &str, selected: bool, tip: &str) -> egui::Response {
-    let s = ui.spacing().interact_size.y + 2.0;
+    let s = chrome::BUTTON;
     let font = FontId::proportional((s * 0.5).round());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, t.text);
     let (rect, resp) = ui.allocate_exact_size(vec2((galley.size().x + 10.0).max(s), s), Sense::click());
@@ -621,13 +761,15 @@ fn tool_text_button(ui: &mut egui::Ui, t: &Theme, text: &str, selected: bool, ti
 
 fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path: &Path, image: bool) {
     let t = sh.theme;
-    let h = ui.spacing().interact_size.y + 8.0;
+    let h = chrome::TOOLBAR_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, t.surface);
-    ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, t.separator));
+    ui.add_space(-ui.spacing().item_spacing.y);
+    ui.painter().rect_filled(rect, 0.0, chrome::header_bg(t));
+    ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t.separator));
     let mut bar = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect.shrink2(vec2(4.0, 3.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
+    bar.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut bar;
     ui.spacing_mut().item_spacing.x = 2.0;
 
@@ -641,13 +783,31 @@ fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path:
     if tool_button(ui, t, dock_glyph, false, dock_tip).clicked() {
         sh.run(CommandId::ToggleInspectorDock);
     }
+    let collection = crate::fs::starred::is_virtual(path);
     let pinned = state.pinned.is_some();
     let pin_tip = if pinned { "Unpin (follow the cursor again)" } else { "Pin this item" };
-    if tool_button(ui, t, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, pinned, pin_tip).clicked() {
+    if !collection && tool_button(ui, t, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, pinned, pin_tip).clicked() {
         state.pinned = if pinned { None } else { Some(path.to_path_buf()) };
     }
     separator(ui, t);
-    if image {
+    // Keep image tools and file actions reachable in narrow inspectors.
+    if image && rect.width() < 540.0 {
+        let response = tool_button(ui, t, ph::MAGNIFYING_GLASS_PLUS, false, "Image view options");
+        egui::Popup::menu(&response).show(|ui| {
+            if ui.button("Fit to panel").clicked() {
+                state.fit = true;
+                state.pan = Vec2::ZERO;
+                ui.close();
+            }
+            if ui.button("Actual size (1:1)").clicked() {
+                state.fit = false;
+                state.zoom = 1.0;
+                state.pan = Vec2::ZERO;
+                ui.close();
+            }
+            ui.checkbox(&mut state.hide_checkerboard, "Hide transparency checkerboard");
+        });
+    } else if image {
         if tool_button(ui, t, ph::CORNERS_OUT, state.fit, "Fit to panel").clicked() {
             state.fit = true;
             state.pan = Vec2::ZERO;
@@ -669,11 +829,14 @@ fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path:
         }
         separator(ui, t);
     }
-    if tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked() {
+    if !collection && tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked() {
         state.show_properties = !state.show_properties;
     }
+    if !collection && tool_button(ui, t, ph::ARROW_SQUARE_OUT, false, "Open in default application").clicked() {
+        sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
+    }
     // file name, right-aligned
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
+    let name = if collection { if crate::fs::starred::is_starred(path) { "Starred".into() } else { "Recent".into() } } else { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()) };
     let avail = ui.available_width() - 6.0;
     if avail > 30.0 {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -746,7 +909,7 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let t = sh.theme;
     let mut notes = vec![
         format!("{} lines", doc.lines.len()),
-        if doc.lossy { "Not valid UTF-8 (shown lossily)".into() } else { "UTF-8".into() },
+        if doc.lossy { format!("{} (invalid characters replaced)", doc.encoding) } else { doc.encoding.into() },
         doc.ending.label().to_string(),
     ];
     if doc.truncated {
@@ -907,6 +1070,144 @@ fn folder_view(
     }
 }
 
+// ---- embedded audio / video
+
+fn timestamp(seconds: f64) -> String {
+    let n = seconds.max(0.0) as u64;
+    if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) }
+    else { format!("{}:{:02}", n / 60, n % 60) }
+}
+
+fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path: &Path, video: bool) {
+    let volume = *playback.volume.get_or_insert(70.0);
+    let player = playback.player.get_or_insert_with(|| crate::ui::media::Player::with_decoder_threads(ui.ctx(), path.to_path_buf(), playback.playing, volume, 4));
+    let status = player.status();
+    let t = sh.theme;
+    if !video { playback.audio.sync(path, sh.cfg.inspector_audio_view, status.duration, ui.ctx()); }
+    egui::Panel::bottom("inspector-player-controls")
+        .frame(egui::Frame::new().fill(t.surface).inner_margin(8.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let playing = playback.playing && !status.eof;
+                let label = if playing { format!("{} Pause", ph::PAUSE) } else { format!("{} Play", ph::PLAY) };
+                let play = ui.add_enabled(status.error.is_none(), egui::Button::new(label));
+                if play.clicked() {
+                    if play.contains_pointer() { play.surrender_focus(); }
+                    playback.playing = !playing;
+                    if status.eof && playback.playing { player.seek(0.0); }
+                    player.pause(!playback.playing);
+                }
+                ui.label(RichText::new(format!("{} / {}", timestamp(status.position), timestamp(status.duration))).small());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut volume = volume;
+                    ui.spacing_mut().slider_width = 55.0;
+                    let slider = ui.add(egui::Slider::new(&mut volume, 0.0..=100.0).show_value(false)).on_hover_text("Volume");
+                    if slider.drag_stopped() || slider.clicked() { slider.surrender_focus(); }
+                    if slider.changed() {
+                        playback.volume = Some(volume);
+                        player.volume(volume);
+                    }
+                    ui.label(if volume == 0.0 { ph::SPEAKER_SLASH } else { ph::SPEAKER_HIGH });
+                });
+            });
+            ui.spacing_mut().slider_width = ui.available_width();
+            let mut position = playback.seek.unwrap_or(status.position);
+            let seek = ui.add_enabled(status.duration > 0.0 && status.error.is_none(),
+                egui::Slider::new(&mut position, 0.0..=status.duration.max(0.01)).show_value(false))
+                .on_hover_text("Seek");
+            if seek.changed() {
+                playback.seek = Some(position);
+                if !seek.dragged() { player.seek(position); playback.seek = None; }
+            }
+            if seek.drag_stopped() {
+                seek.surrender_focus();
+                player.seek(position);
+                playback.seek = None;
+            }
+            let mut keep = sh.cfg.inspector_keep_playing;
+            let follow = ui.checkbox(&mut keep, "Keep playing when switching files")
+                .on_hover_text("While playing, start the next selected media file automatically. Pause to stop. Other files stop sound but preserve this play state.");
+            if follow.changed() {
+                if follow.contains_pointer() { follow.surrender_focus(); }
+                sh.run(CommandId::ToggleInspectorKeepPlaying);
+            }
+        });
+    let rect = ui.available_rect_before_wrap();
+    if let Some(error) = &status.error {
+        message(ui, t, rect, ph::WARNING_CIRCLE, error);
+    } else if video {
+        if let Some(tex) = &status.texture {
+            let size = tex.size_vec2();
+            let scale = (rect.width() / size.x).min(rect.height() / size.y).max(0.0);
+            ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), size * scale),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+        } else { loading(ui, t, rect); }
+    } else if status.loaded {
+        use crate::ui::audio_visual::AudioView;
+        ui.horizontal_wrapped(|ui| {
+            for (mode, command) in [(AudioView::None, CommandId::AudioViewNone), (AudioView::Waveform, CommandId::AudioViewWaveform), (AudioView::Spectrogram, CommandId::AudioViewSpectrogram)] {
+                let response = ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
+                if response.clicked() { response.surrender_focus(); sh.run(command); }
+            }
+        });
+        let area = ui.available_rect_before_wrap().shrink2(vec2(16.,28.));
+        if sh.cfg.inspector_audio_view == AudioView::None {
+            message(ui, t, area, ph::MUSIC_NOTES, "Audio");
+        } else {
+            match playback.audio.result() {
+                Some(Ok(texture)) => {
+                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().min(320.).max(1.)));
+                    ui.painter().rect_filled(plot, 0., Color32::from_rgb(20,20,24));
+                    ui.painter().image(texture.id(), plot, Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
+                    let x = plot.left() + plot.width() * crate::ui::audio_visual::fraction(status.position, status.duration);
+                    ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(4.,Color32::BLACK));
+                    ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(2.,Color32::WHITE));
+                    let hit = ui.allocate_rect(plot, Sense::click_and_drag()).on_hover_text("Click or drag to seek");
+                    if hit.clicked() || hit.dragged() {
+                        if let Some(pos) = hit.interact_pointer_pos() { player.seek(((pos.x-plot.left()) / plot.width()).clamp(0.,1.) as f64 * status.duration); }
+                    }
+                    ui.painter().text(plot.left_bottom()+vec2(0.,8.), egui::Align2::LEFT_TOP, "0:00", FontId::proportional(12.),t.text_dim);
+                    ui.painter().text(plot.right_bottom()+vec2(0.,8.), egui::Align2::RIGHT_TOP, timestamp(status.duration), FontId::proportional(12.),t.text_dim);
+                    if sh.cfg.inspector_audio_view == AudioView::Spectrogram {
+                        ui.painter().text(plot.left_top()-vec2(0.,8.), egui::Align2::LEFT_BOTTOM,"Frequency: low → high (bottom to top)",FontId::proportional(12.),t.text_dim);
+                    }
+                }
+                Some(Err(error)) => { message(ui,t,area,ph::WARNING_CIRCLE,&error); }
+                None => { message(ui,t,area,ph::WAVEFORM,"Analyzing audio…"); }
+            }
+        }
+    } else { loading(ui, t, rect); }
+}
+
+// ---- media, documents and archives
+
+fn preview_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, title: &str, text: &str, thumbnail: bool) {
+    note(ui, sh.theme, &[title.into()]);
+    if thumbnail {
+        let available = ui.available_rect_before_wrap();
+        let height = if text.is_empty() { available.height() } else { (available.height() * 0.58).max(0.0) };
+        let (rect, _) = ui.allocate_exact_size(vec2(available.width(), height), Sense::hover());
+        match sh.assets.image(path, entry.and_then(|e| e.modified), 1024) {
+            Asset::Ready { tex, .. } => {
+                let size = tex.size_vec2();
+                let area = rect.shrink(12.0);
+                let scale = (area.width() / size.x).min(area.height() / size.y).clamp(0.0, 1.0);
+                let dest = Rect::from_center_size(rect.center(), size * scale);
+                ui.painter().image(tex.id(), dest, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            Asset::Loading => loading(ui, sh.theme, rect),
+            Asset::Failed(_) | Asset::None => message(ui, sh.theme, rect, ph::FILE, "Visual preview unavailable · open externally to view"),
+        }
+    }
+    if !text.is_empty() {
+        egui::ScrollArea::both().id_salt(("inspector-preview", path)).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new(text).monospace().size(sh.cfg.inspector_font_size).color(sh.theme.text)).selectable(true));
+            });
+        });
+    }
+}
+
 // ---- unsupported
 
 fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, reason: Option<&str>) {
@@ -934,8 +1235,12 @@ fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&E
     }
     let is_dir = entry.is_some_and(|e| e.is_dir());
     if entry.is_some() && !is_dir {
-        let b = Rect::from_center_size(pos2(c.x, y + 20.0), vec2(190.0, ui.spacing().interact_size.y + 6.0));
-        let resp = ui.put(b, egui::Button::new(format!("{}  Open with default app", ph::ARROW_SQUARE_OUT)));
+        let label = format!("{}  Open externally", ph::ARROW_SQUARE_OUT);
+        let font = FontId::proportional(sh.cfg.ui_font_size);
+        let width = (ui.painter().layout_no_wrap(label.clone(), font, t.text).size().x + 24.0).min(rect.width() - 24.0);
+        let b = Rect::from_center_size(pos2(c.x, y + 24.0), vec2(width, chrome::BUTTON));
+        let resp = ui.put(b, egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate))
+            .on_hover_text("Open in the default application for this file type");
         if resp.clicked() {
             sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
         }
@@ -1135,6 +1440,15 @@ fn format_time(t: Option<SystemTime>, fmt: &str) -> String {
 fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, insp: Option<&Inspection>) {
     let t = sh.theme;
     let mut rows: Vec<(&'static str, String)> = vec![("Path", path.display().to_string())];
+    if let Some(repo) = super::source_control::get(ui.ctx(), sh.cfg, path) {
+        rows.push(("Source control", repo.system.clone()));
+        rows.push(("Repository", repo.root.display().to_string()));
+        rows.push(("Branch / revision", repo.branch.clone()));
+        rows.push(("Working state", repo.state.clone()));
+        rows.push(("Status details", repo.details.clone()));
+        if !repo.selection.is_empty() { rows.push(("Selection status", repo.selection.clone())); }
+    }
+
     if let Some(e) = entry {
         let mut ty = crate::ui::icons::type_label(e);
         if let Some(i) = insp.filter(|i| !i.mime.is_empty()) {
@@ -1304,6 +1618,70 @@ mod tests {
         assert_eq!(group_digits(0), "0");
         assert_eq!(group_digits(1234), "1,234");
         assert_eq!(group_digits(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn playback_intent_follows_selection_only_when_enabled() {
+        let mut playback = Playback::default();
+        playback.switch_file(true);
+        assert!(!playback.playing, "enabling the setting must not autoplay before Play");
+        playback.playing = true;
+        playback.switch_file(true);
+        assert!(playback.playing, "keep playing across media and non-media selections");
+        playback.playing = false;
+        playback.switch_file(true);
+        assert!(!playback.playing, "Pause must stick across selections");
+        playback.playing = true;
+        playback.switch_file(false);
+        assert!(!playback.playing, "without the setting, every selection starts paused");
+        let mut inspector = InspectorState::default();
+        inspector.playback.playing = true;
+        inspector.stop_playback();
+        assert!(!inspector.playback.playing, "closing the inspector clears playback intent");
+        let mut cfg = crate::config::Config::default();
+        assert!(!cfg.inspector_keep_playing);
+        cfg.inspector_keep_playing = true;
+        let restored: crate::config::Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(restored.inspector_keep_playing);
+    }
+
+    #[test]
+    fn utf16_text_previews_and_read_boundaries() {
+        for little in [true, false] {
+            let mut bytes = if little { vec![0xFF, 0xFE] } else { vec![0xFE, 0xFF] };
+            for unit in "Hello 🌍\r\nworld".encode_utf16() {
+                bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+            let doc = decode_text(bytes, false);
+            assert_eq!(doc.text, "Hello 🌍\r\nworld");
+            assert_eq!(doc.ending, LineEnding::CrLf);
+            assert!(!doc.lossy);
+            assert!(doc.encoding.starts_with("UTF-16"));
+        }
+        let doc = decode_text(vec![0xFF, 0xFE, b'A', 0, 0x3C, 0xD8], true);
+        assert_eq!(doc.text, "A");
+        assert!(!doc.lossy);
+        assert!(decode_text(vec![0xFF, 0xFE, b'A'], false).lossy);
+    }
+
+    #[test]
+    fn preview_routing_handles_media_documents_and_archives() {
+        // Cancellation skips helper work, but routing must still produce the appropriate UI.
+        let cancel = AtomicBool::new(true);
+        for (name, mime, expected) in [
+            ("clip.MP4", "video/mp4", "Video"),
+            ("sound.flac", "audio/flac", "Audio information"),
+            ("report.pdf", "application/pdf", "PDF"),
+            ("files.tar.gz", "application/gzip", "Archive contents"),
+            ("book.epub", "application/epub+zip", "Archive contents"),
+        ] {
+            match extended_preview(Path::new(name), mime, &cancel) {
+                Some(Content::Media { video }) => assert_eq!(video, mime.starts_with("video/")),
+                Some(Content::Preview { title, .. }) => assert!(title.starts_with(expected), "{name}: {title}"),
+                _ => panic!("no preview for {name}"),
+            }
+        }
+        assert!(extended_preview(Path::new("code.rs"), "text/plain", &cancel).is_none());
     }
 
     #[test]

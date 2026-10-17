@@ -19,6 +19,7 @@ pub struct Automation {
     exit: bool,
     frame: u64,
     wait_until: u64,
+    wall_wait: Option<std::time::Instant>,
     requested: bool,
     pub done: bool,
 }
@@ -26,6 +27,7 @@ pub struct Automation {
 enum Step {
     Do(AutoAction),
     Wait(u64),
+    WaitMs(u64),
     Input(Vec<Vec<egui::Event>>),
 }
 
@@ -33,6 +35,9 @@ pub enum AutoAction {
     Run(CommandId),
     Select(String),
     Filter(String),
+    OpenDir(std::path::PathBuf),
+    Report(std::path::PathBuf),
+    Play(bool),
 }
 
 impl Automation {
@@ -43,8 +48,19 @@ impl Automation {
             return None;
         }
         let mut steps = Vec::new();
-        for part in cmds.unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(n) = part.strip_prefix("wait:") {
+        for part in command_steps() {
+            let part = part.trim();
+            if part.is_empty() { continue; }
+            if let Some(n) = part.strip_prefix("wait_ms:") {
+                steps.push(Step::WaitMs(n.parse().expect("wait_ms must be an integer")));
+            } else if let Some(path) = part.strip_prefix("open_dir:") {
+                steps.push(Step::Do(AutoAction::OpenDir(path.into())));
+                steps.push(Step::Wait(3));
+            } else if let Some(path) = part.strip_prefix("report:") {
+                steps.push(Step::Do(AutoAction::Report(path.into())));
+            } else if part == "play" || part == "pause" {
+                steps.push(Step::Do(AutoAction::Play(part == "play")));
+            } else if let Some(n) = part.strip_prefix("wait:") {
                 steps.push(Step::Wait(n.parse().unwrap_or(10)));
             } else if let Some(n) = part.strip_prefix("select:") {
                 steps.push(Step::Do(AutoAction::Select(n.to_string())));
@@ -72,6 +88,7 @@ impl Automation {
             exit: std::env::var("COCKPIT_EXIT").is_ok_and(|v| v == "1"),
             frame: 0,
             wait_until: 20,
+            wall_wait: None,
             requested: false,
             done: false,
         })
@@ -79,6 +96,16 @@ impl Automation {
 
     /// Called once per frame; returns commands to run now. `ready` = initial listings loaded.
     pub fn tick(&mut self, ctx: &egui::Context, ready: bool) -> Vec<AutoAction> {
+        if self.done {
+            return Vec::new();
+        }
+        if let Some(deadline) = self.wall_wait {
+            if std::time::Instant::now() < deadline {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                return Vec::new();
+            }
+            self.wall_wait = None;
+        }
         self.frame += 1;
         ctx.request_repaint();
         let mut out = Vec::new();
@@ -90,6 +117,10 @@ impl Automation {
             match self.steps.remove(0) {
                 Step::Do(a) => out.push(a),
                 Step::Input(batches) => self.raw.extend(batches),
+                Step::WaitMs(n) => {
+                    self.wall_wait = Some(std::time::Instant::now() + std::time::Duration::from_millis(n));
+                    return out;
+                }
                 Step::Wait(n) => {
                     self.wait_until = self.frame + n;
                     return out;
@@ -141,19 +172,30 @@ impl Automation {
     }
 }
 
+/// JSON avoids interpreting commas in real filenames as command separators.
+pub fn command_steps() -> Vec<String> {
+    if let Ok(value) = std::env::var("COCKPIT_COMMANDS_JSON") {
+        serde_json::from_str(&value).expect("COCKPIT_COMMANDS_JSON must be a string array")
+    } else {
+        std::env::var("COCKPIT_COMMANDS").unwrap_or_default().split(',').map(str::to_owned).collect()
+    }
+}
+
 fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
     let (kind, rest) = step.split_once(':')?;
     let point = |r: &str| -> Option<egui::Pos2> {
         let (x, y) = r.split_once(':')?;
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     };
-    let button = |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    let button =
+        |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
     match kind {
         "move" => Some(vec![vec![egui::Event::PointerMoved(point(rest)?)]]),
         "click" | "rclick" | "dclick" => {
             let pos = point(rest)?;
             let b = if kind == "rclick" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-            let mut v = vec![vec![egui::Event::PointerMoved(pos)], vec![button(pos, b, true)], vec![button(pos, b, false)]];
+            let mut v =
+                vec![vec![egui::Event::PointerMoved(pos)], vec![button(pos, b, true)], vec![button(pos, b, false)]];
             if kind == "dclick" {
                 v.push(vec![button(pos, b, true)]);
                 v.push(vec![button(pos, b, false)]);
@@ -175,6 +217,19 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
             out.push(vec![button(b, egui::PointerButton::Primary, false)]);
             Some(out)
         }
+        "scroll_at" => {
+            let (xy, delta) = rest.rsplit_once(':')?;
+            Some(vec![vec![egui::Event::PointerMoved(point(xy)?), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., delta.parse().ok()?),
+                modifiers: Default::default(), phase: egui::TouchPhase::Move,
+            }]])
+        }
+        "scroll" => {
+            let delta = rest.parse::<f32>().ok()?;
+            Some(vec![vec![egui::Event::PointerMoved(egui::pos2(500., 350.)),
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta), modifiers: Default::default(), phase: egui::TouchPhase::Move }]])
+        }
         "text" => Some(vec![vec![egui::Event::Text(rest.to_string())]]),
         "key" => {
             let mut mods = egui::Modifiers::default();
@@ -195,5 +250,38 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
             Some(vec![vec![ev(true)], vec![ev(false)]])
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    #[test]
+    fn finished_driver_does_not_keep_the_window_repainting() {
+        let ctx = egui::Context::default();
+        let mut driver = Automation {
+            steps: Vec::new(),
+            raw: Default::default(),
+            screenshot: None,
+            exit: false,
+            frame: 0,
+            wait_until: 0, wall_wait: None,
+            requested: false,
+            done: true,
+        };
+        let baseline = egui::Context::default();
+        for _ in 0..5 {
+            let mut output = baseline.run_ui(Default::default(), |_| {});
+            output.textures_delta.clear();
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                assert!(driver.tick(ui.ctx(), true).is_empty());
+            });
+            output.textures_delta.clear();
+        }
+        assert_eq!(
+            ctx.repaint_causes().len(),
+            baseline.repaint_causes().len(),
+            "completed automation must not add repaint requests"
+        );
     }
 }

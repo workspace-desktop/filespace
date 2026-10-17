@@ -5,21 +5,56 @@ A fast, keyboard- and mouse-friendly file manager for Linux, written in Rust wit
 panels with tabs, GoTo, a command palette, flattened search, an Inspector, batch
 rename, and a searchable options window.
 
+**The egui edition is the primary Cockpit application.** New features, polish and
+performance work target this edition first. `cargo run`, `cargo build --release`
+and `./packaging/install.sh` select it by default.
+
+The optional GPUI edition is retained as an **experimental comparison build**.
+It may lag behind in features, behavior and fixes; ongoing feature parity is not
+a release requirement.
+
 ## Features
 
 - **Workspace**: split panels horizontally and vertically, tabs per panel, tabs you can
   drag between panels or onto panel edges to create splits, reopening of closed tabs,
   saved layouts, and session restore.
-- **Navigation**: back, forward, and up; clickable breadcrumbs; and **GoTo** (Ctrl+L)
-  with path completion, `~` and `$VAR` expansion, bookmarks, recents, places, and drives.
+- **Navigation**: back, forward, and up; clickable breadcrumbs. Click the path-bar
+  background or press Ctrl+L to edit the location inline; Enter opens it, Escape
+  cancels. Paths support `~`, `$VAR`, relative paths and file URIs. Enable **Path bar
+  opens GoTo popup** in Options → Files for the alternative popup with completion,
+  bookmarks, folder history, places and drives.
+- **Recent files**: directly below Home, shows up to 1,000 files from the last 30 days,
+  newest activity first (latest created, modified or accessed timestamp). Home is
+  scanned in the background without following symlinks or crossing filesystem
+  boundaries. Hidden application directories, XDG cache/config/data/state folders,
+  recognized dependency/build output, hidden files, logs and temporary files are excluded
+  even with Show Hidden enabled. Search-ignore settings also apply. This uses filesystem timestamps, so it cannot
+  distinguish a person accessing a document from a program accessing it. Click Recent
+  again or press F5 to refresh. Access timestamps depend on filesystem mount settings.
+  File operations use the files' original locations; Recent itself is not a destination
+  for new files or pastes. The separate sidebar folder history is unchanged.
 - **Views**: Details (sortable columns plus background-computed folder sizes), List,
-  Icons with thumbnails, and an inline Tree. Grouping by type, date, or size. Zoom. Each
+  Icons with thumbnails, an inline Tree, and Finder-style Columns (Ctrl+5). Grouping by type, date, or size. Zoom. Each
   folder or folder hierarchy can remember its own view preferences.
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
+- **Starred** files and folders: right-click → Add to Starred; open the Starred
+  collection below Recent in the sidebar. Stars persist between launches and follow
+  renames/moves performed in Cockpit. External renames are path-based and require restarring.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
+  SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
+  are supported; external linked assets are not loaded. OBJ and ASCII/binary STL meshes
+  support drag-to-rotate, wheel zoom, Shift-drag pan, reset and wireframe; previews show
+  geometry without materials/textures (32 MiB, 100,000 vertices, 20,000 triangles maximum;
+  OBJ polygons use fan triangulation, best suited to convex faces). Blender files show
+  their saved thumbnail, including gzip/zstd-compressed files and old/new headers;
+  this is not an interactive Blender scene, and files saved without a preview cannot
+  display one. Blender itself is not needed.
+  OTF, TTF and WOFF (version 1) fonts show a specimen with family/style information,
+  letters, numbers and sample sentences without installing the font. Symbol fonts
+  show their available characters. Font previews run in the background with a 32 MiB limit.
 - **File operations**: copy, move, link, duplicate, trash, and delete run in the
   background with progress, conflict resolution, and undo. Clipboard interop with other
   file managers uses `x-special/gnome-copied-files`, so copy and paste work both ways
@@ -40,10 +75,75 @@ rename, and a searchable options window.
   rebindable shortcuts.
 - **Open With** using freedesktop `.desktop` entries. Open a terminal in the current
   folder.
+- **Source control** (egui): opt in separately to Git, Jujutsu, Breezy and Mercurial
+  under **Options → Integration**. Repository branch/bookmark/revision and local status
+  appear in the folder footer; the inspector also shows status for selected files and
+  subfolders. Requires `git`, `jj`, `brz` or `hg` on PATH. Checks run in the background,
+  refresh every five seconds while displayed, and never fetch. Jujutsu uses the last
+  snapshot without snapshotting live edits; it takes precedence in colocated repositories
+  when enabled. Missing tools, timeouts and oversized output are reported as unavailable.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
   recents.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle.
+
+Enable **Performance overlay** in the main menu or Options to see process RAM (RSS),
+estimated content/cache memory, and rendered FPS. The content estimate includes decoded
+textures, file metadata, and preview text; it excludes GPU/decoder overhead and helper
+processes. FPS measures actual redraws, so it is deliberately low while idle.
+
+## Experimental GPUI edition
+
+An optional experimental interface uses Zed's GPUI. Both editions share the workspace,
+filesystem operations, search, configuration model, thumbnail services, and media
+player. The GPUI edition renders its own widgets, text, file views, dialogs, and
+inspector; it does not embed an egui window.
+
+```sh
+cargo build --release --features gpui-ui --bins
+./target/release/cockpit ~/Downloads       # egui
+./target/release/cockpit-gpui ~/Downloads  # experimental GPUI
+./packaging/install-gpui.sh               # optional separate launcher
+```
+
+GPUI uses `~/.config/cockpit-gpui`, seeded from the egui profile on first launch.
+After that, settings and sessions are independent. `COCKPIT_CONFIG_DIR` overrides
+this location for either edition. The original installer and default `cargo run`
+still select egui.
+
+The GPUI interface includes all five views, grouped/flattened search, tabs and
+splits, drag and drop, file jobs and conflict decisions, undo, bookmarks, layouts,
+templates, scripts, batch rename, permissions, settings and shortcut editing.
+The inspector includes image zoom/pan, text, hex, folders, document/archive
+previews, and embedded media with play/pause, seeking, volume, and **Keep playing
+when changing files**. Preview formats and codecs use the same installed helpers
+as the egui edition.
+
+GPUI shapes and rasterizes text through its native Linux text stack. Antialiasing
+is already enabled in egui too; differences in rasterization, hinting and layout
+are why changing the UI toolkit can still change how text looks.
+
+For repeatable checks in a graphical desktop session:
+
+```sh
+cargo test --bin cockpit
+cargo test --features gpui-ui --bin cockpit-gpui
+python3 scripts/gpui-smoke.py --binary target/release/cockpit-gpui
+python3 scripts/compare-memory.py ~/Pictures --commands ViewGrid --trials 3
+```
+
+The smoke script uses disposable files and profiles and dispatches input inside
+its own window. The comparison script alternates the two release editions using
+the same folder and settings, samples `/proc/PID/smaps_rollup`, and saves raw
+samples plus RSS/PSS/USS summaries. Measurements cover main-process host RAM,
+not GPU memory or helper processes. A small CPU-side egui context remains in the
+shared texture/service adapter; this compares the two complete applications,
+not minimal toolkit demos. See [comparison notes](docs/gpui-comparison.md).
+
+GPUI is pinned to 0.2.2 and gpui-component to the compatible 0.5.1 release.
+`vendor/xattr` contains upstream xattr 0.2.3 with Linux/Android's obsolete
+`ENOATTR` alias replaced by `ENODATA`, for compatibility with current libc.
+Its upstream licenses are included.
 
 ## Build and install
 
@@ -72,6 +172,36 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
   devices) are never opened.
+
+## Inspector previews
+
+The inspector previews images, UTF-8 and BOM-marked UTF-16 text/source files, folders,
+unknown binary files (hex), and these additional formats:
+
+- **Video and audio**: an embedded player with Play/Pause, seeking, elapsed time and volume.
+  Files load paused by default.
+- **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
+- **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
+  APK and EPUB where supported by `bsdtar`.
+- **Other desktop formats**: installed freedesktop thumbnailers can supply previews for
+  office documents, fonts and additional image formats.
+
+Embedded playback requires **libmpv** (`libmpv.so.2`, usually supplied by the mpv or
+libmpv package). It is loaded at runtime; other previews work without it. The player
+uses a bounded software-rendered video surface (up to 960 × 640) and system audio.
+
+Turn on **Keep playing when switching files** below the player or in Preferences →
+Layout to audition a folder with arrow keys or clicks. Press Play once: each selected
+media file then starts from the beginning. Press Pause to keep subsequent files paused.
+Selecting a non-media file stops the previous sound but remembers the play state;
+closing the inspector stops playback and resets it. The setting persists across app
+restarts, but playback always starts paused in a new session.
+
+PDF text requires `pdftotext` (Poppler); archive listings require `bsdtar` (libarchive).
+Document thumbnails use installed desktop thumbnailers. Missing helpers and unreadable
+files show an explanation; **Open externally** remains available in the toolbar.
+Text helpers run in the background, cancel on selection changes, time out within ten
+seconds, and limit output to 512 KB.
 
 ## Templates
 
@@ -117,3 +247,31 @@ Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
 `text:STR`, `click:X:Y`, `rclick:X:Y`, `dclick:X:Y`, `move:X:Y` and
 `drag:X1:Y1:X2:Y2` (coordinates in points).
 
+## Additional notes
+
+Audio inspectors in both editions offer **None**, **Waveform**, and **Spectrogram**.
+The view choice is remembered. A white playhead follows playback; click the picture
+to seek (egui also supports dragging). Pictures cover the whole track; the spectrogram
+uses logarithmic frequency and intensity, with low frequencies at the bottom.
+Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
+amplitude uses a square-root scale to make quiet passages easier to see.
+Analysis requires `ffmpeg`, runs independently of playback, and cancels when switching
+files. To bound analysis cost, tracks over 30 minutes show an explanation instead;
+playback remains available. Analysis also has a 30-second timeout and a memory limit.
+
+GPUI mouse-wheel scrolling uses compositor-paced easing when **Animations** is enabled.
+Trackpad pixel scrolling remains direct; idle windows do not redraw continuously.
+
+### Media memory benchmark
+
+See [the repeatable media benchmark](docs/media-benchmark.md) for comparing egui and GPUI while scrolling real music/video folders, previewing media, and measuring memory retained after repeated browsing cycles. It records process-tree RAM and uses isolated settings and muted playback.
+
+Places automatically includes `~/Applications` on Linux when that directory exists at launch.
+Right-click a place and choose **Remove … from Places** to hide its shortcut.
+Use **Options → Layout → Places → Restore default Places** to bring removed shortcuts back.
+This does not delete folders or change bookmarks.
+
+## License
+
+Cockpit is released under the [MIT License](LICENSE). `vendor/xattr` keeps its
+upstream MIT/Apache-2.0 licenses.

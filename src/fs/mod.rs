@@ -6,9 +6,22 @@ pub mod dirload;
 pub mod launch;
 pub mod mounts;
 pub mod ops;
+pub mod preview;
 mod ops_ident;
 pub mod scripts;
 pub mod search;
 pub mod templates;
 pub mod thumbnailer;
 pub mod trash;
+
+pub mod recent;
+
+pub mod vcs;
+
+pub mod starred;
+
+pub mod blend;
+
+pub mod mesh;
+
+pub mod font;

@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build Cockpit in release mode and install it for the current user.
+# Build the primary egui Cockpit application in release mode and install it for the current user.
 #   ./packaging/install.sh            install to ~/.local
 #   ./packaging/install.sh --default  also make Cockpit the default folder handler
 set -eu
 cd "$(dirname "$0")/.."
-cargo build --release
+cargo build --release --bin cockpit
 PREFIX="${PREFIX:-$HOME/.local}"
 install -Dm755 target/release/cockpit "$PREFIX/bin/cockpit"
 install -Dm644 packaging/cockpit.desktop "$PREFIX/share/applications/cockpit.desktop"

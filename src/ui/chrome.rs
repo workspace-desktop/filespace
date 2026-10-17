@@ -15,12 +15,17 @@
 use crate::commands::CommandId;
 use crate::ui::{Shared, Theme};
 use egui::viewport::ResizeDirection;
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui,
+    ViewportCommand, pos2, vec2,
+};
 use egui_phosphor::regular as ph;
 use std::sync::OnceLock;
 
 /// Height of the window header row (tab strips, sidebar and inspector headers).
 pub const HEADER_H: f32 = 46.0;
+/// Shared height of navigation and inspector toolbars.
+pub const TOOLBAR_H: f32 = 46.0;
 /// Corner radius of the window when it is floating (libadwaita uses 12–15 px).
 pub const WINDOW_RADIUS: f32 = 12.0;
 /// Size of a header button (flat, rounded).
@@ -85,7 +90,12 @@ pub fn corners(ctx: &egui::Context, rect: Rect) -> CornerRadius {
     }
     let win = ctx.content_rect();
     let near = |a: f32, b: f32| (a - b).abs() < 1.0;
-    let (l, rt, t, b) = (near(rect.left(), win.left()), near(rect.right(), win.right()), near(rect.top(), win.top()), near(rect.bottom(), win.bottom()));
+    let (l, rt, t, b) = (
+        near(rect.left(), win.left()),
+        near(rect.right(), win.right()),
+        near(rect.top(), win.top()),
+        near(rect.bottom(), win.bottom()),
+    );
     let v = r as u8;
     CornerRadius {
         nw: if l && t { v } else { 0 },
@@ -188,7 +198,13 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
         let resp = ui.interact(hit, id, Sense::click());
         let circle = Rect::from_center_size(hit.center(), vec2(CONTROL_D, CONTROL_D));
         let pressed = resp.is_pointer_button_down_on();
-        let k = if pressed { 0.28 } else if resp.hovered() { 0.18 } else { 0.10 };
+        let k = if pressed {
+            0.28
+        } else if resp.hovered() {
+            0.18
+        } else {
+            0.10
+        };
         let p = ui.painter();
         p.circle_filled(circle.center(), CONTROL_D / 2.0, theme.text.gamma_multiply(k));
         let fg = theme.text;
@@ -263,7 +279,7 @@ pub fn header_button(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, ac
     resp
 }
 
-/// Sidebar toggle + main menu buttons starting at `x`; returns the right edge.
+/// Sidebar toggle button starting at `x`; returns the right edge.
 pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool) -> f32 {
     let theme = sh.theme;
     let mut x = x;
@@ -278,9 +294,6 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
             sh.run(CommandId::ToggleSidebar);
         }
     }
-    let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
-    x += BUTTON;
-    main_menu_button(ui, sh, r);
     x
 }
 
@@ -316,6 +329,7 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         item(ui, sh, Some(side), "Sidebar", CommandId::ToggleSidebar);
         item(ui, sh, Some(insp), "Inspector", CommandId::ToggleInspector);
         ui.separator();
+        item(ui, sh, Some(sh.cfg.show_diagnostics), "Performance overlay", CommandId::ToggleDiagnostics);
         item(ui, sh, None, "Command Palette", CommandId::CommandPalette);
         item(ui, sh, None, "Preferences", CommandId::Options);
         item(ui, sh, None, "About Cockpit", CommandId::About);
@@ -342,9 +356,6 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
     painter.rect_filled(rect, corners(&ctx, rect), header_bg(theme));
-    if side == Side::Inspector {
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, theme.separator));
-    }
     let drag = drag_region(ui, rect, Id::new(("cockpit-side-header", side == Side::Sidebar)));
     drop(drag);
     let cy = rect.center().y;
@@ -356,18 +367,23 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
             let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
             let b = header_button(ui, r, Id::new("cockpit-sidebar-toggle"), ph::SIDEBAR_SIMPLE, true, false, theme);
             let sc = sh.shortcut(CommandId::ToggleSidebar);
-            let b = if sc.is_empty() { b.on_hover_text("Hide sidebar") } else { b.on_hover_text(format!("Hide sidebar  ({sc})")) };
+            let b = if sc.is_empty() {
+                b.on_hover_text("Hide sidebar")
+            } else {
+                b.on_hover_text(format!("Hide sidebar  ({sc})"))
+            };
             if b.clicked() {
                 sh.run(CommandId::ToggleSidebar);
-            }
-            let mr = Rect::from_center_size(pos2(rect.right() - 8.0 - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
-            if mr.left() > r.right() + 4.0 {
-                main_menu_button(ui, sh, mr);
             }
         }
         Side::Inspector => {
             let w = controls_width(&theme.window_buttons_right);
             window_controls(ui, theme, &theme.window_buttons_right, rect.right() - 8.0 - w, cy);
+            main_menu_button(
+                ui,
+                sh,
+                Rect::from_center_size(pos2(rect.right() - 12.0 - w - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON)),
+            );
         }
     }
     ui.advance_cursor_after_rect(rect);
@@ -396,14 +412,38 @@ fn resize_borders(ui: &Ui, win: Rect) {
     use ResizeDirection as D;
     let (e, c) = (RESIZE_EDGE, RESIZE_CORNER);
     let zones: [(D, Rect, CursorIcon); 8] = [
-        (D::North, Rect::from_min_max(pos2(win.left() + c, win.top()), pos2(win.right() - c, win.top() + e)), CursorIcon::ResizeNorth),
-        (D::South, Rect::from_min_max(pos2(win.left() + c, win.bottom() - e), pos2(win.right() - c, win.bottom())), CursorIcon::ResizeSouth),
-        (D::West, Rect::from_min_max(pos2(win.left(), win.top() + c), pos2(win.left() + e, win.bottom() - c)), CursorIcon::ResizeWest),
-        (D::East, Rect::from_min_max(pos2(win.right() - e, win.top() + c), pos2(win.right(), win.bottom() - c)), CursorIcon::ResizeEast),
+        (
+            D::North,
+            Rect::from_min_max(pos2(win.left() + c, win.top()), pos2(win.right() - c, win.top() + e)),
+            CursorIcon::ResizeNorth,
+        ),
+        (
+            D::South,
+            Rect::from_min_max(pos2(win.left() + c, win.bottom() - e), pos2(win.right() - c, win.bottom())),
+            CursorIcon::ResizeSouth,
+        ),
+        (
+            D::West,
+            Rect::from_min_max(pos2(win.left(), win.top() + c), pos2(win.left() + e, win.bottom() - c)),
+            CursorIcon::ResizeWest,
+        ),
+        (
+            D::East,
+            Rect::from_min_max(pos2(win.right() - e, win.top() + c), pos2(win.right(), win.bottom() - c)),
+            CursorIcon::ResizeEast,
+        ),
         (D::NorthWest, Rect::from_min_size(win.min, vec2(c, c)), CursorIcon::ResizeNorthWest),
         (D::NorthEast, Rect::from_min_size(pos2(win.right() - c, win.top()), vec2(c, c)), CursorIcon::ResizeNorthEast),
-        (D::SouthWest, Rect::from_min_size(pos2(win.left(), win.bottom() - c), vec2(c, c)), CursorIcon::ResizeSouthWest),
-        (D::SouthEast, Rect::from_min_size(pos2(win.right() - c, win.bottom() - c), vec2(c, c)), CursorIcon::ResizeSouthEast),
+        (
+            D::SouthWest,
+            Rect::from_min_size(pos2(win.left(), win.bottom() - c), vec2(c, c)),
+            CursorIcon::ResizeSouthWest,
+        ),
+        (
+            D::SouthEast,
+            Rect::from_min_size(pos2(win.right() - c, win.bottom() - c), vec2(c, c)),
+            CursorIcon::ResizeSouthEast,
+        ),
     ];
     for (dir, rect, cursor) in zones {
         let resp = ui.interact(rect, Id::new(("cockpit-resize", dir as u8)), Sense::drag());

@@ -49,7 +49,7 @@ fn header_role(rect: Rect, cx: &Ctx) -> HeaderRole {
     let window = near(rect.top(), cx.area.top());
     let left = window && near(rect.left(), cx.area.left()) && !cx.sidebar;
     let right = window && near(rect.right(), cx.area.right()) && !cx.insp_right;
-    HeaderRole { window, left_controls: left, right_controls: right, app_buttons: left }
+    HeaderRole { window, left_controls: left, right_controls: right, app_buttons: left, close_panel: cx.multi }
 }
 
 fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
@@ -465,6 +465,29 @@ mod tests {
                 other => panic!("unexpected drop result {:?}", other.0),
             }
         }
+        // Clicking unused breadcrumb background edits in place, without GoTo.
+        ws = Workspace::new("/".into(), Default::default());
+        t += 0.05;
+        frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        let tid = ws.tab().id;
+        let bar = ctx.read_response(Id::new(("crumbs_bg", tid))).expect("path bar").rect;
+        let point = pos2(bar.right() - 2., bar.center().y);
+        actions.clear();
+        for events in [vec![Event::PointerMoved(point)], vec![press(point, true)], vec![press(point, false)]] {
+            t += 0.05; frame(events, t, &mut ws, &mut insp, &mut actions);
+        }
+        assert!(ws.tab().location_edit.is_some(), "background click opens inline path editor");
+        assert!(!actions.iter().any(|a| matches!(a, Action::Run(crate::commands::CommandId::GoTo))));
+        t += 0.05; frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        t += 0.05; frame(vec![key(egui::Key::Escape)], t, &mut ws, &mut insp, &mut actions);
+        assert!(ws.tab().location_edit.is_none(), "Escape restores breadcrumbs");
+        assert_eq!(ws.tab().location, std::path::Path::new("/"));
+        ws.tab_mut().location_edit = Some(("/tmp".into(), true));
+        t += 0.05; frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        actions.clear();
+        t += 0.05; frame(vec![key(egui::Key::Enter)], t, &mut ws, &mut insp, &mut actions);
+        assert!(actions.iter().any(|a| matches!(a, Action::Navigate { path, .. } if path == std::path::Path::new("/tmp"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

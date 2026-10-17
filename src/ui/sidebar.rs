@@ -48,21 +48,46 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
             section(ui, sh, "places", "Places", |ui, sh| {
                 let places = sh.places.to_vec();
                 for (label, path) in places.iter().filter(|(_, p)| *p != trash) {
-                    let info = probes.get(path).copied();
-                    let spec = RowSpec {
-                        icon: place_icon(label, path),
-                        sys: place_sys_icon(label, path),
-                        icon_color: sh.theme.text_dim,
-                        label: label.clone(),
-                        active: *path == current,
-                        dim: false,
-                        warn: false,
-                        link: info.is_some_and(|i| i.link),
-                    };
-                    let r = row(ui, sh, &spec, Id::new(("qa-place", path)));
-                    handle_path_row(ui, sh, &r, path, PathRowKind::Place);
+                    if !sh.cfg.hidden_places.contains(path) {
+                        let info = probes.get(path).copied();
+                        let spec = RowSpec {
+                            icon: place_icon(label, path),
+                            sys: place_sys_icon(label, path),
+                            icon_color: sh.theme.text_dim,
+                            label: label.clone(),
+                            active: *path == current,
+                            dim: false,
+                            warn: false,
+                            link: info.is_some_and(|i| i.link),
+                        };
+                        let r = row(ui, sh, &spec, Id::new(("qa-place", path)));
+                        handle_path_row(ui, sh, &r, path, PathRowKind::Place);
+                    }
+                    if label == "Home" {
+                        let recent = crate::fs::recent::location();
+                        if !sh.cfg.hidden_places.contains(&recent) {
+                            let spec = RowSpec { icon: ph::CLOCK_COUNTER_CLOCKWISE, sys: &["document-open-recent-symbolic"], icon_color: sh.theme.text_dim,
+                                label: "Recent".into(), active: crate::fs::recent::is_recent(&current), dim: false, warn: false, link: false };
+                            let r = row(ui, sh, &spec, Id::new("qa-recent-files"));
+                            if r.clicked() || r.middle_clicked() {
+                                sh.act(Action::Navigate { tab: None, path: recent.clone(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
+                            }
+                            r.context_menu(|ui| remove_place_menu(ui, sh, &recent, "Recent"));
+                            r.on_hover_text("Files created, modified or accessed in the last 30 days in Home. Newest 1,000; refresh with F5.");
+                        }
+                        if !sh.cfg.hidden_places.contains(&crate::fs::starred::location()) {
+                            let spec = RowSpec { icon: ph::STAR, sys: &["starred-symbolic"], icon_color: sh.theme.text_dim,
+                                label: "Starred".into(), active: crate::fs::starred::is_starred(&current), dim: false, warn: false, link: false };
+                            let r = row(ui, sh, &spec, Id::new("qa-starred-files"));
+                            if r.clicked() || r.middle_clicked() {
+                                sh.act(Action::Navigate { tab: None, path: crate::fs::starred::location(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
+                            }
+                            r.context_menu(|ui| remove_place_menu(ui, sh, &crate::fs::starred::location(), "Starred"));
+                            r.on_hover_text("Files and folders you starred. Right-click an item to add or remove it.");
+                        }
+                    }
                 }
-                if probes.get(&trash).is_some_and(|i| i.exists) {
+                if !sh.cfg.hidden_places.contains(&trash) && probes.get(&trash).is_some_and(|i| i.exists) {
                     let spec = RowSpec {
                         icon: ph::TRASH,
                         sys: &["user-trash-symbolic"],
@@ -333,7 +358,11 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
                     ui.close();
                 }
             }
-            _ => {
+            PathRowKind::Place => {
+                let label = sh.places.iter().find(|(_, p)| p == path).map(|(label, _)| label.clone()).unwrap_or_else(|| "Trash".into());
+                remove_place_menu(ui, sh, path, &label);
+            }
+            PathRowKind::Recent => {
                 if !sh.user.is_bookmarked(path) && ui.button(format!("{}  Bookmark", ph::BOOKMARK_SIMPLE)).clicked() {
                     sh.act(Action::AddBookmark(path.to_path_buf()));
                     ui.close();
@@ -341,6 +370,13 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
             }
         }
     });
+}
+
+fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &str) {
+    if ui.button(format!("{}  Remove {} from Places", ph::X, label)).clicked() {
+        sh.act(Action::HidePlace(path.to_path_buf()));
+        ui.close();
+    }
 }
 
 /// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
@@ -524,7 +560,7 @@ fn display_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
 }
 
-fn place_icon(label: &str, path: &Path) -> &'static str {
+pub(crate) fn place_icon(label: &str, path: &Path) -> &'static str {
     let home = dirs::home_dir();
     if home.as_deref() == Some(path) {
         return ph::HOUSE;
@@ -571,7 +607,8 @@ fn sidebar_row_h(t: &Theme) -> f32 {
 }
 
 /// Nautilus-style symbolic icon names for a place row.
-fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
+pub(crate) fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
+    if label == "Applications" { return &["applications-other-symbolic", "folder-symbolic"]; }
     match place_icon(label, path) {
         g if g == ph::HOUSE => &["user-home-symbolic"],
         g if g == ph::DESKTOP => &["user-desktop-symbolic"],
@@ -588,7 +625,7 @@ fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
 }
 
 /// Bookmarks of XDG places keep the place icon; other bookmarks show a folder.
-fn bookmark_sys_icon(places: &[(String, PathBuf)], path: &Path) -> &'static [&'static str] {
+pub(crate) fn bookmark_sys_icon(places: &[(String, PathBuf)], path: &Path) -> &'static [&'static str] {
     match places.iter().find(|(_, p)| p == path) {
         Some((label, p)) => place_sys_icon(label, p),
         None => &["folder-symbolic"],

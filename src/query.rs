@@ -422,6 +422,7 @@ fn compare(entries: &[Entry], a: &Item, b: &Item, spec: SortSpec, folders_first:
         match spec.key {
             SortKey::Name => dir(natural_cmp(&ea.name, &eb.name)),
             SortKey::Size => opt_cmp(a.size, b.size, asc),
+            SortKey::Activity => opt_cmp(crate::fs::recent::activity(ea), crate::fs::recent::activity(eb), asc),
             SortKey::Modified => opt_cmp(ea.modified, eb.modified, asc),
             SortKey::Created => opt_cmp(ea.created, eb.created, asc),
             SortKey::Type => dir(dir_rank(ea).cmp(&dir_rank(eb)).then_with(|| ea.ext().cmp(&eb.ext()))),

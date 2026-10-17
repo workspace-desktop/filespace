@@ -101,8 +101,19 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
-/// Open with the default application (xdg-open / gio open). Never blocks the UI.
+/// Run AppImages directly; open other files with the default application. Never waits for the child.
 pub fn open_default(path: &Path) -> Result<(), String> {
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage")) && !path.is_dir() {
+        if !is_executable(path) {
+            return Err("AppImage is not executable. Enable Execute in Properties → Permissions first.".into());
+        }
+        // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
+        // An absolute program path is essential when also setting its working directory.
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(&path);
+        if let Some(parent) = path.parent() { cmd.current_dir(parent); }
+        return spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()));
+    }
     let p = path.to_string_lossy().into_owned();
     match spawn_detached(&["xdg-open".to_string(), p.clone()], None) {
         Ok(()) => Ok(()),
@@ -215,11 +226,16 @@ pub fn is_executable(path: &Path) -> bool {
 pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String> {
     let (prog, args) = argv.split_first().ok_or("Empty command")?;
     let mut cmd = Command::new(prog);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    cmd.args(args);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{prog}: {e}"))?;
+    spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
+}
+
+fn spawn_command(mut cmd: Command) -> Result<(), String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let _ = std::thread::Builder::new().name("reaper".into()).stack_size(64 * 1024).spawn(move || {
         let _ = child.wait();
     });
@@ -1376,6 +1392,25 @@ mod tests {
         let apps = compute_apps_for_mime(&db, "text/x-rust");
         let ids: Vec<_> = apps.iter().map(|a| (a.id.as_str(), a.is_default)).collect();
         assert_eq!(ids, vec![("b.desktop", true), ("r.desktop", false), ("a.desktop", false)]);
+    }
+
+    #[test]
+    fn executable_appimage_runs_directly_with_literal_path_and_parent_cwd() {
+        let dir = std::env::temp_dir().join(format!("cockpit-appimage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
+        std::fs::write(&app, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n").unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(open_default(&app).unwrap_err().contains("not executable"));
+        assert!(!dir.join("launched").exists());
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        open_default(&app).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("launched")).unwrap(), format!("{}\n0\n", dir.display()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

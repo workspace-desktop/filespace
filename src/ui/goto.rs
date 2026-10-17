@@ -9,9 +9,9 @@ use crate::model::{Entry, EntryKind};
 use crate::ui::palette::{self, row_colors};
 use crate::ui::{Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
+use crossbeam_channel::{Receiver, Sender};
 use egui::{Color32, Id, Modifiers, vec2};
 use egui_phosphor::regular as ph;
-use crossbeam_channel::{Receiver, Sender};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -140,7 +140,7 @@ fn completion_worker(rx: Receiver<CompletionReq>, tx: Sender<CompletionResp>, ct
         if tx.send(CompletionResp { generation: req.generation, items }).is_err() {
             return; // popup closed
         }
-        ctx.request_repaint();
+        crate::ui::wake::request(&ctx);
     }
 }
 
@@ -252,7 +252,11 @@ impl GoToState {
         self.next_generation += 1;
         let req = CompletionReq { generation: self.next_generation, query: q, base: self.base.clone(), show_hidden };
         if c.tx.send(req).is_ok() {
-            let since = if stuck { Instant::now() } else { self.pending.as_ref().map(|p| p.since).unwrap_or_else(Instant::now) };
+            let since = if stuck {
+                Instant::now()
+            } else {
+                self.pending.as_ref().map(|p| p.since).unwrap_or_else(Instant::now)
+            };
             self.pending = Some(Pending { generation: self.next_generation, since });
         } else {
             self.completer = None;
@@ -261,7 +265,9 @@ impl GoToState {
 
     /// Take the newest completions if they arrived (waiting up to `wait`). True when updated.
     fn poll_completions(&mut self, wait: Duration) -> bool {
-        let (Some(c), Some(want)) = (&self.completer, self.pending.as_ref().map(|p| p.generation)) else { return false };
+        let (Some(c), Some(want)) = (&self.completer, self.pending.as_ref().map(|p| p.generation)) else {
+            return false;
+        };
         let deadline = Instant::now() + wait;
         let mut changed = false;
         loop {
@@ -279,6 +285,26 @@ impl GoToState {
                 p.since = Instant::now();
             }
         }
+    }
+
+    /// Drive the shared completion worker from an alternate native frontend.
+    #[allow(dead_code)] // consumed by the optional GPUI binary
+    pub(crate) fn native_items(
+        &mut self,
+        text: &str,
+        ctx: &egui::Context,
+        show_hidden: bool,
+        user: &crate::config::UserData,
+        places: &[(String, PathBuf)],
+        mounts: &[crate::model::Mount],
+    ) -> Vec<GoItem> {
+        if self.text != text {
+            self.text = text.to_owned();
+            self.request_completions(ctx, show_hidden);
+        }
+        self.poll_completions(std::time::Duration::ZERO);
+        recompute_sources(self, user, places, mounts);
+        self.items.clone()
     }
 
     /// Completions are outstanding for longer than a moment (slow or hung folder).
@@ -607,6 +633,14 @@ pub fn display_path(p: &Path) -> String {
 /// Rebuild the rows: the worker's latest typed-path completions, then bookmarks / recents /
 /// places / drives filtered by the current text (no filesystem access here).
 fn recompute(state: &mut GoToState, sh: &Shared) {
+    recompute_sources(state, sh.user, sh.places, sh.mounts);
+}
+fn recompute_sources(
+    state: &mut GoToState,
+    user: &crate::config::UserData,
+    places: &[(String, PathBuf)],
+    mounts: &[crate::model::Mount],
+) {
     let text = state.text.clone();
     let q = text.trim();
     let mut items: Vec<GoItem> = Vec::new();
@@ -619,42 +653,47 @@ fn recompute(state: &mut GoToState, sh: &Shared) {
     // ---- bookmarks / recents / places / drives (fuzzy over label + path)
     let filter = !q.is_empty();
     let pattern = q.to_string();
-    let add =
-        |items: &mut Vec<GoItem>, fz: &mut Fuzzy, section: Section, label: String, path: &Path, detail: String, cap: usize| {
-            if items.iter().filter(|i| i.section == section).count() >= cap {
-                return;
-            }
-            if items.iter().any(|i| i.path == path && i.section != Section::Paths) {
-                return;
-            }
-            let hl = if filter {
-                let shown = display_path(path);
-                match fz.indices(&pattern, &label) {
-                    Some((_, hl)) => hl,
-                    None => {
-                        if fz.score(&pattern, &shown).is_none() && fz.score(&pattern, &path.to_string_lossy()).is_none() {
-                            return;
-                        }
-                        Vec::new()
+    let add = |items: &mut Vec<GoItem>,
+               fz: &mut Fuzzy,
+               section: Section,
+               label: String,
+               path: &Path,
+               detail: String,
+               cap: usize| {
+        if items.iter().filter(|i| i.section == section).count() >= cap {
+            return;
+        }
+        if items.iter().any(|i| i.path == path && i.section != Section::Paths) {
+            return;
+        }
+        let hl = if filter {
+            let shown = display_path(path);
+            match fz.indices(&pattern, &label) {
+                Some((_, hl)) => hl,
+                None => {
+                    if fz.score(&pattern, &shown).is_none() && fz.score(&pattern, &path.to_string_lossy()).is_none() {
+                        return;
                     }
+                    Vec::new()
                 }
-            } else {
-                Vec::new()
-            };
-            items.push(GoItem { section, label, detail, path: path.to_path_buf(), is_dir: true, hl, complete_to: None });
+            }
+        } else {
+            Vec::new()
         };
+        items.push(GoItem { section, label, detail, path: path.to_path_buf(), is_dir: true, hl, complete_to: None });
+    };
     let cap = if filter { 6 } else { 50 };
-    for b in &sh.user.bookmarks {
+    for b in &user.bookmarks {
         let label = b.label.clone().unwrap_or_else(|| name_of(&b.path));
         add(&mut items, &mut state.fuzzy, Section::Bookmarks, label, &b.path, display_path(&b.path), cap);
     }
-    for r in sh.user.recents.iter().take(if filter { 50 } else { 10 }) {
+    for r in user.recents.iter().take(if filter { 50 } else { 10 }) {
         add(&mut items, &mut state.fuzzy, Section::Recents, name_of(r), r, display_path(r), cap);
     }
-    for (label, p) in sh.places {
+    for (label, p) in places {
         add(&mut items, &mut state.fuzzy, Section::Places, label.clone(), p, display_path(p), cap);
     }
-    for m in sh.mounts {
+    for m in mounts {
         let label = if m.label.is_empty() { m.mount_point.display().to_string() } else { m.label.clone() };
         let detail = if m.total > 0 {
             format!("{} · {} free of {}", m.mount_point.display(), fmt_size(m.free), fmt_size(m.total))

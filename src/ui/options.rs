@@ -202,6 +202,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         // ---------------- files
         s(
             Files,
+            "Performance overlay",
+            "Process RAM, tracked content memory, and rendered FPS",
+            Kind::Bool(|c| c.show_diagnostics, |c, v| c.show_diagnostics = v),
+        ),
+        s(
+            Files,
             "Show hidden files",
             "Show dotfiles and other hidden items",
             Kind::Bool(|c| c.show_hidden, |c, v| c.show_hidden = v),
@@ -213,6 +219,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
         ),
         s(Files, "Folders first", "Sort folders before files", Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v)),
+        s(
+            Files,
+            "Path bar opens GoTo popup",
+            "Clicking the path bar opens GoTo instead of an inline location field",
+            Kind::Bool(|c| c.breadcrumb_popup, |c, v| c.breadcrumb_popup = v),
+        ),
         s(
             Files,
             "Compact paths",
@@ -300,6 +312,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     NewFolderView::List => 2,
                     NewFolderView::Icons => 3,
                     NewFolderView::Tree => 4,
+                    NewFolderView::Columns => 5,
                 },
                 |c, v| {
                     c.new_folder_view = [
@@ -308,12 +321,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         NewFolderView::List,
                         NewFolderView::Icons,
                         NewFolderView::Tree,
+                        NewFolderView::Columns,
                     ][v];
                     if let Some(m) = c.new_folder_view.mode() {
                         c.default_view.mode = m;
                     }
                 },
-                &["Keep current view", "Details", "List", "Icons", "Tree"],
+                &["Keep current view", "Details", "List", "Icons", "Tree", "Columns"],
             ),
         ),
         s(
@@ -327,12 +341,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     SortKey::Modified => 2,
                     SortKey::Created => 3,
                     SortKey::Type => 4,
+                    SortKey::Activity => 5,
                 },
                 |c, v| {
                     c.default_view.sort.key =
-                        [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created, SortKey::Type][v]
+                        [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created, SortKey::Type, SortKey::Activity][v]
                 },
-                &["Name", "Size", "Date modified", "Date created", "Type"],
+                &["Name", "Size", "Date modified", "Date created", "Type", "Recent activity"],
             ),
         ),
         s(
@@ -370,6 +385,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- layout
+        s(Layout, "Places", "Restore removed Places shortcuts, including Applications when that folder exists. Your folders and bookmarks are unchanged.", Kind::Custom(places_control)),
         s(
             Layout,
             "Quick Access sidebar",
@@ -389,6 +405,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 suffix: " px",
             },
         ),
+        s(Layout, "Keep playing when switching files", "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.", Kind::Bool(|c| c.inspector_keep_playing, |c, v| c.inspector_keep_playing = v)),
         s(Layout, "Inspector", "Show the Inspector preview panel", Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v)),
         s(
             Layout,
@@ -417,6 +434,10 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- integration
+        s(Integration, "Git integration", "Show local branch, tracking and working-tree status (requires git)", Kind::Bool(|c| c.vcs_git, |c, v| c.vcs_git = v)),
+        s(Integration, "Jujutsu integration", "Show jj bookmarks and last snapshot status without updating the working copy (requires jj)", Kind::Bool(|c| c.vcs_jj, |c, v| c.vcs_jj = v)),
+        s(Integration, "Breezy integration", "Show branch nickname and working-tree status (requires brz)", Kind::Bool(|c| c.vcs_breezy, |c, v| c.vcs_breezy = v)),
+        s(Integration, "Mercurial integration", "Show branch, bookmarks, revision and working-tree status (requires hg)", Kind::Bool(|c| c.vcs_mercurial, |c, v| c.vcs_mercurial = v)),
         s(
             Integration,
             "Terminal command",
@@ -461,6 +482,12 @@ pub fn date_example(fmt: &str) -> Result<String, ()> {
     let mut s = String::new();
     write!(s, "{}", chrono::Local::now().format(fmt)).map_err(|_| ())?;
     Ok(s)
+}
+
+fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
+    if ui.add_enabled(!c.hidden_places.is_empty(), egui::Button::new("Restore default Places")).clicked() {
+        c.hidden_places.clear();
+    }
 }
 
 fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {

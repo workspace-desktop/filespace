@@ -1,0 +1,916 @@
+{
+  "details": {
+    "units": "MiB",
+    "scope": "main-process host RAM; excludes GPU VRAM and helper processes",
+    "display": {
+      "XDG_SESSION_TYPE": "wayland",
+      "DISPLAY": ":0",
+      "WAYLAND_DISPLAY": "wayland-0"
+    },
+    "results": [
+      {
+        "edition": "egui-1",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 184.84375,
+            "pss_mib": 142.21484375,
+            "uss_mib": 132.23828125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.29,
+            "monotonic": 83601.799646671
+          },
+          {
+            "rss_mib": 184.84375,
+            "pss_mib": 142.3203125,
+            "uss_mib": 132.23828125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.29,
+            "monotonic": 83602.803767657
+          },
+          {
+            "rss_mib": 184.84375,
+            "pss_mib": 142.3203125,
+            "uss_mib": 132.23828125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.3,
+            "monotonic": 83603.807800023
+          },
+          {
+            "rss_mib": 184.84375,
+            "pss_mib": 142.3203125,
+            "uss_mib": 132.23828125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.3,
+            "monotonic": 83604.811769337
+          },
+          {
+            "rss_mib": 184.84375,
+            "pss_mib": 142.3203125,
+            "uss_mib": 132.23828125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.3,
+            "monotonic": 83605.81578615
+          },
+          {
+            "rss_mib": 184.8828125,
+            "pss_mib": 142.359375,
+            "uss_mib": 132.27734375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.32,
+            "monotonic": 83606.818855867
+          },
+          {
+            "rss_mib": 184.8828125,
+            "pss_mib": 142.359375,
+            "uss_mib": 132.27734375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.34,
+            "monotonic": 83607.822741946
+          }
+        ],
+        "median": {
+          "rss_mib": 184.84375,
+          "pss_mib": 142.3203125,
+          "uss_mib": 132.23828125,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.8301379559367669
+      },
+      {
+        "edition": "gpui-1",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 79.56640625,
+            "pss_mib": 57.6455078125,
+            "uss_mib": 51.4453125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.37,
+            "monotonic": 83616.862043552
+          },
+          {
+            "rss_mib": 79.5703125,
+            "pss_mib": 57.6494140625,
+            "uss_mib": 51.44921875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.39,
+            "monotonic": 83617.864677712
+          },
+          {
+            "rss_mib": 79.5859375,
+            "pss_mib": 57.6650390625,
+            "uss_mib": 51.46484375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.42,
+            "monotonic": 83618.867233581
+          },
+          {
+            "rss_mib": 79.6484375,
+            "pss_mib": 57.7275390625,
+            "uss_mib": 51.52734375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.46,
+            "monotonic": 83619.870068046
+          },
+          {
+            "rss_mib": 79.6484375,
+            "pss_mib": 57.732421875,
+            "uss_mib": 51.52734375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.49,
+            "monotonic": 83620.87280639
+          },
+          {
+            "rss_mib": 79.66796875,
+            "pss_mib": 57.751953125,
+            "uss_mib": 51.546875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.52,
+            "monotonic": 83621.875052534
+          },
+          {
+            "rss_mib": 79.66796875,
+            "pss_mib": 57.751953125,
+            "uss_mib": 51.546875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.54,
+            "monotonic": 83622.878227791
+          }
+        ],
+        "median": {
+          "rss_mib": 79.6484375,
+          "pss_mib": 57.7275390625,
+          "uss_mib": 51.52734375,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 2.825711335396722
+      },
+      {
+        "edition": "gpui-2",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 79.83203125,
+            "pss_mib": 58.0322265625,
+            "uss_mib": 51.74609375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.38,
+            "monotonic": 83631.900336936
+          },
+          {
+            "rss_mib": 79.83203125,
+            "pss_mib": 58.02734375,
+            "uss_mib": 51.74609375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.39,
+            "monotonic": 83632.903076945
+          },
+          {
+            "rss_mib": 79.87109375,
+            "pss_mib": 58.06640625,
+            "uss_mib": 51.78515625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.41,
+            "monotonic": 83633.905749013
+          },
+          {
+            "rss_mib": 79.87109375,
+            "pss_mib": 58.06640625,
+            "uss_mib": 51.78515625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.42,
+            "monotonic": 83634.908512409
+          },
+          {
+            "rss_mib": 79.87109375,
+            "pss_mib": 58.0712890625,
+            "uss_mib": 51.78515625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.46,
+            "monotonic": 83635.911235582
+          },
+          {
+            "rss_mib": 79.88671875,
+            "pss_mib": 58.0869140625,
+            "uss_mib": 51.80078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.5,
+            "monotonic": 83636.914128112
+          },
+          {
+            "rss_mib": 79.88671875,
+            "pss_mib": 58.0869140625,
+            "uss_mib": 51.80078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.54,
+            "monotonic": 83637.916438974
+          }
+        ],
+        "median": {
+          "rss_mib": 79.87109375,
+          "pss_mib": 58.06640625,
+          "uss_mib": 51.78515625,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 2.6595293595301324
+      },
+      {
+        "edition": "egui-2",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.6455078125,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83646.935607649
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.6455078125,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.34,
+            "monotonic": 83647.939155544
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.6455078125,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.36,
+            "monotonic": 83648.94363635
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.5771484375,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.36,
+            "monotonic": 83649.947630123
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.5771484375,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.36,
+            "monotonic": 83650.951656722
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.5771484375,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.36,
+            "monotonic": 83651.954756076
+          },
+          {
+            "rss_mib": 184.265625,
+            "pss_mib": 141.5771484375,
+            "uss_mib": 131.62890625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.36,
+            "monotonic": 83652.958690193
+          }
+        ],
+        "median": {
+          "rss_mib": 184.265625,
+          "pss_mib": 141.5771484375,
+          "uss_mib": 131.62890625,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.49808382635968773
+      },
+      {
+        "edition": "egui-3",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 185.37109375,
+            "pss_mib": 142.689453125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.39,
+            "monotonic": 83661.983129842
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.6220703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83662.987126461
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.5703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83663.991164936
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.6220703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83664.99513938
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.5703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83665.999105051
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.6220703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83667.005198902
+          },
+          {
+            "rss_mib": 185.41015625,
+            "pss_mib": 142.5703125,
+            "uss_mib": 132.66015625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.4,
+            "monotonic": 83668.009344293
+          }
+        ],
+        "median": {
+          "rss_mib": 185.41015625,
+          "pss_mib": 142.6220703125,
+          "uss_mib": 132.66015625,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.16594165510250108
+      },
+      {
+        "edition": "gpui-3",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/flat",
+        "commands": "ViewDetails",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 79.8515625,
+            "pss_mib": 57.876953125,
+            "uss_mib": 51.65625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.39,
+            "monotonic": 83677.033796787
+          },
+          {
+            "rss_mib": 79.8515625,
+            "pss_mib": 57.876953125,
+            "uss_mib": 51.65625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.41,
+            "monotonic": 83678.03939714
+          },
+          {
+            "rss_mib": 79.8671875,
+            "pss_mib": 57.892578125,
+            "uss_mib": 51.671875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.44,
+            "monotonic": 83679.042078788
+          },
+          {
+            "rss_mib": 79.8671875,
+            "pss_mib": 57.892578125,
+            "uss_mib": 51.671875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.46,
+            "monotonic": 83680.044244161
+          },
+          {
+            "rss_mib": 79.8671875,
+            "pss_mib": 57.892578125,
+            "uss_mib": 51.671875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.48,
+            "monotonic": 83681.046646626
+          },
+          {
+            "rss_mib": 79.88671875,
+            "pss_mib": 57.84375,
+            "uss_mib": 51.69140625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.52,
+            "monotonic": 83682.050174899
+          },
+          {
+            "rss_mib": 79.890625,
+            "pss_mib": 57.916015625,
+            "uss_mib": 51.6953125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.54,
+            "monotonic": 83683.052854052
+          }
+        ],
+        "median": {
+          "rss_mib": 79.8671875,
+          "pss_mib": 57.892578125,
+          "uss_mib": 51.671875,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 2.4920846138508117
+      }
+    ],
+    "summary": {
+      "egui": {
+        "rss_mib": 184.84375,
+        "pss_mib": 142.3203125,
+        "uss_mib": 132.23828125,
+        "cpu_percent_one_core": 0.49808382635968773
+      },
+      "gpui": {
+        "rss_mib": 79.8671875,
+        "pss_mib": 57.892578125,
+        "uss_mib": 51.671875,
+        "cpu_percent_one_core": 2.6595293595301324
+      }
+    }
+  },
+  "image": {
+    "units": "MiB",
+    "scope": "main-process host RAM; excludes GPU VRAM and helper processes",
+    "display": {
+      "XDG_SESSION_TYPE": "wayland",
+      "DISPLAY": ":0",
+      "WAYLAND_DISPLAY": "wayland-0"
+    },
+    "results": [
+      {
+        "edition": "egui-1",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 188.2421875,
+            "pss_mib": 145.05078125,
+            "uss_mib": 135.0234375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83692.131937366
+          },
+          {
+            "rss_mib": 188.2421875,
+            "pss_mib": 145.1142578125,
+            "uss_mib": 135.0234375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83693.134693706
+          },
+          {
+            "rss_mib": 188.2421875,
+            "pss_mib": 145.0517578125,
+            "uss_mib": 135.0234375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83694.138367837
+          },
+          {
+            "rss_mib": 188.25,
+            "pss_mib": 145.123046875,
+            "uss_mib": 135.03125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83695.141938094
+          },
+          {
+            "rss_mib": 188.25,
+            "pss_mib": 145.05859375,
+            "uss_mib": 135.03125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83696.145547567
+          },
+          {
+            "rss_mib": 188.25,
+            "pss_mib": 145.05859375,
+            "uss_mib": 135.03125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83697.148347068
+          },
+          {
+            "rss_mib": 188.25,
+            "pss_mib": 145.1279296875,
+            "uss_mib": 135.03125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83698.151098486
+          }
+        ],
+        "median": {
+          "rss_mib": 188.25,
+          "pss_mib": 145.05859375,
+          "uss_mib": 135.03125,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.0
+      },
+      {
+        "edition": "gpui-1",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 79.84375,
+            "pss_mib": 56.9169921875,
+            "uss_mib": 50.3046875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.33,
+            "monotonic": 83707.192258924
+          },
+          {
+            "rss_mib": 79.84375,
+            "pss_mib": 56.9248046875,
+            "uss_mib": 50.3046875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.34,
+            "monotonic": 83708.194274744
+          },
+          {
+            "rss_mib": 79.84375,
+            "pss_mib": 56.9248046875,
+            "uss_mib": 50.3046875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.35,
+            "monotonic": 83709.196161361
+          },
+          {
+            "rss_mib": 79.84375,
+            "pss_mib": 56.9248046875,
+            "uss_mib": 50.3046875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.38,
+            "monotonic": 83710.201546775
+          },
+          {
+            "rss_mib": 79.84375,
+            "pss_mib": 56.9248046875,
+            "uss_mib": 50.3046875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.41,
+            "monotonic": 83711.203650988
+          },
+          {
+            "rss_mib": 79.87890625,
+            "pss_mib": 56.9599609375,
+            "uss_mib": 50.33984375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.43,
+            "monotonic": 83712.205570988
+          },
+          {
+            "rss_mib": 79.87890625,
+            "pss_mib": 56.9599609375,
+            "uss_mib": 50.33984375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.45,
+            "monotonic": 83713.208618604
+          }
+        ],
+        "median": {
+          "rss_mib": 79.84375,
+          "pss_mib": 56.9248046875,
+          "uss_mib": 50.3046875,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 1.9945616017433465
+      },
+      {
+        "edition": "gpui-2",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 79.74609375,
+            "pss_mib": 56.9423828125,
+            "uss_mib": 50.296875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.42,
+            "monotonic": 83722.230645322
+          },
+          {
+            "rss_mib": 79.74609375,
+            "pss_mib": 57.03125,
+            "uss_mib": 50.296875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.43,
+            "monotonic": 83723.233247739
+          },
+          {
+            "rss_mib": 79.75,
+            "pss_mib": 57.03515625,
+            "uss_mib": 50.30078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.45,
+            "monotonic": 83724.23640784
+          },
+          {
+            "rss_mib": 79.75,
+            "pss_mib": 57.03515625,
+            "uss_mib": 50.30078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.46,
+            "monotonic": 83725.239013044
+          },
+          {
+            "rss_mib": 79.75,
+            "pss_mib": 57.03515625,
+            "uss_mib": 50.30078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.47,
+            "monotonic": 83726.240919773
+          },
+          {
+            "rss_mib": 79.75,
+            "pss_mib": 57.03515625,
+            "uss_mib": 50.30078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.5,
+            "monotonic": 83727.243654622
+          },
+          {
+            "rss_mib": 79.75,
+            "pss_mib": 57.03515625,
+            "uss_mib": 50.30078125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.5,
+            "monotonic": 83728.246323957
+          }
+        ],
+        "median": {
+          "rss_mib": 79.75,
+          "pss_mib": 57.03515625,
+          "uss_mib": 50.30078125,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 1.3298582729200688
+      },
+      {
+        "edition": "egui-2",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.2568359375,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.6,
+            "monotonic": 83737.262940458
+          },
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.2568359375,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.6,
+            "monotonic": 83738.267012526
+          },
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.345703125,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.61,
+            "monotonic": 83739.270926651
+          },
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.345703125,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.61,
+            "monotonic": 83740.274542583
+          },
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.345703125,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.61,
+            "monotonic": 83741.27739162
+          },
+          {
+            "rss_mib": 185.37890625,
+            "pss_mib": 142.345703125,
+            "uss_mib": 132.1796875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.61,
+            "monotonic": 83742.281056388
+          },
+          {
+            "rss_mib": 185.41796875,
+            "pss_mib": 142.384765625,
+            "uss_mib": 132.21875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.62,
+            "monotonic": 83743.284715999
+          }
+        ],
+        "median": {
+          "rss_mib": 185.37890625,
+          "pss_mib": 142.345703125,
+          "uss_mib": 132.1796875,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.3321279556799671
+      },
+      {
+        "edition": "egui-3",
+        "binary": "target/release/cockpit",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 185.9453125,
+            "pss_mib": 142.8779296875,
+            "uss_mib": 132.71875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.3,
+            "monotonic": 83752.308155989
+          },
+          {
+            "rss_mib": 185.9453125,
+            "pss_mib": 142.8779296875,
+            "uss_mib": 132.71875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.31,
+            "monotonic": 83753.312089975
+          },
+          {
+            "rss_mib": 185.9453125,
+            "pss_mib": 142.8779296875,
+            "uss_mib": 132.71875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.31,
+            "monotonic": 83754.315910926
+          },
+          {
+            "rss_mib": 185.9453125,
+            "pss_mib": 142.7880859375,
+            "uss_mib": 132.71875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.31,
+            "monotonic": 83755.318844552
+          },
+          {
+            "rss_mib": 185.9453125,
+            "pss_mib": 142.8720703125,
+            "uss_mib": 132.71875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.31,
+            "monotonic": 83756.322583629
+          },
+          {
+            "rss_mib": 185.98046875,
+            "pss_mib": 142.9130859375,
+            "uss_mib": 132.75390625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.32,
+            "monotonic": 83757.326295199
+          },
+          {
+            "rss_mib": 185.98046875,
+            "pss_mib": 142.9130859375,
+            "uss_mib": 132.75390625,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.32,
+            "monotonic": 83758.333360801
+          }
+        ],
+        "median": {
+          "rss_mib": 185.9453125,
+          "pss_mib": 142.8779296875,
+          "uss_mib": 132.71875,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 0.33193892363892813
+      },
+      {
+        "edition": "gpui-3",
+        "binary": "target/release/cockpit-gpui",
+        "folder": "/tmp/cockpit-gpui-comparison-data/mixed",
+        "commands": "ViewGrid,select:image0.png,ToggleInspector",
+        "warmup_seconds": 8,
+        "samples": [
+          {
+            "rss_mib": 76.31640625,
+            "pss_mib": 54.283203125,
+            "uss_mib": 47.5234375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.37,
+            "monotonic": 83767.355626984
+          },
+          {
+            "rss_mib": 76.31640625,
+            "pss_mib": 54.283203125,
+            "uss_mib": 47.5234375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.39,
+            "monotonic": 83768.358073058
+          },
+          {
+            "rss_mib": 76.34765625,
+            "pss_mib": 54.314453125,
+            "uss_mib": 47.5546875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.41,
+            "monotonic": 83769.360535584
+          },
+          {
+            "rss_mib": 76.34765625,
+            "pss_mib": 54.314453125,
+            "uss_mib": 47.5546875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.43,
+            "monotonic": 83770.362503088
+          },
+          {
+            "rss_mib": 76.34765625,
+            "pss_mib": 54.314453125,
+            "uss_mib": 47.5546875,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.45,
+            "monotonic": 83771.364403336
+          },
+          {
+            "rss_mib": 76.375,
+            "pss_mib": 54.341796875,
+            "uss_mib": 47.58203125,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.47,
+            "monotonic": 83772.367073004
+          },
+          {
+            "rss_mib": 76.37890625,
+            "pss_mib": 54.345703125,
+            "uss_mib": 47.5859375,
+            "swap_mib": 0.0,
+            "cpu_seconds": 0.49,
+            "monotonic": 83773.369779774
+          }
+        ],
+        "median": {
+          "rss_mib": 76.34765625,
+          "pss_mib": 54.314453125,
+          "uss_mib": 47.5546875,
+          "swap_mib": 0.0
+        },
+        "cpu_percent_one_core": 1.9952935050066272
+      }
+    ],
+    "summary": {
+      "egui": {
+        "rss_mib": 185.9453125,
+        "pss_mib": 142.8779296875,
+        "uss_mib": 132.71875,
+        "cpu_percent_one_core": 0.33193892363892813
+      },
+      "gpui": {
+        "rss_mib": 79.75,
+        "pss_mib": 56.9248046875,
+        "uss_mib": 50.30078125,
+        "cpu_percent_one_core": 1.9945616017433465
+      }
+    }
+  }
+}

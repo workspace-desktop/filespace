@@ -222,6 +222,10 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if home.join("Applications").is_dir() {
+        out.push(("Applications".into(), home.join("Applications")));
+    }
     let trash = dirs::data_dir().unwrap_or_else(|| home.join(".local/share")).join("Trash/files");
     if trash.is_dir() {
         out.push(("Trash".to_string(), trash));

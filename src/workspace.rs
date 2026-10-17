@@ -58,9 +58,19 @@ pub struct VisibleItems {
     pub n_files: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct BrowserColumn {
+    pub path: PathBuf,
+    pub entries: std::sync::Arc<Vec<crate::model::Entry>>,
+    pub state: crate::model::ScanState,
+}
+
 #[derive(Debug)]
 pub struct Tab {
     pub id: TabId,
+    pub column_ancestors: Vec<BrowserColumn>,
+    pub column_current: Option<BrowserColumn>,
+    pub column_preview: Option<BrowserColumn>,
     pub location: PathBuf,
     pub history: Vec<PathBuf>,
     pub history_pos: usize,
@@ -70,6 +80,7 @@ pub struct Tab {
     pub query: Query,
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
+    pub location_edit: Option<(String, bool)>,
     pub listing: Listing,
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
@@ -106,9 +117,16 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(location: PathBuf, prefs: ViewPrefs) -> Tab {
+    pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
+        if crate::fs::recent::is_recent(&location) {
+            prefs.mode = crate::model::ViewMode::Grid;
+            prefs.sort = crate::model::SortSpec { key: crate::model::SortKey::Activity, ascending: false };
+        }
         Tab {
             id: TabId(next_id()),
+            column_ancestors: Vec::new(),
+            column_current: None,
+            column_preview: None,
             history: vec![location.clone()],
             history_pos: 0,
             location,
@@ -116,6 +134,7 @@ impl Tab {
             prefs_dirty: false,
             query: Query::default(),
             focus_filter: false,
+            location_edit: None,
             listing: Listing::default(),
             generation: 0,
             visible: VisibleItems::default(),
@@ -138,7 +157,26 @@ impl Tab {
         }
     }
 
+    pub fn columns_active(&self) -> bool {
+        self.prefs.mode == crate::model::ViewMode::Columns && !self.query.flatten
+    }
+
+    /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.
+    pub fn column_navigate(&mut self, next: &Path) {
+        if self.columns_active() && next.parent() == Some(self.location.as_path()) {
+            if let Some(column) = self.column_current.clone() { self.column_ancestors.push(column); }
+        } else if let Some(index) = self.column_ancestors.iter().position(|column| column.path == next) {
+            self.column_ancestors.truncate(index);
+        } else {
+            self.column_ancestors.clear();
+        }
+        self.column_current = None;
+        self.column_preview = None;
+    }
+
     pub fn title(&self) -> String {
+        if crate::fs::recent::is_recent(&self.location) { return "Recent".into(); }
+        if crate::fs::starred::is_starred(&self.location) { return "Starred".into(); }
         self.location
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
