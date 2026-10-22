@@ -66,8 +66,10 @@ fn label_for(name: &str) -> String {
 }
 
 /// Copy `template` into `dest_dir`, choosing a unique name. Returns the created path.
-/// Bytes and permission bits are copied (executable script templates stay executable).
-pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
+/// Bytes and the permission bits in `mask` are copied (executable script templates stay
+/// executable; the root helper masks out setuid/setgid, which are then never set at all).
+pub fn instantiate(template: &Path, dest_dir: &Path, mask: u32) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
     let meta = fs::metadata(template)?;
     if !meta.is_file() {
         return Err(io::Error::new(ErrorKind::InvalidInput, "template is not a regular file"));
@@ -88,7 +90,7 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let res = io::copy(&mut src, &mut out).and_then(|_| out.set_permissions(meta.permissions()));
+        let res = io::copy(&mut src, &mut out).and_then(|_| out.set_permissions(fs::Permissions::from_mode(meta.permissions().mode() & mask)));
         if let Err(e) = res {
             drop(out);
             let _ = fs::remove_file(&dest);
@@ -210,6 +212,18 @@ mod tests {
     }
 
     #[test]
+    fn masked_instantiate_never_sets_setuid() {
+        let d = tmpdir("mask");
+        fs::create_dir_all(d.join("dest")).unwrap();
+        let tpl = d.join("Tool");
+        fs::write(&tpl, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&tpl, fs::Permissions::from_mode(0o4755)).unwrap();
+        let a = instantiate(&tpl, &d.join("dest"), 0o1777).unwrap();
+        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o7777, 0o755);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn instantiate_copies_bytes_and_mode() {
         let d = tmpdir("inst");
         let tpl_dir = d.join("tpl");
@@ -220,13 +234,13 @@ mod tests {
         fs::write(&tpl, "#!/bin/sh\necho hi\n").unwrap();
         fs::set_permissions(&tpl, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let a = instantiate(&tpl, &dest).unwrap();
+        let a = instantiate(&tpl, &dest, 0o7777).unwrap();
         assert_eq!(a, dest.join("Script.sh"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "#!/bin/sh\necho hi\n");
         assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o755);
-        let b = instantiate(&tpl, &dest).unwrap();
+        let b = instantiate(&tpl, &dest, 0o7777).unwrap();
         assert_eq!(b, dest.join("Script (2).sh"));
-        assert!(instantiate(&tpl_dir, &dest).is_err());
+        assert!(instantiate(&tpl_dir, &dest, 0o7777).is_err());
         fs::remove_dir_all(&d).unwrap();
     }
 }

@@ -993,14 +993,8 @@ impl<'a> Runner<'a> {
                 self.st.total_items = 1;
                 self.set_state(JobState::Running);
                 self.touch(Some(&dest_dir));
-                match templates::instantiate(&template, &dest_dir) {
+                match templates::instantiate(&template, &dest_dir, if self.privileged { 0o1777 } else { 0o7777 }) {
                     Ok(p) => {
-                        if self.privileged
-                            && let Ok(m) = fs::symlink_metadata(&p)
-                            && m.mode() & 0o6000 != 0
-                        {
-                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m.mode() & 0o1777));
-                        }
                         self.placed(&p);
                         self.progressed = true;
                         self.created.push(p.clone());
