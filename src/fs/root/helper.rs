@@ -35,7 +35,7 @@ struct RemoteJob {
 pub fn serve<R: BufRead + Send + 'static, W: Write>(input: R, mut output: W, pkexec_uid: Option<u32>) -> i32 {
     let ctx = egui::Context::default();
     let mut dirs = DirService::new(ctx.clone());
-    let mut ops = OpService::with_trash(ctx, false);
+    let mut ops = OpService::privileged(ctx);
     let me = super::current_uid();
     let (tx, rx) = unbounded::<Frame<Envelope>>();
     // detached: a blocked read must not keep the helper alive once it decided to stop

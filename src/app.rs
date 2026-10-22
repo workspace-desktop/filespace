@@ -555,14 +555,15 @@ impl CockpitApp {
     }
 
     /// Root sides of a file action: as tagged by `Action::AsRoot`, else root when the
-    /// focused tab is a root tab and every path is inside its folder (dialogs and inline
-    /// rename of that tab).
-    fn elevation_for(&self, paths: &[&Path]) -> Elevation {
+    /// focused tab is a root tab showing every one of `dirs` (dialogs and inline rename of
+    /// that tab; `dirs`: the folders the action creates in or renames items of).
+    fn elevation_for(&self, dirs: &[&Path]) -> Elevation {
         if self.elev.any() {
             return self.elev;
         }
         let t = self.ws.tab();
-        Elevation::tab(t.root && !paths.is_empty() && paths.iter().all(|p| p.starts_with(&t.location)))
+        let shown = |d: &Path| d == t.location || t.tree_expanded.contains(d) || (t.query.flatten && d.starts_with(&t.location));
+        Elevation::tab(t.root && !dirs.is_empty() && dirs.iter().all(|d| shown(d)))
     }
 
     /// Whether `p` is a folder, from the focused tab's listing when it has the item (root
@@ -1501,7 +1502,7 @@ impl CockpitApp {
                     .filter(|(p, n)| p.file_name().map(|f| f.to_string_lossy() != n.as_str()).unwrap_or(true))
                     .collect();
                 if !items.is_empty() {
-                    let root = self.elevation_for(&items.iter().map(|(p, _)| p.as_path()).collect::<Vec<_>>());
+                    let root = self.elevation_for(&items.iter().map(|(p, _)| p.parent().unwrap_or(p)).collect::<Vec<_>>());
                     self.submit(OpRequest::Rename { items }, root);
                 }
             }
@@ -1521,7 +1522,7 @@ impl CockpitApp {
                 self.submit(OpRequest::Extract { archives, dest_dir }, self.elev);
             }
             Action::Compress { sources, dest, format } => {
-                let root = self.elevation_for(&sources.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+                let root = self.elevation_for(&sources.iter().map(|p| p.parent().unwrap_or(p)).collect::<Vec<_>>());
                 self.submit(OpRequest::Compress { sources, dest, format }, root);
             }
             Action::SetStarred { paths, starred } => {

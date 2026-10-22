@@ -370,12 +370,19 @@ impl RemoteJobs {
 
 impl OpService {
     pub fn new(ctx: egui::Context) -> OpService {
-        Self::with_trash(ctx, true)
+        Self::build(ctx, false)
     }
 
-    /// `trash: false` never touches a trash: overwritten destinations are deleted instead of
-    /// trashed, and Trash requests fail (the root helper: root has no sensible user trash).
-    pub fn with_trash(ctx: egui::Context, trash: bool) -> OpService {
+    /// For the root helper. Never touches a trash (root has no sensible user trash):
+    /// overwritten destinations are deleted instead, Trash requests fail. Copies of items not
+    /// owned by root lose setuid/setgid bits and `security.*` / `trusted.*` attributes (file
+    /// capabilities), so copying a user's file into a root folder cannot create a privileged
+    /// program.
+    pub fn privileged(ctx: egui::Context) -> OpService {
+        Self::build(ctx, true)
+    }
+
+    fn build(ctx: egui::Context, privileged: bool) -> OpService {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = unbounded::<Job>();
         let (etx, erx) = unbounded::<OpEvent>();
@@ -387,7 +394,7 @@ impl OpService {
                 let ctx = wctx;
                 for job in rx {
                     let id = job.id;
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx, trash)));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx, privileged)));
                     if r.is_err() {
                         // keep the queue alive; report the job as failed
                         let state = JobState::Failed("Internal error during the operation".into());
@@ -745,15 +752,15 @@ struct Runner<'a> {
     /// fsync every copied file (copies that are the first half of a cross-device move).
     durable: bool,
     buf: Vec<u8>,
-    /// Use the trash (false in the root helper).
-    trash: bool,
+    /// Running in the root helper (see `OpService::privileged`).
+    privileged: bool,
     owner: Option<(u32, u32)>,
-    /// Items this job placed (whole trees), handed to `owner` at the end.
-    fresh: Vec<PathBuf>,
+    /// Items this job placed (whole trees) with their identity, handed to `owner` at the end.
+    fresh: Vec<(PathBuf, (u64, u64))>,
 }
 
 impl<'a> Runner<'a> {
-    fn new(job: &Job, shared: &'a Shared, ctx: &'a egui::Context, st: JobStatus, trash: bool) -> Runner<'a> {
+    fn new(job: &Job, shared: &'a Shared, ctx: &'a egui::Context, st: JobStatus, privileged: bool) -> Runner<'a> {
         Runner {
             shared,
             ctx,
@@ -775,19 +782,19 @@ impl<'a> Runner<'a> {
             counted: Vec::new(),
             durable: false,
             buf: Vec::new(),
-            trash,
+            privileged,
             owner: job.owner,
             fresh: Vec::new(),
         }
     }
 
-    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>, trash: bool) {
+    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>, privileged: bool) {
         let Some(st) = shared.lock().iter().find(|s| s.status.id == job.id).map(|s| s.status.clone()) else { return };
-        let mut r = Runner::new(&job, shared, ctx, st, trash);
+        let mut r = Runner::new(&job, shared, ctx, st, privileged);
         let fatal = if r.canceled() { None } else { r.execute(&job.task) };
         if let Some((uid, gid)) = r.owner {
-            for p in std::mem::take(&mut r.fresh) {
-                if let Err(e) = chown_tree(&p, uid, gid) {
+            for (p, id) in std::mem::take(&mut r.fresh) {
+                if let Err(e) = hand_over(&p, id, uid, gid) {
                     r.err(&p, format!("Could not hand the item over to you: {}", io_msg(&e)));
                 }
             }
@@ -988,6 +995,12 @@ impl<'a> Runner<'a> {
                 self.touch(Some(&dest_dir));
                 match templates::instantiate(&template, &dest_dir) {
                     Ok(p) => {
+                        if self.privileged
+                            && let Ok(m) = fs::symlink_metadata(&p)
+                            && m.mode() & 0o6000 != 0
+                        {
+                            let _ = fs::set_permissions(&p, fs::Permissions::from_mode(m.mode() & 0o1777));
+                        }
                         self.placed(&p);
                         self.progressed = true;
                         self.created.push(p.clone());
@@ -1157,8 +1170,10 @@ impl<'a> Runner<'a> {
 
     /// `p` (a whole tree) was placed by this job: it is handed to `owner` at the end.
     fn placed(&mut self, p: &Path) {
-        if self.owner.is_some() {
-            self.fresh.push(p.to_path_buf());
+        if self.owner.is_some()
+            && let Ok(m) = fs::symlink_metadata(p)
+        {
+            self.fresh.push((p.to_path_buf(), (m.dev(), m.ino())));
         }
     }
 
@@ -1621,11 +1636,13 @@ impl<'a> Runner<'a> {
     /// copy `dst` (`files`: the open source and destination of a regular file). Failures are
     /// reported as warnings. Returns false if permissions or timestamps were not preserved.
     fn finish_meta(&mut self, src: &Path, dst: &Path, meta: &fs::Metadata, files: Option<(&File, &File)>) -> bool {
+        // as root, an item someone else owns must not become privileged in its copy
+        let untrusted = self.privileged && meta.uid() != 0;
         // xattrs first: setting an ACL before the final chmod keeps mode and ACL mask consistent
         let warns = match files {
-            Some((r, w)) => ident::copy_xattrs(XEnd::Fd(r.as_raw_fd()), XEnd::Fd(w.as_raw_fd())),
+            Some((r, w)) => ident::copy_xattrs(XEnd::Fd(r.as_raw_fd()), XEnd::Fd(w.as_raw_fd()), untrusted),
             None => match (ident::cpath(src), ident::cpath(dst)) {
-                (Ok(s), Ok(d)) => ident::copy_xattrs(XEnd::Path(&s), XEnd::Path(&d)),
+                (Ok(s), Ok(d)) => ident::copy_xattrs(XEnd::Path(&s), XEnd::Path(&d), untrusted),
                 _ => Vec::new(),
             },
         };
@@ -1634,7 +1651,8 @@ impl<'a> Runner<'a> {
         }
         let mut ok = true;
         if !meta.file_type().is_symlink() {
-            let mode = fs::Permissions::from_mode(meta.mode() & 0o7777);
+            let bits = if untrusted { 0o1777 } else { 0o7777 };
+            let mode = fs::Permissions::from_mode(meta.mode() & bits);
             let r = match files {
                 Some((_, w)) => w.set_permissions(mode),
                 None => fs::set_permissions(dst, mode),
@@ -1801,7 +1819,7 @@ impl<'a> Runner<'a> {
     fn trash_all(&mut self, paths: &[PathBuf]) {
         self.st.total_items += paths.len() as u64;
         self.set_state(JobState::Running);
-        if !self.trash {
+        if self.privileged {
             for p in paths {
                 self.err(p, "The Trash is not available here");
                 self.item_done();
@@ -1858,7 +1876,7 @@ impl<'a> Runner<'a> {
     /// Move `p` to the trash and identify the exact entry created for it. `Ok(None)`: it is
     /// in the trash, but which entry is ours could not be determined.
     fn trash_one(&mut self, p: &Path) -> Result<Option<TrashRef>, String> {
-        if !self.trash {
+        if self.privileged {
             return Err(NO_TRASH.into());
         }
         let original = trash_path_of(p);
@@ -2179,22 +2197,68 @@ fn remove_tree(p: &Path) -> io::Result<()> {
     if m.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }
 }
 
-/// Give `p` and, for a folder, everything inside it to `uid`/`gid`. Symlinks are changed
-/// themselves, never followed: folders are descended through `O_NOFOLLOW` descriptors, so a
-/// symlink swapped in meanwhile cannot redirect the walk.
-pub fn chown_tree(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    let c = cstr(p)?;
-    // SAFETY: valid NUL-terminated path
-    if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
+/// Give `p` (identity `id`, recorded when the job placed it) and, for a folder, everything
+/// inside it to `uid`/`gid` — but only when its folder belongs to `uid`: an item placed in
+/// someone else's folder (`/etc` shown in a normal tab, `/tmp`) stays root's. Returns whether
+/// it was handed over. Works on descriptors: the folder is opened once and checked, the item
+/// is opened `O_NOFOLLOW` and must still be the recorded object, folders are descended
+/// through `O_NOFOLLOW` descriptors and symlinks are changed themselves, so a path component
+/// swapped for a symlink meanwhile cannot redirect it.
+pub fn hand_over(p: &Path, id: (u64, u64), uid: u32, gid: u32) -> io::Result<bool> {
+    let (Some(parent), Some(name)) = (p.parent().filter(|p| !p.as_os_str().is_empty()), p.file_name()) else { return Ok(false) };
+    let (pc, nc) = (cstr(parent)?, CString::new(name.as_bytes()).map_err(io::Error::other)?);
+    let fstat = |fd: libc::c_int| -> io::Result<libc::stat> {
+        // SAFETY: zeroed stat is a valid out-parameter for a valid descriptor
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 { Err(io::Error::last_os_error()) } else { Ok(st) }
+    };
+    // SAFETY: valid NUL-terminated path; closed below
+    let dir = unsafe { libc::open(pc.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    if dir < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: valid NUL-terminated path; the descriptor is owned by `chown_dir`
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if fd < 0 {
-        let e = io::Error::last_os_error();
-        return if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) { Ok(()) } else { Err(e) };
-    }
-    chown_dir(fd, uid, gid, 0)
+    let r = (|| -> io::Result<bool> {
+        if fstat(dir)?.st_uid != uid {
+            return Ok(false);
+        }
+        // SAFETY: `dir` is open; the O_PATH descriptor is closed below
+        let item = unsafe { libc::openat(dir, nc.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if item < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = (|| -> io::Result<bool> {
+            let st = fstat(item)?;
+            if (st.st_dev, st.st_ino) != id {
+                return Err(io::Error::other("it was replaced after it was placed"));
+            }
+            // SAFETY: AT_EMPTY_PATH changes exactly the object `item` refers to
+            if unsafe { libc::fchownat(item, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                return Ok(true);
+            }
+            // SAFETY: `dir` is open; the descriptor is consumed by `chown_dir`
+            let fd = unsafe { libc::openat(dir, nc.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            match fstat(fd) {
+                Ok(s) if (s.st_dev, s.st_ino) == id => chown_dir(fd, uid, gid, 0).map(|_| true),
+                other => {
+                    // SAFETY: ours, not handed to chown_dir
+                    unsafe { libc::close(fd) };
+                    other.and(Err(io::Error::other("it was replaced after it was placed")))
+                }
+            }
+        })();
+        // SAFETY: ours
+        unsafe { libc::close(item) };
+        r
+    })();
+    // SAFETY: ours
+    unsafe { libc::close(dir) };
+    r
 }
 
 /// Chown the entries of the open folder `fd` (consumed), recursively.
@@ -3470,22 +3534,44 @@ mod tests {
     }
 
     #[test]
-    fn chown_tree_walks_without_following_links() {
+    fn hand_over_checks_folder_owner_and_identity() {
         let t = TempDir::new("chown");
         write(&t.p("tree/a/b/f.txt"), "x");
         write(&t.p("outside/secret"), "s");
         std::os::unix::fs::symlink(t.p("outside"), t.p("tree/a/to_dir")).unwrap();
         std::os::unix::fs::symlink(t.p("missing"), t.p("tree/dangling")).unwrap();
         let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
-        // handing our own items to ourselves always works, links included
-        chown_tree(&t.p("tree"), uid, gid).unwrap();
-        chown_tree(&t.p("tree/a/b/f.txt"), uid, gid).unwrap();
-        // a symlink to a folder is changed itself, never descended into
-        chown_tree(&t.p("tree/a/to_dir"), uid, gid).unwrap();
+        let id = |p: &Path| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
+        // our own folder: handed over (to ourselves), links included and never followed
+        assert!(hand_over(&t.p("tree"), id(&t.p("tree")), uid, gid).unwrap());
+        assert!(hand_over(&t.p("tree/a/to_dir"), id(&t.p("tree/a/to_dir")), uid, gid).unwrap());
+        // an item that is no longer the one placed is left alone
+        assert!(hand_over(&t.p("tree/a/b/f.txt"), id(&t.p("outside/secret")), uid, gid).is_err());
+        // a symlinked parent is resolved once, then the folder owner and identity decide
+        assert!(hand_over(&t.p("tree/a/to_dir/secret"), id(&t.p("outside/secret")), uid, gid).unwrap());
+        assert!(hand_over(&t.p("nope/x"), (0, 0), uid, gid).is_err());
         if uid != 0 {
-            assert!(chown_tree(&t.p("tree"), 0, 0).is_err());
+            // someone else's folder (here: root's /): the item stays as it is
+            assert!(!hand_over(Path::new("/etc"), id(Path::new("/etc")), uid, gid).unwrap());
+            assert!(!hand_over(&t.p("tree"), id(&t.p("tree")), 0, 0).unwrap());
         }
-        assert!(chown_tree(&t.p("nope"), uid, gid).is_err());
+    }
+
+    #[test]
+    fn privileged_copies_drop_setuid_from_user_files() {
+        let t = TempDir::new("suid");
+        write(&t.p("src/tool"), "#!/bin/sh");
+        fs::set_permissions(t.p("src/tool"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::create_dir(t.p("dst")).unwrap();
+        let mut s = OpService::privileged(egui::Context::default());
+        let id = s.submit_owned(OpRequest::Copy { sources: vec![t.p("src/tool")], dest_dir: t.p("dst") }, None);
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        let mode = fs::metadata(t.p("dst/tool")).unwrap().mode() & 0o7777;
+        // root-owned sources keep their bits; ours (not root) lose setuid
+        if unsafe { libc::getuid() } != 0 {
+            assert_eq!(mode, 0o755);
+        }
     }
 
     #[test]
@@ -3494,7 +3580,7 @@ mod tests {
         write(&t.p("src/f.txt"), "new");
         write(&t.p("dst/f.txt"), "old");
         let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
-        let mut s = OpService::with_trash(egui::Context::default(), false);
+        let mut s = OpService::privileged(egui::Context::default());
         let id = s.submit_owned(OpRequest::Copy { sources: vec![t.p("src/f.txt")], dest_dir: t.p("dst") }, Some((uid, gid)));
         wait_state(&s, id, |st| matches!(st, JobState::AwaitingDecision(_)));
         s.resolve(id, ConflictChoice::Overwrite, false);

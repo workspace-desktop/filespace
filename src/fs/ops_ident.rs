@@ -164,7 +164,9 @@ fn matters(name: &[u8]) -> bool {
 
 /// Copy all extended attributes from `src` to `dst`. Returns a human-readable warning per
 /// failure class that matters (empty = everything relevant was copied).
-pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
+/// `untrusted`: skip `security.*` and `trusted.*` attributes (file capabilities, SELinux
+/// labels) — set when root copies someone else's item.
+pub fn copy_xattrs(src: XEnd, dst: XEnd, untrusted: bool) -> Vec<String> {
     let names = match list(src) {
         Ok(n) => n,
         // the source file system has no xattrs at all: nothing to copy
@@ -173,7 +175,7 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     };
     let mut failed: Vec<String> = Vec::new();
     let mut reason = String::new();
-    for raw in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+    for raw in names.split(|&b| b == 0).filter(|n| !n.is_empty() && !(untrusted && (n.starts_with(b"security.") || n.starts_with(b"trusted.")))) {
         let Ok(name) = CString::new(raw) else { continue };
         let val = match get(src, &name) {
             Ok(v) => v,

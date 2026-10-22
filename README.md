@@ -67,10 +67,14 @@ a release requirement.
   a red tab and header and a Root badge. Navigating inside it stays root. The window
   itself never runs as root: a small helper (`pkexec cockpit --root-helper`, talking over
   its stdin/stdout) lists folders and runs copy, move, link, rename, create and delete.
-  Items it places in your own folders are handed to you. Root tabs have no Trash: deleting
+  Items copied or moved out of a root tab into a normal tab are handed to you when that
+  folder is yours (otherwise, as in a root tab, they stay root's). Copies of your own files
+  made as root lose setuid bits and file capabilities. Root tabs have no Trash: deleting
   is permanent and always asks first. Files open as you when you can read them.
   Archives, scripts and permission changes are not available in root tabs, and they are
   restored as normal tabs on the next start. The helper stops with the last root tab.
+  pkexec runs the Cockpit binary you started, so install it where only root can write
+  (e.g. `/usr/local/bin`) if you use this feature.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
