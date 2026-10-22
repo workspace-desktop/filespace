@@ -58,7 +58,8 @@ a release requirement.
 - **File operations**: copy, move, link, duplicate, trash, and delete run in the
   background with progress, conflict resolution, and undo. Clipboard interop with other
   file managers uses `x-special/gnome-copied-files`, so copy and paste work both ways
-  with Nautilus and Dolphin. Drag and drop between panels.
+  with Nautilus and Dolphin. Drag and drop between panels, or onto a tab to drop into
+  its folder (resting on a tab for a moment opens it).
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
@@ -67,8 +68,11 @@ a release requirement.
 - **Archives**: Extract Here (smart: a single top-level item is extracted as-is, otherwise
   into a folder) and Compress… (zip, tar.gz, tar.xz, tar.zst, 7z) using the installed
   `bsdtar`, `tar`, `zip`, `unzip` or `7z`. These run as cancellable background jobs.
-- **Trash**: dropping onto Trash in the sidebar trashes properly. Inside the trash you get
-  Restore and Empty Trash, and undoing a trash restores the exact entry.
+- **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
+  sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
+  trash restores the exact entry.
+- **AppImages** run directly. If one is not executable yet, Cockpit asks whether to make it
+  executable and run it.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and
@@ -83,7 +87,7 @@ a release requirement.
   snapshot without snapshotting live edits; it takes precedence in colocated repositories
   when enabled. Missing tools, timeouts and oversized output are reported as unavailable.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
-  recents.
+  (optionally, **Options → Files → Show recent locations in sidebar**) recently visited folders.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle.
 
@@ -251,7 +255,12 @@ Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
 
 Audio inspectors in both editions offer **None**, **Waveform**, and **Spectrogram**.
 The view choice is remembered. A white playhead follows playback; click the picture
-to seek (egui also supports dragging). Pictures cover the whole track; the spectrogram
+to seek (egui also supports dragging). In egui, scroll over the picture to zoom the time
+axis around the pointer, Shift+scroll to pan, and double-click (or the reset button) to
+show the whole track; once the view settles, the visible window is re-rendered sharply.
+egui keeps the pictures of the last six audio files in memory and renders the files one
+arrow-key press away ahead of time (up/down in Details, all four directions in Icons),
+so stepping to the next file shows its picture immediately. Pictures cover the whole track; the spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.
