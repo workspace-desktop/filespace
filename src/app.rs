@@ -73,6 +73,8 @@ pub struct CockpitApp {
     pub popup: Option<Popup>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
+    /// Target of a native drop released while its uri list is still being read.
+    pending_drop: Option<(Result<PathBuf, (bool, String)>, Instant)>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -156,6 +158,7 @@ impl CockpitApp {
             inspector: InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() },
             popup: None,
             drop_menu: None,
+            pending_drop: None,
             actions: Vec::new(),
             toasts: Vec::new(),
             templates: Vec::new(),
@@ -1916,6 +1919,31 @@ impl CockpitApp {
         ui::chrome::window_frame(ui, &self.theme);
     }
 
+    /// Folder for files dropped from another app at the pointer: the tab chip under it (if the
+    /// pointer is still on it), else the panel under it, else the current folder. `Err((is
+    /// error, message))` when the drop can't land there.
+    fn external_drop_target(&self, ctx: &egui::Context, tab_under: Option<(PanelId, TabId, egui::Rect)>) -> Result<PathBuf, (bool, String)> {
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        // the chip was recorded last frame: only trust it if the drop is still on it
+        let on_tab = tab_under.filter(|(_, _, r)| pointer.is_some_and(|p| r.contains(p))).and_then(|(pid, tid, _)| {
+            self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
+        });
+        let target = pointer.and_then(|pos| {
+            self.ws.panels.iter().find(|p| ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id))).is_some_and(|r| r.contains(pos)))
+        });
+        let dest_dir = on_tab.clone().or_else(|| target.map(|p| p.tab().location.clone())).unwrap_or_else(|| self.current_dir());
+        if pointer.is_some() && target.is_none() && on_tab.is_none() {
+            // over the sidebar or inspector: don't guess a destination
+            Err((false, "Drop files onto a folder view to copy them there".into()))
+        } else if crate::fs::trash::is_trash_dir(&dest_dir) {
+            Err((false, "Files from other apps can't be dropped into the Trash".into()))
+        } else if !dest_dir.is_dir() {
+            Err((true, format!("Cannot drop into {}", dest_dir.display())))
+        } else {
+            Ok(dest_dir)
+        }
+    }
+
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
         use ui::views::DropOp;
         let Some(m) = &self.drop_menu else { return };
@@ -1936,6 +1964,13 @@ impl CockpitApp {
                 egui::Frame::menu(ui.style()).show(ui, |ui| {
                     ui.set_width(220.0);
                     ui.add(egui::Label::new(egui::RichText::new(format!("{what} → {into}")).small().color(t.text_dim)).truncate());
+                    // where the files come from (drops from other apps name arbitrary paths)
+                    let from = match m.sources.first().and_then(|p| p.parent()) {
+                        Some(dir) if m.sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
+                        _ => "several folders".into(),
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(format!("from {from}")).small().color(t.text_dim)).truncate())
+                        .on_hover_text(m.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
                     ui.add_space(2.0);
                     for (op, icon, text) in [
                         (DropOp::Move, egui_phosphor::regular::ARROW_SQUARE_IN, "Move Here"),
@@ -2064,40 +2099,37 @@ impl eframe::App for CockpitApp {
             dnd.update(&ctx);
         }
 
-        // External drops (files dragged in from other apps): copy into the folder of the tab or
-        // panel under the pointer (focused panel if unknown); Alt links. A move (Shift, or a
-        // source that negotiated Move) opens the Move / Copy / Link menu: the other app names
-        // the paths, so only the user decides to move them.
+        // External drops (files dragged in from other apps) land in the folder of the tab or
+        // panel under the pointer (focused panel if unknown). The other app names the paths, so
+        // Cockpit doesn't act on them silently: unless the user chose "Copy" for drops, the
+        // Move / Copy / Link menu (which shows where the files come from) decides; Alt links.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         // the tab chip under the pointer last frame (the tab strips record it while drawing)
         let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId, egui::Rect)>>(ui::drop_tab_id())).flatten();
+        // a native drop fixes its target at release: reading the uri list may take a while
+        if self.native_dnd.as_ref().is_some_and(|d| d.take_drop_begun()) {
+            self.pending_drop = Some((self.external_drop_target(&ctx, tab_under), Instant::now()));
+        }
+        if self.pending_drop.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(15)) {
+            self.pending_drop = None;
+        }
         if !dropped.is_empty() {
-            let pointer = ctx.input(|i| i.pointer.latest_pos());
-            // the chip was recorded last frame: only trust it if the drop is still on it
-            let tab_under = tab_under.filter(|(_, _, r)| pointer.is_some_and(|p| r.contains(p)));
-            let on_tab = tab_under.and_then(|(pid, tid, _)| {
-                self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
-            });
-            let target = pointer.and_then(|pos| {
-                self.ws.panels.iter().find(|p| {
-                    ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id))).is_some_and(|r| r.contains(pos))
-                })
-            });
-            let dest_dir = on_tab.clone().or_else(|| target.map(|p| p.tab().location.clone())).unwrap_or_else(|| self.current_dir());
+            let target = match self.pending_drop.take() {
+                Some((t, _)) => t,
+                None => self.external_drop_target(&ctx, tab_under),
+            };
             let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
-            if pointer.is_some() && target.is_none() && on_tab.is_none() {
-                // over the sidebar or inspector: don't guess a destination
-                self.toast("Drop files onto a folder view to copy them there");
-            } else if crate::fs::trash::is_trash_dir(&dest_dir) {
-                self.toast("Files from other apps can't be dropped into the Trash");
-            } else if !dest_dir.is_dir() {
-                self.toast_err(format!("Cannot drop into {}", dest_dir.display()));
-            } else if alt {
-                self.submit(OpRequest::Link { sources: dropped, dest_dir });
-            } else if shift {
-                self.actions.push(Action::AskDrop { sources: dropped, dest_dir });
-            } else {
-                self.submit(OpRequest::Copy { sources: dropped, dest_dir });
+            match target {
+                Err((false, msg)) => self.toast(msg),
+                Err((true, msg)) => self.toast_err(msg),
+                Ok(dest_dir) if alt => {
+                    self.submit(OpRequest::Link { sources: dropped, dest_dir });
+                }
+                // Shift is set for a source that negotiated Move: never move without asking
+                Ok(dest_dir) if !shift && self.cfg.drop_action == config::DropChoice::Copy => {
+                    self.submit(OpRequest::Copy { sources: dropped, dest_dir });
+                }
+                Ok(dest_dir) => self.actions.push(Action::AskDrop { sources: dropped, dest_dir }),
             }
         }
 
@@ -2177,10 +2209,20 @@ impl eframe::App for CockpitApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state(true);
+        crate::native_dnd::join_detached(Duration::from_secs(2));
     }
 }
 
 // ---------------------------------------------------------------------- free helpers
+
+/// `path` with the home folder shown as `~`.
+fn tilde(path: &Path) -> String {
+    match dirs::home_dir().and_then(|h| path.strip_prefix(&h).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
 struct DropMenu {

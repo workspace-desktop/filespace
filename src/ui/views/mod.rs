@@ -745,11 +745,25 @@ fn hovered_file_id() -> Id {
 
 fn note_hovered_file(ctx: &egui::Context, e: &Entry) {
     let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
-    ctx.data_mut(|d| match d.get_temp_mut_or_insert_with(hovered_file_id(), || HoveredFile { entry: e.clone(), since: now, pass }) {
-        h if h.entry.path == e.path && h.pass + 1 >= pass => h.pass = pass,
-        h => *h = HoveredFile { entry: e.clone(), since: now, pass },
+    let fresh = ctx.data_mut(|d| match d.get_temp_mut_or_insert_with(hovered_file_id(), || HoveredFile { entry: e.clone(), since: now, pass: 0 }) {
+        h if h.entry.path == e.path && h.pass + 1 >= pass => {
+            h.pass = pass;
+            false
+        }
+        h => {
+            *h = HoveredFile { entry: e.clone(), since: now, pass };
+            true
+        }
     });
+    // the inspector (drawn before the views) checks the dwell: wake it once the rest is over
+    if fresh {
+        ctx.request_repaint_after(std::time::Duration::from_millis(HOVER_DWELL_MS + 10));
+    }
 }
+
+/// How long the pointer rests on a file before [`hovered_file`] reports it (for callers
+/// that warm previews up; they pass this or longer).
+pub const HOVER_DWELL_MS: u64 = 150;
 
 /// The file hovered in the last pass, once the pointer has rested on it for `dwell` seconds
 /// (sweeping across a list doesn't count).

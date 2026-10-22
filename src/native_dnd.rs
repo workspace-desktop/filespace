@@ -45,6 +45,24 @@ const BTN_LEFT: u32 = 0x110;
 /// Upper bound for an incoming uri list; larger offers keep only their complete lines.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
+/// Setup threads that timed out but may still use the display (see [`join_detached`]).
+static DETACHED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Wait (up to `limit`) for setup threads that timed out, so none outlives the window's
+/// display. Call from `App::on_exit`; a thread whose roundtrip never returns is left behind.
+pub fn join_detached(limit: Duration) {
+    let threads = DETACHED.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+    let deadline = Instant::now() + limit;
+    for t in threads {
+        while !t.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if t.is_finished() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Wayland drag-and-drop bridge. `None` from [`NativeDnd::new`] means "not available".
 pub struct NativeDnd {
     conn: Connection,
@@ -82,6 +100,8 @@ struct Inner {
     own_drag: Option<FileDrag>,
     /// Our own drag is over the window (restored as the internal egui drag).
     own_hover: bool,
+    /// An incoming drop was released; its uri list is still being read.
+    drop_begun: bool,
     incoming: Vec<Incoming>,
 }
 
@@ -89,6 +109,8 @@ enum Incoming {
     /// Surface-local (logical) pointer position of an incoming drag.
     Motion(f64, f64),
     Leave,
+    /// Released at (x, y); the app fixes the target now, before the uri list is read.
+    DropBegin(f64, f64),
     Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool },
     /// Our own drag entered (with its files, which may be gone from `Inner` by the time
     /// this is injected), left or was dropped onto the window.
@@ -103,6 +125,7 @@ impl Shared {
             match e {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
                 Incoming::Leave | Incoming::Drop { .. } => i.hovering = false,
+                Incoming::DropBegin(..) => (i.hovering, i.drop_begun) = (false, true),
                 Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
@@ -169,8 +192,12 @@ impl NativeDnd {
             }
             Err(_) => {
                 // the thread may still be in a roundtrip; it notices the flag, releases its
-                // objects and exits on its own (joining here could block the UI)
+                // objects and exits on its own (joining here could block the UI). It still uses
+                // the display, so it is kept and joined at exit ([`join_detached`]).
                 stop.store(true, Ordering::Release);
+                if let Ok(mut d) = DETACHED.lock() {
+                    d.push(thread);
+                }
                 Err("compositor did not answer".into())
             }
         }
@@ -178,6 +205,11 @@ impl NativeDnd {
 
     /// Call once per frame: when a file drag leaves the window with the button held, hand
     /// it to the compositor so other applications can receive it.
+    /// An incoming drop was released since the last call (its files follow once read).
+    pub fn take_drop_begun(&self) -> bool {
+        self.shared.inner.lock().is_ok_and(|mut i| std::mem::take(&mut i.drop_begun))
+    }
+
     pub fn update(&self, ctx: &egui::Context) {
         let Some(drag) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
         let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
@@ -225,6 +257,7 @@ impl NativeDnd {
             match e {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
+                Incoming::DropBegin(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Drop { paths, x, y, moved } => {
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
                     // Shift tells the app the source negotiated a move; the app then asks instead
@@ -498,10 +531,26 @@ impl Dispatch<WlDataDeviceManager, ()> for State {
 impl Dispatch<WlSeat, ()> for State {
     fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
-            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+            // a capability that goes away takes its object with it; get a new one when it returns
+            if !caps.contains(wl_seat::Capability::Pointer) {
+                if let Some(p) = state.pointer.take()
+                    && p.version() >= 3
+                {
+                    p.release();
+                }
+                if let Ok(mut i) = state.shared.inner.lock() {
+                    i.press = None;
+                }
+            } else if state.pointer.is_none() {
                 state.pointer = Some(seat.get_pointer(qh, ()));
             }
-            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+            if !caps.contains(wl_seat::Capability::Keyboard) {
+                if let Some(k) = state.keyboard.take()
+                    && k.version() >= 3
+                {
+                    k.release();
+                }
+            } else if state.keyboard.is_none() {
                 state.keyboard = Some(seat.get_keyboard(qh, ()));
             }
         }
@@ -641,6 +690,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     state.shared.push(Incoming::OwnDrop(state.pos.0, state.pos.1));
                     return;
                 }
+                state.shared.push(Incoming::DropBegin(state.pos.0, state.pos.1));
                 receive_drop(conn.clone(), offer, state.pos, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
@@ -676,7 +726,8 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
         }
         offer.destroy();
         let _ = conn.flush();
-        let paths = parse_uri_list(&buf);
+        // no negotiated action is a cancelled drop: nothing to copy
+        let paths = if action == 0 { Vec::new() } else { parse_uri_list(&buf) };
         // an empty drop still ends the hover state
         shared.push(Incoming::Drop { paths, x, y, moved });
     });

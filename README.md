@@ -61,7 +61,10 @@ a release requirement.
   with Nautilus and Dolphin. Drag and drop between panels, or onto a tab to drop into
   its folder (resting on a tab for a moment opens it). Dropping asks Move / Copy / Link
   in a menu at the pointer; hold Ctrl to copy, Shift to move or Alt to link directly, or
-  pick a fixed default under Options → Files → When dropping files.
+  pick a fixed default under Options → Files → When dropping files. Files dropped from other
+  apps get the same menu, which shows where they come from: the other app names the paths,
+  so Cockpit only copies them without asking when that option is set to Copy, and never
+  moves them without asking.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
