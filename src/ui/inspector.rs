@@ -1220,7 +1220,7 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                 Some(Ok(texture)) => {
                     // room below the picture for the scroll bar and the time labels
                     let below = if playback.zoom.zoomed() { 22.0 } else { 0.0 };
-                    let plot = Rect::from_center_size(area.center() - vec2(0.0, below / 2.0), vec2(area.width(), (area.height() - below).min(320.).max(1.)));
+                    let plot = Rect::from_center_size(area.center() - vec2(0.0, below / 2.0), vec2(area.width(), (area.height() - below).clamp(1., 320.)));
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag())
                         .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
                     let now = ui.input(|i| i.time);
@@ -1277,8 +1277,8 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                         painter.line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(4.,Color32::BLACK));
                         painter.line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(2.,Color32::WHITE));
                     }
-                    if (hit.clicked() || hit.dragged()) && dur > 0.0 {
-                        if let Some(pos) = hit.interact_pointer_pos() { player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur); }
+                    if (hit.clicked() || hit.dragged()) && dur > 0.0 && let Some(pos) = hit.interact_pointer_pos() {
+                        player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur);
                     }
                     let precise = z.zoomed() && z.len() * dur < 60.0;
                     let mut label_y = plot.bottom() + 8.0;

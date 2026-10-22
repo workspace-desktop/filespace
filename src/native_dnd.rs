@@ -205,10 +205,10 @@ impl NativeDnd {
         let zoom = ctx.zoom_factor().max(0.01);
         let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
         let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
-        if let Some(m) = inner.restore_modifiers.take() {
-            if !raw.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_))) {
-                raw.events.insert(0, egui::Event::ModifiersChanged(m));
-            }
+        if let Some(m) = inner.restore_modifiers.take()
+            && !raw.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_)))
+        {
+            raw.events.insert(0, egui::Event::ModifiersChanged(m));
         }
         if std::mem::take(&mut inner.release_pending) {
             let pos = latest.unwrap_or_default();
@@ -643,14 +643,17 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
         let ok = read.is_some();
         let buf = read.unwrap_or_default();
         let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
-        // finishing is a protocol error unless the compositor negotiated an action
-        if ok && action != 0 {
+        let moved = action == DndAction::Move.bits();
+        // finishing is a protocol error unless the compositor negotiated an action. A finished
+        // move lets the source delete its data before Cockpit's own move has run (or when the
+        // drop is refused): leave moves unfinished, the source sees a cancel and keeps its
+        // files while Cockpit moves them itself
+        if ok && action != 0 && !moved {
             offer.finish();
         }
         offer.destroy();
         let _ = conn.flush();
         let paths = parse_uri_list(&buf);
-        let moved = action == DndAction::Move.bits();
         // an empty drop still ends the hover state
         shared.push(Incoming::Drop { paths, x, y, moved });
     });

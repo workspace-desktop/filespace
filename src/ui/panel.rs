@@ -351,16 +351,19 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(r.right() + 2.0, r.y_range().shrink(9.0), Stroke::new(1.0, theme.separator));
                     }
-                    // files dragged onto another tab: drop into its folder; hovering a moment opens it
-                    if let Some(d) = file_drag.as_ref().filter(|_| !is_active && ui.rect_contains_pointer(r)) {
-                        spring_target = Some(i);
-                        let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
-                        if opens_at.0 != t.id {
-                            ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
-                        } else if now - opens_at.1 > TAB_SPRING_SECS {
-                            actions.push(Action::ActivateTab { panel: pid, index: i });
-                        } else {
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    // files dragged onto a tab: drop into its folder; hovering an inactive tab a moment
+                    // opens it (and it stays a drop target once active)
+                    if let Some(d) = file_drag.as_ref().filter(|_| ui.rect_contains_pointer(r)) {
+                        if !is_active {
+                            spring_target = Some(i);
+                            let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
+                            if opens_at.0 != t.id {
+                                ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
+                            } else if now - opens_at.1 > TAB_SPRING_SECS {
+                                actions.push(Action::ActivateTab { panel: pid, index: i });
+                            } else {
+                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                            }
                         }
                         if views::can_drop(&d.paths, &t.location) && !crate::fs::starred::is_virtual(&t.location) {
                             p.rect(r, 8.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);

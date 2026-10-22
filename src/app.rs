@@ -1927,7 +1927,9 @@ impl CockpitApp {
         let into = m.dest_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.dest_dir.display().to_string());
         let area = egui::Area::new(egui::Id::new("drop-menu"))
             .order(egui::Order::Foreground)
-            .fixed_pos(m.pos + egui::vec2(4.0, 4.0))
+            // the pointer rests on the menu's title, so whatever was under it loses hover
+            // (no tooltip on top of the menu) and the first item is right below it
+            .fixed_pos(m.pos - egui::vec2(16.0, 12.0))
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::menu(ui.style()).show(ui, |ui| {
