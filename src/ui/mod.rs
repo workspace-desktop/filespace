@@ -411,7 +411,7 @@ impl Shared<'_> {
     pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers, root: crate::fs::root::Elevation) {
         let a = match views::DropOp::chosen(mods, self.cfg.drop_action) {
             Some(op) => op.action(sources, dest_dir),
-            None => Action::AskDrop { sources, dest_dir },
+            None => Action::AskDrop { sources, dest_dir, offer: None },
         };
         self.act(if root.any() { Action::AsRoot(root, Box::new(a)) } else { a });
     }

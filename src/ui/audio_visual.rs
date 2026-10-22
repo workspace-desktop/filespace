@@ -152,6 +152,10 @@ impl AudioCache {
     pub fn sync(&mut self, current: &VisualKey, neighbors: &[VisualKey], ctx: &egui::Context) -> Option<Result<egui::TextureHandle, String>> {
         self.update(Some(current), neighbors, ctx)
     }
+    /// Stop unfinished renders (the inspector closed); finished pictures stay cached.
+    pub fn cancel_unfinished(&mut self) {
+        self.slots.retain(|s| s.visited && s.ok());
+    }
     /// Keep `wanted` warm while no audio file is shown (e.g. a hovered file next to a folder
     /// or text selection).
     pub fn prefetch(&mut self, wanted: &[VisualKey], ctx: &egui::Context) {
