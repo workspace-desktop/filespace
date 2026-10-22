@@ -102,6 +102,9 @@ pub struct Tab {
     /// Listings of expanded tree folders (keyed by folder path).
     pub tree_children: std::collections::HashMap<PathBuf, Listing>,
     pub locked: bool,
+    /// Root tab (Open as Root): listed and changed through the root helper (`fs::root`).
+    /// Navigating keeps it; tabs opened from it are root too.
+    pub root: bool,
     /// Paths to select once the next completed listing arrives (after create/paste/rename).
     pub pending_select: Vec<PathBuf>,
     /// Start an inline rename on the single `pending_select` item (new from template).
@@ -159,6 +162,7 @@ impl Tab {
             tree_expanded: BTreeSet::new(),
             tree_children: Default::default(),
             locked: false,
+            root: false,
             pending_select: Vec::new(),
             pending_rename: false,
             cursor_hint: None,
@@ -269,6 +273,7 @@ impl Tab {
             prefs: self.prefs.clone(),
             query: Query { text: String::new(), ..self.query.clone() },
             locked: self.locked,
+            root: self.root,
         }
     }
 
@@ -276,6 +281,7 @@ impl Tab {
         let mut t = Tab::new(s.location.clone(), s.prefs.clone());
         t.query = s.query.clone();
         t.locked = s.locked;
+        t.root = s.root;
         t
     }
 }
@@ -287,6 +293,10 @@ pub struct TabSnapshot {
     pub query: Query,
     #[serde(default)]
     pub locked: bool,
+    /// Kept for reopening a closed tab, never saved: a restored session must not ask for
+    /// a password at startup, so root tabs come back as normal tabs.
+    #[serde(skip)]
+    pub root: bool,
 }
 
 #[derive(Debug)]

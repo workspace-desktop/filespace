@@ -691,7 +691,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         let frame = egui::Frame::new().fill(sh.theme.surface).inner_margin(egui::Margin::symmetric(8, 6))
             // docked at the window's bottom-right corner (rounded with client-side decorations)
             .corner_radius(crate::ui::chrome::corners_at(ui.ctx(), false, false, false, true));
-        let body = |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
+        let root = tab.root;
+        let body = |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp, root);
         match sh.cfg.inspector_dock {
             InspectorDock::Right => {
                 egui::Panel::bottom("inspector-properties")
@@ -1592,10 +1593,11 @@ fn format_time(t: Option<SystemTime>, fmt: &str) -> String {
     }
 }
 
-fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, insp: Option<&Inspection>) {
+/// `root`: shown for a root tab (no version control status: git would run as the user).
+fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, insp: Option<&Inspection>, root: bool) {
     let t = sh.theme;
     let mut rows: Vec<(&'static str, String)> = vec![("Path", path.display().to_string())];
-    if let Some(repo) = super::source_control::get(ui.ctx(), sh.cfg, path) {
+    if let Some(repo) = super::source_control::get(ui.ctx(), sh.cfg, path).filter(|_| !root) {
         rows.push(("Source control", repo.system.clone()));
         rows.push(("Repository", repo.root.display().to_string()));
         rows.push(("Branch / revision", repo.branch.clone()));

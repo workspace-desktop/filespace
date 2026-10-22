@@ -319,7 +319,7 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
         }
     }
     if let Some(drag) = r.dnd_release_payload::<FileDrag>().filter(|_| !offline) {
-        drop_files_into(sh, &drag, path, &ui.input(|i| i.modifiers));
+        drop_files_into(sh, &drag, path, &ui.input(|i| i.modifiers), false);
     }
     r.context_menu(|ui| {
         let nav = |sh: &mut Shared, dest| sh.act(Action::Navigate { tab: None, path: path.to_path_buf(), dest });
@@ -343,6 +343,9 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
             if ui.button(format!("{}  Open in New Window", ph::ARROW_SQUARE_OUT)).clicked() {
                 nav(sh, Destination::NewWindow);
                 ui.close();
+            }
+            if !crate::fs::starred::is_virtual(path) && path != trash_dir() {
+                crate::ui::context_menu::root_entry(ui, sh, "Open as Root", path.to_path_buf());
             }
         });
         ui.separator();
@@ -392,14 +395,24 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
 
 /// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
 /// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
-/// (with .trashinfo, restorable) instead of moving into Trash/files.
-pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mods: &egui::Modifiers) {
+/// (with .trashinfo, restorable) instead of moving into Trash/files. `dest_root`: `dest` is
+/// shown in a root tab.
+pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mods: &egui::Modifiers, dest_root: bool) {
+    let root = crate::fs::root::Elevation { src: drag.from_root, dst: dest_root };
     if dest == trash_dir() {
         let paths: Vec<PathBuf> = drag.paths.iter().filter(|p| !p.starts_with(dest)).cloned().collect();
         if paths.is_empty() {
             return;
         }
-        if sh.cfg.confirm_trash {
+        if drag.from_root {
+            // root has no trash of the user's: delete permanently, after confirming
+            let n = paths.len();
+            sh.act(Action::Confirm {
+                title: "Delete Permanently".into(),
+                message: format!("Items from a root tab cannot go to your Trash. Permanently delete {n} item{}? This cannot be undone.", if n == 1 { "" } else { "s" }),
+                then: Box::new(Action::AsRoot(crate::fs::root::Elevation::tab(true), Box::new(Action::DeletePaths(paths)))),
+            });
+        } else if sh.cfg.confirm_trash {
             let n = paths.len();
             sh.act(Action::Confirm {
                 title: "Move to Trash".into(),
@@ -416,7 +429,7 @@ pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mod
     if sources.is_empty() {
         return;
     }
-    sh.drop_paths(sources, dest.to_path_buf(), mods);
+    sh.drop_paths(sources, dest.to_path_buf(), mods, root);
 }
 
 /// Dropping folders on the Bookmarks section (but not on a row) bookmarks them.
@@ -537,7 +550,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         sh.act(Action::Navigate { tab: None, path: m.mount_point.clone(), dest });
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
-        drop_files_into(sh, &drag, &m.mount_point, &ui.input(|i| i.modifiers));
+        drop_files_into(sh, &drag, &m.mount_point, &ui.input(|i| i.modifiers), false);
     }
     let mp = m.mount_point.clone();
     let removable = m.removable;
@@ -551,6 +564,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
             sh.act(Action::Navigate { tab: None, path: mp.clone(), dest: Destination::SplitRight });
             ui.close();
         }
+        crate::ui::context_menu::root_entry(ui, sh, "Open as Root", mp.clone());
         if ui.button(format!("{}  Copy Path", ph::COPY)).clicked() {
             ui.ctx().copy_text(mp.display().to_string());
             ui.close();

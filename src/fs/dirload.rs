@@ -89,6 +89,9 @@ pub trait RemoteDirs: Send + Sync {
     fn invalidate_stats(&self, dir: &Path);
 }
 
+/// Remote listing source, the tabs it serves, and the folders whose item stats it computes.
+pub type RemoteRoute = (Arc<dyn RemoteDirs>, HashSet<TabId>, HashSet<PathBuf>);
+
 struct Remote {
     dirs: Arc<dyn RemoteDirs>,
     tabs: HashSet<TabId>,
@@ -213,7 +216,7 @@ impl DirService {
 
     /// Route the requests of `tabs` (and stats of items in `roots`) to `dirs`; `None` stops
     /// routing. Cheap to call every frame with unchanged sets.
-    pub fn set_remote(&mut self, remote: Option<(Arc<dyn RemoteDirs>, HashSet<TabId>, HashSet<PathBuf>)>) {
+    pub fn set_remote(&mut self, remote: Option<RemoteRoute>) {
         match (remote, self.remote.as_mut()) {
             (None, _) => self.remote = None,
             (Some((dirs, tabs, roots)), Some(r)) if Arc::ptr_eq(&dirs, &r.dirs) => {

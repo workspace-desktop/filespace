@@ -3468,4 +3468,45 @@ mod tests {
         assert!(r.st.errors.iter().any(|(_, m)| m == CHANGED_MSG));
         assert!(r.created.is_empty() && !t.p(&format!("x{}", format.extension())).exists());
     }
+
+    #[test]
+    fn chown_tree_walks_without_following_links() {
+        let t = TempDir::new("chown");
+        write(&t.p("tree/a/b/f.txt"), "x");
+        write(&t.p("outside/secret"), "s");
+        std::os::unix::fs::symlink(t.p("outside"), t.p("tree/a/to_dir")).unwrap();
+        std::os::unix::fs::symlink(t.p("missing"), t.p("tree/dangling")).unwrap();
+        let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        // handing our own items to ourselves always works, links included
+        chown_tree(&t.p("tree"), uid, gid).unwrap();
+        chown_tree(&t.p("tree/a/b/f.txt"), uid, gid).unwrap();
+        // a symlink to a folder is changed itself, never descended into
+        chown_tree(&t.p("tree/a/to_dir"), uid, gid).unwrap();
+        if uid != 0 {
+            assert!(chown_tree(&t.p("tree"), 0, 0).is_err());
+        }
+        assert!(chown_tree(&t.p("nope"), uid, gid).is_err());
+    }
+
+    #[test]
+    fn owned_jobs_place_items_and_skip_the_trash() {
+        let t = TempDir::new("owned");
+        write(&t.p("src/f.txt"), "new");
+        write(&t.p("dst/f.txt"), "old");
+        let (uid, gid) = (unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        let mut s = OpService::with_trash(egui::Context::default(), false);
+        let id = s.submit_owned(OpRequest::Copy { sources: vec![t.p("src/f.txt")], dest_dir: t.p("dst") }, Some((uid, gid)));
+        wait_state(&s, id, |st| matches!(st, JobState::AwaitingDecision(_)));
+        s.resolve(id, ConflictChoice::Overwrite, false);
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert!(d.undo.is_none());
+        assert_eq!(read(&t.p("dst/f.txt")), "new");
+        // no trash: the replaced file is gone rather than in the (fake) trash
+        assert!(!fake_trash::list().unwrap().iter().any(|it| it.original_path() == t.p("dst/f.txt")));
+        let id = s.submit_owned(OpRequest::Trash { paths: vec![t.p("src/f.txt")] }, None);
+        let d = wait_with(&mut s, id, &[]);
+        assert!(matches!(d.state, JobState::Failed(_)));
+        assert!(t.p("src/f.txt").exists());
+    }
 }

@@ -16,6 +16,7 @@ pub mod tree;
 
 use crate::commands::{Action, CommandId};
 use crate::config::{ClickMode, DropChoice};
+use crate::fs::root::Elevation;
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::{FileDrag, Shared, Theme};
@@ -683,7 +684,7 @@ pub fn item_interact(
             }
             tab.cursor = Some(e.path.clone());
             let paths = tab.targets();
-            egui::DragAndDrop::set_payload(ui.ctx(), FileDrag { paths, from_panel: env.panel });
+            egui::DragAndDrop::set_payload(ui.ctx(), FileDrag { paths, from_panel: env.panel, from_root: tab.root });
         } else {
             band_begin(ui, tab, press - origin.to_vec2(), mods.ctrl || mods.command);
         }
@@ -740,12 +741,11 @@ pub fn drop_logic(ui: &Ui, sh: &mut Shared, tab: &Tab, env: &ViewEnv, clip: Rect
     if hovered_dir.is_none() && ok {
         ui.painter().rect_stroke(clip.shrink(1.0), 4.0, Stroke::new(2.0, sh.theme.accent), StrokeKind::Inside);
     }
-    if ui.input(|i| i.pointer.any_released()) {
-        if let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx()) {
-            if ok {
-                sh.drop_paths(d.paths.clone(), dest.to_path_buf(), &env.modifiers);
-            }
-        }
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+        && ok
+    {
+        sh.drop_paths(d.paths.clone(), dest.to_path_buf(), &env.modifiers, Elevation { src: d.from_root, dst: tab.root });
     }
 }
 

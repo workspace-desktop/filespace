@@ -62,6 +62,15 @@ a release requirement.
   its folder (resting on a tab for a moment opens it). Dropping asks Move / Copy / Link
   in a menu at the pointer; hold Ctrl to copy, Shift to move or Alt to link directly, or
   pick a fixed default under Options → Files → When dropping files.
+- **Open as Root**: right-click a folder (or the folder background, a place or a drive)
+  → Open as Root. After you authenticate with polkit, the folder opens in a root tab with
+  a red tab and header and a Root badge. Navigating inside it stays root. The window
+  itself never runs as root: a small helper (`pkexec cockpit --root-helper`, talking over
+  its stdin/stdout) lists folders and runs copy, move, link, rename, create and delete.
+  Items it places in your own folders are handed to you. Root tabs have no Trash: deleting
+  is permanent and always asks first. Files open as you when you can read them.
+  Archives, scripts and permission changes are not available in root tabs, and they are
+  restored as normal tabs on the next start. The helper stops with the last root tab.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
