@@ -257,6 +257,12 @@ impl DetailVisual {
             }
         });
     }
+    /// Stop a running render and forget the pictures.
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.request = None;
+        self.shown = None;
+    }
     /// The requested window (start, end seconds, width) for `key`, if one was requested.
     pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
         self.request.as_ref().filter(|r| &r.0 == key).map(|r| (r.1, r.2, r.3))

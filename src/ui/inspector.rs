@@ -761,7 +761,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     }
     // no audio picture on screen: still warm up the hovered and adjacent audio files
     let mode = sh.cfg.inspector_audio_view;
-    if !audio_shown && state.pinned.is_none() && mode != crate::ui::audio_visual::AudioView::None {
+    if mode == crate::ui::audio_visual::AudioView::None {
+        // pictures switched off: cancel running and queued renders (finished ones stay cached)
+        state.playback.audio.prefetch(&[], &ctx);
+        state.playback.detail.cancel();
+    } else if !audio_shown && state.pinned.is_none() {
         let wanted: Vec<_> = audio_prefetch(&ctx, tab).into_iter()
             .map(|(path, version)| crate::ui::audio_visual::VisualKey { path, version, mode }).collect();
         state.playback.audio.prefetch(&wanted, &ctx);

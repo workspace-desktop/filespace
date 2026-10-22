@@ -59,6 +59,11 @@ pub struct NativeDnd {
 struct Shared {
     ctx: egui::Context,
     inner: Mutex<Inner>,
+    /// Set when the bridge shuts down: pipe reads give up at once.
+    closing: AtomicBool,
+    /// Threads reading dropped uri lists; they own offers on the shared connection and are
+    /// joined before the window's display goes away.
+    workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
@@ -85,8 +90,9 @@ enum Incoming {
     Motion(f64, f64),
     Leave,
     Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool },
-    /// Our own drag entered, left or was dropped onto the window.
-    OwnEnter(f64, f64),
+    /// Our own drag entered (with its files, which may be gone from `Inner` by the time
+    /// this is injected), left or was dropped onto the window.
+    OwnEnter(f64, f64, Option<FileDrag>),
     OwnLeave,
     OwnDrop(f64, f64),
 }
@@ -136,7 +142,7 @@ impl NativeDnd {
     }
 
     fn connect(conn: Connection, surface: WlSurface, ctx: egui::Context) -> Result<NativeDnd, String> {
-        let shared = Arc::new(Shared { ctx, inner: Mutex::default() });
+        let shared = Arc::new(Shared { ctx, inner: Mutex::default(), closing: AtomicBool::new(false), workers: Mutex::default() });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (c, sh, st) = (conn.clone(), shared.clone(), stop.clone());
@@ -229,8 +235,8 @@ impl NativeDnd {
                     raw.hovered_files.clear();
                     raw.dropped_files.extend(paths.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
                 }
-                Incoming::OwnEnter(x, y) => {
-                    if let Some(d) = inner.own_drag.clone() {
+                Incoming::OwnEnter(x, y, drag) => {
+                    if let Some(d) = drag {
                         egui::DragAndDrop::set_payload(ctx, d);
                     }
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
@@ -256,8 +262,14 @@ impl NativeDnd {
 impl Drop for NativeDnd {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.shared.closing.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+        // after the event thread: it can't start new workers any more
+        let workers = self.shared.workers.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
+        for w in workers {
+            let _ = w.join();
         }
     }
 }
@@ -324,7 +336,8 @@ fn wait_fd(fd: &impl AsRawFd, events: libc::c_short, deadline: Instant) -> bool 
     }
     let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }];
     // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis().clamp(1, 1000) as libc::c_int) };
+    // short slices: callers re-check their shutdown flag between waits
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis().clamp(1, 100) as libc::c_int) };
     n >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
 }
 
@@ -352,7 +365,7 @@ fn write_pipe(fd: OwnedFd, data: &[u8]) {
 }
 
 /// Read a pipe until EOF, `limit` bytes or 10 s; `None` on errors or timeout.
-fn read_pipe(r: &mut std::io::PipeReader, limit: u64) -> Option<Vec<u8>> {
+fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> Option<Vec<u8>> {
     if !set_nonblocking(r) {
         return None;
     }
@@ -369,7 +382,7 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64) -> Option<Vec<u8>> {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if !wait_fd(r, libc::POLLIN, deadline) {
+                if closing.load(Ordering::Acquire) || !wait_fd(r, libc::POLLIN, deadline) {
                     return None;
                 }
             }
@@ -565,13 +578,13 @@ impl Dispatch<WlDataDevice, ()> for State {
                 if let Some(offer) = id {
                     let has = |mime: &str| offer.data::<OfferData>().is_some_and(|d| d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == mime)));
                     let files = has(URI_LIST);
-                    let own = has(OWN_MIME) && state.shared.inner.lock().is_ok_and(|i| i.own_drag.is_some());
-                    if own {
+                    let own_drag = if has(OWN_MIME) { state.shared.inner.lock().ok().and_then(|i| i.own_drag.clone()) } else { None };
+                    if let Some(drag) = own_drag {
                         offer.accept(serial, Some(OWN_MIME.into()));
                         offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
                         state.offer = Some((offer, true));
                         state.own = true;
-                        state.shared.push(Incoming::OwnEnter(x, y));
+                        state.shared.push(Incoming::OwnEnter(x, y, Some(drag)));
                         return;
                     }
                     if files {
@@ -640,8 +653,9 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
     offer.receive(URI_LIST.into(), writer.as_fd());
     let _ = conn.flush();
     drop(writer);
-    std::thread::spawn(move || {
-        let read = read_pipe(&mut reader, MAX_OFFER_BYTES);
+    let sh = shared.clone();
+    let worker = std::thread::spawn(move || {
+        let read = read_pipe(&mut reader, MAX_OFFER_BYTES, &shared.closing);
         let ok = read.is_some();
         let buf = read.unwrap_or_default();
         let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
@@ -659,6 +673,10 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
         // an empty drop still ends the hover state
         shared.push(Incoming::Drop { paths, x, y, moved });
     });
+    if let Ok(mut w) = sh.workers.lock() {
+        w.retain(|t| !t.is_finished());
+        w.push(worker);
+    }
 }
 
 // ------------------------------------------------------------------------- file URIs
@@ -730,11 +748,11 @@ mod tests {
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\nfile:///home/u/report.pdf\n").unwrap();
         drop(w);
-        assert_eq!(read_pipe(&mut r, 20).unwrap(), b"file:///a\n");
+        assert_eq!(read_pipe(&mut r, 20, &AtomicBool::new(false)).unwrap(), b"file:///a\n");
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\n").unwrap();
         drop(w);
-        assert_eq!(read_pipe(&mut r, 1 << 20).unwrap(), b"file:///a\n");
+        assert_eq!(read_pipe(&mut r, 1 << 20, &AtomicBool::new(false)).unwrap(), b"file:///a\n");
     }
 
     #[test]
