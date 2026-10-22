@@ -578,7 +578,7 @@ pub fn keyboard(ui: &Ui, tab: &mut Tab, items: &[&Entry], focused: bool, step: &
 fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -> Option<usize>) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    tab.cursor.hash(&mut h);
+    (&tab.cursor, tab.visible_gen).hash(&mut h);
     (items.len(), items.first().map(|e| *e as *const Entry as usize), items.last().map(|e| *e as *const Entry as usize)).hash(&mut h);
     // layout signature: where the steps go from the first item
     [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);
@@ -674,6 +674,10 @@ pub fn item_interact(
         tab.cursor = Some(e.path.clone());
     }
 
+    if resp.hovered() && e.kind == crate::model::EntryKind::File {
+        note_hovered_file(ui.ctx(), e);
+    }
+
     if resp.drag_started_by(egui::PointerButton::Primary) {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(drag_zone.center());
         if drag_zone.contains(press) {
@@ -726,6 +730,41 @@ pub fn background_interact(ui: &Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, 
         resp.context_menu(|ui| crate::ui::context_menu::background_menu(ui, sh, tab_ref));
     }
     resp
+}
+
+/// The file under the pointer in any view, so previews can warm up before it is selected.
+#[derive(Clone)]
+struct HoveredFile {
+    entry: Entry,
+    since: f64,
+    pass: u64,
+}
+
+fn hovered_file_id() -> Id {
+    Id::new("hovered_file")
+}
+
+fn note_hovered_file(ctx: &egui::Context, e: &Entry) {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    ctx.data_mut(|d| match d.get_temp_mut_or_insert_with(hovered_file_id(), || HoveredFile { entry: e.clone(), since: now, pass }) {
+        h if h.entry.path == e.path && h.pass + 1 >= pass => h.pass = pass,
+        h => *h = HoveredFile { entry: e.clone(), since: now, pass },
+    });
+}
+
+/// The file hovered in the last pass, once the pointer has rested on it for `dwell` seconds
+/// (sweeping across a list doesn't count).
+pub fn hovered_file(ctx: &egui::Context, dwell: f64) -> Option<Entry> {
+    let h = ctx.data(|d| d.get_temp::<HoveredFile>(hovered_file_id()))?;
+    if h.pass + 1 < ctx.cumulative_pass_nr() {
+        return None;
+    }
+    let rested = ctx.input(|i| i.time) - h.since;
+    if rested < dwell {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(dwell - rested));
+        return None;
+    }
+    Some(h.entry)
 }
 
 /// File drops into the view: onto `hovered_dir` when it accepts, else into the current folder.

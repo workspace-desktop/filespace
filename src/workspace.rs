@@ -86,6 +86,8 @@ pub struct Tab {
     pub generation: u64,
     pub visible: VisibleItems,
     pub visible_dirty: bool,
+    /// Bumped whenever `visible` is recomputed (sorting or grouping may reorder in place).
+    pub visible_gen: u64,
     /// Group labels collapsed by the user.
     pub collapsed_groups: HashSet<String>,
     // --- selection contract (design doc 6.4): cursor, selection and anchor are independent ---
@@ -152,6 +154,7 @@ impl Tab {
             generation: 0,
             visible: VisibleItems::default(),
             visible_dirty: true,
+            visible_gen: 0,
             collapsed_groups: HashSet::new(),
             cursor: None,
             selection: HashSet::new(),

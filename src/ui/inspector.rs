@@ -718,6 +718,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("inspector-content"));
     content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui2 = &mut content_ui;
+    let mut audio_shown = false;
     if showing_image {
         let mtime = entry.as_ref().and_then(|e| e.modified);
         drop(guard);
@@ -731,12 +732,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             Some(i) if i.entry.is_none() => message(ui2, sh.theme, rect, ph::WARNING_CIRCLE, i.error.as_deref().unwrap_or("Not available")),
             Some(i) => match &i.content {
                 Content::Media { video } => {
-                    // audio pictures of the files one arrow-key press away are rendered ahead
-                    let neighbors: Vec<(PathBuf, u64)> = if state.pinned.is_some() || *video { Vec::new() } else {
-                        tab.nav_neighbors.entries.iter()
-                            .filter(|e| e.kind == EntryKind::File && is_audio_path(&e.path))
-                            .map(|e| (e.path.clone(), time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17))).collect()
-                    };
+                    let neighbors = if state.pinned.is_some() || *video { Vec::new() } else { audio_prefetch(ui2.ctx(), tab) };
+                    audio_shown = !*video;
                     player_view(ui2, &mut state.playback, sh, &path, version, &neighbors, *video)
                 }
                 Content::Preview { title, text, thumbnail } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
@@ -763,7 +760,31 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             },
         }
     }
+    // no audio picture on screen: still warm up the hovered and adjacent audio files
+    let mode = sh.cfg.inspector_audio_view;
+    if mode == crate::ui::audio_visual::AudioView::None {
+        // pictures switched off: cancel running and queued renders (finished ones stay cached)
+        state.playback.audio.prefetch(&[], &ctx);
+        state.playback.detail.cancel();
+    } else if !audio_shown && state.pinned.is_none() {
+        let wanted: Vec<_> = audio_prefetch(&ctx, tab).into_iter()
+            .map(|(path, version)| crate::ui::audio_visual::VisualKey { path, version, mode }).collect();
+        state.playback.audio.prefetch(&wanted, &ctx);
+    }
     ui.advance_cursor_after_rect(rect);
+}
+
+/// Audio files whose pictures are rendered ahead: the one under the pointer (after a short
+/// rest) first, then the files one arrow-key press away.
+fn audio_prefetch(ctx: &egui::Context, tab: &crate::workspace::Tab) -> Vec<(PathBuf, u64)> {
+    let hovered = crate::ui::views::hovered_file(ctx, 0.15);
+    let mut out: Vec<(PathBuf, u64)> = Vec::new();
+    for e in hovered.iter().chain(&tab.nav_neighbors.entries) {
+        if e.kind == EntryKind::File && is_audio_path(&e.path) && !out.iter().any(|(p, _)| p == &e.path) {
+            out.push((e.path.clone(), time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17)));
+        }
+    }
+    out
 }
 
 fn tool_button(ui: &mut egui::Ui, t: &Theme, glyph: &str, selected: bool, tip: &str) -> egui::Response {
@@ -1107,8 +1128,9 @@ fn timestamp(seconds: f64) -> String {
 
 fn clock(seconds: f64, precise: bool) -> String {
     if !precise { return timestamp(seconds); }
-    let s = seconds.max(0.0);
-    format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0)
+    // round once to tenths so 59.96 s reads 1:00.0, not 0:60.0
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1221,7 +1243,7 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                 Some(Ok(texture)) => {
                     // room below the picture for the scroll bar and the time labels
                     let below = if playback.zoom.zoomed() { 22.0 } else { 0.0 };
-                    let plot = Rect::from_center_size(area.center() - vec2(0.0, below / 2.0), vec2(area.width(), (area.height() - below).min(320.).max(1.)));
+                    let plot = Rect::from_center_size(area.center() - vec2(0.0, below / 2.0), vec2(area.width(), (area.height() - below).clamp(1., 320.)));
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag())
                         .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
                     let now = ui.input(|i| i.time);
@@ -1235,12 +1257,13 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                         if scroll != Vec2::ZERO { ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO); }
                     }
                     if hit.double_clicked() { playback.zoom = Default::default(); }
+                    // only the user's zooming and panning waits for the view to settle
+                    if playback.zoom != before { playback.zoom_changed = now; }
                     let pf = crate::ui::audio_visual::fraction(status.position, dur) as f64;
                     // while playing, page the window along with the playhead (unless panned away from it)
                     if playback.playing && playback.zoom.zoomed() && playback.playhead_visible && pf > playback.zoom.end {
                         playback.zoom.pan(pf - playback.zoom.start - playback.zoom.len() * 0.05);
                     }
-                    if playback.zoom != before { playback.zoom_changed = now; }
                     let z = playback.zoom;
                     playback.playhead_visible = (z.start..=z.end).contains(&pf);
 
@@ -1262,12 +1285,21 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                                     Rect::from_min_max(pos2(u(a), 0.), pos2(u(b), 1.)), Color32::WHITE);
                             }
                         }
-                        // request a sharper window (with margin for small pans) once the view settles
-                        let covered = playback.detail.requested(&key).is_some_and(|(ds, de)| ds <= s + 1e-6 && de >= e - 1e-6 && (de - ds) <= (e - s) * 2.5);
-                        if !covered {
-                            if now - playback.zoom_changed > 0.25 {
-                                let pad = (e - s) * 0.25;
-                                playback.detail.request(&key, (s - pad).max(0.0), (e + pad).min(dur), ui.ctx());
+                        // a sharper window at the plot's pixel width, with margin for small pans; while
+                        // playing it also covers the next page, so following the playhead stays sharp
+                        use crate::ui::audio_visual::detail_width;
+                        let (len, px) = (e - s, plot.width() * ui.ctx().pixels_per_point());
+                        let ahead = if playback.playing { len } else { 0.0 };
+                        let fits = |(ds, de, w): (f64, f64, usize), until: f64| {
+                            ds <= s + 1e-6 && de >= until.min(dur) - 1e-6 && w as f64 >= detail_width(px, len, ds, de) as f64 * 0.9
+                        };
+                        let requested = playback.detail.requested(&key);
+                        if !requested.is_some_and(|r| fits(r, e + ahead)) {
+                            // only the look-ahead is missing (the view itself is covered): no need to wait
+                            if requested.is_some_and(|r| fits(r, e)) || now - playback.zoom_changed > 0.25 {
+                                let (ds, de) = if playback.playing { (s - len * 0.1, e + len * 1.5) } else { (s - len * 0.25, e + len * 0.25) };
+                                let (ds, de) = (ds.max(0.0), de.min(dur));
+                                playback.detail.request(&key, ds, de, detail_width(px, len, ds, de), ui.ctx());
                             } else {
                                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
                             }
@@ -1278,8 +1310,8 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                         painter.line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(4.,Color32::BLACK));
                         painter.line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(2.,Color32::WHITE));
                     }
-                    if (hit.clicked() || hit.dragged()) && dur > 0.0 {
-                        if let Some(pos) = hit.interact_pointer_pos() { player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur); }
+                    if (hit.clicked() || hit.dragged()) && dur > 0.0 && let Some(pos) = hit.interact_pointer_pos() {
+                        player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur);
                     }
                     let precise = z.zoomed() && z.len() * dur < 60.0;
                     let mut label_y = plot.bottom() + 8.0;
@@ -1692,6 +1724,13 @@ fn group_digits(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precise_clock_rolls_over_minutes() {
+        assert_eq!(clock(59.96, true), "1:00.0");
+        assert_eq!(clock(125.34, true), "2:05.3");
+        assert_eq!(clock(0.0, true), "0:00.0");
+    }
 
     fn lines_of(s: &str) -> Vec<&str> {
         let (r, _) = split_lines(s);
