@@ -1636,7 +1636,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ input
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.popup.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.popup.is_some() || self.drop_menu.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
         // While typing (filter box, inline rename, any text field) only a few global
@@ -2068,10 +2068,12 @@ impl eframe::App for CockpitApp {
         // under the pointer (focused panel if unknown); Shift moves, Alt links.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         // the tab chip under the pointer last frame (the tab strips record it while drawing)
-        let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId)>>(ui::drop_tab_id())).flatten();
+        let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId, egui::Rect)>>(ui::drop_tab_id())).flatten();
         if !dropped.is_empty() {
             let pointer = ctx.input(|i| i.pointer.latest_pos());
-            let on_tab = tab_under.and_then(|(pid, tid)| {
+            // the chip was recorded last frame: only trust it if the drop is still on it
+            let tab_under = tab_under.filter(|(_, _, r)| pointer.is_some_and(|p| r.contains(p)));
+            let on_tab = tab_under.and_then(|(pid, tid, _)| {
                 self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
             });
             let target = pointer.and_then(|pos| {
@@ -2097,6 +2099,14 @@ impl eframe::App for CockpitApp {
             }
         }
 
+        // the Move / Copy menu is modal for the keyboard: Escape cancels it, nothing else
+        // reaches the views or the shortcuts underneath
+        if self.drop_menu.is_some() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.drop_menu = None;
+            }
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
+        }
         self.draw(ui);
         if self.cfg.show_diagnostics {
             self.diagnostics.frame();

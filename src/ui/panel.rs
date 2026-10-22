@@ -227,7 +227,8 @@ fn tab_drop_target(ui: &Ui, sh: &mut Shared, pid: crate::workspace::PanelId, t: 
     if !ui.rect_contains_pointer(r) {
         return false;
     }
-    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::drop_tab_id(), Some((pid, t.id))));
+    let visible = r.intersect(ui.clip_rect());
+    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::drop_tab_id(), Some((pid, t.id, visible))));
     let external = ui.input(|i| !i.raw.hovered_files.is_empty());
     if drag.is_none() && !external {
         return false;
@@ -1085,6 +1086,9 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
     if !tab.visible.order.is_empty() {
         return false;
     }
+    // no view runs its keyboard handling: forget the previous listing's neighbors
+    tab.nav_neighbors.entries.clear();
+    tab.nav_neighbors.key = 0;
     let theme = sh.theme;
     let has_entries = !tab.listing.entries.is_empty();
     enum Kind {
