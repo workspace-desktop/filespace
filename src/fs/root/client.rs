@@ -59,7 +59,9 @@ impl RootHelper {
     /// override). Returns at once; `RootEvent::Ready` / `Failed` follow.
     pub fn spawn(ops: RemoteJobs, sink: DirSink, ctx: egui::Context) -> std::io::Result<RootHelper> {
         let exe = std::env::current_exe()?;
-        let launcher = std::env::var(super::LAUNCHER_ENV).ok();
+        // the override skips the binary check below, so in release builds it may only start the
+        // helper directly as the user (empty prefix); a prefix could smuggle in `pkexec <other>`
+        let launcher = std::env::var(super::LAUNCHER_ENV).ok().filter(|l| cfg!(debug_assertions) || l.trim().is_empty());
         // pkexec runs this very file as root: refuse one the user (or malware as the user) can swap
         if launcher.is_none()
             && let Some(why) = super::exe_tamper_risk(&exe)

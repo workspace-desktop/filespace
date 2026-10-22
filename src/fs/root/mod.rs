@@ -22,7 +22,8 @@ use std::path::{Component, Path};
 /// Command-line flag that runs the binary as the root helper.
 pub const HELPER_ARG: &str = "--root-helper";
 /// Launcher override for tests and headless runs: a command prefix used instead of pkexec
-/// (empty: start the helper directly, as the same user).
+/// (empty: start the helper directly, as the same user). Release builds accept only the
+/// empty prefix, since the override skips the check of the binary pkexec would run.
 pub const LAUNCHER_ENV: &str = "COCKPIT_ROOT_HELPER_LAUNCHER";
 
 /// Which sides of an operation are in root tabs.
