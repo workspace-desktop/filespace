@@ -53,15 +53,22 @@ impl FileClipboard {
         self.internal = Some(c);
     }
 
-    /// Current file clipboard contents (system clipboard preferred). May spawn a short-lived
-    /// helper process (bounded by a 300 ms timeout); call on user action, not every frame.
-    pub fn get(&mut self) -> Option<ClipContents> {
-        match read_system_state() {
+    /// Current file clipboard contents (system clipboard preferred), and whether they are
+    /// exactly what we set at the current `generation` (false for anything another app put
+    /// there). May spawn a short-lived helper process (bounded by a 300 ms timeout); call on
+    /// user action, not every frame.
+    pub fn get(&mut self) -> Option<(ClipContents, bool)> {
+        self.resolve(read_system_state())
+    }
+
+    fn resolve(&mut self, sys: SystemClip) -> Option<(ClipContents, bool)> {
+        let own = |c: Option<ClipContents>| c.map(|c| (c, true));
+        match sys {
             SystemClip::Files(sys) => {
                 if self.published.as_ref() == Some(&sys) || self.internal.as_ref() == Some(&sys) {
-                    self.internal.clone()
+                    own(self.internal.clone())
                 } else {
-                    Some(sys)
+                    Some((sys, false))
                 }
             }
             // Something else (text, an image…) was copied after our files: if we had put our
@@ -71,7 +78,7 @@ impl FileClipboard {
                 self.published = None;
                 None
             }
-            _ => self.internal.clone(),
+            _ => own(self.internal.clone()),
         }
     }
 
@@ -420,6 +427,20 @@ mod tests {
         assert_eq!(s, "file:///a\r\nfile:///b%20c\r\n");
         assert_eq!(parse_uri_list(&s), paths);
         assert_eq!(parse_uri_list("# comment\nhttp://x/y\nfile:///z\n"), vec![PathBuf::from("/z")]);
+    }
+
+    #[test]
+    fn only_our_own_contents_count_as_ours() {
+        let mut cb = FileClipboard::default();
+        let paths = vec![PathBuf::from("/etc/a")];
+        cb.internal = Some(ClipContents { paths: paths.clone(), cut: false });
+        cb.published = cb.internal.clone();
+        let ours = Some((ClipContents { paths: paths.clone(), cut: false }, true));
+        assert_eq!(cb.resolve(SystemClip::Files(ClipContents { paths: paths.clone(), cut: false })), ours);
+        assert_eq!(cb.resolve(SystemClip::Unavailable), ours);
+        // another app swapped our copy for a cut of the same paths: not ours
+        let cut = ClipContents { paths, cut: true };
+        assert_eq!(cb.resolve(SystemClip::Files(cut.clone())), Some((cut, false)));
     }
 
     #[test]

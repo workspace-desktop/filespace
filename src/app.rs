@@ -125,8 +125,8 @@ pub struct CockpitApp {
     root_pending: Vec<PendingRoot>,
     /// Sides in root tabs of the action being executed (`Action::AsRoot`).
     elev: Elevation,
-    /// Paths last copied or cut in a root tab (pasting them reads them as root).
-    clip_root: Option<Vec<PathBuf>>,
+    /// Clipboard generation last set from a root tab (pasting exactly that reads it as root).
+    clip_root: Option<u64>,
 }
 
 enum PendingRoot {
@@ -1038,18 +1038,21 @@ impl CockpitApp {
                 let targets = self.targets();
                 if !targets.is_empty() {
                     let n = targets.len();
-                    self.clip_root = self.ws.tab().root.then(|| targets.clone());
                     self.clipboard.set(targets, id == Cut);
+                    self.clip_root = self.ws.tab().root.then(|| self.clipboard.generation());
                     self.toast(format!("{} {n} item{}", if id == Cut { "Cut" } else { "Copied" }, plural(n)));
                 }
             }
             Paste => {
-                if let Some(c) = self.clipboard.get() {
+                if let Some((c, own)) = self.clipboard.get() {
                     let dest_dir = self.current_dir();
-                    let root = Elevation { src: self.clip_root.as_ref() == Some(&c.paths), dst: self.ws.tab().root };
+                    let clip_gen = self.clipboard.generation();
+                    let root = Elevation { src: own && self.clip_root == Some(clip_gen), dst: self.ws.tab().root };
                     if c.cut {
-                        let clip_gen = self.clipboard.generation();
-                        if let Some(job) = self.submit(OpRequest::Move { sources: c.paths, dest_dir }, root) {
+                        // (another app's cut doesn't clear our own clipboard when it completes)
+                        if let Some(job) = self.submit(OpRequest::Move { sources: c.paths, dest_dir }, root)
+                            && own
+                        {
                             self.cut_jobs.insert(job, clip_gen);
                         }
                     } else {

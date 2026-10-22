@@ -31,6 +31,9 @@ const DEBOUNCE_QUIET: Duration = Duration::from_millis(150);
 /// ...or at the latest this long after the first event (continuous writes).
 const DEBOUNCE_MAX: Duration = Duration::from_millis(1000);
 const STATS_INTERVAL: Duration = Duration::from_millis(100);
+/// A remote stats request without any reply for this long is asked again (if still visible):
+/// the remote may have dropped it from its queue.
+const REMOTE_STATS_RETRY: Duration = Duration::from_secs(5);
 /// Cancelled marker stored in a tab's generation slot.
 const CANCELLED: u64 = u64::MAX;
 
@@ -100,8 +103,9 @@ struct Remote {
     roots: HashSet<PathBuf>,
     /// Locations of flattened remote tabs: all their descendants can be visible.
     deep: HashSet<PathBuf>,
-    /// Statistics requested from the remote and not finished yet.
-    asked: Mutex<HashSet<PathBuf>>,
+    /// Statistics requested from the remote and not finished yet, with their last request or
+    /// progress (expired ones are asked again).
+    asked: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 /// Injects events produced elsewhere (the root helper) into a [`DirService`]'s queue.
@@ -335,7 +339,11 @@ impl DirService {
                 st.stack.retain(|p| p != dir);
             }
             drop(st);
-            if r.asked.lock().insert(dir.to_path_buf()) {
+            let mut asked = r.asked.lock();
+            let now = Instant::now();
+            if asked.get(dir).is_none_or(|t| now.duration_since(*t) >= REMOTE_STATS_RETRY) {
+                asked.insert(dir.to_path_buf(), now);
+                drop(asked);
                 r.dirs.request_stats(dir);
             }
             return;
@@ -385,7 +393,7 @@ impl DirService {
         }
         drop(st);
         if let Some(r) = &self.remote {
-            r.asked.lock().retain(|p| !dir.starts_with(p));
+            r.asked.lock().retain(|p, _| !dir.starts_with(p));
             r.dirs.invalidate_stats(dir);
         }
     }
@@ -395,13 +403,18 @@ impl DirService {
         let evs: Vec<DirEvent> = self.rx.try_iter().collect();
         if let Some(r) = &self.remote {
             let mut asked = r.asked.lock();
+            let now = Instant::now();
             for ev in &evs {
-                if let DirEvent::Stats { dir, stats } = ev
-                    && stats.done
-                {
-                    asked.remove(dir);
+                if let DirEvent::Stats { dir, stats } = ev {
+                    if stats.done {
+                        asked.remove(dir);
+                    } else if let Some(t) = asked.get_mut(dir) {
+                        *t = now;
+                    }
                 }
             }
+            // unanswered ones (dropped by the remote, or no longer shown) don't stay pending
+            asked.retain(|_, t| now.duration_since(*t) < REMOTE_STATS_RETRY);
         }
         evs
     }
@@ -1002,6 +1015,35 @@ mod tests {
         svc.request_stats(&t.0.join("a"));
         wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done));
         assert_ne!(svc.stats(&t.0.join("a")), Some(done));
+    }
+
+    #[test]
+    fn unanswered_root_stats_are_asked_again() {
+        let t = TempDir::new("rootretry");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        let fake = Arc::new(FakeRemote::default());
+        let tabs: HashSet<TabId> = [TabId(9)].into_iter().collect();
+        svc.set_remote(Some((fake.clone() as Arc<dyn RemoteDirs>, tabs, [t.0.clone()].into_iter().collect(), HashSet::new())));
+        let a = t.0.join("a");
+        let age = |svc: &DirService| {
+            let old = Instant::now().checked_sub(REMOTE_STATS_RETRY).unwrap();
+            svc.remote.as_ref().unwrap().asked.lock().values_mut().for_each(|t| *t = old);
+        };
+        svc.request_stats(&a);
+        svc.request_stats(&a);
+        assert_eq!(fake.stats.lock().len(), 1);
+        // progress keeps it pending; silence (dropped by the helper) lets it be asked again
+        age(&svc);
+        svc.sink().send(DirEvent::Stats { dir: a.clone(), stats: DirStats::default() });
+        let _ = svc.poll();
+        svc.request_stats(&a);
+        assert_eq!(fake.stats.lock().len(), 1);
+        age(&svc);
+        let _ = svc.poll();
+        assert!(svc.remote.as_ref().unwrap().asked.lock().is_empty());
+        svc.request_stats(&a);
+        assert_eq!(fake.stats.lock().len(), 2);
     }
 
     #[test]

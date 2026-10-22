@@ -587,13 +587,11 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], root_tab:
     let theme = sh.theme.clone();
     let id = Id::new("cockpit_properties");
     // keyed by the paths too, so a different selection never reuses another dialog's data
-    let owned = paths.to_vec();
     let root = root_tab.is_some();
-    let known: Vec<Entry> = root_tab.map(|t| paths.iter().filter_map(|p| t.entry(p).cloned()).collect()).unwrap_or_default();
-    let sess = session(ctx, id.with(paths), || PropsSession {
-        items: None,
-        pending: spawn_loader(ctx, "properties", move || load_prop_items_with(&owned, &known)),
-        chmod_error: None,
+    let sess = session(ctx, id.with(paths), || {
+        let owned = paths.to_vec();
+        let known: Vec<Entry> = root_tab.map(|t| paths.iter().filter_map(|p| t.entry(p).cloned()).collect()).unwrap_or_default();
+        PropsSession { items: None, pending: spawn_loader(ctx, "properties", move || load_prop_items_with(&owned, &known)), chmod_error: None }
     });
     let mut s = sess.lock();
     s.poll();

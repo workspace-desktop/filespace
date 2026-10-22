@@ -399,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn every_stats_request_gets_a_final_answer() {
+        let t = TempDir::new("stats");
+        fs::write(t.0.join("one.txt"), "1").unwrap();
+        let mut rig = in_process();
+        until("ready", || rig.root.poll().contains(&RootEvent::Ready).then_some(()));
+        let mut answer = |dir: &Path| {
+            rig.root.request_stats(dir);
+            until("stats", || {
+                rig.dirs.poll().into_iter().find_map(|e| match e {
+                    DirEvent::Stats { dir: d, stats } if d == dir && stats.done => Some(stats),
+                    _ => None,
+                })
+            })
+        };
+        let first = answer(&t.0);
+        assert_eq!((first.files, first.errors), (1, 0));
+        // asked again (e.g. after the GUI's retry): answered from the helper's cache
+        assert_eq!(answer(&t.0), first);
+        // a refused path still ends, as an error
+        assert_eq!(answer(Path::new("relative")).errors, 1);
+    }
+
+    #[test]
     fn conflicts_are_resolved_through_the_pipe() {
         let t = TempDir::new("conflict");
         fs::write(t.0.join("f.txt"), "new").unwrap();

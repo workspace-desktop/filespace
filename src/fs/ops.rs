@@ -2213,9 +2213,12 @@ pub enum Handover {
 /// is opened `O_NOFOLLOW` and must still be the recorded object, folders are descended
 /// through `O_NOFOLLOW` descriptors and symlinks are changed themselves, so a path component
 /// swapped for a symlink meanwhile cannot redirect it. Files with other hard links stay as
-/// they are (reported): a link elsewhere, say under `/etc`, would change owner too.
+/// they are (reported): a link elsewhere, say under `/etc`, would change owner too. A folder
+/// is handed over after its contents, so while they are walked the user cannot add anything
+/// to it; the contents of a root folder others may write to (mode or ACL: reported) or of a
+/// folder that isn't root's keep their owners.
 pub fn hand_over(p: &Path, id: (u64, u64), uid: u32, gid: u32) -> io::Result<bool> {
-    chown_placed(p, id, &|o| o == uid, &|st| {
+    chown_placed(p, id, &|o| o == uid, true, &|st| {
         if st.st_mode & libc::S_IFMT != libc::S_IFDIR && st.st_nlink > 1 {
             return Err(io::Error::other("it has other hard links, so it stays root's"));
         }
@@ -2229,7 +2232,7 @@ pub fn hand_over(p: &Path, id: (u64, u64), uid: u32, gid: u32) -> io::Result<boo
 /// capabilities of files whose owner changes. A hard-linked file changes owner under all its
 /// names: leaving it the user's would let them edit the root location through another one.
 pub fn take_over(p: &Path, id: (u64, u64), user: u32, to: (u32, u32)) -> io::Result<bool> {
-    chown_placed(p, id, &|o| o != user, &|st| Ok((st.st_uid == user).then_some(to)))
+    chown_placed(p, id, &|o| o != user, false, &|st| Ok((st.st_uid == user).then_some(to)))
 }
 
 /// New owner for one object (by its `fstat`): `None` leaves it, `Err` leaves it and is reported.
@@ -2242,7 +2245,7 @@ fn fstat(fd: libc::c_int) -> io::Result<libc::stat> {
 }
 
 /// The walk behind `hand_over` / `take_over`, if `folder` accepts the owner of `p`'s folder.
-fn chown_placed(p: &Path, id: (u64, u64), folder: &dyn Fn(u32) -> bool, decide: Decide) -> io::Result<bool> {
+fn chown_placed(p: &Path, id: (u64, u64), folder: &dyn Fn(u32) -> bool, contents_first: bool, decide: Decide) -> io::Result<bool> {
     let (Some(parent), Some(name)) = (p.parent().filter(|p| !p.as_os_str().is_empty()), p.file_name()) else { return Ok(false) };
     let (pc, nc) = (cstr(parent)?, CString::new(name.as_bytes()).map_err(io::Error::other)?);
     // SAFETY: valid NUL-terminated path; closed below
@@ -2254,45 +2257,62 @@ fn chown_placed(p: &Path, id: (u64, u64), folder: &dyn Fn(u32) -> bool, decide: 
         if !folder(fstat(dir)?.st_uid) {
             return Ok(false);
         }
-        chown_entry(dir, &nc, Some(id), decide, 0).map(|_| true)
+        chown_entry(dir, &nc, Some(id), decide, contents_first, 0).map(|_| true)
     })();
     // SAFETY: ours
     unsafe { libc::close(dir) };
     r
 }
 
-/// Chown entry `name` of the open folder `dir` per `decide`, then (a folder) its contents.
-/// `id`: identity the entry must have. The object changed is exactly the one examined (an
-/// `O_PATH | O_NOFOLLOW` descriptor), and a folder is only entered if it is that object.
-fn chown_entry(dir: libc::c_int, name: &std::ffi::CStr, id: Option<(u64, u64)>, decide: Decide, depth: usize) -> io::Result<()> {
+/// Chown entry `name` of the open folder `dir` per `decide` and (a folder) its contents: after
+/// it, or with `contents_first` before it, skipping the contents of a folder that isn't ours
+/// or is writable by its group or others. `id`: identity the entry must have. The object changed is exactly the one
+/// examined (an `O_PATH | O_NOFOLLOW` descriptor), and a folder is only entered if it is that object.
+fn chown_entry(dir: libc::c_int, name: &std::ffi::CStr, id: Option<(u64, u64)>, decide: Decide, contents_first: bool, depth: usize) -> io::Result<()> {
     let replaced = || io::Error::other("it was replaced after it was placed");
     // SAFETY: `dir` is open; the O_PATH descriptor is closed below
     let item = unsafe { libc::openat(dir, name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     if item < 0 {
         return Err(io::Error::last_os_error());
     }
-    // the object's stat, and what went wrong changing it (a folder is still entered)
-    let r = (|| -> io::Result<(libc::stat, Option<io::Error>)> {
+    let r = (|| -> io::Result<()> {
         let st = fstat(item)?;
         if id.is_some_and(|id| (st.st_dev, st.st_ino) != id) {
             return Err(replaced());
         }
-        let err = match decide(&st) {
+        let chown = || match decide(&st) {
             // SAFETY: AT_EMPTY_PATH changes exactly the object `item` refers to
-            Ok(Some((uid, gid))) if unsafe { libc::fchownat(item, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) } != 0 => {
-                Some(io::Error::last_os_error())
-            }
-            Ok(_) => None,
-            Err(e) => Some(e),
+            Ok(Some((uid, gid))) if unsafe { libc::fchownat(item, c"".as_ptr(), uid, gid, libc::AT_EMPTY_PATH) } != 0 => Err(io::Error::last_os_error()),
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
         };
-        Ok((st, err))
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return chown();
+        }
+        if !contents_first {
+            // (a folder is still entered when changing it failed)
+            let own = chown();
+            return own.and(chown_contents(dir, name, &st, decide, false, depth));
+        }
+        // only a folder nobody but us could add to is walked: the user could have put root's
+        // items into a folder of theirs (a move keeps its owner), anyone into a writable one
+        // SAFETY: no preconditions
+        let inner = if st.st_uid != unsafe { libc::geteuid() } {
+            Ok(())
+        } else if st.st_mode & 0o022 != 0 {
+            Err(io::Error::other("others can write to it, so what is inside stays root's"))
+        } else {
+            chown_contents(dir, name, &st, decide, true, depth)
+        };
+        chown().and(inner)
     })();
     // SAFETY: ours
     unsafe { libc::close(item) };
-    let (st, err) = r?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
-        return err.map_or(Ok(()), Err);
-    }
+    r
+}
+
+/// Chown the contents of folder `name` of `dir`, if it is still the object `st` describes.
+fn chown_contents(dir: libc::c_int, name: &std::ffi::CStr, st: &libc::stat, decide: Decide, contents_first: bool, depth: usize) -> io::Result<()> {
     if depth > 4096 {
         return Err(io::Error::other("folder nesting too deep"));
     }
@@ -2302,20 +2322,17 @@ fn chown_entry(dir: libc::c_int, name: &std::ffi::CStr, id: Option<(u64, u64)>, 
         return Err(io::Error::last_os_error());
     }
     match fstat(fd) {
-        Ok(s) if (s.st_dev, s.st_ino) == (st.st_dev, st.st_ino) => {
-            let inner = chown_dir(fd, decide, depth);
-            err.map_or(inner, Err)
-        }
+        Ok(s) if (s.st_dev, s.st_ino) == (st.st_dev, st.st_ino) => chown_dir(fd, decide, contents_first, depth),
         other => {
             // SAFETY: ours, not handed to chown_dir
             unsafe { libc::close(fd) };
-            other.and(Err(replaced()))
+            other.and(Err(io::Error::other("it was replaced after it was placed")))
         }
     }
 }
 
 /// Chown the entries of the open folder `fd` (consumed) per `decide`, recursively.
-fn chown_dir(fd: libc::c_int, decide: Decide, depth: usize) -> io::Result<()> {
+fn chown_dir(fd: libc::c_int, decide: Decide, contents_first: bool, depth: usize) -> io::Result<()> {
     // SAFETY: `fd` is an open directory descriptor; `fdopendir` takes ownership of it
     let dir = unsafe { libc::fdopendir(fd) };
     if dir.is_null() {
@@ -2339,7 +2356,7 @@ fn chown_dir(fd: libc::c_int, decide: Decide, depth: usize) -> io::Result<()> {
     }
     let mut first_err = None;
     for name in names {
-        match chown_entry(fd, &name, None, decide, depth + 1) {
+        match chown_entry(fd, &name, None, decide, contents_first, depth + 1) {
             // gone meanwhile: nothing to change
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
@@ -3624,6 +3641,26 @@ mod tests {
         assert_eq!(gid_of("single-link"), before);
         if other_group().is_some() {
             assert_eq!((gid_of("tree"), gid_of("tree/a"), gid_of("tree/a/own.txt")), (gid, gid, gid));
+        }
+    }
+
+    #[test]
+    fn hand_over_keeps_what_others_could_have_put_in_a_folder() {
+        let t = TempDir::new("chown-open");
+        write(&t.p("tree/open/f.txt"), "x");
+        write(&t.p("tree/closed/g.txt"), "y");
+        fs::set_permissions(t.p("tree/open"), fs::Permissions::from_mode(0o777)).unwrap();
+        let uid = unsafe { libc::getuid() };
+        let id = |p: &Path| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino())).unwrap();
+        let gid_of = |p: &str| fs::symlink_metadata(t.p(p)).unwrap().gid();
+        let gid = other_group().unwrap_or_else(|| unsafe { libc::getegid() });
+        let before = gid_of("tree/open/f.txt");
+        let e = hand_over(&t.p("tree"), id(&t.p("tree")), uid, gid).unwrap_err();
+        assert!(e.to_string().contains("others can write"), "{e}");
+        if other_group().is_some() {
+            // the folder itself and the rest are handed over, the open folder's contents are not
+            assert_eq!((gid_of("tree"), gid_of("tree/open"), gid_of("tree/closed"), gid_of("tree/closed/g.txt")), (gid, gid, gid, gid));
+            assert_eq!(gid_of("tree/open/f.txt"), before);
         }
     }
 

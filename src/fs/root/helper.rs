@@ -6,7 +6,7 @@ use super::protocol::{self, Envelope, Frame, Request, Response};
 use super::{allowed_owner, primary_gid, valid_path};
 use crate::fs::dirload::{DirEvent, DirService};
 use crate::fs::ops::{Handover, JobId, JobStatus, OpEvent, OpRequest, OpService};
-use crate::model::ScanState;
+use crate::model::{DirStats, ScanState};
 use crate::workspace::TabId;
 use crossbeam_channel::{RecvTimeoutError, unbounded};
 use std::collections::{HashMap, HashSet};
@@ -64,7 +64,7 @@ pub fn serve<R: BufRead + Send + 'static, W: Write>(input: R, mut output: W, pke
             match rx.recv_timeout(tick) {
                 Ok(Frame::Msg(env)) => {
                     busy_until = Instant::now() + Duration::from_secs(2);
-                    if let Err(reason) = handle(env.req, env.id, &mut dirs, &mut ops, &mut jobs, pkexec_uid, me) {
+                    if let Err(reason) = handle(env.req, env.id, &mut dirs, &mut ops, &mut jobs, pkexec_uid, me, &mut out) {
                         out.push(Response::Refused { request: env.id, reason });
                     }
                 }
@@ -135,6 +135,7 @@ fn handle(
     jobs: &mut HashMap<JobId, RemoteJob>,
     pkexec_uid: Option<u32>,
     me: u32,
+    out: &mut Vec<Response>,
 ) -> Result<(), String> {
     let local_of = |jobs: &HashMap<JobId, RemoteJob>, job: u64| jobs.iter().find(|(_, j)| j.id == job).map(|(l, _)| *l);
     match req {
@@ -153,9 +154,13 @@ fn handle(
             let set: HashSet<PathBuf> = list.into_iter().filter(|p| valid_path(p)).collect();
             dirs.set_watched(&set);
         }
+        // every stats request ends with a final result, or the GUI would wait for it
         Request::Stats { dir } => {
-            check(&dir)?;
-            dirs.request_stats(&dir);
+            let done = if valid_path(&dir) { dirs.stats(&dir).filter(|s| s.done) } else { Some(DirStats { done: true, errors: 1, ..Default::default() }) };
+            match done {
+                Some(stats) => out.push(Response::Dir(DirEvent::Stats { dir, stats })),
+                None => dirs.request_stats(&dir),
+            }
         }
         Request::InvalidateStats { dir } => {
             check(&dir)?;
