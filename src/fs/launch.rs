@@ -108,9 +108,14 @@ pub fn is_appimage(path: &Path) -> bool {
 
 /// Add execute permission wherever read permission is set (like `chmod +x` with a 022 umask).
 pub fn make_executable(path: &Path) -> Result<(), String> {
-    let meta = open_regular_file(path).and_then(|f| f.metadata()).map_err(|e| e.to_string())?;
-    let mode = meta.permissions().mode();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | (mode & 0o444) >> 2)).map_err(|e| e.to_string())
+    // change the file that was checked (fchmod), not whatever the path names by then
+    let f = open_regular_file(path).map_err(|e| e.to_string())?;
+    let mode = f.metadata().map_err(|e| e.to_string())?.permissions().mode();
+    let new = mode | (mode & 0o444) >> 2;
+    if new & 0o111 == 0 {
+        return Err("the file is not readable".into());
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(new)).map_err(|e| e.to_string())
 }
 
 /// Run AppImages directly; open other files with the default application. Never waits for the child.

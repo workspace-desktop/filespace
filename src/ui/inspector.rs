@@ -732,7 +732,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 Content::Media { video } => {
                     // audio pictures of the files one arrow-key press away are rendered ahead
                     let neighbors: Vec<(PathBuf, u64)> = if state.pinned.is_some() || *video { Vec::new() } else {
-                        tab.nav_neighbors.paths.iter().filter_map(|p| tab.entry(p))
+                        tab.nav_neighbors.entries.iter()
                             .filter(|e| e.kind == EntryKind::File && is_audio_path(&e.path))
                             .map(|e| (e.path.clone(), time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17))).collect()
                     };
@@ -1191,7 +1191,7 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                 let response = ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
                 if response.clicked() { response.surrender_focus(); sh.run(command); }
             }
-            if mode != AudioView::None && dur > 0.0 && dur <= 1800.0 {
+            if mode != AudioView::None && dur > 0.0 && dur <= crate::ui::audio_visual::MAX_SECONDS {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(12.0);
                     let zoomed = playback.zoom.zoomed();
@@ -1213,8 +1213,8 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
         let area = ui.available_rect_before_wrap().shrink2(vec2(16.,28.));
         if mode == AudioView::None {
             message(ui, t, area, ph::MUSIC_NOTES, "Audio");
-        } else if dur > 1800.0 {
-            message(ui, t, area, ph::WARNING_CIRCLE, "Audio visualization is limited to tracks up to 30 minutes. Playback is still available.");
+        } else if dur > crate::ui::audio_visual::MAX_SECONDS {
+            message(ui, t, area, ph::WARNING_CIRCLE, crate::ui::audio_visual::TOO_LONG);
         } else {
             match visual.flatten() {
                 Some(Ok(texture)) => {

@@ -394,7 +394,7 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
 /// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
 /// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
 /// (with .trashinfo, restorable) instead of moving into Trash/files.
-fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, op: crate::ui::views::DropOp) {
+pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, op: crate::ui::views::DropOp) {
     if dest == trash_dir() {
         let paths: Vec<PathBuf> = drag.paths.iter().filter(|p| !p.starts_with(dest)).cloned().collect();
         if paths.is_empty() {

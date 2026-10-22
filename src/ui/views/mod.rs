@@ -579,13 +579,12 @@ fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -
         return;
     }
     tab.nav_neighbors.key = key;
-    tab.nav_neighbors.paths.clear();
+    tab.nav_neighbors.entries.clear();
     let Some(pos) = tab.cursor.as_deref().and_then(|c| items.iter().position(|e| e.path == c)) else { return };
     for nav in [Nav::Up, Nav::Down, Nav::Left, Nav::Right] {
         if let Some(i) = step(pos, nav).filter(|&i| i != pos) {
-            let p = &items[i].path;
-            if !tab.nav_neighbors.paths.contains(p) {
-                tab.nav_neighbors.paths.push(p.clone());
+            if !tab.nav_neighbors.entries.iter().any(|e| e.path == items[i].path) {
+                tab.nav_neighbors.entries.push(items[i].clone());
             }
         }
     }

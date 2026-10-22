@@ -366,7 +366,8 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                             p.rect(r, 8.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
                             if ui.input(|i| i.pointer.any_released()) {
                                 egui::DragAndDrop::clear_payload(ui.ctx());
-                                actions.push(DropOp::from_modifiers(&mods).action(d.paths.clone(), t.location.clone()));
+                                // same handling as the sidebar (a Trash tab trashes restorably)
+                                crate::ui::sidebar::drop_files_into(sh, d, &t.location, DropOp::from_modifiers(&mods));
                             }
                         }
                     }

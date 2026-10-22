@@ -28,11 +28,14 @@ impl AudioView {
     }
 }
 const W: usize = 1200;
+/// Longest track that gets a picture.
+pub const MAX_SECONDS: f64 = 1800.;
+pub const TOO_LONG: &str = "Audio visualization is limited to tracks up to 30 minutes. Playback is still available.";
 const H: usize = 320;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;
 /// Single picture without caching (the GPUI frontend).
 #[derive(Default)]
-#[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
+#[allow(dead_code)]
 pub struct AudioVisual {
     key: Option<(PathBuf, AudioView)>,
     cancel: Arc<AtomicBool>,
@@ -43,7 +46,7 @@ impl Drop for AudioVisual {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
-#[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
+#[allow(dead_code)]
 impl AudioVisual {
     pub fn sync(&mut self, path: &Path, mode: AudioView, duration: f64, ctx: &egui::Context) {
         if mode != AudioView::None && duration <= 0. {
@@ -60,8 +63,8 @@ impl AudioVisual {
         if mode == AudioView::None {
             return;
         }
-        if duration > 1800. {
-            *self.result.lock().unwrap() = Some(Err("Audio visualization is limited to tracks up to 30 minutes. Playback is still available.".into()));
+        if duration > MAX_SECONDS {
+            *self.result.lock().unwrap() = Some(Err(TOO_LONG.into()));
             return;
         }
         let (cancel, out, ctx) = (self.cancel.clone(), self.result.clone(), ctx.clone());
@@ -110,6 +113,9 @@ impl Slot {
     fn done(&self) -> bool {
         self.result.lock().map(|r| r.is_some()).unwrap_or(true)
     }
+    fn ok(&self) -> bool {
+        self.result.lock().is_ok_and(|r| matches!(*r, Some(Ok(_))))
+    }
     fn start(&mut self, delay: Duration, ctx: &egui::Context) {
         self.started = true;
         let (key, cancel, out, ctx) = (self.key.clone(), self.cancel.clone(), self.result.clone(), ctx.clone());
@@ -147,8 +153,9 @@ impl AudioCache {
         self.clock += 1;
         let clock = self.clock;
         let wanted = |k: &VisualKey| k == current || neighbors.contains(k);
-        // unfinished or never-shown pictures that are no longer adjacent are dropped (cancelled)
-        self.slots.retain(|s| wanted(&s.key) || (s.visited && s.done()));
+        // unfinished, failed or never-shown pictures that are no longer adjacent are dropped
+        // (cancelled; failures are retried on the next visit)
+        self.slots.retain(|s| wanted(&s.key) || (s.visited && s.ok()));
         for k in std::iter::once(current).chain(neighbors) {
             if !self.slots.iter().any(|s| &s.key == k) {
                 let slot = Slot { key: k.clone(), cancel: Default::default(), result: Default::default(), started: false, visited: false, used: clock };
@@ -298,6 +305,10 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
     let tool = crate::fs::launch::find_in_path("ffmpeg")
         .ok_or("Install ffmpeg to enable audio visualizations")?;
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
+    // never decode more than MAX_SECONDS only to discard the picture of a longer track
+    if window.is_none() && probe_duration(path, cancel).is_some_and(|d| d > MAX_SECONDS) {
+        return Err(TOO_LONG.into());
+    }
     // short windows keep more samples per pixel
     let rate = if window.is_some() { 44100 } else { 22050 };
     let filter = match mode {
@@ -398,6 +409,37 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
     let _ = child.wait();
     result
 }
+/// Track length from the container header via `ffprobe` (`None` if unavailable or slow).
+fn probe_duration(path: &Path, cancel: &AtomicBool) -> Option<f64> {
+    let tool = crate::fs::launch::find_in_path("ffprobe")?;
+    let input = crate::fs::launch::open_regular_file(path).ok()?;
+    let mut child = Command::new(tool)
+        .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries", "format=duration", "-of", "csv=p=0", "-i", "/proc/self/fd/0"])
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if !cancel.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(5) => std::thread::sleep(Duration::from_millis(5)),
+            _ => break None,
+        }
+    };
+    if !status.is_some_and(|s| s.success()) {
+        // SAFETY: signals only the helper's own process group (set by `process_group(0)`).
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+        let _ = child.wait();
+        return None;
+    }
+    let mut out = String::new();
+    child.stdout.take()?.take(256).read_to_string(&mut out).ok()?;
+    out.trim().parse::<f64>().ok().filter(|d| d.is_finite())
+}
+
 pub fn fraction(position: f64, duration: f64) -> f32 {
     if position.is_finite() && duration.is_finite() && duration > 0. {
         (position / duration).clamp(0., 1.) as f32
@@ -436,8 +478,18 @@ mod tests {
     }
     #[test]
     fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cockpit-audio-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone = dir.join("tone.wav");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-y"]).arg(&tone).status().unwrap().success());
+        for n in (0..10).chain(20..23).chain([30]) {
+            std::fs::copy(&tone, dir.join(format!("{n}.wav"))).unwrap();
+        }
         let ctx = egui::Context::default();
-        let key = |n: usize| VisualKey { path: PathBuf::from(format!("/nonexistent/{n}.wav")), version: 0, mode: AudioView::Waveform };
+        let key = |n: usize| VisualKey { path: dir.join(format!("{n}.wav")), version: 0, mode: AudioView::Waveform };
         let mut cache = AudioCache::default();
         let wait = |cache: &mut AudioCache, k: &VisualKey, n: &[VisualKey]| {
             let start = Instant::now();
@@ -457,6 +509,28 @@ mod tests {
         assert!(!cache.slots.iter().any(|s| s.key == key(21) || s.key == key(22)));
         assert!(cache.slots.iter().any(|s| s.key == key(20)));
         assert_eq!(cache.len(), VISITED);
+        // failed pictures are not kept once the file is left
+        let missing = VisualKey { path: dir.join("missing.wav"), version: 0, mode: AudioView::Waveform };
+        wait(&mut cache, &missing, &[]);
+        wait(&mut cache, &key(31), &[]);
+        assert!(!cache.slots.iter().any(|s| s.key == missing));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn long_tracks_are_not_decoded() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none() || crate::fs::launch::find_in_path("ffprobe").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("cockpit-audio-long-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("long.opus");
+        // 31 minutes of near-silence encodes quickly and small
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1860", "-c:a", "libopus", "-b:a", "6k", "-y"]).arg(&path).status().unwrap().success());
+        assert!(probe_duration(&path, &AtomicBool::new(false)).is_some_and(|d| d > MAX_SECONDS));
+        let start = Instant::now();
+        assert_eq!(render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap_err(), TOO_LONG);
+        assert!(start.elapsed() < Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     fn cancelled_analysis_never_starts_helper() {

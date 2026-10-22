@@ -123,7 +123,7 @@ pub struct Tab {
 #[derive(Debug, Default)]
 pub struct NavNeighbors {
     pub(crate) key: u64,
-    pub paths: Vec<PathBuf>,
+    pub entries: Vec<crate::model::Entry>,
 }
 
 impl Tab {

@@ -38,6 +38,9 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
 
 const URI_LIST: &str = "text/uri-list";
+/// Marks drags that Cockpit itself started; when one comes back over the window it turns
+/// into the internal drag again (folder, tab and sidebar targets, Move by default).
+const OWN_MIME: &str = "application/x-cockpit-drag";
 const BTN_LEFT: u32 = 0x110;
 /// Upper bound for an incoming uri list; larger offers are truncated.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
@@ -70,6 +73,10 @@ struct Inner {
     hovering: bool,
     /// Modifiers to restore after a drop that faked Shift.
     restore_modifiers: Option<egui::Modifiers>,
+    /// The files of our own outgoing drag while the compositor carries it.
+    own_drag: Option<FileDrag>,
+    /// Our own drag is over the window (restored as the internal egui drag).
+    own_hover: bool,
     incoming: Vec<Incoming>,
 }
 
@@ -78,14 +85,20 @@ enum Incoming {
     Motion(f64, f64),
     Leave,
     Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool },
+    /// Our own drag entered, left or was dropped onto the window.
+    OwnEnter(f64, f64),
+    OwnLeave,
+    OwnDrop(f64, f64),
 }
 
 impl Shared {
     fn push(&self, e: Incoming) {
         if let Ok(mut i) = self.inner.lock() {
             match e {
-                Incoming::Motion(..) => i.hovering = true,
+                Incoming::Motion(..) => i.hovering = !i.own_hover,
                 Incoming::Leave | Incoming::Drop { .. } => i.hovering = false,
+                Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
+                Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
             i.incoming.push(e);
         }
@@ -139,6 +152,7 @@ impl NativeDnd {
                 };
                 let _ = tx.send(Ok(handles));
                 run(&c, &mut queue, &mut state, &st);
+                state.release(&c);
             })
             .map_err(|e| e.to_string())?;
         match rx.recv_timeout(Duration::from_millis(500)) {
@@ -148,7 +162,8 @@ impl NativeDnd {
                 Err(e)
             }
             Err(_) => {
-                // the thread may still be in a roundtrip; let it notice the flag on its own
+                // the thread may still be in a roundtrip; it notices the flag, releases its
+                // objects and exits on its own (joining here could block the UI)
                 stop.store(true, Ordering::Release);
                 Err("compositor did not answer".into())
             }
@@ -169,6 +184,7 @@ impl NativeDnd {
         for mime in Payload::MIMES {
             source.offer(mime.into());
         }
+        source.offer(OWN_MIME.into());
         source.set_actions(DndAction::Copy | DndAction::Move);
         device.start_drag(Some(&source), &self.surface, None, serial);
         let _ = self.conn.flush();
@@ -176,6 +192,7 @@ impl NativeDnd {
         if let Ok(mut i) = self.shared.inner.lock() {
             i.release_pending = true;
             i.press = None;
+            i.own_drag = Some((*drag).clone());
         }
         ctx.request_repaint();
     }
@@ -211,6 +228,22 @@ impl NativeDnd {
                     }
                     raw.hovered_files.clear();
                     raw.dropped_files.extend(paths.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
+                }
+                Incoming::OwnEnter(x, y) => {
+                    if let Some(d) = inner.own_drag.clone() {
+                        egui::DragAndDrop::set_payload(ctx, d);
+                    }
+                    raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
+                }
+                Incoming::OwnLeave => {
+                    egui::DragAndDrop::clear_payload(ctx);
+                    raw.events.push(egui::Event::PointerGone);
+                }
+                Incoming::OwnDrop(x, y) => {
+                    // the restored payload is dropped by the usual targets on this release
+                    let pos = to_pos(x, y);
+                    raw.events.push(egui::Event::PointerMoved(pos));
+                    raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
                 }
             }
         }
@@ -268,23 +301,78 @@ impl Payload {
             URI_LIST => Some(&self.uri_list[..]),
             "x-special/gnome-copied-files" => Some(&self.gnome[..]),
             "text/plain;charset=utf-8" | "text/plain" => Some(&self.plain[..]),
+            OWN_MIME => Some(&[]),
             _ => None,
         }
     }
 }
 
-/// Write `data` to a pipe the receiver gave us, tolerating a non-blocking fd; gives up
-/// after 10 s so a stalled receiver can't keep the thread forever.
+/// Switch `fd` to non-blocking mode so pipe I/O can be bounded by a deadline.
+fn set_nonblocking(fd: &impl AsRawFd) -> bool {
+    // SAFETY: plain fcntl calls on a descriptor we own for the duration of the call.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    }
+}
+
+/// Wait until `fd` is ready for `events` or `deadline` passes.
+fn wait_fd(fd: &impl AsRawFd, events: libc::c_short, deadline: Instant) -> bool {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return false;
+    }
+    let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }];
+    // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis().clamp(1, 1000) as libc::c_int) };
+    n >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+}
+
+/// Write `data` to a pipe the receiver gave us; gives up after 10 s so a stalled receiver
+/// can't keep the thread forever.
 fn write_pipe(fd: OwnedFd, data: &[u8]) {
     let mut f = std::fs::File::from(fd);
+    if !set_nonblocking(&f) {
+        return;
+    }
     let (mut rest, deadline) = (data, Instant::now() + Duration::from_secs(10));
-    while !rest.is_empty() && Instant::now() < deadline {
+    while !rest.is_empty() {
         match f.write(rest) {
             Ok(0) => break,
             Ok(n) => rest = &rest[n..],
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !wait_fd(&f, libc::POLLOUT, deadline) {
+                    break;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
+        }
+    }
+}
+
+/// Read a pipe until EOF, `limit` bytes or 10 s; `None` on errors or timeout.
+fn read_pipe(r: &mut std::io::PipeReader, limit: u64) -> Option<Vec<u8>> {
+    if !set_nonblocking(r) {
+        return None;
+    }
+    let (mut buf, mut chunk, deadline) = (Vec::new(), [0u8; 16384], Instant::now() + Duration::from_secs(10));
+    loop {
+        match r.read(&mut chunk) {
+            Ok(0) => return Some(buf),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n.min((limit as usize).saturating_sub(buf.len()))]);
+                if buf.len() as u64 >= limit {
+                    return Some(buf);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if !wait_fd(r, libc::POLLIN, deadline) {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
         }
     }
 }
@@ -306,6 +394,35 @@ struct State {
     pos: (f64, f64),
     /// The current offer was dropped; the following `leave` must not destroy it.
     dropped: bool,
+    /// The current offer is our own drag coming back.
+    own: bool,
+}
+
+impl State {
+    /// Release the input devices and data devices so no further events queue up for them
+    /// once nobody dispatches this queue.
+    fn release(&mut self, conn: &Connection) {
+        if let Some((offer, _)) = self.offer.take() {
+            offer.destroy();
+        }
+        if let Some(p) = self.pointer.take()
+            && p.version() >= 3
+        {
+            p.release();
+        }
+        if let Some(k) = self.keyboard.take()
+            && k.version() >= 3
+        {
+            k.release();
+        }
+        for d in self.devices.drain(..) {
+            d.release();
+        }
+        if let Ok(mut i) = self.shared.inner.lock() {
+            i.device = None;
+        }
+        let _ = conn.flush();
+    }
 }
 
 #[derive(Default)]
@@ -325,7 +442,7 @@ fn setup(conn: &Connection, shared: Arc<Shared>) -> Result<(EventQueue<State>, S
     let mutter = globals.contents().with_list(|l| l.iter().any(|g| g.interface == "gtk_shell1"));
     let mut state = State {
         shared, seat, manager: manager.clone(), pointer: None, keyboard: None, devices: Vec::new(),
-        max_devices: if mutter { 2 } else { 1 }, offer: None, pos: (0.0, 0.0), dropped: false,
+        max_devices: if mutter { 2 } else { 1 }, offer: None, pos: (0.0, 0.0), dropped: false, own: false,
     };
     // delivers the seat capabilities; pointer and keyboard are created once the seat has them
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
@@ -402,13 +519,18 @@ impl Dispatch<WlKeyboard, ()> for State {
 }
 
 impl Dispatch<WlDataSource, Arc<Payload>> for State {
-    fn event(_: &mut Self, source: &WlDataSource, event: wl_data_source::Event, payload: &Arc<Payload>, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(state: &mut Self, source: &WlDataSource, event: wl_data_source::Event, payload: &Arc<Payload>, _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 let data = payload.for_mime(&mime_type).map(<[u8]>::to_vec).unwrap_or_default();
                 std::thread::spawn(move || write_pipe(fd, &data));
             }
-            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => source.destroy(),
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
+                source.destroy();
+                if let Ok(mut i) = state.shared.inner.lock() {
+                    i.own_drag = None;
+                }
+            }
             _ => {}
         }
     }
@@ -436,9 +558,20 @@ impl Dispatch<WlDataDevice, ()> for State {
                     old.destroy();
                 }
                 state.dropped = false;
+                state.own = false;
                 state.pos = (x, y);
                 if let Some(offer) = id {
-                    let files = offer.data::<OfferData>().is_some_and(|d| d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == URI_LIST)));
+                    let has = |mime: &str| offer.data::<OfferData>().is_some_and(|d| d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == mime)));
+                    let files = has(URI_LIST);
+                    let own = has(OWN_MIME) && state.shared.inner.lock().is_ok_and(|i| i.own_drag.is_some());
+                    if own {
+                        offer.accept(serial, Some(OWN_MIME.into()));
+                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                        state.offer = Some((offer, true));
+                        state.own = true;
+                        state.shared.push(Incoming::OwnEnter(x, y));
+                        return;
+                    }
                     if files {
                         offer.accept(serial, Some(URI_LIST.into()));
                         offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
@@ -463,9 +596,10 @@ impl Dispatch<WlDataDevice, ()> for State {
                     offer.destroy();
                 }
                 if accepted && !std::mem::take(&mut state.dropped) {
-                    state.shared.push(Incoming::Leave);
+                    state.shared.push(if state.own { Incoming::OwnLeave } else { Incoming::Leave });
                 }
                 state.dropped = false;
+                state.own = false;
             }
             wl_data_device::Event::Drop => {
                 let Some((offer, accepted)) = state.offer.take() else { return };
@@ -474,6 +608,17 @@ impl Dispatch<WlDataDevice, ()> for State {
                     return;
                 }
                 state.dropped = true;
+                if state.own {
+                    // the files are already ours: finish (when an action was negotiated) and let
+                    // the internal drop targets handle it
+                    if offer.data::<OfferData>().is_some_and(|d| d.action.load(Ordering::Acquire) != 0) {
+                        offer.finish();
+                    }
+                    offer.destroy();
+                    let _ = conn.flush();
+                    state.shared.push(Incoming::OwnDrop(state.pos.0, state.pos.1));
+                    return;
+                }
                 receive_drop(conn.clone(), offer, state.pos, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
@@ -494,8 +639,9 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
     let _ = conn.flush();
     drop(writer);
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let ok = (&mut reader).take(MAX_OFFER_BYTES).read_to_end(&mut buf).is_ok();
+        let read = read_pipe(&mut reader, MAX_OFFER_BYTES);
+        let ok = read.is_some();
+        let buf = read.unwrap_or_default();
         let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
         // finishing is a protocol error unless the compositor negotiated an action
         if ok && action != 0 {

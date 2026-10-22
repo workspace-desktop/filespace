@@ -2019,7 +2019,10 @@ impl eframe::App for CockpitApp {
             });
             let dest_dir = target.map(|p| p.tab().location.clone()).unwrap_or_else(|| self.current_dir());
             let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
-            if !dest_dir.is_dir() {
+            if pointer.is_some() && target.is_none() {
+                // over the sidebar or inspector: don't guess a destination
+                self.toast("Drop files onto a folder view to copy them there");
+            } else if !dest_dir.is_dir() {
                 self.toast_err(format!("Cannot drop into {}", dest_dir.display()));
             } else if alt {
                 self.submit(OpRequest::Link { sources: dropped, dest_dir });
