@@ -89,14 +89,17 @@ pub trait RemoteDirs: Send + Sync {
     fn invalidate_stats(&self, dir: &Path);
 }
 
-/// Remote listing source, the tabs it serves, and the folders whose item stats it computes.
-pub type RemoteRoute = (Arc<dyn RemoteDirs>, HashSet<TabId>, HashSet<PathBuf>);
+/// Remote listing source, the tabs it serves, the folders whose item stats it computes, and
+/// the locations of flattened remote tabs (stats of all their descendants).
+pub type RemoteRoute = (Arc<dyn RemoteDirs>, HashSet<TabId>, HashSet<PathBuf>, HashSet<PathBuf>);
 
 struct Remote {
     dirs: Arc<dyn RemoteDirs>,
     tabs: HashSet<TabId>,
     /// Locations shown in remote tabs: folder statistics of their items come from the remote.
     roots: HashSet<PathBuf>,
+    /// Locations of flattened remote tabs: all their descendants can be visible.
+    deep: HashSet<PathBuf>,
     /// Statistics requested from the remote and not finished yet.
     asked: Mutex<HashSet<PathBuf>>,
 }
@@ -108,10 +111,18 @@ pub struct DirSink {
     stats: Arc<StatsShared>,
 }
 
+impl Remote {
+    fn routes(&self, dir: &Path) -> bool {
+        self.roots.contains(dir) || dir.parent().is_some_and(|p| self.roots.contains(p)) || self.deep.iter().any(|d| dir.starts_with(d))
+    }
+}
+
 impl DirSink {
     pub fn send(&self, ev: DirEvent) {
         if let DirEvent::Stats { dir, stats } = &ev {
-            self.stats.st.lock().cache.insert(dir.clone(), *stats);
+            let mut st = self.stats.st.lock();
+            st.cache.insert(dir.clone(), *stats);
+            st.privileged.insert(dir.clone());
         }
         self.out.send(ev);
     }
@@ -140,6 +151,9 @@ enum Job {
 #[derive(Default)]
 struct StatsState {
     cache: HashMap<PathBuf, DirStats>,
+    /// Stats asked from or sent by the remote (root helper). They serve local requests too;
+    /// local results never serve remote ones.
+    privileged: HashSet<PathBuf>,
     /// LIFO: most recent requests are computed first.
     stack: Vec<PathBuf>,
     queued: HashSet<PathBuf>,
@@ -218,12 +232,25 @@ impl DirService {
     /// routing. Cheap to call every frame with unchanged sets.
     pub fn set_remote(&mut self, remote: Option<RemoteRoute>) {
         match (remote, self.remote.as_mut()) {
-            (None, _) => self.remote = None,
-            (Some((dirs, tabs, roots)), Some(r)) if Arc::ptr_eq(&dirs, &r.dirs) => {
+            (None, _) => {
+                // root access ended: its results go, local workers measure again
+                if self.remote.take().is_some() {
+                    let mut st = self.stats.st.lock();
+                    for p in std::mem::take(&mut st.privileged) {
+                        st.cache.remove(&p);
+                    }
+                }
+            }
+            (Some((dirs, tabs, roots, deep)), Some(r)) if Arc::ptr_eq(&dirs, &r.dirs) => {
+                // tabs leaving the route (closed) stop their remote scans: later cancels go local
+                for gone in r.tabs.difference(&tabs) {
+                    r.dirs.cancel(*gone);
+                }
                 r.tabs = tabs;
                 r.roots = roots;
+                r.deep = deep;
             }
-            (Some((dirs, tabs, roots)), _) => self.remote = Some(Remote { dirs, tabs, roots, asked: Mutex::default() }),
+            (Some((dirs, tabs, roots, deep)), _) => self.remote = Some(Remote { dirs, tabs, roots, deep, asked: Mutex::default() }),
         }
     }
 
@@ -293,14 +320,28 @@ impl DirService {
     /// older backlog. Cheap enough to call every frame for visible folders.
     pub fn request_stats(&self, dir: &Path) {
         let mut st = self.stats.st.lock();
-        if st.cache.get(dir).is_some_and(|s| s.done) || st.inflight.contains_key(dir) {
-            return;
-        }
-        if let Some(r) = self.remote.as_ref().filter(|r| r.roots.contains(dir) || dir.parent().is_some_and(|p| r.roots.contains(p))) {
+        if let Some(r) = self.remote.as_ref().filter(|r| r.routes(dir)) {
+            if st.privileged.contains(dir) && st.cache.get(dir).is_some_and(|s| s.done) {
+                return;
+            }
+            // a local (unprivileged) result or calculation doesn't count for a root tab
+            if st.privileged.insert(dir.to_path_buf()) {
+                st.cache.remove(dir);
+            }
+            if let Some(f) = st.inflight.remove(dir) {
+                f.store(true, Ordering::SeqCst);
+            }
+            if st.queued.remove(dir) {
+                st.stack.retain(|p| p != dir);
+            }
             drop(st);
             if r.asked.lock().insert(dir.to_path_buf()) {
                 r.dirs.request_stats(dir);
             }
+            return;
+        }
+        // (late helper replies may still arrive once root access ended: they don't block us)
+        if st.cache.get(dir).is_some_and(|s| s.done) || st.inflight.contains_key(dir) || (self.remote.is_some() && st.privileged.contains(dir)) {
             return;
         }
         if st.queued.contains(dir) {
@@ -337,6 +378,7 @@ impl DirService {
         let mut st = self.stats.st.lock();
         for p in dir.ancestors() {
             st.cache.remove(p);
+            st.privileged.remove(p);
             if let Some(f) = st.inflight.remove(p) {
                 f.store(true, Ordering::SeqCst);
             }
@@ -901,6 +943,65 @@ mod tests {
         let DirEvent::TreeChildren { dir, listing, .. } = &evs[0] else { panic!() };
         assert_eq!(dir, &t.0.join("a"));
         assert_eq!(listing.entries.len(), 3);
+    }
+
+    /// Records what is routed to it.
+    #[derive(Default)]
+    struct FakeRemote {
+        stats: Mutex<Vec<PathBuf>>,
+        cancels: Mutex<Vec<TabId>>,
+    }
+    impl RemoteDirs for FakeRemote {
+        fn load(&self, _: LoadRequest) {}
+        fn load_children(&self, _: TabId, _: u64, _: PathBuf) {}
+        fn cancel(&self, tab: TabId) {
+            self.cancels.lock().push(tab);
+        }
+        fn request_stats(&self, dir: &Path) {
+            self.stats.lock().push(dir.to_path_buf());
+        }
+        fn invalidate_stats(&self, _: &Path) {}
+    }
+
+    #[test]
+    fn root_stats_ignore_local_results_and_cover_flattened_descendants() {
+        let t = TempDir::new("rootstats");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        // a normal tab already measured the folder (as the user)
+        svc.request_stats(&t.0.join("a"));
+        wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done));
+        let fake = Arc::new(FakeRemote::default());
+        let route = |deep: &[&Path]| {
+            let tabs: HashSet<TabId> = [TabId(9)].into_iter().collect();
+            Some((fake.clone() as Arc<dyn RemoteDirs>, tabs, [t.0.clone()].into_iter().collect(), deep.iter().map(|p| p.to_path_buf()).collect()))
+        };
+        svc.set_remote(route(&[]));
+        svc.request_stats(&t.0.join("a"));
+        assert_eq!(svc.stats(&t.0.join("a")), None, "the user's result is not shown as final");
+        svc.request_stats(&t.0.join("a")); // dedup while asked
+        svc.request_stats(&t.0.join("a/b")); // not shown by an unflattened root tab: local
+        assert_eq!(*fake.stats.lock(), vec![t.0.join("a")]);
+        // the helper's answer is kept and not asked for again
+        let done = DirStats { bytes: 1, files: 1, dirs: 0, done: true, errors: 0 };
+        svc.sink().send(DirEvent::Stats { dir: t.0.join("a"), stats: done });
+        let _ = svc.poll();
+        svc.request_stats(&t.0.join("a"));
+        assert_eq!(fake.stats.lock().len(), 1);
+        assert_eq!(svc.stats(&t.0.join("a")), Some(done));
+        // flattened: every descendant is measured by the helper
+        svc.set_remote(route(&[&t.0]));
+        svc.request_stats(&t.0.join("a/b"));
+        assert_eq!(fake.stats.lock().last(), Some(&t.0.join("a/b")));
+        // a tab leaving the route has its remote scan cancelled
+        svc.set_remote(Some((fake.clone() as Arc<dyn RemoteDirs>, HashSet::new(), HashSet::new(), HashSet::new())));
+        assert_eq!(*fake.cancels.lock(), vec![TabId(9)]);
+        // root access ended: the helper's results are dropped and measured locally again
+        svc.set_remote(None);
+        assert_eq!(svc.stats(&t.0.join("a")), None);
+        svc.request_stats(&t.0.join("a"));
+        wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done));
+        assert_ne!(svc.stats(&t.0.join("a")), Some(done));
     }
 
     #[test]

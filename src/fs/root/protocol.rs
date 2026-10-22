@@ -103,10 +103,15 @@ pub fn read_frame<R: BufRead, T: DeserializeOwned>(r: &mut R, max: u64) -> io::R
     }
     if line.last() != Some(&b'\n') {
         if n as u64 > max {
-            // skip the rest of the oversized line
-            let mut sink = Vec::new();
-            r.read_until(b'\n', &mut sink)?;
-            return Ok(Frame::Bad("message too long".into()));
+            // skip the rest of the oversized line without buffering it
+            loop {
+                let buf = r.fill_buf()?;
+                let (n, end) = buf.iter().position(|&b| b == b'\n').map_or((buf.len(), buf.is_empty()), |i| (i + 1, true));
+                r.consume(n);
+                if end {
+                    return Ok(Frame::Bad("message too long".into()));
+                }
+            }
         }
         return Ok(Frame::Eof); // truncated by the other side exiting
     }
@@ -220,5 +225,11 @@ mod tests {
         let mut r = long.as_bytes();
         assert!(matches!(read_frame::<_, Envelope>(&mut r, 50).unwrap(), Frame::Bad(_)));
         assert!(matches!(read_frame::<_, Envelope>(&mut r, 50).unwrap(), Frame::Msg(Envelope { id: 3, .. })));
+        // a tail far beyond the limit is drained in buffer-sized chunks, then reading resumes
+        let mut r = io::BufReader::new(io::Read::chain(io::repeat(b'x').take(8 << 20), &b"\n{\"id\":4,\"req\":{\"Cancel\":{\"tab\":1}}}\n"[..]));
+        assert!(matches!(read_frame::<_, Envelope>(&mut r, 50).unwrap(), Frame::Bad(_)));
+        assert!(matches!(read_frame::<_, Envelope>(&mut r, 50).unwrap(), Frame::Msg(Envelope { id: 4, .. })));
+        let mut r = io::BufReader::new(io::repeat(b'x').take(1 << 20));
+        assert!(matches!(read_frame::<_, Envelope>(&mut r, 50).unwrap(), Frame::Bad(_)));
     }
 }

@@ -561,15 +561,13 @@ impl Workspace {
         Some((t, empty))
     }
 
-    /// Serializable layout for sessions.
+    /// Serializable layout for sessions and named layouts. Root tabs come back as normal tabs,
+    /// also when a layout is loaded again in the same process (`root` only survives in `closed_tabs`).
     pub fn layout(&self) -> Layout {
+        let snap = |t: &Tab| TabSnapshot { root: false, ..t.snapshot() };
         Layout {
             root: self.root.clone(),
-            panels: self
-                .panels
-                .iter()
-                .map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(|t| t.snapshot()).collect(), active: p.active })
-                .collect(),
+            panels: self.panels.iter().map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(snap).collect(), active: p.active }).collect(),
             focused: self.focused,
         }
     }
@@ -648,6 +646,16 @@ mod tests {
         ws.move_tab(a, 0, PanelId(999_999), 0);
         assert_eq!(ws.panels.len(), 1);
         assert_eq!(ws.panels[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn layouts_drop_root_but_closed_tabs_keep_it() {
+        let mut ws = ws_with(2);
+        ws.panels[0].tabs[1].root = true;
+        assert!(Workspace::from_layout(&ws.layout()).unwrap().panels[0].tabs.iter().all(|t| !t.root));
+        let a = ws.panels[0].id;
+        ws.close_tab(a, 1);
+        assert!(ws.closed_tabs.last().unwrap().root);
     }
 
     #[test]

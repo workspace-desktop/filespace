@@ -104,7 +104,7 @@ impl RootHelper {
                 }
             })
             .expect("spawn root writer");
-        let reader = Reader { jobs: jobs.clone(), ready: ready.clone(), alive: alive.clone(), events: ev_tx, ops, sink, ctx };
+        let reader = Reader { jobs: jobs.clone(), ready: ready.clone(), alive: alive.clone(), events: ev_tx, out: out.clone(), ops, sink, ctx };
         std::thread::Builder::new()
             .name("cockpit-root-in".into())
             .spawn(move || reader.run(input, child))
@@ -197,6 +197,7 @@ struct Reader {
     ready: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     events: Sender<RootEvent>,
+    out: Sender<Ctl>,
     ops: RemoteJobs,
     sink: DirSink,
     ctx: egui::Context,
@@ -221,6 +222,8 @@ impl Reader {
             }
         }
         drop(input);
+        // close its stdin too: a helper we stopped listening to (bad message) may still be waiting
+        let _ = self.out.send(Ctl::Close);
         let code = child.and_then(|mut c| c.wait().ok()).and_then(|s| s.code());
         self.alive.store(false, Ordering::Release);
         let was_ready = self.ready.load(Ordering::Acquire);
@@ -304,7 +307,7 @@ mod tests {
         std::thread::spawn(move || super::super::helper::serve(BufReader::new(req_r), resp_w, None));
         let root = Arc::new(RootHelper::connect(BufReader::new(resp_r), req_w, None, ops.remote(), dirs.sink(), ctx));
         let tabs = [TabId(77)].into_iter().collect();
-        dirs.set_remote(Some((root.clone() as Arc<dyn RemoteDirs>, tabs, Default::default())));
+        dirs.set_remote(Some((root.clone() as Arc<dyn RemoteDirs>, tabs, Default::default(), Default::default())));
         Rig { dirs, ops, root }
     }
 
@@ -454,6 +457,20 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_sending_garbage_is_stopped() {
+        let ctx = egui::Context::default();
+        let dirs = DirService::new(ctx.clone());
+        let ops = OpService::new(ctx.clone());
+        // stays alive until its stdin closes, like a helper of another version would
+        let mut child = Command::new("sh").args(["-c", "echo garbage; cat >/dev/null"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+        let root = RootHelper::connect(BufReader::new(stdout), stdin, Some(child), ops.remote(), dirs.sink(), ctx);
+        let ev = until("failed", || root.poll().into_iter().find(|e| matches!(e, RootEvent::Failed(_))));
+        assert!(matches!(ev, RootEvent::Failed(m) if m.contains("invalid message")));
+        assert!(!root.alive());
+    }
+
+    #[test]
     fn pkexec_exit_codes() {
         assert_eq!(failure_message(Some(126)), "Authentication was canceled");
         assert!(failure_message(Some(127)).starts_with("Not authorized"));
@@ -477,7 +494,7 @@ mod tests {
         let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         let root = Arc::new(RootHelper::connect(BufReader::new(stdout), stdin, Some(child), ops.remote(), dirs.sink(), ctx));
-        dirs.set_remote(Some((root.clone() as Arc<dyn RemoteDirs>, [TabId(77)].into_iter().collect(), Default::default())));
+        dirs.set_remote(Some((root.clone() as Arc<dyn RemoteDirs>, [TabId(77)].into_iter().collect(), Default::default(), Default::default())));
         let mut rig = Rig { dirs, ops, root };
         until("ready", || rig.root.poll().contains(&RootEvent::Ready).then_some(()));
         assert_eq!(list(&mut rig, 1, &t.0), vec!["x"]);

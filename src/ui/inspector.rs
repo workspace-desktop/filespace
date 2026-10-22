@@ -1629,7 +1629,7 @@ fn format_time(t: Option<SystemTime>, fmt: &str) -> String {
 fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, insp: Option<&Inspection>, root: bool) {
     let t = sh.theme;
     let mut rows: Vec<(&'static str, String)> = vec![("Path", path.display().to_string())];
-    if let Some(repo) = super::source_control::get(ui.ctx(), sh.cfg, path).filter(|_| !root) {
+    if let Some(repo) = (!root).then(|| super::source_control::get(ui.ctx(), sh.cfg, path)).flatten() {
         rows.push(("Source control", repo.system.clone()));
         rows.push(("Repository", repo.root.display().to_string()));
         rows.push(("Branch / revision", repo.branch.clone()));

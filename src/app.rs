@@ -661,14 +661,17 @@ impl CockpitApp {
             return;
         }
         let mut tabs = HashSet::new();
-        let mut roots: HashSet<PathBuf> = HashSet::new();
+        let (mut roots, mut deep): (HashSet<PathBuf>, HashSet<PathBuf>) = Default::default();
         for t in self.ws.all_tabs().filter(|t| t.root) {
             tabs.insert(t.id);
             roots.insert(t.location.clone());
             roots.extend(t.tree_expanded.iter().cloned());
+            if t.query.flatten {
+                deep.insert(t.location.clone());
+            }
         }
         r.watch(roots.iter().cloned().collect());
-        self.dirs.set_remote(Some((r as Arc<dyn crate::fs::dirload::RemoteDirs>, tabs, roots)));
+        self.dirs.set_remote(Some((r as Arc<dyn crate::fs::dirload::RemoteDirs>, tabs, roots, deep)));
     }
 
     /// Open a file of a root tab: as the user when the user can read it (apps never run as
