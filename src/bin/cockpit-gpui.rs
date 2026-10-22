@@ -22,6 +22,8 @@ mod native_dnd;
 mod query;
 #[path = "../ui/mod.rs"]
 mod ui;
+#[path = "../wire.rs"]
+mod wire;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {

@@ -44,29 +44,113 @@ use crate::fs::templates;
 
 pub type JobId = u64;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum OpRequest {
-    Copy { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Move { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Copy {
+        #[serde(with = "crate::wire::paths")]
+        sources: Vec<PathBuf>,
+        #[serde(with = "crate::wire::path")]
+        dest_dir: PathBuf,
+    },
+    Move {
+        #[serde(with = "crate::wire::paths")]
+        sources: Vec<PathBuf>,
+        #[serde(with = "crate::wire::path")]
+        dest_dir: PathBuf,
+    },
     /// Create symlinks in `dest_dir` pointing at the sources.
-    Link { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Link {
+        #[serde(with = "crate::wire::paths")]
+        sources: Vec<PathBuf>,
+        #[serde(with = "crate::wire::path")]
+        dest_dir: PathBuf,
+    },
     /// Copy each source next to itself as "name (copy).ext".
-    Duplicate { sources: Vec<PathBuf> },
-    Trash { paths: Vec<PathBuf> },
-    Delete { paths: Vec<PathBuf> },
+    Duplicate {
+        #[serde(with = "crate::wire::paths")]
+        sources: Vec<PathBuf>,
+    },
+    Trash {
+        #[serde(with = "crate::wire::paths")]
+        paths: Vec<PathBuf>,
+    },
+    Delete {
+        #[serde(with = "crate::wire::paths")]
+        paths: Vec<PathBuf>,
+    },
     /// (old path, new file name in the same folder). Handles swaps/cycles via temp staging
     /// and case-only renames.
-    Rename { items: Vec<(PathBuf, String)> },
-    CreateDir { path: PathBuf },
-    CreateFile { path: PathBuf },
-    FromTemplate { template: PathBuf, dest_dir: PathBuf },
+    Rename {
+        #[serde(with = "crate::wire::path_strs")]
+        items: Vec<(PathBuf, String)>,
+    },
+    CreateDir {
+        #[serde(with = "crate::wire::path")]
+        path: PathBuf,
+    },
+    CreateFile {
+        #[serde(with = "crate::wire::path")]
+        path: PathBuf,
+    },
+    FromTemplate {
+        #[serde(with = "crate::wire::path")]
+        template: PathBuf,
+        #[serde(with = "crate::wire::path")]
+        dest_dir: PathBuf,
+    },
     /// Extract each archive into `dest_dir` (smart extraction, see `archive::extract`).
-    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    Extract {
+        #[serde(with = "crate::wire::paths")]
+        archives: Vec<PathBuf>,
+        #[serde(with = "crate::wire::path")]
+        dest_dir: PathBuf,
+    },
     /// Create the archive `dest` (made unique if taken) from `sources`, which share a folder.
-    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: ArchiveFormat },
+    Compress {
+        #[serde(with = "crate::wire::paths")]
+        sources: Vec<PathBuf>,
+        #[serde(with = "crate::wire::path")]
+        dest: PathBuf,
+        format: ArchiveFormat,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl OpRequest {
+    /// Every path the request names (sources, destinations, items), for validation.
+    pub fn paths(&self) -> Vec<&Path> {
+        let mut v: Vec<&Path> = Vec::new();
+        match self {
+            OpRequest::Copy { sources, dest_dir } | OpRequest::Move { sources, dest_dir } | OpRequest::Link { sources, dest_dir } => {
+                v.extend(sources.iter().map(PathBuf::as_path));
+                v.push(dest_dir);
+            }
+            OpRequest::Duplicate { sources } => v.extend(sources.iter().map(PathBuf::as_path)),
+            OpRequest::Trash { paths } | OpRequest::Delete { paths } => v.extend(paths.iter().map(PathBuf::as_path)),
+            OpRequest::Rename { items } => v.extend(items.iter().map(|(p, _)| p.as_path())),
+            OpRequest::CreateDir { path } | OpRequest::CreateFile { path } => v.push(path),
+            OpRequest::FromTemplate { template, dest_dir } => {
+                v.push(template);
+                v.push(dest_dir);
+            }
+            OpRequest::Extract { archives, dest_dir } => {
+                v.extend(archives.iter().map(PathBuf::as_path));
+                v.push(dest_dir);
+            }
+            OpRequest::Compress { sources, dest, .. } => {
+                v.extend(sources.iter().map(PathBuf::as_path));
+                v.push(dest);
+            }
+        }
+        v
+    }
+
+    /// Human title of the job this request becomes ("Copying 3 items to Documents").
+    pub fn title(&self) -> String {
+        title_for(&Task::Req(self.clone()), false)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum JobState {
     Preparing,
     Running,
@@ -85,15 +169,17 @@ impl JobState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Conflict {
+    #[serde(with = "crate::wire::path")]
     pub source: PathBuf,
+    #[serde(with = "crate::wire::path")]
     pub dest: PathBuf,
     pub source_is_dir: bool,
     pub dest_is_dir: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConflictChoice {
     Overwrite,
     Skip,
@@ -104,7 +190,7 @@ pub enum ConflictChoice {
     Cancel,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct JobStatus {
     pub id: JobId,
     /// Human title, e.g. "Copying 12 items to Documents".
@@ -117,7 +203,9 @@ pub struct JobStatus {
     /// Item currently being processed.
     pub current: String,
     /// Per-item failures and warnings (path, message).
+    #[serde(with = "crate::wire::path_strs")]
     pub errors: Vec<(PathBuf, String)>,
+    #[serde(with = "crate::wire::paths")]
     pub skipped: Vec<PathBuf>,
 }
 
@@ -168,6 +256,8 @@ const AUTO_EXPIRE: Duration = Duration::from_secs(6);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const COPY_BUF: usize = 1 << 20;
 const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
+/// Trash disabled (root helper): replacing deletes the old item, as the conflict prompt said.
+const NO_TRASH: &str = "no trash";
 
 /// Internal work items (requests plus undo-only tasks).
 #[derive(Clone, Debug)]
@@ -210,6 +300,9 @@ struct Job {
     task: Task,
     /// Produce an undo record (false for undo jobs themselves).
     record_undo: bool,
+    /// Hand everything the job places over to this (uid, gid) when it ends (root helper
+    /// writing into a folder of the user; see `fs::root`).
+    owner: Option<(u32, u32)>,
     selected: Selection,
     cancel: Arc<AtomicBool>,
     decisions: Receiver<(ConflictChoice, bool)>,
@@ -237,21 +330,64 @@ pub struct OpService {
     shared: Arc<Shared>,
     tx: Option<Sender<Job>>,
     events: Receiver<OpEvent>,
+    events_tx: Sender<OpEvent>,
+    ctx: egui::Context,
     next_id: JobId,
+}
+
+/// Mirror of jobs that run in another process (the root helper): they appear in
+/// [`OpService::jobs`] like local ones, and cancel/resolve reach the decision channel
+/// returned by [`OpService::begin_remote`].
+#[derive(Clone)]
+pub struct RemoteJobs {
+    shared: Arc<Shared>,
+    events: Sender<OpEvent>,
+    ctx: egui::Context,
+}
+
+impl RemoteJobs {
+    /// Replace the mirrored status (the local id and title are kept).
+    pub fn update(&self, id: JobId, status: JobStatus) {
+        if let Some(s) = self.shared.lock().iter_mut().find(|s| s.status.id == id && s.finished_at.is_none()) {
+            s.status = JobStatus { id, title: std::mem::take(&mut s.status.title), ..status };
+        }
+        crate::ui::wake::request(&self.ctx);
+    }
+
+    /// The job ended; report it like a local job (remote jobs have no undo).
+    pub fn finish(&self, id: JobId, state: JobState, touched_dirs: Vec<PathBuf>, created: Vec<PathBuf>) {
+        {
+            let mut jobs = self.shared.lock();
+            let Some(s) = jobs.iter_mut().find(|s| s.status.id == id && s.finished_at.is_none()) else { return };
+            s.status.state = state.clone();
+            s.status.current.clear();
+            s.finished_at = Some(Instant::now());
+        }
+        let _ = self.events.send(OpEvent::Finished { id, state, touched_dirs, created, undo: None });
+        crate::ui::wake::request(&self.ctx);
+    }
 }
 
 impl OpService {
     pub fn new(ctx: egui::Context) -> OpService {
+        Self::with_trash(ctx, true)
+    }
+
+    /// `trash: false` never touches a trash: overwritten destinations are deleted instead of
+    /// trashed, and Trash requests fail (the root helper: root has no sensible user trash).
+    pub fn with_trash(ctx: egui::Context, trash: bool) -> OpService {
         let shared = Arc::new(Shared::default());
         let (tx, rx) = unbounded::<Job>();
         let (etx, erx) = unbounded::<OpEvent>();
         let sh = shared.clone();
+        let (events_tx, wctx) = (etx.clone(), ctx.clone());
         std::thread::Builder::new()
             .name("cockpit-ops".into())
             .spawn(move || {
+                let ctx = wctx;
                 for job in rx {
                     let id = job.id;
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx)));
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx, trash)));
                     if r.is_err() {
                         // keep the queue alive; report the job as failed
                         let state = JobState::Failed("Internal error during the operation".into());
@@ -265,10 +401,40 @@ impl OpService {
                 }
             })
             .expect("spawn ops worker");
-        OpService { shared, tx: Some(tx), events: erx, next_id: 1 }
+        OpService { shared, tx: Some(tx), events: erx, events_tx, ctx, next_id: 1 }
+    }
+
+    pub fn remote(&self) -> RemoteJobs {
+        RemoteJobs { shared: self.shared.clone(), events: self.events_tx.clone(), ctx: self.ctx.clone() }
+    }
+
+    /// Add a job that runs elsewhere (see [`RemoteJobs`]). The receiver yields the user's
+    /// conflict decisions and `(Cancel, false)` when the job is canceled.
+    pub fn begin_remote(&mut self, title: String) -> (JobId, Receiver<(ConflictChoice, bool)>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (dtx, drx) = unbounded();
+        let status = JobStatus {
+            id,
+            title,
+            state: JobState::Preparing,
+            total_bytes: 0,
+            done_bytes: 0,
+            total_items: 0,
+            done_items: 0,
+            current: String::new(),
+            errors: Vec::new(),
+            skipped: Vec::new(),
+        };
+        self.shared.lock().push(Slot { status, cancel: Arc::default(), decide: dtx, finished_at: None });
+        (id, drx)
     }
 
     fn enqueue(&mut self, task: Task, record_undo: bool, title: String) -> JobId {
+        self.enqueue_owned(task, record_undo, title, None)
+    }
+
+    fn enqueue_owned(&mut self, task: Task, record_undo: bool, title: String, owner: Option<(u32, u32)>) -> JobId {
         let id = self.next_id;
         self.next_id += 1;
         // identities are captured now, while the user's view of the items is current
@@ -289,7 +455,7 @@ impl OpService {
         };
         self.shared.lock().push(Slot { status, cancel: cancel.clone(), decide: dtx, finished_at: None });
         if let Some(tx) = &self.tx {
-            let _ = tx.send(Job { id, task, record_undo, selected, cancel, decisions: drx });
+            let _ = tx.send(Job { id, task, record_undo, owner, selected, cancel, decisions: drx });
         }
         id
     }
@@ -301,6 +467,13 @@ impl OpService {
         let task = Task::Req(req);
         let title = title_for(&task, false);
         self.enqueue(task, true, title)
+    }
+
+    /// Like `submit`, without undo, handing what the job places to `owner` (uid, gid).
+    pub fn submit_owned(&mut self, req: OpRequest, owner: Option<(u32, u32)>) -> JobId {
+        let task = Task::Req(req);
+        let title = title_for(&task, false);
+        self.enqueue_owned(task, false, title, owner)
     }
 
     /// Queue the reversal of a finished operation.
@@ -572,10 +745,15 @@ struct Runner<'a> {
     /// fsync every copied file (copies that are the first half of a cross-device move).
     durable: bool,
     buf: Vec<u8>,
+    /// Use the trash (false in the root helper).
+    trash: bool,
+    owner: Option<(u32, u32)>,
+    /// Items this job placed (whole trees), handed to `owner` at the end.
+    fresh: Vec<PathBuf>,
 }
 
 impl<'a> Runner<'a> {
-    fn new(job: &Job, shared: &'a Shared, ctx: &'a egui::Context, st: JobStatus) -> Runner<'a> {
+    fn new(job: &Job, shared: &'a Shared, ctx: &'a egui::Context, st: JobStatus, trash: bool) -> Runner<'a> {
         Runner {
             shared,
             ctx,
@@ -597,13 +775,23 @@ impl<'a> Runner<'a> {
             counted: Vec::new(),
             durable: false,
             buf: Vec::new(),
+            trash,
+            owner: job.owner,
+            fresh: Vec::new(),
         }
     }
 
-    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>) {
+    fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>, trash: bool) {
         let Some(st) = shared.lock().iter().find(|s| s.status.id == job.id).map(|s| s.status.clone()) else { return };
-        let mut r = Runner::new(&job, shared, ctx, st);
+        let mut r = Runner::new(&job, shared, ctx, st, trash);
         let fatal = if r.canceled() { None } else { r.execute(&job.task) };
+        if let Some((uid, gid)) = r.owner {
+            for p in std::mem::take(&mut r.fresh) {
+                if let Err(e) = chown_tree(&p, uid, gid) {
+                    r.err(&p, format!("Could not hand the item over to you: {}", io_msg(&e)));
+                }
+            }
+        }
         let state = r.final_state(fatal);
         let undo = if job.record_undo { r.undo_record(&job.task) } else { None };
         r.st.state = state.clone();
@@ -800,6 +988,7 @@ impl<'a> Runner<'a> {
                 self.touch(Some(&dest_dir));
                 match templates::instantiate(&template, &dest_dir) {
                     Ok(p) => {
+                        self.placed(&p);
                         self.progressed = true;
                         self.created.push(p.clone());
                         self.undo_created.push(p);
@@ -966,9 +1155,17 @@ impl<'a> Runner<'a> {
         None
     }
 
+    /// `p` (a whole tree) was placed by this job: it is handed to `owner` at the end.
+    fn placed(&mut self, p: &Path) {
+        if self.owner.is_some() {
+            self.fresh.push(p.to_path_buf());
+        }
+    }
+
     /// Record a plain copy to a fresh path. Only a destination this job created counts.
     fn note_copied(&mut self, dst: &Path, out: &CopyOut) {
         if out.created_root {
+            self.placed(dst);
             self.progressed = true;
             self.created.push(dst.to_path_buf());
             self.undo_created.push(dst.to_path_buf());
@@ -1042,6 +1239,7 @@ impl<'a> Runner<'a> {
         if !mv {
             let out = self.copy_tree(src, dst, false);
             if out.created_root {
+                self.placed(dst);
                 self.progressed = true;
                 self.undo_created.push(dst.to_path_buf());
                 return Placed { complete: out.complete, at: Some(dst.to_path_buf()) };
@@ -1050,6 +1248,7 @@ impl<'a> Runner<'a> {
         }
         match rename_noreplace(src, dst) {
             Ok(()) => {
+                self.placed(dst);
                 self.progressed = true;
                 self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
                 return Placed { complete: true, at: Some(dst.to_path_buf()) };
@@ -1069,6 +1268,9 @@ impl<'a> Runner<'a> {
         let out = self.copy_tree(src, dst, true);
         let at = out.created_root.then(|| dst.to_path_buf());
         self.progressed |= out.created_root;
+        if out.created_root {
+            self.placed(dst);
+        }
         if !out.complete {
             // the source stays untouched; whatever was copied so far is kept as evidence
             return Placed { complete: false, at };
@@ -1145,6 +1347,7 @@ impl<'a> Runner<'a> {
                 Ok(()) => {
                     return match self.swap_in(&tmp, dst, &old) {
                         Ok(_) => {
+                            self.placed(dst);
                             self.progressed = true;
                             self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
                             Placed { complete: true, at: Some(dst.to_path_buf()) }
@@ -1187,6 +1390,7 @@ impl<'a> Runner<'a> {
             }
         };
         self.progressed = true;
+        self.placed(dst);
         if mv {
             if !self.finish_move(src, &out.man, dst) {
                 return Placed { complete: false, at: Some(dst.to_path_buf()) };
@@ -1257,7 +1461,9 @@ impl<'a> Runner<'a> {
                         self.err(&backup, format!("Could not remove the replaced item: {}", io_msg(&e)));
                     }
                 }
-                self.err(dst, format!("The replaced item could not be moved to the Trash ({msg}); it was deleted and Undo cannot restore it"));
+                if msg != NO_TRASH {
+                    self.err(dst, format!("The replaced item could not be moved to the Trash ({msg}); it was deleted and Undo cannot restore it"));
+                }
                 Ok(Swap::Lost)
             }
         }
@@ -1567,6 +1773,7 @@ impl<'a> Runner<'a> {
                 let dst = templates::unique_name(dest_dir, &name.to_string_lossy());
                 match std::os::unix::fs::symlink(&target, &dst) {
                     Ok(()) => {
+                        self.placed(&dst);
                         self.progressed = true;
                         self.created.push(dst.clone());
                         self.undo_created.push(dst);
@@ -1594,6 +1801,13 @@ impl<'a> Runner<'a> {
     fn trash_all(&mut self, paths: &[PathBuf]) {
         self.st.total_items += paths.len() as u64;
         self.set_state(JobState::Running);
+        if !self.trash {
+            for p in paths {
+                self.err(p, "The Trash is not available here");
+                self.item_done();
+            }
+            return;
+        }
         // snapshot of the trash so the entries this job creates can be told apart exactly
         let before = if self.record_undo { trash_bk::list().map(|v| trash_ids(&v)) } else { Err(String::new()) };
         let mut done: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -1644,6 +1858,9 @@ impl<'a> Runner<'a> {
     /// Move `p` to the trash and identify the exact entry created for it. `Ok(None)`: it is
     /// in the trash, but which entry is ours could not be determined.
     fn trash_one(&mut self, p: &Path) -> Result<Option<TrashRef>, String> {
+        if !self.trash {
+            return Err(NO_TRASH.into());
+        }
         let original = trash_path_of(p);
         let before = trash_bk::list().map(|v| trash_ids(&v));
         trash_bk::delete(p)?;
@@ -1825,6 +2042,7 @@ impl<'a> Runner<'a> {
     /// Record a path an archive tool run produced. `archive::extract` / `compress` only ever
     /// return a path they placed with a no-replace rename, i.e. one this job created.
     fn note_produced(&mut self, p: PathBuf) {
+        self.placed(&p);
         self.progressed = true;
         self.created.push(p.clone());
         self.undo_created.push(p);
@@ -1909,6 +2127,7 @@ impl<'a> Runner<'a> {
         let r = if dir { fs::create_dir(path) } else { OpenOptions::new().write(true).create_new(true).open(path).map(|_| ()) };
         match r {
             Ok(()) => {
+                self.placed(path);
                 self.progressed = true;
                 self.created.push(path.to_path_buf());
                 self.undo_created.push(path.to_path_buf());
@@ -1958,6 +2177,80 @@ fn trash_msg(e: &trash::Error) -> String {
 fn remove_tree(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if m.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }
+}
+
+/// Give `p` and, for a folder, everything inside it to `uid`/`gid`. Symlinks are changed
+/// themselves, never followed: folders are descended through `O_NOFOLLOW` descriptors, so a
+/// symlink swapped in meanwhile cannot redirect the walk.
+pub fn chown_tree(p: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let c = cstr(p)?;
+    // SAFETY: valid NUL-terminated path
+    if unsafe { libc::lchown(c.as_ptr(), uid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid NUL-terminated path; the descriptor is owned by `chown_dir`
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        return if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) { Ok(()) } else { Err(e) };
+    }
+    chown_dir(fd, uid, gid, 0)
+}
+
+/// Chown the entries of the open folder `fd` (consumed), recursively.
+fn chown_dir(fd: libc::c_int, uid: u32, gid: u32, depth: usize) -> io::Result<()> {
+    // SAFETY: `fd` is an open directory descriptor; `fdopendir` takes ownership of it
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let e = io::Error::last_os_error();
+        // SAFETY: still ours when fdopendir failed
+        unsafe { libc::close(fd) };
+        return Err(e);
+    }
+    let mut first_err = None;
+    let mut subdirs: Vec<CString> = Vec::new();
+    loop {
+        // SAFETY: `dir` is a valid DIR stream until closedir below
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: readdir returns a valid dirent whose d_name is NUL-terminated
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        // SAFETY: `fd` (owned by `dir`) and `name` are valid
+        if unsafe { libc::fchownat(fd, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            first_err.get_or_insert_with(io::Error::last_os_error);
+        }
+        // SAFETY: as above
+        let d_type = unsafe { (*ent).d_type };
+        if d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN {
+            subdirs.push(name.to_owned());
+        }
+    }
+    for name in subdirs {
+        if depth > 4096 {
+            first_err.get_or_insert_with(|| io::Error::other("folder nesting too deep"));
+            break;
+        }
+        // SAFETY: `fd` is valid until closedir; the child descriptor is consumed by chown_dir
+        let child = unsafe { libc::openat(fd, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if child < 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ELOOP)) {
+                first_err.get_or_insert(e);
+            }
+            continue;
+        }
+        if let Err(e) = chown_dir(child, uid, gid, depth + 1) {
+            first_err.get_or_insert(e);
+        }
+    }
+    // SAFETY: closes the stream and its descriptor
+    unsafe { libc::closedir(dir) };
+    first_err.map_or(Ok(()), Err)
 }
 
 fn cstr(p: &Path) -> io::Result<CString> {
@@ -2745,6 +3038,7 @@ mod tests {
             id: 0,
             task: Task::RestoreExact(Vec::new()),
             record_undo: true,
+            owner: None,
             selected: HashMap::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             decisions: unbounded().1,
@@ -2761,7 +3055,7 @@ mod tests {
             errors: Vec::new(),
             skipped: Vec::new(),
         };
-        Runner::new(&job, shared, ctx, st)
+        Runner::new(&job, shared, ctx, st, true)
     }
 
     fn wait_state(s: &OpService, id: JobId, pred: impl Fn(&JobState) -> bool) {

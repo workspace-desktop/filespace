@@ -34,30 +34,84 @@ const STATS_INTERVAL: Duration = Duration::from_millis(100);
 /// Cancelled marker stored in a tab's generation slot.
 const CANCELLED: u64 = u64::MAX;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LoadRequest {
     pub tab: TabId,
     pub generation: u64,
+    #[serde(with = "crate::wire::path")]
     pub path: PathBuf,
     /// Recursively list all descendants (flatten / search mode). Entries get `rel_parent` set.
     pub flatten: bool,
     pub show_hidden: bool,
     /// Directory names skipped during flatten (e.g. ".git").
     pub ignore: Vec<String>,
+    #[serde(with = "crate::wire::paths")]
     pub starred: Vec<PathBuf>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DirEvent {
     /// A (possibly partial) listing for a tab. `listing.state` is Partial while a flatten scan continues.
-    Listing { tab: TabId, generation: u64, path: PathBuf, listing: Listing },
+    Listing {
+        tab: TabId,
+        generation: u64,
+        #[serde(with = "crate::wire::path")]
+        path: PathBuf,
+        listing: Listing,
+    },
     /// Children of a folder expanded in Tree view.
     /// `generation` echoes the tab generation passed to `load_children`.
-    TreeChildren { tab: TabId, generation: u64, dir: PathBuf, listing: Listing },
+    TreeChildren {
+        tab: TabId,
+        generation: u64,
+        #[serde(with = "crate::wire::path")]
+        dir: PathBuf,
+        listing: Listing,
+    },
     /// A watched directory changed on disk (coalesced, ~150 ms debounce). Reload tabs showing it.
-    Changed(PathBuf),
+    Changed(#[serde(with = "crate::wire::path")] PathBuf),
     /// Folder statistics updated (may be sent several times while counting; `done` at the end).
-    Stats { dir: PathBuf, stats: DirStats },
+    Stats {
+        #[serde(with = "crate::wire::path")]
+        dir: PathBuf,
+        stats: DirStats,
+    },
+}
+
+/// Where root tabs get their listings: the root helper (`fs::root`). Requests of tabs
+/// registered with [`DirService::set_remote`] go there; its replies come back through a
+/// [`DirSink`] into the same event queue.
+pub trait RemoteDirs: Send + Sync {
+    fn load(&self, req: LoadRequest);
+    fn load_children(&self, tab: TabId, generation: u64, dir: PathBuf);
+    fn cancel(&self, tab: TabId);
+    fn request_stats(&self, dir: &Path);
+    fn invalidate_stats(&self, dir: &Path);
+}
+
+struct Remote {
+    dirs: Arc<dyn RemoteDirs>,
+    tabs: HashSet<TabId>,
+    /// Locations shown in remote tabs: folder statistics of their items come from the remote.
+    roots: HashSet<PathBuf>,
+    /// Statistics requested from the remote and not finished yet.
+    asked: Mutex<HashSet<PathBuf>>,
+}
+
+/// Injects events produced elsewhere (the root helper) into a [`DirService`]'s queue.
+#[derive(Clone)]
+pub struct DirSink {
+    out: Out,
+    stats: Arc<StatsShared>,
+}
+
+impl DirSink {
+    pub fn send(&self, ev: DirEvent) {
+        if let DirEvent::Stats { dir, stats } = &ev {
+            self.stats.st.lock().cache.insert(dir.clone(), *stats);
+        }
+        self.out.send(ev);
+    }
 }
 
 /// Event sink shared by all workers: queue + repaint request.
@@ -106,6 +160,7 @@ pub struct DirService {
     watcher: Option<notify::RecommendedWatcher>,
     watched: Arc<Mutex<HashSet<PathBuf>>>,
     stats: Arc<StatsShared>,
+    remote: Option<Remote>,
 }
 
 impl DirService {
@@ -148,11 +203,36 @@ impl DirService {
                 .spawn(move || debounce_loop(&nrx, &watched, &out));
         }
 
-        DirService { out, rx, jobs: Some(jobs), latest: Mutex::new(HashMap::new()), watcher, watched, stats }
+        DirService { out, rx, jobs: Some(jobs), latest: Mutex::new(HashMap::new()), watcher, watched, stats, remote: None }
+    }
+
+    /// Handle for injecting events from another source (see [`RemoteDirs`]).
+    pub fn sink(&self) -> DirSink {
+        DirSink { out: self.out.clone(), stats: self.stats.clone() }
+    }
+
+    /// Route the requests of `tabs` (and stats of items in `roots`) to `dirs`; `None` stops
+    /// routing. Cheap to call every frame with unchanged sets.
+    pub fn set_remote(&mut self, remote: Option<(Arc<dyn RemoteDirs>, HashSet<TabId>, HashSet<PathBuf>)>) {
+        match (remote, self.remote.as_mut()) {
+            (None, _) => self.remote = None,
+            (Some((dirs, tabs, roots)), Some(r)) if Arc::ptr_eq(&dirs, &r.dirs) => {
+                r.tabs = tabs;
+                r.roots = roots;
+            }
+            (Some((dirs, tabs, roots)), _) => self.remote = Some(Remote { dirs, tabs, roots, asked: Mutex::default() }),
+        }
+    }
+
+    fn remote_for(&self, tab: TabId) -> Option<&Arc<dyn RemoteDirs>> {
+        self.remote.as_ref().filter(|r| r.tabs.contains(&tab)).map(|r| &r.dirs)
     }
 
     /// Start enumerating. A newer request for the same tab cancels the older scan.
     pub fn load(&self, req: LoadRequest) {
+        if let Some(r) = self.remote_for(req.tab) {
+            return r.load(req);
+        }
         let latest = {
             let mut map = self.latest.lock();
             let slot = map.entry(req.tab).or_insert_with(|| Arc::new(AtomicU64::new(0)));
@@ -164,6 +244,9 @@ impl DirService {
 
     /// Cancel any running scan for `tab` (e.g. when the tab closes). New pub item.
     pub fn cancel(&self, tab: TabId) {
+        if let Some(r) = self.remote_for(tab) {
+            r.cancel(tab);
+        }
         if let Some(slot) = self.latest.lock().remove(&tab) {
             slot.store(CANCELLED, Ordering::SeqCst);
         }
@@ -174,6 +257,9 @@ impl DirService {
     /// `generation` is the tab's current generation; replies carry it so stale ones are dropped.
     pub fn load_children(&self, tab: TabId, generation: u64, dir: PathBuf, show_hidden: bool) {
         let _ = show_hidden;
+        if let Some(r) = self.remote_for(tab) {
+            return r.load_children(tab, generation, dir);
+        }
         self.submit(Job::Children { tab, generation, dir });
     }
 
@@ -205,6 +291,13 @@ impl DirService {
     pub fn request_stats(&self, dir: &Path) {
         let mut st = self.stats.st.lock();
         if st.cache.get(dir).is_some_and(|s| s.done) || st.inflight.contains_key(dir) {
+            return;
+        }
+        if let Some(r) = self.remote.as_ref().filter(|r| r.roots.contains(dir) || dir.parent().is_some_and(|p| r.roots.contains(p))) {
+            drop(st);
+            if r.asked.lock().insert(dir.to_path_buf()) {
+                r.dirs.request_stats(dir);
+            }
             return;
         }
         if st.queued.contains(dir) {
@@ -245,11 +338,27 @@ impl DirService {
                 f.store(true, Ordering::SeqCst);
             }
         }
+        drop(st);
+        if let Some(r) = &self.remote {
+            r.asked.lock().retain(|p| !dir.starts_with(p));
+            r.dirs.invalidate_stats(dir);
+        }
     }
 
     /// Drain results produced since the last call. Called once per frame.
     pub fn poll(&mut self) -> Vec<DirEvent> {
-        self.rx.try_iter().collect()
+        let evs: Vec<DirEvent> = self.rx.try_iter().collect();
+        if let Some(r) = &self.remote {
+            let mut asked = r.asked.lock();
+            for ev in &evs {
+                if let DirEvent::Stats { dir, stats } = ev
+                    && stats.done
+                {
+                    asked.remove(dir);
+                }
+            }
+        }
+        evs
     }
 }
 

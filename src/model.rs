@@ -16,15 +16,20 @@ pub enum EntryKind {
 }
 
 /// One filesystem item as seen in a listing. Cheap to clone (paths are the only heap data).
-#[derive(Clone, Debug)]
+/// Serializable so root tabs can receive listings from the root helper.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
+    #[serde(with = "crate::wire::path")]
     pub path: PathBuf,
     pub name: String,
     pub kind: EntryKind,
     /// Logical size in bytes for files; `None` for directories until stats arrive.
     pub size: Option<u64>,
+    #[serde(with = "crate::wire::opt_time")]
     pub modified: Option<SystemTime>,
+    #[serde(with = "crate::wire::opt_time")]
     pub created: Option<SystemTime>,
+    #[serde(with = "crate::wire::opt_time")]
     pub accessed: Option<SystemTime>,
     /// Unix permission bits (st_mode & 0o7777).
     pub mode: u32,
@@ -36,6 +41,7 @@ pub struct Entry {
     /// Name starts with '.'.
     pub hidden: bool,
     pub is_symlink: bool,
+    #[serde(with = "crate::wire::opt_path")]
     pub link_target: Option<PathBuf>,
     /// For flattened/search results: path of the containing directory relative to the search root.
     pub rel_parent: Option<String>,
@@ -114,7 +120,7 @@ pub fn ext_of(name: &str) -> String {
 }
 
 /// Immutable directory snapshot published by the directory service.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Listing {
     pub entries: Arc<Vec<Entry>>,
     pub state: ScanState,
@@ -122,7 +128,7 @@ pub struct Listing {
     pub error_count: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum ScanState {
     #[default]
     Idle,
@@ -196,7 +202,7 @@ impl Default for ViewPrefs {
 }
 
 /// Aggregate statistics for a directory (computed in background).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DirStats {
     pub bytes: u64,
     pub files: u64,

@@ -11,11 +11,15 @@ mod model;
 mod native_dnd;
 mod query;
 mod ui;
+mod wire;
 mod workspace;
 
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    if std::env::args_os().nth(1).is_some_and(|a| a == fs::root::HELPER_ARG) {
+        std::process::exit(fs::root::helper::main());
+    }
     let start: Option<PathBuf> = std::env::args_os().nth(1).map(launch_args::arg_to_path).map(|p| {
         let p = if p.is_relative() { std::env::current_dir().unwrap_or_default().join(p) } else { p };
         app::normalize(&p)

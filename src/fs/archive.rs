@@ -34,7 +34,7 @@ use crate::fs::templates;
 pub const CANCELED: &str = "Canceled";
 
 /// Formats [`compress`] can create.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ArchiveFormat {
     Zip,
     TarGz,
