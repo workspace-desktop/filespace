@@ -1934,8 +1934,8 @@ impl CockpitApp {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(180.0);
-                    ui.label(egui::RichText::new(format!("{what} → {into}")).small().color(t.text_dim));
+                    ui.set_width(220.0);
+                    ui.add(egui::Label::new(egui::RichText::new(format!("{what} → {into}")).small().color(t.text_dim)).truncate());
                     ui.add_space(2.0);
                     for (op, icon, text) in [
                         (DropOp::Move, egui_phosphor::regular::ARROW_SQUARE_IN, "Move Here"),
@@ -2064,8 +2064,10 @@ impl eframe::App for CockpitApp {
             dnd.update(&ctx);
         }
 
-        // External drops (files dragged in from other apps): copy into the folder of the panel
-        // under the pointer (focused panel if unknown); Shift moves, Alt links.
+        // External drops (files dragged in from other apps): copy into the folder of the tab or
+        // panel under the pointer (focused panel if unknown); Alt links. A move (Shift, or a
+        // source that negotiated Move) opens the Move / Copy / Link menu: the other app names
+        // the paths, so only the user decides to move them.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         // the tab chip under the pointer last frame (the tab strips record it while drawing)
         let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId, egui::Rect)>>(ui::drop_tab_id())).flatten();
@@ -2093,7 +2095,7 @@ impl eframe::App for CockpitApp {
             } else if alt {
                 self.submit(OpRequest::Link { sources: dropped, dest_dir });
             } else if shift {
-                self.submit(OpRequest::Move { sources: dropped, dest_dir });
+                self.actions.push(Action::AskDrop { sources: dropped, dest_dir });
             } else {
                 self.submit(OpRequest::Copy { sources: dropped, dest_dir });
             }

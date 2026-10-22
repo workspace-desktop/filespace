@@ -227,7 +227,8 @@ impl NativeDnd {
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
                 Incoming::Drop { paths, x, y, moved } => {
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
-                    // the app maps Shift to "move"; mirror the action negotiated with the source
+                    // Shift tells the app the source negotiated a move; the app then asks instead
+                    // of moving (a peer must not be able to move files it names on its own)
                     if moved && !modifiers.shift {
                         raw.events.push(egui::Event::ModifiersChanged(modifiers | egui::Modifiers::SHIFT));
                         inner.restore_modifiers = Some(modifiers);
