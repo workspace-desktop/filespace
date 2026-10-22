@@ -28,6 +28,8 @@ const LOC_H: f32 = chrome::TOOLBAR_H;
 const FOOTER_H: f32 = 38.0;
 /// Height of a tab in the strip.
 const TAB_H: f32 = 34.0;
+/// Seconds a file drag must rest on a background tab before that tab opens.
+const TAB_SPRING_SECS: f64 = 0.7;
 
 /// What a panel contributes to the window header (see `workspace_view::header_role`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -310,6 +312,12 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
         let scroll_active = ui.ctx().data(|d| d.get_temp::<usize>(last_active_id)) != Some(active);
         ui.ctx().data_mut(|d| d.insert_temp(last_active_id, active));
 
+        let file_drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
+        let mods = ui.input(|i| i.modifiers);
+        let now = ui.input(|i| i.time);
+        let spring_id = Id::new(("tab_spring", pid));
+        let mut spring_target = None;
+
         let mut sui = ui.new_child(UiBuilder::new().max_rect(tabs_rect).id_salt("tabs"));
         sui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
@@ -329,16 +337,38 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     let t = &panel.tabs[i];
                     let is_active = i == active;
                     let resp = ui.interact(r, Id::new(("tab", pid, t.id)), Sense::click_and_drag());
+                    // geometric hover: `resp.hovered()` turns false once the pointer is over the close
+                    // button (a separate widget on top), which would hide the button under the pointer
+                    let tab_hovered = ui.rect_contains_pointer(r) && egui::DragAndDrop::payload::<TabDrag>(ui.ctx()).is_none();
                     if is_active && scroll_active {
                         ui.scroll_to_rect(r, None);
                     }
                     let p = ui.painter();
                     if is_active {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }));
-                    } else if resp.hovered() {
+                    } else if tab_hovered {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(r.right() + 2.0, r.y_range().shrink(9.0), Stroke::new(1.0, theme.separator));
+                    }
+                    // files dragged onto another tab: drop into its folder; hovering a moment opens it
+                    if let Some(d) = file_drag.as_ref().filter(|_| !is_active && ui.rect_contains_pointer(r)) {
+                        spring_target = Some(i);
+                        let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
+                        if opens_at.0 != t.id {
+                            ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
+                        } else if now - opens_at.1 > TAB_SPRING_SECS {
+                            actions.push(Action::ActivateTab { panel: pid, index: i });
+                        } else {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                        if views::can_drop(&d.paths, &t.location) && !crate::fs::starred::is_virtual(&t.location) {
+                            p.rect(r, 8.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+                            if ui.input(|i| i.pointer.any_released()) {
+                                egui::DragAndDrop::clear_payload(ui.ctx());
+                                actions.push(DropOp::from_modifiers(&mods).action(d.paths.clone(), t.location.clone()));
+                            }
+                        }
                     }
                     let fg = if is_active { theme.text } else { theme.text_dim };
                     p.text(
@@ -349,7 +379,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                         if is_active { theme.folder } else { theme.folder.gamma_multiply(0.75) },
                     );
                     let mut right = r.right() - 8.0;
-                    let show_close = resp.hovered() || is_active;
+                    let show_close = tab_hovered || is_active;
                     let close_r = Rect::from_center_size(pos2(r.right() - 19.0, r.center().y), vec2(24.0, 24.0));
                     if t.locked {
                         let lx = if show_close { close_r.left() - 9.0 } else { r.right() - 16.0 };
@@ -384,6 +414,9 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
                 }
             });
+        if spring_target.is_none() {
+            ui.ctx().data_mut(|m| m.remove::<(crate::workspace::TabId, f64)>(spring_id));
+        }
     }
 
     // dragging a tab over this strip: show the insertion point; drop → move

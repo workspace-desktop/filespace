@@ -285,8 +285,14 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Files,
             "Track recent locations",
-            "Remember visited folders for GoTo and Quick Access",
+            "Remember visited folders for GoTo and the sidebar",
             Kind::Bool(|c| c.track_recents, |c, v| c.track_recents = v),
+        ),
+        s(
+            Files,
+            "Show recent locations in sidebar",
+            "List recently visited folders below Drives",
+            Kind::Bool(|c| c.show_recent_locations, |c, v| c.show_recent_locations = v),
         ),
         s(
             Files,

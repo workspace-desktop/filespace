@@ -183,6 +183,7 @@ pub enum Action {
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
+    SetShowRecentLocations(bool),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),

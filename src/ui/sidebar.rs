@@ -29,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
     // gather every path we display so a single background probe covers them
     let mut probe_list: Vec<PathBuf> = sh.places.iter().map(|(_, p)| p.clone()).collect();
     probe_list.extend(sh.user.bookmarks.iter().map(|b| b.path.clone()));
-    if sh.cfg.track_recents {
+    if sh.cfg.track_recents && sh.cfg.show_recent_locations {
         probe_list.extend(sh.user.recents.iter().take(MAX_RECENTS).cloned());
     }
     let trash = trash_dir();
@@ -159,7 +159,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
             }
 
             // ---- Recents
-            if sh.cfg.track_recents && !sh.user.recents.is_empty() {
+            if sh.cfg.track_recents && sh.cfg.show_recent_locations && !sh.user.recents.is_empty() {
                 section(ui, sh, "recents", "Recent", |ui, sh| {
                     let recents: Vec<PathBuf> = sh.user.recents.iter().take(MAX_RECENTS).cloned().collect();
                     for p in &recents {
@@ -359,12 +359,24 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
                 }
             }
             PathRowKind::Place => {
+                if path == trash_dir() {
+                    let t = sh.theme;
+                    let b = egui::Button::new(egui::RichText::new(format!("{}  Empty Trash…", ph::TRASH)).color(t.error));
+                    if ui.add(b).clicked() {
+                        sh.run(crate::commands::CommandId::EmptyTrash);
+                        ui.close();
+                    }
+                }
                 let label = sh.places.iter().find(|(_, p)| p == path).map(|(label, _)| label.clone()).unwrap_or_else(|| "Trash".into());
                 remove_place_menu(ui, sh, path, &label);
             }
             PathRowKind::Recent => {
                 if !sh.user.is_bookmarked(path) && ui.button(format!("{}  Bookmark", ph::BOOKMARK_SIMPLE)).clicked() {
                     sh.act(Action::AddBookmark(path.to_path_buf()));
+                    ui.close();
+                }
+                if ui.button(format!("{}  Hide Recent Locations", ph::EYE_SLASH)).clicked() {
+                    sh.act(Action::SetShowRecentLocations(false));
                     ui.close();
                 }
             }

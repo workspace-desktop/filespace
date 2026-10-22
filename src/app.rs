@@ -1292,6 +1292,13 @@ impl CockpitApp {
             Action::HidePlace(p) => {
                 if !self.cfg.hidden_places.contains(&p) { self.cfg.hidden_places.push(p); self.cfg_dirty = true; }
             }
+            Action::SetShowRecentLocations(show) => {
+                self.cfg.show_recent_locations = show;
+                self.cfg_dirty = true;
+                if !show {
+                    self.toast("Recent locations hidden. Show them again in Options → Files.");
+                }
+            }
             Action::RemoveBookmark(p) => {
                 self.user.bookmarks.retain(|b| b.path != p);
                 self.user_dirty = true;
