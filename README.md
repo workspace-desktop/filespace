@@ -259,10 +259,12 @@ Audio inspectors in both editions offer **None**, **Waveform**, and **Spectrogra
 The view choice is remembered. A white playhead follows playback; click the picture
 to seek (egui also supports dragging). In egui, scroll over the picture to zoom the time
 axis around the pointer, Shift+scroll to pan, and double-click (or the reset button) to
-show the whole track; once the view settles, the visible window is re-rendered sharply.
+show the whole track; once the view settles, the visible window is re-rendered sharply
+at the picture's pixel width (while playing, the next page is rendered ahead, so following
+the playhead stays sharp). A scroll bar under the zoomed picture pans it.
 egui keeps the pictures of the last six audio files in memory and renders the files one
 arrow-key press away ahead of time (up/down in Details, all four directions in Icons),
-so stepping to the next file shows its picture immediately. Pictures cover the whole track; the spectrogram
+plus an audio file the pointer rests on, so selecting it shows its picture immediately. Pictures cover the whole track; the spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.

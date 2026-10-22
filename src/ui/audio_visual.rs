@@ -150,25 +150,38 @@ impl AudioCache {
     /// Make `current` the shown picture and keep `neighbors` warm. Call every frame the
     /// picture is visible; returns the current result once it is ready.
     pub fn sync(&mut self, current: &VisualKey, neighbors: &[VisualKey], ctx: &egui::Context) -> Option<Result<egui::TextureHandle, String>> {
+        self.update(Some(current), neighbors, ctx)
+    }
+    /// Keep `wanted` warm while no audio file is shown (e.g. a hovered file next to a folder
+    /// or text selection).
+    pub fn prefetch(&mut self, wanted: &[VisualKey], ctx: &egui::Context) {
+        self.update(None, wanted, ctx);
+    }
+    fn update(&mut self, current: Option<&VisualKey>, neighbors: &[VisualKey], ctx: &egui::Context) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
-        let wanted = |k: &VisualKey| k == current || neighbors.contains(k);
+        let wanted = |k: &VisualKey| current == Some(k) || neighbors.contains(k);
         // unfinished, failed or never-shown pictures that are no longer adjacent are dropped
         // (cancelled; failures are retried on the next visit)
         self.slots.retain(|s| wanted(&s.key) || (s.visited && s.ok()));
-        for k in std::iter::once(current).chain(neighbors) {
+        for k in current.into_iter().chain(neighbors) {
             if !self.slots.iter().any(|s| &s.key == k) {
                 let slot = Slot { key: k.clone(), cancel: Default::default(), result: Default::default(), started: false, visited: false, used: clock };
                 self.slots.push(slot);
             }
         }
-        let i = self.slots.iter().position(|s| &s.key == current)?;
-        let cur = &mut self.slots[i];
-        (cur.visited, cur.used) = (true, clock);
-        if !cur.started {
-            cur.start(Duration::from_millis(100), ctx);
-        }
-        let current_done = cur.done();
+        let current_done = match current {
+            Some(current) => {
+                let i = self.slots.iter().position(|s| &s.key == current)?;
+                let cur = &mut self.slots[i];
+                (cur.visited, cur.used) = (true, clock);
+                if !cur.started {
+                    cur.start(Duration::from_millis(100), ctx);
+                }
+                cur.done()
+            }
+            None => true,
+        };
         // least recently shown finished pictures go first
         loop {
             let kept: Vec<usize> = (0..self.slots.len()).filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key)).collect();
@@ -179,7 +192,7 @@ impl AudioCache {
             self.slots.remove(oldest);
         }
         if current_done {
-            let mut running = self.slots.iter().filter(|s| &s.key != current && s.started && !s.done()).count();
+            let mut running = self.slots.iter().filter(|s| current != Some(&s.key) && s.started && !s.done()).count();
             for n in neighbors {
                 if running >= PREFETCH_PARALLEL {
                     break;
@@ -190,6 +203,7 @@ impl AudioCache {
                 }
             }
         }
+        let current = current?;
         self.slots.iter().find(|s| &s.key == current)?.result.lock().ok()?.clone()
     }
     /// Pictures held (finished or in progress).
@@ -199,15 +213,25 @@ impl AudioCache {
     }
 }
 
-/// Width of the zoomed-in picture of a time window.
-pub const DETAIL_W: usize = 2048;
+/// Width limits of the zoomed-in picture of a time window (pixels).
+pub const DETAIL_MIN_W: usize = 256;
+pub const DETAIL_MAX_W: usize = 8192;
 
-/// A sharper picture of one time window, rendered when the view is zoomed in.
+/// Picture width for the window `start..end` seconds when `view` seconds span `px` pixels.
+pub fn detail_width(px: f32, view: f64, start: f64, end: f64) -> usize {
+    let w = (px as f64 * (end - start) / view.max(1e-9)).ceil();
+    (w as usize).div_ceil(64).saturating_mul(64).clamp(DETAIL_MIN_W, DETAIL_MAX_W)
+}
+
+/// A sharper picture of one time window, rendered when the view is zoomed in. The last
+/// finished picture stays available while a newer window renders, so moving the view never
+/// drops back to the coarse whole-track picture where the old one still covers it.
 #[derive(Default)]
 pub struct DetailVisual {
-    request: Option<(VisualKey, f64, f64)>,
+    request: Option<(VisualKey, f64, f64, usize)>,
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>,
+    shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
 }
 impl Drop for DetailVisual {
     fn drop(&mut self) {
@@ -215,16 +239,17 @@ impl Drop for DetailVisual {
     }
 }
 impl DetailVisual {
-    /// Render `key` between `start` and `end` seconds (replaces any previous request).
-    pub fn request(&mut self, key: &VisualKey, start: f64, end: f64, ctx: &egui::Context) {
+    /// Render `key` between `start` and `end` seconds, `width` pixels wide (replaces any
+    /// previous request; the last finished picture stays shown until this one is ready).
+    pub fn request(&mut self, key: &VisualKey, start: f64, end: f64, width: usize, ctx: &egui::Context) {
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
-        self.request = Some((key.clone(), start, end));
+        self.request = Some((key.clone(), start, end, width));
         let (key, cancel, out, ctx) = (key.clone(), self.cancel.clone(), self.result.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = render(&key.path, key.mode, Some((start, end - start)), DETAIL_W, &cancel).map(|rgba| {
-                ctx.load_texture("audio-detail", egui::ColorImage::from_rgba_unmultiplied([DETAIL_W, H], &rgba), egui::TextureOptions::LINEAR)
+            let result = render(&key.path, key.mode, Some((start, end - start)), width, &cancel).map(|rgba| {
+                ctx.load_texture("audio-detail", egui::ColorImage::from_rgba_unmultiplied([width, H], &rgba), egui::TextureOptions::LINEAR)
             });
             if !cancel.load(Ordering::Relaxed) {
                 *out.lock().unwrap() = Some(result);
@@ -232,17 +257,19 @@ impl DetailVisual {
             }
         });
     }
-    /// The requested window (start, end seconds) for `key`, if one was requested.
-    pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64)> {
-        self.request.as_ref().filter(|r| &r.0 == key).map(|r| (r.1, r.2))
+    /// The requested window (start, end seconds, width) for `key`, if one was requested.
+    pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
+        self.request.as_ref().filter(|r| &r.0 == key).map(|r| (r.1, r.2, r.3))
     }
-    /// The finished picture and its window for `key`.
-    pub fn ready(&self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
-        let (start, end) = self.requested(key)?;
-        match self.result.lock().ok()?.as_ref()? {
-            Ok(tex) => Some((start, end, tex.clone())),
-            Err(_) => None,
+    /// The newest finished picture for `key` and its window.
+    pub fn ready(&mut self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
+        if let Some((k, start, end, _)) = &self.request
+            && let Ok(mut r) = self.result.lock()
+            && let Some(Ok(tex)) = r.take()
+        {
+            self.shown = Some((k.clone(), *start, *end, tex));
         }
+        self.shown.as_ref().filter(|s| &s.0 == key).map(|s| (s.1, s.2, s.3.clone()))
     }
 }
 
@@ -509,6 +536,19 @@ mod tests {
         assert!(!cache.slots.iter().any(|s| s.key == key(21) || s.key == key(22)));
         assert!(cache.slots.iter().any(|s| s.key == key(20)));
         assert_eq!(cache.len(), VISITED);
+        // a hovered file renders while nothing is shown and is ready once it is selected
+        let start = Instant::now();
+        while !cache.slots.iter().any(|s| s.key == key(22) && s.done()) {
+            cache.prefetch(&[key(22)], &ctx);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cache.sync(&key(22), &[], &ctx).is_some_and(|r| r.is_ok()));
+        cache.prefetch(&[key(21)], &ctx);
+        assert!(cache.slots.iter().any(|s| s.key == key(21)));
+        cache.prefetch(&[], &ctx);
+        assert!(!cache.slots.iter().any(|s| s.key == key(21)));
+        assert!(cache.slots.iter().any(|s| s.key == key(22)));
         // failed pictures are not kept once the file is left
         let missing = VisualKey { path: dir.join("missing.wav"), version: 0, mode: AudioView::Waveform };
         wait(&mut cache, &missing, &[]);
@@ -607,8 +647,8 @@ mod tests {
         );
         let wave = render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap();
         let spectrum = render(&path, AudioView::Spectrogram, None, W, &AtomicBool::new(false)).unwrap();
-        let detail = render(&path, AudioView::Waveform, Some((0.25, 0.5)), DETAIL_W, &AtomicBool::new(false)).unwrap();
-        assert_eq!(detail.len(), DETAIL_W * H * 4);
+        let detail = render(&path, AudioView::Waveform, Some((0.25, 0.5)), DETAIL_MAX_W, &AtomicBool::new(false)).unwrap();
+        assert_eq!(detail.len(), DETAIL_MAX_W * H * 4);
         assert!(detail.chunks_exact(4).any(|p| p[3] > 0 && p[0] > 80));
         assert_eq!(wave.len(), W * H * 4);
         assert_eq!(spectrum.len(), W * H * 4);
