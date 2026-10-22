@@ -2090,6 +2090,7 @@ impl eframe::App for CockpitApp {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ui::chrome::release_after_grab(ctx, raw_input);
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);
         }

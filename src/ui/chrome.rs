@@ -145,11 +145,38 @@ pub fn drag_region(ui: &Ui, rect: Rect, id: Id) -> Response {
 pub fn handle_window_drag(ui: &Ui, resp: &Response) {
     if resp.drag_started_by(egui::PointerButton::Primary) {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+        compositor_grab(ui.ctx());
     }
     if resp.double_clicked() {
         let m = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!m));
     }
+}
+
+fn grab_id() -> Id {
+    Id::new("cockpit-compositor-grab")
+}
+
+/// The compositor takes over the pointer for an interactive move/resize and swallows the
+/// button release, which would leave egui thinking the button is still held (the next drag on
+/// the header or a border then does nothing). [`release_after_grab`] synthesizes the release.
+fn compositor_grab(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(grab_id(), true));
+    ctx.request_repaint();
+}
+
+/// Call from `App::raw_input_hook`: releases the primary button after a move/resize handoff.
+pub fn release_after_grab(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    if !ctx.data_mut(|d| d.remove_temp::<bool>(grab_id())).unwrap_or(false) {
+        return;
+    }
+    let (pos, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
+    raw.events.push(egui::Event::PointerButton {
+        pos: pos.unwrap_or_default(),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers,
+    });
 }
 
 // ================================================================================== window buttons
@@ -452,6 +479,7 @@ fn resize_borders(ui: &Ui, win: Rect) {
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
             ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            compositor_grab(ui.ctx());
         }
     }
 }
