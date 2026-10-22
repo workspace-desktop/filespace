@@ -108,6 +108,8 @@ pub struct CockpitApp {
     /// Tabs alive last frame; scans of tabs that disappear are cancelled.
     known_tabs: HashSet<TabId>,
     automation: Option<crate::automation::Automation>,
+    /// Wayland drag and drop with other applications (None on X11 or if unavailable).
+    native_dnd: Option<crate::native_dnd::NativeDnd>,
     window_title: String,
     started: Instant,
     reported_ready: bool,
@@ -115,7 +117,9 @@ pub struct CockpitApp {
 
 impl CockpitApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
-        Self::new_with_context(cc.egui_ctx.clone(), start, true)
+        let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
+        app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
+        app
     }
 
     /// Shared controller initialization. A native frontend can reuse the services without
@@ -179,6 +183,7 @@ impl CockpitApp {
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
             automation: if egui_fonts { crate::automation::Automation::from_env() } else { None },
+            native_dnd: None,
             window_title: String::new(),
             started: Instant::now(),
             reported_ready: false,
@@ -1977,6 +1982,9 @@ impl eframe::App for CockpitApp {
             }
         }
         self.recompute_visible();
+        if let Some(dnd) = &self.native_dnd {
+            dnd.update(&ctx);
+        }
 
         // External drops (files dragged in from other apps): copy into the folder of the panel
         // under the pointer (focused panel if unknown); Shift moves, Alt links.
@@ -2057,7 +2065,10 @@ impl eframe::App for CockpitApp {
         ui::chrome::clear_color()
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if let Some(dnd) = &self.native_dnd {
+            dnd.inject(ctx, raw_input);
+        }
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
