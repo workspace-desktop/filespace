@@ -1156,6 +1156,7 @@ dependencies = [
  "nucleo-matcher",
  "parking_lot",
  "png 0.18.1",
+ "raw-window-handle",
  "rayon",
  "resvg 0.48.1",
  "serde",
@@ -1163,6 +1164,8 @@ dependencies = [
  "trash",
  "ttf-parser 0.25.1",
  "walkdir",
+ "wayland-backend",
+ "wayland-client",
  "zstd",
 ]
 

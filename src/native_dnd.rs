@@ -1,0 +1,622 @@
+//! Native drag and drop with other applications on Wayland, which winit 0.30 lacks.
+//!
+//! A helper thread runs its own event queue on winit's `wl_display` (as smithay-clipboard
+//! does) with a private `wl_pointer` (for button serials) and `wl_data_device`. Dragging a
+//! [`FileDrag`] out of the window hands it to the compositor as `text/uri-list`; offers
+//! dropped onto the window become egui `dropped_files`. Copy semantics only: Cockpit never
+//! deletes the sources of a drag that the target performed as a move. X11 is untouched
+//! (winit already handles drops there); every failure degrades to "no native DnD".
+//!
+//! Mutter keeps the data devices of a client in two lists and routes a drag to just one
+//! device. `get_data_device` from an unfocused client unlinks that client's previous device,
+//! which would silently break smithay-clipboard's paste, so devices are only created while
+//! we hold keyboard focus. Each focus-in reverses the client's list order, so on Mutter a
+//! second device is created at the next focus-in: the order [ours, smithay's, ours] keeps
+//! one of ours first in either direction. Until then, drops while unfocused go to
+//! smithay-clipboard's device and are refused.
+
+use crate::ui::FileDrag;
+use std::ffi::OsString;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use wayland_client::backend::{Backend, ObjectId};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
+use wayland_client::protocol::wl_data_device_manager::{DndAction, WlDataDeviceManager};
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
+use wayland_client::protocol::wl_data_source::{self, WlDataSource};
+use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
+use wayland_client::protocol::wl_pointer::{self, WlPointer};
+use wayland_client::protocol::wl_registry::WlRegistry;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
+
+const URI_LIST: &str = "text/uri-list";
+const BTN_LEFT: u32 = 0x110;
+/// Upper bound for an incoming uri list; larger offers are truncated.
+const MAX_OFFER_BYTES: u64 = 16 << 20;
+
+/// Wayland drag-and-drop bridge. `None` from [`NativeDnd::new`] means "not available".
+pub struct NativeDnd {
+    conn: Connection,
+    qh: QueueHandle<State>,
+    manager: WlDataDeviceManager,
+    surface: WlSurface,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct Shared {
+    ctx: egui::Context,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Serial of the left-button press currently held on our surface.
+    press: Option<u32>,
+    /// Our first data device, once keyboard focus allowed creating it.
+    device: Option<WlDataDevice>,
+    /// A native drag took over the pointer; egui still believes the button is down.
+    release_pending: bool,
+    /// An incoming drag is over the window.
+    hovering: bool,
+    /// Modifiers to restore after a drop that faked Shift.
+    restore_modifiers: Option<egui::Modifiers>,
+    incoming: Vec<Incoming>,
+}
+
+enum Incoming {
+    /// Surface-local (logical) pointer position of an incoming drag.
+    Motion(f64, f64),
+    Leave,
+    Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool },
+}
+
+impl Shared {
+    fn push(&self, e: Incoming) {
+        if let Ok(mut i) = self.inner.lock() {
+            match e {
+                Incoming::Motion(..) => i.hovering = true,
+                Incoming::Leave | Incoming::Drop { .. } => i.hovering = false,
+            }
+            i.incoming.push(e);
+        }
+        self.ctx.request_repaint();
+    }
+}
+
+impl NativeDnd {
+    /// Connect to the window's Wayland display; `None` on X11, without a seat or data
+    /// device manager v3, or if setup fails.
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Option<NativeDnd> {
+        use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+        let display = match cc.display_handle().ok()?.as_raw() {
+            RawDisplayHandle::Wayland(h) => h.display,
+            _ => return None,
+        };
+        let surface = match cc.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Wayland(h) => h.surface,
+            _ => return None,
+        };
+        // SAFETY: `display` is winit's live `wl_display`; it outlives the app because eframe
+        // drops the app (and with it our thread, see Drop) before the event loop.
+        let conn = Connection::from_backend(unsafe { Backend::from_foreign_display(display.as_ptr().cast()) });
+        // SAFETY: `surface` is the window's live `wl_surface` proxy; it is used only for
+        // `start_drag`, called from the UI thread while the window exists.
+        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.as_ptr().cast()) }.ok()?;
+        let surface = WlSurface::from_id(&conn, id).ok()?;
+        match Self::connect(conn, surface, cc.egui_ctx.clone()) {
+            Ok(dnd) => Some(dnd),
+            Err(e) => {
+                eprintln!("cockpit: native drag and drop unavailable: {e}");
+                None
+            }
+        }
+    }
+
+    fn connect(conn: Connection, surface: WlSurface, ctx: egui::Context) -> Result<NativeDnd, String> {
+        let shared = Arc::new(Shared { ctx, inner: Mutex::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (c, sh, st) = (conn.clone(), shared.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("cockpit-dnd".into())
+            .spawn(move || {
+                let (mut queue, mut state, handles) = match setup(&c, sh) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = tx.send(Ok(handles));
+                run(&c, &mut queue, &mut state, &st);
+            })
+            .map_err(|e| e.to_string())?;
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(Ok((qh, manager))) => Ok(NativeDnd { conn, qh, manager, surface, shared, stop, thread: Some(thread) }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                // the thread may still be in a roundtrip; let it notice the flag on its own
+                stop.store(true, Ordering::Release);
+                Err("compositor did not answer".into())
+            }
+        }
+    }
+
+    /// Call once per frame: when a file drag leaves the window with the button held, hand
+    /// it to the compositor so other applications can receive it.
+    pub fn update(&self, ctx: &egui::Context) {
+        let Some(drag) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
+        let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        if !down || pos.is_none_or(|p| ctx.content_rect().contains(p)) || drag.paths.is_empty() {
+            return;
+        }
+        let Some((serial, device)) = self.shared.inner.lock().ok().and_then(|i| Some((i.press?, i.device.clone()?))) else { return };
+        let payload = Arc::new(Payload::new(&drag.paths));
+        let source = self.manager.create_data_source(&self.qh, payload);
+        for mime in Payload::MIMES {
+            source.offer(mime.into());
+        }
+        source.set_actions(DndAction::Copy | DndAction::Move);
+        device.start_drag(Some(&source), &self.surface, None, serial);
+        let _ = self.conn.flush();
+        egui::DragAndDrop::clear_payload(ctx);
+        if let Ok(mut i) = self.shared.inner.lock() {
+            i.release_pending = true;
+            i.press = None;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Feed native events into egui (call from `App::raw_input_hook`): releases the button
+    /// the compositor grabbed for an outgoing drag and turns incoming drags into pointer
+    /// motion, `hovered_files` and `dropped_files`.
+    pub fn inject(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Ok(mut inner) = self.shared.inner.lock() else { return };
+        let zoom = ctx.zoom_factor().max(0.01);
+        let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
+        let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
+        if let Some(m) = inner.restore_modifiers.take() {
+            if !raw.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_))) {
+                raw.events.insert(0, egui::Event::ModifiersChanged(m));
+            }
+        }
+        if std::mem::take(&mut inner.release_pending) {
+            let pos = latest.unwrap_or_default();
+            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
+            raw.events.push(egui::Event::PointerGone);
+        }
+        for e in std::mem::take(&mut inner.incoming) {
+            match e {
+                Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
+                Incoming::Leave => raw.events.push(egui::Event::PointerGone),
+                Incoming::Drop { paths, x, y, moved } => {
+                    raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
+                    // the app maps Shift to "move"; mirror the action negotiated with the source
+                    if moved && !modifiers.shift {
+                        raw.events.push(egui::Event::ModifiersChanged(modifiers | egui::Modifiers::SHIFT));
+                        inner.restore_modifiers = Some(modifiers);
+                    }
+                    raw.hovered_files.clear();
+                    raw.dropped_files.extend(paths.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
+                }
+            }
+        }
+        if inner.hovering {
+            raw.hovered_files = vec![egui::HoveredFile { path: None, mime: URI_LIST.into() }];
+        }
+    }
+}
+
+impl Drop for NativeDnd {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+struct DroppedPath(PathBuf);
+
+impl egui::DroppedFile for DroppedPath {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+// ------------------------------------------------------------------------- outgoing data
+
+/// The serialized forms of an outgoing drag.
+struct Payload {
+    uri_list: Vec<u8>,
+    gnome: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl Payload {
+    const MIMES: [&str; 4] = [URI_LIST, "x-special/gnome-copied-files", "text/plain;charset=utf-8", "text/plain"];
+
+    fn new(paths: &[PathBuf]) -> Payload {
+        let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
+        let plain: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        Payload {
+            uri_list: uris.iter().map(|u| format!("{u}\r\n")).collect::<String>().into_bytes(),
+            gnome: format!("copy\n{}", uris.join("\n")).into_bytes(),
+            plain: plain.join("\n").into_bytes(),
+        }
+    }
+
+    fn for_mime(&self, mime: &str) -> Option<&[u8]> {
+        match mime {
+            URI_LIST => Some(&self.uri_list[..]),
+            "x-special/gnome-copied-files" => Some(&self.gnome[..]),
+            "text/plain;charset=utf-8" | "text/plain" => Some(&self.plain[..]),
+            _ => None,
+        }
+    }
+}
+
+/// Write `data` to a pipe the receiver gave us, tolerating a non-blocking fd; gives up
+/// after 10 s so a stalled receiver can't keep the thread forever.
+fn write_pipe(fd: OwnedFd, data: &[u8]) {
+    let mut f = std::fs::File::from(fd);
+    let (mut rest, deadline) = (data, Instant::now() + Duration::from_secs(10));
+    while !rest.is_empty() && Instant::now() < deadline {
+        match f.write(rest) {
+            Ok(0) => break,
+            Ok(n) => rest = &rest[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(5)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------- wayland thread
+
+struct State {
+    shared: Arc<Shared>,
+    seat: WlSeat,
+    manager: WlDataDeviceManager,
+    pointer: Option<WlPointer>,
+    keyboard: Option<WlKeyboard>,
+    devices: Vec<WlDataDevice>,
+    /// 2 on Mutter (see the module docs), else 1.
+    max_devices: usize,
+    /// The offer of the drag currently over the window, and whether we accepted it.
+    offer: Option<(WlDataOffer, bool)>,
+    /// Last incoming-drag position (surface-local, logical pixels).
+    pos: (f64, f64),
+    /// The current offer was dropped; the following `leave` must not destroy it.
+    dropped: bool,
+}
+
+#[derive(Default)]
+struct OfferData {
+    mimes: Mutex<Vec<String>>,
+    /// Last `DndAction` bits chosen by the compositor.
+    action: AtomicU32,
+}
+
+type Handles = (QueueHandle<State>, WlDataDeviceManager);
+
+fn setup(conn: &Connection, shared: Arc<Shared>) -> Result<(EventQueue<State>, State, Handles), String> {
+    let (globals, mut queue) = registry_queue_init::<State>(conn).map_err(|e| e.to_string())?;
+    let qh = queue.handle();
+    let manager: WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).map_err(|e| format!("wl_data_device_manager v3: {e}"))?;
+    let seat: WlSeat = globals.bind(&qh, 1..=5, ()).map_err(|e| format!("wl_seat: {e}"))?;
+    let mutter = globals.contents().with_list(|l| l.iter().any(|g| g.interface == "gtk_shell1"));
+    let mut state = State {
+        shared, seat, manager: manager.clone(), pointer: None, keyboard: None, devices: Vec::new(),
+        max_devices: if mutter { 2 } else { 1 }, offer: None, pos: (0.0, 0.0), dropped: false,
+    };
+    // delivers the seat capabilities; pointer and keyboard are created once the seat has them
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+    Ok((queue, state, (qh, manager)))
+}
+
+/// Dispatch our queue until `stop` is set. Polls with a timeout instead of blocking so the
+/// thread exits before winit closes the display.
+fn run(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        if queue.dispatch_pending(state).is_err() {
+            return;
+        }
+        let _ = conn.flush();
+        let Some(guard) = queue.prepare_read() else { continue };
+        let mut fds = [libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
+        if n > 0 {
+            if guard.read().is_err() {
+                return;
+            }
+        } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return;
+        }
+    }
+}
+
+impl Dispatch<WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlDataDeviceManager, ()> for State {
+    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+impl Dispatch<WlSeat, ()> for State {
+    fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+            if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                state.pointer = Some(seat.get_pointer(qh, ()));
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<WlPointer, ()> for State {
+    fn event(state: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        let Ok(mut i) = state.shared.inner.lock() else { return };
+        match event {
+            wl_pointer::Event::Button { serial, button: BTN_LEFT, state: WEnum::Value(s), .. } => {
+                i.press = (s == wl_pointer::ButtonState::Pressed).then_some(serial);
+            }
+            wl_pointer::Event::Leave { .. } => i.press = None,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlKeyboard, ()> for State {
+    fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        // focused: creating a device cannot unlink another one (see the module docs)
+        if matches!(event, wl_keyboard::Event::Enter { .. }) && state.devices.len() < state.max_devices {
+            let device = state.manager.get_data_device(&state.seat, qh, ());
+            if let Ok(mut i) = state.shared.inner.lock() {
+                i.device.get_or_insert_with(|| device.clone());
+            }
+            state.devices.push(device);
+        }
+    }
+}
+
+impl Dispatch<WlDataSource, Arc<Payload>> for State {
+    fn event(_: &mut Self, source: &WlDataSource, event: wl_data_source::Event, payload: &Arc<Payload>, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let data = payload.for_mime(&mime_type).map(<[u8]>::to_vec).unwrap_or_default();
+                std::thread::spawn(move || write_pipe(fd, &data));
+            }
+            wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => source.destroy(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlDataOffer, OfferData> for State {
+    fn event(_: &mut Self, _: &WlDataOffer, event: wl_data_offer::Event, data: &OfferData, _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => {
+                if let Ok(mut m) = data.mimes.lock() {
+                    m.push(mime_type);
+                }
+            }
+            wl_data_offer::Event::Action { dnd_action: WEnum::Value(a) } => data.action.store(a.bits(), Ordering::Release),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlDataDevice, ()> for State {
+    fn event(state: &mut Self, _: &WlDataDevice, event: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wl_data_device::Event::Enter { serial, x, y, id, .. } => {
+                if let Some((old, _)) = state.offer.take() {
+                    old.destroy();
+                }
+                state.dropped = false;
+                state.pos = (x, y);
+                if let Some(offer) = id {
+                    let files = offer.data::<OfferData>().is_some_and(|d| d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == URI_LIST)));
+                    if files {
+                        offer.accept(serial, Some(URI_LIST.into()));
+                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+                    } else {
+                        offer.accept(serial, None);
+                    }
+                    state.offer = Some((offer, files));
+                    if files {
+                        state.shared.push(Incoming::Motion(x, y));
+                    }
+                }
+            }
+            wl_data_device::Event::Motion { x, y, .. } => {
+                state.pos = (x, y);
+                if state.offer.as_ref().is_some_and(|(_, ok)| *ok) {
+                    state.shared.push(Incoming::Motion(x, y));
+                }
+            }
+            wl_data_device::Event::Leave => {
+                let accepted = state.offer.as_ref().is_some_and(|(_, ok)| *ok);
+                if let Some((offer, _)) = state.offer.take() {
+                    offer.destroy();
+                }
+                if accepted && !std::mem::take(&mut state.dropped) {
+                    state.shared.push(Incoming::Leave);
+                }
+                state.dropped = false;
+            }
+            wl_data_device::Event::Drop => {
+                let Some((offer, accepted)) = state.offer.take() else { return };
+                if !accepted {
+                    offer.destroy();
+                    return;
+                }
+                state.dropped = true;
+                receive_drop(conn.clone(), offer, state.pos, state.shared.clone());
+            }
+            wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, WlDataDevice, [wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferData::default())]);
+}
+
+/// Read the uri list of a dropped offer on a helper thread, then finish it.
+fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared: Arc<Shared>) {
+    let Ok((mut reader, writer)) = std::io::pipe() else {
+        offer.destroy();
+        return;
+    };
+    offer.receive(URI_LIST.into(), writer.as_fd());
+    let _ = conn.flush();
+    drop(writer);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let ok = (&mut reader).take(MAX_OFFER_BYTES).read_to_end(&mut buf).is_ok();
+        let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
+        // finishing is a protocol error unless the compositor negotiated an action
+        if ok && action != 0 {
+            offer.finish();
+        }
+        offer.destroy();
+        let _ = conn.flush();
+        let paths = parse_uri_list(&buf);
+        let moved = action == DndAction::Move.bits();
+        // an empty drop still ends the hover state
+        shared.push(Incoming::Drop { paths, x, y, moved });
+    });
+}
+
+// ------------------------------------------------------------------------- file URIs
+
+/// `file://` URI of an absolute path, percent-encoding every byte but unreserved ones and `/`.
+pub fn file_uri(path: &Path) -> String {
+    let mut s = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+/// Path of a local `file:` URI (empty, `localhost` or no authority); `None` otherwise.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file:").or_else(|| uri.strip_prefix("FILE:"))?;
+    let rest = rest.split(['#', '?']).next()?;
+    let path = match rest.strip_prefix("//") {
+        Some(auth) => {
+            let slash = auth.find('/')?;
+            let host = &auth[..slash];
+            if !(host.is_empty() || host.eq_ignore_ascii_case("localhost")) {
+                return None;
+            }
+            &auth[slash..]
+        }
+        None if rest.starts_with('/') => rest,
+        None => return None,
+    };
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (c, ..) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(PathBuf::from(OsString::from_vec(out)))
+}
+
+/// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
+pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
+    String::from_utf8_lossy(data)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(uri_to_path)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_round_trip() {
+        let odd = PathBuf::from(OsString::from_vec(b"/tmp/bad\xff\xfe name".to_vec()));
+        for p in [
+            PathBuf::from("/home/u/My Files/a b.txt"),
+            PathBuf::from("/tmp/100% done#1?.txt"),
+            PathBuf::from("/tmp/ünï cödé/日本.png"),
+            PathBuf::from("/tmp/a+b=c&d;e,f'g(h)"),
+            odd,
+        ] {
+            let uri = file_uri(&p);
+            assert!(uri.is_ascii() && !uri.contains(' ') && !uri[7..].contains(['#', '?']), "{uri}");
+            assert_eq!(uri_to_path(&uri).as_deref(), Some(p.as_path()));
+        }
+        assert_eq!(file_uri(Path::new("/a b/%")), "file:///a%20b/%25");
+    }
+
+    #[test]
+    fn uri_forms() {
+        assert_eq!(uri_to_path("file:///x/y"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("file://localhost/x%20y"), Some("/x y".into()));
+        assert_eq!(uri_to_path("file:/x/y"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("file:///x/y#frag"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("file:///x/%zz%4"), Some("/x/%zz%4".into()));
+        assert_eq!(uri_to_path("file://otherhost/x"), None);
+        assert_eq!(uri_to_path("https://example.com/x"), None);
+        assert_eq!(uri_to_path("file:relative"), None);
+    }
+
+    #[test]
+    fn uri_list_parsing() {
+        let body = b"# a comment\r\nfile:///a%20b\r\n\r\nhttps://example.com/\r\nfile:///c\nfile:///d%23e\r\n";
+        assert_eq!(parse_uri_list(body), vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]);
+        assert!(parse_uri_list(b"").is_empty());
+    }
+
+    #[test]
+    fn payload_formats() {
+        let p = Payload::new(&[PathBuf::from("/a b"), PathBuf::from("/c")]);
+        assert_eq!(p.for_mime(URI_LIST), Some(&b"file:///a%20b\r\nfile:///c\r\n"[..]));
+        assert_eq!(p.for_mime("x-special/gnome-copied-files"), Some(&b"copy\nfile:///a%20b\nfile:///c"[..]));
+        assert_eq!(p.for_mime("text/plain"), Some(&b"/a b\n/c"[..]));
+        assert_eq!(p.for_mime("image/png"), None);
+        assert_eq!(parse_uri_list(&p.uri_list), vec![PathBuf::from("/a b"), "/c".into()]);
+    }
+}

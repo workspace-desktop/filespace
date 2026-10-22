@@ -16,6 +16,8 @@ mod fs;
 mod gpui_ui;
 #[path = "../model.rs"]
 mod model;
+#[path = "../native_dnd.rs"]
+mod native_dnd;
 #[path = "../query.rs"]
 mod query;
 #[path = "../ui/mod.rs"]
