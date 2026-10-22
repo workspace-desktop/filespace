@@ -74,7 +74,7 @@ pub struct CockpitApp {
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
-    pending_drop: Option<(Result<PathBuf, (bool, String)>, Instant)>,
+    pending_drops: Vec<(u64, Result<PathBuf, (bool, String)>, Instant)>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -158,7 +158,7 @@ impl CockpitApp {
             inspector: InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() },
             popup: None,
             drop_menu: None,
-            pending_drop: None,
+            pending_drops: Vec::new(),
             actions: Vec::new(),
             toasts: Vec::new(),
             templates: Vec::new(),
@@ -1949,6 +1949,38 @@ impl CockpitApp {
         }
     }
 
+    /// Files dropped from another app onto `target`. The other app names the paths, so
+    /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
+    /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
+    /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
+    /// once an operation starts, or abandoned.
+    fn external_drop(&mut self, sources: Vec<PathBuf>, target: Result<PathBuf, (bool, String)>, move_: bool, alt: bool, offer: Option<crate::native_dnd::DropOffer>) {
+        let settle = |app: &Self, done: bool| {
+            if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
+                d.settle_drop(o, done);
+            }
+        };
+        match target {
+            Err((false, msg)) => {
+                settle(self, false);
+                self.toast(msg);
+            }
+            Err((true, msg)) => {
+                settle(self, false);
+                self.toast_err(msg);
+            }
+            Ok(dest_dir) if alt => {
+                self.submit(OpRequest::Link { sources, dest_dir });
+                settle(self, true);
+            }
+            Ok(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
+                self.submit(OpRequest::Copy { sources, dest_dir });
+                settle(self, true);
+            }
+            Ok(dest_dir) => self.actions.push(Action::AskDrop { sources, dest_dir, offer }),
+        }
+    }
+
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
         use ui::views::DropOp;
         let Some(m) = &self.drop_menu else { return };
@@ -2125,52 +2157,38 @@ impl eframe::App for CockpitApp {
         }
 
         // External drops (files dragged in from other apps) land in the folder of the tab or
-        // panel under the pointer (focused panel if unknown). The other app names the paths, so
-        // Cockpit doesn't act on them silently: unless the user chose "Copy" for drops, the
-        // Move / Copy / Link menu (which shows where the files come from) decides; Alt links.
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        // panel under the pointer (focused panel if unknown); see `external_drop`.
         // the tab chip under the pointer last frame (the tab strips record it while drawing)
         let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId, egui::Rect)>>(ui::drop_tab_id())).flatten();
-        // a native drop fixes its target at release: reading the uri list may take a while
-        if self.native_dnd.as_ref().is_some_and(|d| d.take_drop_begun()) {
-            self.pending_drop = Some((self.external_drop_target(&ctx, tab_under), Instant::now()));
-        }
-        if self.pending_drop.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(15)) {
-            self.pending_drop = None;
-        }
-        if !dropped.is_empty() {
-            let target = match self.pending_drop.take() {
-                Some((t, _)) => t,
-                None => self.external_drop_target(&ctx, tab_under),
-            };
-            let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
-            // a held copy offer is finished once an operation starts, or abandoned
-            let offer = self.native_dnd.as_ref().and_then(|d| d.take_drop_offer());
-            let settle = |app: &Self, done: bool| {
-                if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
-                    d.settle_drop(o, done);
-                }
-            };
-            match target {
-                Err((false, msg)) => {
-                    settle(self, false);
-                    self.toast(msg);
-                }
-                Err((true, msg)) => {
-                    settle(self, false);
-                    self.toast_err(msg);
-                }
-                Ok(dest_dir) if alt => {
-                    self.submit(OpRequest::Link { sources: dropped, dest_dir });
-                    settle(self, true);
-                }
-                // Shift is set for a source that negotiated Move: never move without asking
-                Ok(dest_dir) if !shift && self.cfg.drop_action == config::DropChoice::Copy => {
-                    self.submit(OpRequest::Copy { sources: dropped, dest_dir });
-                    settle(self, true);
-                }
-                Ok(dest_dir) => self.actions.push(Action::AskDrop { sources: dropped, dest_dir, offer }),
+        let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
+        if let Some(dnd) = &self.native_dnd {
+            // a native drop fixes its target at release (reading its uri list may take a
+            // while, and drops may overlap): targets are kept per drop id
+            let (begun, drops) = (dnd.take_drops_begun(), dnd.take_drops());
+            for id in begun {
+                let target = self.external_drop_target(&ctx, tab_under);
+                self.pending_drops.push((id, target, Instant::now()));
             }
+            self.pending_drops.retain(|(_, _, t)| t.elapsed() < Duration::from_secs(15));
+            for d in drops {
+                let target = match self.pending_drops.iter().position(|(id, ..)| *id == d.id) {
+                    Some(i) => self.pending_drops.remove(i).1,
+                    None => self.external_drop_target(&ctx, tab_under),
+                };
+                if d.paths.is_empty() {
+                    if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
+                        dnd.settle_drop(o, false);
+                    }
+                    continue;
+                }
+                self.external_drop(d.paths, target, d.moved || shift, alt, d.offer);
+            }
+        }
+        // drops delivered by winit (X11)
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            let target = self.external_drop_target(&ctx, tab_under);
+            self.external_drop(dropped, target, shift, alt, None);
         }
 
         // the Move / Copy menu is modal for the keyboard: Escape cancels it, nothing else

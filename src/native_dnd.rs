@@ -3,7 +3,7 @@
 //! A helper thread runs its own event queue on winit's `wl_display` (as smithay-clipboard
 //! does) with a private `wl_pointer` (for button serials) and `wl_data_device`. Dragging a
 //! [`FileDrag`] out of the window hands it to the compositor as `text/uri-list`; offers
-//! dropped onto the window become egui `dropped_files`. Copy semantics only: Cockpit never
+//! dropped onto the window are delivered by [`NativeDnd::take_drops`]. Copy semantics only: Cockpit never
 //! deletes the sources of a drag that the target performed as a move. X11 is untouched
 //! (winit already handles drops there); every failure degrades to "no native DnD".
 //!
@@ -94,18 +94,17 @@ struct Inner {
     release_pending: bool,
     /// An incoming drag is over the window.
     hovering: bool,
-    /// Modifiers to restore after a drop that faked Shift.
-    restore_modifiers: Option<egui::Modifiers>,
     /// The files of our own outgoing drag while the compositor carries it.
     own_drag: Option<FileDrag>,
     /// Our own drag is over the window (restored as the internal egui drag).
     own_hover: bool,
-    /// An incoming drop was released; its uri list is still being read.
-    drop_begun: bool,
+    /// Incoming drops released since the app last looked (their uri lists are being read).
+    drops_begun: Vec<u64>,
+    /// Incoming drops whose files have been read, for the app ([`NativeDnd::take_drops`]).
+    drops: Vec<NativeDrop>,
+    next_drop: u64,
     /// Copy offers read but not finished yet: the user may still cancel the drop menu.
     held_offers: Vec<(u64, WlDataOffer)>,
-    /// The held offer of the drop whose files are in the current `dropped_files`.
-    delivered_offer: Option<DropOffer>,
     next_offer: u64,
     incoming: Vec<Incoming>,
 }
@@ -114,9 +113,9 @@ enum Incoming {
     /// Surface-local (logical) pointer position of an incoming drag.
     Motion(f64, f64),
     Leave,
-    /// Released at (x, y); the app fixes the target now, before the uri list is read.
-    DropBegin(f64, f64),
-    Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool, offer: Option<DropOffer> },
+    /// Drop `id` released at (x, y); the app fixes its target now, before the list is read.
+    DropBegin(f64, f64, u64),
+    Drop(f64, f64, NativeDrop),
     /// Our own drag entered (with its files, which may be gone from `Inner` by the time
     /// this is injected), left or was dropped onto the window.
     OwnEnter(f64, f64, Option<FileDrag>),
@@ -129,8 +128,11 @@ impl Shared {
         if let Ok(mut i) = self.inner.lock() {
             match e {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
-                Incoming::Leave | Incoming::Drop { .. } => i.hovering = false,
-                Incoming::DropBegin(..) => (i.hovering, i.drop_begun) = (false, true),
+                Incoming::Leave | Incoming::Drop(..) => i.hovering = false,
+                Incoming::DropBegin(_, _, id) => {
+                    i.hovering = false;
+                    i.drops_begun.push(id);
+                }
                 Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
@@ -208,15 +210,15 @@ impl NativeDnd {
         }
     }
 
-    /// An incoming drop was released since the last call (its files follow once read).
-    pub fn take_drop_begun(&self) -> bool {
-        self.shared.inner.lock().is_ok_and(|mut i| std::mem::take(&mut i.drop_begun))
+    /// Ids of incoming drops released since the last call; their files follow (with the same
+    /// id) from [`Self::take_drops`] once read, so the app can fix each target at release.
+    pub fn take_drops_begun(&self) -> Vec<u64> {
+        self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops_begun)).unwrap_or_default()
     }
 
-    /// The copy offer of the drop delivered in this frame's `dropped_files`, kept open until
-    /// the app decides; pass it to [`Self::settle_drop`].
-    pub fn take_drop_offer(&self) -> Option<DropOffer> {
-        self.shared.inner.lock().ok()?.delivered_offer.take()
+    /// Incoming drops whose files were read (each keeps its id, paths and held offer together).
+    pub fn take_drops(&self) -> Vec<NativeDrop> {
+        self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops)).unwrap_or_default()
     }
 
     /// Finish (`done`: an operation was started) or abandon a held copy offer. Finishing
@@ -264,17 +266,12 @@ impl NativeDnd {
 
     /// Feed native events into egui (call from `App::raw_input_hook`): releases the button
     /// the compositor grabbed for an outgoing drag and turns incoming drags into pointer
-    /// motion, `hovered_files` and `dropped_files`.
+    /// motion and `hovered_files` (their files come from [`Self::take_drops`]).
     pub fn inject(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Ok(mut inner) = self.shared.inner.lock() else { return };
         let zoom = ctx.zoom_factor().max(0.01);
         let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
         let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
-        if let Some(m) = inner.restore_modifiers.take()
-            && !raw.events.iter().any(|e| matches!(e, egui::Event::ModifiersChanged(_)))
-        {
-            raw.events.insert(0, egui::Event::ModifiersChanged(m));
-        }
         if std::mem::take(&mut inner.release_pending) {
             let pos = latest.unwrap_or_default();
             raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
@@ -284,18 +281,12 @@ impl NativeDnd {
             match e {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
-                Incoming::DropBegin(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
-                Incoming::Drop { paths, x, y, moved, offer } => {
-                    inner.delivered_offer = offer;
+                Incoming::DropBegin(x, y, _) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
+                Incoming::Drop(x, y, drop) => {
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
-                    // Shift tells the app the source negotiated a move; the app then asks instead
-                    // of moving (a peer must not be able to move files it names on its own)
-                    if moved && !modifiers.shift {
-                        raw.events.push(egui::Event::ModifiersChanged(modifiers | egui::Modifiers::SHIFT));
-                        inner.restore_modifiers = Some(modifiers);
-                    }
                     raw.hovered_files.clear();
-                    raw.dropped_files.extend(paths.into_iter().map(|path| Arc::new(DroppedPath(path)) as egui::DroppedFileHandle));
+                    // not egui's `dropped_files`: that would merge overlapping drops
+                    inner.drops.push(drop);
                 }
                 Incoming::OwnEnter(x, y, drag) => {
                     if let Some(d) = drag {
@@ -342,21 +333,19 @@ impl Drop for NativeDnd {
     }
 }
 
+/// Files dropped from another app: `id` matches [`NativeDnd::take_drops_begun`], `moved`
+/// is the action the source negotiated, `offer` a held copy offer to settle.
+#[derive(Debug)]
+pub struct NativeDrop {
+    pub id: u64,
+    pub paths: Vec<PathBuf>,
+    pub moved: bool,
+    pub offer: Option<DropOffer>,
+}
+
 /// A dropped copy offer held open until the app decides (see [`NativeDnd::settle_drop`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DropOffer(u64);
-
-#[derive(Debug)]
-struct DroppedPath(PathBuf);
-
-impl egui::DroppedFile for DroppedPath {
-    fn path(&self) -> &Path {
-        &self.0
-    }
-    fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
-    }
-}
 
 // ------------------------------------------------------------------------- outgoing data
 
@@ -728,8 +717,13 @@ impl Dispatch<WlDataDevice, ()> for State {
                     state.shared.push(Incoming::OwnDrop(state.pos.0, state.pos.1));
                     return;
                 }
-                state.shared.push(Incoming::DropBegin(state.pos.0, state.pos.1));
-                receive_drop(conn.clone(), offer, state.pos, state.shared.clone());
+                let id = state.shared.inner.lock().map(|mut i| {
+                    i.next_drop += 1;
+                    i.next_drop
+                });
+                let id = id.unwrap_or_default();
+                state.shared.push(Incoming::DropBegin(state.pos.0, state.pos.1, id));
+                receive_drop(conn.clone(), offer, state.pos, id, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
             _ => {}
@@ -740,7 +734,7 @@ impl Dispatch<WlDataDevice, ()> for State {
 }
 
 /// Read the uri list of a dropped offer on a helper thread, then finish it.
-fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared: Arc<Shared>) {
+fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), id: u64, shared: Arc<Shared>) {
     let Ok((mut reader, writer)) = std::io::pipe() else {
         offer.destroy();
         return;
@@ -776,7 +770,7 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
             let _ = conn.flush();
         }
         // an empty drop still ends the hover state
-        shared.push(Incoming::Drop { paths, x, y, moved, offer: held });
+        shared.push(Incoming::Drop(x, y, NativeDrop { id, paths, moved, offer: held }));
     });
     if let Ok(mut w) = sh.workers.lock() {
         w.retain(|t| !t.is_finished());
