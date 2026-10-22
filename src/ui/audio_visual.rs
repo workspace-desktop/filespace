@@ -30,7 +30,9 @@ impl AudioView {
 const W: usize = 1200;
 const H: usize = 320;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;
+/// Single picture without caching (the GPUI frontend).
 #[derive(Default)]
+#[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
 pub struct AudioVisual {
     key: Option<(PathBuf, AudioView)>,
     cancel: Arc<AtomicBool>,
@@ -41,6 +43,7 @@ impl Drop for AudioVisual {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+#[cfg_attr(not(feature = "gpui-ui"), allow(dead_code))]
 impl AudioVisual {
     pub fn sync(&mut self, path: &Path, mode: AudioView, duration: f64, ctx: &egui::Context) {
         if mode != AudioView::None && duration <= 0. {
@@ -64,7 +67,7 @@ impl AudioVisual {
         let (cancel, out, ctx) = (self.cancel.clone(), self.result.clone(), ctx.clone());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            let result = render(&key.0, mode, &cancel).map(|rgba| {
+            let result = render(&key.0, mode, None, W, &cancel).map(|rgba| {
                 ctx.load_texture(
                     "audio-visual",
                     egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba),
@@ -81,39 +84,244 @@ impl AudioVisual {
         self.result.lock().ok()?.clone()
     }
 }
-fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+/// One audio picture: a file at a given modification version, in one view mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualKey {
+    pub path: PathBuf,
+    pub version: u64,
+    pub mode: AudioView,
+}
+
+/// Finished pictures kept for files the user has looked at.
+const VISITED: usize = 6;
+/// Neighbor pictures rendered at the same time (the current file always starts at once).
+const PREFETCH_PARALLEL: usize = 2;
+
+struct Slot {
+    key: VisualKey,
+    cancel: Arc<AtomicBool>,
+    result: ResultSlot,
+    started: bool,
+    /// Shown at least once (kept in the visited LRU once finished).
+    visited: bool,
+    used: u64,
+}
+impl Slot {
+    fn done(&self) -> bool {
+        self.result.lock().map(|r| r.is_some()).unwrap_or(true)
+    }
+    fn start(&mut self, delay: Duration, ctx: &egui::Context) {
+        self.started = true;
+        let (key, cancel, out, ctx) = (self.key.clone(), self.cancel.clone(), self.result.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // debounce: holding an arrow key passes through many files
+            std::thread::sleep(delay);
+            let result = render(&key.path, key.mode, None, W, &cancel).map(|rgba| {
+                ctx.load_texture("audio-visual", egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba), egui::TextureOptions::LINEAR)
+            });
+            if !cancel.load(Ordering::Relaxed) {
+                *out.lock().unwrap() = Some(result);
+                crate::ui::wake::request(&ctx);
+            }
+        });
+    }
+}
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whole-track pictures for the current file, the last [`VISITED`] files that finished, and
+/// the files one arrow-key press away (rendered ahead, dropped when no longer adjacent
+/// unless they were visited).
+#[derive(Default)]
+pub struct AudioCache {
+    slots: Vec<Slot>,
+    clock: u64,
+}
+impl AudioCache {
+    /// Make `current` the shown picture and keep `neighbors` warm. Call every frame the
+    /// picture is visible; returns the current result once it is ready.
+    pub fn sync(&mut self, current: &VisualKey, neighbors: &[VisualKey], ctx: &egui::Context) -> Option<Result<egui::TextureHandle, String>> {
+        self.clock += 1;
+        let clock = self.clock;
+        let wanted = |k: &VisualKey| k == current || neighbors.contains(k);
+        // unfinished or never-shown pictures that are no longer adjacent are dropped (cancelled)
+        self.slots.retain(|s| wanted(&s.key) || (s.visited && s.done()));
+        for k in std::iter::once(current).chain(neighbors) {
+            if !self.slots.iter().any(|s| &s.key == k) {
+                let slot = Slot { key: k.clone(), cancel: Default::default(), result: Default::default(), started: false, visited: false, used: clock };
+                self.slots.push(slot);
+            }
+        }
+        let i = self.slots.iter().position(|s| &s.key == current)?;
+        let cur = &mut self.slots[i];
+        (cur.visited, cur.used) = (true, clock);
+        if !cur.started {
+            cur.start(Duration::from_millis(100), ctx);
+        }
+        let current_done = cur.done();
+        // least recently shown finished pictures go first
+        loop {
+            let kept: Vec<usize> = (0..self.slots.len()).filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key)).collect();
+            if kept.len() + 1 <= VISITED {
+                break;
+            }
+            let Some(&oldest) = kept.iter().min_by_key(|&&j| self.slots[j].used) else { break };
+            self.slots.remove(oldest);
+        }
+        if current_done {
+            let mut running = self.slots.iter().filter(|s| &s.key != current && s.started && !s.done()).count();
+            for n in neighbors {
+                if running >= PREFETCH_PARALLEL {
+                    break;
+                }
+                if let Some(s) = self.slots.iter_mut().find(|s| &s.key == n && !s.started) {
+                    s.start(Duration::ZERO, ctx);
+                    running += 1;
+                }
+            }
+        }
+        self.slots.iter().find(|s| &s.key == current)?.result.lock().ok()?.clone()
+    }
+    /// Pictures held (finished or in progress).
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+/// Width of the zoomed-in picture of a time window.
+pub const DETAIL_W: usize = 2048;
+
+/// A sharper picture of one time window, rendered when the view is zoomed in.
+#[derive(Default)]
+pub struct DetailVisual {
+    request: Option<(VisualKey, f64, f64)>,
+    cancel: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>,
+}
+impl Drop for DetailVisual {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+impl DetailVisual {
+    /// Render `key` between `start` and `end` seconds (replaces any previous request).
+    pub fn request(&mut self, key: &VisualKey, start: f64, end: f64, ctx: &egui::Context) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.result = Arc::new(Mutex::new(None));
+        self.request = Some((key.clone(), start, end));
+        let (key, cancel, out, ctx) = (key.clone(), self.cancel.clone(), self.result.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = render(&key.path, key.mode, Some((start, end - start)), DETAIL_W, &cancel).map(|rgba| {
+                ctx.load_texture("audio-detail", egui::ColorImage::from_rgba_unmultiplied([DETAIL_W, H], &rgba), egui::TextureOptions::LINEAR)
+            });
+            if !cancel.load(Ordering::Relaxed) {
+                *out.lock().unwrap() = Some(result);
+                crate::ui::wake::request(&ctx);
+            }
+        });
+    }
+    /// The requested window (start, end seconds) for `key`, if one was requested.
+    pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64)> {
+        self.request.as_ref().filter(|r| &r.0 == key).map(|r| (r.1, r.2))
+    }
+    /// The finished picture and its window for `key`.
+    pub fn ready(&self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
+        let (start, end) = self.requested(key)?;
+        match self.result.lock().ok()?.as_ref()? {
+            Ok(tex) => Some((start, end, tex.clone())),
+            Err(_) => None,
+        }
+    }
+}
+
+/// Visible part of the track as fractions of its duration (time axis only).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TimeZoom {
+    pub start: f64,
+    pub end: f64,
+}
+impl Default for TimeZoom {
+    fn default() -> Self {
+        Self { start: 0., end: 1. }
+    }
+}
+impl TimeZoom {
+    pub fn len(&self) -> f64 {
+        self.end - self.start
+    }
+    pub fn zoomed(&self) -> bool {
+        self.len() < 0.999
+    }
+    /// Track fraction at `x` ∈ [0, 1] across the visible window.
+    pub fn at(&self, x: f64) -> f64 {
+        self.start + x.clamp(0., 1.) * self.len()
+    }
+    /// Scale the window by `factor` (> 1 zooms in) keeping the point at `x` ∈ [0, 1] fixed.
+    /// `min_len` is the smallest window as a fraction of the track.
+    pub fn zoom(&mut self, factor: f64, x: f64, min_len: f64) {
+        if !(factor.is_finite() && factor > 0.) {
+            return;
+        }
+        let x = x.clamp(0., 1.);
+        let anchor = self.at(x);
+        let len = (self.len() / factor).clamp(min_len.min(1.), 1.);
+        self.start = anchor - x * len;
+        self.end = self.start + len;
+        self.clamp();
+    }
+    /// Shift the window by `delta` track fractions.
+    pub fn pan(&mut self, delta: f64) {
+        if delta.is_finite() {
+            self.start += delta;
+            self.end += delta;
+            self.clamp();
+        }
+    }
+    fn clamp(&mut self) {
+        let len = self.len().clamp(0., 1.);
+        self.start = self.start.clamp(0., 1. - len);
+        self.end = self.start + len;
+    }
+}
+
+/// Render `mode` for the whole track, or for `window` (start, length in seconds), as a
+/// `width` × `H` RGBA picture.
+fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
     let tool = crate::fs::launch::find_in_path("ffmpeg")
         .ok_or("Install ffmpeg to enable audio visualizations")?;
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
+    // short windows keep more samples per pixel
+    let rate = if window.is_some() { 44100 } else { 22050 };
     let filter = match mode {
-        AudioView::Waveform => {
-            "aformat=channel_layouts=mono,aresample=22050,showwavespic=s=1200x320:colors=0xee813b:scale=sqrt:filter=peak,format=rgba"
-        }
-        _ => {
-            "aformat=channel_layouts=mono,aresample=22050,showspectrumpic=s=1200x320:legend=0:scale=log:fscale=log:color=magma,format=rgba"
-        }
+        AudioView::Waveform => format!(
+            "aformat=channel_layouts=mono,aresample={rate},showwavespic=s={width}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba"
+        ),
+        _ => format!(
+            "aformat=channel_layouts=mono,aresample={rate},showspectrumpic=s={width}x{H}:legend=0:scale=log:fscale=log:color=magma,format=rgba"
+        ),
     };
+    let (seek, length) = window.map(|(start, len)| (start.max(0.), len.clamp(0.01, 1800.))).unwrap_or((0., 1800.));
     let mut command = Command::new(tool);
+    command.args(["-v", "error", "-nostdin", "-threads", "1", "-filter_complex_threads", "1", "-protocol_whitelist", "file,pipe"]);
+    if seek > 0. {
+        command.args(["-ss", &format!("{seek:.3}")]);
+    }
     command
         .args([
-            "-v",
-            "error",
-            "-nostdin",
-            "-threads",
-            "1",
-            "-filter_complex_threads",
-            "1",
-            "-protocol_whitelist",
-            "file,pipe",
+            "-t",
+            &format!("{length:.3}"),
             "-i",
             "/proc/self/fd/0",
-            "-t",
-            "1800",
             "-filter_complex",
-            filter,
+            &filter,
             "-frames:v",
             "1",
             "-threads",
@@ -149,7 +357,8 @@ fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, 
         if nonblocking == -1 {
             return Err("Could not read audio analysis".into());
         }
-        let mut bytes = Vec::with_capacity(W * H * 4);
+        let size = width * H * 4;
+        let mut bytes = Vec::with_capacity(size);
         let mut chunk = [0; 16384];
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -161,14 +370,14 @@ fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, 
             match stdout.read(&mut chunk) {
                 Ok(0) => {
                     if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                        if status.success() && bytes.len() == W * H * 4 {
+                        if status.success() && bytes.len() == size {
                             return Ok(bytes);
                         }
                         return Err("Audio visualization unavailable for this file; playback is still available".into());
                     }
                 }
                 Ok(n) => {
-                    if bytes.len() + n > W * H * 4 {
+                    if bytes.len() + n > size {
                         return Err("Invalid audio picture".into());
                     }
                     bytes.extend_from_slice(&chunk[..n]);
@@ -208,11 +417,55 @@ mod tests {
         assert_eq!(fraction(1., 0.), 0.);
     }
     #[test]
+    fn time_zoom_keeps_anchor_and_bounds() {
+        let mut z = TimeZoom::default();
+        z.zoom(4., 0.5, 0.001);
+        assert!((z.start - 0.375).abs() < 1e-9 && (z.end - 0.625).abs() < 1e-9);
+        z.zoom(2., 0., 0.001);
+        assert!((z.start - 0.375).abs() < 1e-9 && (z.len() - 0.125).abs() < 1e-9);
+        z.pan(10.);
+        assert_eq!((z.start, z.end), (0.875, 1.));
+        z.pan(-10.);
+        assert_eq!(z.start, 0.);
+        z.zoom(1e9, 0.3, 0.01);
+        assert!((z.len() - 0.01).abs() < 1e-9);
+        z.zoom(1e-9, 0.3, 0.01);
+        assert_eq!(z, TimeZoom::default());
+        z.zoom(f64::NAN, 0.5, 0.01);
+        assert_eq!(z, TimeZoom::default());
+    }
+    #[test]
+    fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
+        let ctx = egui::Context::default();
+        let key = |n: usize| VisualKey { path: PathBuf::from(format!("/nonexistent/{n}.wav")), version: 0, mode: AudioView::Waveform };
+        let mut cache = AudioCache::default();
+        let wait = |cache: &mut AudioCache, k: &VisualKey, n: &[VisualKey]| {
+            let start = Instant::now();
+            while cache.sync(k, n, &ctx).is_none() {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        for i in 0..10 {
+            wait(&mut cache, &key(i), &[]);
+        }
+        assert_eq!(cache.len(), VISITED);
+        // neighbors are added; unvisited ones vanish once they are no longer adjacent
+        wait(&mut cache, &key(20), &[key(21), key(22)]);
+        assert!(cache.slots.iter().any(|s| s.key == key(21)));
+        wait(&mut cache, &key(30), &[]);
+        assert!(!cache.slots.iter().any(|s| s.key == key(21) || s.key == key(22)));
+        assert!(cache.slots.iter().any(|s| s.key == key(20)));
+        assert_eq!(cache.len(), VISITED);
+    }
+    #[test]
     fn cancelled_analysis_never_starts_helper() {
         assert_eq!(
             render(
                 Path::new("/nonexistent"),
                 AudioView::Waveform,
+                None,
+                W,
                 &AtomicBool::new(true)
             )
             .unwrap_err(),
@@ -278,8 +531,11 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let wave = render(&path, AudioView::Waveform, &AtomicBool::new(false)).unwrap();
-        let spectrum = render(&path, AudioView::Spectrogram, &AtomicBool::new(false)).unwrap();
+        let wave = render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap();
+        let spectrum = render(&path, AudioView::Spectrogram, None, W, &AtomicBool::new(false)).unwrap();
+        let detail = render(&path, AudioView::Waveform, Some((0.25, 0.5)), DETAIL_W, &AtomicBool::new(false)).unwrap();
+        assert_eq!(detail.len(), DETAIL_W * H * 4);
+        assert!(detail.chunks_exact(4).any(|p| p[3] > 0 && p[0] > 80));
         assert_eq!(wave.len(), W * H * 4);
         assert_eq!(spectrum.len(), W * H * 4);
         assert_ne!(wave, spectrum);

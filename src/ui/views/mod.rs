@@ -556,12 +556,38 @@ pub fn nav_to(tab: &mut Tab, items: &[&Entry], nav: Nav, m: Modifiers, step: &dy
 
 /// Standard keyboard handling for a view (Escape + navigation keys).
 pub fn keyboard(ui: &Ui, tab: &mut Tab, items: &[&Entry], focused: bool, step: &dyn Fn(usize, Nav) -> Option<usize>) {
-    if !keyboard_allowed(ui, tab, focused) {
+    if keyboard_allowed(ui, tab, focused) {
+        handle_escape(ui, tab);
+        for (nav, m) in take_nav_keys(ui) {
+            nav_to(tab, items, nav, m, step);
+        }
+    }
+    update_neighbors(tab, items, step);
+}
+
+/// Record the items that Up/Down/Left/Right would move the cursor to. The cursor is only
+/// searched for again when the cursor, the item list or the layout changed.
+fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -> Option<usize>) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tab.cursor.hash(&mut h);
+    (items.len(), items.first().map(|e| *e as *const Entry as usize), items.last().map(|e| *e as *const Entry as usize)).hash(&mut h);
+    // layout signature: where the steps go from the first item
+    [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);
+    let key = h.finish();
+    if tab.nav_neighbors.key == key {
         return;
     }
-    handle_escape(ui, tab);
-    for (nav, m) in take_nav_keys(ui) {
-        nav_to(tab, items, nav, m, step);
+    tab.nav_neighbors.key = key;
+    tab.nav_neighbors.paths.clear();
+    let Some(pos) = tab.cursor.as_deref().and_then(|c| items.iter().position(|e| e.path == c)) else { return };
+    for nav in [Nav::Up, Nav::Down, Nav::Left, Nav::Right] {
+        if let Some(i) = step(pos, nav).filter(|&i| i != pos) {
+            let p = &items[i].path;
+            if !tab.nav_neighbors.paths.contains(p) {
+                tab.nav_neighbors.paths.push(p.clone());
+            }
+        }
     }
 }
 

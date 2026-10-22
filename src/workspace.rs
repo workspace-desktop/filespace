@@ -114,6 +114,16 @@ pub struct Tab {
     /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.
     /// Empty unless the tab is in Tree view.
     pub tree_rows: std::sync::Arc<Vec<(usize, crate::model::Entry)>>,
+    /// Items one arrow-key press away from the cursor in the current view layout (the
+    /// Inspector warms their previews). Maintained by the views.
+    pub nav_neighbors: NavNeighbors,
+}
+
+/// Cursor neighbors plus the layout signature they were computed for.
+#[derive(Debug, Default)]
+pub struct NavNeighbors {
+    pub(crate) key: u64,
+    pub paths: Vec<PathBuf>,
 }
 
 impl Tab {
@@ -154,6 +164,7 @@ impl Tab {
             cursor_hint: None,
             remembered_cursor: Default::default(),
             tree_rows: Default::default(),
+            nav_neighbors: Default::default(),
         }
     }
 
