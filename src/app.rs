@@ -1615,6 +1615,7 @@ impl CockpitApp {
             let changed = t.visible_dirty;
             if t.visible_dirty {
                 t.visible = crate::query::compute_visible(t, cfg, &stats);
+                t.visible_gen += 1;
                 t.tree_rows = if t.tree_active() {
                     std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats))
                 } else {
@@ -2066,18 +2067,25 @@ impl eframe::App for CockpitApp {
         // External drops (files dragged in from other apps): copy into the folder of the panel
         // under the pointer (focused panel if unknown); Shift moves, Alt links.
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        // the tab chip under the pointer last frame (the tab strips record it while drawing)
+        let tab_under = ctx.data_mut(|d| d.remove_temp::<Option<(PanelId, TabId)>>(ui::drop_tab_id())).flatten();
         if !dropped.is_empty() {
             let pointer = ctx.input(|i| i.pointer.latest_pos());
+            let on_tab = tab_under.and_then(|(pid, tid)| {
+                self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
+            });
             let target = pointer.and_then(|pos| {
                 self.ws.panels.iter().find(|p| {
                     ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id))).is_some_and(|r| r.contains(pos))
                 })
             });
-            let dest_dir = target.map(|p| p.tab().location.clone()).unwrap_or_else(|| self.current_dir());
+            let dest_dir = on_tab.clone().or_else(|| target.map(|p| p.tab().location.clone())).unwrap_or_else(|| self.current_dir());
             let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
-            if pointer.is_some() && target.is_none() {
+            if pointer.is_some() && target.is_none() && on_tab.is_none() {
                 // over the sidebar or inspector: don't guess a destination
                 self.toast("Drop files onto a folder view to copy them there");
+            } else if crate::fs::trash::is_trash_dir(&dest_dir) {
+                self.toast("Files from other apps can't be dropped into the Trash");
             } else if !dest_dir.is_dir() {
                 self.toast_err(format!("Cannot drop into {}", dest_dir.display()));
             } else if alt {

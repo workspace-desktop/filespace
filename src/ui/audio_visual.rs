@@ -332,9 +332,16 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
     let tool = crate::fs::launch::find_in_path("ffmpeg")
         .ok_or("Install ffmpeg to enable audio visualizations")?;
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
-    // never decode more than MAX_SECONDS only to discard the picture of a longer track
-    if window.is_none() && probe_duration(path, cancel).is_some_and(|d| d > MAX_SECONDS) {
-        return Err(TOO_LONG.into());
+    // never decode more than MAX_SECONDS only to discard the picture of a longer track; a
+    // length that can't be read is treated the same way (the decode would be unbounded)
+    if window.is_none() {
+        crate::fs::launch::find_in_path("ffprobe").ok_or("Install ffprobe (part of ffmpeg) to enable audio visualizations")?;
+        match probe_duration(path, cancel) {
+            Some(d) if d > MAX_SECONDS => return Err(TOO_LONG.into()),
+            Some(_) => {}
+            None if cancel.load(Ordering::Relaxed) => return Err("Cancelled".into()),
+            None => return Err("Could not read the length of this track".into()),
+        }
     }
     // short windows keep more samples per pixel
     let rate = if window.is_some() { 44100 } else { 22050 };
@@ -563,9 +570,9 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("cockpit-audio-long-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("long.opus");
-        // 31 minutes of near-silence encodes quickly and small
-        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1860", "-c:a", "libopus", "-b:a", "6k", "-y"]).arg(&path).status().unwrap().success());
+        let path = dir.join("long.flac");
+        // 31 minutes of silence encodes quickly and small (FLAC is built into every ffmpeg)
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1860", "-c:a", "flac", "-y"]).arg(&path).status().unwrap().success());
         assert!(probe_duration(&path, &AtomicBool::new(false)).is_some_and(|d| d > MAX_SECONDS));
         let start = Instant::now();
         assert_eq!(render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap_err(), TOO_LONG);

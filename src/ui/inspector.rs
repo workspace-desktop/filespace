@@ -1123,8 +1123,9 @@ fn timestamp(seconds: f64) -> String {
 
 fn clock(seconds: f64, precise: bool) -> String {
     if !precise { return timestamp(seconds); }
-    let s = seconds.max(0.0);
-    format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0)
+    // round once to tenths so 59.96 s reads 1:00.0, not 0:60.0
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1717,6 +1718,13 @@ fn group_digits(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn precise_clock_rolls_over_minutes() {
+        assert_eq!(clock(59.96, true), "1:00.0");
+        assert_eq!(clock(125.34, true), "2:05.3");
+        assert_eq!(clock(0.0, true), "0:00.0");
+    }
 
     fn lines_of(s: &str) -> Vec<&str> {
         let (r, _) = split_lines(s);

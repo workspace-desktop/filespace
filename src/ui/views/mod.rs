@@ -577,7 +577,7 @@ pub fn keyboard(ui: &Ui, tab: &mut Tab, items: &[&Entry], focused: bool, step: &
 fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -> Option<usize>) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    tab.cursor.hash(&mut h);
+    (&tab.cursor, tab.visible_gen).hash(&mut h);
     (items.len(), items.first().map(|e| *e as *const Entry as usize), items.last().map(|e| *e as *const Entry as usize)).hash(&mut h);
     // layout signature: where the steps go from the first item
     [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);

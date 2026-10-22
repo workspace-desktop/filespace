@@ -42,7 +42,7 @@ const URI_LIST: &str = "text/uri-list";
 /// into the internal drag again (folder, tab and sidebar targets, Move by default).
 const OWN_MIME: &str = "application/x-cockpit-drag";
 const BTN_LEFT: u32 = 0x110;
-/// Upper bound for an incoming uri list; larger offers are truncated.
+/// Upper bound for an incoming uri list; larger offers keep only their complete lines.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
 /// Wayland drag-and-drop bridge. `None` from [`NativeDnd::new`] means "not available".
@@ -363,6 +363,8 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64) -> Option<Vec<u8>> {
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n.min((limit as usize).saturating_sub(buf.len()))]);
                 if buf.len() as u64 >= limit {
+                    // the last line may be cut mid-URI (and name a different, shorter path)
+                    buf.truncate(buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
                     return Some(buf);
                 }
             }
@@ -722,6 +724,18 @@ pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_offers_keep_complete_lines() {
+        let (mut r, mut w) = std::io::pipe().unwrap();
+        w.write_all(b"file:///a\nfile:///home/u/report.pdf\n").unwrap();
+        drop(w);
+        assert_eq!(read_pipe(&mut r, 20).unwrap(), b"file:///a\n");
+        let (mut r, mut w) = std::io::pipe().unwrap();
+        w.write_all(b"file:///a\n").unwrap();
+        drop(w);
+        assert_eq!(read_pipe(&mut r, 1 << 20).unwrap(), b"file:///a\n");
+    }
 
     #[test]
     fn uri_round_trip() {

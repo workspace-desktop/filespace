@@ -219,6 +219,33 @@ fn body_font(ui: &Ui) -> FontId {
 // ================================================================================== tab strip
 
 #[allow(clippy::too_many_arguments)]
+/// A tab chip `r` showing `t` as a drop target. Files dragged inside Cockpit drop into its
+/// folder (same handling as the sidebar: a Trash tab trashes restorably); the chip under the
+/// pointer is also recorded for drops from other apps ([`crate::ui::drop_tab_id`]). Returns
+/// whether a drag is over the chip.
+fn tab_drop_target(ui: &Ui, sh: &mut Shared, pid: crate::workspace::PanelId, t: &Tab, r: Rect, drag: Option<&FileDrag>, mods: &Modifiers) -> bool {
+    if !ui.rect_contains_pointer(r) {
+        return false;
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::drop_tab_id(), Some((pid, t.id))));
+    let external = ui.input(|i| !i.raw.hovered_files.is_empty());
+    if drag.is_none() && !external {
+        return false;
+    }
+    let virtual_dir = crate::fs::starred::is_virtual(&t.location) || (external && crate::fs::trash::is_trash_dir(&t.location));
+    if !virtual_dir && drag.is_none_or(|d| views::can_drop(&d.paths, &t.location)) {
+        let accent = sh.theme.accent;
+        ui.painter().rect(r, 8.0, accent.gamma_multiply(0.25), Stroke::new(1.0, accent), StrokeKind::Inside);
+        if let Some(d) = drag
+            && ui.input(|i| i.pointer.any_released())
+        {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            crate::ui::sidebar::drop_files_into(sh, d, &t.location, mods);
+        }
+    }
+    true
+}
+
 fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, role: HeaderRole, strip: Rect, area: (f32, f32)) {
     let theme = sh.theme;
     let pid = panel.id;
@@ -261,6 +288,8 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
     let mut actions: Vec<Action> = Vec::new();
     let avail = (right - left).max(40.0);
 
+    let file_drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
+    let mods = ui.input(|i| i.modifiers);
     if n == 1 {
         // a single tab reads as the window title (like an autohiding AdwTabBar)
         let t = &panel.tabs[0];
@@ -281,6 +310,8 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
         if focused && !role.window {
             p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
         }
+        tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods);
+        let p = ui.painter();
         let fg = if focused || !role.window { theme.text } else { theme.text_dim };
         let tx = r.left() + 12.0;
         p.galley(pos2(tx, cy - g.size().y / 2.0), g.clone(), fg);
@@ -312,8 +343,6 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
         let scroll_active = ui.ctx().data(|d| d.get_temp::<usize>(last_active_id)) != Some(active);
         ui.ctx().data_mut(|d| d.insert_temp(last_active_id, active));
 
-        let file_drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
-        let mods = ui.input(|i| i.modifiers);
         let now = ui.input(|i| i.time);
         let spring_id = Id::new(("tab_spring", pid));
         let mut spring_target = None;
@@ -351,27 +380,17 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(r.right() + 2.0, r.y_range().shrink(9.0), Stroke::new(1.0, theme.separator));
                     }
-                    // files dragged onto a tab: drop into its folder; hovering an inactive tab a moment
-                    // opens it (and it stays a drop target once active)
-                    if let Some(d) = file_drag.as_ref().filter(|_| ui.rect_contains_pointer(r)) {
-                        if !is_active {
-                            spring_target = Some(i);
-                            let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
-                            if opens_at.0 != t.id {
-                                ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
-                            } else if now - opens_at.1 > TAB_SPRING_SECS {
-                                actions.push(Action::ActivateTab { panel: pid, index: i });
-                            } else {
-                                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                            }
-                        }
-                        if views::can_drop(&d.paths, &t.location) && !crate::fs::starred::is_virtual(&t.location) {
-                            p.rect(r, 8.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
-                            if ui.input(|i| i.pointer.any_released()) {
-                                egui::DragAndDrop::clear_payload(ui.ctx());
-                                // same handling as the sidebar (a Trash tab trashes restorably)
-                                crate::ui::sidebar::drop_files_into(sh, d, &t.location, &mods);
-                            }
+                    // files dragged onto a tab drop into its folder; hovering an inactive tab a
+                    // moment opens it (and it stays a drop target once active)
+                    if tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods) && !is_active {
+                        spring_target = Some(i);
+                        let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
+                        if opens_at.0 != t.id {
+                            ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
+                        } else if now - opens_at.1 > TAB_SPRING_SECS {
+                            actions.push(Action::ActivateTab { panel: pid, index: i });
+                        } else {
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                         }
                     }
                     let fg = if is_active { theme.text } else { theme.text_dim };
