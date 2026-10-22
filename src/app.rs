@@ -1133,12 +1133,15 @@ impl CockpitApp {
 
     fn open_file(&mut self, p: &Path) {
         // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
-        if launch::is_appimage(p) && !launch::is_executable(p) {
+        if launch::is_appimage(p)
+            && !launch::is_executable(p)
+            && let Some(id) = launch::file_id(p)
+        {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             self.actions.push(Action::Confirm {
                 title: "Run AppImage".into(),
                 message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Box::new(Action::RunAppImage(p.to_path_buf())),
+                then: Box::new(Action::RunAppImage(p.to_path_buf(), id)),
             });
             return;
         }
@@ -1313,10 +1316,11 @@ impl CockpitApp {
             Action::HidePlace(p) => {
                 if !self.cfg.hidden_places.contains(&p) { self.cfg.hidden_places.push(p); self.cfg_dirty = true; }
             }
-            Action::RunAppImage(p) => match launch::make_executable(&p) {
-                Ok(()) => self.open_file(&p),
-                Err(e) => self.toast_err(format!("Could not make {} executable: {e}", p.display())),
-            },
+            Action::RunAppImage(p, id) => {
+                if let Err(e) = launch::run_appimage(&p, id) {
+                    self.toast_err(format!("Could not run {}: {e}", p.display()));
+                }
+            }
             Action::AskDrop { sources, dest_dir } => {
                 let pos = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
                 self.drop_menu = Some(DropMenu { sources, dest_dir, pos });

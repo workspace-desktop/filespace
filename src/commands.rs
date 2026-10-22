@@ -186,8 +186,8 @@ pub enum Action {
     SetShowRecentLocations(bool),
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
     AskDrop { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    /// Set the execute bit on an AppImage, then run it.
-    RunAppImage(PathBuf),
+    /// Set the execute bit on the AppImage that was confirmed (device, inode), then run it.
+    RunAppImage(PathBuf, (u64, u64)),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),
