@@ -165,7 +165,7 @@ impl AudioCache {
         // least recently shown finished pictures go first
         loop {
             let kept: Vec<usize> = (0..self.slots.len()).filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key)).collect();
-            if kept.len() + 1 <= VISITED {
+            if kept.len() < VISITED {
                 break;
             }
             let Some(&oldest) = kept.iter().min_by_key(|&&j| self.slots[j].used) else { break };

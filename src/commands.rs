@@ -184,6 +184,8 @@ pub enum Action {
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
     SetShowRecentLocations(bool),
+    /// Set the execute bit on an AppImage, then run it.
+    RunAppImage(PathBuf),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),

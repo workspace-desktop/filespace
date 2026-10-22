@@ -101,9 +101,21 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
+/// `*.AppImage` (any case) that is not a folder.
+pub fn is_appimage(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage")) && !path.is_dir()
+}
+
+/// Add execute permission wherever read permission is set (like `chmod +x` with a 022 umask).
+pub fn make_executable(path: &Path) -> Result<(), String> {
+    let meta = open_regular_file(path).and_then(|f| f.metadata()).map_err(|e| e.to_string())?;
+    let mode = meta.permissions().mode();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | (mode & 0o444) >> 2)).map_err(|e| e.to_string())
+}
+
 /// Run AppImages directly; open other files with the default application. Never waits for the child.
 pub fn open_default(path: &Path) -> Result<(), String> {
-    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage")) && !path.is_dir() {
+    if is_appimage(path) {
         if !is_executable(path) {
             return Err("AppImage is not executable. Enable Execute in Properties → Permissions first.".into());
         }
@@ -1402,6 +1414,9 @@ mod tests {
         std::fs::write(&app, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n").unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(open_default(&app).unwrap_err().contains("not executable"));
+        make_executable(&app).unwrap();
+        assert_eq!(std::fs::metadata(&app).unwrap().permissions().mode() & 0o777, 0o755);
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!dir.join("launched").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         open_default(&app).unwrap();
