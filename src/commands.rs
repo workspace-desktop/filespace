@@ -185,7 +185,8 @@ pub enum Action {
     HidePlace(PathBuf),
     SetShowRecentLocations(bool),
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
-    AskDrop { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    /// `offer`: the source app's drop, held open until an operation is picked.
+    AskDrop { sources: Vec<PathBuf>, dest_dir: PathBuf, offer: Option<crate::native_dnd::DropOffer> },
     /// Set the execute bit on the AppImage that was confirmed (device, inode), then run it.
     RunAppImage(PathBuf, (u64, u64)),
     LoadLayout(String),

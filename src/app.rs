@@ -1321,9 +1321,10 @@ impl CockpitApp {
                     self.toast_err(format!("Could not run {}: {e}", p.display()));
                 }
             }
-            Action::AskDrop { sources, dest_dir } => {
+            Action::AskDrop { sources, dest_dir, offer } => {
                 let pos = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
-                self.drop_menu = Some(DropMenu { sources, dest_dir, pos });
+                self.close_drop_menu(false);
+                self.drop_menu = Some(DropMenu { sources, dest_dir, pos, offer });
                 ctx.request_repaint();
             }
             Action::SetShowRecentLocations(show) => {
@@ -1974,7 +1975,15 @@ impl CockpitApp {
                         _ => "several folders".into(),
                     };
                     ui.add(egui::Label::new(egui::RichText::new(format!("from {from}")).small().color(t.text_dim)).truncate())
-                        .on_hover_text(m.sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+                        .on_hover_ui(|ui| {
+                            const SHOWN: usize = 12;
+                            for p in m.sources.iter().take(SHOWN) {
+                                ui.label(p.display().to_string());
+                            }
+                            if m.sources.len() > SHOWN {
+                                ui.label(egui::RichText::new(format!("and {} more", m.sources.len() - SHOWN)).color(t.text_dim));
+                            }
+                        });
                     ui.add_space(2.0);
                     for (op, icon, text) in [
                         (DropOp::Move, egui_phosphor::regular::ARROW_SQUARE_IN, "Move Here"),
@@ -1995,10 +2004,22 @@ impl CockpitApp {
             pick.get_or_insert(None);
         }
         if let Some(op) = pick {
-            let m = self.drop_menu.take().expect("checked above");
-            if let Some(op) = op {
-                self.actions.push(op.action(m.sources, m.dest_dir));
+            if let Some(op) = op
+                && let Some(m) = &self.drop_menu
+            {
+                self.actions.push(op.action(m.sources.clone(), m.dest_dir.clone()));
             }
+            self.close_drop_menu(op.is_some());
+        }
+    }
+
+    /// Close the drop menu; a held drop from another app is finished when an operation was
+    /// picked (`done`), else it ends as cancelled for the source.
+    fn close_drop_menu(&mut self, done: bool) {
+        if let Some(m) = self.drop_menu.take()
+            && let (Some(offer), Some(dnd)) = (m.offer, &self.native_dnd)
+        {
+            dnd.settle_drop(offer, done);
         }
     }
 
@@ -2123,17 +2144,32 @@ impl eframe::App for CockpitApp {
                 None => self.external_drop_target(&ctx, tab_under),
             };
             let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
+            // a held copy offer is finished once an operation starts, or abandoned
+            let offer = self.native_dnd.as_ref().and_then(|d| d.take_drop_offer());
+            let settle = |app: &Self, done: bool| {
+                if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
+                    d.settle_drop(o, done);
+                }
+            };
             match target {
-                Err((false, msg)) => self.toast(msg),
-                Err((true, msg)) => self.toast_err(msg),
+                Err((false, msg)) => {
+                    settle(self, false);
+                    self.toast(msg);
+                }
+                Err((true, msg)) => {
+                    settle(self, false);
+                    self.toast_err(msg);
+                }
                 Ok(dest_dir) if alt => {
                     self.submit(OpRequest::Link { sources: dropped, dest_dir });
+                    settle(self, true);
                 }
                 // Shift is set for a source that negotiated Move: never move without asking
                 Ok(dest_dir) if !shift && self.cfg.drop_action == config::DropChoice::Copy => {
                     self.submit(OpRequest::Copy { sources: dropped, dest_dir });
+                    settle(self, true);
                 }
-                Ok(dest_dir) => self.actions.push(Action::AskDrop { sources: dropped, dest_dir }),
+                Ok(dest_dir) => self.actions.push(Action::AskDrop { sources: dropped, dest_dir, offer }),
             }
         }
 
@@ -2141,7 +2177,7 @@ impl eframe::App for CockpitApp {
         // reaches the views or the shortcuts underneath
         if self.drop_menu.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.drop_menu = None;
+                self.close_drop_menu(false);
             }
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))));
         }
@@ -2233,6 +2269,8 @@ struct DropMenu {
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
     pos: egui::Pos2,
+    /// Drop from another app, finished only when an operation is picked.
+    offer: Option<crate::native_dnd::DropOffer>,
 }
 
 /// Logs slow frames (> 8 ms) when COCKPIT_TIMING is set.

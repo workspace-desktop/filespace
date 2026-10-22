@@ -102,6 +102,11 @@ struct Inner {
     own_hover: bool,
     /// An incoming drop was released; its uri list is still being read.
     drop_begun: bool,
+    /// Copy offers read but not finished yet: the user may still cancel the drop menu.
+    held_offers: Vec<(u64, WlDataOffer)>,
+    /// The held offer of the drop whose files are in the current `dropped_files`.
+    delivered_offer: Option<DropOffer>,
+    next_offer: u64,
     incoming: Vec<Incoming>,
 }
 
@@ -111,7 +116,7 @@ enum Incoming {
     Leave,
     /// Released at (x, y); the app fixes the target now, before the uri list is read.
     DropBegin(f64, f64),
-    Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool },
+    Drop { paths: Vec<PathBuf>, x: f64, y: f64, moved: bool, offer: Option<DropOffer> },
     /// Our own drag entered (with its files, which may be gone from `Inner` by the time
     /// this is injected), left or was dropped onto the window.
     OwnEnter(f64, f64, Option<FileDrag>),
@@ -203,13 +208,35 @@ impl NativeDnd {
         }
     }
 
-    /// Call once per frame: when a file drag leaves the window with the button held, hand
-    /// it to the compositor so other applications can receive it.
     /// An incoming drop was released since the last call (its files follow once read).
     pub fn take_drop_begun(&self) -> bool {
         self.shared.inner.lock().is_ok_and(|mut i| std::mem::take(&mut i.drop_begun))
     }
 
+    /// The copy offer of the drop delivered in this frame's `dropped_files`, kept open until
+    /// the app decides; pass it to [`Self::settle_drop`].
+    pub fn take_drop_offer(&self) -> Option<DropOffer> {
+        self.shared.inner.lock().ok()?.delivered_offer.take()
+    }
+
+    /// Finish (`done`: an operation was started) or abandon a held copy offer. Finishing
+    /// tells the source the drop succeeded; abandoning shows it as cancelled.
+    pub fn settle_drop(&self, offer: DropOffer, done: bool) {
+        let held = self.shared.inner.lock().ok().and_then(|mut i| {
+            let at = i.held_offers.iter().position(|(id, _)| *id == offer.0)?;
+            Some(i.held_offers.remove(at).1)
+        });
+        if let Some(o) = held {
+            if done {
+                o.finish();
+            }
+            o.destroy();
+            let _ = self.conn.flush();
+        }
+    }
+
+    /// Call once per frame: when a file drag leaves the window with the button held, hand
+    /// it to the compositor so other applications can receive it.
     pub fn update(&self, ctx: &egui::Context) {
         let Some(drag) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
         let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
@@ -258,7 +285,8 @@ impl NativeDnd {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
                 Incoming::DropBegin(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
-                Incoming::Drop { paths, x, y, moved } => {
+                Incoming::Drop { paths, x, y, moved, offer } => {
+                    inner.delivered_offer = offer;
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
                     // Shift tells the app the source negotiated a move; the app then asks instead
                     // of moving (a peer must not be able to move files it names on its own)
@@ -297,6 +325,12 @@ impl Drop for NativeDnd {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.shared.closing.store(true, Ordering::Release);
+        // drops still waiting for the user end as cancelled
+        let held = self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.held_offers)).unwrap_or_default();
+        for (_, o) in held {
+            o.destroy();
+        }
+        let _ = self.conn.flush();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -307,6 +341,10 @@ impl Drop for NativeDnd {
         }
     }
 }
+
+/// A dropped copy offer held open until the app decides (see [`NativeDnd::settle_drop`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropOffer(u64);
 
 #[derive(Debug)]
 struct DroppedPath(PathBuf);
@@ -717,19 +755,28 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), shared
         let buf = read.unwrap_or_default();
         let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
         let moved = action == DndAction::Move.bits();
-        // finishing is a protocol error unless the compositor negotiated an action. A finished
-        // move lets the source delete its data before Cockpit's own move has run (or when the
-        // drop is refused): leave moves unfinished, the source sees a cancel and keeps its
-        // files while Cockpit moves them itself
-        if ok && action != 0 && !moved {
-            offer.finish();
-        }
-        offer.destroy();
-        let _ = conn.flush();
         // no negotiated action is a cancelled drop: nothing to copy
-        let paths = if action == 0 { Vec::new() } else { parse_uri_list(&buf) };
+        let paths = if action == 0 || !ok { Vec::new() } else { parse_uri_list(&buf) };
+        // A copy is finished only once the app starts an operation (the drop menu may still be
+        // cancelled), so it is held. Finishing is a protocol error without an action, and a
+        // finished move lets the source delete its data before Cockpit's own move has run:
+        // moves are never finished (the source sees a cancel and keeps its files).
+        let held = if !paths.is_empty() && action == DndAction::Copy.bits() && !shared.closing.load(Ordering::Acquire) {
+            shared.inner.lock().ok().map(|mut i| {
+                i.next_offer += 1;
+                let id = i.next_offer;
+                i.held_offers.push((id, offer.clone()));
+                DropOffer(id)
+            })
+        } else {
+            None
+        };
+        if held.is_none() {
+            offer.destroy();
+            let _ = conn.flush();
+        }
         // an empty drop still ends the hover state
-        shared.push(Incoming::Drop { paths, x, y, moved });
+        shared.push(Incoming::Drop { paths, x, y, moved, offer: held });
     });
     if let Ok(mut w) = sh.workers.lock() {
         w.retain(|t| !t.is_finished());

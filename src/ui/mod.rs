@@ -410,7 +410,7 @@ impl Shared<'_> {
     pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers) {
         match views::DropOp::chosen(mods, self.cfg.drop_action) {
             Some(op) => self.act(op.action(sources, dest_dir)),
-            None => self.act(Action::AskDrop { sources, dest_dir }),
+            None => self.act(Action::AskDrop { sources, dest_dir, offer: None }),
         }
     }
     /// Display text of the first key binding of a command ("" if unbound).

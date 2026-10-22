@@ -96,7 +96,11 @@ impl InspectorState {
         self.playback.volume = Some(0.);
         if let Some(player) = &self.playback.player { player.volume(0.); player.pause(!playing); }
     }
-    pub fn stop_playback(&mut self) { self.playback.switch_file(false); }
+    /// The inspector closed: stop playback and any audio analysis still running.
+    pub fn stop_playback(&mut self) {
+        self.playback.switch_file(false);
+        self.playback.audio.cancel_unfinished();
+    }
 
     /// The current preview request has produced a result.
     #[cfg(test)]
