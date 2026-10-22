@@ -73,8 +73,9 @@ a release requirement.
   is permanent and always asks first. Files open as you when you can read them.
   Archives, scripts and permission changes are not available in root tabs, and they are
   restored as normal tabs on the next start. The helper stops with the last root tab.
-  pkexec runs the Cockpit binary you started, so install it where only root can write
-  (e.g. `/usr/local/bin`) if you use this feature.
+  pkexec runs the Cockpit binary you started, so Open as Root refuses a binary (or a folder
+  above it) that anyone but root can change: install with `./packaging/install.sh --system`
+  (to `/usr/local/bin`) to use it.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
@@ -170,6 +171,7 @@ Its upstream licenses are included.
 cargo run --release -- ~/Downloads        # run from the source tree
 ./packaging/install.sh                    # install to ~/.local (binary + .desktop entry)
 ./packaging/install.sh --default          # also make it the default handler for folders
+./packaging/install.sh --system           # install to /usr/local with sudo (needed for Open as Root)
 ```
 
 Configuration lives in `~/.config/cockpit/`:

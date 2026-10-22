@@ -60,6 +60,12 @@ impl RootHelper {
     pub fn spawn(ops: RemoteJobs, sink: DirSink, ctx: egui::Context) -> std::io::Result<RootHelper> {
         let exe = std::env::current_exe()?;
         let launcher = std::env::var(super::LAUNCHER_ENV).ok();
+        // pkexec runs this very file as root: refuse one the user (or malware as the user) can swap
+        if launcher.is_none()
+            && let Some(why) = super::exe_tamper_risk(&exe)
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+        }
         let (program, args) = super::launch_command(&exe, launcher.as_deref());
         let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {

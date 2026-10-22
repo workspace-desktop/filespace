@@ -1136,7 +1136,8 @@ impl CockpitApp {
                 }
                 let root = Elevation::tab(self.ws.tab().root);
                 let delete = |paths| if root.any() { Action::AsRoot(root, Box::new(Action::DeletePaths(paths))) } else { Action::DeletePaths(paths) };
-                if !self.cfg.confirm_delete {
+                // root tabs always ask: the delete can't be undone and runs with root's rights
+                if !self.cfg.confirm_delete && !root.any() {
                     self.actions.push(delete(targets));
                     return;
                 }

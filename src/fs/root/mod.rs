@@ -104,6 +104,32 @@ pub fn launch_command(exe: &Path, launcher: Option<&str>) -> (OsString, Vec<OsSt
     (program, words)
 }
 
+/// Why `exe` must not be handed to pkexec: it, or a folder above it, can be changed by
+/// someone other than root, so a program running as the user could swap it between starting
+/// Cockpit and typing the password, and the password would run that program as root.
+pub fn exe_tamper_risk(exe: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let exe = match exe.canonicalize() {
+        Ok(p) => p,
+        Err(e) => return Some(format!("can't resolve {}: {e}", exe.display())),
+    };
+    let mut cur = Some(exe.as_path());
+    while let Some(p) = cur {
+        let unsafe_owner = match std::fs::metadata(p) {
+            Ok(m) => m.uid() != 0 || m.mode() & 0o022 != 0,
+            Err(_) => true,
+        };
+        if unsafe_owner {
+            return Some(format!(
+                "{} can be changed without root. Install Cockpit where only root can write (e.g. /usr/local/bin) to use Open as Root",
+                p.display()
+            ));
+        }
+        cur = p.parent();
+    }
+    None
+}
+
 /// Primary group of `uid` from the user database.
 pub fn primary_gid(uid: u32) -> Option<u32> {
     let mut buf = vec![0u8; 16 * 1024];
@@ -174,6 +200,22 @@ mod tests {
         assert!(allowed_owner(Some(1001), Some(1000), 0).is_err());
         assert_eq!(allowed_owner(Some(1000), None, 1000), Ok(Some(1000)));
         assert!(allowed_owner(Some(1000), None, 0).is_err());
+    }
+
+    #[test]
+    fn user_writable_binaries_are_refused() {
+        let dir = std::env::temp_dir().join(format!("cockpit-exe-risk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("cockpit");
+        std::fs::write(&exe, "").unwrap();
+        // owned by the test user (tests don't run as root)
+        assert!(exe_tamper_risk(&exe).is_some());
+        assert!(exe_tamper_risk(&dir.join("missing")).is_some());
+        let _ = std::fs::remove_dir_all(dir);
+        // a root-owned binary in root-owned folders passes
+        if let Some(sh) = ["/usr/bin/sh", "/bin/sh"].iter().map(Path::new).find(|p| p.exists()) {
+            assert_eq!(exe_tamper_risk(sh), None);
+        }
     }
 
     #[test]

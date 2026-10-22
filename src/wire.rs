@@ -79,7 +79,8 @@ pub mod path_strs {
     }
 }
 
-/// `Option<SystemTime>` as signed (seconds, nanoseconds) since the epoch.
+/// `Option<SystemTime>` as (seconds, nanoseconds) since the epoch, floored: seconds are
+/// signed and the nanoseconds always count forward (epoch − 0.5 s is `(-1, 500_000_000)`).
 pub mod opt_time {
     use super::*;
     pub fn serialize<S: Serializer>(t: &Option<SystemTime>, s: S) -> Result<S::Ok, S::Error> {
@@ -87,15 +88,22 @@ pub mod opt_time {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
             Err(e) => {
                 let d = e.duration();
-                (-(d.as_secs() as i64), d.subsec_nanos())
+                match d.subsec_nanos() {
+                    0 => (-(d.as_secs() as i64), 0),
+                    n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - n),
+                }
             }
         })
         .serialize(s)
     }
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SystemTime>, D::Error> {
         Ok(Option::<(i64, u32)>::deserialize(d)?.map(|(secs, nanos)| {
-            let d = Duration::new(secs.unsigned_abs(), nanos.min(999_999_999));
-            if secs < 0 { SystemTime::UNIX_EPOCH - d } else { SystemTime::UNIX_EPOCH + d }
+            let base = if secs < 0 {
+                SystemTime::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs())
+            } else {
+                SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64)
+            };
+            base + Duration::from_nanos(nanos.min(999_999_999) as u64)
         }))
     }
 }
@@ -103,6 +111,18 @@ pub mod opt_time {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_around_the_epoch_round_trip() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct W(#[serde(with = "opt_time")] Option<SystemTime>);
+        let e = SystemTime::UNIX_EPOCH;
+        for t in [e, e - Duration::from_millis(500), e - Duration::from_millis(1500), e - Duration::from_secs(3), e + Duration::from_millis(1500)] {
+            let json = serde_json::to_string(&W(Some(t))).unwrap();
+            assert_eq!(serde_json::from_str::<W>(&json).unwrap(), W(Some(t)), "{json}");
+        }
+        assert_eq!(serde_json::to_string(&W(Some(e - Duration::from_millis(500)))).unwrap(), "[-1,500000000]");
+    }
 
     #[derive(Serialize, Deserialize, PartialEq, Debug)]
     struct T {
