@@ -543,8 +543,14 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
             }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
                 source.destroy();
-                if let Ok(mut i) = state.shared.inner.lock() {
+                let hovering = state.shared.inner.lock().map(|mut i| {
                     i.own_drag = None;
+                    i.own_hover
+                });
+                // cancelled while over the window without a leave or drop: drop the restored
+                // internal drag too, or a later release could still act on it
+                if matches!(event, wl_data_source::Event::Cancelled) && hovering.unwrap_or(false) {
+                    state.shared.push(Incoming::OwnLeave);
                 }
             }
             _ => {}

@@ -349,8 +349,9 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
             None => return Err("Could not read the length of this track".into()),
         }
     }
-    // short windows keep more samples per pixel
-    let rate = if window.is_some() { 44100 } else { 22050 };
+    // short waveform windows keep more samples per pixel; spectrograms keep 22.05 kHz so a
+    // zoomed detail shares the whole-track frequency axis (0–11.025 kHz)
+    let rate = if window.is_some() && mode == AudioView::Waveform { 44100 } else { 22050 };
     let filter = match mode {
         AudioView::Waveform => format!(
             "aformat=channel_layouts=mono,aresample={rate},showwavespic=s={width}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba"
