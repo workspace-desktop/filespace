@@ -5,7 +5,7 @@
 use super::protocol::{self, Envelope, Frame, Request, Response};
 use super::{allowed_owner, primary_gid, valid_path};
 use crate::fs::dirload::{DirEvent, DirService};
-use crate::fs::ops::{JobId, JobStatus, OpEvent, OpRequest, OpService};
+use crate::fs::ops::{Handover, JobId, JobStatus, OpEvent, OpRequest, OpService};
 use crate::model::ScanState;
 use crate::workspace::TabId;
 use crossbeam_channel::{RecvTimeoutError, unbounded};
@@ -171,8 +171,9 @@ fn handle(
                 _ => {}
             }
             let owner = match allowed_owner(owner, pkexec_uid, me)? {
-                Some(uid) => Some((uid, primary_gid(uid).ok_or_else(|| format!("unknown user {uid}"))?)),
-                None => None,
+                Some(uid) => Some(Handover::ToUser(uid, primary_gid(uid).ok_or_else(|| format!("unknown user {uid}"))?)),
+                // into a root location: nothing placed stays the user's (moves keep their owner)
+                None => pkexec_uid.filter(|&u| me == 0 && u != 0).map(Handover::Take),
             };
             if jobs.values().any(|j| j.id == id) {
                 return Err("duplicate job id".into());
