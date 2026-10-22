@@ -3,7 +3,7 @@
 //! Integration, Key Bindings with conflict display). Edits a draft and applies live.
 
 use crate::commands::{Chord, CommandId};
-use crate::config::{ClickMode, Config, InspectorDock, NewFolderView, ThemeChoice};
+use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{GroupBy, SortKey};
 use crate::ui::palette;
@@ -282,6 +282,20 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Kind::Bool(|c| c.locale_dates, |c, v| c.locale_dates = v),
         ),
         s(Files, "Date format", "strftime-style format for dates, e.g. %Y-%m-%d %H:%M", Kind::Custom(date_format_control)),
+        s(
+            Files,
+            "When dropping files",
+            "What dragging files onto a folder inside Cockpit does. Hold Ctrl to copy, Shift to move or Alt to link instead",
+            Kind::Choice(
+                |c| match c.drop_action {
+                    DropChoice::Ask => 0,
+                    DropChoice::Move => 1,
+                    DropChoice::Copy => 2,
+                },
+                |c, v| c.drop_action = [DropChoice::Ask, DropChoice::Move, DropChoice::Copy][v],
+                &["Ask (Move / Copy menu)", "Move", "Copy"],
+            ),
+        ),
         s(
             Files,
             "Track recent locations",

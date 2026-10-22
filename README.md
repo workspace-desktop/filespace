@@ -59,7 +59,9 @@ a release requirement.
   background with progress, conflict resolution, and undo. Clipboard interop with other
   file managers uses `x-special/gnome-copied-files`, so copy and paste work both ways
   with Nautilus and Dolphin. Drag and drop between panels, or onto a tab to drop into
-  its folder (resting on a tab for a moment opens it).
+  its folder (resting on a tab for a moment opens it). Dropping asks Move / Copy / Link
+  in a menu at the pointer; hold Ctrl to copy, Shift to move or Alt to link directly, or
+  pick a fixed default under Options → Files → When dropping files.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or

@@ -9,7 +9,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
-use crate::ui::views::{self, DropOp, ViewEnv};
+use crate::ui::views::{self, ViewEnv};
 use crate::ui::{FileDrag, Shared, TabDrag, Theme, context_menu, icons};
 use crate::workspace::{Destination, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
@@ -120,7 +120,7 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
         });
     }
     footer_bar(&mut ui, tab, sh, controls, focused);
-    views::paint_drag_preview(ui.ctx(), theme, pid);
+    views::paint_drag_preview(ui.ctx(), theme, sh.cfg.drop_action, pid);
     drop(ui);
     drop(base);
     outer.advance_cursor_after_rect(rect);
@@ -367,7 +367,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                             if ui.input(|i| i.pointer.any_released()) {
                                 egui::DragAndDrop::clear_payload(ui.ctx());
                                 // same handling as the sidebar (a Trash tab trashes restorably)
-                                crate::ui::sidebar::drop_files_into(sh, d, &t.location, DropOp::from_modifiers(&mods));
+                                crate::ui::sidebar::drop_files_into(sh, d, &t.location, &mods);
                             }
                         }
                     }
@@ -722,7 +722,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         if drop_ok {
             painter.rect(r, 6.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
             if let Some(d) = resp.dnd_release_payload::<FileDrag>() {
-                sh.act(DropOp::from_modifiers(&mods).action(d.paths.clone(), s.path.clone()));
+                sh.drop_paths(d.paths.clone(), s.path.clone(), &mods);
             }
         } else if last {
             painter.rect_filled(r, 6.0, theme.text.gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }));

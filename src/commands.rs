@@ -184,6 +184,8 @@ pub enum Action {
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
     SetShowRecentLocations(bool),
+    /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
+    AskDrop { sources: Vec<PathBuf>, dest_dir: PathBuf },
     /// Set the execute bit on an AppImage, then run it.
     RunAppImage(PathBuf),
     LoadLayout(String),

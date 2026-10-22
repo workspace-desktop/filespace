@@ -71,6 +71,8 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
+    /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
+    drop_menu: Option<DropMenu>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -153,6 +155,7 @@ impl CockpitApp {
             clipboard: FileClipboard::default(),
             inspector: InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() },
             popup: None,
+            drop_menu: None,
             actions: Vec::new(),
             toasts: Vec::new(),
             templates: Vec::new(),
@@ -1311,6 +1314,11 @@ impl CockpitApp {
                 Ok(()) => self.open_file(&p),
                 Err(e) => self.toast_err(format!("Could not make {} executable: {e}", p.display())),
             },
+            Action::AskDrop { sources, dest_dir } => {
+                let pos = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
+                self.drop_menu = Some(DropMenu { sources, dest_dir, pos });
+                ctx.request_repaint();
+            }
             Action::SetShowRecentLocations(show) => {
                 self.cfg.show_recent_locations = show;
                 self.cfg_dirty = true;
@@ -1902,8 +1910,54 @@ impl CockpitApp {
         }
 
         ui::jobs::show(&ctx, &mut self.ops, &self.theme);
+        self.draw_drop_menu(&ctx);
         self.draw_toasts(&ctx);
         ui::chrome::window_frame(ui, &self.theme);
+    }
+
+    fn draw_drop_menu(&mut self, ctx: &egui::Context) {
+        use ui::views::DropOp;
+        let Some(m) = &self.drop_menu else { return };
+        let t = &self.theme;
+        let mut pick: Option<Option<DropOp>> = None;
+        let what = match m.sources.as_slice() {
+            [one] => format!("“{}”", one.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+            many => format!("{} items", many.len()),
+        };
+        let into = m.dest_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| m.dest_dir.display().to_string());
+        let area = egui::Area::new(egui::Id::new("drop-menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(m.pos + egui::vec2(4.0, 4.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(180.0);
+                    ui.label(egui::RichText::new(format!("{what} → {into}")).small().color(t.text_dim));
+                    ui.add_space(2.0);
+                    for (op, icon, text) in [
+                        (DropOp::Move, egui_phosphor::regular::ARROW_SQUARE_IN, "Move Here"),
+                        (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
+                        (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
+                    ] {
+                        if ui.add(egui::Button::new(format!("{icon}  {text}")).frame(false).min_size(egui::vec2(ui.available_width(), 0.0))).clicked() {
+                            pick = Some(Some(op));
+                        }
+                    }
+                    ui.separator();
+                    if ui.add(egui::Button::new(format!("{}  Cancel", egui_phosphor::regular::X)).frame(false).min_size(egui::vec2(ui.available_width(), 0.0))).clicked() {
+                        pick = Some(None);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || area.response.clicked_elsewhere() {
+            pick.get_or_insert(None);
+        }
+        if let Some(op) = pick {
+            let m = self.drop_menu.take().expect("checked above");
+            if let Some(op) = op {
+                self.actions.push(op.action(m.sources, m.dest_dir));
+            }
+        }
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -2105,6 +2159,13 @@ impl eframe::App for CockpitApp {
 }
 
 // ---------------------------------------------------------------------- free helpers
+
+/// Pending drop waiting for the user to pick Move / Copy / Link.
+struct DropMenu {
+    sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    pos: egui::Pos2,
+}
 
 /// Logs slow frames (> 8 ms) when COCKPIT_TIMING is set.
 struct FrameTimer(Instant, bool);

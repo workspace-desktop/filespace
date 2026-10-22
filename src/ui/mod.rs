@@ -405,6 +405,14 @@ impl Shared<'_> {
     pub fn run(&mut self, id: CommandId) {
         self.actions.push(Action::Run(id));
     }
+    /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
+    /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
+    pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers) {
+        match views::DropOp::chosen(mods, self.cfg.drop_action) {
+            Some(op) => self.act(op.action(sources, dest_dir)),
+            None => self.act(Action::AskDrop { sources, dest_dir }),
+        }
+    }
     /// Display text of the first key binding of a command ("" if unbound).
     pub fn shortcut(&self, id: CommandId) -> String {
         shortcut_text(self.cfg, id)

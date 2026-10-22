@@ -15,7 +15,7 @@ pub mod list;
 pub mod tree;
 
 use crate::commands::{Action, CommandId};
-use crate::config::ClickMode;
+use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::{FileDrag, Shared, Theme};
@@ -142,7 +142,8 @@ pub fn can_drop(sources: &[PathBuf], dest: &Path) -> bool {
         && !sources.iter().all(|s| s.parent() == Some(dest))
 }
 
-/// Drop operation from modifiers: Ctrl → copy, Ctrl+Shift or Alt → link, otherwise move.
+/// Drop operation: Ctrl → copy, Ctrl+Shift or Alt → link, Shift → move, otherwise the
+/// "When dropping files" option (`None` = ask with a menu at the pointer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOp {
     Move,
@@ -151,14 +152,20 @@ pub enum DropOp {
 }
 
 impl DropOp {
-    pub fn from_modifiers(m: &Modifiers) -> DropOp {
+    pub fn chosen(m: &Modifiers, default: DropChoice) -> Option<DropOp> {
         let ctrl = m.ctrl || m.command;
         if m.alt || (ctrl && m.shift) {
-            DropOp::Link
+            Some(DropOp::Link)
         } else if ctrl {
-            DropOp::Copy
+            Some(DropOp::Copy)
+        } else if m.shift {
+            Some(DropOp::Move)
         } else {
-            DropOp::Move
+            match default {
+                DropChoice::Ask => None,
+                DropChoice::Move => Some(DropOp::Move),
+                DropChoice::Copy => Some(DropOp::Copy),
+            }
         }
     }
     pub fn label(self) -> &'static str {
@@ -736,22 +743,21 @@ pub fn drop_logic(ui: &Ui, sh: &mut Shared, tab: &Tab, env: &ViewEnv, clip: Rect
     if ui.input(|i| i.pointer.any_released()) {
         if let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx()) {
             if ok {
-                let op = DropOp::from_modifiers(&env.modifiers);
-                sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
+                sh.drop_paths(d.paths.clone(), dest.to_path_buf(), &env.modifiers);
             }
         }
     }
 }
 
 /// Floating label next to the pointer while files are dragged from `panel`.
-pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
+pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, default: DropChoice, panel: PanelId) {
     let Some(d) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
     if d.from_panel != panel {
         return;
     }
     let Some(p) = ctx.pointer_latest_pos() else { return };
     let mods = ctx.input(|i| i.modifiers);
-    let op = DropOp::from_modifiers(&mods);
+    let op = DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label);
     let what = if d.paths.len() == 1 {
         d.paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     } else {
@@ -759,7 +765,7 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
     };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("file_drag_preview")));
     let font = FontId::proportional(12.0);
-    let text = format!("{}  {what}   ·  {}", egui_phosphor::regular::FILES, op.label());
+    let text = format!("{}  {what}   ·  {op}", egui_phosphor::regular::FILES);
     let galley = painter.layout_no_wrap(text, font, theme.text);
     let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
     painter.rect(r, 4.0, theme.popup, Stroke::new(1.0, theme.accent), StrokeKind::Inside);
@@ -1084,9 +1090,13 @@ mod tests {
     #[test]
     fn drop_ops() {
         let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
-        assert_eq!(DropOp::from_modifiers(&Modifiers::NONE), DropOp::Move);
-        assert_eq!(DropOp::from_modifiers(&ctrl), DropOp::Copy);
-        assert_eq!(DropOp::from_modifiers(&Modifiers { shift: true, ..ctrl }), DropOp::Link);
-        assert_eq!(DropOp::from_modifiers(&Modifiers::ALT), DropOp::Link);
+        let ask = DropChoice::Ask;
+        assert_eq!(DropOp::chosen(&Modifiers::NONE, ask), None);
+        assert_eq!(DropOp::chosen(&Modifiers::NONE, DropChoice::Move), Some(DropOp::Move));
+        assert_eq!(DropOp::chosen(&Modifiers::NONE, DropChoice::Copy), Some(DropOp::Copy));
+        assert_eq!(DropOp::chosen(&Modifiers::SHIFT, DropChoice::Copy), Some(DropOp::Move));
+        assert_eq!(DropOp::chosen(&ctrl, DropChoice::Move), Some(DropOp::Copy));
+        assert_eq!(DropOp::chosen(&Modifiers { shift: true, ..ctrl }, ask), Some(DropOp::Link));
+        assert_eq!(DropOp::chosen(&Modifiers::ALT, ask), Some(DropOp::Link));
     }
 }
