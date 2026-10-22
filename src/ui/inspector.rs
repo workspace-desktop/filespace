@@ -777,7 +777,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 /// Audio files whose pictures are rendered ahead: the one under the pointer (after a short
 /// rest) first, then the files one arrow-key press away.
 fn audio_prefetch(ctx: &egui::Context, tab: &crate::workspace::Tab) -> Vec<(PathBuf, u64)> {
-    let hovered = crate::ui::views::hovered_file(ctx, 0.15);
+    let hovered = crate::ui::views::hovered_file(ctx, crate::ui::views::HOVER_DWELL_MS as f64 / 1000.0);
     let mut out: Vec<(PathBuf, u64)> = Vec::new();
     for e in hovered.iter().chain(&tab.nav_neighbors.entries) {
         if e.kind == EntryKind::File && is_audio_path(&e.path) && !out.iter().any(|(p, _)| p == &e.path) {

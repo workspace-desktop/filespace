@@ -61,7 +61,10 @@ a release requirement.
   with Nautilus and Dolphin. Drag and drop between panels, or onto a tab to drop into
   its folder (resting on a tab for a moment opens it). Dropping asks Move / Copy / Link
   in a menu at the pointer; hold Ctrl to copy, Shift to move or Alt to link directly, or
-  pick a fixed default under Options → Files → When dropping files.
+  pick a fixed default under Options → Files → When dropping files. Files dropped from other
+  apps get the same menu, which shows where they come from: the other app names the paths,
+  so Cockpit only copies them without asking when that option is set to Copy, and never
+  moves them without asking.
 - **Open as Root**: right-click a folder (or the folder background, a place or a drive)
   → Open as Root. After you authenticate with polkit, the folder opens in a root tab with
   a red tab and header and a Root badge. Navigating inside it stays root. The window
