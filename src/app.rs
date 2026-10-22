@@ -74,7 +74,7 @@ pub struct CockpitApp {
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
-    pending_drops: Vec<(u64, Result<PathBuf, (bool, String)>, Instant)>,
+    pending_drops: Vec<PendingDrop>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -2167,13 +2167,17 @@ impl eframe::App for CockpitApp {
             let (begun, drops) = (dnd.take_drops_begun(), dnd.take_drops());
             for id in begun {
                 let target = self.external_drop_target(&ctx, tab_under);
-                self.pending_drops.push((id, target, Instant::now()));
+                self.pending_drops.push(PendingDrop { id, target, shift, alt, at: Instant::now() });
             }
-            self.pending_drops.retain(|(_, _, t)| t.elapsed() < Duration::from_secs(15));
+            self.pending_drops.retain(|p| p.at.elapsed() < Duration::from_secs(15));
             for d in drops {
-                let target = match self.pending_drops.iter().position(|(id, ..)| *id == d.id) {
-                    Some(i) => self.pending_drops.remove(i).1,
-                    None => self.external_drop_target(&ctx, tab_under),
+                // target and modifiers as they were at release
+                let (target, shift, alt) = match self.pending_drops.iter().position(|p| p.id == d.id) {
+                    Some(i) => {
+                        let p = self.pending_drops.remove(i);
+                        (p.target, p.shift, p.alt)
+                    }
+                    None => (self.external_drop_target(&ctx, tab_under), shift, alt),
                 };
                 if d.paths.is_empty() {
                     if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
@@ -2280,6 +2284,15 @@ fn tilde(path: &Path) -> String {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
+}
+
+/// A drop from another app released but not read yet: its target and modifiers at release.
+struct PendingDrop {
+    id: u64,
+    target: Result<PathBuf, (bool, String)>,
+    shift: bool,
+    alt: bool,
+    at: Instant,
 }
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
