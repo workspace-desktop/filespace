@@ -1204,7 +1204,7 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                     if zout.clicked() { playback.zoom.zoom(0.5, 0.5, min_len); }
                     for r in [reset, zin, zout] { if r.clicked() { r.surrender_focus(); } }
                     if playback.zoom != before { playback.zoom_changed = ui.input(|i| i.time); }
-                    if zoomed {
+                    if zoomed && ui.available_width() > 48.0 {
                         ui.label(RichText::new(format!("{:.1}×", 1.0 / playback.zoom.len())).small().color(t.text_dim));
                     }
                 });
@@ -1218,7 +1218,9 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
         } else {
             match visual.flatten() {
                 Some(Ok(texture)) => {
-                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().min(320.).max(1.)));
+                    // room below the picture for the scroll bar and the time labels
+                    let below = if playback.zoom.zoomed() { 22.0 } else { 0.0 };
+                    let plot = Rect::from_center_size(area.center() - vec2(0.0, below / 2.0), vec2(area.width(), (area.height() - below).min(320.).max(1.)));
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag())
                         .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
                     let now = ui.input(|i| i.time);
@@ -1281,12 +1283,41 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                     let precise = z.zoomed() && z.len() * dur < 60.0;
                     let mut label_y = plot.bottom() + 8.0;
                     if z.zoomed() {
-                        // overview strip: where the visible window sits in the track
-                        let strip = Rect::from_x_y_ranges(plot.x_range(), plot.bottom() + 6.0..=plot.bottom() + 10.0);
-                        ui.painter().rect_filled(strip, 2.0, t.text.gamma_multiply(0.12));
-                        let w = Rect::from_x_y_ranges(strip.left() + strip.width() * z.start as f32..=strip.left() + strip.width() * z.end as f32, strip.y_range());
-                        ui.painter().rect_filled(w.expand2(vec2(1.0, 0.0)), 2.0, t.accent);
-                        label_y = strip.bottom() + 4.0;
+                        // scroll bar: where the visible window sits in the track; drag the thumb to
+                        // pan, press the track to jump there (the hit area is taller than the bar)
+                        let strip = Rect::from_x_y_ranges(plot.x_range(), plot.bottom() + 8.0..=plot.bottom() + 18.0);
+                        let bar = ui.interact(strip.expand2(vec2(0.0, 5.0)), ui.id().with("audio_scrollbar"), Sense::click_and_drag());
+                        let thumb_w = (strip.width() * z.len() as f32).max(24.0).min(strip.width());
+                        // the thumb keeps a minimum width: map positions through the free track length
+                        let free = (strip.width() - thumb_w).max(1.0);
+                        let span = (1.0 - z.len()).max(1e-9);
+                        let thumb_x = |z: &crate::ui::audio_visual::TimeZoom| strip.left() + free * (z.start / span) as f32;
+                        let thumb = Rect::from_x_y_ranges(thumb_x(&z)..=thumb_x(&z) + thumb_w, strip.y_range());
+                        if bar.is_pointer_button_down_on() || bar.dragged() {
+                            if let Some(p) = bar.interact_pointer_pos() {
+                                if bar.drag_started() && !thumb.expand2(vec2(0.0, 5.0)).contains(p) {
+                                    // jump: center the thumb under the pointer
+                                    let start = ((p.x - strip.left() - thumb_w / 2.0) / free) as f64 * span;
+                                    playback.zoom.pan(start.clamp(0.0, span) - playback.zoom.start);
+                                } else if bar.dragged() {
+                                    playback.zoom.pan((bar.drag_delta().x / free) as f64 * span);
+                                }
+                            }
+                        } else if bar.clicked() && let Some(p) = bar.interact_pointer_pos() && !thumb.contains(p) {
+                            let start = ((p.x - strip.left() - thumb_w / 2.0) / free) as f64 * span;
+                            playback.zoom.pan(start.clamp(0.0, span) - playback.zoom.start);
+                        }
+                        if playback.zoom != z {
+                            playback.zoom_changed = now;
+                            ui.ctx().request_repaint();
+                        }
+                        let active = bar.hovered() || bar.dragged();
+                        if active { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
+                        if bar.dragged() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing); }
+                        ui.painter().rect_filled(strip, 5.0, t.text.gamma_multiply(if active { 0.18 } else { 0.12 }));
+                        let thumb = Rect::from_x_y_ranges(thumb_x(&playback.zoom)..=thumb_x(&playback.zoom) + thumb_w, strip.y_range());
+                        ui.painter().rect_filled(thumb, 5.0, if active { t.accent } else { t.accent.gamma_multiply(0.85) });
+                        label_y = strip.bottom() + 6.0;
                     }
                     ui.painter().text(pos2(plot.left(), label_y), egui::Align2::LEFT_TOP, clock(z.start * dur, precise), FontId::proportional(12.),t.text_dim);
                     if dur > 0.0 {
