@@ -106,23 +106,33 @@ pub fn is_appimage(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage")) && !path.is_dir()
 }
 
-/// Identity (device, inode) of a regular file, to tie a confirmation to the file shown.
-pub fn file_id(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let m = open_regular_file(path).ok()?.metadata().ok()?;
-    Some((m.dev(), m.ino()))
+/// Identity and version of a regular file (device, inode, size, mtime, ctime), to tie a
+/// confirmation to the exact file shown: replacing it changes the inode, rewriting it in
+/// place changes size, mtime or ctime (ctime can't be set back by an unprivileged writer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp([i64; 7]);
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> FileStamp {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp([m.dev() as i64, m.ino() as i64, m.size() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
+    }
+}
+
+pub fn file_id(path: &Path) -> Option<FileStamp> {
+    Some(FileStamp::of(&open_regular_file(path).ok()?.metadata().ok()?))
 }
 
 /// Make the AppImage the user confirmed executable and run exactly that file: the opened
-/// descriptor must still be `expected` (device, inode); it is then chmodded (fchmod) and
-/// executed through `/proc/self/fd`, so swapping the path after the prompt has no effect.
-pub fn run_appimage(path: &Path, expected: (u64, u64)) -> Result<(), String> {
+/// descriptor must still match `expected` (same file, unchanged); it is then chmodded
+/// (fchmod) and executed through `/proc/self/fd`, so swapping or rewriting the file after
+/// the prompt has no effect.
+pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::CommandExt;
     let f = open_regular_file(path).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
-    if (m.dev(), m.ino()) != expected {
+    if FileStamp::of(&m) != expected {
         return Err("the file changed after you confirmed, so it was not run".into());
     }
     let mode = m.permissions().mode();
@@ -1462,6 +1472,13 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(dir.join("launched")).unwrap(), format!("{}\n0\n", dir.display()));
         std::fs::remove_file(dir.join("launched")).unwrap();
+        // a file rewritten in place after the prompt is not run
+        let id = file_id(&app).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&app, "#!/bin/sh\ntouch rewritten\n").unwrap();
+        assert!(run_appimage(&app, id).unwrap_err().contains("changed"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("rewritten").exists());
         // a file swapped in after the prompt is not run
         let other = dir.join("other");
         std::fs::write(&other, "#!/bin/sh\ntouch swapped\n").unwrap();
