@@ -263,6 +263,9 @@ impl DetailVisual {
     }
     /// Stop a running render and forget the pictures.
     pub fn cancel(&mut self) {
+        if self.request.is_none() && self.shown.is_none() {
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
         self.request = None;
         self.shown = None;

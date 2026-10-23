@@ -1307,6 +1307,9 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
                                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(260));
                             }
                         }
+                    } else {
+                        // back to the whole track: stop a running detail render, drop the picture
+                        playback.detail.cancel();
                     }
                     if (z.start..=z.end).contains(&pf) {
                         let x = plot.left() + plot.width() * ((pf - z.start) / z.len()) as f32;
