@@ -66,6 +66,11 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             }
         }
     }
+    // the rows one Up/Down press away get their previews warmed (Left/Right fold folders)
+    update_neighbors(tab, &items, &|p, nav| match nav {
+        Nav::Up | Nav::Down => step_linear(p, n, nav, page),
+        _ => None,
+    });
 
     let rect_of = |k: usize, w: f32| Rect::from_min_size(egui::pos2(0.0, k as f32 * row_h), vec2(w, row_h));
     let alternating = sh.cfg.alternating_rows;

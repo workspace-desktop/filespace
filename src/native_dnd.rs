@@ -257,14 +257,15 @@ impl NativeDnd {
         }
         source.offer(OWN_MIME.into());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        device.start_drag(Some(&source), &self.surface, None, serial);
-        let _ = self.conn.flush();
-        egui::DragAndDrop::clear_payload(ctx);
+        // recorded before the drag starts: a compositor that cancels at once clears it again
         if let Ok(mut i) = self.shared.inner.lock() {
             i.release_pending = true;
             i.press = None;
             i.own_drag = Some((*drag).clone());
         }
+        device.start_drag(Some(&source), &self.surface, None, serial);
+        let _ = self.conn.flush();
+        egui::DragAndDrop::clear_payload(ctx);
         ctx.request_repaint();
     }
 
