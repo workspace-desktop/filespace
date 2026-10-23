@@ -186,10 +186,11 @@ impl AudioCache {
             }
             None => true,
         };
-        // least recently shown finished pictures go first
+        // least recently shown finished pictures go first; VISITED counts the current one
+        let limit = if current.is_some() { VISITED - 1 } else { VISITED };
         loop {
             let kept: Vec<usize> = (0..self.slots.len()).filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key)).collect();
-            if kept.len() < VISITED {
+            if kept.len() <= limit {
                 break;
             }
             let Some(&oldest) = kept.iter().min_by_key(|&&j| self.slots[j].used) else { break };
@@ -591,6 +592,8 @@ mod tests {
         cache.prefetch(&[], &ctx);
         assert!(!cache.slots.iter().any(|s| s.key == key(21)));
         assert!(cache.slots.iter().any(|s| s.key == key(22)));
+        // with no audio file shown, all six visited pictures stay
+        assert_eq!(cache.slots.iter().filter(|s| s.visited).count(), VISITED);
         // failed pictures are not kept once the file is left
         let missing = VisualKey { path: dir.join("missing.wav"), version: 0, mode: AudioView::Waveform };
         wait(&mut cache, &missing, &[]);
