@@ -460,7 +460,8 @@ fn cap_address_space(bytes: u64) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     let cap = (bytes as libc::rlim_t).min(cur.rlim_max);
-    let limit = libc::rlimit { rlim_cur: cap, rlim_max: cap };
+    // never loosen either limit: a lower inherited soft limit stays
+    let limit = libc::rlimit { rlim_cur: cap.min(cur.rlim_cur), rlim_max: cap };
     // SAFETY: valid pointer to an initialized rlimit
     if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -629,6 +630,19 @@ mod tests {
         let out = cmd.output().unwrap();
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), (256u64 << 10).to_string());
+        // a lower inherited soft limit (below the hard one) stays too
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -Sv"]).stdout(Stdio::piped());
+        // SAFETY: only async-signal-safe calls in the child
+        unsafe {
+            cmd.pre_exec(|| {
+                let low = libc::rlimit { rlim_cur: 128 << 20, rlim_max: 2048 << 20 };
+                libc::setrlimit(libc::RLIMIT_AS, &low);
+                cap_address_space(512 << 20)
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), (128u64 << 10).to_string());
     }
     #[test]
     fn cancelled_analysis_never_starts_helper() {
