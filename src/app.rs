@@ -2280,7 +2280,7 @@ impl eframe::App for CockpitApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state(true);
-        crate::native_dnd::join_detached(Duration::from_secs(2));
+        crate::native_dnd::join_detached();
     }
 }
 

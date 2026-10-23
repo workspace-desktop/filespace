@@ -51,18 +51,13 @@ const MAX_OFFER_BYTES: u64 = 16 << 20;
 /// Setup threads that timed out but may still use the display (see [`join_detached`]).
 static DETACHED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Wait (up to `limit`) for setup threads that timed out, so none outlives the window's
-/// display. Call from `App::on_exit`; a thread whose roundtrip never returns is left behind.
-pub fn join_detached(limit: Duration) {
+/// Join setup threads that timed out, so none outlives the window's display. Call from
+/// `App::on_exit`. Their roundtrip returns once the compositor answers or the connection
+/// fails; only a compositor that is alive but stuck can delay this (and the whole session).
+pub fn join_detached() {
     let threads = DETACHED.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-    let deadline = Instant::now() + limit;
     for t in threads {
-        while !t.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if t.is_finished() {
-            let _ = t.join();
-        }
+        let _ = t.join();
     }
 }
 
