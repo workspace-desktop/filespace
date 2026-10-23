@@ -464,14 +464,25 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
 /// `input` is the opened file to measure.
 fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
     let tool = crate::fs::launch::find_in_path("ffprobe")?;
-    let mut child = Command::new(tool)
+    let mut command = Command::new(tool);
+    command
         .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries", "format=duration", "-of", "csv=p=0", "-i", "/proc/self/fd/0"])
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    // it also runs on hovered and neighbouring files: cap its address space like ffmpeg's
+    // SAFETY: setrlimit is async-signal-safe
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 512 * 1024 * 1024, rlim_max: 512 * 1024 * 1024 };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {

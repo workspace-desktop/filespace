@@ -1934,8 +1934,9 @@ impl CockpitApp {
     /// Folder for files dropped from another app at the pointer: the tab chip under it (if the
     /// pointer is still on it), else the panel under it, else the current folder. `Err((is
     /// error, message))` when the drop can't land there.
-    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)]) -> Result<PathBuf, (bool, String)> {
-        let pointer = ctx.input(|i| i.pointer.latest_pos());
+    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)], at: Option<egui::Pos2>) -> Result<PathBuf, (bool, String)> {
+        // where the drop was released (else the pointer now)
+        let pointer = at.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
         // the chips were recorded last frame: hit-test the drop position against all of them
         let on_tab = pointer.and_then(|p| chips.iter().find(|(_, _, r)| r.contains(p))).and_then(|&(pid, tid, _)| {
             self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
@@ -2173,9 +2174,9 @@ impl eframe::App for CockpitApp {
         if let Some(dnd) = &self.native_dnd {
             // a native drop fixes its target at release (reading its uri list may take a
             // while, and drops may overlap): targets are kept per drop id
-            let (begun, drops) = (dnd.take_drops_begun(), dnd.take_drops());
-            for id in begun {
-                let target = self.external_drop_target(&ctx, &chips);
+            let (begun, drops) = (dnd.take_drops_begun(&ctx), dnd.take_drops());
+            for (id, at) in begun {
+                let target = self.external_drop_target(&ctx, &chips, Some(at));
                 self.pending_drops.push(PendingDrop { id, target, shift, alt, at: Instant::now() });
             }
             self.pending_drops.retain(|p| p.at.elapsed() < Duration::from_secs(15));
@@ -2186,7 +2187,7 @@ impl eframe::App for CockpitApp {
                         let p = self.pending_drops.remove(i);
                         (p.target, p.shift, p.alt)
                     }
-                    None => (self.external_drop_target(&ctx, &chips), shift, alt),
+                    None => (self.external_drop_target(&ctx, &chips, None), shift, alt),
                 };
                 if d.paths.is_empty() {
                     if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
@@ -2200,7 +2201,7 @@ impl eframe::App for CockpitApp {
         // drops delivered by winit (X11)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let target = self.external_drop_target(&ctx, &chips);
+            let target = self.external_drop_target(&ctx, &chips, None);
             self.external_drop(dropped, target, shift, alt, None);
         }
 
