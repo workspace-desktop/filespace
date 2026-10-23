@@ -1979,7 +1979,8 @@ impl CockpitApp {
             }
             Ok(dest_dir) if alt => {
                 self.submit(OpRequest::Link { sources, dest_dir });
-                settle(self, true);
+                // the offer was negotiated as a copy: a link isn't one, so it ends as cancelled
+                settle(self, false);
             }
             Ok(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
                 self.submit(OpRequest::Copy { sources, dest_dir });
@@ -2049,12 +2050,14 @@ impl CockpitApp {
             {
                 self.actions.push(op.action(m.sources.clone(), m.dest_dir.clone()));
             }
-            self.close_drop_menu(op.is_some());
+            // a held offer was negotiated as a copy: only a copy finishes it, anything else
+            // (move, link, cancel) ends as cancelled for the source
+            self.close_drop_menu(op == Some(DropOp::Copy));
         }
     }
 
-    /// Close the drop menu; a held drop from another app is finished when an operation was
-    /// picked (`done`), else it ends as cancelled for the source.
+    /// Close the drop menu; a held drop from another app is finished when the operation it
+    /// was negotiated for (a copy) was picked (`done`), else it ends as cancelled.
     fn close_drop_menu(&mut self, done: bool) {
         if let Some(m) = self.drop_menu.take()
             && let (Some(offer), Some(dnd)) = (m.offer, &self.native_dnd)
