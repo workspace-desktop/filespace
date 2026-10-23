@@ -79,7 +79,8 @@ a release requirement.
   browse such folders as root. Copies of your own files made as root lose setuid bits, file
   capabilities and ACLs. Root tabs have no Trash: deleting is permanent and always asks
   first. Files open as you when you can read them. Items copied in a root tab stay in their
-  Cockpit window: other apps can't paste them. Archives, scripts, permission changes and Open in
+  Cockpit window: other apps can't paste them, and pasting a cut with root involved always
+  asks Move / Copy / Link first. Archives, scripts, permission changes and Open in
   New Window are not available in root tabs, and they are restored as normal tabs on the
   next start. The helper stops with the last root tab. pkexec runs the Cockpit binary you
   started, so Open as Root refuses a binary (or a folder above it) that anyone but root can
