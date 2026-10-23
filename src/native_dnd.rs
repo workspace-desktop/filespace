@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wayland_client::backend::{Backend, ObjectId};
@@ -42,6 +42,9 @@ const URI_LIST: &str = "text/uri-list";
 /// into the internal drag again (folder, tab and sidebar targets, Move by default).
 const OWN_MIME: &str = "application/x-cockpit-drag";
 const BTN_LEFT: u32 = 0x110;
+/// Outgoing data transfers running at once (see `wl_data_source::Event::Send`).
+static SENDS: AtomicUsize = AtomicUsize::new(0);
+const MAX_SENDS: usize = 8;
 /// Upper bound for an incoming uri list; larger offers keep only their complete lines.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
@@ -614,8 +617,20 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
     fn event(state: &mut Self, source: &WlDataSource, event: wl_data_source::Event, payload: &Arc<Payload>, _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
-                let data = payload.for_mime(&mime_type).map(<[u8]>::to_vec).unwrap_or_default();
-                std::thread::spawn(move || write_pipe(fd, &data));
+                // a destination may ask again and again during one drag: share the payload and
+                // cap concurrent transfers (excess requests just get their pipe closed)
+                if SENDS.fetch_add(1, Ordering::AcqRel) >= MAX_SENDS {
+                    SENDS.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+                let payload = payload.clone();
+                let spawned = std::thread::Builder::new().name("cockpit-dnd-send".into()).spawn(move || {
+                    write_pipe(fd, payload.for_mime(&mime_type).unwrap_or_default());
+                    SENDS.fetch_sub(1, Ordering::AcqRel);
+                });
+                if spawned.is_err() {
+                    SENDS.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
                 source.destroy();
@@ -795,7 +810,11 @@ pub fn file_uri(path: &Path) -> String {
 
 /// Path of a local `file:` URI (empty, `localhost` or no authority); `None` otherwise.
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file:").or_else(|| uri.strip_prefix("FILE:"))?;
+    // schemes are case-insensitive (RFC 3986 §3.1)
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
     let rest = rest.split(['#', '?']).next()?;
     let path = match rest.strip_prefix("//") {
         Some(auth) => {
@@ -881,6 +900,9 @@ mod tests {
         assert_eq!(uri_to_path("file://otherhost/x"), None);
         assert_eq!(uri_to_path("https://example.com/x"), None);
         assert_eq!(uri_to_path("file:relative"), None);
+        assert_eq!(uri_to_path("File:///x/y"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("FILE:///x/y"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("files:///x/y"), None);
     }
 
     #[test]
