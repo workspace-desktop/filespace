@@ -70,9 +70,13 @@ a release requirement.
   a red tab and header and a Root badge. Navigating inside it stays root. The window
   itself never runs as root: a small helper (`pkexec cockpit --root-helper`, talking over
   its stdin/stdout) lists folders and runs copy, move, link, rename, create and delete.
-  Items copied or moved out of a root tab into a normal tab are handed to you when that
-  folder is yours (otherwise, as in a root tab, they stay root's). Copies of your own files
-  made as root lose setuid bits and file capabilities. Root tabs have no Trash: deleting
+  For now root only changes things where no one but root can change the folders along the
+  way, since a program running as you could otherwise swap one for a symlink and redirect
+  root. So copying items you can read out of a root tab runs as you, while moving items
+  out, copying root-only items into your folders, using your files in root locations
+  (links to them are fine) and changes in a root tab opened inside a folder you own are
+  refused with an explanation. You can still browse such folders as root. Copies of your
+  own files made as root lose setuid bits and file capabilities. Root tabs have no Trash: deleting
   is permanent and always asks first. Files open as you when you can read them.
   Archives, scripts and permission changes are not available in root tabs, and they are
   restored as normal tabs on the next start. The helper stops with the last root tab.

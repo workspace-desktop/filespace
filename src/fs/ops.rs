@@ -790,7 +790,16 @@ impl<'a> Runner<'a> {
     fn run(job: Job, shared: &'a Shared, ctx: &'a egui::Context, events: &Sender<OpEvent>, privileged: bool) {
         let Some(st) = shared.lock().iter().find(|s| s.status.id == job.id).map(|s| s.status.clone()) else { return };
         let mut r = Runner::new(&job, shared, ctx, st, privileged);
-        let fatal = if r.canceled() { None } else { r.execute(&job.task) };
+        let fatal = if r.canceled() {
+            None
+        } else if let (true, Task::Req(req)) = (privileged, &job.task)
+            && let Err(why) = crate::fs::root::guard(req, crate::fs::root::effective_uid())
+        {
+            // root works on paths: only where no one but root can swap a folder along them
+            Some(why)
+        } else {
+            r.execute(&job.task)
+        };
         if let Some(owner) = r.owner {
             for (p, id) in std::mem::take(&mut r.fresh) {
                 let res = match owner {

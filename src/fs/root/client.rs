@@ -13,7 +13,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum RootEvent {
@@ -38,6 +38,8 @@ pub struct RootHelper {
     /// Request id of each submitted job → its id in the local `OpService`.
     jobs: Arc<Mutex<HashMap<u64, JobId>>>,
     ready: Arc<AtomicBool>,
+    /// The helper's uid (from `Ready`; 0 under pkexec).
+    uid: Arc<AtomicU32>,
     alive: Arc<AtomicBool>,
     events: Receiver<RootEvent>,
     watched: Mutex<Vec<PathBuf>>,
@@ -86,6 +88,7 @@ impl RootHelper {
         let (ev_tx, events) = unbounded();
         let jobs: Arc<Mutex<HashMap<u64, JobId>>> = Arc::default();
         let ready = Arc::new(AtomicBool::new(false));
+        let uid = Arc::new(AtomicU32::new(0));
         let alive = Arc::new(AtomicBool::new(true));
         std::thread::Builder::new()
             .name("cockpit-root-out".into())
@@ -104,16 +107,21 @@ impl RootHelper {
                 }
             })
             .expect("spawn root writer");
-        let reader = Reader { jobs: jobs.clone(), ready: ready.clone(), alive: alive.clone(), events: ev_tx, out: out.clone(), ops, sink, ctx };
+        let reader = Reader { jobs: jobs.clone(), ready: ready.clone(), uid: uid.clone(), alive: alive.clone(), events: ev_tx, out: out.clone(), ops, sink, ctx };
         std::thread::Builder::new()
             .name("cockpit-root-in".into())
             .spawn(move || reader.run(input, child))
             .expect("spawn root reader");
-        RootHelper { out, next_id: Arc::new(AtomicU64::new(1)), jobs, ready, alive, events, watched: Mutex::default() }
+        RootHelper { out, next_id: Arc::new(AtomicU64::new(1)), jobs, ready, uid, alive, events, watched: Mutex::default() }
     }
 
     pub fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire) && self.alive()
+    }
+
+    /// The helper's uid once ready: 0 under pkexec (the user's own when started directly).
+    pub fn uid(&self) -> u32 {
+        self.uid.load(Ordering::Acquire)
     }
 
     pub fn alive(&self) -> bool {
@@ -195,6 +203,7 @@ impl RemoteDirs for RootHelper {
 struct Reader {
     jobs: Arc<Mutex<HashMap<u64, JobId>>>,
     ready: Arc<AtomicBool>,
+    uid: Arc<AtomicU32>,
     alive: Arc<AtomicBool>,
     events: Sender<RootEvent>,
     out: Sender<Ctl>,
@@ -237,10 +246,11 @@ impl Reader {
 
     fn handle(&self, r: Response) -> Result<(), String> {
         match r {
-            Response::Ready { version, .. } => {
+            Response::Ready { version, uid } => {
                 if version != protocol::VERSION {
                     return Err("The root helper is a different version of Cockpit".into());
                 }
+                self.uid.store(uid, Ordering::Release);
                 self.ready.store(true, Ordering::Release);
                 let _ = self.events.send(RootEvent::Ready);
                 crate::ui::wake::request(&self.ctx);
@@ -282,6 +292,8 @@ mod tests {
             let p = std::env::temp_dir().join(format!("cockpit-root-{tag}-{}-{}", std::process::id(), crate::workspace::next_id()));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
+            // the helper only works through folders no one else can change (`guard`)
+            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
             TempDir(p)
         }
     }
@@ -396,6 +408,42 @@ mod tests {
         }
         assert!(a.join("one.txt").exists() && b.exists());
         assert!(!rig.root.busy());
+    }
+
+    #[test]
+    fn helper_refuses_jobs_through_folders_others_can_change() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("chain");
+        let (open, mine) = (t.0.join("open"), t.0.join("mine"));
+        fs::create_dir_all(open.join("sub")).unwrap();
+        fs::create_dir_all(&mine).unwrap();
+        fs::write(open.join("f"), "1").unwrap();
+        fs::write(mine.join("g"), "2").unwrap();
+        fs::set_permissions(&mine, fs::Permissions::from_mode(0o755)).unwrap();
+        // "changeable by others": writable by group and everyone
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut rig = in_process();
+        until("ready", || rig.root.poll().contains(&RootEvent::Ready).then_some(()));
+        for op in [
+            OpRequest::Copy { sources: vec![open.join("f")], dest_dir: mine.clone() },
+            OpRequest::Copy { sources: vec![mine.join("g")], dest_dir: open.clone() },
+            OpRequest::Move { sources: vec![open.join("f")], dest_dir: mine.clone() },
+            OpRequest::Delete { paths: vec![open.join("f")] },
+            OpRequest::Rename { items: vec![(open.join("f"), "h".into())] },
+            OpRequest::CreateFile { path: open.join("new") },
+            OpRequest::Copy { sources: vec![t.0.clone()], dest_dir: mine.join("..").join("mine") },
+        ] {
+            let (state, _) = run(&mut rig, op.clone(), None);
+            assert!(matches!(state, JobState::Failed(ref m) if m.contains("supported yet") || m.starts_with("Refused")), "{op:?}: {state:?}");
+        }
+        // a copy of a folder with a shared folder inside is refused as a whole
+        let (state, _) = run(&mut rig, OpRequest::Copy { sources: vec![t.0.clone()], dest_dir: mine.clone() }, None);
+        assert!(matches!(state, JobState::Failed(ref m) if m.contains("open can be changed by other users")), "{state:?}");
+        assert!(open.join("f").exists() && !open.join("new").exists() && !mine.join("f").exists());
+        assert_eq!(fs::read_dir(&mine).unwrap().count(), 1);
+        // through folders only we (and root) control, it runs
+        let (state, _) = run(&mut rig, OpRequest::Copy { sources: vec![mine.join("g")], dest_dir: t.0.clone() }, None);
+        assert_eq!(state, JobState::Completed);
     }
 
     #[test]

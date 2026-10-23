@@ -539,7 +539,8 @@ impl CockpitApp {
     /// touching a root tab (`root`) run in the root helper.
     fn submit_for(&mut self, req: OpRequest, root: Elevation, rename: bool) -> Option<JobId> {
         let tab = self.ws.tab().id;
-        let id = match crate::fs::root::route(&req, root, crate::fs::root::current_uid()) {
+        let helper_uid = self.root.as_ref().map_or(0, |r| r.uid());
+        let id = match crate::fs::root::route_checked(&req, root, crate::fs::root::current_uid(), helper_uid) {
             Route::User => self.ops.submit(req),
             Route::Refuse(msg) => {
                 self.toast_err(msg);
@@ -606,6 +607,15 @@ impl CockpitApp {
         for p in std::mem::take(&mut self.root_pending) {
             match p {
                 PendingRoot::Open { path, from } => {
+                    // browsing is fine anywhere; root changes only where only root can change the folders
+                    let uid = self.root.as_ref().map_or(0, |r| r.uid());
+                    if let crate::fs::root::Chain::Untrusted(why) = crate::fs::root::chain(&path, true, uid) {
+                        self.toasts.push(Toast {
+                            text: format!("{why}: you can browse it as root, but changing things there as root isn't supported yet"),
+                            until: Instant::now() + Duration::from_secs(7),
+                            error: false,
+                        });
+                    }
                     self.navigate_as(Some(from), path, Destination::NewTab, Some(true));
                 }
                 PendingRoot::Restore(s) => {

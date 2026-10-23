@@ -9,6 +9,13 @@
 //! root tab ([`Elevation`], [`route`]). When the helper writes into a folder that is not a
 //! root location, what it places is handed over to the user (`owner`), so no root-owned
 //! files end up in the user's folders.
+//!
+//! The file operation engine works on paths, so for now root only operates where no one but
+//! root can change the folders along those paths ([`guard`], enforced by the helper; the GUI
+//! explains refusals up front with [`route_checked`]). Otherwise a program running as the
+//! user could swap a folder for a symlink between the check and the operation and redirect
+//! root. Listings, folder sizes and watching stay unrestricted: they only report names and
+//! metadata to the GUI, which the person who authenticated may see anyway.
 
 pub mod client;
 pub mod helper;
@@ -16,8 +23,10 @@ pub mod protocol;
 
 use crate::fs::ops::OpRequest;
 use std::ffi::OsString;
+use std::fs::{self, Metadata};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Component, Path};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 
 /// Command-line flag that runs the binary as the root helper.
 pub const HELPER_ARG: &str = "--root-helper";
@@ -50,7 +59,7 @@ pub enum Route {
     /// Run in the root helper; hand placed items to `owner` (a user folder is written).
     Helper { owner: Option<u32> },
     /// Not available in root tabs.
-    Refuse(&'static str),
+    Refuse(String),
 }
 
 /// Where an operation runs. `uid` is the user's (the owner of items the helper places in
@@ -61,13 +70,256 @@ pub fn route(op: &OpRequest, e: Elevation, uid: u32) -> Route {
     }
     match op {
         // root has no sensible user trash: root tabs delete permanently, after confirming
-        OpRequest::Trash { .. } => Route::Refuse("Root tabs have no Trash; items are deleted permanently instead"),
+        OpRequest::Trash { .. } => Route::Refuse("Root tabs have no Trash; items are deleted permanently instead".into()),
         // these run archive programs, which the helper never does
         OpRequest::Extract { .. } | OpRequest::Compress { .. } => {
-            Route::Refuse("Archives cannot be extracted or created in root tabs; copy them somewhere you own first")
+            Route::Refuse("Archives cannot be extracted or created in root tabs; copy them somewhere you own first".into())
         }
         _ => Route::Helper { owner: owner_for(e, uid) },
     }
+}
+
+/// `route` with the rule the helper enforces ([`guard`]) applied up front, as far as the
+/// user can see the folders, so a refusal comes with a plain explanation instead of from the
+/// helper. A copy out of a root tab into a folder the user can write runs as the user when
+/// the user can read every source: it needs no root. `helper_uid`: the helper's uid (0
+/// under pkexec).
+pub fn route_checked(op: &OpRequest, e: Elevation, uid: u32, helper_uid: u32) -> Route {
+    let r = route(op, e, uid);
+    if !matches!(r, Route::Helper { .. }) {
+        return r;
+    }
+    if let OpRequest::Copy { sources, dest_dir } = op
+        && e.src
+        && !e.dst
+        && can_access(dest_dir, libc::W_OK | libc::X_OK)
+        && sources.iter().all(|s| user_can_read(s))
+    {
+        return Route::User;
+    }
+    let mut checks = checks(op);
+    // where it writes first: that decides which explanation fits
+    checks.sort_by_key(|c| c.source);
+    for c in checks {
+        // what the user cannot look into is left to the helper
+        if let Chain::Untrusted(why) = chain(&c.path, c.whole, helper_uid) {
+            return Route::Refuse(refusal(op, e, &c, &why));
+        }
+    }
+    r
+}
+
+/// The explanation for an operation `route_checked` refuses (`c` failed with `why`).
+fn refusal(op: &OpRequest, e: Elevation, c: &Check, why: &str) -> String {
+    const LATER: &str = "isn't supported yet";
+    let out = e.src && !e.dst && !c.source;
+    match op {
+        OpRequest::Move { .. } if out => format!("Moving items out of a root tab into folders you can change {LATER}. Copy them instead."),
+        OpRequest::Copy { sources, .. } if out => match sources.iter().find(|s| !user_can_read(s)) {
+            Some(s) => format!("Only root can read {}. Copying root-only items into folders you can change {LATER}.", name(s)),
+            None => format!("{why}, so root can't safely copy into it. Copying as root into folders that can be changed without root {LATER}."),
+        },
+        _ if c.source => format!(
+            "{why}, so root can't safely use {}. Root operations on items in folders that can be changed without root {LATER}.",
+            name(&c.path)
+        ),
+        _ => format!("{why}, so root can't safely change things there. Root operations in folders that can be changed without root {LATER}."),
+    }
+}
+
+fn name(p: &Path) -> String {
+    p.file_name().map_or_else(|| p.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Whether the user can read `p` well enough to copy it: a symlink is copied as a link, a
+/// folder must be listable (unreadable items inside are reported by the job).
+fn user_can_read(p: &Path) -> bool {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => true,
+        Ok(m) if m.is_dir() => can_access(p, libc::R_OK | libc::X_OK),
+        Ok(_) => can_access(p, libc::R_OK),
+        Err(_) => false,
+    }
+}
+
+/// `access(2)` as the real user.
+fn can_access(p: &Path, mode: libc::c_int) -> bool {
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        // SAFETY: valid NUL-terminated path
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), mode) } == 0)
+}
+
+/// Whether root can rely on the folders along a path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Chain {
+    Trusted,
+    /// Something along it can be changed by someone other than root or the helper's user.
+    Untrusted(String),
+    /// A folder along it can't be looked into from here (the helper decides).
+    Unknown,
+}
+
+/// Whether nothing along `path` can be changed by anyone but root or `uid` (the helper's
+/// effective uid), checked from `/` down without following symlinks: every folder up to
+/// `path`'s parent, and `path` itself when `whole`, must be a real folder (not a symlink)
+/// owned by root or `uid` that no one else may write to (mode bits, which include an ACL's
+/// mask). A sticky folder others may write to (`/tmp`) passes only where the next component
+/// along the path exists and is owned by root or `uid`: nobody else can rename or replace it
+/// there. What passes stays so, since only root or `uid` could change any of it.
+pub fn chain(path: &Path, whole: bool, uid: u32) -> Chain {
+    let mut steps: Vec<PathBuf> = Vec::new();
+    let mut cur = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::RootDir => cur.push("/"),
+            Component::Normal(n) => cur.push(n),
+            Component::CurDir => continue,
+            Component::ParentDir | Component::Prefix(_) => return Chain::Untrusted(format!("{} is not a plain path", path.display())),
+        }
+        steps.push(cur.clone());
+    }
+    if steps.first().is_none_or(|s| s != Path::new("/")) {
+        return Chain::Untrusted(format!("{} is not an absolute path", path.display()));
+    }
+    let dirs = if whole { steps.len() } else { steps.len() - 1 };
+    for (i, d) in steps[..dirs].iter().enumerate() {
+        let m = match fs::symlink_metadata(d) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Chain::Unknown,
+            Err(e) => return Chain::Untrusted(format!("{} can't be checked ({e})", d.display())),
+        };
+        let sticky_ok = || match steps.get(i + 1).map(|n| (n, fs::symlink_metadata(n))) {
+            Some((_, Ok(nm))) if trusted(nm.uid(), uid) => Ok(()),
+            Some((n, Ok(nm))) => Err(format!("{} belongs to {}", n.display(), user_label(nm.uid()))),
+            _ => Err(format!("{} is shared with other users", d.display())),
+        };
+        if let Err(why) = folder_risk(d, &m, uid, sticky_ok) {
+            return Chain::Untrusted(why);
+        }
+    }
+    Chain::Trusted
+}
+
+fn trusted(owner: u32, uid: u32) -> bool {
+    owner == 0 || owner == uid
+}
+
+/// Why folder `d` (`m`: its own metadata) can be changed by someone other than root or
+/// `uid`. Others may write to a sticky folder only when `sticky_ok` vouches for the entries
+/// the operation goes through.
+fn folder_risk(d: &Path, m: &Metadata, uid: u32, sticky_ok: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if m.file_type().is_symlink() {
+        return Err(format!("{} is a symbolic link", d.display()));
+    }
+    if !m.is_dir() {
+        return Err(format!("{} is not a folder", d.display()));
+    }
+    if !trusted(m.uid(), uid) {
+        return Err(format!("{} belongs to {}", d.display(), user_label(m.uid())));
+    }
+    match m.mode() {
+        mode if mode & 0o022 == 0 => Ok(()),
+        mode if mode & 0o1000 != 0 => sticky_ok(),
+        _ => Err(format!("{} can be changed by other users", d.display())),
+    }
+}
+
+/// Like `chain` for the folders inside `p`, which root reads through while copying it: each
+/// must pass the same test, without the sticky exception (the copy goes through every entry,
+/// including ones others add after this check).
+fn tree_risk(p: &Path, uid: u32) -> Result<(), String> {
+    let mut stack = match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => vec![(p.to_path_buf(), m)],
+        // files and symlinks are not gone through; a missing source is the job's to report
+        _ => return Ok(()),
+    };
+    while let Some((d, m)) = stack.pop() {
+        folder_risk(&d, &m, uid, || Err(format!("{} can be changed by other users", d.display())))?;
+        // unreadable folders can't be copied either: the job reports them
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            // `DirEntry::metadata` doesn't follow symlinks: links are copied as links, not walked
+            if let Ok(em) = e.metadata()
+                && em.is_dir()
+            {
+                stack.push((e.path(), em));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A path the helper relies on for an operation: `whole`: the path itself is a folder the
+/// operation works in (else only its folders up to the parent); `source`: an item the
+/// operation reads or removes (else where it writes).
+#[derive(Debug)]
+struct Check {
+    path: PathBuf,
+    whole: bool,
+    source: bool,
+}
+
+fn checks(op: &OpRequest) -> Vec<Check> {
+    let src = |p: &Path| Check { path: p.to_path_buf(), whole: false, source: true };
+    let into = |p: &Path| Check { path: p.to_path_buf(), whole: true, source: false };
+    let target = |p: &Path| Check { path: p.to_path_buf(), whole: false, source: false };
+    let mut v = Vec::new();
+    match op {
+        OpRequest::Copy { sources, dest_dir } | OpRequest::Move { sources, dest_dir } => {
+            v.extend(sources.iter().map(|s| src(s)));
+            v.push(into(dest_dir));
+        }
+        // a link only records the source path: root never opens it
+        OpRequest::Link { dest_dir, .. } => v.push(into(dest_dir)),
+        OpRequest::Duplicate { sources } => {
+            for s in sources {
+                v.push(src(s));
+                if let Some(d) = s.parent() {
+                    v.push(into(d));
+                }
+            }
+        }
+        OpRequest::Delete { paths } => v.extend(paths.iter().map(|p| src(p))),
+        OpRequest::Rename { items } => {
+            for (p, new) in items {
+                v.push(src(p));
+                v.push(target(&p.with_file_name(new)));
+            }
+        }
+        OpRequest::CreateDir { path } | OpRequest::CreateFile { path } => v.push(target(path)),
+        OpRequest::FromTemplate { template, dest_dir } => {
+            v.push(src(template));
+            v.push(into(dest_dir));
+        }
+        // refused anyway
+        OpRequest::Trash { .. } | OpRequest::Extract { .. } | OpRequest::Compress { .. } => v.extend(op.paths().into_iter().map(src)),
+    }
+    v
+}
+
+/// The helper's rule, checked before it runs `op` as `uid` (its effective uid): every folder
+/// the operation resolves must be one only root or `uid` can change ([`chain`]): the
+/// folders above each source and above a created or renamed item, each destination folder
+/// itself, and the folders inside what it copies (copy, move, duplicate, templates; deleting
+/// a folder goes through descriptors already). `Err`: why the whole operation is refused.
+pub fn guard(op: &OpRequest, uid: u32) -> Result<(), String> {
+    const LATER: &str = "root operations through folders that can be changed without root aren't supported yet";
+    for c in checks(op) {
+        match chain(&c.path, c.whole, uid) {
+            Chain::Trusted => {}
+            Chain::Untrusted(why) => return Err(format!("{why}; {LATER}")),
+            Chain::Unknown => return Err(format!("a folder above {} can't be checked; {LATER}", c.path.display())),
+        }
+    }
+    let trees: Vec<&PathBuf> = match op {
+        OpRequest::Copy { sources, .. } | OpRequest::Move { sources, .. } | OpRequest::Duplicate { sources } => sources.iter().collect(),
+        OpRequest::FromTemplate { template, .. } => vec![template],
+        _ => Vec::new(),
+    };
+    for t in trees {
+        tree_risk(t, uid).map_err(|why| format!("{why}; {LATER}"))?;
+    }
+    Ok(())
 }
 
 /// The user gets what the helper places unless the destination is a root location (or the
@@ -109,7 +361,6 @@ pub fn launch_command(exe: &Path, launcher: Option<&str>) -> (OsString, Vec<OsSt
 /// someone other than root, so a program running as the user could swap it between starting
 /// Cockpit and typing the password, and the password would run that program as root.
 pub fn exe_tamper_risk(exe: &Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
     let exe = match exe.canonicalize() {
         Ok(p) => p,
         Err(e) => return Some(format!("can't resolve {}: {e}", exe.display())),
@@ -133,17 +384,33 @@ pub fn exe_tamper_risk(exe: &Path) -> Option<String> {
 
 /// Primary group of `uid` from the user database.
 pub fn primary_gid(uid: u32) -> Option<u32> {
+    passwd(uid, |pw| pw.pw_gid)
+}
+
+/// `uid`'s user name for messages ("user 1234" when unknown).
+fn user_label(uid: u32) -> String {
+    // SAFETY: pw_name of a found entry is a valid C string
+    passwd(uid, |pw| unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }.to_string_lossy().into_owned()).unwrap_or_else(|| format!("user {uid}"))
+}
+
+fn passwd<T>(uid: u32, f: impl FnOnce(&libc::passwd) -> T) -> Option<T> {
     let mut buf = vec![0u8; 16 * 1024];
     // SAFETY: zeroed passwd is a valid out-parameter; buffer and result pointers are valid
     let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
     let mut out: *mut libc::passwd = std::ptr::null_mut();
     let r = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr().cast(), buf.len(), &mut out) };
-    (r == 0 && !out.is_null()).then_some(pw.pw_gid)
+    (r == 0 && !out.is_null() && !pw.pw_name.is_null()).then(|| f(&pw))
 }
 
 pub fn current_uid() -> u32 {
     // SAFETY: getuid never fails
     unsafe { libc::getuid() }
+}
+
+/// The effective uid, whose folders the helper trusts besides root's ([`guard`]).
+pub fn effective_uid() -> u32 {
+    // SAFETY: geteuid never fails
+    unsafe { libc::geteuid() }
 }
 
 #[cfg(test)]
@@ -153,6 +420,183 @@ mod tests {
 
     fn copy() -> OpRequest {
         OpRequest::Copy { sources: vec!["/a".into()], dest_dir: "/b".into() }
+    }
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        /// A fresh folder directly in `/tmp` (sticky and root's), as the tests' user.
+        fn new(tag: &str) -> Tmp {
+            let p = Path::new("/tmp").join(format!("cockpit-chain-{tag}-{}-{}", std::process::id(), crate::workspace::next_id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir(&p).unwrap();
+            set_mode(&p, 0o755);
+            Tmp(p)
+        }
+        fn dir(&self, rel: &str, mode: u32) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(&p).unwrap();
+            set_mode(&p, mode);
+            p
+        }
+        fn file(&self, rel: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::write(&p, "x").unwrap();
+            p
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("chmod").arg("-R").arg("u+rwx").arg(&self.0).status();
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn untrusted(c: Chain, what: &str) {
+        assert!(matches!(&c, Chain::Untrusted(why) if why.contains(what)), "{c:?} should mention {what:?}");
+    }
+
+    /// `/tmp` as tests expect it: root's, sticky, writable by everyone.
+    fn tmp_is_shared() -> bool {
+        fs::symlink_metadata("/tmp").is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o1777 == 0o1777)
+    }
+
+    #[test]
+    fn folder_chains() {
+        if !tmp_is_shared() {
+            return;
+        }
+        let me = effective_uid();
+        let t = Tmp::new("pred");
+        let ok = t.dir("a/b", 0o755);
+        let f = t.file("a/b/f");
+        // our own folders below root's sticky /tmp: fine for a helper running as us
+        assert_eq!(chain(&ok, true, me), Chain::Trusted);
+        assert_eq!(chain(&f, false, me), Chain::Trusted);
+        assert_eq!(chain(&ok.join("new"), false, me), Chain::Trusted);
+        assert_eq!(chain(Path::new("/usr"), true, me), Chain::Trusted);
+        if me != 0 {
+            // a folder of the user, seen by a helper that is someone else (root, really):
+            // /tmp is sticky, but the next component belongs to another user
+            untrusted(chain(&ok, true, me + 1), "belongs to");
+            untrusted(chain(&f, false, me + 1), &t.0.display().to_string());
+        }
+        // writable by the group (or others)
+        let shared = t.dir("a/shared", 0o775);
+        untrusted(chain(&shared.join("x"), false, me), "can be changed by other users");
+        untrusted(chain(&shared, true, me), "can be changed by other users");
+        assert_eq!(chain(&shared, false, me), Chain::Trusted);
+        // a sticky folder of ours: only through entries that are ours (or root's)
+        let sticky = t.dir("a/sticky", 0o1777);
+        let mine = t.file("a/sticky/mine");
+        assert_eq!(chain(&mine, false, me), Chain::Trusted);
+        untrusted(chain(&sticky.join("missing"), false, me), "shared with other users");
+        untrusted(chain(&sticky, true, me), "shared with other users");
+        // a symlink anywhere along the way
+        std::os::unix::fs::symlink(&ok, t.0.join("a/link")).unwrap();
+        untrusted(chain(&t.0.join("a/link/f"), false, me), "symbolic link");
+        assert_eq!(chain(&t.0.join("a/link"), false, me), Chain::Trusted);
+        untrusted(chain(&f, true, me), "not a folder");
+        untrusted(chain(Path::new("relative/x"), false, me), "absolute");
+        untrusted(chain(&t.0.join("gone/x"), false, me), "can't be checked");
+        if me != 0 {
+            // a folder we can't look into: the helper decides
+            let closed = t.dir("a/closed/inner", 0o755);
+            set_mode(&t.0.join("a/closed"), 0o000);
+            assert_eq!(chain(&closed.join("x"), false, me), Chain::Unknown);
+        }
+    }
+
+    #[test]
+    fn guard_checks_every_folder_an_operation_goes_through() {
+        if !tmp_is_shared() {
+            return;
+        }
+        let me = effective_uid();
+        let t = Tmp::new("guard");
+        let src = t.dir("src", 0o755);
+        let f = t.file("src/f");
+        let dst = t.dir("dst", 0o755);
+        let open = t.dir("open", 0o777);
+        let g = t.file("open/g");
+        let copy = |s: &Path, d: &Path| OpRequest::Copy { sources: vec![s.to_path_buf()], dest_dir: d.to_path_buf() };
+        assert_eq!(guard(&copy(&f, &dst), me), Ok(()));
+        assert!(guard(&copy(&g, &dst), me).is_err());
+        assert!(guard(&copy(&f, &open), me).is_err());
+        assert!(guard(&OpRequest::Move { sources: vec![g.clone()], dest_dir: dst.clone() }, me).is_err());
+        assert!(guard(&OpRequest::Delete { paths: vec![g.clone()] }, me).is_err());
+        assert_eq!(guard(&OpRequest::Delete { paths: vec![open.clone()] }, me), Ok(()));
+        assert!(guard(&OpRequest::CreateDir { path: open.join("n") }, me).is_err());
+        assert!(guard(&OpRequest::CreateFile { path: open.join("n") }, me).is_err());
+        assert!(guard(&OpRequest::Rename { items: vec![(g.clone(), "h".into())] }, me).is_err());
+        assert_eq!(guard(&OpRequest::Rename { items: vec![(f.clone(), "h".into())] }, me), Ok(()));
+        assert!(guard(&OpRequest::Duplicate { sources: vec![g.clone()] }, me).is_err());
+        assert!(guard(&OpRequest::FromTemplate { template: g.clone(), dest_dir: dst.clone() }, me).is_err());
+        assert!(guard(&OpRequest::Link { sources: vec![f.clone()], dest_dir: open.clone() }, me).is_err());
+        // a link only records the source's path
+        assert_eq!(guard(&OpRequest::Link { sources: vec![g.clone()], dest_dir: dst.clone() }, me), Ok(()));
+        // copies read through every folder inside their sources
+        t.dir("src/deep/wide", 0o777);
+        let err = guard(&copy(&src, &dst), me).unwrap_err();
+        assert!(err.contains("wide") && err.contains("can be changed by other users"), "{err}");
+        assert!(guard(&OpRequest::Move { sources: vec![src.clone()], dest_dir: dst.clone() }, me).is_err());
+        assert_eq!(guard(&copy(&f, &dst), me), Ok(()));
+        // inside a copied tree even a sticky folder is refused: others may add entries later
+        let tree = t.dir("tree/sticky", 0o1777);
+        assert!(guard(&copy(tree.parent().unwrap(), &dst), me).is_err());
+        // symlinks inside are copied as links, not walked
+        let linked = t.dir("linked", 0o755);
+        std::os::unix::fs::symlink(&open, linked.join("to-open")).unwrap();
+        assert_eq!(guard(&copy(&linked, &dst), me), Ok(()));
+    }
+
+    #[test]
+    fn up_front_routing() {
+        if !tmp_is_shared() || effective_uid() == 0 {
+            return;
+        }
+        let me = current_uid();
+        // a helper that trusts only root's folders, as under pkexec
+        let root = me + 1;
+        let t = Tmp::new("route");
+        let f = t.file("f");
+        let home = t.dir("home", 0o755);
+        let from_root = Elevation { src: true, dst: false };
+        let into_root = Elevation { src: false, dst: true };
+        let refused = |r: Route, what: &str| assert!(matches!(&r, Route::Refuse(m) if m.contains(what)), "{r:?} should mention {what:?}");
+        let copy = |s: &Path, d: &Path| OpRequest::Copy { sources: vec![s.to_path_buf()], dest_dir: d.to_path_buf() };
+
+        // readable items copied out of a root tab into the user's folder: no root needed
+        assert_eq!(route_checked(&copy(&f, &home), from_root, me, root), Route::User);
+        assert_eq!(route_checked(&copy(&home, &t.0), from_root, me, root), Route::User);
+        // root-only items into a folder the user can change
+        let secret = t.file("secret");
+        set_mode(&secret, 0o000);
+        refused(route_checked(&copy(&secret, &home), from_root, me, root), "Only root can read secret");
+        // moves out of root tabs
+        let mv = OpRequest::Move { sources: vec![f.clone()], dest_dir: home.clone() };
+        refused(route_checked(&mv, from_root, me, root), "Moving items out of a root tab");
+        // the user's items into a root location
+        refused(route_checked(&copy(&f, Path::new("/usr")), into_root, me, root), "root can't safely use f");
+        let mv = OpRequest::Move { sources: vec![f.clone()], dest_dir: "/usr".into() };
+        refused(route_checked(&mv, into_root, me, root), "root can't safely use f");
+        // links only point at them
+        let link = OpRequest::Link { sources: vec![f.clone()], dest_dir: "/usr".into() };
+        assert_eq!(route_checked(&link, into_root, me, root), Route::Helper { owner: None });
+        // a root tab in a folder the user can change: nothing changes there as root
+        let inside = Elevation::tab(true);
+        refused(route_checked(&OpRequest::CreateDir { path: home.join("n") }, inside, me, root), "can't safely change things there");
+        refused(route_checked(&OpRequest::Delete { paths: vec![f.clone()] }, inside, me, root), "isn't supported yet");
+        refused(route_checked(&copy(&f, &home), inside, me, root), "isn't supported yet");
+        // root locations stay the helper's
+        assert_eq!(route_checked(&OpRequest::CreateDir { path: "/usr/cockpit-nonexistent".into() }, inside, me, root), Route::Helper { owner: None });
+        // and the base rules still apply first
+        assert!(matches!(route_checked(&OpRequest::Trash { paths: vec![f.clone()] }, inside, me, root), Route::Refuse(m) if m.contains("Trash")));
+        assert_eq!(route_checked(&copy(&f, &home), Elevation::default(), me, root), Route::User);
     }
 
     #[test]
