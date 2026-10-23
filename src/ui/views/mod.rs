@@ -574,7 +574,7 @@ pub fn keyboard(ui: &Ui, tab: &mut Tab, items: &[&Entry], focused: bool, step: &
 
 /// Record the items that Up/Down/Left/Right would move the cursor to. The cursor is only
 /// searched for again when the cursor, the item list or the layout changed.
-fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -> Option<usize>) {
+pub fn update_neighbors(tab: &mut Tab, items: &[&Entry], step: &dyn Fn(usize, Nav) -> Option<usize>) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (&tab.cursor, tab.visible_gen).hash(&mut h);
@@ -769,8 +769,15 @@ pub const HOVER_DWELL_MS: u64 = 150;
 /// (sweeping across a list doesn't count).
 pub fn hovered_file(ctx: &egui::Context, dwell: f64) -> Option<Entry> {
     let h = ctx.data(|d| d.get_temp::<HoveredFile>(hovered_file_id()))?;
-    if h.pass + 1 < ctx.cumulative_pass_nr() {
+    let pass = ctx.cumulative_pass_nr();
+    if h.pass + 1 < pass {
         return None;
+    }
+    // recorded last pass (the views run after the inspector): after the pointer moved, one
+    // more pass shows whether it is still on the file, so a file it left stops being
+    // prefetched even when the window then goes idle (resting on it repaints nothing)
+    if h.pass < pass && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        ctx.request_repaint();
     }
     let rested = ctx.input(|i| i.time) - h.since;
     if rested < dwell {
