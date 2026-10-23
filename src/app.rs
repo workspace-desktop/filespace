@@ -1101,7 +1101,11 @@ impl CockpitApp {
                     let dest_dir = self.current_dir();
                     let clip_gen = self.clipboard.generation();
                     let root = Elevation { src: own && self.clip_root == Some(clip_gen), dst: self.ws.tab().root };
-                    if c.cut {
+                    if c.cut && !own && root.dst {
+                        // another app's cut must not move files as root on its own: ask, showing
+                        // where the files come from
+                        self.actions.push(Action::AsRoot(root, Box::new(Action::AskDrop { sources: c.paths, dest_dir, offer: None })));
+                    } else if c.cut {
                         // (another app's cut doesn't clear our own clipboard when it completes)
                         if let Some(job) = self.submit(OpRequest::Move { sources: c.paths, dest_dir }, root)
                             && own

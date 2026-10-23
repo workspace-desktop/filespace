@@ -105,6 +105,9 @@ impl FileClipboard {
                 self.token = None;
                 None
             }
+            // root items need their token: a read that failed or stalled could hide another
+            // app's clipboard, so fail closed (only without any clipboard are they ours)
+            SystemClip::Unavailable if self.private => None,
             _ => own(self.internal.clone()),
         }
     }
@@ -374,7 +377,9 @@ fn read_type(b: Backend, mime: &str) -> Option<String> {
 
 /// Read file contents from the system clipboard. `None` if no tool, no display, or no files.
 enum SystemClip {
-    /// No clipboard tool / display, or the tool failed or timed out.
+    /// No clipboard tool or display: nothing else can own the clipboard.
+    NoTool,
+    /// The tool failed or timed out (another app may own the clipboard).
     Unavailable,
     /// The clipboard holds something that is not a file list.
     Other,
@@ -384,7 +389,7 @@ enum SystemClip {
 }
 
 fn read_system_state() -> SystemClip {
-    let Some(b) = backend() else { return SystemClip::Unavailable };
+    let Some(b) = backend() else { return SystemClip::NoTool };
     let types = match b {
         Backend::Wayland => run_capture("wl-paste", &["--list-types"], TOOL_TIMEOUT),
         Backend::X11 => run_capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], TOOL_TIMEOUT),
@@ -502,8 +507,10 @@ mod tests {
         cb.internal = Some(c.clone());
         (cb.private, cb.token) = (true, Some("t1".into()));
         assert_eq!(cb.resolve(SystemClip::Token("t1".into())), Some((c.clone(), true)));
-        // nothing on the system clipboard replaced it
-        assert_eq!(cb.resolve(SystemClip::Unavailable), Some((c.clone(), true)));
+        // a failed or stalled read could hide another app's clipboard: not ours
+        assert_eq!(cb.resolve(SystemClip::Unavailable), None);
+        // no clipboard at all: nothing could have replaced it
+        assert_eq!(cb.resolve(SystemClip::NoTool), Some((c.clone(), true)));
         // another app offering the very same paths and mode: theirs, not ours
         assert_eq!(cb.resolve(SystemClip::Files(c.clone())), Some((c.clone(), false)));
         assert_eq!(cb.resolve(SystemClip::Token("t0".into())), None);
@@ -517,7 +524,8 @@ mod tests {
         cb.internal = Some(c.clone());
         (cb.private, cb.token) = (true, None);
         assert_eq!(cb.resolve(SystemClip::Files(c.clone())), Some((c.clone(), false)));
-        assert_eq!(cb.resolve(SystemClip::Unavailable), Some((c, true)));
+        assert_eq!(cb.resolve(SystemClip::Unavailable), None);
+        assert_eq!(cb.resolve(SystemClip::NoTool), Some((c, true)));
     }
 
     #[test]
