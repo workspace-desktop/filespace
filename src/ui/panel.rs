@@ -220,15 +220,19 @@ fn body_font(ui: &Ui) -> FontId {
 
 #[allow(clippy::too_many_arguments)]
 /// A tab chip `r` showing `t` as a drop target. Files dragged inside Cockpit drop into its
-/// folder (same handling as the sidebar: a Trash tab trashes restorably); the chip under the
-/// pointer is also recorded for drops from other apps ([`crate::ui::drop_tab_id`]). Returns
-/// whether a drag is over the chip.
+/// folder (same handling as the sidebar: a Trash tab trashes restorably); every visible chip
+/// is also recorded for drops from other apps ([`crate::ui::drop_tab_id`]). Returns whether a
+/// drag is over the chip.
 fn tab_drop_target(ui: &Ui, sh: &mut Shared, pid: crate::workspace::PanelId, t: &Tab, r: Rect, drag: Option<&FileDrag>, mods: &Modifiers) -> bool {
+    // every visible chip is recorded, so a drop from another app can be hit-tested at
+    // release even when the pointer reached the chip within the same frame
+    let visible = r.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(crate::workspace::PanelId, crate::workspace::TabId, Rect)>>(crate::ui::drop_tab_id()).push((pid, t.id, visible)));
+    }
     if !ui.rect_contains_pointer(r) {
         return false;
     }
-    let visible = r.intersect(ui.clip_rect());
-    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::drop_tab_id(), Some((pid, t.id, visible))));
     let external = ui.input(|i| !i.raw.hovered_files.is_empty());
     if drag.is_none() && !external {
         return false;

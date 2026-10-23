@@ -439,14 +439,14 @@ pub struct FileDrag {
     pub from_panel: PanelId,
 }
 
-/// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).
-/// The tab chip under the pointer as `Option<(PanelId, TabId, Rect)>` (the chip's visible
-/// rect), written by the tab strips every frame and taken by the app: files dropped from other
-/// apps land in that tab's folder when the drop position is still on the chip.
+/// The visible tab chips as `Vec<(PanelId, TabId, Rect)>`, written by the tab strips every
+/// frame and taken by the app: files dropped from other apps land in the folder of the chip
+/// under the drop position.
 pub fn drop_tab_id() -> egui::Id {
     egui::Id::new("cockpit_tab_under_pointer")
 }
 
+/// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).
 pub fn panel_rect_id(panel: PanelId) -> egui::Id {
     egui::Id::new(("cockpit_panel_rect", panel))
 }
