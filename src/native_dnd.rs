@@ -655,7 +655,11 @@ impl Dispatch<WlDataOffer, OfferData> for State {
     fn event(_: &mut Self, _: &WlDataOffer, event: wl_data_offer::Event, data: &OfferData, _: &Connection, _: &QueueHandle<Self>) {
         match event {
             wl_data_offer::Event::Offer { mime_type } => {
-                if let Ok(mut m) = data.mimes.lock() {
+                // only the types Cockpit reads are kept (a source may advertise any number)
+                if (mime_type == URI_LIST || mime_type == OWN_MIME)
+                    && let Ok(mut m) = data.mimes.lock()
+                    && !m.contains(&mime_type)
+                {
                     m.push(mime_type);
                 }
             }

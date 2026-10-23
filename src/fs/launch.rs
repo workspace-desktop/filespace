@@ -128,7 +128,7 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
 /// (fchmod) and executed through `/proc/self/fd`, so swapping or rewriting the file after
 /// the prompt has no effect.
 pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     let f = open_regular_file(path).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
@@ -142,7 +142,16 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     }
     f.set_permissions(std::fs::Permissions::from_mode(new)).map_err(|e| e.to_string())?;
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    let fd = f.as_raw_fd();
+    // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
+    // started with one closed, the file itself could have been opened as 0, 1 or 2)
+    // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
+    let dup = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `dup` is a fresh descriptor owned by nobody else
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+    let fd = owned.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
     cmd.arg0(&path);
     if let Some(parent) = path.parent() {
