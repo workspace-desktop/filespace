@@ -73,6 +73,8 @@ pub struct CockpitApp {
     pub popup: Option<Popup>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
+    /// Further drop menus waiting (drops from other apps can arrive while one is open).
+    queued_menus: std::collections::VecDeque<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
     pending_drops: Vec<PendingDrop>,
     pub actions: Vec<Action>,
@@ -158,6 +160,7 @@ impl CockpitApp {
             inspector: InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() },
             popup: None,
             drop_menu: None,
+            queued_menus: Default::default(),
             pending_drops: Vec::new(),
             actions: Vec::new(),
             toasts: Vec::new(),
@@ -1323,8 +1326,12 @@ impl CockpitApp {
             }
             Action::AskDrop { sources, dest_dir, offer } => {
                 let pos = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
-                self.close_drop_menu(false);
-                self.drop_menu = Some(DropMenu { sources, dest_dir, pos, offer });
+                let menu = DropMenu { sources, dest_dir, pos, offer };
+                if self.drop_menu.is_some() {
+                    self.queued_menus.push_back(menu);
+                } else {
+                    self.drop_menu = Some(menu);
+                }
                 ctx.request_repaint();
             }
             Action::SetShowRecentLocations(show) => {
@@ -2053,6 +2060,8 @@ impl CockpitApp {
         {
             dnd.settle_drop(offer, done);
         }
+        // the next drop waiting for a decision
+        self.drop_menu = self.queued_menus.pop_front();
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {

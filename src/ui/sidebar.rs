@@ -394,7 +394,7 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
 /// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
 /// (with .trashinfo, restorable) instead of moving into Trash/files.
 pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mods: &egui::Modifiers) {
-    if dest == trash_dir() {
+    if dest == trash_dir() || crate::fs::trash::is_trash_dir(dest) {
         let paths: Vec<PathBuf> = drag.paths.iter().filter(|p| !p.starts_with(dest)).cloned().collect();
         if paths.is_empty() {
             return;
