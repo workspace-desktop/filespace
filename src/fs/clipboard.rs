@@ -55,13 +55,16 @@ pub struct FileClipboard {
     private: bool,
     /// The token published instead of private contents.
     token: Option<String>,
+    /// Our clipboard server for the token still runs, i.e. no other client has taken the
+    /// clipboard since: the token alone can be read and replayed by anyone.
+    serving: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl FileClipboard {
     pub fn set(&mut self, paths: Vec<PathBuf>, cut: bool) {
         self.generation += 1;
         let c = ClipContents { paths, cut };
-        (self.private, self.token) = (false, None);
+        (self.private, self.token, self.serving) = (false, None, None);
         self.published = publish(GNOME_COPIED_FILES, encode_gnome_copied_files(&c)).then(|| c.clone());
         self.internal = Some(c);
     }
@@ -72,7 +75,8 @@ impl FileClipboard {
         self.generation += 1;
         (self.private, self.published) = (true, None);
         let t = random_token();
-        self.token = publish(ROOT_TOKEN, t.clone()).then_some(t);
+        self.serving = serve(ROOT_TOKEN, t.clone());
+        self.token = self.serving.is_some().then_some(t);
         self.internal = Some(ClipContents { paths, cut });
     }
 
@@ -87,7 +91,11 @@ impl FileClipboard {
     fn resolve(&mut self, sys: SystemClip) -> Option<(ClipContents, bool)> {
         let own = |c: Option<ClipContents>| c.map(|c| (c, true));
         match sys {
-            SystemClip::Token(t) if self.token.as_ref() == Some(&t) => own(self.internal.clone()),
+            // the token must match and our server must still own the clipboard (a replayed
+            // token comes from whoever took it over, which ended our server)
+            SystemClip::Token(t) if self.token.as_ref() == Some(&t) && self.serving.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) => {
+                own(self.internal.clone())
+            }
             // a token of an earlier copy (or another Cockpit's): nothing we can paste
             SystemClip::Token(_) => None,
             SystemClip::Files(sys) => {
@@ -285,6 +293,38 @@ fn random_token() -> String {
         b = (t ^ (std::process::id() as u128) << 64).to_le_bytes();
     }
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Serve `content` as `mime` from a helper kept in the foreground as our child; the flag is
+/// true while it runs, which ends when another client takes the clipboard.
+fn serve(mime: &str, content: String) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let b = backend()?;
+    let mut cmd = match b {
+        Backend::Wayland => {
+            let mut c = Command::new("wl-copy");
+            c.args(["--foreground", "--type", mime]);
+            c
+        }
+        Backend::X11 => {
+            let mut c = Command::new("xclip");
+            c.args(["-quiet", "-selection", "clipboard", "-t", mime, "-i"]);
+            c
+        }
+    };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
+    let alive = std::sync::Arc::new(AtomicBool::new(true));
+    let flag = alive.clone();
+    std::thread::spawn(move || {
+        if let Some(mut si) = stdin {
+            let _ = si.write_all(content.as_bytes());
+        }
+        let _ = child.wait();
+        flag.store(false, Ordering::Release);
+    });
+    Some(alive)
 }
 
 /// Spawn a helper that serves `content` as `mime`; never waits on the UI thread.
@@ -506,7 +546,13 @@ mod tests {
         let c = ClipContents { paths: vec![PathBuf::from("/etc/a")], cut: true };
         cb.internal = Some(c.clone());
         (cb.private, cb.token) = (true, Some("t1".into()));
+        let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        cb.serving = Some(serving.clone());
         assert_eq!(cb.resolve(SystemClip::Token("t1".into())), Some((c.clone(), true)));
+        // another client took the clipboard (our server ended) and replays the token: not ours
+        serving.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(cb.resolve(SystemClip::Token("t1".into())), None);
+        serving.store(true, std::sync::atomic::Ordering::Release);
         // a failed or stalled read could hide another app's clipboard: not ours
         assert_eq!(cb.resolve(SystemClip::Unavailable), None);
         // no clipboard at all: nothing could have replaced it
