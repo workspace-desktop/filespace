@@ -45,24 +45,21 @@ const BTN_LEFT: u32 = 0x110;
 /// Outgoing data transfers running at once (see `wl_data_source::Event::Send`).
 static SENDS: AtomicUsize = AtomicUsize::new(0);
 const MAX_SENDS: usize = 8;
+/// Most files taken from one incoming drop.
+const MAX_DROP_PATHS: usize = 10_000;
 /// Upper bound for an incoming uri list; larger offers keep only their complete lines.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
 /// Setup threads that timed out but may still use the display (see [`join_detached`]).
 static DETACHED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
-/// Wait (up to `limit`) for setup threads that timed out, so none outlives the window's
-/// display. Call from `App::on_exit`; a thread whose roundtrip never returns is left behind.
-pub fn join_detached(limit: Duration) {
+/// Join setup threads that timed out, so none outlives the window's display. Call from
+/// `App::on_exit`. Their roundtrip returns once the compositor answers or the connection
+/// fails; only a compositor that is alive but stuck can delay this (and the whole session).
+pub fn join_detached() {
     let threads = DETACHED.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
-    let deadline = Instant::now() + limit;
     for t in threads {
-        while !t.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if t.is_finished() {
-            let _ = t.join();
-        }
+        let _ = t.join();
     }
 }
 
@@ -102,7 +99,7 @@ struct Inner {
     /// Our own drag is over the window (restored as the internal egui drag).
     own_hover: bool,
     /// Incoming drops released since the app last looked (their uri lists are being read).
-    drops_begun: Vec<u64>,
+    drops_begun: Vec<(u64, f64, f64)>,
     /// Incoming drops whose files have been read, for the app ([`NativeDnd::take_drops`]).
     drops: Vec<NativeDrop>,
     next_drop: u64,
@@ -132,9 +129,9 @@ impl Shared {
             match e {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
                 Incoming::Leave | Incoming::Drop(..) => i.hovering = false,
-                Incoming::DropBegin(_, _, id) => {
+                Incoming::DropBegin(x, y, id) => {
                     i.hovering = false;
-                    i.drops_begun.push(id);
+                    i.drops_begun.push((id, x, y));
                 }
                 Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
@@ -213,10 +210,14 @@ impl NativeDnd {
         }
     }
 
-    /// Ids of incoming drops released since the last call; their files follow (with the same
-    /// id) from [`Self::take_drops`] once read, so the app can fix each target at release.
-    pub fn take_drops_begun(&self) -> Vec<u64> {
-        self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops_begun)).unwrap_or_default()
+    /// Ids and release positions of incoming drops released since the last call; their files
+    /// follow (with the same id) from [`Self::take_drops`], so the app fixes each target at
+    /// release.
+    pub fn take_drops_begun(&self, ctx: &egui::Context) -> Vec<(u64, egui::Pos2)> {
+        let zoom = ctx.zoom_factor().max(0.01);
+        let begun = self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops_begun)).unwrap_or_default();
+        // each drop keeps the position it was released at (surface-local → egui points)
+        begun.into_iter().map(|(id, x, y)| (id, egui::pos2(x as f32 / zoom, y as f32 / zoom))).collect()
     }
 
     /// Incoming drops whose files were read (each keeps its id, paths and held offer together).
@@ -849,17 +850,28 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 
 /// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
 pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
+    // a source could pack millions of tiny lines into the size limit: dedupe and cap
+    let mut seen = std::collections::HashSet::new();
     String::from_utf8_lossy(data)
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(uri_to_path)
+        .filter(|p| seen.insert(p.clone()))
+        .take(MAX_DROP_PATHS)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_lists_are_deduplicated_and_capped() {
+        assert_eq!(parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n"), vec![PathBuf::from("/a"), PathBuf::from("/b")]);
+        let many: String = (0..MAX_DROP_PATHS + 50).map(|i| format!("file:///f{i}\n")).collect();
+        assert_eq!(parse_uri_list(many.as_bytes()).len(), MAX_DROP_PATHS);
+    }
 
     #[test]
     fn truncated_offers_keep_complete_lines() {

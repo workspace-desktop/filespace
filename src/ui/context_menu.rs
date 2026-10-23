@@ -268,7 +268,10 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         ui.separator();
     }
     cmd(ui, sh, ph::FOLDER_PLUS, CommandId::NewFolder);
-    submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| templates_menu(ui, sh, &dir));
+    // templates live in the user's home: root tabs refuse them, so don't offer them there
+    if !tab.root {
+        submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| templates_menu(ui, sh, &dir));
+    }
     cmd(ui, sh, ph::CLIPBOARD, CommandId::Paste);
     cmd(ui, sh, ph::SELECTION_ALL, CommandId::SelectAll);
     ui.separator();

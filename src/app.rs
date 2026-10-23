@@ -542,6 +542,15 @@ impl CockpitApp {
         self.load_tab(tab_id);
     }
 
+    /// Why `req` would be refused for root tabs (shown before asking for confirmation).
+    fn root_refusal(&self, req: &OpRequest, root: Elevation) -> Option<String> {
+        let helper_uid = self.root.as_ref().map_or(0, |r| r.uid());
+        match crate::fs::root::route_checked(req, root, crate::fs::root::current_uid(), helper_uid) {
+            Route::Refuse(msg) => Some(msg),
+            _ => None,
+        }
+    }
+
     fn submit(&mut self, req: OpRequest, root: Elevation) -> Option<JobId> {
         self.submit_for(req, root, false)
     }
@@ -1164,6 +1173,11 @@ impl CockpitApp {
                     return;
                 }
                 if self.ws.tab().root {
+                    // refused root deletes say so before asking
+                    if let Some(msg) = self.root_refusal(&OpRequest::Delete { paths: targets.clone() }, Elevation::tab(true)) {
+                        self.toast_err(msg);
+                        return;
+                    }
                     // root has no trash of the user's: delete permanently, always confirmed
                     let n = targets.len();
                     self.actions.push(Action::Confirm {
@@ -1188,6 +1202,12 @@ impl CockpitApp {
                     return;
                 }
                 let root = Elevation::tab(self.ws.tab().root);
+                if root.any()
+                    && let Some(msg) = self.root_refusal(&OpRequest::Delete { paths: targets.clone() }, root)
+                {
+                    self.toast_err(msg);
+                    return;
+                }
                 let delete = |paths| if root.any() { Action::AsRoot(root, Box::new(Action::DeletePaths(paths))) } else { Action::DeletePaths(paths) };
                 // root tabs always ask: the delete can't be undone and runs with root's rights
                 if !self.cfg.confirm_delete && !root.any() {
@@ -2220,8 +2240,9 @@ impl CockpitApp {
     /// Folder for files dropped from another app at the pointer: the tab chip under it (if the
     /// pointer is still on it), else the panel under it, else the current folder. `Err((is
     /// error, message))` when the drop can't land there.
-    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)]) -> Result<(PathBuf, Elevation), (bool, String)> {
-        let pointer = ctx.input(|i| i.pointer.latest_pos());
+    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)], at: Option<egui::Pos2>) -> Result<(PathBuf, Elevation), (bool, String)> {
+        // where the drop was released (else the pointer now)
+        let pointer = at.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
         // the chips were recorded last frame: hit-test the drop position against all of them
         let on_tab = pointer.and_then(|p| chips.iter().find(|(_, _, r)| r.contains(p))).and_then(|&(pid, tid, _)| {
             self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| (t.location.clone(), t.root))
@@ -2467,9 +2488,9 @@ impl eframe::App for CockpitApp {
         if let Some(dnd) = &self.native_dnd {
             // a native drop fixes its target at release (reading its uri list may take a
             // while, and drops may overlap): targets are kept per drop id
-            let (begun, drops) = (dnd.take_drops_begun(), dnd.take_drops());
-            for id in begun {
-                let target = self.external_drop_target(&ctx, &chips);
+            let (begun, drops) = (dnd.take_drops_begun(&ctx), dnd.take_drops());
+            for (id, at) in begun {
+                let target = self.external_drop_target(&ctx, &chips, Some(at));
                 self.pending_drops.push(PendingDrop { id, target, shift, alt, at: Instant::now() });
             }
             self.pending_drops.retain(|p| p.at.elapsed() < Duration::from_secs(15));
@@ -2480,7 +2501,7 @@ impl eframe::App for CockpitApp {
                         let p = self.pending_drops.remove(i);
                         (p.target, p.shift, p.alt)
                     }
-                    None => (self.external_drop_target(&ctx, &chips), shift, alt),
+                    None => (self.external_drop_target(&ctx, &chips, None), shift, alt),
                 };
                 if d.paths.is_empty() {
                     if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
@@ -2494,7 +2515,7 @@ impl eframe::App for CockpitApp {
         // drops delivered by winit (X11)
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
-            let target = self.external_drop_target(&ctx, &chips);
+            let target = self.external_drop_target(&ctx, &chips, None);
             self.external_drop(dropped, target, shift, alt, None);
         }
 
@@ -2574,7 +2595,7 @@ impl eframe::App for CockpitApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state(true);
-        crate::native_dnd::join_detached(Duration::from_secs(2));
+        crate::native_dnd::join_detached();
     }
 }
 

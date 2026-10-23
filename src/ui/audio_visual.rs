@@ -263,6 +263,9 @@ impl DetailVisual {
     }
     /// Stop a running render and forget the pictures.
     pub fn cancel(&mut self) {
+        if self.request.is_none() && self.shown.is_none() {
+            return;
+        }
         self.cancel.store(true, Ordering::Relaxed);
         self.request = None;
         self.shown = None;
@@ -346,7 +349,8 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
     // length that can't be read is treated the same way (the decode would be unbounded)
     if window.is_none() {
         crate::fs::launch::find_in_path("ffprobe").ok_or("Install ffprobe (part of ffmpeg) to enable audio visualizations")?;
-        match probe_duration(path, cancel) {
+        // probe the file that will be decoded, not whatever the path names by then
+        match input.try_clone().ok().and_then(|f| probe_duration(f, cancel)) {
             Some(d) if d > MAX_SECONDS => return Err(TOO_LONG.into()),
             Some(_) => {}
             None if cancel.load(Ordering::Relaxed) => return Err("Cancelled".into()),
@@ -448,24 +452,37 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
             std::thread::sleep(Duration::from_millis(5));
         }
     })();
-    unsafe {
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    // only a helper that hasn't been reaped yet: a reaped one's pid (and group id) may be reused
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: signals only the helper's own, still existing process group
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
     let _ = child.wait();
     result
 }
-/// Track length from the container header via `ffprobe` (`None` if unavailable or slow).
-fn probe_duration(path: &Path, cancel: &AtomicBool) -> Option<f64> {
+/// Track length from the container header via `ffprobe` (`None` if unavailable or slow);
+/// `input` is the opened file to measure.
+fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
     let tool = crate::fs::launch::find_in_path("ffprobe")?;
-    let input = crate::fs::launch::open_regular_file(path).ok()?;
-    let mut child = Command::new(tool)
+    let mut command = Command::new(tool);
+    command
         .args(["-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries", "format=duration", "-of", "csv=p=0", "-i", "/proc/self/fd/0"])
         .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .ok()?;
+        .process_group(0);
+    // it also runs on hovered and neighbouring files: cap its address space like ffmpeg's
+    // SAFETY: setrlimit is async-signal-safe
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 512 * 1024 * 1024, rlim_max: 512 * 1024 * 1024 };
+            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().ok()?;
     let start = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -474,10 +491,14 @@ fn probe_duration(path: &Path, cancel: &AtomicBool) -> Option<f64> {
             _ => break None,
         }
     };
-    if !status.is_some_and(|s| s.success()) {
+    let Some(status) = status else {
+        // still running (timeout or cancel), so not reaped: its process group is still its own
         // SAFETY: signals only the helper's own process group (set by `process_group(0)`).
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
         let _ = child.wait();
+        return None;
+    };
+    if !status.success() {
         return None;
     }
     let mut out = String::new();
@@ -584,7 +605,7 @@ mod tests {
         let path = dir.join("long.flac");
         // 31 minutes of silence encodes quickly and small (FLAC is built into every ffmpeg)
         assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "1860", "-c:a", "flac", "-y"]).arg(&path).status().unwrap().success());
-        assert!(probe_duration(&path, &AtomicBool::new(false)).is_some_and(|d| d > MAX_SECONDS));
+        assert!(probe_duration(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false)).is_some_and(|d| d > MAX_SECONDS));
         let start = Instant::now();
         assert_eq!(render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap_err(), TOO_LONG);
         assert!(start.elapsed() < Duration::from_secs(3));
