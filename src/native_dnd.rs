@@ -281,6 +281,12 @@ impl NativeDnd {
             let pos = latest.unwrap_or_default();
             raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
             raw.events.push(egui::Event::PointerGone);
+            // the queued events wait a pass: a drag that already came back must not have its
+            // restored payload seen together with this synthetic release (it'd drop at once)
+            if !inner.incoming.is_empty() {
+                ctx.request_repaint();
+                return;
+            }
         }
         for e in std::mem::take(&mut inner.incoming) {
             match e {
