@@ -392,6 +392,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                         let opens_at = ui.ctx().data_mut(|m| *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now)));
                         if opens_at.0 != t.id {
                             ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
                         } else if now - opens_at.1 > TAB_SPRING_SECS {
                             actions.push(Action::ActivateTab { panel: pid, index: i });
                         } else {

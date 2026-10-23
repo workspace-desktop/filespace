@@ -398,16 +398,7 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
         .process_group(0);
     // The filters buffer decoded audio; cap helper address space as well as output and time.
     unsafe {
-        command.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 1024 * 1024 * 1024,
-                rlim_max: 1024 * 1024 * 1024,
-            };
-            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(|| cap_address_space(1024 * 1024 * 1024));
     }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().unwrap();
@@ -460,6 +451,23 @@ fn render(path: &Path, mode: AudioView, window: Option<(f64, f64)>, width: usize
     let _ = child.wait();
     result
 }
+/// Lower the address-space limit to `bytes`, never above an inherited hard limit (raising
+/// it would fail). For `pre_exec`: getrlimit/setrlimit are async-signal-safe.
+fn cap_address_space(bytes: u64) -> std::io::Result<()> {
+    let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: valid out-pointer
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cap = (bytes as libc::rlim_t).min(cur.rlim_max);
+    let limit = libc::rlimit { rlim_cur: cap, rlim_max: cap };
+    // SAFETY: valid pointer to an initialized rlimit
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Track length from the container header via `ffprobe` (`None` if unavailable or slow);
 /// `input` is the opened file to measure.
 fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
@@ -474,13 +482,7 @@ fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
     // it also runs on hovered and neighbouring files: cap its address space like ffmpeg's
     // SAFETY: setrlimit is async-signal-safe
     unsafe {
-        command.pre_exec(|| {
-            let limit = libc::rlimit { rlim_cur: 512 * 1024 * 1024, rlim_max: 512 * 1024 * 1024 };
-            if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(|| cap_address_space(512 * 1024 * 1024));
     }
     let mut child = command.spawn().ok()?;
     let start = Instant::now();
@@ -610,6 +612,23 @@ mod tests {
         assert_eq!(render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap_err(), TOO_LONG);
         assert!(start.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn address_space_cap_respects_a_lower_inherited_limit() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -v"]).stdout(Stdio::piped());
+        // SAFETY: only async-signal-safe calls in the child
+        unsafe {
+            cmd.pre_exec(|| {
+                let low = libc::rlimit { rlim_cur: 256 << 20, rlim_max: 256 << 20 };
+                libc::setrlimit(libc::RLIMIT_AS, &low);
+                cap_address_space(512 << 20)
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), (256u64 << 10).to_string());
     }
     #[test]
     fn cancelled_analysis_never_starts_helper() {
