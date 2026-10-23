@@ -71,6 +71,13 @@ impl RootHelper {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
         }
         let (program, args) = super::launch_command(&exe, launcher.as_deref());
+        // the helper trusts whatever arrives on its stdin: keep other programs running as the
+        // user from opening our end of the pipe through /proc/<pid>/fd or ptrace (the pipes
+        // themselves are close-on-exec, so programs Cockpit launches don't inherit them)
+        // SAFETY: plain prctl with integer arguments
+        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         let mut child = Command::new(program).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(std::io::Error::other("no pipes to the root helper"));

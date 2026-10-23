@@ -3722,6 +3722,31 @@ mod tests {
     }
 
     #[test]
+    fn privileged_copies_drop_acls_from_user_files() {
+        let t = TempDir::new("acl");
+        write(&t.p("src/f"), "x");
+        fs::create_dir(t.p("dst")).unwrap();
+        let me = unsafe { libc::getuid() };
+        let set = std::process::Command::new("setfacl").args(["-m", &format!("u:{me}:rw")]).arg(t.p("src/f")).status();
+        if me == 0 || !set.is_ok_and(|s| s.success()) || ident::get_xattr_for_test(&t.p("src/f"), "system.posix_acl_access").is_err() {
+            return; // no ACL support here
+        }
+        // the named entry shows in the group bits (the ACL mask): root refuses to copy it at all
+        let mut s = OpService::privileged(egui::Context::default());
+        let id = s.submit_owned(OpRequest::Copy { sources: vec![t.p("src/f")], dest_dir: t.p("dst") }, None);
+        let d = wait_with(&mut s, id, &[]);
+        assert!(matches!(&d.state, JobState::Failed(m) if m.contains("can be changed by other users")), "{:?}", d.state);
+        assert!(!t.p("dst/f").exists());
+        // and an untrusted copy of the attributes leaves ACLs out
+        write(&t.p("dst/g"), "");
+        let (from, to) = (ident::cpath(&t.p("src/f")).unwrap(), ident::cpath(&t.p("dst/g")).unwrap());
+        assert!(ident::copy_xattrs(XEnd::Path(&from), XEnd::Path(&to), true).is_empty());
+        assert!(ident::get_xattr_for_test(&t.p("dst/g"), "system.posix_acl_access").is_err());
+        assert!(ident::copy_xattrs(XEnd::Path(&from), XEnd::Path(&to), false).is_empty());
+        assert!(ident::get_xattr_for_test(&t.p("dst/g"), "system.posix_acl_access").is_ok());
+    }
+
+    #[test]
     fn owned_jobs_place_items_and_skip_the_trash() {
         let t = TempDir::new("owned");
         write(&t.p("src/f.txt"), "new");

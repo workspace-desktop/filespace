@@ -224,14 +224,18 @@ fn folder_risk(d: &Path, m: &Metadata, uid: u32, sticky_ok: impl FnOnce() -> Res
     }
 }
 
-/// Like `chain` for the folders inside `p`, which root reads through while copying it: each
-/// must pass the same test, without the sticky exception (the copy goes through every entry,
-/// including ones others add after this check).
+/// Like `chain` for what root reads while copying `p`: `p` itself and everything inside it.
+/// Folders must pass the same test without the sticky exception (the copy goes through every
+/// entry, including ones others add after this check); files and other items must be root's
+/// or `uid`'s and writable by no one else, or their contents could change while root copies
+/// them. Symlinks are copied as links, not followed.
 fn tree_risk(p: &Path, uid: u32) -> Result<(), String> {
     let mut stack = match fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => vec![(p.to_path_buf(), m)],
-        // files and symlinks are not gone through; a missing source is the job's to report
-        _ => return Ok(()),
+        Ok(m) if m.file_type().is_symlink() => return Ok(()),
+        Ok(m) => return item_risk(p, &m, uid),
+        // a missing source is the job's to report
+        Err(_) => return Ok(()),
     };
     while let Some((d, m)) = stack.pop() {
         folder_risk(&d, &m, uid, || Err(format!("{} can be changed by other users", d.display())))?;
@@ -239,14 +243,25 @@ fn tree_risk(p: &Path, uid: u32) -> Result<(), String> {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             // `DirEntry::metadata` doesn't follow symlinks: links are copied as links, not walked
-            if let Ok(em) = e.metadata()
-                && em.is_dir()
-            {
-                stack.push((e.path(), em));
+            match e.metadata() {
+                Ok(em) if em.is_dir() => stack.push((e.path(), em)),
+                Ok(em) if !em.file_type().is_symlink() => item_risk(&e.path(), &em, uid)?,
+                _ => {}
             }
         }
     }
     Ok(())
+}
+
+/// Why item `p` (not a folder or symlink) can be changed by someone other than root or `uid`.
+fn item_risk(p: &Path, m: &Metadata, uid: u32) -> Result<(), String> {
+    if !trusted(m.uid(), uid) {
+        Err(format!("{} belongs to {}", p.display(), user_label(m.uid())))
+    } else if m.mode() & 0o022 != 0 {
+        Err(format!("{} can be changed by other users", p.display()))
+    } else {
+        Ok(())
+    }
 }
 
 /// A path the helper relies on for an operation: `whole`: the path itself is a folder the
@@ -301,10 +316,24 @@ fn checks(op: &OpRequest) -> Vec<Check> {
 /// the operation resolves must be one only root or `uid` can change ([`chain`]): the
 /// folders above each source and above a created or renamed item, each destination folder
 /// itself, and the folders inside what it copies (copy, move, duplicate, templates; deleting
-/// a folder goes through descriptors already). `Err`: why the whole operation is refused.
+/// a folder goes through descriptors already) and what they copy itself. Every path must be
+/// plainly spelled ([`valid_path`]) and name an item, not `/` (destination folders aside).
+/// `Err`: why the whole operation is refused.
 pub fn guard(op: &OpRequest, uid: u32) -> Result<(), String> {
     const LATER: &str = "root operations through folders that can be changed without root aren't supported yet";
-    for c in checks(op) {
+    if let Some(p) = op.paths().into_iter().find(|p| !valid_path(p)) {
+        return Err(format!("{} is not a plain absolute path", p.display()));
+    }
+    if let OpRequest::Rename { items } = op
+        && let Some((_, n)) = items.iter().find(|(_, n)| n.is_empty() || n == "." || n == ".." || n.contains(['/', '\0']))
+    {
+        return Err(format!("“{n}” is not a valid name"));
+    }
+    let checks = checks(op);
+    if checks.iter().any(|c| !c.whole && c.path.parent().is_none()) {
+        return Err("root operations can't work on the root folder / itself".into());
+    }
+    for c in checks {
         match chain(&c.path, c.whole, uid) {
             Chain::Trusted => {}
             Chain::Untrusted(why) => return Err(format!("{why}; {LATER}")),
@@ -339,9 +368,13 @@ pub fn allowed_owner(requested: Option<u32>, pkexec_uid: Option<u32>, my_uid: u3
     }
 }
 
-/// Paths the helper works on: absolute, no NUL bytes, no `..` components.
+/// Paths the helper works on: `/`, or absolute and plainly spelled: no NUL bytes, no `.` or
+/// `..` components, no empty one (doubled or trailing separator). `Path::components` hides a
+/// final `.` and a trailing `/`, but the kernel resolves `/bin/.` and `/bin/` through the
+/// `/bin` symlink, which the checks treat as a link.
 pub fn valid_path(p: &Path) -> bool {
-    p.is_absolute() && !p.as_os_str().as_bytes().contains(&0) && !p.components().any(|c| c == Component::ParentDir)
+    let b = p.as_os_str().as_bytes();
+    b == b"/" || b.strip_prefix(b"/").is_some_and(|rest| rest.split(|&c| c == b'/').all(|s| !s.is_empty() && s != b"." && s != b".." && !s.contains(&0)))
 }
 
 /// Program and arguments that start the helper: `pkexec <exe> --root-helper`, or with the
@@ -552,6 +585,39 @@ mod tests {
         let linked = t.dir("linked", 0o755);
         std::os::unix::fs::symlink(&open, linked.join("to-open")).unwrap();
         assert_eq!(guard(&copy(&linked, &dst), me), Ok(()));
+        // what is copied itself: someone else's, or writable by others
+        let shared_file = t.file("src/shared");
+        set_mode(&shared_file, 0o664);
+        let err = guard(&copy(&shared_file, &dst), me).unwrap_err();
+        assert!(err.contains("shared") && err.contains("can be changed by other users"), "{err}");
+        assert!(guard(&OpRequest::FromTemplate { template: shared_file.clone(), dest_dir: dst.clone() }, me).is_err());
+        assert!(guard(&OpRequest::Duplicate { sources: vec![shared_file.clone()] }, me).is_err());
+        assert!(guard(&copy(&src, &dst), me).is_err());
+        set_mode(&shared_file, 0o644);
+        if me != 0 {
+            let err = guard(&copy(&f, &dst), me + 1).unwrap_err();
+            assert!(err.contains("belongs to"), "{err}");
+        }
+        // deleting or renaming it doesn't read it
+        set_mode(&shared_file, 0o666);
+        assert_eq!(guard(&OpRequest::Delete { paths: vec![shared_file.clone()] }, me), Ok(()));
+        // the root folder, and spellings that go through a final symlink
+        for op in [
+            OpRequest::Delete { paths: vec!["/".into()] },
+            OpRequest::Copy { sources: vec!["/".into()], dest_dir: dst.clone() },
+            OpRequest::Duplicate { sources: vec!["/".into()] },
+            OpRequest::Rename { items: vec![("/".into(), "x".into())] },
+            OpRequest::CreateDir { path: "/".into() },
+            OpRequest::Delete { paths: vec![PathBuf::from(format!("{}/", src.display()))] },
+            OpRequest::Delete { paths: vec![src.join(".")] },
+            OpRequest::Copy { sources: vec![f.clone()], dest_dir: PathBuf::from(format!("{}/.", dst.display())) },
+            OpRequest::Rename { items: vec![(f.clone(), "../x".into())] },
+            OpRequest::Rename { items: vec![(f.clone(), "..".into())] },
+        ] {
+            assert!(guard(&op, me).is_err(), "{op:?}");
+        }
+        // `/` as a destination folder is fine (as far as the folder rules go)
+        assert_eq!(guard(&OpRequest::Link { sources: vec![f.clone()], dest_dir: "/".into() }, me), Ok(()));
     }
 
     #[test]
@@ -685,5 +751,10 @@ mod tests {
         assert!(!valid_path(Path::new("/etc/../root")));
         assert!(!valid_path(Path::new("starred://")));
         assert!(!valid_path(&PathBuf::from(OsString::from_vec(b"/etc/a\0b".to_vec()))));
+        assert!(valid_path(Path::new("/")));
+        // spellings that resolve a final symlink, or hide components from `Path::components`
+        for p in ["/bin/", "/bin/.", "/bin/./x", "/etc//x", "//etc", "/.", "/etc/.."] {
+            assert!(!valid_path(Path::new(p)), "{p}");
+        }
     }
 }

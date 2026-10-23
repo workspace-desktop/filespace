@@ -448,8 +448,10 @@ fn run_job(job: Job, out: &Out) {
             if cancelled() {
                 return;
             }
+            let dir = if crate::fs::starred::is_virtual(&req.path) { None } else { Entry::from_path(&req.path).ok() };
             let send = |listing: Listing| {
                 if !cancelled() {
+                    let listing = Listing { dir: dir.clone(), ..listing };
                     out.send(DirEvent::Listing { tab: req.tab, generation, path: req.path.clone(), listing });
                 }
             };
@@ -462,12 +464,12 @@ fn run_job(job: Job, out: &Out) {
                         Err(_) => errors += 1,
                     }
                 }
-                send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
+                send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors , dir: None });
             } else if crate::fs::recent::is_recent(&req.path) {
                 if let Some(home) = dirs::home_dir() {
                     crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
                 } else {
-                    send(Listing { entries: Arc::default(), state: ScanState::Error("Home folder unavailable".into()), error_count: 0 });
+                    send(Listing { entries: Arc::default(), state: ScanState::Error("Home folder unavailable".into()), error_count: 0 , dir: None });
                 }
             } else if req.flatten {
                 flatten_scan(&req, &cancelled, &send);
@@ -498,7 +500,7 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            return Some(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 });
+            return Some(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 , dir: None });
         }
     };
     let mut entries = Vec::new();
@@ -512,7 +514,7 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
             None => errors += 1,
         }
     }
-    Some(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors })
+    Some(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors , dir: None })
 }
 
 /// Breadth-first recursive listing with periodic `Partial` publishes. Directory symlinks are
@@ -522,7 +524,7 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
     let root_rd = match std::fs::read_dir(&req.path) {
         Ok(rd) => rd,
         Err(e) => {
-            send(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 });
+            send(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 , dir: None });
             return;
         }
     };
@@ -548,7 +550,7 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
         let snapshot = Arc::new(entries.clone());
         // keep snapshot copying well below the scan time for huge listings
         interval = PARTIAL_INTERVAL.max(t0.elapsed() * 8);
-        send(Listing { entries: snapshot, state: ScanState::Partial, error_count: errors });
+        send(Listing { entries: snapshot, state: ScanState::Partial, error_count: errors , dir: None });
         published = n;
         last_pub = Instant::now();
     };
@@ -596,7 +598,7 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
         maybe_publish(&entries, errors);
     }
     if !cancelled() {
-        send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
+        send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors , dir: None });
     }
 }
 
@@ -872,6 +874,8 @@ mod tests {
         };
         assert_eq!(generation, 1);
         assert_eq!(listing.state, ScanState::Done);
+        // the folder itself comes along (Properties of a root tab's background)
+        assert!(listing.dir.as_ref().is_some_and(|d| d.path == t.0 && d.is_dir()));
         let mut names: Vec<_> = listing.entries.iter().map(|e| e.name.clone()).collect();
         names.sort();
         assert_eq!(names, vec![".hidden", "a", "dangling", "node_modules", "top.txt"]);

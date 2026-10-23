@@ -126,6 +126,9 @@ pub struct Listing {
     pub state: ScanState,
     /// Non-fatal errors (e.g. unreadable descendants during flatten).
     pub error_count: usize,
+    /// The listed folder itself (for root tabs, where the user may not see it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<Entry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

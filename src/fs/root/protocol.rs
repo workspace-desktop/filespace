@@ -178,7 +178,7 @@ mod tests {
     fn responses_round_trip() {
         let mut e = Entry::from_path(std::path::Path::new("/")).unwrap();
         e.rel_parent = Some("x".into());
-        let listing = Listing { entries: Arc::new(vec![e]), state: ScanState::Error("Permission denied".into()), error_count: 2 };
+        let listing = Listing { entries: Arc::new(vec![e.clone()]), state: ScanState::Error("Permission denied".into()), error_count: 2, dir: Some(e) };
         let status = JobStatus {
             id: 7,
             title: "Copying".into(),

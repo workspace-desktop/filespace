@@ -109,7 +109,9 @@ impl Cockpit {
             wake.store(true, Ordering::Relaxed);
         });
         let native_wake = crate::ui::wake::NativeWake::install(&bridge, dirty.clone());
-        let core = CockpitApp::new_with_context(bridge.clone(), start, false);
+        let mut core = CockpitApp::new_with_context(bridge.clone(), start, false);
+        // no root tabs here yet: not marked, and drops don't go through the helper
+        core.root_tabs = false;
 
         let input = cx.new(|cx| InputState::new(window, cx));
         let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1000.).step(1.));

@@ -139,7 +139,8 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         cmd(ui, sh, ph::BROWSERS, CommandId::OpenInNewTab);
         cmd(ui, sh, ph::SQUARE_SPLIT_HORIZONTAL, CommandId::OpenInSplitRight);
         cmd(ui, sh, ph::SQUARE_SPLIT_VERTICAL, CommandId::OpenInSplitBottom);
-        cmd(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, CommandId::OpenInNewWindow);
+        // a new window has no root tabs
+        cmd_label(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, CommandId::OpenInNewWindow.label(), CommandId::OpenInNewWindow, !tab.root);
         if !tab.root
             && let Some(e) = &cursor
         {
@@ -397,7 +398,7 @@ pub fn tab_menu_for(ui: &mut egui::Ui, sh: &mut Shared, panel: PanelId, index: u
     run(ui, sh, ph::SQUARE_SPLIT_VERTICAL, "Open In Bottom Split", CommandId::SplitBottom, true);
     match tab {
         Some(t) => {
-            if entry(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, "Open In New Window", Some(CommandId::OpenInNewWindow), true) {
+            if entry(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, "Open In New Window", Some(CommandId::OpenInNewWindow), !t.root) {
                 sh.act(Action::Navigate { tab: Some(t.id), path: t.location.clone(), dest: Destination::NewWindow });
                 ui.close();
             }

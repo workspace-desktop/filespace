@@ -74,15 +74,18 @@ a release requirement.
   way, since a program running as you could otherwise swap one for a symlink and redirect
   root. So copying items you can read out of a root tab runs as you, while moving items
   out, copying root-only items into your folders, using your files in root locations
-  (links to them are fine) and changes in a root tab opened inside a folder you own are
-  refused with an explanation. You can still browse such folders as root. Copies of your
-  own files made as root lose setuid bits and file capabilities. Root tabs have no Trash: deleting
-  is permanent and always asks first. Files open as you when you can read them.
-  Archives, scripts and permission changes are not available in root tabs, and they are
-  restored as normal tabs on the next start. The helper stops with the last root tab.
-  pkexec runs the Cockpit binary you started, so Open as Root refuses a binary (or a folder
-  above it) that anyone but root can change: install with `./packaging/install.sh --system`
-  (to `/usr/local/bin`) to use it.
+  (links to them are fine), copying files that anyone but root can change and changes in
+  a root tab opened inside a folder you own are refused with an explanation. You can still
+  browse such folders as root. Copies of your own files made as root lose setuid bits, file
+  capabilities and ACLs. Root tabs have no Trash: deleting is permanent and always asks
+  first. Files open as you when you can read them. Items copied in a root tab stay in their
+  Cockpit window: other apps can't paste them. Archives, scripts, permission changes and Open in
+  New Window are not available in root tabs, and they are restored as normal tabs on the
+  next start. The helper stops with the last root tab. pkexec runs the Cockpit binary you
+  started, so Open as Root refuses a binary (or a folder above it) that anyone but root can
+  change: install with `./packaging/install.sh --system` (to `/usr/local/bin`; it checks
+  that the installed copy is the one it built) to use it. The GPUI edition doesn't offer
+  Open as Root yet.
 - **New Document ▸** templates from `~/Templates`, as in Nautilus. Each subfolder becomes
   a submenu.
 - **Scripts ▸** (Nautilus-compatible): executables in `~/.local/share/cockpit/scripts` or
@@ -136,7 +139,7 @@ cargo build --release --features gpui-ui --bins
 GPUI uses `~/.config/cockpit-gpui`, seeded from the egui profile on first launch.
 After that, settings and sessions are independent. `COCKPIT_CONFIG_DIR` overrides
 this location for either edition. The original installer and default `cargo run`
-still select egui.
+still select egui. Open as Root is only available in the egui edition for now.
 
 The GPUI interface includes all five views, grouped/flattened search, tabs and
 splits, drag and drop, file jobs and conflict decisions, undo, bookmarks, layouts,

@@ -166,6 +166,7 @@ pub fn scan(
                 entries: Arc::new(entries.clone()),
                 state: ScanState::Partial,
                 error_count: errors,
+                dir: None,
             });
             published = Instant::now();
         }
@@ -178,6 +179,7 @@ pub fn scan(
         entries: Arc::new(entries),
         state: ScanState::Done,
         error_count: errors,
+        dir: None,
     });
 }
 

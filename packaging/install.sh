@@ -18,7 +18,17 @@ done
 cargo build --release --bin cockpit
 if [ "$system" = 1 ]; then
     PREFIX=/usr/local
-    sudo install -Dm755 target/release/cockpit "$PREFIX/bin/cockpit"
+    # target/ is the user's: pin the build's hash before sudo prompts, install under a temporary
+    # name, and put it in place only if the root-owned copy is what was built (a program running
+    # as the user could swap the file while sudo waits for the password)
+    built=$(sha256sum target/release/cockpit | cut -d' ' -f1)
+    sudo install -Dm755 target/release/cockpit "$PREFIX/bin/.cockpit.new"
+    if [ "$(sha256sum "$PREFIX/bin/.cockpit.new" | cut -d' ' -f1)" != "$built" ]; then
+        sudo rm -f "$PREFIX/bin/.cockpit.new"
+        echo "target/release/cockpit changed while installing; nothing was installed" >&2
+        exit 1
+    fi
+    sudo mv -f "$PREFIX/bin/.cockpit.new" "$PREFIX/bin/cockpit"
     sudo install -Dm644 packaging/cockpit.desktop "$PREFIX/share/applications/cockpit.desktop"
     command -v update-desktop-database >/dev/null && sudo update-desktop-database "$PREFIX/share/applications" || true
     if [ -e "$HOME/.local/bin/cockpit" ]; then

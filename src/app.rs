@@ -129,6 +129,9 @@ pub struct CockpitApp {
     elev: Elevation,
     /// Clipboard generation last set from a root tab (pasting exactly that reads it as root).
     clip_root: Option<u64>,
+    /// Whether this frontend offers root tabs; the GPUI one doesn't mark them or route its
+    /// drops through the helper yet, so there they are never opened.
+    pub(crate) root_tabs: bool,
 }
 
 enum PendingRoot {
@@ -217,6 +220,7 @@ impl CockpitApp {
             root_pending: Vec::new(),
             elev: Elevation::default(),
             clip_root: None,
+            root_tabs: true,
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
@@ -454,6 +458,11 @@ impl CockpitApp {
                 self.load_tab(id);
                 Some(id)
             }
+            // a new window would show it without root (and without authenticating)
+            Destination::NewWindow if root => {
+                self.toast("Root tabs can't be opened in a new window; use a new tab instead");
+                None
+            }
             Destination::NewWindow => {
                 if let Err(e) = launch::new_window(&path) {
                     self.toast_err(format!("Could not open window: {e}"));
@@ -583,6 +592,10 @@ impl CockpitApp {
 
     /// Open `path` in a new root tab; starts the root helper (password prompt) if needed.
     fn open_as_root(&mut self, path: PathBuf) {
+        if !self.root_tabs {
+            self.toast("Open as Root isn't available in the GPUI interface yet; use the standard one");
+            return;
+        }
         if crate::fs::starred::is_virtual(&path) {
             self.toast("Choose a folder to open as root");
             return;
@@ -599,7 +612,7 @@ impl CockpitApp {
             _ => match RootHelper::spawn(self.ops.remote(), self.dirs.sink(), self.egui_ctx.clone()) {
                 Ok(r) => self.root = Some(Arc::new(r)),
                 Err(e) => {
-                    self.root_pending.clear();
+                    self.drop_root_pending();
                     self.toast_err(format!("Could not start the root helper: {e}"));
                 }
             },
@@ -633,13 +646,23 @@ impl CockpitApp {
         }
     }
 
+    /// Give up on the pending root tabs (authentication failed): closed root tabs go back
+    /// on the closed-tab stack, so Reopen Closed Tab can try again.
+    fn drop_root_pending(&mut self) {
+        for p in std::mem::take(&mut self.root_pending) {
+            if let PendingRoot::Restore(s) = p {
+                self.ws.closed_tabs.push(s);
+            }
+        }
+    }
+
     fn handle_root_events(&mut self) {
         let Some(r) = self.root.clone() else { return };
         for ev in r.poll() {
             match ev {
                 RootEvent::Ready => self.open_root_pending(),
                 RootEvent::Failed(msg) => {
-                    self.root_pending.clear();
+                    self.drop_root_pending();
                     self.toast_err(msg);
                     self.stop_root();
                 }
@@ -829,7 +852,9 @@ impl CockpitApp {
                 self.ws.close_tab(pid, idx);
             }
             ReopenClosedTab => {
-                if let Some(s) = self.ws.closed_tabs.pop() {
+                if let Some(mut s) = self.ws.closed_tabs.pop() {
+                    // without root tabs here it comes back as a normal tab
+                    s.root &= self.root_tabs;
                     if s.root && !self.root.as_ref().is_some_and(|r| r.is_ready()) {
                         self.root_pending.push(PendingRoot::Restore(s));
                         self.ensure_root();
@@ -1051,7 +1076,13 @@ impl CockpitApp {
                 let targets = self.targets();
                 if !targets.is_empty() {
                     let n = targets.len();
-                    self.clipboard.set(targets, id == Cut);
+                    // a root tab's items are offered to other apps only as a token: a paste reads
+                    // them as root only while that token, not a lookalike file list, is current
+                    if self.ws.tab().root {
+                        self.clipboard.set_private(targets, id == Cut);
+                    } else {
+                        self.clipboard.set(targets, id == Cut);
+                    }
                     self.clip_root = self.ws.tab().root.then(|| self.clipboard.generation());
                     self.toast(format!("{} {n} item{}", if id == Cut { "Cut" } else { "Copied" }, plural(n)));
                 }
