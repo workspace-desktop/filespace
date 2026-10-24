@@ -534,7 +534,8 @@ fn palette_rows(
 pub(crate) fn native_commands(text: &str, cfg: &crate::config::Config, ctx: &egui::Context) -> Vec<CommandId> {
     let mut state = PaletteState::default();
     state.text = text.to_owned();
-    palette_rows(&mut state, cfg, &cfg.favorite_commands, &recent_commands(ctx)).into_iter().map(|row| row.id).collect()
+    // the native frontend has no root tabs yet (`CockpitApp::root_tabs`)
+    palette_rows(&mut state, cfg, &cfg.favorite_commands, &recent_commands(ctx)).into_iter().map(|row| row.id).filter(|id| *id != CommandId::OpenAsRoot).collect()
 }
 
 pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: &Workspace) -> bool {
@@ -775,6 +776,14 @@ mod smoke {
         std::fs::create_dir_all(d.join("Alpha/inner")).unwrap();
         std::fs::write(d.join("beta.txt"), "x").unwrap();
         d
+    }
+
+    #[test]
+    fn native_palette_has_no_root_tabs() {
+        let (cfg, ctx) = (Config::default(), egui::Context::default());
+        assert!(!palette::native_commands("", &cfg, &ctx).contains(&CommandId::OpenAsRoot));
+        assert!(!palette::native_commands("open as root", &cfg, &ctx).contains(&CommandId::OpenAsRoot));
+        assert!(palette::native_commands("", &cfg, &ctx).contains(&CommandId::OpenInNewTab));
     }
 
     #[test]

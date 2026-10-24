@@ -36,6 +36,7 @@ commands! {
     OpenInNewWindow => ("Navigation", "Open In New Window", "Open the selected folder in a new Cockpit window", ["Ctrl+N"]),
     OpenContainingFolder => ("Navigation", "Open Containing Folder", "Go to the folder containing the cursor item (useful in search results)", ["Ctrl+Shift+O"]),
     Refresh => ("Navigation", "Refresh", "Reload the folder, previews, and thumbnails", ["F5", "Ctrl+R"]),
+    OpenAsRoot => ("Navigation", "Open As Root", "Open the selected folder (or this folder) in a root tab, after authenticating as an administrator", []),
     // Tabs & panels
     NewTab => ("Tabs", "New Tab", "Open a new tab at the current location", ["Ctrl+T"]),
     CloseTab => ("Tabs", "Close Tab", "Close the current tab", ["Ctrl+W", "Ctrl+F4"]),
@@ -149,6 +150,12 @@ pub enum Action {
     Navigate { tab: Option<TabId>, path: PathBuf, dest: Destination },
     /// Open a path: folders navigate, files launch with the default app.
     Open { path: PathBuf, dest: Destination },
+    /// Open a folder in a new root tab (starts the root helper, which asks for a password).
+    OpenAsRoot(PathBuf),
+    /// Run the inner file action with root on these sides (`fs::root::route`). File actions
+    /// emitted outside of it run as the user, except the few the app attributes to the
+    /// focused root tab (see `CockpitApp::elevation_for`).
+    AsRoot(crate::fs::root::Elevation, Box<Action>),
     /// Reveal: navigate to the parent and put the cursor on the item.
     Reveal { path: PathBuf, dest: Destination },
     OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },

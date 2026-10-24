@@ -16,6 +16,8 @@ pub mod trash;
 
 pub mod recent;
 
+pub mod root;
+
 pub mod vcs;
 
 pub mod starred;

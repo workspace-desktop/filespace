@@ -104,6 +104,9 @@ pub struct Tab {
     /// Listings of expanded tree folders (keyed by folder path).
     pub tree_children: std::collections::HashMap<PathBuf, Listing>,
     pub locked: bool,
+    /// Root tab (Open as Root): listed and changed through the root helper (`fs::root`).
+    /// Navigating keeps it; tabs opened from it are root too.
+    pub root: bool,
     /// Paths to select once the next completed listing arrives (after create/paste/rename).
     pub pending_select: Vec<PathBuf>,
     /// Start an inline rename on the single `pending_select` item (new from template).
@@ -162,6 +165,7 @@ impl Tab {
             tree_expanded: BTreeSet::new(),
             tree_children: Default::default(),
             locked: false,
+            root: false,
             pending_select: Vec::new(),
             pending_rename: false,
             cursor_hint: None,
@@ -272,6 +276,7 @@ impl Tab {
             prefs: self.prefs.clone(),
             query: Query { text: String::new(), ..self.query.clone() },
             locked: self.locked,
+            root: self.root,
         }
     }
 
@@ -279,6 +284,7 @@ impl Tab {
         let mut t = Tab::new(s.location.clone(), s.prefs.clone());
         t.query = s.query.clone();
         t.locked = s.locked;
+        t.root = s.root;
         t
     }
 }
@@ -290,6 +296,10 @@ pub struct TabSnapshot {
     pub query: Query,
     #[serde(default)]
     pub locked: bool,
+    /// Kept for reopening a closed tab, never saved: a restored session must not ask for
+    /// a password at startup, so root tabs come back as normal tabs.
+    #[serde(skip)]
+    pub root: bool,
 }
 
 #[derive(Debug)]
@@ -551,15 +561,13 @@ impl Workspace {
         Some((t, empty))
     }
 
-    /// Serializable layout for sessions.
+    /// Serializable layout for sessions and named layouts. Root tabs come back as normal tabs,
+    /// also when a layout is loaded again in the same process (`root` only survives in `closed_tabs`).
     pub fn layout(&self) -> Layout {
+        let snap = |t: &Tab| TabSnapshot { root: false, ..t.snapshot() };
         Layout {
             root: self.root.clone(),
-            panels: self
-                .panels
-                .iter()
-                .map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(|t| t.snapshot()).collect(), active: p.active })
-                .collect(),
+            panels: self.panels.iter().map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(snap).collect(), active: p.active }).collect(),
             focused: self.focused,
         }
     }
@@ -638,6 +646,16 @@ mod tests {
         ws.move_tab(a, 0, PanelId(999_999), 0);
         assert_eq!(ws.panels.len(), 1);
         assert_eq!(ws.panels[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn layouts_drop_root_but_closed_tabs_keep_it() {
+        let mut ws = ws_with(2);
+        ws.panels[0].tabs[1].root = true;
+        assert!(Workspace::from_layout(&ws.layout()).unwrap().panels[0].tabs.iter().all(|t| !t.root));
+        let a = ws.panels[0].id;
+        ws.close_tab(a, 1);
+        assert!(ws.closed_tabs.last().unwrap().root);
     }
 
     #[test]

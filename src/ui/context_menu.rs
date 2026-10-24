@@ -1,10 +1,11 @@
 //! Context menus. Item menu: Open, Open With ▸, Open in New Tab/Split/Window, Cut, Copy,
 //! Paste, Copy As Path, Rename / Batch Rename, Duplicate, Create Link, Extract Here / Extract
 //! To Other Panel (archives), Compress…, Move to Trash, Delete, Open Terminal Here, Bookmark,
-//! Properties. Background menu: New Folder,
+//! Properties; Open as Root for folders (root tabs: no Trash, scripts or archives). Background
+//! menu: New Folder,
 //! New Document ▸ (from ~/Templates, Nautilus-style: subfolders as submenus, "Empty File",
 //! and "Open Templates Folder" when empty), Paste, Select All, View ▸, Sort ▸, Group ▸,
-//! Refresh, Open Terminal Here, Properties. Tab menu: close/other/left/right, duplicate,
+//! Refresh, Open Terminal Here, Open This Folder as Root, Properties. Tab menu: close/other/left/right, duplicate,
 //! lock, open in split/window.
 
 use crate::commands::{Action, CommandId};
@@ -138,7 +139,13 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         cmd(ui, sh, ph::BROWSERS, CommandId::OpenInNewTab);
         cmd(ui, sh, ph::SQUARE_SPLIT_HORIZONTAL, CommandId::OpenInSplitRight);
         cmd(ui, sh, ph::SQUARE_SPLIT_VERTICAL, CommandId::OpenInSplitBottom);
-        cmd(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, CommandId::OpenInNewWindow);
+        // a new window has no root tabs
+        cmd_label(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, CommandId::OpenInNewWindow.label(), CommandId::OpenInNewWindow, !tab.root);
+        if !tab.root
+            && let Some(e) = &cursor
+        {
+            root_entry(ui, sh, "Open as Root", e.path.clone());
+        }
     }
     if searching {
         cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenContainingFolder);
@@ -166,11 +173,11 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     ui.separator();
     // archives: name-based checks only (no disk access); tools are detected once per process
     let tools = archive::available_tools();
-    if files.iter().any(|p| archive::is_archive(p) && tools.can_extract(p)) {
+    if !tab.root && files.iter().any(|p| archive::is_archive(p) && tools.can_extract(p)) {
         cmd(ui, sh, ph::ARCHIVE, CommandId::ExtractHere);
         cmd(ui, sh, ph::ARROW_SQUARE_RIGHT, CommandId::ExtractToOtherPanel);
     }
-    if n > 0 {
+    if n > 0 && !tab.root {
         let can = ArchiveFormat::ALL.into_iter().any(|f| tools.can_compress(f));
         let b = Button::new((icon_text(sh.theme, ph::FILE_ZIP, None), CommandId::Compress.label()))
             .shortcut_text(sh.shortcut(CommandId::Compress));
@@ -181,7 +188,9 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         }
         ui.separator();
     }
-    cmd(ui, sh, ph::TRASH, CommandId::Trash);
+    if !tab.root {
+        cmd(ui, sh, ph::TRASH, CommandId::Trash);
+    }
     {
         let b = Button::new((
             icon_text(sh.theme, ph::X_CIRCLE, Some(sh.theme.error)),
@@ -215,6 +224,10 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         ui.close();
     }
     cmd(ui, sh, ph::TERMINAL_WINDOW, CommandId::OpenTerminal);
+    if tab.root {
+        cmd(ui, sh, ph::INFO, CommandId::Properties);
+        return;
+    }
     let scripts = crate::fs::scripts::cached();
     let theme = sh.theme.clone();
     submenu(ui, &theme, ph::SCROLL, "Scripts", |ui| {
@@ -255,7 +268,10 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         ui.separator();
     }
     cmd(ui, sh, ph::FOLDER_PLUS, CommandId::NewFolder);
-    submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| templates_menu(ui, sh, &dir));
+    // templates live in the user's home: root tabs refuse them, so don't offer them there
+    if !tab.root {
+        submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| templates_menu(ui, sh, &dir));
+    }
     cmd(ui, sh, ph::CLIPBOARD, CommandId::Paste);
     cmd(ui, sh, ph::SELECTION_ALL, CommandId::SelectAll);
     ui.separator();
@@ -309,8 +325,21 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         ui.close();
     }
     cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenInSystemFileManager);
+    if !tab.root && !crate::fs::starred::is_virtual(&dir) {
+        root_entry(ui, sh, "Open This Folder as Root", dir.clone());
+    }
     if entry(ui, sh, ph::INFO, "Properties", Some(CommandId::Properties), true) {
         *sh.open_popup = Some(crate::ui::Popup::Dialog(crate::ui::dialogs::Dialog::Properties { paths: vec![dir.clone()] }));
+        ui.close();
+    }
+}
+
+/// "Open as Root" entry (red shield): opens `path` in a new root tab.
+pub fn root_entry(ui: &mut Ui, sh: &mut Shared, label: &str, path: PathBuf) {
+    let b = Button::new((icon_text(sh.theme, ph::SHIELD_WARNING, Some(sh.theme.error)), label.to_string()))
+        .shortcut_text(sh.shortcut(CommandId::OpenAsRoot));
+    if ui.add(b).on_hover_text("Asks for an administrator password; the tab turns red while it is root").clicked() {
+        sh.act(Action::OpenAsRoot(path));
         ui.close();
     }
 }
@@ -372,7 +401,7 @@ pub fn tab_menu_for(ui: &mut egui::Ui, sh: &mut Shared, panel: PanelId, index: u
     run(ui, sh, ph::SQUARE_SPLIT_VERTICAL, "Open In Bottom Split", CommandId::SplitBottom, true);
     match tab {
         Some(t) => {
-            if entry(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, "Open In New Window", Some(CommandId::OpenInNewWindow), true) {
+            if entry(ui, sh, ph::ARROW_SQUARE_UP_RIGHT, "Open In New Window", Some(CommandId::OpenInNewWindow), !t.root) {
                 sh.act(Action::Navigate { tab: Some(t.id), path: t.location.clone(), dest: Destination::NewWindow });
                 ui.close();
             }

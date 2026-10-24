@@ -7,13 +7,15 @@ use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
 use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, UndoRecord};
+use crate::fs::root::client::{RootEvent, RootHelper};
+use crate::fs::root::{Elevation, Route};
 use crate::fs::templates::TemplateNode;
 use crate::fs::{launch, mounts, templates};
 use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
 use crate::ui::{self, Popup, Shared, Theme};
-use crate::workspace::{Axis, Destination, PanelId, Tab, TabId, Workspace};
+use crate::workspace::{Axis, Destination, PanelId, Tab, TabId, TabSnapshot, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -119,6 +121,24 @@ pub struct CockpitApp {
     window_title: String,
     started: Instant,
     reported_ready: bool,
+    /// Root helper (Open as Root); runs while root tabs exist, `None` otherwise.
+    root: Option<Arc<RootHelper>>,
+    /// Root tabs to open once the helper has authenticated.
+    root_pending: Vec<PendingRoot>,
+    /// Sides in root tabs of the action being executed (`Action::AsRoot`).
+    elev: Elevation,
+    /// Clipboard generation last set from a root tab (pasting exactly that reads it as root).
+    clip_root: Option<u64>,
+    /// Whether this frontend offers root tabs; the GPUI one doesn't mark them or route its
+    /// drops through the helper yet, so there they are never opened.
+    pub(crate) root_tabs: bool,
+}
+
+enum PendingRoot {
+    /// Open `path` in a new root tab next to `from`.
+    Open { path: PathBuf, from: TabId },
+    /// Reopen a closed root tab.
+    Restore(TabSnapshot),
 }
 
 impl CockpitApp {
@@ -196,6 +216,11 @@ impl CockpitApp {
             window_title: String::new(),
             started: Instant::now(),
             reported_ready: false,
+            root: None,
+            root_pending: Vec::new(),
+            elev: Elevation::default(),
+            clip_root: None,
+            root_tabs: true,
         };
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
@@ -277,6 +302,10 @@ impl CockpitApp {
 
     /// (Re)load a tab's location. Keeps the old listing visible until results arrive.
     fn load_tab(&mut self, id: TabId) {
+        if self.ws.all_tabs().any(|t| t.id == id && t.root) {
+            // a new root tab must be routed to the helper before its first request
+            self.sync_root();
+        }
         let show_hidden = self.cfg.show_hidden;
         let ignore = self.cfg.search_ignore.clone();
         let Some(tab) = self.ws.find_tab_mut(id) else { return };
@@ -322,10 +351,19 @@ impl CockpitApp {
 
     /// Navigate according to design doc 6.2: validate first, never wipe a usable panel.
     /// Returns the tab that now shows the location.
-    fn navigate(&mut self, tab: Option<TabId>, path: PathBuf, mut dest: Destination) -> Option<TabId> {
+    fn navigate(&mut self, tab: Option<TabId>, path: PathBuf, dest: Destination) -> Option<TabId> {
+        self.navigate_as(tab, path, dest, None)
+    }
+
+    /// `root`: whether a newly opened tab is a root tab (default: like the tab we come from).
+    fn navigate_as(&mut self, tab: Option<TabId>, path: PathBuf, mut dest: Destination, root: Option<bool>) -> Option<TabId> {
         let path = normalize(&path);
+        let from_root = self.ws.all_tabs().find(|t| Some(t.id) == tab).unwrap_or_else(|| self.ws.tab()).root;
+        let root = root.unwrap_or(from_root);
         let is_dir = match probe_dir(&path) {
             Ok(d) => d,
+            // as the user we may not even see it: the helper reports what is wrong
+            Err(_) if root => true,
             Err(e) => {
                 self.toast_err(format!("Cannot open {}: {e}", path.display()));
                 return None;
@@ -334,7 +372,7 @@ impl CockpitApp {
         if !is_dir {
             // A file: open its folder and put the cursor on it.
             let parent = path.parent()?.to_path_buf();
-            let changed = self.navigate(tab, parent, dest)?;
+            let changed = self.navigate_as(tab, parent, dest, Some(root))?;
             if let Some(t) = self.tab_mut(changed) {
                 t.pending_cursor = Some(path.clone());
                 set_cursor_if_present(t, &path);
@@ -349,13 +387,17 @@ impl CockpitApp {
             .map(|t| (t.locked, t.location == path && !t.query.flatten))
             .unwrap_or((false, false));
         if dest == Destination::CurrentTab {
-            if same {
+            if same && root == from_root {
                 if crate::fs::starred::is_virtual(&path) { self.load_tab(tab_id); }
                 return Some(tab_id);
             }
-            if locked {
+            if locked || root != from_root {
                 dest = Destination::NewTab;
             }
+        }
+        if root && crate::fs::starred::is_virtual(&path) {
+            self.toast("Recent and Starred are your own collections; they cannot be opened as root");
+            return None;
         }
         let prefs = self.prefs_for_new_location(&path, Some(tab_id));
         let result = match dest {
@@ -376,7 +418,8 @@ impl CockpitApp {
                 Some(tab_id)
             }
             Destination::NewTab | Destination::BackgroundTab => {
-                let t = Tab::new(path.clone(), prefs);
+                let mut t = Tab::new(path.clone(), prefs);
+                t.root = root;
                 let id = t.id;
                 // open next to the originating tab, in its panel
                 let pidx = self
@@ -401,7 +444,8 @@ impl CockpitApp {
             }
             Destination::SplitRight | Destination::SplitBottom => {
                 let axis = if dest == Destination::SplitRight { Axis::Horizontal } else { Axis::Vertical };
-                let t = Tab::new(path.clone(), prefs);
+                let mut t = Tab::new(path.clone(), prefs);
+                t.root = root;
                 let id = t.id;
                 let target = self
                     .ws
@@ -414,6 +458,11 @@ impl CockpitApp {
                 self.load_tab(id);
                 Some(id)
             }
+            // a new window would show it without root (and without authenticating)
+            Destination::NewWindow if root => {
+                self.toast("Root tabs can't be opened in a new window; use a new tab instead");
+                None
+            }
             Destination::NewWindow => {
                 if let Err(e) = launch::new_window(&path) {
                     self.toast_err(format!("Could not open window: {e}"));
@@ -421,7 +470,7 @@ impl CockpitApp {
                 None
             }
         };
-        if self.cfg.track_recents && !crate::fs::starred::is_virtual(&path) {
+        if self.cfg.track_recents && !root && !crate::fs::starred::is_virtual(&path) {
             self.user.push_recent(&path);
             self.user_dirty = true;
         }
@@ -458,6 +507,7 @@ impl CockpitApp {
         let t = self.ws.tab();
         let tab_id = t.id;
         let locked = t.locked;
+        let root = t.root;
         let mut pos = t.history_pos as isize;
         let entries = t.history.clone();
         let target = loop {
@@ -469,7 +519,7 @@ impl CockpitApp {
                 return;
             }
             let p = &entries[pos as usize];
-            if matches!(probe_dir(p), Ok(true)) {
+            if matches!(probe_dir(p), Ok(true)) || (root && probe_dir(p).is_err()) {
                 break p.clone();
             }
         };
@@ -492,17 +542,193 @@ impl CockpitApp {
         self.load_tab(tab_id);
     }
 
-    fn submit(&mut self, req: OpRequest) -> JobId {
-        self.submit_for(req, false)
+    /// Why `req` would be refused for root tabs (shown before asking for confirmation).
+    fn root_refusal(&self, req: &OpRequest, root: Elevation) -> Option<String> {
+        let helper_uid = self.root.as_ref().map_or(0, |r| r.uid());
+        match crate::fs::root::route_checked(req, root, crate::fs::root::current_uid(), helper_uid) {
+            Route::Refuse(msg) => Some(msg),
+            _ => None,
+        }
+    }
+
+    fn submit(&mut self, req: OpRequest, root: Elevation) -> Option<JobId> {
+        self.submit_for(req, root, false)
     }
 
     /// Submit an operation on behalf of the focused tab; created items get selected there
-    /// (and renamed inline when `rename` is set) once its listing refreshes.
-    fn submit_for(&mut self, req: OpRequest, rename: bool) -> JobId {
+    /// (and renamed inline when `rename` is set) once its listing refreshes. Operations
+    /// touching a root tab (`root`) run in the root helper.
+    fn submit_for(&mut self, req: OpRequest, root: Elevation, rename: bool) -> Option<JobId> {
         let tab = self.ws.tab().id;
-        let id = self.ops.submit(req);
+        let helper_uid = self.root.as_ref().map_or(0, |r| r.uid());
+        let id = match crate::fs::root::route_checked(&req, root, crate::fs::root::current_uid(), helper_uid) {
+            Route::User => self.ops.submit(req),
+            Route::Refuse(msg) => {
+                self.toast_err(msg);
+                return None;
+            }
+            Route::Helper { owner } => {
+                let Some(helper) = self.root.clone().filter(|r| r.is_ready()) else {
+                    self.toast_err("Root access has ended; open the folder as root again");
+                    return None;
+                };
+                helper.submit(&mut self.ops, req, owner)
+            }
+        };
         self.job_tabs.insert(id, (tab, rename));
-        id
+        Some(id)
+    }
+
+    /// Root sides of a file action: as tagged by `Action::AsRoot`, else root when the
+    /// focused tab is a root tab showing every one of `dirs` (dialogs and inline rename of
+    /// that tab; `dirs`: the folders the action creates in or renames items of).
+    fn elevation_for(&self, dirs: &[&Path]) -> Elevation {
+        if self.elev.any() {
+            return self.elev;
+        }
+        let t = self.ws.tab();
+        let shown = |d: &Path| d == t.location || t.tree_expanded.contains(d) || (t.query.flatten && d.starts_with(&t.location));
+        Elevation::tab(t.root && !dirs.is_empty() && dirs.iter().all(|d| shown(d)))
+    }
+
+    /// Whether `p` is a folder, from the focused tab's listing when it has the item (root
+    /// tabs show items the user cannot stat).
+    fn path_is_dir(&self, p: &Path) -> bool {
+        self.ws.tab().entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir())
+    }
+
+    // ------------------------------------------------------------------ root tabs
+
+    /// Open `path` in a new root tab; starts the root helper (password prompt) if needed.
+    fn open_as_root(&mut self, path: PathBuf) {
+        if !self.root_tabs {
+            self.toast("Open as Root isn't available in the GPUI interface yet; use the standard one");
+            return;
+        }
+        if crate::fs::starred::is_virtual(&path) {
+            self.toast("Choose a folder to open as root");
+            return;
+        }
+        let from = self.ws.tab().id;
+        self.root_pending.push(PendingRoot::Open { path, from });
+        self.ensure_root();
+    }
+
+    fn ensure_root(&mut self) {
+        match &self.root {
+            Some(r) if r.is_ready() => self.open_root_pending(),
+            Some(r) if r.alive() => {} // authenticating
+            _ => match RootHelper::spawn(self.ops.remote(), self.dirs.sink(), self.egui_ctx.clone()) {
+                Ok(r) => self.root = Some(Arc::new(r)),
+                Err(e) => {
+                    self.drop_root_pending();
+                    self.toast_err(format!("Could not start the root helper: {e}"));
+                }
+            },
+        }
+    }
+
+    fn open_root_pending(&mut self) {
+        for p in std::mem::take(&mut self.root_pending) {
+            match p {
+                PendingRoot::Open { path, from } => {
+                    // browsing is fine anywhere; root changes only where only root can change the folders
+                    let uid = self.root.as_ref().map_or(0, |r| r.uid());
+                    if let crate::fs::root::Chain::Untrusted(why) = crate::fs::root::chain(&path, true, uid) {
+                        self.toasts.push(Toast {
+                            text: format!("{why}: you can browse it as root, but changing things there as root isn't supported yet"),
+                            until: Instant::now() + Duration::from_secs(7),
+                            error: false,
+                        });
+                    }
+                    self.navigate_as(Some(from), path, Destination::NewTab, Some(true));
+                }
+                PendingRoot::Restore(s) => {
+                    let t = Tab::from_snapshot(&s);
+                    let id = t.id;
+                    let p = self.ws.focused_panel_mut();
+                    p.tabs.push(t);
+                    p.active = p.tabs.len() - 1;
+                    self.load_tab(id);
+                }
+            }
+        }
+    }
+
+    /// Give up on the pending root tabs (authentication failed): closed root tabs go back
+    /// on the closed-tab stack, so Reopen Closed Tab can try again.
+    fn drop_root_pending(&mut self) {
+        for p in std::mem::take(&mut self.root_pending) {
+            if let PendingRoot::Restore(s) = p {
+                self.ws.closed_tabs.push(s);
+            }
+        }
+    }
+
+    fn handle_root_events(&mut self) {
+        let Some(r) = self.root.clone() else { return };
+        for ev in r.poll() {
+            match ev {
+                RootEvent::Ready => self.open_root_pending(),
+                RootEvent::Failed(msg) => {
+                    self.drop_root_pending();
+                    self.toast_err(msg);
+                    self.stop_root();
+                }
+                RootEvent::Stopped(msg) => {
+                    self.toast_err(format!("{msg}. Root tabs are now normal tabs."));
+                    self.stop_root();
+                }
+                RootEvent::Refused(msg) => self.toast_err(format!("Root helper: {msg}")),
+            }
+        }
+    }
+
+    /// Stop the helper (closing its stdin ends it); remaining root tabs become normal tabs.
+    fn stop_root(&mut self) {
+        self.root = None;
+        self.dirs.set_remote(None);
+        let ids: Vec<TabId> = self.ws.all_tabs().filter(|t| t.root).map(|t| t.id).collect();
+        for id in ids {
+            if let Some(t) = self.tab_mut(id) {
+                t.root = false;
+            }
+            self.load_tab(id);
+        }
+    }
+
+    /// Route root tabs to the helper, give it their folders to watch, and stop it once no
+    /// root tab, pending root tab or root job is left (the next use asks again).
+    fn sync_root(&mut self) {
+        let Some(r) = self.root.clone() else { return };
+        if r.is_ready() && self.root_pending.is_empty() && !r.busy() && !self.ws.all_tabs().any(|t| t.root) {
+            self.stop_root();
+            return;
+        }
+        let mut tabs = HashSet::new();
+        let (mut roots, mut deep): (HashSet<PathBuf>, HashSet<PathBuf>) = Default::default();
+        for t in self.ws.all_tabs().filter(|t| t.root) {
+            tabs.insert(t.id);
+            roots.insert(t.location.clone());
+            roots.extend(t.tree_expanded.iter().cloned());
+            if t.query.flatten {
+                deep.insert(t.location.clone());
+            }
+        }
+        r.watch(roots.iter().cloned().collect());
+        self.dirs.set_remote(Some((r as Arc<dyn crate::fs::dirload::RemoteDirs>, tabs, roots, deep)));
+    }
+
+    /// Open a file of a root tab: as the user when the user can read it (apps never run as
+    /// root), else explain.
+    fn open_root_file(&mut self, p: &Path) {
+        if readable(p) {
+            if let Err(e) = launch::open_default(p) {
+                self.toast_err(format!("Could not open {}: {e}", p.display()));
+            }
+        } else {
+            self.toast("Root-only file: copy it somewhere you own to open it");
+        }
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -578,17 +804,25 @@ impl CockpitApp {
             },
             OpenItem => {
                 let targets = self.targets();
-                if targets.len() == 1 && targets[0].is_dir() {
+                if targets.len() == 1 && self.path_is_dir(&targets[0]) {
                     self.navigate(None, targets[0].clone(), Destination::CurrentTab);
                 } else {
                     for p in targets {
-                        if p.is_dir() {
+                        if self.path_is_dir(&p) {
                             self.navigate(None, p, Destination::BackgroundTab);
                         } else {
                             self.open_file(&p);
                         }
                     }
                 }
+            }
+            OpenAsRoot => {
+                let t = self.ws.tab();
+                let target = match t.cursor_entry() {
+                    Some(e) if e.is_dir() && (t.selection.is_empty() || t.selection.contains(&e.path)) => e.path.clone(),
+                    _ => t.location.clone(),
+                };
+                self.open_as_root(target);
             }
             OpenInNewTab | OpenInSplitRight | OpenInSplitBottom | OpenInNewWindow => {
                 let dest = match id {
@@ -598,7 +832,7 @@ impl CockpitApp {
                     _ => Destination::NewWindow,
                 };
                 let mut target = self.ws.tab().cursor.clone().unwrap_or_else(|| self.current_dir());
-                if !target.is_dir() {
+                if !self.path_is_dir(&target) {
                     target = target.parent().map(Path::to_path_buf).unwrap_or(target);
                 }
                 self.navigate(None, target, dest);
@@ -627,7 +861,14 @@ impl CockpitApp {
                 self.ws.close_tab(pid, idx);
             }
             ReopenClosedTab => {
-                if let Some(s) = self.ws.closed_tabs.pop() {
+                if let Some(mut s) = self.ws.closed_tabs.pop() {
+                    // without root tabs here it comes back as a normal tab
+                    s.root &= self.root_tabs;
+                    if s.root && !self.root.as_ref().is_some_and(|r| r.is_ready()) {
+                        self.root_pending.push(PendingRoot::Restore(s));
+                        self.ensure_root();
+                        return;
+                    }
                     let t = Tab::from_snapshot(&s);
                     let id = t.id;
                     let p = self.ws.focused_panel_mut();
@@ -844,19 +1085,37 @@ impl CockpitApp {
                 let targets = self.targets();
                 if !targets.is_empty() {
                     let n = targets.len();
-                    self.clipboard.set(targets, id == Cut);
+                    // a root tab's items are offered to other apps only as a token: a paste reads
+                    // them as root only while that token, not a lookalike file list, is current
+                    if self.ws.tab().root {
+                        self.clipboard.set_private(targets, id == Cut);
+                    } else {
+                        self.clipboard.set(targets, id == Cut);
+                    }
+                    self.clip_root = self.ws.tab().root.then(|| self.clipboard.generation());
                     self.toast(format!("{} {n} item{}", if id == Cut { "Cut" } else { "Copied" }, plural(n)));
                 }
             }
             Paste => {
-                if let Some(c) = self.clipboard.get() {
+                if let Some((c, own)) = self.clipboard.get() {
                     let dest_dir = self.current_dir();
-                    if c.cut {
-                        let clip_gen = self.clipboard.generation();
-                        let job = self.submit(OpRequest::Move { sources: c.paths, dest_dir });
-                        self.cut_jobs.insert(job, clip_gen);
+                    let clip_gen = self.clipboard.generation();
+                    let root = Elevation { src: own && self.clip_root == Some(clip_gen), dst: self.ws.tab().root };
+                    if c.cut && root.any() {
+                        // a cut never moves files as root without the user seeing them: whether the
+                        // clipboard is really still ours can't be proven against a same-user process
+                        // (it can read our token, pause our clipboard server and replay it), so ask,
+                        // showing where the files come from
+                        self.actions.push(Action::AsRoot(root, Box::new(Action::AskDrop { sources: c.paths, dest_dir, offer: None })));
+                    } else if c.cut {
+                        // (another app's cut doesn't clear our own clipboard when it completes)
+                        if let Some(job) = self.submit(OpRequest::Move { sources: c.paths, dest_dir }, root)
+                            && own
+                        {
+                            self.cut_jobs.insert(job, clip_gen);
+                        }
                     } else {
-                        self.submit(OpRequest::Copy { sources: c.paths, dest_dir });
+                        self.submit(OpRequest::Copy { sources: c.paths, dest_dir }, root);
                     }
                 }
             }
@@ -880,16 +1139,16 @@ impl CockpitApp {
                     self.toast("Split the workspace first to copy between panels");
                     return;
                 };
-                let dest_dir = self.ws.panel(other).map(|p| p.tab().location.clone()).unwrap_or_default();
+                let (dest_dir, dst) = self.ws.panel(other).map(|p| (p.tab().location.clone(), p.tab().root)).unwrap_or_default();
                 let sources = self.targets();
                 if sources.is_empty() {
                     return;
                 }
-                self.submit(if id == CopyToOtherPanel {
-                    OpRequest::Copy { sources, dest_dir }
-                } else {
-                    OpRequest::Move { sources, dest_dir }
-                });
+                let root = Elevation { src: self.ws.tab().root, dst };
+                self.submit(
+                    if id == CopyToOtherPanel { OpRequest::Copy { sources, dest_dir } } else { OpRequest::Move { sources, dest_dir } },
+                    root,
+                );
             }
             Rename => {
                 let targets = self.targets();
@@ -919,7 +1178,20 @@ impl CockpitApp {
                 if targets.is_empty() {
                     return;
                 }
-                if self.cfg.confirm_trash {
+                if self.ws.tab().root {
+                    // refused root deletes say so before asking
+                    if let Some(msg) = self.root_refusal(&OpRequest::Delete { paths: targets.clone() }, Elevation::tab(true)) {
+                        self.toast_err(msg);
+                        return;
+                    }
+                    // root has no trash of the user's: delete permanently, always confirmed
+                    let n = targets.len();
+                    self.actions.push(Action::Confirm {
+                        title: "Delete Permanently".into(),
+                        message: format!("Root tabs have no Trash. Permanently delete {n} item{}? This cannot be undone.", plural(n)),
+                        then: Box::new(Action::AsRoot(Elevation::tab(true), Box::new(Action::DeletePaths(targets)))),
+                    });
+                } else if self.cfg.confirm_trash {
                     let n = targets.len();
                     self.actions.push(Action::Confirm {
                         title: "Move to Trash".into(),
@@ -935,8 +1207,17 @@ impl CockpitApp {
                 if targets.is_empty() {
                     return;
                 }
-                if !self.cfg.confirm_delete {
-                    self.actions.push(Action::DeletePaths(targets));
+                let root = Elevation::tab(self.ws.tab().root);
+                if root.any()
+                    && let Some(msg) = self.root_refusal(&OpRequest::Delete { paths: targets.clone() }, root)
+                {
+                    self.toast_err(msg);
+                    return;
+                }
+                let delete = |paths| if root.any() { Action::AsRoot(root, Box::new(Action::DeletePaths(paths))) } else { Action::DeletePaths(paths) };
+                // root tabs always ask: the delete can't be undone and runs with root's rights
+                if !self.cfg.confirm_delete && !root.any() {
+                    self.actions.push(delete(targets));
                     return;
                 }
                 let n = targets.len();
@@ -948,7 +1229,7 @@ impl CockpitApp {
                 self.actions.push(Action::Confirm {
                     title: "Delete Permanently".into(),
                     message: format!("Permanently delete {what}? This cannot be undone."),
-                    then: Box::new(Action::DeletePaths(targets)),
+                    then: Box::new(delete(targets)),
                 });
             }
             NewFolder | NewFile => {
@@ -976,13 +1257,13 @@ impl CockpitApp {
                 let sources = self.targets();
                 if !sources.is_empty() {
                     let dest_dir = self.current_dir();
-                    self.submit(OpRequest::Link { sources, dest_dir });
+                    self.submit(OpRequest::Link { sources, dest_dir }, Elevation::tab(self.ws.tab().root));
                 }
             }
             Duplicate => {
                 let sources = self.targets();
                 if !sources.is_empty() {
-                    self.submit(OpRequest::Duplicate { sources });
+                    self.submit(OpRequest::Duplicate { sources }, Elevation::tab(self.ws.tab().root));
                 }
             }
             ExtractHere | ExtractToOtherPanel => {
@@ -996,10 +1277,10 @@ impl CockpitApp {
                     self.toast("Select an archive to extract");
                     return;
                 }
-                let dest_dir = if id == ExtractHere {
-                    self.current_dir()
+                let (dest_dir, dst) = if id == ExtractHere {
+                    (self.current_dir(), self.ws.tab().root)
                 } else {
-                    match self.other_panel().and_then(|o| self.ws.panel(o)).map(|p| p.tab().location.clone()) {
+                    match self.other_panel().and_then(|o| self.ws.panel(o)).map(|p| (p.tab().location.clone(), p.tab().root)) {
                         Some(d) => d,
                         None => {
                             self.toast("Split the workspace first to extract into the other panel");
@@ -1007,9 +1288,15 @@ impl CockpitApp {
                         }
                     }
                 };
-                self.actions.push(Action::Extract { archives, dest_dir });
+                let root = Elevation { src: self.ws.tab().root, dst };
+                let extract = Action::Extract { archives, dest_dir };
+                self.actions.push(if root.any() { Action::AsRoot(root, Box::new(extract)) } else { extract });
             }
             Compress => {
+                if self.ws.tab().root {
+                    self.toast("Archives cannot be created in root tabs; copy the items somewhere you own first");
+                    return;
+                }
                 let sources = self.targets();
                 let Some(dir) = sources.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
                 if sources.iter().any(|p| p.parent() != Some(dir.as_path())) {
@@ -1045,7 +1332,11 @@ impl CockpitApp {
                 }
             }
             OpenWith => {
-                let paths: Vec<PathBuf> = self.targets().into_iter().filter(|p| !p.is_dir()).collect();
+                let paths: Vec<PathBuf> = self.targets().into_iter().filter(|p| !self.path_is_dir(p)).collect();
+                if self.ws.tab().root && !paths.iter().all(|p| readable(p)) {
+                    self.toast("Root-only file: copy it somewhere you own to open it");
+                    return;
+                }
                 if !paths.is_empty() {
                     self.popup = Some(Popup::Dialog(Dialog::OpenWith { paths, show_all: false, filter: String::new() }));
                 }
@@ -1135,6 +1426,9 @@ impl CockpitApp {
     }
 
     fn open_file(&mut self, p: &Path) {
+        if self.ws.tab().root {
+            return self.open_root_file(p);
+        }
         // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
         if launch::is_appimage(p)
             && !launch::is_executable(p)
@@ -1166,6 +1460,12 @@ impl CockpitApp {
         }
         match action {
             Action::Run(id) => self.run(ctx, id),
+            Action::AsRoot(root, inner) => {
+                let prev = std::mem::replace(&mut self.elev, root);
+                self.execute(ctx, *inner);
+                self.elev = prev;
+            }
+            Action::OpenAsRoot(path) => self.open_as_root(path),
             Action::Navigate { tab, path, dest } => {
                 self.navigate(tab, path, dest);
             }
@@ -1183,7 +1483,7 @@ impl CockpitApp {
                 }
             }
             Action::Open { path, dest } => {
-                if path.is_dir() {
+                if self.path_is_dir(&path) {
                     self.navigate(None, path, dest);
                 } else {
                     self.open_file(&path);
@@ -1221,12 +1521,16 @@ impl CockpitApp {
                     reload,
                 );
             }
+            Action::RunScript(_) if self.ws.tab().root => self.toast("Scripts do not run on items of root tabs"),
             Action::RunScript(script) => {
                 let targets = self.targets();
                 let dir = self.current_dir();
                 if let Err(e) = crate::fs::scripts::run(&script, &targets, &dir) {
                     self.toast_err(format!("Could not run {}: {e}", script.display()));
                 }
+            }
+            Action::OpenWithApp { paths, .. } if self.ws.tab().root && !paths.iter().all(|p| readable(p)) => {
+                self.toast("Root-only file: copy it somewhere you own to open it")
             }
             Action::OpenWithApp { paths, desktop_id } => {
                 if let Err(e) = launch::launch_app(&desktop_id, &paths) {
@@ -1259,21 +1563,21 @@ impl CockpitApp {
                 }
             }
             Action::Copy { sources, dest_dir } => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                self.submit(OpRequest::Copy { sources, dest_dir }, self.elev);
             }
             Action::Move { sources, dest_dir } => {
-                self.submit(OpRequest::Move { sources, dest_dir });
+                self.submit(OpRequest::Move { sources, dest_dir }, self.elev);
             }
             Action::Link { sources, dest_dir } => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                self.submit(OpRequest::Link { sources, dest_dir }, self.elev);
             }
             Action::TrashPaths(paths) => {
                 self.move_cursor_off(&paths);
-                self.submit(OpRequest::Trash { paths });
+                self.submit(OpRequest::Trash { paths }, self.elev);
             }
             Action::DeletePaths(paths) => {
                 self.move_cursor_off(&paths);
-                self.submit(OpRequest::Delete { paths });
+                self.submit(OpRequest::Delete { paths }, self.elev);
             }
             Action::RenameMany(items) => {
                 let items: Vec<_> = items
@@ -1281,23 +1585,28 @@ impl CockpitApp {
                     .filter(|(p, n)| p.file_name().map(|f| f.to_string_lossy() != n.as_str()).unwrap_or(true))
                     .collect();
                 if !items.is_empty() {
-                    self.submit(OpRequest::Rename { items });
+                    let root = self.elevation_for(&items.iter().map(|(p, _)| p.parent().unwrap_or(p)).collect::<Vec<_>>());
+                    self.submit(OpRequest::Rename { items }, root);
                 }
             }
             Action::CreateFolder { dir, name } => {
-                self.submit(OpRequest::CreateDir { path: dir.join(&name) });
+                let root = self.elevation_for(&[&dir]);
+                self.submit(OpRequest::CreateDir { path: dir.join(&name) }, root);
             }
             Action::CreateFile { dir, name } => {
-                self.submit(OpRequest::CreateFile { path: dir.join(&name) });
+                let root = self.elevation_for(&[&dir]);
+                self.submit(OpRequest::CreateFile { path: dir.join(&name) }, root);
             }
             Action::CreateFromTemplate { template, dir } => {
-                self.submit_for(OpRequest::FromTemplate { template, dest_dir: dir }, true);
+                let root = self.elevation_for(&[&dir]);
+                self.submit_for(OpRequest::FromTemplate { template, dest_dir: dir }, root, true);
             }
             Action::Extract { archives, dest_dir } => {
-                self.submit(OpRequest::Extract { archives, dest_dir });
+                self.submit(OpRequest::Extract { archives, dest_dir }, self.elev);
             }
             Action::Compress { sources, dest, format } => {
-                self.submit(OpRequest::Compress { sources, dest, format });
+                let root = self.elevation_for(&sources.iter().map(|p| p.parent().unwrap_or(p)).collect::<Vec<_>>());
+                self.submit(OpRequest::Compress { sources, dest, format }, root);
             }
             Action::SetStarred { paths, starred } => {
                 for path in paths {
@@ -1326,7 +1635,7 @@ impl CockpitApp {
             }
             Action::AskDrop { sources, dest_dir, offer } => {
                 let pos = ctx.pointer_latest_pos().unwrap_or_else(|| ctx.content_rect().center());
-                let menu = DropMenu { sources, dest_dir, pos, offer };
+                let menu = DropMenu { sources, dest_dir, pos, root: self.elev, offer };
                 if self.drop_menu.is_some() {
                     self.queued_menus.push_back(menu);
                 } else {
@@ -1389,6 +1698,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ background events
 
     fn process_events(&mut self) {
+        self.handle_root_events();
         for ev in self.dirs.poll() {
             match ev {
                 DirEvent::Listing { tab, generation, path, listing } => {
@@ -1603,8 +1913,10 @@ impl CockpitApp {
     }
 
     fn update_watches(&mut self) {
+        self.sync_root();
         let mut want: HashSet<PathBuf> = HashSet::new();
-        for t in self.ws.all_tabs() {
+        // root tabs are watched by the root helper
+        for t in self.ws.all_tabs().filter(|t| !t.root) {
             if !crate::fs::starred::is_virtual(&t.location) { want.insert(t.location.clone()); }
             want.extend(t.tree_expanded.iter().cloned());
         }
@@ -1934,26 +2246,30 @@ impl CockpitApp {
     /// Folder for files dropped from another app at the pointer: the tab chip under it (if the
     /// pointer is still on it), else the panel under it, else the current folder. `Err((is
     /// error, message))` when the drop can't land there.
-    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)], at: Option<egui::Pos2>) -> Result<PathBuf, (bool, String)> {
+    fn external_drop_target(&self, ctx: &egui::Context, chips: &[(PanelId, TabId, egui::Rect)], at: Option<egui::Pos2>) -> Result<(PathBuf, Elevation), (bool, String)> {
         // where the drop was released (else the pointer now)
         let pointer = at.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
         // the chips were recorded last frame: hit-test the drop position against all of them
         let on_tab = pointer.and_then(|p| chips.iter().find(|(_, _, r)| r.contains(p))).and_then(|&(pid, tid, _)| {
-            self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| t.location.clone())
+            self.ws.panels.iter().find(|p| p.id == pid)?.tabs.iter().find(|t| t.id == tid).map(|t| (t.location.clone(), t.root))
         });
         let target = pointer.and_then(|pos| {
             self.ws.panels.iter().find(|p| ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id))).is_some_and(|r| r.contains(pos)))
         });
-        let dest_dir = on_tab.clone().or_else(|| target.map(|p| p.tab().location.clone())).unwrap_or_else(|| self.current_dir());
+        let (dest_dir, dst_root) = on_tab
+            .clone()
+            .or_else(|| target.map(|p| (p.tab().location.clone(), p.tab().root)))
+            .unwrap_or_else(|| (self.current_dir(), self.ws.tab().root));
+        let root = Elevation { src: false, dst: dst_root };
         if pointer.is_some() && target.is_none() && on_tab.is_none() {
             // over the sidebar or inspector: don't guess a destination
             Err((false, "Drop files onto a folder view to copy them there".into()))
         } else if crate::fs::trash::is_trash_dir(&dest_dir) {
             Err((false, "Files from other apps can't be dropped into the Trash".into()))
-        } else if !dest_dir.is_dir() {
+        } else if !root.dst && !dest_dir.is_dir() {
             Err((true, format!("Cannot drop into {}", dest_dir.display())))
         } else {
-            Ok(dest_dir)
+            Ok((dest_dir, root))
         }
     }
 
@@ -1962,7 +2278,7 @@ impl CockpitApp {
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
     /// once an operation starts, or abandoned.
-    fn external_drop(&mut self, sources: Vec<PathBuf>, target: Result<PathBuf, (bool, String)>, move_: bool, alt: bool, offer: Option<crate::native_dnd::DropOffer>) {
+    fn external_drop(&mut self, sources: Vec<PathBuf>, target: Result<(PathBuf, Elevation), (bool, String)>, move_: bool, alt: bool, offer: Option<crate::native_dnd::DropOffer>) {
         let settle = |app: &Self, done: bool| {
             if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
                 d.settle_drop(o, done);
@@ -1977,16 +2293,19 @@ impl CockpitApp {
                 settle(self, false);
                 self.toast_err(msg);
             }
-            Ok(dest_dir) if alt => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+            Ok((dest_dir, root)) if alt => {
+                self.submit(OpRequest::Link { sources, dest_dir }, root);
                 // the offer was negotiated as a copy: a link isn't one, so it ends as cancelled
                 settle(self, false);
             }
-            Ok(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+            Ok((dest_dir, root)) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
+                self.submit(OpRequest::Copy { sources, dest_dir }, root);
                 settle(self, true);
             }
-            Ok(dest_dir) => self.actions.push(Action::AskDrop { sources, dest_dir, offer }),
+            Ok((dest_dir, root)) => {
+                let ask = Action::AskDrop { sources, dest_dir, offer };
+                self.actions.push(if root.any() { Action::AsRoot(root, Box::new(ask)) } else { ask });
+            }
         }
     }
 
@@ -2048,7 +2367,8 @@ impl CockpitApp {
             if let Some(op) = op
                 && let Some(m) = &self.drop_menu
             {
-                self.actions.push(op.action(m.sources.clone(), m.dest_dir.clone()));
+                let a = op.action(m.sources.clone(), m.dest_dir.clone());
+                self.actions.push(if m.root.any() { Action::AsRoot(m.root, Box::new(a)) } else { a });
             }
             // a held offer was negotiated as a copy: only a copy finishes it, anything else
             // (move, link, cancel) ends as cancelled for the source
@@ -2254,7 +2574,7 @@ impl eframe::App for CockpitApp {
         self.update_watches();
 
         // only on change: every viewport command also schedules a repaint
-        let title = format!("{} — Cockpit", self.ws.tab().location.display());
+        let title = format!("{} — Cockpit{}", self.ws.tab().location.display(), if self.ws.tab().root { " (as root)" } else { "" });
         if self.window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -2302,7 +2622,7 @@ fn tilde(path: &Path) -> String {
 /// A drop from another app released but not read yet: its target and modifiers at release.
 struct PendingDrop {
     id: u64,
-    target: Result<PathBuf, (bool, String)>,
+    target: Result<(PathBuf, Elevation), (bool, String)>,
     shift: bool,
     alt: bool,
     at: Instant,
@@ -2313,6 +2633,7 @@ struct DropMenu {
     sources: Vec<PathBuf>,
     dest_dir: PathBuf,
     pos: egui::Pos2,
+    root: Elevation,
     /// Drop from another app, finished only when an operation is picked.
     offer: Option<crate::native_dnd::DropOffer>,
 }
@@ -2375,6 +2696,14 @@ fn probe_dir(path: &Path) -> Result<bool, String> {
         let _ = tx.send(r);
     });
     rx.recv_timeout(Duration::from_millis(400)).unwrap_or_else(|_| Err("not responding".into()))
+}
+
+/// The user (not root) can read `p`: such files of root tabs open normally.
+fn readable(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        // SAFETY: valid NUL-terminated path
+        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
 }
 
 /// Commands that still fire while a text field has focus.

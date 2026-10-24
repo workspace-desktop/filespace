@@ -98,7 +98,7 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
     match dialog {
         Dialog::Confirm { title, message, then } => confirm(ctx, sh, title, message, then),
         Dialog::Prompt { title, text, kind, just_opened } => prompt(ctx, sh, title, text, kind, just_opened),
-        Dialog::Properties { paths } => properties(ctx, sh, paths),
+        Dialog::Properties { paths } => properties(ctx, sh, paths, ws.tab().root.then(|| ws.tab())),
         Dialog::OpenWith { paths, show_all, filter } => open_with(ctx, sh, paths, show_all, filter),
         Dialog::SearchTabs { text, selected, just_opened } => search_tabs(ctx, sh, ws, text, selected, just_opened),
         Dialog::Layouts { selected } => layouts(ctx, sh, selected),
@@ -505,10 +505,17 @@ impl PropsSession {
 
 /// Metadata, MIME type and owner/group names for each path. Runs on a background thread
 /// (stat, NSS lookups and content sniffing can all block).
+#[allow(dead_code)] // consumed by the optional GPUI binary
 pub(crate) fn load_prop_items(paths: &[PathBuf]) -> Vec<PropItem> {
+    load_prop_items_with(paths, &[])
+}
+
+/// Like [`load_prop_items`]; items the user cannot examine fall back to `known` entries (a
+/// root tab's listing, which came from the root helper).
+fn load_prop_items_with(paths: &[PathBuf], known: &[Entry]) -> Vec<PropItem> {
     paths
         .iter()
-        .map(|p| match Entry::from_path(p) {
+        .map(|p| match Entry::from_path(p).or_else(|e| known.iter().find(|k| k.path == *p).cloned().ok_or(e)) {
             Ok(e) => PropItem {
                 path: p.clone(),
                 mime: launch::mime_of(p),
@@ -575,15 +582,19 @@ pub fn fmt_time(t: Option<std::time::SystemTime>, fmt: &str) -> String {
     s
 }
 
-fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
+/// `root_tab`: opened from a root tab (read-only permissions: changing them would need root).
+fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf], root_tab: Option<&crate::workspace::Tab>) -> bool {
     let theme = sh.theme.clone();
     let id = Id::new("cockpit_properties");
     // keyed by the paths too, so a different selection never reuses another dialog's data
-    let owned = paths.to_vec();
-    let sess = session(ctx, id.with(paths), || PropsSession {
-        items: None,
-        pending: spawn_loader(ctx, "properties", move || load_prop_items(&owned)),
-        chmod_error: None,
+    let root = root_tab.is_some();
+    let sess = session(ctx, id.with(paths), || {
+        let owned = paths.to_vec();
+        // the helper's view: the listed items, and the tab's folder itself (Properties of its background)
+        let known: Vec<Entry> = root_tab
+            .map(|t| paths.iter().filter_map(|p| t.entry(p).or(t.listing.dir.as_ref().filter(|d| d.path == *p)).cloned()).collect())
+            .unwrap_or_default();
+        PropsSession { items: None, pending: spawn_loader(ctx, "properties", move || load_prop_items_with(&owned, &known)), chmod_error: None }
     });
     let mut s = sess.lock();
     s.poll();
@@ -754,7 +765,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                         let set = ok.iter().filter(|i| i.entry.as_ref().unwrap().mode & bit != 0).count();
                         let mut v = set == ok.len();
                         let mixed = set > 0 && set < ok.len();
-                        if ui.add(egui::Checkbox::without_text(&mut v).indeterminate(mixed)).changed() {
+                        if ui.add_enabled(!root, egui::Checkbox::without_text(&mut v).indeterminate(mixed)).changed() {
                             chmod = Some((bit, v));
                         }
                     }
@@ -770,6 +781,9 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         }
         if let Some(e) = &s.chmod_error {
             ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
+        }
+        if root {
+            ui.label(RichText::new(format!("{}  Permissions cannot be changed from a root tab", ph::SHIELD_WARNING)).small().color(theme.text_dim));
         }
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

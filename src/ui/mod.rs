@@ -407,11 +407,13 @@ impl Shared<'_> {
     }
     /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
     /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
-    pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers) {
-        match views::DropOp::chosen(mods, self.cfg.drop_action) {
-            Some(op) => self.act(op.action(sources, dest_dir)),
-            None => self.act(Action::AskDrop { sources, dest_dir, offer: None }),
-        }
+    /// `root`: which sides are root tabs (the operation then runs in the root helper).
+    pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers, root: crate::fs::root::Elevation) {
+        let a = match views::DropOp::chosen(mods, self.cfg.drop_action) {
+            Some(op) => op.action(sources, dest_dir),
+            None => Action::AskDrop { sources, dest_dir, offer: None },
+        };
+        self.act(if root.any() { Action::AsRoot(root, Box::new(a)) } else { a });
     }
     /// Display text of the first key binding of a command ("" if unbound).
     pub fn shortcut(&self, id: CommandId) -> String {
@@ -437,6 +439,8 @@ pub enum Popup {
 pub struct FileDrag {
     pub paths: Vec<PathBuf>,
     pub from_panel: PanelId,
+    /// Dragged out of a root tab.
+    pub from_root: bool,
 }
 
 /// The visible tab chips as `Vec<(PanelId, TabId, Rect)>`, written by the tab strips every

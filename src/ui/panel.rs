@@ -63,7 +63,8 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
 
     let strip = Rect::from_min_size(rect.min, vec2(rect.width(), STRIP_H));
     let header = Rect::from_min_size(pos2(rect.left(), strip.bottom()), vec2(rect.width(), LOC_H));
-    let repository = super::source_control::get(ui.ctx(), sh.cfg, &panel.tab().location);
+    // root tabs: no version control status (git would run as the user on root's folders)
+    let repository = if panel.tab().root { None } else { super::source_control::get(ui.ctx(), sh.cfg, &panel.tab().location) };
     let footer_height = FOOTER_H + if repository.is_some() { 24.0 } else { 0.0 };
     let footer = Rect::from_min_max(pos2(rect.left(), (rect.bottom() - footer_height).max(header.bottom())), rect.max);
     let content = Rect::from_min_max(pos2(rect.left(), header.bottom()), pos2(rect.right(), footer.top()));
@@ -78,8 +79,18 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     painter.rect_filled(header, 0.0, hdr_bg);
     painter.rect_filled(content, chrome::corners(&ctx, content), theme.bg);
     painter.rect_filled(footer, chrome::corners(&ctx, footer), theme.surface);
-    painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.separator));
-    painter.hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, theme.separator));
+    if panel.tab().root {
+        // the active tab is root: the whole panel turns red, lightest behind the files
+        painter.rect_filled(strip, chrome::corners(&ctx, strip), root_tint(theme, 0.10));
+        painter.rect_filled(header, 0.0, root_tint(theme, 0.18));
+        painter.rect_filled(content, chrome::corners(&ctx, content), root_tint(theme, 0.07));
+        painter.rect_filled(footer, chrome::corners(&ctx, footer), root_tint(theme, 0.18));
+        painter.hline(header.x_range(), header.bottom() - 1.0, Stroke::new(2.0, theme.error));
+        painter.hline(footer.x_range(), footer.top() + 1.0, Stroke::new(2.0, theme.error));
+    } else {
+        painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.separator));
+        painter.hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, theme.separator));
+    }
     let tabs_area = header_edges(&mut base, sh, role, strip);
 
     let mut ui = base.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", pid)));
@@ -124,6 +135,11 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     drop(ui);
     drop(base);
     outer.advance_cursor_after_rect(rect);
+}
+
+/// Red wash for root tabs (theme's error color).
+fn root_tint(theme: &Theme, k: f32) -> Color32 {
+    theme.error.gamma_multiply(k)
 }
 
 /// Window controls and app buttons at the strip's edges; returns the x range left for tabs.
@@ -245,7 +261,7 @@ fn tab_drop_target(ui: &Ui, sh: &mut Shared, pid: crate::workspace::PanelId, t: 
             && ui.input(|i| i.pointer.any_released())
         {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            crate::ui::sidebar::drop_files_into(sh, d, &t.location, mods);
+            crate::ui::sidebar::drop_files_into(sh, d, &t.location, mods, t.root);
         }
     }
     true
@@ -299,7 +315,7 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
         // a single tab reads as the window title (like an autohiding AdwTabBar)
         let t = &panel.tabs[0];
         let title_font = FontId::proportional(font.size + 0.5);
-        let lock_w = if t.locked { 20.0 } else { 0.0 };
+        let lock_w = if t.locked { 20.0 } else { 0.0 } + if t.root { 22.0 } else { 0.0 };
         let g = ui.painter().layout_job(views::details::plain_job(&titles[0], theme.text, &title_font, (avail - 24.0 - lock_w).max(8.0)));
         let w = (g.size().x + 24.0 + lock_w).min(avail);
         let cx = strip.center().x.clamp(left + w / 2.0, (right - w / 2.0).max(left + w / 2.0));
@@ -312,13 +328,19 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
             resp.dnd_set_drag_payload(TabDrag { panel: pid, index: 0 });
         }
         let p = ui.painter();
-        if focused && !role.window {
+        if t.root {
+            p.rect(r, 8.0, root_tint(theme, 0.28), Stroke::new(1.0, theme.error.gamma_multiply(0.7)), StrokeKind::Inside);
+        } else if focused && !role.window {
             p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
         }
         tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods);
         let p = ui.painter();
         let fg = if focused || !role.window { theme.text } else { theme.text_dim };
-        let tx = r.left() + 12.0;
+        let mut tx = r.left() + 12.0;
+        if t.root {
+            p.text(pos2(tx + 8.0, cy), Align2::CENTER_CENTER, ph::SHIELD_WARNING, FontId::new(15.0, icons::fill_family()), theme.error);
+            tx += 22.0;
+        }
         p.galley(pos2(tx, cy - g.size().y / 2.0), g.clone(), fg);
         if t.locked {
             p.text(pos2(tx + g.size().x + 12.0, cy), Align2::CENTER_CENTER, ph::LOCK_SIMPLE, FontId::proportional(13.0), theme.text_dim);
@@ -378,7 +400,11 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                         ui.scroll_to_rect(r, None);
                     }
                     let p = ui.painter();
-                    if is_active {
+                    if t.root {
+                        let k = if is_active { 0.30 } else if tab_hovered { 0.20 } else { 0.14 };
+                        let edge = if is_active { theme.error.gamma_multiply(0.8) } else { Color32::TRANSPARENT };
+                        p.rect(r, 8.0, root_tint(theme, k), Stroke::new(1.0, edge), StrokeKind::Inside);
+                    } else if is_active {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }));
                     } else if tab_hovered {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
@@ -400,12 +426,13 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                         }
                     }
                     let fg = if is_active { theme.text } else { theme.text_dim };
+                    let (glyph, color) = if t.root { (ph::SHIELD_WARNING, theme.error) } else { (ph::FOLDER, theme.folder) };
                     p.text(
                         pos2(r.left() + 20.0, r.center().y),
                         Align2::CENTER_CENTER,
-                        ph::FOLDER,
+                        glyph,
                         FontId::new(15.0, icons::fill_family()),
-                        if is_active { theme.folder } else { theme.folder.gamma_multiply(0.75) },
+                        if is_active { color } else { color.gamma_multiply(0.75) },
                     );
                     let mut right = r.right() - 8.0;
                     let show_close = tab_hovered || is_active;
@@ -439,7 +466,8 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                         actions.push(Action::CloseTabAt { panel: pid, index: i });
                     }
                     resp.dnd_set_drag_payload(TabDrag { panel: pid, index: i });
-                    let resp = if sh.cfg.show_tooltips && !resp.dragged() { resp.on_hover_text(t.location.display().to_string()) } else { resp };
+                    let tip_text = if t.root { format!("{} (root)", t.location.display()) } else { t.location.display().to_string() };
+                    let resp = if sh.cfg.show_tooltips && !resp.dragged() { resp.on_hover_text(tip_text) } else { resp };
                     resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
                 }
             });
@@ -616,6 +644,17 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     let mb = tip(mb, sh, "Panel options", None);
     egui::Popup::menu(&mb).show(|ui| panel_menu(ui, tab, sh));
 
+    // root tabs: badge before the path bar
+    if tab.root {
+        let font = FontId::proportional(12.5);
+        let g = ui.painter().layout_no_wrap(format!("{}  Root", ph::SHIELD_WARNING), font, Color32::WHITE);
+        let r = Rect::from_min_size(pos2(x + 6.0, cy - 11.0), vec2(g.size().x + 16.0, 22.0));
+        ui.painter().rect_filled(r, 11.0, theme.error);
+        ui.painter().galley(pos2(r.left() + 8.0, cy - g.size().y / 2.0), g, Color32::WHITE);
+        let resp = ui.interact(r, Id::new(("root_badge", tid)), Sense::hover());
+        tip(resp, sh, "This tab has administrator rights: changes apply as root", None);
+        x = r.right();
+    }
     // path bar
     let area = Rect::from_x_y_ranges(x + 6.0..=view_r.left() - 8.0, (cy - BUTTON / 2.0)..=(cy + BUTTON / 2.0));
     if area.width() > 40.0 {
@@ -750,7 +789,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         if drop_ok {
             painter.rect(r, 6.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
             if let Some(d) = resp.dnd_release_payload::<FileDrag>() {
-                sh.drop_paths(d.paths.clone(), s.path.clone(), &mods);
+                sh.drop_paths(d.paths.clone(), s.path.clone(), &mods, crate::fs::root::Elevation { src: d.from_root, dst: tab.root });
             }
         } else if last {
             painter.rect_filled(r, 6.0, theme.text.gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }));

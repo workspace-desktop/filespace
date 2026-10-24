@@ -22,9 +22,14 @@ mod native_dnd;
 mod query;
 #[path = "../ui/mod.rs"]
 mod ui;
+#[path = "../wire.rs"]
+mod wire;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|a| a == fs::root::HELPER_ARG) {
+        std::process::exit(fs::root::helper::main());
+    }
     gpui_ui::run();
 }
 

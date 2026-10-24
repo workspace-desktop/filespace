@@ -2,6 +2,12 @@
 //! `x-special/gnome-copied-files` via `wl-copy` (Wayland) or `xclip` (X11) when available, so
 //! Nautilus/Dolphin/Nemo can paste. On paste we read the system clipboard first (so files
 //! copied in other file managers paste here), falling back to internal.
+//!
+//! Items copied in root tabs are not offered to other apps: we publish only a random token
+//! under a Cockpit-only type ([`ROOT_TOKEN`]), and paste reads them as root only while the
+//! system clipboard still holds that token. File lists are public: anyone can offer the same
+//! paths, so their contents can't tell whether they are ours. A token another app copies
+//! back only brings back our own last root items, never other paths or another mode.
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -18,6 +24,8 @@ pub struct ClipContents {
 
 pub const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
 pub const URI_LIST: &str = "text/uri-list";
+/// Type of the token published for items copied in root tabs.
+pub const ROOT_TOKEN: &str = "application/x-cockpit-root-clipboard";
 const TOOL_TIMEOUT: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,35 +51,72 @@ pub struct FileClipboard {
     generation: u64,
     /// What we last offered on the system clipboard (to recognise our own data on paste).
     published: Option<ClipContents>,
+    /// Set with `set_private`: never ours by contents.
+    private: bool,
+    /// The token published instead of private contents.
+    token: Option<String>,
+    /// Our clipboard server for the token still runs, i.e. no other client has taken the
+    /// clipboard since: the token alone can be read and replayed by anyone.
+    serving: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl FileClipboard {
     pub fn set(&mut self, paths: Vec<PathBuf>, cut: bool) {
         self.generation += 1;
         let c = ClipContents { paths, cut };
-        self.published = publish(&c).then(|| c.clone());
+        (self.private, self.token, self.serving) = (false, None, None);
+        self.published = publish(GNOME_COPIED_FILES, encode_gnome_copied_files(&c)).then(|| c.clone());
         self.internal = Some(c);
     }
 
-    /// Current file clipboard contents (system clipboard preferred). May spawn a short-lived
-    /// helper process (bounded by a 300 ms timeout); call on user action, not every frame.
-    pub fn get(&mut self) -> Option<ClipContents> {
-        match read_system_state() {
+    /// Like `set`, but other apps get only a random token, so the contents count as ours (and
+    /// a root tab's paste reads them as root) only while the system clipboard holds it.
+    pub fn set_private(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        self.generation += 1;
+        (self.private, self.published) = (true, None);
+        let t = random_token();
+        self.serving = serve(ROOT_TOKEN, t.clone());
+        self.token = self.serving.is_some().then_some(t);
+        self.internal = Some(ClipContents { paths, cut });
+    }
+
+    /// Current file clipboard contents (system clipboard preferred), and whether they are
+    /// exactly what we set at the current `generation` (false for anything another app put
+    /// there). May spawn a short-lived helper process (bounded by a 300 ms timeout); call on
+    /// user action, not every frame.
+    pub fn get(&mut self) -> Option<(ClipContents, bool)> {
+        self.resolve(read_system_state())
+    }
+
+    fn resolve(&mut self, sys: SystemClip) -> Option<(ClipContents, bool)> {
+        let own = |c: Option<ClipContents>| c.map(|c| (c, true));
+        match sys {
+            // the token must match and our server must still own the clipboard (a replayed
+            // token comes from whoever took it over, which ended our server)
+            SystemClip::Token(t) if self.token.as_ref() == Some(&t) && self.serving.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) => {
+                own(self.internal.clone())
+            }
+            // a token of an earlier copy (or another Cockpit's): nothing we can paste
+            SystemClip::Token(_) => None,
             SystemClip::Files(sys) => {
-                if self.published.as_ref() == Some(&sys) || self.internal.as_ref() == Some(&sys) {
-                    self.internal.clone()
+                if !self.private && (self.published.as_ref() == Some(&sys) || self.internal.as_ref() == Some(&sys)) {
+                    own(self.internal.clone())
                 } else {
-                    Some(sys)
+                    Some((sys, false))
                 }
             }
             // Something else (text, an image…) was copied after our files: if we had put our
             // files on the system clipboard, they have been replaced — don't resurrect an old cut.
-            SystemClip::Other if self.published.is_some() => {
+            SystemClip::Other if self.published.is_some() || self.token.is_some() => {
                 self.internal = None;
                 self.published = None;
+                self.token = None;
                 None
             }
-            _ => self.internal.clone(),
+            // root items need their token: a read that failed or stalled could hide another
+            // app's clipboard, so fail closed (only without any clipboard are they ours)
+            SystemClip::Unavailable if self.private => None,
+            _ => own(self.internal.clone()),
         }
     }
 
@@ -100,6 +145,13 @@ impl FileClipboard {
         if let Some(p) = self.published.take() {
             std::thread::spawn(move || {
                 if read_system().as_ref() == Some(&p) {
+                    clear_system();
+                }
+            });
+        }
+        if let Some(t) = self.token.take() {
+            std::thread::spawn(move || {
+                if backend().and_then(|b| read_type(b, ROOT_TOKEN)).is_some_and(|s| s == t) {
                     clear_system();
                 }
             });
@@ -230,24 +282,68 @@ pub fn parse_uri_list(s: &str) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------------------------
 // System clipboard helpers
 
-/// Spawn a helper that serves `content` as `mime`; never waits on the UI thread.
-fn publish(c: &ClipContents) -> bool {
-    let Some(b) = backend() else { return false };
+/// 128 random bits, hex.
+fn random_token() -> String {
+    let mut b = [0u8; 16];
+    // SAFETY: valid buffer of the given length
+    let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if n != b.len() as isize {
+        // practically unreachable; still distinct per copy and not guessable by content
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        b = (t ^ (std::process::id() as u128) << 64).to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Serve `content` as `mime` from a helper kept in the foreground as our child; the flag is
+/// true while it runs, which ends when another client takes the clipboard.
+fn serve(mime: &str, content: String) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let b = backend()?;
     let mut cmd = match b {
         Backend::Wayland => {
             let mut c = Command::new("wl-copy");
-            c.args(["--type", GNOME_COPIED_FILES]);
+            c.args(["--foreground", "--type", mime]);
             c
         }
         Backend::X11 => {
             let mut c = Command::new("xclip");
-            c.args(["-selection", "clipboard", "-t", GNOME_COPIED_FILES, "-i"]);
+            c.args(["-quiet", "-selection", "clipboard", "-t", mime, "-i"]);
+            c
+        }
+    };
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdin = child.stdin.take();
+    let alive = std::sync::Arc::new(AtomicBool::new(true));
+    let flag = alive.clone();
+    std::thread::spawn(move || {
+        if let Some(mut si) = stdin {
+            let _ = si.write_all(content.as_bytes());
+        }
+        let _ = child.wait();
+        flag.store(false, Ordering::Release);
+    });
+    Some(alive)
+}
+
+/// Spawn a helper that serves `content` as `mime`; never waits on the UI thread.
+fn publish(mime: &str, content: String) -> bool {
+    let Some(b) = backend() else { return false };
+    let mut cmd = match b {
+        Backend::Wayland => {
+            let mut c = Command::new("wl-copy");
+            c.args(["--type", mime]);
+            c
+        }
+        Backend::X11 => {
+            let mut c = Command::new("xclip");
+            c.args(["-selection", "clipboard", "-t", mime, "-i"]);
             c
         }
     };
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
     let Ok(mut child) = cmd.spawn() else { return false };
-    let content = encode_gnome_copied_files(c);
     let stdin = child.stdin.take();
     std::thread::spawn(move || {
         if let Some(mut si) = stdin {
@@ -321,23 +417,31 @@ fn read_type(b: Backend, mime: &str) -> Option<String> {
 
 /// Read file contents from the system clipboard. `None` if no tool, no display, or no files.
 enum SystemClip {
-    /// No clipboard tool / display, or the tool failed or timed out.
+    /// No clipboard tool or display: nothing else can own the clipboard.
+    NoTool,
+    /// The tool failed or timed out (another app may own the clipboard).
     Unavailable,
     /// The clipboard holds something that is not a file list.
     Other,
     Files(ClipContents),
+    /// A token of items copied in a root tab ([`ROOT_TOKEN`]).
+    Token(String),
 }
 
 fn read_system_state() -> SystemClip {
-    let Some(b) = backend() else { return SystemClip::Unavailable };
+    let Some(b) = backend() else { return SystemClip::NoTool };
     let types = match b {
         Backend::Wayland => run_capture("wl-paste", &["--list-types"], TOOL_TIMEOUT),
         Backend::X11 => run_capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], TOOL_TIMEOUT),
     };
     let Some(types) = types else { return SystemClip::Unavailable };
-    if String::from_utf8_lossy(&types).trim().is_empty() {
+    let types = String::from_utf8_lossy(&types);
+    if types.trim().is_empty() {
         // empty clipboard (e.g. owner exited): nothing replaced our data
         return SystemClip::Unavailable;
+    }
+    if types.lines().any(|l| l.trim() == ROOT_TOKEN) {
+        return read_type(b, ROOT_TOKEN).map_or(SystemClip::Unavailable, SystemClip::Token);
     }
     match read_system() {
         Some(c) if !c.paths.is_empty() => SystemClip::Files(c),
@@ -420,6 +524,54 @@ mod tests {
         assert_eq!(s, "file:///a\r\nfile:///b%20c\r\n");
         assert_eq!(parse_uri_list(&s), paths);
         assert_eq!(parse_uri_list("# comment\nhttp://x/y\nfile:///z\n"), vec![PathBuf::from("/z")]);
+    }
+
+    #[test]
+    fn only_our_own_contents_count_as_ours() {
+        let mut cb = FileClipboard::default();
+        let paths = vec![PathBuf::from("/etc/a")];
+        cb.internal = Some(ClipContents { paths: paths.clone(), cut: false });
+        cb.published = cb.internal.clone();
+        let ours = Some((ClipContents { paths: paths.clone(), cut: false }, true));
+        assert_eq!(cb.resolve(SystemClip::Files(ClipContents { paths: paths.clone(), cut: false })), ours);
+        assert_eq!(cb.resolve(SystemClip::Unavailable), ours);
+        // another app swapped our copy for a cut of the same paths: not ours
+        let cut = ClipContents { paths, cut: true };
+        assert_eq!(cb.resolve(SystemClip::Files(cut.clone())), Some((cut, false)));
+    }
+
+    #[test]
+    fn private_contents_are_ours_only_with_their_token() {
+        let mut cb = FileClipboard::default();
+        let c = ClipContents { paths: vec![PathBuf::from("/etc/a")], cut: true };
+        cb.internal = Some(c.clone());
+        (cb.private, cb.token) = (true, Some("t1".into()));
+        let serving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        cb.serving = Some(serving.clone());
+        assert_eq!(cb.resolve(SystemClip::Token("t1".into())), Some((c.clone(), true)));
+        // another client took the clipboard (our server ended) and replays the token: not ours
+        serving.store(false, std::sync::atomic::Ordering::Release);
+        assert_eq!(cb.resolve(SystemClip::Token("t1".into())), None);
+        serving.store(true, std::sync::atomic::Ordering::Release);
+        // a failed or stalled read could hide another app's clipboard: not ours
+        assert_eq!(cb.resolve(SystemClip::Unavailable), None);
+        // no clipboard at all: nothing could have replaced it
+        assert_eq!(cb.resolve(SystemClip::NoTool), Some((c.clone(), true)));
+        // another app offering the very same paths and mode: theirs, not ours
+        assert_eq!(cb.resolve(SystemClip::Files(c.clone())), Some((c.clone(), false)));
+        assert_eq!(cb.resolve(SystemClip::Token("t0".into())), None);
+        assert_eq!(cb.internal, Some(c.clone()));
+        // replaced by text: gone
+        assert_eq!(cb.resolve(SystemClip::Other), None);
+        assert_eq!(cb.resolve(SystemClip::Token("t1".into())), None);
+        assert_ne!(random_token(), random_token());
+        assert_eq!(random_token().len(), 32);
+        // the token could not be published: still never ours by contents
+        cb.internal = Some(c.clone());
+        (cb.private, cb.token) = (true, None);
+        assert_eq!(cb.resolve(SystemClip::Files(c.clone())), Some((c.clone(), false)));
+        assert_eq!(cb.resolve(SystemClip::Unavailable), None);
+        assert_eq!(cb.resolve(SystemClip::NoTool), Some((c, true)));
     }
 
     #[test]

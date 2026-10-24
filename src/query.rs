@@ -546,7 +546,7 @@ mod tests {
 
     fn tab_with(entries: Vec<Entry>) -> Tab {
         let mut t = Tab::new(PathBuf::from("/r"), ViewPrefs::default());
-        t.listing = Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: 0 };
+        t.listing = Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: 0, dir: None };
         t
     }
 
@@ -800,7 +800,7 @@ mod tests {
         a_file.path = "/r/a/x.rs".into();
         let mut deep = file("needle.rs", 0);
         deep.path = "/r/a/inner/needle.rs".into();
-        let l = |v: Vec<Entry>| Listing { entries: Arc::new(v), state: ScanState::Done, error_count: 0 };
+        let l = |v: Vec<Entry>| Listing { entries: Arc::new(v), state: ScanState::Done, error_count: 0, dir: None };
         t.tree_expanded.insert("/r/a".into());
         t.tree_expanded.insert("/r/a/inner".into());
         t.tree_children.insert("/r/a".into(), l(vec![a_file, a_child]));
