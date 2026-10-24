@@ -80,14 +80,17 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     painter.rect_filled(content, chrome::corners(&ctx, content), theme.bg);
     painter.rect_filled(footer, chrome::corners(&ctx, footer), theme.surface);
     if panel.tab().root {
-        // the active tab is root: the whole panel header turns red
+        // the active tab is root: the whole panel turns red, lightest behind the files
         painter.rect_filled(strip, chrome::corners(&ctx, strip), root_tint(theme, 0.10));
         painter.rect_filled(header, 0.0, root_tint(theme, 0.18));
+        painter.rect_filled(content, chrome::corners(&ctx, content), root_tint(theme, 0.07));
+        painter.rect_filled(footer, chrome::corners(&ctx, footer), root_tint(theme, 0.18));
         painter.hline(header.x_range(), header.bottom() - 1.0, Stroke::new(2.0, theme.error));
+        painter.hline(footer.x_range(), footer.top() + 1.0, Stroke::new(2.0, theme.error));
     } else {
         painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.separator));
+        painter.hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, theme.separator));
     }
-    painter.hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, theme.separator));
     let tabs_area = header_edges(&mut base, sh, role, strip);
 
     let mut ui = base.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", pid)));
