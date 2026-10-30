@@ -247,6 +247,9 @@ pub struct UserData {
     pub recents: Vec<PathBuf>,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
+    /// Programs the user confirmed running from Cockpit (asked once per file).
+    #[serde(default)]
+    pub approved_programs: crate::fs::launch::ApprovedPrograms,
 }
 
 impl Default for UserData {
@@ -258,6 +261,7 @@ impl Default for UserData {
             recents: vec![],
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
+            approved_programs: Default::default(),
         }
     }
 }

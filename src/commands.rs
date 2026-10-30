@@ -152,6 +152,8 @@ pub enum Action {
     /// Reveal: navigate to the parent and put the cursor on the item.
     Reveal { path: PathBuf, dest: Destination },
     OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },
+    /// Run a program the user just confirmed, if it is still the file they were asked about.
+    RunProgram(crate::fs::launch::ProgramStamp),
     /// Run a user script with the current targets (Nautilus-compatible environment).
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
