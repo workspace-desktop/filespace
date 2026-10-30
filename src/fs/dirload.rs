@@ -31,6 +31,8 @@ const DEBOUNCE_QUIET: Duration = Duration::from_millis(150);
 /// ...or at the latest this long after the first event (continuous writes).
 const DEBOUNCE_MAX: Duration = Duration::from_millis(1000);
 const STATS_INTERVAL: Duration = Duration::from_millis(100);
+/// A flatten scan stops after this many entries (shown as a warning in the footer).
+const FLATTEN_MAX_ENTRIES: usize = 250_000;
 /// Cancelled marker stored in a tab's generation slot.
 const CANCELLED: u64 = u64::MAX;
 
@@ -94,7 +96,21 @@ enum Job {
         tab: TabId,
         generation: u64,
         dir: PathBuf,
+        latest: Arc<AtomicU64>,
     },
+}
+
+/// Loads queued or running per (tab, folder), each with the newest request that arrived
+/// meanwhile. A repeated load of the same folder waits for the one in flight instead of
+/// taking another worker, so a hung mount ties up at most one worker per tab.
+type InFlight = Mutex<HashMap<(TabId, PathBuf), Option<(LoadRequest, Arc<AtomicU64>)>>>;
+
+/// State shared by the load workers.
+#[derive(Default)]
+struct LoadShared {
+    inflight: InFlight,
+    /// Tree/Columns folders still expanded; children jobs for anything else are skipped.
+    children_wanted: Mutex<HashSet<(TabId, PathBuf)>>,
 }
 
 #[derive(Default)]
@@ -120,7 +136,11 @@ pub struct DirService {
     jobs: Option<Sender<Job>>,
     /// Latest requested generation per tab; workers abort when theirs is superseded.
     latest: Mutex<HashMap<TabId, Arc<AtomicU64>>>,
-    watcher: Option<notify::RecommendedWatcher>,
+    loads: Arc<LoadShared>,
+    /// Desired watch set for the watch thread (`watch()` can block on a hung mount, so it
+    /// never runs on the UI thread). `None` when inotify is unavailable.
+    watch_tx: Option<Sender<HashSet<PathBuf>>>,
+    /// Directories actually being watched (maintained by the watch thread).
     watched: Arc<Mutex<HashSet<PathBuf>>>,
     stats: Arc<StatsShared>,
 }
@@ -132,14 +152,16 @@ impl DirService {
         let out = Out { tx, ctx };
 
         let (jobs, job_rx) = unbounded::<Job>();
+        let loads = Arc::new(LoadShared::default());
         for i in 0..LOAD_WORKERS {
             let job_rx = job_rx.clone();
             let out = out.clone();
+            let loads = loads.clone();
             let _ = std::thread::Builder::new()
                 .name(format!("cockpit-dirload-{i}"))
                 .spawn(move || {
                     for job in job_rx.iter() {
-                        run_job(job, &out);
+                        run_job(job, &out, &loads);
                     }
                 });
         }
@@ -159,12 +181,22 @@ impl DirService {
             let _ = ntx.send(res);
         })
         .ok();
-        if watcher.is_some() {
-            let watched = watched.clone();
-            let out = out.clone();
-            let _ = std::thread::Builder::new()
-                .name("cockpit-dirwatch".into())
-                .spawn(move || debounce_loop(&nrx, &watched, &out));
+        let mut watch_tx = None;
+        if let Some(watcher) = watcher {
+            let (wtx, wrx) = unbounded::<HashSet<PathBuf>>();
+            let w = watched.clone();
+            let spawned = std::thread::Builder::new()
+                .name("cockpit-dirwatch-set".into())
+                .spawn(move || watch_loop(watcher, &wrx, &w))
+                .is_ok();
+            if spawned {
+                watch_tx = Some(wtx);
+                let watched = watched.clone();
+                let out = out.clone();
+                let _ = std::thread::Builder::new()
+                    .name("cockpit-dirwatch".into())
+                    .spawn(move || debounce_loop(&nrx, &watched, &out));
+            }
         }
 
         DirService {
@@ -172,7 +204,8 @@ impl DirService {
             rx,
             jobs: Some(jobs),
             latest: Mutex::new(HashMap::new()),
-            watcher,
+            loads,
+            watch_tx,
             watched,
             stats,
         }
@@ -188,6 +221,19 @@ impl DirService {
             slot.store(req.generation, Ordering::SeqCst);
             slot.clone()
         };
+        {
+            let mut inflight = self.loads.inflight.lock();
+            match inflight.get_mut(&(req.tab, req.path.clone())) {
+                // runs right after the load of this folder in flight (which is now superseded)
+                Some(next) => {
+                    *next = Some((req, latest));
+                    return;
+                }
+                None => {
+                    inflight.insert((req.tab, req.path.clone()), None);
+                }
+            }
+        }
         self.submit(Job::Load { req, latest });
     }
 
@@ -201,13 +247,28 @@ impl DirService {
     /// Enumerate one folder for Tree view (non-recursive).
     /// All entries are listed (hidden ones too); the query layer filters them.
     /// `generation` is the tab's current generation; replies carry it so stale ones are dropped.
+    /// The request is skipped before it reaches the disk if the tab reloads meanwhile or the
+    /// folder is no longer in the set passed to `set_children_wanted`.
     pub fn load_children(&self, tab: TabId, generation: u64, dir: PathBuf, show_hidden: bool) {
         let _ = show_hidden;
+        let latest = self
+            .latest
+            .lock()
+            .entry(tab)
+            .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
+            .clone();
+        self.loads.children_wanted.lock().insert((tab, dir.clone()));
         self.submit(Job::Children {
             tab,
             generation,
             dir,
+            latest,
         });
+    }
+
+    /// Folders whose children are still wanted (expanded in Tree/Columns view), per tab.
+    pub fn set_children_wanted(&self, wanted: HashSet<(TabId, PathBuf)>) {
+        *self.loads.children_wanted.lock() = wanted;
     }
 
     fn submit(&self, job: Job) {
@@ -216,22 +277,18 @@ impl DirService {
         }
     }
 
-    /// Make the set of watched directories equal to `dirs` (non-recursive watches).
+    /// Make the set of watched directories equal to `dirs` (non-recursive watches). Applied
+    /// asynchronously by the watch thread; folders that fail to watch are retried on the
+    /// next call.
     pub fn set_watched(&mut self, dirs: &HashSet<PathBuf>) {
-        let Some(w) = self.watcher.as_mut() else {
-            return;
-        };
-        let mut cur = self.watched.lock();
-        let removed: Vec<PathBuf> = cur.difference(dirs).cloned().collect();
-        for p in removed {
-            let _ = w.unwatch(&p);
-            cur.remove(&p);
+        if let Some(tx) = &self.watch_tx {
+            let _ = tx.send(dirs.clone());
         }
-        for p in dirs {
-            if !cur.contains(p) && w.watch(p, notify::RecursiveMode::NonRecursive).is_ok() {
-                cur.insert(p.clone());
-            }
-        }
+    }
+
+    /// Whether `dir` currently has a live watch.
+    pub fn is_watched(&self, dir: &Path) -> bool {
+        self.watched.lock().contains(dir)
     }
 
     /// Queue recursive size/count calculation for `dir` (deduplicated; cached until invalidated).
@@ -282,6 +339,20 @@ impl DirService {
         }
     }
 
+    /// Like `invalidate_stats`, and also drop everything below `dir` (explicit refresh).
+    pub fn invalidate_stats_tree(&self, dir: &Path) {
+        self.invalidate_stats(dir);
+        let mut st = self.stats.st.lock();
+        st.cache.retain(|p, _| !p.starts_with(dir));
+        st.inflight.retain(|p, f| {
+            let keep = !p.starts_with(dir);
+            if !keep {
+                f.store(true, Ordering::SeqCst);
+            }
+            keep
+        });
+    }
+
     /// Drain results produced since the last call. Called once per frame.
     pub fn poll(&mut self) -> Vec<DirEvent> {
         self.rx.try_iter().collect()
@@ -308,66 +379,38 @@ impl Drop for DirService {
 
 // ------------------------------------------------------------------------------ enumeration
 
-fn run_job(job: Job, out: &Out) {
+fn run_job(job: Job, out: &Out, loads: &LoadShared) {
     match job {
-        Job::Load { req, latest } => {
-            let generation = req.generation;
-            let cancelled = || latest.load(Ordering::Relaxed) != generation;
-            if cancelled() {
-                return;
+        Job::Load {
+            mut req,
+            mut latest,
+        } => loop {
+            run_load(&req, &latest, out);
+            // pick up a newer request for the same folder that arrived while this one ran
+            let mut inflight = loads.inflight.lock();
+            let key = (req.tab, req.path);
+            match inflight.get_mut(&key).and_then(Option::take) {
+                Some((next, l)) => (req, latest) = (next, l),
+                None => {
+                    inflight.remove(&key);
+                    return;
+                }
             }
-            let send = |listing: Listing| {
-                if !cancelled() {
-                    out.send(DirEvent::Listing {
-                        tab: req.tab,
-                        generation,
-                        path: req.path.clone(),
-                        listing,
-                    });
-                }
-            };
-            if crate::fs::starred::is_starred(&req.path) {
-                let mut entries = Vec::new();
-                let mut errors = 0;
-                for path in &req.starred {
-                    if cancelled() {
-                        return;
-                    }
-                    match Entry::from_path(path) {
-                        Ok(mut e) => {
-                            e.rel_parent = path.parent().map(|p| p.display().to_string());
-                            entries.push(e);
-                        }
-                        Err(_) => errors += 1,
-                    }
-                }
-                send(Listing {
-                    entries: Arc::new(entries),
-                    state: ScanState::Done,
-                    error_count: errors,
-                });
-            } else if crate::fs::recent::is_recent(&req.path) {
-                if let Some(home) = dirs::home_dir() {
-                    crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
-                } else {
-                    send(Listing {
-                        entries: Arc::default(),
-                        state: ScanState::Error("Home folder unavailable".into()),
-                        error_count: 0,
-                    });
-                }
-            } else if req.flatten {
-                flatten_scan(&req, &cancelled, &send);
-            } else if let Some(listing) = list_dir(&req.path, &cancelled) {
-                send(listing);
-            }
-        }
+        },
         Job::Children {
             tab,
             generation,
             dir,
+            latest,
         } => {
-            if let Some(listing) = list_dir(&dir, &|| false) {
+            let stale = || {
+                latest.load(Ordering::Relaxed) != generation
+                    || !loads.children_wanted.lock().contains(&(tab, dir.clone()))
+            };
+            if stale() {
+                return;
+            }
+            if let Some(listing) = list_dir(&dir, &stale) {
                 out.send(DirEvent::TreeChildren {
                     tab,
                     generation,
@@ -376,6 +419,59 @@ fn run_job(job: Job, out: &Out) {
                 });
             }
         }
+    }
+}
+
+fn run_load(req: &LoadRequest, latest: &AtomicU64, out: &Out) {
+    let generation = req.generation;
+    let cancelled = || latest.load(Ordering::Relaxed) != generation;
+    if cancelled() {
+        return;
+    }
+    let send = |listing: Listing| {
+        if !cancelled() {
+            out.send(DirEvent::Listing {
+                tab: req.tab,
+                generation,
+                path: req.path.clone(),
+                listing,
+            });
+        }
+    };
+    if crate::fs::starred::is_starred(&req.path) {
+        let mut entries = Vec::new();
+        let mut errors = 0;
+        for path in &req.starred {
+            if cancelled() {
+                return;
+            }
+            match Entry::from_path(path) {
+                Ok(mut e) => {
+                    e.rel_parent = path.parent().map(|p| p.display().to_string());
+                    entries.push(e);
+                }
+                Err(_) => errors += 1,
+            }
+        }
+        send(Listing {
+            entries: Arc::new(entries),
+            state: ScanState::Done,
+            error_count: errors,
+        });
+    } else if crate::fs::recent::is_recent(&req.path) {
+        if let Some(home) = dirs::home_dir() {
+            crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
+        } else {
+            send(Listing {
+                entries: Arc::default(),
+                state: ScanState::Error("Home folder unavailable".into()),
+                error_count: 0,
+            });
+        }
+    } else if req.flatten {
+        flatten_scan(req, &cancelled, &send);
+    } else if let Some(listing) = list_dir(&req.path, &cancelled) {
+        send(listing);
     }
 }
 
@@ -421,10 +517,22 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
 
 /// Breadth-first recursive listing with periodic `Partial` publishes. Directory symlinks are
 /// listed but never followed (no cycles); hidden entries are skipped unless `show_hidden`;
-/// folders named in `ignore` are listed but not descended into.
+/// folders named in `ignore` or on another filesystem (/proc, network mounts...) are listed
+/// but not descended into. Stops with a warning after `max_entries`.
 fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(Listing)) {
-    let root_rd = match std::fs::read_dir(&req.path) {
-        Ok(rd) => rd,
+    flatten_scan_max(req, FLATTEN_MAX_ENTRIES, cancelled, send)
+}
+
+fn flatten_scan_max(
+    req: &LoadRequest,
+    max_entries: usize,
+    cancelled: &dyn Fn() -> bool,
+    send: &dyn Fn(Listing),
+) {
+    let opened =
+        std::fs::metadata(&req.path).and_then(|m| Ok((m.dev(), std::fs::read_dir(&req.path)?)));
+    let (root_dev, root_rd) = match opened {
+        Ok(v) => v,
         Err(e) => {
             send(Listing {
                 entries: Arc::default(),
@@ -501,6 +609,7 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
             };
             if e.kind == EntryKind::Dir
                 && !e.is_symlink
+                && e.dev_ino.0 == root_dev
                 && !req.ignore.iter().any(|ig| *ig == *name)
             {
                 let child_rel = if rel.is_empty() {
@@ -511,6 +620,17 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
                 queue.push_back((e.path.clone(), child_rel));
             }
             entries.push(e);
+            if entries.len() >= max_entries {
+                if !cancelled() {
+                    let msg = format!("Showing the first {max_entries} items");
+                    send(Listing {
+                        entries: Arc::new(entries),
+                        state: ScanState::Error(msg),
+                        error_count: errors,
+                    });
+                }
+                return;
+            }
         }
         maybe_publish(&entries, errors);
     }
@@ -609,6 +729,32 @@ fn affected_dirs(ev: &notify::Event, watched: &HashSet<PathBuf>, out: &mut Vec<P
     }
 }
 
+/// Owns the watcher and applies the newest desired watch set. `watch()` stats the path, which
+/// can block for a long time on a dead network mount; only this thread waits for it.
+fn watch_loop(
+    mut w: notify::RecommendedWatcher,
+    rx: &Receiver<HashSet<PathBuf>>,
+    watched: &Mutex<HashSet<PathBuf>>,
+) {
+    while let Ok(mut want) = rx.recv() {
+        while let Ok(newer) = rx.try_recv() {
+            want = newer;
+        }
+        let removed: Vec<PathBuf> = watched.lock().difference(&want).cloned().collect();
+        for p in removed {
+            let _ = w.unwatch(&p);
+            watched.lock().remove(&p);
+        }
+        for p in want {
+            if !watched.lock().contains(&p)
+                && w.watch(&p, notify::RecursiveMode::NonRecursive).is_ok()
+            {
+                watched.lock().insert(p);
+            }
+        }
+    }
+}
+
 fn debounce_loop(
     rx: &Receiver<notify::Result<notify::Event>>,
     watched: &Mutex<HashSet<PathBuf>>,
@@ -628,7 +774,16 @@ fn debounce_loop(
             Ok(Ok(ev)) => {
                 if relevant(&ev) {
                     dirs.clear();
-                    affected_dirs(&ev, &watched.lock(), &mut dirs);
+                    let mut w = watched.lock();
+                    affected_dirs(&ev, &w, &mut dirs);
+                    // a deleted watched folder lost its watch; forget it so a recreated folder
+                    // is watched again after its next successful load
+                    if matches!(ev.kind, notify::EventKind::Remove(_)) {
+                        for p in &ev.paths {
+                            w.remove(p);
+                        }
+                    }
+                    drop(w);
                     let now = Instant::now();
                     for d in dirs.drain(..) {
                         pending
@@ -996,11 +1151,12 @@ mod tests {
     fn watch_reports_changes() {
         let t = TempDir::new("watch");
         let mut svc = DirService::new(egui::Context::default());
-        if svc.watcher.is_none() {
+        if svc.watch_tx.is_none() {
             return;
         }
         let set: HashSet<PathBuf> = [t.0.clone()].into_iter().collect();
         svc.set_watched(&set);
+        wait_until(|| svc.is_watched(&t.0));
         // listing the directory (open/read) must not count as a change
         let _ = fs::read_dir(&t.0).unwrap().count();
         std::thread::sleep(Duration::from_millis(300));
@@ -1028,7 +1184,119 @@ mod tests {
                 <= 1
         );
         svc.set_watched(&HashSet::new());
-        assert!(svc.watched.lock().is_empty());
+        wait_until(|| svc.watched.lock().is_empty());
+    }
+
+    fn wait_until(mut f: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn deleted_watched_dir_is_forgotten() {
+        let t = TempDir::new("watchdel");
+        let sub = t.0.join("build");
+        fs::create_dir(&sub).unwrap();
+        let mut svc = DirService::new(egui::Context::default());
+        if svc.watch_tx.is_none() {
+            return;
+        }
+        let set: HashSet<PathBuf> = [sub.clone()].into_iter().collect();
+        svc.set_watched(&set);
+        wait_until(|| svc.is_watched(&sub));
+        fs::remove_dir(&sub).unwrap();
+        wait_until(|| !svc.is_watched(&sub));
+        // recreated: re-sending the same desired set watches it again
+        fs::create_dir(&sub).unwrap();
+        svc.set_watched(&set);
+        wait_until(|| svc.is_watched(&sub));
+    }
+
+    #[test]
+    fn repeated_loads_of_one_folder_share_a_slot() {
+        let t = TempDir::new("dedupe");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        for g in 1..=20 {
+            svc.load(req(TabId(6), g, &t.0, false));
+        }
+        wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { generation: 20, .. })
+        });
+        wait_until(|| svc.loads.inflight.lock().is_empty());
+    }
+
+    fn test_out() -> (Out, Receiver<DirEvent>) {
+        let (tx, rx) = unbounded();
+        (
+            Out {
+                tx,
+                ctx: egui::Context::default(),
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn stale_children_jobs_skip_the_disk() {
+        let t = TempDir::new("stalechildren");
+        tree(&t.0);
+        let (out, rx) = test_out();
+        let loads = LoadShared::default();
+        let dir = t.0.join("a");
+        let job = |generation: u64, latest: u64| Job::Children {
+            tab: TabId(7),
+            generation,
+            dir: dir.clone(),
+            latest: Arc::new(AtomicU64::new(latest)),
+        };
+        // not wanted (folder collapsed / Columns cursor moved on)
+        run_job(job(1, 1), &out, &loads);
+        assert!(rx.try_recv().is_err());
+        loads.children_wanted.lock().insert((TabId(7), dir.clone()));
+        // tab reloaded meanwhile
+        run_job(job(1, 2), &out, &loads);
+        assert!(rx.try_recv().is_err());
+        run_job(job(2, 2), &out, &loads);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(DirEvent::TreeChildren { generation: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn flatten_stops_at_the_entry_cap() {
+        let t = TempDir::new("flatcap");
+        tree(&t.0);
+        let got = Mutex::new(Vec::new());
+        flatten_scan_max(&req(TabId(8), 1, &t.0, true), 3, &|| false, &|l| {
+            got.lock().push(l)
+        });
+        let last = got.into_inner().pop().unwrap();
+        assert_eq!(last.entries.len(), 3);
+        assert!(matches!(last.state, ScanState::Error(_)));
+    }
+
+    #[test]
+    fn refresh_drops_descendant_stats() {
+        let t = TempDir::new("statstree");
+        tree(&t.0);
+        let a = t.0.join("a");
+        let mut svc = DirService::new(egui::Context::default());
+        svc.request_stats(&a);
+        wait_for(
+            &mut svc,
+            Duration::from_secs(5),
+            |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done),
+        );
+        assert!(svc.stats(&a).is_some());
+        svc.invalidate_stats(&t.0);
+        assert!(svc.stats(&a).is_some());
+        svc.invalidate_stats_tree(&t.0);
+        assert!(svc.stats(&a).is_none());
     }
 
     #[test]
