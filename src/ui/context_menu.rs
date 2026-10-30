@@ -94,6 +94,30 @@ fn mime_for(ctx: &egui::Context, path: &Path) -> String {
 
 pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let targets = tab.targets();
+    // Commands act on the targets at click time. If they change while the menu is open (a
+    // finished paste selects the pasted items), close it rather than act on other files.
+    let mut sorted = targets.clone();
+    sorted.sort();
+    let opened_for = (sorted, tab.cursor.clone());
+    let id = ui.id().with("item_menu_targets");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let prev = ui
+        .ctx()
+        .data(|d| d.get_temp::<(u64, (Vec<PathBuf>, Option<PathBuf>))>(id));
+    match prev {
+        // shown last frame too: still the same menu
+        Some((f, was)) if f + 1 >= frame => {
+            if was != opened_for {
+                ui.close();
+                return;
+            }
+            ui.ctx().data_mut(|d| d.insert_temp(id, (frame, was)));
+        }
+        _ => {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id, (frame, opened_for)));
+        }
+    }
     let n = targets.len();
     let cursor = tab
         .cursor_entry()
