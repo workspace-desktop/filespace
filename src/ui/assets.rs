@@ -868,6 +868,42 @@ fn decode_file(path: &Path, max_side: u32, mem: &MemBudget, cancel: &AtomicBool)
     decode_reader(reader, max_side, mem, cancel)
 }
 
+/// Largest raster an SVG may embed, and the total for all rasters in one document (pixels).
+const SVG_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const SVG_DOCUMENT_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// usvg options for untrusted SVGs. Linked files are never read. Embedded rasters are skipped
+/// when their header is unreadable, larger than [`SVG_IMAGE_PIXELS`], or would take the document
+/// past [`SVG_DOCUMENT_PIXELS`]: resvg decodes them at full size on every render.
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    use resvg::usvg::{ImageKind, Options, Tree};
+    use image::ImageFormat as F;
+    let mut options = Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let used = AtomicU64::new(0);
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, opts| {
+        let reader = image::ImageReader::new(std::io::Cursor::new(&data[..])).with_guessed_format().ok()?;
+        // Classify by content, as resvg's decoders do, so the size check can't be sidestepped by the MIME type.
+        let kind: fn(Arc<Vec<u8>>) -> ImageKind = match reader.format() {
+            Some(F::Png) => ImageKind::PNG,
+            Some(F::Jpeg) => ImageKind::JPEG,
+            Some(F::Gif) => ImageKind::GIF,
+            Some(F::WebP) => ImageKind::WEBP,
+            _ if matches!(mime, "image/svg+xml" | "text/plain") => {
+                return Tree::from_data_nested(&data, opts).ok().map(ImageKind::SVG);
+            }
+            _ => return None,
+        };
+        let (w, h) = reader.into_dimensions().ok()?;
+        let pixels = w as u64 * h as u64;
+        if pixels > SVG_IMAGE_PIXELS || used.fetch_add(pixels, Ordering::Relaxed) + pixels > SVG_DOCUMENT_PIXELS {
+            return None;
+        }
+        Some(kind(data))
+    });
+    options
+}
+
 fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
     use std::io::Read;
     use resvg::{usvg, tiny_skia};
@@ -875,9 +911,7 @@ fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, ca
     let reader: Box<dyn Read> = if ext == "svgz" { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
     let mut bytes = Vec::new(); reader.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() > 16 * 1024 * 1024 { return Err("SVG exceeds the 16 MiB preview limit".into()); }
-    let mut options = usvg::Options::default();
-    // Previews resolve embedded images only, never arbitrary linked local files.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let mut options = svg_options();
     static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
     options.fontdb = FONTS.get_or_init(|| { let mut db = usvg::fontdb::Database::new(); db.load_system_fonts(); Arc::new(db) }).clone();
     let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| e.to_string())?;
@@ -911,6 +945,39 @@ fn decode(path: &Path, bucket: u32, mem: &MemBudget, cancel: &AtomicBool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_options_skip_oversized_embedded_rasters() {
+        // A real 1×1 PNG, then the same header claiming `w`×`h` (IHDR CRC recomputed).
+        let mut png = Vec::new();
+        image::RgbaImage::new(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let sized = |w: u32, h: u32| {
+            let mut p = png.clone();
+            p[16..20].copy_from_slice(&w.to_be_bytes());
+            p[20..24].copy_from_slice(&h.to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(&p[12..29]);
+            p[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+            Arc::new(p)
+        };
+        let options = svg_options();
+        let resolve = |mime: &str, data| (options.image_href_resolver.resolve_data)(mime, data, &options).is_some();
+        assert!(resolve("image/png", sized(1, 1)));
+        assert!(!resolve("image/png", sized(20_000, 20_000)));
+        // The MIME type doesn't matter: content decides how resvg decodes it.
+        assert!(!resolve("image/svg+xml", sized(20_000, 20_000)));
+        assert!(!resolve("text/plain", sized(20_000, 20_000)));
+        assert!(!resolve("image/jpeg", Arc::new(b"not an image".to_vec())));
+        // Per-document budget of 64 MP: with the 1×1 above, a fourth 16 MP image no longer fits.
+        for _ in 0..3 {
+            assert!(resolve("image/png", sized(4096, 4096)));
+        }
+        assert!(!resolve("image/png", sized(4096, 4096)));
+        // Nested SVGs still resolve; linked files never do.
+        let nested = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_vec();
+        assert!(resolve("image/svg+xml", Arc::new(nested)));
+        assert!((options.image_href_resolver.resolve_string)("/etc/hostname", &options).is_none());
+    }
 
     #[test]
     fn svg_rerasterizes_for_zoom_and_preserves_intrinsic_size() {
