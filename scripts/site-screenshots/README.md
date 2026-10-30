@@ -1,7 +1,8 @@
 # Site screenshots
 
 The screenshots in `site/img/` are real captures of the release build, taken against a
-generated demo home so no personal files appear.
+generated demo home (the egui app driven by its built-in `COCKPIT_SCREENSHOT`
+automation). They are not AI-generated and contain no user files.
 
 ```sh
 cargo build --release

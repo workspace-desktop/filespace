@@ -4,8 +4,8 @@ Status: egui is the primary Cockpit edition. GPUI remains an optional experiment
 build for comparison; ongoing feature parity is not a release requirement. The
 measurements below describe the builds at the time of testing.
 
-Measured on 2026-10-11 using the release editions on this machine: AMD Ryzen 9
-3900X, Linux 7.1.8-1-cachyos, GNOME Wayland. Each workload used three trials per
+Measured on 2026-10-11 using the release editions on the test machine (AMD Ryzen 9
+3900X, 24 threads; Linux 7.1, GNOME Wayland). Each workload used three trials per
 edition, alternating their order, fresh matching default profiles, an eight-second
 warm-up and seven samples one second apart. Values below are medians of the trial
 medians. Both windows requested 1200 × 760 logical pixels.
