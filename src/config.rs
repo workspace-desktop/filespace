@@ -1,7 +1,8 @@
 //! Persistence service (design doc 7.7): configuration, durable user data, and session
-//! state live in separate JSON files under `$XDG_CONFIG_HOME/cockpit/`. Saves go through
-//! a temp file + atomic rename and keep a `.bak` of the previous version. Files that fail
-//! to parse are preserved as `*.invalid-<timestamp>` and defaults are loaded.
+//! state live in separate JSON files under `$XDG_CONFIG_HOME/cockpit/`. Saves run on a
+//! background thread, merge with what other Cockpit windows saved meanwhile, and go
+//! through a temp file + atomic rename keeping a `.bak` of the previous version. Files that
+//! fail to parse are preserved as `*.invalid-<timestamp>` and the `.bak` or defaults loaded.
 
 use crate::commands::Keymap;
 use crate::model::ViewPrefs;
@@ -337,12 +338,15 @@ pub struct Bookmark {
 }
 
 /// Folder view rule scope (design doc 6.3): exact folder, or folder + descendants.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct FolderRule {
     pub prefs: ViewPrefs,
     /// Applies to descendants too.
     pub recursive: bool,
 }
+
+const MAX_RECENTS: usize = 50;
 
 /// Durable user data: bookmarks, recents, layouts, folder rules.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -374,7 +378,7 @@ impl UserData {
     pub fn push_recent(&mut self, p: &Path) {
         self.recents.retain(|r| r != p);
         self.recents.insert(0, p.to_path_buf());
-        self.recents.truncate(50);
+        self.recents.truncate(MAX_RECENTS);
     }
 
     /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
@@ -420,59 +424,417 @@ pub fn config_dir() -> PathBuf {
         .join("cockpit")
 }
 
-pub fn config_path() -> PathBuf {
-    config_dir().join("config.json")
-}
-pub fn userdata_path() -> PathBuf {
-    config_dir().join("userdata.json")
-}
-pub fn session_path() -> PathBuf {
-    config_dir().join("session.json")
+/// Three-way merge for files several Cockpit processes (Ctrl+N windows) write: `base` is
+/// the version this process last read or wrote, `ours` its current state, `theirs` what is
+/// on disk now. Changes made on either side since `base` survive.
+pub trait Merge {
+    fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self;
 }
 
-/// Load a JSON file; on parse error keep the broken file aside and return defaults + message.
-pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(s) => match serde_json::from_str::<T>(&s) {
-            Ok(v) => (v, None),
+impl Merge for Config {
+    /// Field by field: only the options this process changed override the file.
+    fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
+        merge_fields(base, ours, theirs)
+    }
+}
+
+impl Merge for UserData {
+    fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
+        let mut bookmarks = merge_list(&base.bookmarks, &ours.bookmarks, &theirs.bookmarks);
+        let mut seen = std::collections::HashSet::new();
+        bookmarks.retain(|b| seen.insert(b.path.clone()));
+        let mut recents = merge_list(&base.recents, &ours.recents, &theirs.recents);
+        recents.truncate(MAX_RECENTS);
+        UserData {
+            schema_version: ours.schema_version,
+            bookmarks,
+            starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
+            recents,
+            layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
+            folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
+        }
+    }
+}
+
+impl Merge for Session {
+    /// Only the process owning the session writes it (see [`Stores::open`]).
+    fn merge(_base: &Self, ours: &Self, _theirs: &Self) -> Self {
+        ours.clone()
+    }
+}
+
+/// Top-level fields `ours` changed since `base` replace those of `theirs`.
+fn merge_fields<T: Serialize + DeserializeOwned + Clone>(base: &T, ours: &T, theirs: &T) -> T {
+    use serde_json::Value;
+    let (Ok(Value::Object(base)), Ok(Value::Object(changed)), Ok(Value::Object(mut out))) = (
+        serde_json::to_value(base),
+        serde_json::to_value(ours),
+        serde_json::to_value(theirs),
+    ) else {
+        return ours.clone();
+    };
+    for (k, v) in changed {
+        if base.get(&k) != Some(&v) {
+            out.insert(k, v);
+        }
+    }
+    serde_json::from_value(Value::Object(out)).unwrap_or_else(|_| ours.clone())
+}
+
+/// Set-like list merge: an item from `base` stays only if neither side removed it; items
+/// either side added are kept. Our order first, then the other side's additions.
+fn merge_list<T: PartialEq + Clone>(base: &[T], ours: &[T], theirs: &[T]) -> Vec<T> {
+    if ours == base {
+        return theirs.to_vec();
+    }
+    if theirs == base || theirs == ours {
+        return ours.to_vec();
+    }
+    let keep = |x: &T| !base.contains(x) || (ours.contains(x) && theirs.contains(x));
+    let mut out: Vec<T> = ours.iter().filter(|x| keep(x)).cloned().collect();
+    for x in theirs {
+        if keep(x) && !out.contains(x) {
+            out.push(x.clone());
+        }
+    }
+    out
+}
+
+/// Keys `ours` added, changed or removed since `base` win; everything else comes from `theirs`.
+fn merge_map<K: Ord + Clone, V: PartialEq + Clone>(
+    base: &BTreeMap<K, V>,
+    ours: &BTreeMap<K, V>,
+    theirs: &BTreeMap<K, V>,
+) -> BTreeMap<K, V> {
+    let mut out = theirs.clone();
+    for k in base.keys().chain(ours.keys()) {
+        match (base.get(k), ours.get(k)) {
+            (b, o) if b == o => {}
+            (_, Some(v)) => {
+                out.insert(k.clone(), v.clone());
+            }
+            (_, None) => {
+                out.remove(k);
+            }
+        }
+    }
+    out
+}
+
+/// Parse a store file. If only some top-level fields are unreadable (e.g. a value written
+/// by a newer version), those fall back to their defaults and the result is flagged lossy.
+fn parse_lenient<T: DeserializeOwned>(text: &str) -> serde_json::Result<(T, bool)> {
+    use serde_json::Value;
+    let err = match serde_json::from_str::<T>(text) {
+        Ok(v) => return Ok((v, false)),
+        Err(e) => e,
+    };
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+        return Err(err);
+    };
+    let mut kept = serde_json::Map::new();
+    for (k, v) in fields {
+        kept.insert(k.clone(), v);
+        if serde_json::from_value::<T>(Value::Object(kept.clone())).is_err() {
+            kept.remove(&k);
+        }
+    }
+    serde_json::from_value(Value::Object(kept))
+        .map(|v| (v, true))
+        .map_err(|_| err)
+}
+
+fn aside_path(path: &Path) -> PathBuf {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    path.with_extension(format!("json.invalid-{stamp}"))
+}
+
+/// A store file as read at startup.
+pub struct Loaded<T> {
+    pub value: T,
+    /// Problem to show the user.
+    pub message: Option<String>,
+    /// The value differs from the file (restored from `.bak`, or unrecognized entries
+    /// reset) and should be written back.
+    pub rewrite: bool,
+}
+
+pub trait Storable:
+    Merge + Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'static
+{
+}
+impl<T: Merge + Serialize + DeserializeOwned + Default + Clone + PartialEq + Send + 'static>
+    Storable for T
+{
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The one background thread writing store files, so a slow disk never stalls a frame.
+#[derive(Clone)]
+pub struct Writer(std::sync::mpsc::Sender<Job>);
+
+impl Writer {
+    pub fn spawn() -> Writer {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || {
+            for job in rx {
+                // a panicking job drops its reply sender; the store reports that as an error
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+        });
+        Writer(tx)
+    }
+}
+
+/// One persisted JSON file. Writes run on the [`Writer`] thread and merge with changes
+/// other Cockpit processes saved meanwhile (see [`Merge`]).
+pub struct Store<T> {
+    path: PathBuf,
+    /// The version this process last read from or wrote to disk.
+    base: T,
+    /// False when the file exists but could not be read: saving would replace it.
+    writable: bool,
+    /// Value being written and the writer's reply.
+    pending: Option<(T, std::sync::mpsc::Receiver<std::io::Result<()>>)>,
+    writer: Writer,
+}
+
+impl<T: Storable> Store<T> {
+    /// Read `path`. A damaged file is kept aside as `*.invalid-<timestamp>` and the `.bak`
+    /// (else defaults) loaded; an unreadable one (permissions, I/O error) makes the store
+    /// read-only for this session so it is never overwritten with defaults.
+    pub fn open(path: PathBuf, writer: &Writer) -> (Store<T>, Loaded<T>) {
+        let mut writable = true;
+        let mut from_backup = false;
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(text) => match parse_lenient::<T>(&text) {
+                Ok((value, false)) => Loaded {
+                    value,
+                    message: None,
+                    rewrite: false,
+                },
+                Ok((value, true)) => {
+                    let aside = aside_path(&path);
+                    let message = match std::fs::copy(&path, &aside) {
+                        Ok(_) => format!(
+                            "Some entries in {} were not recognized and were reset (original kept as {})",
+                            path.display(),
+                            aside.display()
+                        ),
+                        Err(e) => {
+                            writable = false;
+                            format!(
+                                "Some entries in {} were not recognized ({e}); changes to it will not be saved this session",
+                                path.display()
+                            )
+                        }
+                    };
+                    Loaded {
+                        value,
+                        message: Some(message),
+                        rewrite: true,
+                    }
+                }
+                Err(e) => {
+                    let aside = aside_path(&path);
+                    if let Err(re) = std::fs::rename(&path, &aside) {
+                        writable = false;
+                        let message = format!(
+                            "{} could not be read ({e}) or moved aside ({re}); changes to it will not be saved this session",
+                            path.display()
+                        );
+                        Loaded {
+                            value: T::default(),
+                            message: Some(message),
+                            rewrite: false,
+                        }
+                    } else {
+                        let backup = std::fs::read_to_string(path.with_extension("json.bak"))
+                            .ok()
+                            .and_then(|t| parse_lenient::<T>(&t).ok());
+                        from_backup = backup.is_some();
+                        let (value, what) = match backup {
+                            Some((v, _)) => (v, "the backup restored"),
+                            None => (T::default(), "defaults loaded"),
+                        };
+                        let message = format!(
+                            "{} could not be read ({e}); saved as {} and {what}",
+                            path.display(),
+                            aside.display()
+                        );
+                        Loaded {
+                            value,
+                            message: Some(message),
+                            rewrite: from_backup,
+                        }
+                    }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Loaded {
+                value: T::default(),
+                message: None,
+                rewrite: false,
+            },
             Err(e) => {
-                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                let aside = path.with_extension(format!("json.invalid-{stamp}"));
-                let _ = std::fs::rename(path, &aside);
-                (
-                    T::default(),
-                    Some(format!(
-                        "{} could not be read ({e}); saved as {} and defaults loaded",
-                        path.display(),
-                        aside.display()
-                    )),
-                )
+                writable = false;
+                let message = format!(
+                    "{} could not be read ({e}); changes to it will not be saved this session",
+                    path.display()
+                );
+                Loaded {
+                    value: T::default(),
+                    message: Some(message),
+                    rewrite: false,
+                }
+            }
+        };
+        // the file is gone after a backup restore: nothing on disk to merge with yet
+        let base = if from_backup {
+            T::default()
+        } else {
+            loaded.value.clone()
+        };
+        (
+            Store {
+                path,
+                base,
+                writable,
+                pending: None,
+                writer: writer.clone(),
+            },
+            loaded,
+        )
+    }
+
+    pub fn base(&self) -> &T {
+        &self.base
+    }
+
+    /// Start writing `value` in the background. Returns false (nothing started) while the
+    /// previous write is still running or the store is read-only.
+    pub fn start(&mut self, value: &T) -> bool {
+        if !self.writable || self.pending.is_some() {
+            return false;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (path, base, ours) = (self.path.clone(), self.base.clone(), value.clone());
+        let job: Job = Box::new(move || {
+            let _ = tx.send(write_merged(&path, &base, &ours));
+        });
+        if self.writer.0.send(job).is_err() {
+            return false;
+        }
+        self.pending = Some((value.clone(), rx));
+        true
+    }
+
+    /// Result of the running write once it is done (waiting for it if `wait`).
+    pub fn finish(&mut self, wait: bool) -> Option<std::io::Result<()>> {
+        use std::sync::mpsc::TryRecvError;
+        let (_, rx) = self.pending.as_ref()?;
+        let reply = if wait {
+            rx.recv().ok()
+        } else {
+            match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
+        let (value, _) = self.pending.take()?;
+        let result = reply.unwrap_or_else(|| Err(std::io::Error::other("the save thread stopped")));
+        if result.is_ok() {
+            self.base = value;
+        }
+        Some(result)
+    }
+}
+
+/// Merge `ours` into the file as it is now (another window may have saved since `base`)
+/// and write the result. Runs on the writer thread under a lock shared by all processes.
+fn write_merged<T: Storable>(path: &Path, base: &T, ours: &T) -> std::io::Result<()> {
+    let _lock = lock_file(path);
+    let theirs = match std::fs::read_to_string(path) {
+        Ok(text) => match parse_lenient::<T>(&text) {
+            Ok((v, _)) => Some(v),
+            Err(_) => {
+                // damaged: keep it aside instead of letting it replace the good .bak
+                let _ = std::fs::rename(path, aside_path(path));
+                None
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (T::default(), None),
-        Err(e) => (T::default(), Some(format!("{}: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    match theirs {
+        Some(theirs) if theirs != *base => save_json(path, &T::merge(base, ours, &theirs)),
+        _ => save_json(path, ours),
     }
 }
 
-/// Load the config. If it fails to parse only because of key bindings / favorites (e.g. a
-/// command id from another version), drop those two fields instead of resetting everything.
-pub fn load_config(path: &Path) -> (Config, Option<String>) {
-    if let Ok(text) = std::fs::read_to_string(path)
-        && serde_json::from_str::<Config>(&text).is_err()
-        && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text)
-    {
-        if let Some(obj) = v.as_object_mut() {
-            obj.remove("keymap");
-            obj.remove("favorite_commands");
-        }
-        if let Ok(c) = serde_json::from_value::<Config>(v) {
-            return (
-                c,
-                Some("Some key bindings in config.json were not recognized and were reset".into()),
-            );
-        }
+/// Advisory lock serializing read-merge-write cycles on `path` across processes.
+fn lock_file(path: &Path) -> Option<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
-    load_json(path)
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("json.lock"))
+        .ok()?;
+    f.lock().ok()?;
+    Some(f)
+}
+
+/// The three store files of one Cockpit process.
+pub struct Stores {
+    pub config: Store<Config>,
+    pub user: Store<UserData>,
+    pub session: Store<Session>,
+    /// Held while this process owns the session.
+    _session_lock: Option<std::fs::File>,
+}
+
+impl Stores {
+    /// Open the stores in `dir`. Only the first running Cockpit process owns the session:
+    /// windows opened later (Ctrl+N) never overwrite the main window's layout.
+    pub fn open(dir: &Path) -> (Stores, Loaded<Config>, Loaded<UserData>, Loaded<Session>) {
+        let writer = Writer::spawn();
+        let (config, cfg) = Store::open(dir.join("config.json"), &writer);
+        let (user, userdata) = Store::open(dir.join("userdata.json"), &writer);
+        let (mut session, last) = Store::open(dir.join("session.json"), &writer);
+        let _ = std::fs::create_dir_all(dir);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("session.lock"));
+        let session_lock = match lock {
+            Ok(f) => match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    session.writable = false;
+                    None
+                }
+                Err(_) => None,
+            },
+            // no lock file possible: behave like a single window
+            Err(_) => None,
+        };
+        (
+            Stores {
+                config,
+                user,
+                session,
+                _session_lock: session_lock,
+            },
+            cfg,
+            userdata,
+            last,
+        )
+    }
 }
 
 /// Atomic save: write `<path>.tmp`, fsync, back up the old file to `.bak`, rename into place.
@@ -630,35 +992,187 @@ mod tests {
         assert_eq!(u.prefs_for(Path::new("/z"), &d), d);
     }
 
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cockpit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn save_now<T: Storable>(store: &mut Store<T>, value: &T) {
+        assert!(store.start(value));
+        store.finish(true).unwrap().unwrap();
+    }
+
+    fn on_disk<T: Storable>(path: &Path) -> T {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     #[test]
     fn atomic_save_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("cockpit-test-{}", std::process::id()));
+        let dir = temp_dir("roundtrip");
         let p = dir.join("u.json");
         let mut u = UserData::default();
         u.push_recent(Path::new("/tmp"));
         save_json(&p, &u).unwrap();
-        let (back, err): (UserData, _) = load_json(&p);
-        assert!(err.is_none());
-        assert_eq!(back, u);
+        let writer = Writer::spawn();
+        let (_, back) = Store::<UserData>::open(p.clone(), &writer);
+        assert!(back.message.is_none());
+        assert_eq!(back.value, u);
         std::fs::write(&p, "{broken").unwrap();
-        let (_d, err): (UserData, _) = load_json(&p);
-        assert!(err.is_some());
+        std::fs::remove_file(p.with_extension("json.bak")).ok();
+        let (_, back) = Store::<UserData>::open(p.clone(), &writer);
+        assert!(back.message.is_some() && !back.rewrite);
+        assert_eq!(back.value, UserData::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn bad_keymap_does_not_reset_options() {
-        let dir = std::env::temp_dir().join(format!("cockpit-cfg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("cfg");
         let p = dir.join("config.json");
         std::fs::write(
             &p,
             r#"{"show_hidden": true, "keymap": {"overrides": {"NoSuchCommand": ["Ctrl+K"]}}}"#,
         )
         .unwrap();
-        let (c, warn) = load_config(&p);
-        assert!(c.show_hidden);
-        assert!(warn.is_some());
+        let (_, c) = Store::<Config>::open(p, &Writer::spawn());
+        assert!(c.value.show_hidden);
+        assert_eq!(c.value.keymap, Keymap::default());
+        assert!(c.message.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn list_and_map_merges_keep_both_sides() {
+        let p = |s: &str| PathBuf::from(s);
+        let base = vec![p("/a"), p("/b")];
+        // ours removed /a and added /x; theirs added /y
+        let merged = merge_list(&base, &[p("/b"), p("/x")], &[p("/a"), p("/b"), p("/y")]);
+        assert_eq!(merged, vec![p("/b"), p("/x"), p("/y")]);
+        // theirs removed /b, ours only reordered → their removal stays
+        assert_eq!(
+            merge_list(&base, &[p("/b"), p("/a"), p("/x")], &[p("/a")]),
+            vec![p("/a"), p("/x")]
+        );
+        assert_eq!(merge_list(&base, &base, &[p("/z")]), vec![p("/z")]);
+
+        let base: BTreeMap<&str, u8> = [("keep", 1), ("gone", 2), ("edit", 3)].into();
+        let ours: BTreeMap<&str, u8> = [("keep", 1), ("edit", 4), ("new", 5)].into();
+        let theirs: BTreeMap<&str, u8> =
+            [("keep", 9), ("gone", 2), ("edit", 3), ("theirs", 6)].into();
+        let merged = merge_map(&base, &ours, &theirs);
+        assert_eq!(
+            merged,
+            [("keep", 9), ("edit", 4), ("new", 5), ("theirs", 6)].into()
+        );
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = temp_dir("windows");
+        let seed = UserData {
+            starred: vec!["/old".into()],
+            ..Default::default()
+        };
+        save_json(&dir.join("userdata.json"), &seed).unwrap();
+        let (mut a, cfg_a, user_a, _) = Stores::open(&dir);
+        let (mut b, cfg_b, user_b, _) = Stores::open(&dir);
+        let (mut cfg_a, mut user_a, mut cfg_b, mut user_b) =
+            (cfg_a.value, user_a.value, cfg_b.value, user_b.value);
+
+        // B stars a file; A then unstars /old and navigates (recents) with its stale copy
+        user_b.starred.push("/new".into());
+        save_now(&mut b.user, &user_b);
+        user_a.starred.clear();
+        user_a.push_recent(Path::new("/visited"));
+        save_now(&mut a.user, &user_a);
+        let disk: UserData = on_disk(&dir.join("userdata.json"));
+        assert_eq!(disk.starred, vec![PathBuf::from("/new")]);
+        assert_eq!(disk.recents, vec![PathBuf::from("/visited")]);
+        // A's next save still knows /new was not its own removal
+        user_a.bookmarks.push(Bookmark {
+            path: "/bm".into(),
+            label: None,
+        });
+        save_now(&mut a.user, &user_a);
+        let disk: UserData = on_disk(&dir.join("userdata.json"));
+        assert_eq!(disk.starred, vec![PathBuf::from("/new")]);
+        assert_eq!(disk.bookmarks.len(), 1);
+
+        // options: each window re-applies only what it changed
+        cfg_b.theme = ThemeChoice::Light;
+        save_now(&mut b.config, &cfg_b);
+        cfg_a.sidebar_width = 321.0;
+        save_now(&mut a.config, &cfg_a);
+        let disk: Config = on_disk(&dir.join("config.json"));
+        assert_eq!(
+            (disk.theme, disk.sidebar_width),
+            (ThemeChoice::Light, 321.0)
+        );
+
+        // only the first window owns the session
+        let session = Session { layout: None };
+        assert!(a.session.start(&session));
+        assert!(!b.session.start(&session));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_fields_may_be_missing_or_unknown() {
+        let text = r#"{"starred": ["/s"], "folder_rules": {"/a": {"prefs": {"mode": "Grid", "sort": {"key": "Size"}, "future": 1}}}}"#;
+        let (u, lossy) = parse_lenient::<UserData>(text).unwrap();
+        assert!(!lossy);
+        let rule = &u.folder_rules[Path::new("/a")];
+        assert_eq!(rule.prefs.mode, crate::model::ViewMode::Grid);
+        assert_eq!(rule.prefs.sort.key, crate::model::SortKey::Size);
+        assert!(rule.prefs.sort.ascending && !rule.recursive);
+        assert_eq!(rule.prefs.zoom, ViewPrefs::default().zoom);
+
+        // a value from a newer version only resets its own top-level field
+        let text =
+            r#"{"starred": ["/s"], "folder_rules": {"/a": {"prefs": {"mode": "Hologram"}}}}"#;
+        let (u, lossy) = parse_lenient::<UserData>(text).unwrap();
+        assert!(lossy);
+        assert_eq!(u.starred, vec![PathBuf::from("/s")]);
+        assert!(u.folder_rules.is_empty());
+    }
+
+    #[test]
+    fn damaged_file_falls_back_to_backup() {
+        let dir = temp_dir("bak");
+        let p = dir.join("userdata.json");
+        let u = UserData {
+            starred: vec!["/kept".into()],
+            ..Default::default()
+        };
+        save_json(&p, &u).unwrap();
+        save_json(&p, &UserData::default()).unwrap(); // the starred version becomes .bak
+        std::fs::write(&p, "{\"starred\": [").unwrap();
+        let writer = Writer::spawn();
+        let (mut store, loaded) = Store::<UserData>::open(p.clone(), &writer);
+        assert!(loaded.rewrite && loaded.message.is_some());
+        assert_eq!(loaded.value.starred, vec![PathBuf::from("/kept")]);
+        save_now(&mut store, &loaded.value);
+        assert_eq!(
+            on_disk::<UserData>(&p).starred,
+            vec![PathBuf::from("/kept")]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unreadable_file_is_never_overwritten() {
+        let dir = temp_dir("eio");
+        let p = dir.join("userdata.json");
+        // reading a directory fails with an error other than NotFound
+        std::fs::create_dir_all(&p).unwrap();
+        let (mut store, loaded) = Store::<UserData>::open(p.clone(), &Writer::spawn());
+        assert!(loaded.message.is_some());
+        let mut u = loaded.value;
+        u.push_recent(Path::new("/x"));
+        assert!(!store.start(&u));
+        assert!(p.is_dir());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
