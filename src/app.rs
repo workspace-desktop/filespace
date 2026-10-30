@@ -1395,7 +1395,7 @@ impl CockpitApp {
                         continue;
                     }
                     let finished = matches!(listing.state, ScanState::Done | ScanState::Error(_));
-                    let done = listing.state == ScanState::Done;
+                    let done = listed_ok(&listing);
                     // remember where the cursor was so it can fall to the nearest survivor
                     let old_cursor_index = t.cursor.as_ref().and_then(|c| {
                         t.visible.order.iter().position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
@@ -1452,7 +1452,7 @@ impl CockpitApp {
                         // drop late replies: older generation, or folder collapsed/left meanwhile
                         if t.generation == generation && t.tree_expanded.contains(&dir) && dir.starts_with(&t.location)
                         {
-                            let done = listing.state == ScanState::Done;
+                            let done = listed_ok(&listing);
                             t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
                             self.rewatch_if_lost(done, &dir);
@@ -1629,20 +1629,20 @@ impl CockpitApp {
         // Only folders that listed successfully get a new watch (adding one stats the folder,
         // which hangs on a dead mount); one being reloaded keeps its watch.
         let watched = &self.watched;
-        let watchable = |dir: &Path, state: Option<&ScanState>| match state {
-            Some(ScanState::Done | ScanState::Partial) => true,
-            Some(ScanState::Error(_)) => false,
+        let watchable = |dir: &Path, listing: Option<&crate::model::Listing>| match listing {
+            Some(l) if listed_ok(l) || l.state == ScanState::Partial => true,
+            Some(l) if matches!(l.state, ScanState::Error(_)) => false,
             _ => watched.contains(dir),
         };
         let mut want: HashSet<PathBuf> = HashSet::new();
         let mut children = HashSet::new();
         for t in self.ws.all_tabs() {
-            if !crate::fs::starred::is_virtual(&t.location) && watchable(&t.location, Some(&t.listing.state)) {
+            if !crate::fs::starred::is_virtual(&t.location) && watchable(&t.location, Some(&t.listing)) {
                 want.insert(t.location.clone());
             }
             for d in &t.tree_expanded {
                 children.insert((t.id, d.clone()));
-                if watchable(d, t.tree_children.get(d).map(|l| &l.state)) {
+                if watchable(d, t.tree_children.get(d)) {
                     want.insert(d.clone());
                 }
             }
@@ -2199,6 +2199,16 @@ fn remember_cursor(t: &mut Tab) {
         if t.remembered_cursor.len() > 256 {
             t.remembered_cursor.clear();
         }
+    }
+}
+
+/// The folder was read: a complete listing, or a capped flatten result (an error state that
+/// still carries entries).
+fn listed_ok(l: &crate::model::Listing) -> bool {
+    match l.state {
+        ScanState::Done => true,
+        ScanState::Error(_) => !l.entries.is_empty(),
+        _ => false,
     }
 }
 
