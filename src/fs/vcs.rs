@@ -1,9 +1,10 @@
 //! Opt-in, read-only local source-control inspection. Never fetches or changes revisions.
-use std::os::unix::process::CommandExt;
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
@@ -91,7 +92,11 @@ fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
         .env("LC_ALL", "C")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env(GIT_EMPTY, "")
         .env("HGPLAIN", "1")
+        // Hooks and extensions in .hg/hgrc are repository-controlled code.
+        .env("HGRCSKIPREPO", "1")
         .env("PAGER", "cat")
         .process_group(0);
     for key in [
@@ -150,6 +155,307 @@ fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out).trim_end().to_owned())
 }
 
+const GIT_EMPTY: &str = "COCKPIT_GIT_EMPTY";
+
+fn git_skips_lazy_fetch() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let version = run(System::Git, Path::new("/"), &["--version"]).unwrap_or_default();
+        let mut parts = version
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (2, 44)
+    })
+}
+
+/// Options that keep `git status` from running commands named in repository config:
+/// `core.fsmonitor`, clean/process filters, and lazy fetches in partial clones.
+/// Filters configured globally are disabled too: Git LFS, for one, runs commands named
+/// in repository config (`lfs.extension.*`).
+fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
+    let config = run(System::Git, root, &["config", "--list", "-z"])?;
+    let mut filters = std::collections::BTreeSet::new();
+    let mut promisor = false;
+    for entry in config.split('\0') {
+        let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
+        promisor |= key == "extensions.partialclone"
+            || (key.starts_with("remote.")
+                && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")));
+        if let Some(name) = key.strip_prefix("filter.").and_then(|k| {
+            k.strip_suffix(".clean")
+                .or_else(|| k.strip_suffix(".process"))
+        }) {
+            // Output is decoded lossily, so such a name can't be addressed.
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                return Err("Not checked: a Git filter name is not valid UTF-8".into());
+            }
+            filters.insert(name);
+        }
+    }
+    if promisor && !git_skips_lazy_fetch() {
+        return Err(
+            "Not checked: partial clones need Git 2.44 or newer to check status without fetching"
+                .into(),
+        );
+    }
+    let mut args = vec!["-c".to_owned(), "core.fsmonitor=false".to_owned()];
+    // --config-env, unlike -c, accepts driver names containing '='. An empty value
+    // disables the driver; `required` is cleared so status doesn't fail instead.
+    for name in filters {
+        for key in ["clean", "process", "required"] {
+            args.push(format!("--config-env=filter.{name}.{key}={GIT_EMPTY}"));
+        }
+    }
+    Ok(args)
+}
+
+/// Whether resolving `path` passes through /proc, whose `self` links lead elsewhere
+/// for Cockpit than for the command it runs (different working directory and pid).
+fn via_proc(path: &Path) -> bool {
+    use std::path::Component;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let push = |rest: &mut Vec<_>, path: &Path| {
+        for c in path.components().rev() {
+            rest.push(c.as_os_str().to_owned());
+        }
+    };
+    push(&mut rest, path);
+    let (mut resolved, mut links) = (PathBuf::from("/"), 0);
+    while let Some(part) = rest.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => resolved = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                if next.starts_with("/proc") {
+                    return true;
+                }
+                match std::fs::read_link(&next) {
+                    Ok(target) => {
+                        links += 1;
+                        if links > 40 {
+                            return true;
+                        }
+                        push(&mut rest, &target);
+                    }
+                    Err(_) => resolved = next,
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Reads a small regular file without blocking on a FIFO or opening a device.
+/// `Ok(None)` if it doesn't exist.
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let unsupported = || {
+        format!(
+            "Not checked: {} is not a small regular file",
+            path.display()
+        )
+    };
+    if via_proc(path) {
+        return Err(unsupported());
+    }
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() && meta.len() <= 65536 => {}
+        _ => return Err(unsupported()),
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| unsupported())?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(unsupported());
+    }
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unsupported())?;
+    if bytes.len() > 65536 {
+        return Err(unsupported());
+    }
+    Ok(Some(bytes))
+}
+
+/// jj loads, and migrates into the user's config, a legacy repo or workspace config
+/// file found inside `.jj`. Files jj migrated itself are symlinks into that directory.
+fn jj_check_config(root: &Path) -> Result<(), String> {
+    let dot_jj = root.join(".jj");
+    // A secondary workspace names its repository in `.jj/repo`, read verbatim by jj.
+    let repo = match dot_jj.join("repo") {
+        dir if dir.is_dir() && !via_proc(&dir) => dir,
+        file => match read_regular(&file)? {
+            Some(target) => dot_jj.join(std::ffi::OsStr::from_bytes(&target)),
+            None => file,
+        },
+    };
+    let trusted = dirs::config_dir().and_then(|dir| dir.join("jj").canonicalize().ok());
+    for file in [
+        repo.join("config.toml"),
+        dot_jj.join("workspace-config.toml"),
+    ] {
+        let trusted_symlink = || {
+            file.canonicalize()
+                .ok()
+                .zip(trusted.as_ref())
+                .is_some_and(|(target, dir)| target.starts_with(dir))
+        };
+        if via_proc(&file) || file.symlink_metadata().is_ok() && !trusted_symlink() {
+            return Err(format!(
+                "Not checked: jj would load config stored in the repository ({})",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Breezy opens the branch a checkout refers to, a bound branch's master and a stacked
+/// branch's fallback even for `status`, and those may be remote (ssh, http, bzr://).
+/// Only plainly local chains are checked: `file:///` URLs as Breezy writes them, in
+/// branch.conf files without quoting, comments after values, sections or expansion.
+fn breezy_check_locations(root: &Path) -> Result<(), String> {
+    fn refuse(what: impl std::fmt::Display) -> Result<(), String> {
+        Err(format!("Not checked: Breezy {what}"))
+    }
+    /// The local path for a URL Breezy would resolve to the same directory.
+    fn local(url: &str) -> Option<PathBuf> {
+        let path = url.strip_prefix("file:///")?;
+        let mut out = std::ffi::OsString::from("/");
+        for (i, segment) in path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .enumerate()
+        {
+            let (mut bytes, mut rest) = (Vec::new(), segment.as_bytes());
+            while let Some((&b, tail)) = rest.split_first() {
+                if b == b'%' {
+                    let hex = tail
+                        .get(..2)
+                        .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+                    let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                    if byte == 0 || byte == b'/' {
+                        return None;
+                    }
+                    bytes.push(byte);
+                    rest = &tail[2..];
+                } else if b.is_ascii_alphanumeric() || b"-._~+@".contains(&b) {
+                    bytes.push(b);
+                    rest = tail;
+                } else {
+                    return None;
+                }
+            }
+            // Breezy decodes escapes as UTF-8, replacing invalid sequences.
+            if std::str::from_utf8(&bytes).is_err()
+                || matches!(bytes.as_slice(), b"" | b"." | b"..")
+            {
+                return None;
+            }
+            if i > 0 {
+                out.push("/");
+            }
+            out.push(std::ffi::OsStr::from_bytes(&bytes));
+        }
+        Some(out.into())
+    }
+    fn plain_conf(text: &str) -> Option<std::collections::HashMap<&str, &str>> {
+        // ConfigObj also splits lines at '\r' and Unicode separators, even in comments.
+        if text.contains(|c: char| {
+            (c.is_control() && c != '\n' && c != '\t') || "\u{2028}\u{2029}\u{feff}".contains(c)
+        }) {
+            return None;
+        }
+        let mut values = std::collections::HashMap::new();
+        for line in text.split('\n') {
+            let line = line.trim_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once('=')?;
+            let (key, value) = (
+                key.trim_matches([' ', '\t']),
+                value.trim_matches([' ', '\t']),
+            );
+            let plain_key = key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+            let plain_value = !value.contains(|c: char| {
+                c.is_control() || "\"'#\\=[]{}\u{2028}\u{2029}\u{feff}".contains(c)
+            });
+            if key.is_empty() || !plain_key || !plain_value || values.insert(key, value).is_some() {
+                return None;
+            }
+        }
+        Some(values)
+    }
+    let mut pending = vec![root.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = pending.pop() {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if seen.len() > 32 {
+            return refuse("branch references nest too deeply");
+        }
+        let mut branches = vec![dir.join(".bzr/branch")];
+        if via_proc(&dir) {
+            return refuse(format!("branch location {} is not stable", dir.display()));
+        }
+        if let Ok(entries) = std::fs::read_dir(dir.join(".bzr/branches")) {
+            branches.extend(entries.flatten().map(|e| e.path()));
+        }
+        for branch in branches {
+            if read_regular(&branch.join("bound"))?.is_some() {
+                return refuse("branch uses the legacy bound-branch format");
+            }
+            let mut locations = Vec::new();
+            if let Some(location) = read_regular(&branch.join("location"))? {
+                locations.push(String::from_utf8_lossy(&location).into_owned());
+            }
+            let conf = read_regular(&branch.join("branch.conf"))?.unwrap_or_default();
+            let Some(conf) = std::str::from_utf8(&conf).ok().and_then(plain_conf) else {
+                return refuse(format!(
+                    "{} has unsupported syntax",
+                    branch.join("branch.conf").display()
+                ));
+            };
+            // Unbinding keeps bound_location and sets bound = False.
+            let unbound = conf.get("bound").is_some_and(|b| {
+                matches!(
+                    b.to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "n" | "off"
+                )
+            });
+            if !unbound {
+                locations.extend(conf.get("bound_location").map(|l| l.to_string()));
+            }
+            locations.extend(
+                conf.get("stacked_on_location")
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.to_string()),
+            );
+            for location in locations {
+                match local(&location) {
+                    Some(path) => pending.push(path),
+                    None => return refuse(format!("branch refers to {location}")),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn git_state(status: &str) -> String {
     if status.is_empty() {
         return "Clean".into();
@@ -194,18 +500,34 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
         selection: String::new(),
     };
     let result = (|| -> Result<(), String> {
+        match system {
+            System::Jj => jj_check_config(&root)?,
+            System::Breezy => breezy_check_locations(&root)?,
+            System::Git | System::Hg => {}
+        }
+        let safety = match system {
+            System::Git => git_safety_args(&root)?,
+            _ => Vec::new(),
+        };
+        let git = |args: &[&str]| {
+            let args: Vec<&str> = safety
+                .iter()
+                .map(String::as_str)
+                .chain(args.iter().copied())
+                .collect();
+            run(system, &root, &args)
+        };
         let (branch, status) = match system {
             System::Git => {
-                let output = run(
-                    system,
-                    &root,
-                    &[
-                        "status",
-                        "--porcelain=v1",
-                        "--branch",
-                        "--untracked-files=normal",
-                    ],
-                )?;
+                let output = git(&[
+                    "status",
+                    "--porcelain=v1",
+                    "--branch",
+                    "--untracked-files=normal",
+                    // Inspecting submodule work trees would apply their own config;
+                    // a submodule checked out at another commit is still reported.
+                    "--ignore-submodules=dirty",
+                ])?;
                 let (branch, state) = output.split_once('\n').unwrap_or((&output, ""));
                 (
                     branch.trim_start_matches("## ").to_owned(),
@@ -282,18 +604,15 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
                 .to_string_lossy();
             let relative = format!("./{relative}");
             let status = match system {
-                System::Git => run(
-                    system,
-                    &root,
-                    &[
-                        "--literal-pathspecs",
-                        "status",
-                        "--porcelain=v1",
-                        "--ignored",
-                        "--",
-                        &relative,
-                    ],
-                )?,
+                System::Git => git(&[
+                    "--literal-pathspecs",
+                    "status",
+                    "--porcelain=v1",
+                    "--ignored",
+                    "--ignore-submodules=dirty",
+                    "--",
+                    &relative,
+                ])?,
                 System::Hg => run(system, &root, &["status", "--all", "--", &relative])?,
                 System::Breezy => run(system, &root, &["status", "--short", "--", &relative])?,
                 System::Jj => {
@@ -509,5 +828,300 @@ mod tests {
         let repo = inspect(&root.join("new.txt"), enabled).unwrap();
         assert!(repo.details.contains("new.txt"), "{}", repo.details);
         assert!(repo.selection.contains("new.txt"), "{}", repo.selection);
+    }
+    /// A shell script that records it ran in `marker`, then passes stdin through.
+    fn tripwire(dir: &Path, name: &str, exit: &str) -> (PathBuf, PathBuf) {
+        let script = dir.join(format!("{name}.sh"));
+        let marker = dir.join(format!("{name}.ran"));
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n{exit}\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        (script, marker)
+    }
+    fn make_stat_dirty(path: &Path) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+    }
+    fn git_commit_all(root: &Path) {
+        command(root, "git", &["add", "-A"]);
+        command(
+            root,
+            "git",
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        );
+    }
+    #[test]
+    fn git_status_does_not_run_repository_configured_commands() {
+        let f = Fixture::new("git-hostile");
+        let (root, tools) = (f.0.join("repo"), f.0.join("tools"));
+        let sub = f.0.join("sub");
+        for dir in [&root, &tools, &sub] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        command(&sub, "git", &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("s.txt"), "sub").unwrap();
+        git_commit_all(&sub);
+        command(&root, "git", &["init", "-q", "-b", "fixture"]);
+        for name in ["a.txt", "b.md"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        command(
+            &root,
+            "git",
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "--quiet",
+                "add",
+                sub.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git_commit_all(&root);
+        let (fsmonitor, fsmonitor_ran) = tripwire(&tools, "fsmonitor", "exit 1");
+        let (clean, clean_ran) = tripwire(&tools, "clean", "exec cat");
+        let (included, included_ran) = tripwire(&tools, "included", "exec cat");
+        let (sub_clean, sub_clean_ran) = tripwire(&tools, "sub-clean", "exec cat");
+        let config = |dir: &Path, key: &str, value: &str| {
+            command(dir, "git", &["config", key, value]);
+        };
+        config(&root, "core.fsmonitor", fsmonitor.to_str().unwrap());
+        config(&root, "filter.evil.clean", clean.to_str().unwrap());
+        config(&root, "filter.evil.required", "true");
+        // `-c filter.e=vil.clean=` would set `filter.e` instead of disabling this driver.
+        let include = tools.join("include.cfg");
+        std::fs::write(
+            &include,
+            format!("[filter \"e=vil\"]\n\tprocess = {}\n", included.display()),
+        )
+        .unwrap();
+        config(&root, "include.path", include.to_str().unwrap());
+        std::fs::write(
+            root.join(".git/info/attributes"),
+            "*.txt filter=evil\n*.md filter=e=vil\n",
+        )
+        .unwrap();
+        let sub_git = root.join(".git/modules/sub");
+        config(
+            &root.join("sub"),
+            "filter.subevil.clean",
+            sub_clean.to_str().unwrap(),
+        );
+        std::fs::write(sub_git.join("info/attributes"), "*.txt filter=subevil\n").unwrap();
+        for file in ["a.txt", "b.md", "sub/s.txt"] {
+            make_stat_dirty(&root.join(file));
+        }
+        let enabled = [true, false, false, false];
+        let repo = inspect(&root.join("a.txt"), enabled).unwrap();
+        assert_eq!(repo.state, "Clean", "{}", repo.tooltip());
+        assert_eq!(repo.branch, "fixture");
+        for marker in [&fsmonitor_ran, &clean_ran, &included_ran, &sub_clean_ran] {
+            assert!(!marker.exists(), "{} ran", marker.display());
+        }
+        // The same repository does run them under a plain `git status`.
+        let plain = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        for marker in [&fsmonitor_ran, &clean_ran, &included_ran, &sub_clean_ran] {
+            assert!(marker.exists(), "{} did not run", marker.display());
+        }
+    }
+    #[test]
+    fn git_status_does_not_lazily_fetch_in_partial_clones() {
+        let f = Fixture::new("git-partial");
+        let (source, clone) = (f.0.join("source"), f.0.join("clone"));
+        std::fs::create_dir_all(source.join("dir")).unwrap();
+        command(&source, "git", &["init", "-q", "-b", "main"]);
+        std::fs::write(source.join("dir/file.txt"), "x").unwrap();
+        git_commit_all(&source);
+        command(
+            &source,
+            "git",
+            &["config", "uploadpack.allowFilter", "true"],
+        );
+        let url = format!("file://{}", source.display());
+        command(
+            &f.0,
+            "git",
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--filter=tree:0",
+                &url,
+                clone.to_str().unwrap(),
+            ],
+        );
+        let (fetch, fetch_ran) = tripwire(&f.0, "fetch", "exit 1");
+        let remote = format!("ext::{} %S", fetch.display());
+        command(&clone, "git", &["config", "remote.origin.url", &remote]);
+        command(&clone, "git", &["config", "protocol.allow", "always"]);
+        inspect(&clone, [true, false, false, false]).unwrap();
+        assert!(!fetch_ran.exists());
+    }
+    #[test]
+    fn mercurial_ignores_repository_hooks_and_extensions() {
+        if Command::new("hg").arg("--version").output().is_err() {
+            return;
+        }
+        let f = Fixture::new("hg-hostile");
+        let root = &f.0.join("repo");
+        std::fs::create_dir_all(root).unwrap();
+        command(root, "hg", &["init"]);
+        let (hook, hook_ran) = tripwire(&f.0, "hook", "exit 0");
+        let extension_ran = f.0.join("extension.ran");
+        let extension = f.0.join("extension.py");
+        std::fs::write(
+            &extension,
+            format!("open({:?}, 'w').close()\n", extension_ran.to_str().unwrap()),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".hg/hgrc"),
+            format!(
+                "[hooks]\npre-status = {0}\npre-identify = {0}\n[extensions]\nfixture = {1}\n",
+                hook.display(),
+                extension.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("new.txt"), "new").unwrap();
+        let repo = inspect(&root.join("new.txt"), [false, false, false, true]).unwrap();
+        assert!(repo.selection.contains("? new.txt"), "{}", repo.tooltip());
+        assert!(!hook_ran.exists() && !extension_ran.exists());
+    }
+    #[test]
+    fn git_filter_names_that_are_not_utf8_are_refused() {
+        let f = Fixture::new("git-non-utf8");
+        let root = &f.0;
+        command(root, "git", &["init", "-q", "-b", "fixture"]);
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
+        std::io::Write::write_all(&mut config, b"[filter \"\xff\"]\n\tclean = false\n").unwrap();
+        let repo = inspect(root, [true, false, false, false]).unwrap();
+        assert_eq!(repo.state, "Status unavailable");
+        assert!(repo.details.contains("UTF-8"), "{}", repo.details);
+    }
+    #[test]
+    fn jj_config_inside_the_repository_is_refused() {
+        let f = Fixture::new("jj-config");
+        let root = &f.0;
+        std::fs::create_dir_all(root.join(".jj/repo")).unwrap();
+        assert!(jj_check_config(root).is_ok());
+        let legacy = root.join(".jj/repo/config.toml");
+        std::fs::write(&legacy, "").unwrap();
+        assert!(jj_check_config(root).is_err());
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink("../../evil.toml", &legacy).unwrap();
+        assert!(jj_check_config(root).is_err());
+        std::fs::remove_file(&legacy).unwrap();
+        let workspace = root.join(".jj/workspace-config.toml");
+        std::fs::write(&workspace, "").unwrap();
+        assert!(jj_check_config(root).is_err());
+        std::fs::remove_file(&workspace).unwrap();
+        // A secondary workspace's repository is found through `.jj/repo`.
+        let other = root.join("main/.jj/repo");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("config.toml"), "").unwrap();
+        let ws = root.join("ws/.jj");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("repo"), "../../main/.jj/repo").unwrap();
+        let repo = inspect(&root.join("ws"), [false, true, false, false]).unwrap();
+        assert_eq!(repo.state, "Status unavailable");
+        assert!(repo.details.contains("config.toml"), "{}", repo.details);
+        std::fs::remove_file(ws.join("repo")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd/main/.jj/repo", ws.join("repo")).unwrap();
+        assert!(jj_check_config(&root.join("ws")).is_err());
+        // A FIFO is refused instead of blocking the check.
+        std::fs::remove_file(ws.join("repo")).unwrap();
+        let fifo = std::ffi::CString::new(ws.join("repo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(jj_check_config(&root.join("ws")).is_err());
+    }
+    #[test]
+    fn breezy_remote_branch_references_are_refused() {
+        let f = Fixture::new("brz-remote");
+        let root = &f.0.join("co");
+        let branch = root.join(".bzr/branch");
+        std::fs::create_dir_all(&branch).unwrap();
+        let check = |location: &str| {
+            std::fs::write(branch.join("location"), location).unwrap();
+            breezy_check_locations(root)
+        };
+        assert!(breezy_check_locations(root).is_ok());
+        assert!(check("bzr+ssh://attacker.invalid/x").is_err());
+        // Local references are followed, including colocated branches and escapes.
+        let target = f.0.join("my trunk");
+        std::fs::create_dir_all(target.join(".bzr/branches/feature")).unwrap();
+        let url = format!("file://{}/", f.0.join("my%20trunk").display());
+        assert!(check(&url).is_ok());
+        let conf = target.join(".bzr/branches/feature/branch.conf");
+        let remote = "http://attacker.invalid/";
+        for (text, ok) in [
+            (format!("bound_location = {remote}\nbound = True\n"), false),
+            (format!("bound_location = {remote}\nbound = False\n"), true),
+            (format!("stacked_on_location = {remote}\n"), false),
+            ("stacked_on_location =\nnickname = feature\n".into(), true),
+            // ConfigObj syntax this check doesn't model is refused.
+            (
+                format!("x = '''\nbound = False\n'''\nbound_location = {remote}\n"),
+                false,
+            ),
+            (format!("bound_location = {url} # comment\n"), false),
+            (format!("bound_location = {url}\rbound = True\n"), false),
+            (format!("# note\rstacked_on_location = {remote}\n"), false),
+            (
+                format!("# note\u{2028}stacked_on_location = {remote}\n"),
+                false,
+            ),
+        ] {
+            std::fs::write(&conf, &text).unwrap();
+            assert_eq!(breezy_check_locations(root).is_ok(), ok, "{text:?}");
+        }
+        // Breezy runs in the checkout; /proc/self/cwd would resolve differently here.
+        std::fs::remove_file(&conf).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd/remote.conf", &conf).unwrap();
+        assert!(breezy_check_locations(root).is_err());
+        std::fs::remove_file(&conf).unwrap();
+        // Forms Breezy would resolve differently are refused.
+        for location in [
+            "relative/path".to_owned(),
+            target.display().to_string(),
+            format!("file://{}/,branch=feature", target.display()),
+            format!("file://{},branch=x/", target.display()),
+            format!("file://{}/../co", target.display()),
+            format!("{url}\n"),
+            format!("{url}x%FF/"),
+            "file:///proc/self/cwd/".to_owned(),
+        ] {
+            assert!(check(&location).is_err(), "{location}");
+        }
+        let repo = inspect(root, [false, false, true, false]).unwrap();
+        assert_eq!(repo.state, "Status unavailable");
     }
 }
