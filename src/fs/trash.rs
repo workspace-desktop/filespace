@@ -504,17 +504,10 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
     if !m.is_dir() {
         return fs::remove_file(p);
     }
+    // repair permissions first, so the mount check sees the whole tree before anything goes
+    make_dirs_writable(p, m.dev());
     super::ops::refuse_other_fs(p)?;
-    match fs::remove_dir_all(p) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            make_dirs_writable(p, m.dev());
-            // folders that were unreadable before are visible now: check them too
-            super::ops::refuse_other_fs(p)?;
-            fs::remove_dir_all(p)
-        }
-        Err(e) => Err(e),
-    }
+    fs::remove_dir_all(p)
 }
 
 /// Make the folders under `p` that are on file system `dev` writable (never another one).
@@ -620,7 +613,8 @@ mod tests {
         fs::create_dir_all(root.join("info")).unwrap();
         fs::write(root.join("files/a b.txt"), "hello").unwrap();
         fs::write(root.join("info/a b.txt.trashinfo"), "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n").unwrap();
-        fs::create_dir_all(root.join("files/dir/inner")).unwrap();
+        fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
+        fs::set_permissions(root.join("files/dir/inner/locked"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(root.join("files/dir/inner"), fs::Permissions::from_mode(0o500)).unwrap();
         fs::write(root.join("info/dir.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("taken").display())).unwrap();
         fs::create_dir_all(vol.join("taken")).unwrap();
