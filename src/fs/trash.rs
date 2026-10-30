@@ -3,15 +3,16 @@
 //!
 //! The set of trash folders (home trash plus `.Trash/$UID` / `.Trash-$UID` on mounted
 //! volumes) comes from the `trash` crate; `.trashinfo` files are parsed here (tolerantly, so a
-//! malformed record is skipped instead of aborting the listing). Restoring goes through
-//! `trash::os_limited::restore_all`, which never overwrites an existing file.
+//! malformed record is skipped instead of aborting the listing). Moving items into the trash
+//! ([`put`]) and back out ([`restore_entry`]) is done here with no-replace renames only: never
+//! a copy, never an overwrite, and a failure leaves the item where it was.
 #![allow(dead_code)]
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -72,23 +73,214 @@ pub fn restore(items: &[TrashItem]) -> Result<(), String> {
             errors.push(conflict_msg(it, &it.original_path));
             continue;
         }
-        let Some(parent) = it.original_path.parent() else {
-            errors.push(format!("Cannot restore “{}”: invalid original location", it.name));
-            continue;
-        };
-        let crate_item = trash::TrashItem {
-            id: it.info_path.clone().into_os_string(),
-            name: it.original_path.file_name().map(|n| n.to_os_string()).unwrap_or_default(),
-            original_parent: parent.to_path_buf(),
-            time_deleted: it.deleted_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(-1, |d| d.as_secs() as i64),
-        };
-        match trash::os_limited::restore_all([crate_item]) {
+        match restore_entry(&it.trashed_path, &it.info_path, &it.original_path) {
             Ok(()) => {}
-            Err(trash::Error::RestoreCollision { path, .. }) => errors.push(conflict_msg(it, &path)),
-            Err(e) => errors.push(format!("Cannot restore “{}”: {}", it.name, trash_err(&e))),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => errors.push(conflict_msg(it, &it.original_path)),
+            Err(e) => errors.push(format!("Cannot restore “{}”: {}", it.name, super::ops::io_msg(&e))),
         }
     }
     summarize(errors)
+}
+
+/// Move the trashed item `trashed` back to `original` with a no-replace rename, then remove its
+/// record `info`. Missing parent folders are recreated. Unlike the `trash` crate's restore
+/// (which reserves the name with a placeholder first), a failure leaves nothing at `original`:
+/// e.g. a trashed symlink to a folder, or an item whose original place is on another drive.
+pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result<()> {
+    let Some(parent) = original.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "invalid original location"));
+    };
+    fs::symlink_metadata(trashed)?;
+    fs::create_dir_all(parent)?;
+    match super::ops::rename_noreplace(trashed, original) {
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+            return Err(io::Error::other("its original location is on another drive than the Trash"));
+        }
+        r => r?,
+    }
+    // the item is back; a record that cannot be removed only lingers as a stale entry
+    let _ = fs::remove_file(info);
+    Ok(())
+}
+
+/// Error text of [`put`] when the item's drive has no usable Trash: the item would have to be
+/// copied to the Trash on another drive. The item is untouched; the UI offers to delete it
+/// permanently instead (as other file managers do).
+pub const NO_TRASH_ON_DRIVE: &str = "Cannot move to Trash on this drive";
+
+/// Move `p` into the trash. The trash folder is chosen as the `trash` crate does (so its
+/// listing finds the item): the home trash when `p` is on the same mount as the home trash,
+/// otherwise the volume's `$topdir/.Trash/$UID` (if valid) or `$topdir/.Trash-$UID` (created
+/// when missing). The item is moved with a no-replace rename only. Where that is impossible
+/// (another file system, e.g. a btrfs subvolume, or a volume trash that cannot be created) it
+/// fails with [`NO_TRASH_ON_DRIVE`]; the crate would instead copy the item into the home trash
+/// and delete the original, which can leave a half-deleted original and an orphaned copy.
+pub fn put(p: &Path) -> Result<(), String> {
+    let home = home_trash().ok_or("Could not find the Trash folder (no home folder)")?;
+    put_with(p, &home, &mount_points(), uid())
+}
+
+fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), String> {
+    let io_msg = super::ops::io_msg;
+    let abs = std::path::absolute(p).map_err(|e| io_msg(&e))?;
+    let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
+        return Err("This item cannot be moved to the Trash".into());
+    };
+    // the canonical parent, as the crate records it (and as listings report it)
+    let parent = fs::canonicalize(parent).map_err(|e| io_msg(&e))?;
+    let item = parent.join(name);
+    fs::symlink_metadata(&item).map_err(|e| io_msg(&e))?;
+    let home = canonical_or_parents(home);
+    let top = topdir(&parent, mounts);
+    let on_volume = top != topdir(&home, mounts);
+    let trash = if on_volume { volume_trash(top, uid)? } else { home };
+    let files = trash.join("files");
+    let info = trash.join("info");
+    for d in [&files, &info] {
+        if let Err(e) = fs::create_dir_all(d) {
+            return Err(if on_volume {
+                format!("{NO_TRASH_ON_DRIVE} (its Trash folder is not usable: {})", io_msg(&e))
+            } else {
+                format!("The Trash folder is not usable: {}", io_msg(&e))
+            });
+        }
+    }
+    let record = format!(
+        "[Trash Info]\nPath={}\nDeletionDate={}\n",
+        percent_encode_path(&item),
+        Local::now().format("%Y-%m-%dT%H:%M:%S")
+    );
+    for n in 1..=10_000u32 {
+        let mut stored = name.to_os_string();
+        if n > 1 {
+            stored.push(format!(".{n}"));
+        }
+        let mut info_name = stored.clone();
+        info_name.push(".trashinfo");
+        let info_path = info.join(info_name);
+        // the record is created exclusively first: it reserves the name in the trash
+        let mut f = match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("The Trash could not be written: {}", io_msg(&e))),
+        };
+        if let Err(e) = f.write_all(record.as_bytes()) {
+            drop(f);
+            let _ = fs::remove_file(&info_path);
+            return Err(format!("The Trash could not be written: {}", io_msg(&e)));
+        }
+        drop(f);
+        match super::ops::rename_noreplace(&item, &files.join(&stored)) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = fs::remove_file(&info_path);
+                match e.raw_os_error() {
+                    Some(libc::EEXIST) => continue,
+                    Some(libc::EXDEV) => return Err(format!("{NO_TRASH_ON_DRIVE} (it is on another file system than the Trash)")),
+                    _ => return Err(io_msg(&e)),
+                }
+            }
+        }
+    }
+    Err("Could not find a free name in the Trash".into())
+}
+
+/// The trash folder of the volume mounted at `topdir`, as the `trash` crate picks it, except
+/// that a per-user folder must be a real folder owned by the user (another user could have
+/// planted it, e.g. as a symlink to a folder they can read).
+fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
+    let ours = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
+    let admin = topdir.join(".Trash");
+    // a shared `.Trash` must be a real folder (not a symlink) with the sticky bit
+    if fs::symlink_metadata(&admin).is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o1000 != 0) {
+        let mine = admin.join(uid.to_string());
+        if ours(&mine) {
+            return Ok(mine);
+        }
+    }
+    let own = topdir.join(format!(".Trash-{uid}"));
+    if ours(&own) {
+        return Ok(own);
+    }
+    let unusable = |why: String| Err(format!("{NO_TRASH_ON_DRIVE} ({why})"));
+    match fs::DirBuilder::new().mode(0o700).create(&own) {
+        Ok(()) => Ok(own),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && ours(&own) => Ok(own),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => unusable(format!("“{}” is not a folder of yours", own.display())),
+        Err(e) => unusable(format!("its Trash folder could not be created: {}", super::ops::io_msg(&e))),
+    }
+}
+
+/// Mount points from the mount table, longest first (as the `trash` crate reads them).
+fn mount_points() -> Vec<PathBuf> {
+    let text = fs::read("/proc/mounts").or_else(|_| fs::read("/etc/mtab")).unwrap_or_default();
+    let mut v: Vec<PathBuf> = text
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.split(|b| b.is_ascii_whitespace()).filter(|f| !f.is_empty()).nth(1))
+        .map(|dir| PathBuf::from(OsString::from_vec(unescape_octal(dir))))
+        .collect();
+    v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
+    v
+}
+
+/// The mount point (from `mounts`, longest first) that contains `p`.
+fn topdir<'a>(p: &Path, mounts: &'a [PathBuf]) -> &'a Path {
+    mounts.iter().map(PathBuf::as_path).find(|m| p.starts_with(m)).unwrap_or(Path::new("/"))
+}
+
+/// Decode the mount table's `\NNN` octal escapes (space, tab, newline, backslash).
+fn unescape_octal(s: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'\\' && i + 3 < s.len() && s[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            let v = (s[i + 1] - b'0') as u32 * 64 + (s[i + 2] - b'0') as u32 * 8 + (s[i + 3] - b'0') as u32;
+            if v <= 255 {
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(s[i]);
+        i += 1;
+    }
+    out
+}
+
+/// `p` canonicalized, or its longest existing ancestor canonicalized plus the rest.
+fn canonical_or_parents(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = p;
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            return rest.iter().rev().fold(c, |acc: PathBuf, n: &&std::ffi::OsStr| acc.join(n));
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(n), Some(par)) => {
+                rest.push(n);
+                cur = par;
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `Path=` value of a `.trashinfo`: each name percent-encoded (all but `A-Za-z0-9-._~`).
+fn percent_encode_path(p: &Path) -> String {
+    let mut out = String::new();
+    for c in p.components() {
+        if let Component::Normal(n) = c {
+            out.push('/');
+            for &b in n.as_bytes() {
+                if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    if out.is_empty() { "/".into() } else { out }
 }
 
 /// Permanently delete every item in every trash folder. Returns how many items were removed.
@@ -312,6 +504,7 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
     if !m.is_dir() {
         return fs::remove_file(p);
     }
+    super::ops::refuse_other_fs(p)?;
     match fs::remove_dir_all(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
@@ -462,5 +655,109 @@ mod tests {
         assert_eq!(purge(std::slice::from_ref(&d)).unwrap(), 1);
         assert!(!d.trashed_path.exists() && !d.info_path.exists());
         fs::remove_dir_all(&vol).unwrap();
+    }
+
+    /// A trashed symlink to a folder comes back as the symlink, and a failed restore leaves
+    /// no placeholder at the original path.
+    #[test]
+    fn restore_symlink_to_folder_and_failure_leaves_nothing() {
+        let vol = fs::canonicalize(tmpdir("restore")).unwrap();
+        let root = vol.join(format!(".Trash-{}", uid()));
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("info")).unwrap();
+        fs::create_dir(vol.join("target")).unwrap();
+        std::os::unix::fs::symlink(vol.join("target"), root.join("files/link")).unwrap();
+        fs::write(root.join("info/link.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("link").display())).unwrap();
+        let it = item_for_trashed_path(&root.join("files/link")).unwrap();
+        restore(std::slice::from_ref(&it)).unwrap();
+        assert!(fs::symlink_metadata(vol.join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(vol.join("link")).unwrap(), vol.join("target"));
+        assert!(!it.info_path.exists());
+        // the trashed item is gone: the error is reported and nothing appears at its path
+        fs::write(root.join("info/gone.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("gone").display())).unwrap();
+        let err = restore_entry(&root.join("files/gone"), &root.join("info/gone.trashinfo"), &vol.join("gone")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        assert!(fs::symlink_metadata(vol.join("gone")).is_err());
+        fs::remove_dir_all(&vol).unwrap();
+    }
+
+    /// `put` picks the home trash or the volume's own trash like the crate, records the
+    /// original path, and never copies: other file system → refused, item untouched.
+    #[test]
+    fn put_moves_without_copying() {
+        let base = fs::canonicalize(tmpdir("put")).unwrap();
+        let home = base.join("home/.local/share/Trash");
+        let vol = base.join("vol");
+        fs::create_dir_all(&vol).unwrap();
+        let mounts = vec![vol.clone(), PathBuf::from("/")];
+        let me = uid();
+
+        // same mount as the home trash → home trash (created on demand), name kept
+        fs::write(base.join("a b%.txt"), "a").unwrap();
+        put_with(&base.join("a b%.txt"), &home, &mounts, me).unwrap();
+        assert!(!base.join("a b%.txt").exists());
+        assert_eq!(fs::read_to_string(home.join("files/a b%.txt")).unwrap(), "a");
+        let it = item_from_info(&home, &home.join("info/a b%.txt.trashinfo")).unwrap();
+        assert_eq!(it.original_path, base.join("a b%.txt"));
+        assert!(fs::read_to_string(&it.info_path).unwrap().contains("a%20b%25.txt"));
+        // a second item of the same name gets a new entry
+        fs::write(base.join("a b%.txt"), "a2").unwrap();
+        put_with(&base.join("a b%.txt"), &home, &mounts, me).unwrap();
+        assert_eq!(fs::read_to_string(home.join("files/a b%.txt.2")).unwrap(), "a2");
+
+        // on another "mount" → its own .Trash-$UID (a folder, moved whole)
+        fs::create_dir_all(vol.join("d/sub")).unwrap();
+        put_with(&vol.join("d"), &home, &mounts, me).unwrap();
+        let vt = vol.join(format!(".Trash-{me}"));
+        assert!(vt.join("files/d/sub").is_dir() && vt.join("info/d.trashinfo").is_file());
+        assert_eq!(fs::metadata(&vt).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // a planted `.Trash-$UID` (here a symlink) is not used
+        let v2 = base.join("v2");
+        fs::create_dir_all(v2.join("elsewhere")).unwrap();
+        fs::write(v2.join("f"), "keep").unwrap();
+        std::os::unix::fs::symlink(v2.join("elsewhere"), v2.join(format!(".Trash-{me}"))).unwrap();
+        let err = put_with(&v2.join("f"), &home, &[v2.clone(), PathBuf::from("/")], me).unwrap_err();
+        assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
+        assert_eq!(fs::read_to_string(v2.join("f")).unwrap(), "keep");
+        assert_eq!(fs::read_dir(v2.join("elsewhere")).unwrap().count(), 0);
+
+        // a volume whose trash cannot be created: refused, nothing moved or copied
+        let ro = base.join("ro");
+        fs::create_dir_all(&ro).unwrap();
+        fs::write(ro.join("f"), "keep").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::create_dir(ro.join("probe")).is_err() {
+            let mounts = vec![ro.clone(), PathBuf::from("/")];
+            let err = put_with(&ro.join("f"), &home, &mounts, me).unwrap_err();
+            assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
+            assert_eq!(fs::read_to_string(ro.join("f")).unwrap(), "keep");
+        }
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // another file system than the chosen trash (EXDEV): refused, not copied
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata(&base).unwrap().dev() {
+            let other = shm.join(format!("cockpit-trash-put-{}", std::process::id()));
+            fs::create_dir_all(other.join("tree")).unwrap();
+            fs::write(other.join("tree/x"), "x").unwrap();
+            let err = put_with(&other.join("tree"), &home, &[PathBuf::from("/")], me).unwrap_err();
+            assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
+            assert_eq!(fs::read_to_string(other.join("tree/x")).unwrap(), "x");
+            assert!(!home.join("files/tree").exists() && !home.join("info/tree.trashinfo").exists());
+            fs::remove_dir_all(&other).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn mount_table_helpers() {
+        assert_eq!(unescape_octal(br"/media/My\040Disk\134x"), b"/media/My Disk\\x");
+        assert_eq!(unescape_octal(br"/a\04"), br"/a\04");
+        let m = vec![PathBuf::from("/media/usb"), PathBuf::from("/home"), PathBuf::from("/")];
+        assert_eq!(topdir(Path::new("/media/usb/x"), &m), Path::new("/media/usb"));
+        assert_eq!(topdir(Path::new("/media/usb2/x"), &m), Path::new("/"));
+        assert_eq!(topdir(Path::new("/home/u"), &m), Path::new("/home"));
+        assert_eq!(percent_encode_path(Path::new("/a b/r\u{e9}s~u.txt")), "/a%20b/r%C3%A9s~u.txt");
     }
 }

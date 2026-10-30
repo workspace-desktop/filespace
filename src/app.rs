@@ -1479,6 +1479,24 @@ impl CockpitApp {
                 self.load_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
+            // items on a drive without a usable Trash were left alone: offer permanent deletion
+            let no_trash: Vec<PathBuf> = job
+                .iter()
+                .flat_map(|j| &j.errors)
+                .filter(|(_, m)| m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE))
+                .map(|(p, _)| p.clone())
+                .collect();
+            if !no_trash.is_empty() && self.popup.is_none() {
+                let what = match no_trash.as_slice() {
+                    [one] => format!("\"{}\"", one.file_name().unwrap_or_default().to_string_lossy()),
+                    many => format!("{} items", many.len()),
+                };
+                self.actions.push(Action::Confirm {
+                    title: "Delete Permanently".into(),
+                    message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
+                    then: Box::new(Action::DeletePaths(no_trash)),
+                });
+            }
             match state {
                 JobState::Failed(msg) => self.toast_err(msg),
                 JobState::Partial => {

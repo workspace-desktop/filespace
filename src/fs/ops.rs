@@ -13,8 +13,9 @@
 //!   it is still the same object, unmodified; otherwise the item is skipped ("changed since it
 //!   was selected").
 //! - **Never replace by accident.** Every rename that is not an explicit user-chosen overwrite
-//!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink on file systems
-//!   without it); every copied file/folder is created exclusively.
+//!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink / an exclusive
+//!   `mkdir` reservation on file systems without it); every copied file/folder is created
+//!   exclusively.
 //! - **Receipts.** Only paths this job verifiably created (exclusive create succeeded) are
 //!   recorded as created / undoable.
 //! - **Cross-device move = copy, sync, verified cleanup.** The copy is fsynced (files and the
@@ -139,14 +140,16 @@ pub enum UndoRecord {
     Renames(Vec<(PathBuf, PathBuf)>),
     /// (current path, original path) pairs to move back.
     Moves(Vec<(PathBuf, PathBuf)>),
-    /// Paths created by the op; undo trashes them.
-    Created(Vec<PathBuf>),
+    /// Paths created by the op, each with its `lstat` identity right after creation; undo
+    /// trashes them, skipping any that were replaced or modified since.
+    Created(Vec<(PathBuf, Ident)>),
     /// Exact trash entries created by the op (trash jobs); undo restores exactly these,
     /// never merely the newest entry with the same original path.
     TrashEntries(Vec<TrashRef>),
     /// A copy/move that overwrote existing items (whose old versions went to the Trash).
-    /// Undo moves `moves` back and trashes `created` first, then restores `replaced`.
-    Replaced { moves: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, replaced: Vec<TrashRef> },
+    /// Undo moves `moves` back and trashes `created` (if unchanged, as above) first, then
+    /// restores `replaced`.
+    Replaced { moves: Vec<(PathBuf, PathBuf)>, created: Vec<(PathBuf, Ident)>, replaced: Vec<TrashRef> },
 }
 
 #[derive(Clone, Debug)]
@@ -168,11 +171,15 @@ const AUTO_EXPIRE: Duration = Duration::from_secs(6);
 const FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const COPY_BUF: usize = 1 << 20;
 const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
+/// `CHANGED_MSG` for undo jobs (the identity was recorded when the operation ran).
+const CHANGED_UNDO_MSG: &str = "This item changed after the operation; Undo left it alone";
 
 /// Internal work items (requests plus undo-only tasks).
 #[derive(Clone, Debug)]
 enum Task {
     Req(OpRequest),
+    /// Rename (current → original, same folder) back; names are kept byte for byte.
+    RenameBack(Vec<(PathBuf, PathBuf)>),
     /// Move (current → original) back.
     MoveBack(Vec<(PathBuf, PathBuf)>),
     /// Restore exactly these trash entries.
@@ -198,7 +205,7 @@ fn capture_selection(task: &Task) -> Selection {
             OpRequest::Rename { items } => items.iter().map(|(p, _)| p).collect(),
             OpRequest::CreateDir { .. } | OpRequest::CreateFile { .. } | OpRequest::FromTemplate { .. } => Vec::new(),
         },
-        Task::MoveBack(pairs) => pairs.iter().map(|(cur, _)| cur).collect(),
+        Task::RenameBack(pairs) | Task::MoveBack(pairs) => pairs.iter().map(|(cur, _)| cur).collect(),
         Task::UndoReplaced { moves, created, .. } => moves.iter().map(|(cur, _)| cur).chain(created.iter()).collect(),
         Task::RestoreExact(_) => Vec::new(),
     };
@@ -268,11 +275,14 @@ impl OpService {
         OpService { shared, tx: Some(tx), events: erx, next_id: 1 }
     }
 
-    fn enqueue(&mut self, task: Task, record_undo: bool, title: String) -> JobId {
+    /// `pinned`: identities recorded earlier (when an undone operation created the items),
+    /// which take precedence over the ones captured now.
+    fn enqueue(&mut self, task: Task, record_undo: bool, title: String, pinned: Vec<(PathBuf, Ident)>) -> JobId {
         let id = self.next_id;
         self.next_id += 1;
         // identities are captured now, while the user's view of the items is current
-        let selected = capture_selection(&task);
+        let mut selected = capture_selection(&task);
+        selected.extend(pinned.into_iter().map(|(p, i)| (p, Some(i))));
         let cancel = Arc::new(AtomicBool::new(false));
         let (dtx, drx) = unbounded();
         let status = JobStatus {
@@ -300,32 +310,36 @@ impl OpService {
     pub fn submit(&mut self, req: OpRequest) -> JobId {
         let task = Task::Req(req);
         let title = title_for(&task, false);
-        self.enqueue(task, true, title)
+        self.enqueue(task, true, title, Vec::new())
     }
 
     /// Queue the reversal of a finished operation.
     pub fn undo(&mut self, rec: UndoRecord) -> JobId {
+        let mut pinned = Vec::new();
         let task = match rec {
             UndoRecord::Renames(pairs) => {
                 let same_dir = pairs.iter().all(|(cur, orig)| cur.parent() == orig.parent() && orig.file_name().is_some());
                 if same_dir {
-                    Task::Req(OpRequest::Rename {
-                        items: pairs
-                            .into_iter()
-                            .map(|(cur, orig)| (cur, orig.file_name().unwrap_or_default().to_string_lossy().into_owned()))
-                            .collect(),
-                    })
+                    Task::RenameBack(pairs)
                 } else {
                     Task::MoveBack(pairs)
                 }
             }
             UndoRecord::Moves(pairs) => Task::MoveBack(pairs),
-            UndoRecord::Created(paths) => Task::Req(OpRequest::Trash { paths }),
+            UndoRecord::Created(items) => {
+                let paths = items.iter().map(|(p, _)| p.clone()).collect();
+                pinned = items;
+                Task::Req(OpRequest::Trash { paths })
+            }
             UndoRecord::TrashEntries(refs) => Task::RestoreExact(refs),
-            UndoRecord::Replaced { moves, created, replaced } => Task::UndoReplaced { moves, created, replaced },
+            UndoRecord::Replaced { moves, created, replaced } => {
+                let paths = created.iter().map(|(p, _)| p.clone()).collect();
+                pinned = created;
+                Task::UndoReplaced { moves, created: paths, replaced }
+            }
         };
         let title = title_for(&task, true);
-        self.enqueue(task, false, title)
+        self.enqueue(task, false, title, pinned)
     }
 
     /// Snapshot of active and recently finished jobs (finished ones linger until dismissed;
@@ -417,6 +431,10 @@ fn title_for(task: &Task, undo: bool) -> String {
             OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
             OpRequest::Compress { sources, dest, .. } => format!("Compressing {} to “{}”", what(sources), display_name(dest)),
         },
+        Task::RenameBack(pairs) => {
+            let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
+            format!("Renaming {}", what(&p))
+        }
         Task::MoveBack(pairs) => {
             let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
             format!("Moving {} back", what(&p))
@@ -438,22 +456,27 @@ fn title_for(task: &Task, undo: bool) -> String {
 
 #[cfg(not(test))]
 mod trash_bk {
-    use super::trash_msg;
+    use super::{io_msg, trash_msg};
     use std::path::Path;
     use trash::TrashItem;
 
+    /// Never copies across drives (see `fs::trash::put`).
     pub fn delete(p: &Path) -> Result<(), String> {
-        trash::delete(p).map_err(|e| trash_msg(&e))
+        crate::fs::trash::put(p)
     }
 
     pub fn list() -> Result<Vec<TrashItem>, String> {
         trash::os_limited::list().map_err(|e| trash_msg(&e))
     }
 
-    /// Restore exactly this entry. The crate reserves the original name with an exclusive
-    /// create before moving the item back, so an existing item is never replaced.
+    /// Restore exactly this entry with a no-replace rename, so an existing item is never
+    /// replaced and a failure leaves nothing behind (see `fs::trash::restore_entry`).
     pub fn restore(item: &TrashItem) -> Result<(), String> {
-        trash::os_limited::restore_all([item.clone()]).map_err(|e| trash_msg(&e))
+        let info = Path::new(&item.id);
+        let (Some(root), Some(stem)) = (info.parent().and_then(Path::parent), info.file_stem()) else {
+            return Err("Invalid Trash entry".into());
+        };
+        crate::fs::trash::restore_entry(&root.join("files").join(stem), info, &item.original_path()).map_err(|e| io_msg(&e))
     }
 }
 
@@ -559,7 +582,8 @@ struct Runner<'a> {
     selected: Selection,
     touched: Vec<PathBuf>,
     created: Vec<PathBuf>,
-    undo_created: Vec<PathBuf>,
+    /// Items this job created, with their identity right after creation (see `note_created`).
+    undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
     /// Old destinations that an overwrite moved to the trash.
@@ -705,9 +729,19 @@ impl<'a> Runner<'a> {
             (_, None) => true,
         };
         if !ok {
-            self.err(p, CHANGED_MSG);
+            self.err(p, if self.record_undo { CHANGED_MSG } else { CHANGED_UNDO_MSG });
         }
         ok
+    }
+
+    /// Record `p`, which this job just created, for undo together with its current identity,
+    /// so undo can tell whether it was replaced or modified (mtime/size of a file) since.
+    /// Folders are compared as objects only: their contents go to the Trash with them.
+    fn note_created(&mut self, p: &Path) {
+        match Ident::lstat(p) {
+            Ok(id) => self.undo_created.push((p.to_path_buf(), id)),
+            Err(e) => self.err(p, format!("Created, but it could not be examined ({}); Undo will not remove it", io_msg(&e))),
+        }
     }
 
     fn final_state(&self, fatal: Option<String>) -> JobState {
@@ -755,7 +789,7 @@ impl<'a> Runner<'a> {
                     replaced()
                 }
             }
-            Task::Req(OpRequest::Rename { .. }) => UndoRecord::Renames(self.undo_renames.clone()),
+            Task::Req(OpRequest::Rename { .. }) | Task::RenameBack(_) => UndoRecord::Renames(self.undo_renames.clone()),
             Task::Req(OpRequest::Trash { .. }) => UndoRecord::TrashEntries(self.trashed.clone()),
             Task::Req(OpRequest::Delete { .. }) | Task::RestoreExact(_) | Task::UndoReplaced { .. } => {
                 return None;
@@ -792,6 +826,11 @@ impl<'a> Runner<'a> {
                 self.rename_all(&items);
                 None
             }
+            Task::RenameBack(pairs) => {
+                let targets: Vec<(PathBuf, Result<PathBuf, String>)> = pairs.into_iter().map(|(cur, orig)| (cur, Ok(orig))).collect();
+                self.rename_to(&targets);
+                None
+            }
             Task::Req(OpRequest::CreateDir { path }) => self.create(&path, true),
             Task::Req(OpRequest::CreateFile { path }) => self.create(&path, false),
             Task::Req(OpRequest::FromTemplate { template, dest_dir }) => {
@@ -802,7 +841,7 @@ impl<'a> Runner<'a> {
                     Ok(p) => {
                         self.progressed = true;
                         self.created.push(p.clone());
-                        self.undo_created.push(p);
+                        self.note_created(&p);
                     }
                     Err(e) => return Some(format!("Could not create “{}”: {}", display_name(&template), io_msg(&e))),
                 }
@@ -971,7 +1010,7 @@ impl<'a> Runner<'a> {
         if out.created_root {
             self.progressed = true;
             self.created.push(dst.to_path_buf());
-            self.undo_created.push(dst.to_path_buf());
+            self.note_created(dst);
         }
     }
 
@@ -1043,7 +1082,7 @@ impl<'a> Runner<'a> {
             let out = self.copy_tree(src, dst, false);
             if out.created_root {
                 self.progressed = true;
-                self.undo_created.push(dst.to_path_buf());
+                self.note_created(dst);
                 return Placed { complete: out.complete, at: Some(dst.to_path_buf()) };
             }
             return Placed::failed();
@@ -1064,15 +1103,32 @@ impl<'a> Runner<'a> {
                 return Placed::failed();
             }
         }
-        // cross-device: copy (durably), then remove only what was verifiably copied
+        // cross-device: copy (durably) to a hidden staging name next to the destination, put
+        // it in place only once complete, then remove only what was verifiably copied
         self.count_uncounted(src);
-        let out = self.copy_tree(src, dst, true);
-        let at = out.created_root.then(|| dst.to_path_buf());
-        self.progressed |= out.created_root;
+        let parent = dst.parent().unwrap_or(Path::new("/"));
+        let tmp = temp_name(parent, dst);
+        let out = self.copy_tree(src, &tmp, true);
         if !out.complete {
-            // the source stays untouched; whatever was copied so far is kept as evidence
-            return Placed { complete: false, at };
+            // the source stays untouched; the partial copy is ours alone and goes away
+            if out.created_root
+                && let Err(e) = remove_tree(&tmp)
+            {
+                self.err(&tmp, format!("The incomplete copy could not be removed: {}", io_msg(&e)));
+            }
+            return Placed::failed();
         }
+        if let Err(e) = rename_noreplace(&tmp, dst) {
+            let _ = remove_tree(&tmp);
+            if e.kind() == ErrorKind::AlreadyExists && !self.canceled() {
+                // appeared while copying: go through conflict resolution again
+                return self.transfer(src, dst, mv);
+            }
+            self.io_err(src, &e);
+            return Placed::failed();
+        }
+        self.progressed = true;
+        let at = Some(dst.to_path_buf());
         if !self.finish_move(src, &out.man, dst) {
             // the data is now split between both places: no automatic undo for this item
             return Placed { complete: false, at };
@@ -1194,7 +1250,7 @@ impl<'a> Runner<'a> {
             self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
-            self.undo_created.push(dst.to_path_buf());
+            self.note_created(dst);
         }
         Placed { complete: true, at: Some(dst.to_path_buf()) }
     }
@@ -1569,7 +1625,7 @@ impl<'a> Runner<'a> {
                     Ok(()) => {
                         self.progressed = true;
                         self.created.push(dst.clone());
-                        self.undo_created.push(dst);
+                        self.note_created(&dst);
                         done = true;
                         break;
                     }
@@ -1613,6 +1669,8 @@ impl<'a> Runner<'a> {
                         self.progressed = true;
                         done.push((p.clone(), recorded));
                     }
+                    // (kept as is: the UI recognizes it and offers permanent deletion)
+                    Err(m) if m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE) => self.err(p, m),
                     Err(m) => self.err(p, format!("Could not move to Trash: {m}")),
                 }
             }
@@ -1737,9 +1795,23 @@ impl<'a> Runner<'a> {
     // ----- rename ------------------------------------------------------------------------
 
     fn rename_all(&mut self, items: &[(PathBuf, String)]) {
+        let errs = validate_renames(items);
+        let targets: Vec<(PathBuf, Result<PathBuf, String>)> = items
+            .iter()
+            .zip(errs)
+            .map(|((src, name), e)| (src.clone(), match e {
+                Some(msg) => Err(msg),
+                None => Ok(src.with_file_name(name)),
+            }))
+            .collect();
+        self.rename_to(&targets);
+    }
+
+    /// Rename each item to its target path in the same folder (or report its validation
+    /// error). Occupied targets go through temporary names, so swaps and cycles work.
+    fn rename_to(&mut self, items: &[(PathBuf, Result<PathBuf, String>)]) {
         self.st.total_items += items.len() as u64;
         self.set_state(JobState::Running);
-        let errs = validate_renames(items);
         struct Plan {
             src: PathBuf,
             cur: PathBuf,
@@ -1748,14 +1820,16 @@ impl<'a> Runner<'a> {
             failed: bool,
         }
         let mut plan: Vec<Plan> = Vec::new();
-        for ((src, name), e) in items.iter().zip(errs) {
+        for (src, target) in items {
             self.touch(src.parent());
-            if let Some(msg) = e {
-                self.err(src, msg);
-                self.item_done();
-                continue;
-            }
-            let dst = src.with_file_name(name);
+            let dst = match target {
+                Ok(dst) => dst.clone(),
+                Err(msg) => {
+                    self.err(src, msg.clone());
+                    self.item_done();
+                    continue;
+                }
+            };
             if dst == *src {
                 self.item_done();
                 continue;
@@ -1827,7 +1901,7 @@ impl<'a> Runner<'a> {
     fn note_produced(&mut self, p: PathBuf) {
         self.progressed = true;
         self.created.push(p.clone());
-        self.undo_created.push(p);
+        self.note_created(&p);
     }
 
     fn extract_all(&mut self, archives: &[PathBuf], dest_dir: &Path) -> Option<String> {
@@ -1911,7 +1985,7 @@ impl<'a> Runner<'a> {
             Ok(()) => {
                 self.progressed = true;
                 self.created.push(path.to_path_buf());
-                self.undo_created.push(path.to_path_buf());
+                self.note_created(path);
                 self.item_done();
                 None
             }
@@ -1955,9 +2029,26 @@ fn trash_msg(e: &trash::Error) -> String {
     if s.len() > 200 { format!("{}…", &s[..s.char_indices().nth(200).map(|(i, _)| i).unwrap_or(s.len())]) } else { s }
 }
 
+/// Remove a file, symlink or folder tree. A folder that is, or contains, another mounted file
+/// system is refused: deleting through it would erase that file system's contents.
 fn remove_tree(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
-    if m.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) }
+    if !m.is_dir() {
+        return fs::remove_file(p);
+    }
+    refuse_other_fs(p)?;
+    fs::remove_dir_all(p)
+}
+
+/// Error if the folder `p` is or contains a mount point (see `ops_ident::other_fs_inside`).
+pub(crate) fn refuse_other_fs(p: &Path) -> io::Result<()> {
+    match ident::other_fs_inside(p)? {
+        None => Ok(()),
+        Some(m) => Err(io::Error::other(format!(
+            "“{}” is another mounted file system (or subvolume); nothing was deleted. Unmount it first",
+            m.display()
+        ))),
+    }
 }
 
 fn cstr(p: &Path) -> io::Result<CString> {
@@ -1965,7 +2056,7 @@ fn cstr(p: &Path) -> io::Result<CString> {
 }
 
 /// Rename that never replaces an existing destination: `renameat2(RENAME_NOREPLACE)`, or on
-/// file systems without that flag the link+unlink fallback (see below).
+/// file systems without that flag (NFS, sshfs and other FUSE file systems) the fallback below.
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let cf = cstr(from)?;
     let ct = cstr(to)?;
@@ -1985,14 +2076,27 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories cannot be hard-linked, so this fails with a clear error.
+/// - directories cannot be hard-linked; the new name is reserved with an exclusive `mkdir`
+///   instead, and `rename` then replaces only that empty folder (it fails if anything else
+///   took its place or was put inside it; the reservation is then removed again).
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
-        return Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "This file system cannot move folders without risking replacing another item",
-        ));
+        // EINVAL also means "folder moved into itself": say so instead of a generic error
+        let to_parent = to.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if ident::dir_is_ancestor_of((m.dev(), m.ino()), to_parent).unwrap_or(false) {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "Cannot move a folder into itself"));
+        }
+        fs::create_dir(to)?;
+        let reserved = fs::symlink_metadata(to)?;
+        if let Err(e) = fs::rename(from, to) {
+            // drop the reservation only while it is still our (empty) folder
+            if fs::symlink_metadata(to).is_ok_and(|n| n.dev() == reserved.dev() && n.ino() == reserved.ino()) {
+                let _ = fs::remove_dir(to);
+            }
+            return Err(e);
+        }
+        return Ok(());
     }
     let cf = cstr(from)?;
     let ct = cstr(to)?;
@@ -2276,6 +2380,14 @@ mod tests {
         }
     }
 
+    /// The paths of a `Created` undo record.
+    fn created_of(u: &Option<UndoRecord>) -> Option<Vec<PathBuf>> {
+        match u {
+            Some(UndoRecord::Created(v)) => Some(v.iter().map(|(p, _)| p.clone()).collect()),
+            _ => None,
+        }
+    }
+
     fn run(s: &mut OpService, req: OpRequest) -> Done {
         let id = s.submit(req);
         wait_with(s, id, &[])
@@ -2304,7 +2416,7 @@ mod tests {
         assert_eq!(d.status.total_bytes, 5 + (3 << 20));
         assert_eq!(d.created, vec![t.p("dest/src")]);
         assert!(d.touched.contains(&t.p("dest")) && d.touched.contains(&t.0));
-        assert_eq!(d.undo, Some(UndoRecord::Created(vec![t.p("dest/src")])));
+        assert_eq!(created_of(&d.undo), Some(vec![t.p("dest/src")]));
         assert!(t.p("src/a.txt").exists());
     }
 
@@ -2414,6 +2526,7 @@ mod tests {
         // brings the old versions back
         let Some(UndoRecord::Replaced { moves, created, replaced }) = d.undo.clone() else { panic!("{:?}", d.undo) };
         assert!(moves.is_empty());
+        let created: Vec<PathBuf> = created.into_iter().map(|(p, _)| p).collect();
         assert_eq!(created, vec![t.p("dst/f.txt"), t.p("dst/g.txt")]);
         assert_eq!(replaced.iter().map(|r| r.original.clone()).collect::<Vec<_>>(), created);
         // no temp files left behind
@@ -2569,7 +2682,7 @@ mod tests {
         let d = run(&mut s, OpRequest::CreateDir { path: t.p("New Folder") });
         assert_eq!(d.state, JobState::Completed);
         assert!(t.p("New Folder").is_dir());
-        assert_eq!(d.undo, Some(UndoRecord::Created(vec![t.p("New Folder")])));
+        assert_eq!(created_of(&d.undo), Some(vec![t.p("New Folder")]));
         let d = run(&mut s, OpRequest::CreateDir { path: t.p("New Folder") });
         assert!(matches!(d.state, JobState::Failed(ref m) if m.contains("already exists")));
         let d = run(&mut s, OpRequest::CreateFile { path: t.p("note.txt") });
@@ -2658,8 +2771,13 @@ mod tests {
             return; // running as root
         }
         let d = run(&mut s, OpRequest::Move { sources: vec![t.p("bad")], dest_dir: other.clone() });
-        assert_eq!(d.state, JobState::Partial);
+        // nothing changed anywhere: the incomplete copy was removed again
+        assert!(matches!(d.state, JobState::Failed(ref m) if m.contains("Permission denied")), "{:?}", d.state);
         assert!(t.p("bad/secret.txt").exists() && t.p("bad/ok.txt").exists());
+        // the incomplete copy is not left behind (under any name)
+        let left: Vec<_> = fs::read_dir(&other).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(d.created.is_empty() && d.undo.is_none());
         fs::set_permissions(t.p("bad/secret.txt"), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
@@ -2932,10 +3050,23 @@ mod tests {
         rename_noreplace_fallback(&t.p("ln"), &t.p("ln2")).unwrap();
         assert_eq!(fs::read_link(t.p("ln2")).unwrap(), PathBuf::from("nowhere"));
         assert!(!exists_nofollow(&t.p("ln")));
-        fs::create_dir(t.p("d")).unwrap();
-        let e = rename_noreplace_fallback(&t.p("d"), &t.p("e")).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
-        assert!(t.p("d").is_dir() && !t.p("e").exists());
+        // folders: reserved with mkdir, then renamed onto the empty reservation
+        write(&t.p("d/inner"), "i");
+        rename_noreplace_fallback(&t.p("d"), &t.p("e")).unwrap();
+        assert!(!t.p("d").exists());
+        assert_eq!(read(&t.p("e/inner")), "i");
+        // a taken name (even an empty folder) is never replaced
+        fs::create_dir(t.p("empty")).unwrap();
+        let e = rename_noreplace_fallback(&t.p("e"), &t.p("empty")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert!(t.p("e/inner").exists() && t.p("empty").is_dir());
+        // into itself: a clear message, nothing left behind
+        let e = rename_noreplace_fallback(&t.p("e"), &t.p("e/sub")).unwrap_err();
+        assert!(e.to_string().contains("into itself"), "{e}");
+        assert!(!t.p("e/sub").exists());
+        // the destination folder is missing: the error is reported, the source stays
+        assert!(rename_noreplace_fallback(&t.p("e"), &t.p("missing/e")).is_err());
+        assert!(t.p("e/inner").exists());
     }
 
     // ----- 12. extended attributes -----------------------------------------------------------------
@@ -3077,6 +3208,66 @@ mod tests {
         assert!(t.p("ro/d").is_dir());
     }
 
+    // ----- 17. undo only removes what is still exactly what the operation created --------------------
+
+    #[test]
+    fn undo_of_create_skips_items_changed_since() {
+        let t = TempDir::new("undochg");
+        write(&t.p("src/a.txt"), "a");
+        write(&t.p("src/b.txt"), "b");
+        write(&t.p("src/c.txt"), "c");
+        fs::create_dir(t.p("dst")).unwrap();
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Copy { sources: vec![t.p("src/a.txt"), t.p("src/b.txt"), t.p("src/c.txt")], dest_dir: t.p("dst") });
+        assert_eq!(d.state, JobState::Completed);
+        // after the copy: one copy is edited in place, one is replaced by another file
+        write(&t.p("dst/a.txt"), "edited by the user");
+        fs::remove_file(t.p("dst/b.txt")).unwrap();
+        write(&t.p("dst/b.txt"), "a different file");
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Partial);
+        assert_eq!(read(&t.p("dst/a.txt")), "edited by the user");
+        assert_eq!(read(&t.p("dst/b.txt")), "a different file");
+        assert!(!t.p("dst/c.txt").exists()); // untouched copy: undone
+        assert_eq!(d.status.errors.len(), 2, "{:?}", d.status.errors);
+        assert!(d.status.errors.iter().all(|(_, m)| m == CHANGED_UNDO_MSG));
+    }
+
+    // ----- 18. rename undo keeps names byte for byte ---------------------------------------------------
+
+    #[test]
+    fn rename_undo_restores_non_utf8_name() {
+        let t = TempDir::new("ren8");
+        let odd = t.0.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        fs::write(&odd, "x").unwrap();
+        let mut s = svc();
+        let d = run(&mut s, OpRequest::Rename { items: vec![(odd.clone(), "plain.txt".into())] });
+        assert_eq!(d.state, JobState::Completed);
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&odd), "x");
+        assert!(!t.p("plain.txt").exists());
+    }
+
+    // ----- 19. recursive deletion never crosses into another file system ----------------------------
+
+    #[test]
+    fn delete_refuses_mount_points() {
+        let t = TempDir::new("mnt");
+        write(&t.p("d/sub/f"), "f");
+        assert_eq!(ident::other_fs_inside(&t.p("d")).unwrap(), None);
+        // /dev/shm is normally its own mount below /dev: it is reported (and not walked)
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata("/dev").unwrap().dev() {
+            assert_eq!(ident::other_fs_inside(shm).unwrap(), Some(shm.to_path_buf()));
+            let e = refuse_other_fs(shm).unwrap_err();
+            assert!(e.to_string().contains("mounted file system"), "{e}");
+        }
+        assert!(remove_tree(&t.p("d")).is_ok() && !t.p("d").exists());
+    }
+
     // ----- 16. archives ----------------------------------------------------------------------------
 
     /// A format some installed tool can create (zip preferred), or `None` to skip.
@@ -3101,7 +3292,7 @@ mod tests {
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!(d.created, vec![dest.clone()]);
         assert_eq!(d.touched, vec![t.p("out")]);
-        assert_eq!(d.undo, Some(UndoRecord::Created(vec![dest.clone()])));
+        assert_eq!(created_of(&d.undo), Some(vec![dest.clone()]));
         assert!(d.status.title.starts_with("Compressing 2 items to “Pack"), "{}", d.status.title);
         // a taken name is made unique, never replaced
         let d2 = run(&mut s, OpRequest::Compress { sources: vec![t.p("src/b.txt")], dest: dest.clone(), format });
@@ -3115,7 +3306,7 @@ mod tests {
         assert_eq!(d.created, vec![t.p("out/Pack")]);
         assert_eq!(read(&t.p("out/Pack/a/f.txt")), "hello");
         assert_eq!(read(&t.p("out/Pack/b.txt")), "bee");
-        assert_eq!(d.undo, Some(UndoRecord::Created(vec![t.p("out/Pack")])));
+        assert_eq!(created_of(&d.undo), Some(vec![t.p("out/Pack")]));
         assert!(d.status.title.starts_with("Extracting “Pack"), "{}", d.status.title);
 
         // undo removes exactly what was produced
