@@ -1354,7 +1354,13 @@ impl<'a> Runner<'a> {
             source_is_dir: smeta.is_dir(),
             dest_is_dir: dmeta.is_dir(),
         };
-        match self.ask(c) {
+        let choice = self.ask(c);
+        // the decision may have taken long: the source must still be what the user acted on
+        if !matches!(choice, ConflictChoice::Cancel | ConflictChoice::Skip) && !self.verify(src, mv)
+        {
+            return Placed::failed();
+        }
+        match choice {
             ConflictChoice::Cancel => Placed::failed(),
             ConflictChoice::Skip => {
                 self.skip(src);
@@ -2743,13 +2749,26 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
                 "Cannot move a folder into itself",
             ));
         }
+        // (rename(2) can only replace an empty folder. What remains is a race in which another
+        // process swaps our reservation for its own *empty* folder right before the rename:
+        // that folder is then replaced, which loses no file data.)
         fs::create_dir(to)?;
         let reserved = fs::symlink_metadata(to)?;
-        if let Err(e) = fs::rename(from, to) {
-            // drop the reservation only while it is still our (empty) folder
-            if fs::symlink_metadata(to)
+        let still_ours = || {
+            fs::symlink_metadata(to)
                 .is_ok_and(|n| n.dev() == reserved.dev() && n.ino() == reserved.ino())
-            {
+        };
+        let r = if still_ours() {
+            fs::rename(from, to)
+        } else {
+            Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "Another item took this name meanwhile",
+            ))
+        };
+        if let Err(e) = r {
+            // drop the reservation only while it is still our (empty) folder
+            if still_ours() {
                 let _ = fs::remove_dir(to);
             }
             return Err(e);
@@ -4471,6 +4490,30 @@ mod tests {
         assert!(!t.p("dst/c.txt").exists()); // untouched copy: undone
         assert_eq!(d.status.errors.len(), 2, "{:?}", d.status.errors);
         assert!(d.status.errors.iter().all(|(_, m)| m == CHANGED_UNDO_MSG));
+    }
+
+    #[test]
+    fn source_replaced_while_conflict_is_open_is_not_moved() {
+        let t = TempDir::new("conflictident");
+        write(&t.p("src/f"), "selected");
+        write(&t.p("dst/f"), "existing");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/f")],
+            dest_dir: t.p("dst"),
+        });
+        wait_state(&s, id, |st| matches!(st, JobState::AwaitingDecision(_)));
+        fs::remove_file(t.p("src/f")).unwrap();
+        write(&t.p("src/f"), "someone else's file");
+        let d = wait_with(&mut s, id, &[(ConflictChoice::KeepBoth, false)]);
+        assert!(
+            matches!(d.state, JobState::Failed(ref m) if m.contains("changed since")),
+            "{:?}",
+            d.state
+        );
+        assert_eq!(read(&t.p("src/f")), "someone else's file");
+        assert_eq!(read(&t.p("dst/f")), "existing");
+        assert!(!t.p("dst/f (2)").exists());
     }
 
     // ----- 18. rename undo keeps names byte for byte ---------------------------------------------------
