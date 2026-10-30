@@ -41,7 +41,7 @@ a release requirement.
   toggles.
 - **Starred** files and folders: right-click → Add to Starred; open the Starred
   collection below Recent in the sidebar. Stars persist between launches and follow
-  renames/moves performed in Cockpit. External renames are path-based and require restarting.
+  renames/moves performed in Cockpit. External renames are path-based and require starring the item again.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
