@@ -1484,6 +1484,30 @@ impl CockpitApp {
             });
             return;
         }
+        if launch::runs_directly(p) {
+            let stamp = launch::ProgramStamp::of(p);
+            if !stamp
+                .as_ref()
+                .is_some_and(|s| self.user.approved_programs.contains(s))
+            {
+                let Some(stamp) = stamp else {
+                    return self.toast_err(format!(
+                        "Could not open {}: run it from a terminal instead",
+                        p.display()
+                    ));
+                };
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                self.actions.push(Action::Confirm {
+                    title: "Run Program".into(),
+                    message: format!(
+                        "\u{201c}{name}\u{201d} is a program. It will run with access to everything your account can reach.\n\n\
+                         Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
+                    ),
+                    then: Box::new(Action::RunProgram(stamp)),
+                });
+                return;
+            }
+        }
         if let Err(e) = launch::open_default(p) {
             self.toast_err(format!("Could not open {}: {e}", p.display()));
         }
@@ -1774,11 +1798,14 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::RunAppImage(p, id) => {
-                if let Err(e) = launch::run_appimage(&p, id) {
-                    self.toast_err(format!("Could not run {}: {e}", p.display()));
+            Action::RunAppImage(p, id) => match launch::run_appimage(&p, id) {
+                Ok(Some(stamp)) => {
+                    self.user.approved_programs.approve(stamp);
+                    self.user_dirty = true;
                 }
-            }
+                Ok(None) => {}
+                Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
+            },
             Action::AskDrop {
                 placement,
                 sources,
@@ -1835,6 +1862,19 @@ impl CockpitApp {
                 self.user.layouts.insert(name.clone(), self.ws.layout());
                 self.user_dirty = true;
                 self.toast(format!("Saved layout \"{name}\""));
+            }
+            Action::RunProgram(stamp) => {
+                let path = PathBuf::from(&stamp.path);
+                if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
+                    self.toast_err(format!(
+                        "{} changed after you were asked; open it again to confirm",
+                        path.display()
+                    ));
+                } else {
+                    self.user.approved_programs.approve(stamp);
+                    self.user_dirty = true;
+                    self.open_file(&path);
+                }
             }
             Action::Confirm {
                 title,
