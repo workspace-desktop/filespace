@@ -601,8 +601,8 @@ pub fn rasterize(path: &Path, px: u32, mask: bool, palette: Option<Palette>) -> 
 }
 
 fn render_svg(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(data, &super::assets::svg_options()).map_err(|e| e.to_string())?;
+    use resvg::tiny_skia;
+    let tree = super::assets::parse_svg(data, &super::assets::svg_options())?;
     let size = tree.size();
     let (w, h) = (size.width(), size.height());
     if w <= 0.0 || h <= 0.0 {
