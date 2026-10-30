@@ -280,6 +280,8 @@ impl CockpitApp {
                 self.refresh_tab(id);
             }
         }
+        // actions index listings through `visible`; bring it up to date with new listings first
+        self.recompute_visible();
         for _ in 0..8 {
             if self.actions.is_empty() {
                 break;
