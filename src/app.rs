@@ -1038,11 +1038,11 @@ impl CockpitApp {
             }
             OpenInSystemFileManager => {
                 let dir = self.current_dir();
-                let r = std::process::Command::new("gio")
-                    .args(["open"])
-                    .arg(&dir)
-                    .spawn()
-                    .or_else(|_| std::process::Command::new("xdg-open").arg(&dir).spawn());
+                let mut gio = std::process::Command::new("gio");
+                gio.arg("open").arg(&dir);
+                let mut xdg = std::process::Command::new("xdg-open");
+                xdg.arg(&dir);
+                let r = launch::spawn_command(gio).or_else(|_| launch::spawn_command(xdg));
                 if let Err(e) = r {
                     self.toast_err(format!("Could not launch file manager: {e}"));
                 }

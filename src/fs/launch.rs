@@ -263,7 +263,9 @@ fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<String>, S
 /// Start a new Cockpit process showing `dir`.
 pub fn new_window(dir: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg(dir).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut cmd = Command::new(exe);
+    cmd.arg(dir);
+    spawn_command(cmd)
 }
 
 /// Is the file executable (and not a directory)?
@@ -285,7 +287,8 @@ pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String>
     spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
 }
 
-fn spawn_command(mut cmd: Command) -> Result<(), String> {
+/// Spawn `cmd` detached (own process group, null stdio) and reap it on a tiny thread.
+pub fn spawn_command(mut cmd: Command) -> Result<(), String> {
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let _ = std::thread::Builder::new().name("reaper".into()).stack_size(64 * 1024).spawn(move || {
