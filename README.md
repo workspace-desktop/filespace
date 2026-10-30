@@ -82,6 +82,9 @@ a release requirement.
   refresh every five seconds while displayed, and never fetch. Jujutsu uses the last
   snapshot without snapshotting live edits; it takes precedence in colocated repositories
   when enabled. Missing tools, timeouts and oversized output are reported as unavailable.
+  Repository-level hooks, fsmonitor, filters and extensions are disabled for these
+  checks, and repositories whose own config or branch references would still run
+  commands or contact a remote are reported as unavailable instead.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
   recents.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
@@ -171,7 +174,8 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
   that changed during the copy is kept.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
-  devices) are never opened.
+  devices) are never opened. Opt-in source control runs only the tools you installed and
+  configured, never commands named by a repository's own config.
 
 ## Inspector previews
 
