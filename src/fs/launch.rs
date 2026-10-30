@@ -105,11 +105,6 @@ fn is_appimage(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage")) && !path.is_dir()
 }
 
-/// Would [`open_default`] run this file as a program (an executable AppImage)?
-pub fn runs_directly(path: &Path) -> bool {
-    is_appimage(path) && is_executable(path)
-}
-
 /// Identity of a program file the user agreed to run: its absolute path plus device, inode and
 /// change time, so a moved, replaced or modified file (even with its mtime reset) asks again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -152,9 +147,10 @@ impl ApprovedPrograms {
     }
 }
 
-/// Run AppImages directly; open other files with the default application. Never waits for the child.
-/// Callers confirm with the user first when [`runs_directly`] is true.
-pub fn open_default(path: &Path) -> Result<(), String> {
+/// Run AppImages directly, but only once `approved` holds them; open other files with the default
+/// application. Never waits for the child. Returns the stamp to ask the user about, without
+/// running anything, when an AppImage has not been approved.
+pub fn open_default(path: &Path, approved: &ApprovedPrograms) -> Result<Option<ProgramStamp>, String> {
     if is_appimage(path) {
         if !is_executable(path) {
             return Err("AppImage is not executable. Enable Execute in Properties → Permissions first.".into());
@@ -162,14 +158,20 @@ pub fn open_default(path: &Path) -> Result<(), String> {
         // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
         // An absolute program path is essential when also setting its working directory.
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        // Checked right before spawning, after the execute bit: a file made executable, replaced or
+        // modified since the user was asked has a different stamp and is not run.
+        let stamp = ProgramStamp::of(&path).ok_or("Programs whose path is not valid UTF-8 can't be run from Cockpit")?;
+        if !approved.contains(&stamp) {
+            return Ok(Some(stamp));
+        }
         let mut cmd = Command::new(&path);
         if let Some(parent) = path.parent() { cmd.current_dir(parent); }
-        return spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()));
+        return spawn_command(cmd).map(|()| None).map_err(|e| format!("{}: {e}", path.display()));
     }
     let p = path.to_string_lossy().into_owned();
     match spawn_detached(&["xdg-open".to_string(), p.clone()], None) {
-        Ok(()) => Ok(()),
-        Err(e1) => spawn_detached(&["gio".to_string(), "open".to_string(), p], None).map_err(|e2| format!("{e1}; {e2}")),
+        Ok(()) => Ok(None),
+        Err(e1) => spawn_detached(&["gio".to_string(), "open".to_string(), p], None).map(|()| None).map_err(|e2| format!("{e1}; {e2}")),
     }
 }
 
@@ -1456,10 +1458,15 @@ mod tests {
         let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
         std::fs::write(&app, "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n").unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(open_default(&app).unwrap_err().contains("not executable"));
-        assert!(!dir.join("launched").exists());
+        let mut approved = ApprovedPrograms::default();
+        assert!(open_default(&app, &approved).unwrap_err().contains("not executable"));
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        open_default(&app).unwrap();
+        // Not approved yet: nothing runs, the caller gets the stamp to ask about.
+        let stamp = open_default(&app, &approved).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("launched").exists());
+        approved.approve(stamp);
+        assert_eq!(open_default(&app, &approved).unwrap(), None);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -1474,11 +1481,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join("tool.AppImage");
         std::fs::write(&app, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(!runs_directly(&app), "not executable: opened with the default app instead");
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(runs_directly(&app));
-        assert!(!runs_directly(&dir.join("notes.txt")));
 
         let mut approved = ApprovedPrograms::default();
         let stamp = ProgramStamp::of(&app).unwrap();

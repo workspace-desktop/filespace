@@ -1121,12 +1121,9 @@ impl CockpitApp {
     }
 
     fn open_file(&mut self, p: &Path) {
-        if launch::runs_directly(p) {
-            let stamp = launch::ProgramStamp::of(p);
-            if !stamp.as_ref().is_some_and(|s| self.user.approved_programs.contains(s)) {
-                let Some(stamp) = stamp else {
-                    return self.toast_err(format!("Could not open {}: run it from a terminal instead", p.display()));
-                };
+        match launch::open_default(p, &self.user.approved_programs) {
+            Ok(None) => {}
+            Ok(Some(stamp)) => {
                 let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
                 self.actions.push(Action::Confirm {
                     title: "Run Program".into(),
@@ -1136,11 +1133,8 @@ impl CockpitApp {
                     ),
                     then: Box::new(Action::RunProgram(stamp)),
                 });
-                return;
             }
-        }
-        if let Err(e) = launch::open_default(p) {
-            self.toast_err(format!("Could not open {}: {e}", p.display()));
+            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
         }
     }
 

@@ -73,6 +73,10 @@ impl Cockpit {
             });
         }
     }
+    /// Running a program needs a click: Enter (or a held Enter's key repeat) must not confirm it.
+    pub(super) fn enter_submits(&self) -> bool {
+        !matches!(&self.modal, Some(Modal::Dialog(Dialog::Confirm { then: Action::RunProgram(_), .. })))
+    }
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let Some(modal) = self.modal.take() else {
