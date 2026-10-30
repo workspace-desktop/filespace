@@ -597,7 +597,10 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 Done::Listed { dir, mtime, epoch, listing }
             }
             Task::Asset(key) if stale => Done::Dropped { key, epoch },
-            Task::Asset(key) => match load(&q, &key) {
+            // A panicking third-party decoder fails this file instead of killing the worker.
+            Task::Asset(key) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(&q, &key)))
+                .unwrap_or_else(|_| Loaded::Failed("Decoder crashed".into()))
+            {
                 Loaded::Image(image, dims) => Done::Decoded { key, epoch, image, dims },
                 Loaded::Failed(msg) => Done::Failed { key, epoch, msg },
                 Loaded::NeedsExternal => {
@@ -621,7 +624,9 @@ fn external_worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         let msg = if q.is_stale(&last_req) {
             Done::Dropped { key, epoch }
         } else {
-            match load_external(&q, &key) {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_external(&q, &key)))
+                .unwrap_or_else(|_| Err("Decoder crashed".into()))
+            {
                 Ok((image, dims)) => Done::Decoded { key, epoch, image, dims },
                 Err(msg) => Done::Failed { key, epoch, msg },
             }
