@@ -1,8 +1,5 @@
 //! Opt-in, read-only local source-control inspection. Never fetches or changes revisions.
-use std::os::unix::{
-    ffi::{OsStrExt, OsStringExt},
-    process::CommandExt,
-};
+use std::os::unix::{ffi::OsStrExt, process::CommandExt};
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -174,26 +171,25 @@ fn git_skips_lazy_fetch() -> bool {
 
 /// Options that keep `git status` from running commands named in repository config:
 /// `core.fsmonitor`, clean/process filters, and lazy fetches in partial clones.
-/// System and global config belong to the user and stay in effect.
+/// Filters configured globally are disabled too: Git LFS, for one, runs commands named
+/// in repository config (`lfs.extension.*`).
 fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
-    let config = run(
-        System::Git,
-        root,
-        &["config", "--list", "--show-scope", "-z"],
-    )?;
+    let config = run(System::Git, root, &["config", "--list", "-z"])?;
     let mut filters = std::collections::BTreeSet::new();
     let mut promisor = false;
-    let mut fields = config.split('\0');
-    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+    for entry in config.split('\0') {
         let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
         promisor |= key == "extensions.partialclone"
-            || (key.starts_with("remote.") && key.ends_with(".promisor"));
-        if !matches!(scope, "system" | "global")
-            && let Some(name) = key.strip_prefix("filter.").and_then(|k| {
-                k.strip_suffix(".clean")
-                    .or_else(|| k.strip_suffix(".process"))
-            })
-        {
+            || (key.starts_with("remote.")
+                && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")));
+        if let Some(name) = key.strip_prefix("filter.").and_then(|k| {
+            k.strip_suffix(".clean")
+                .or_else(|| k.strip_suffix(".process"))
+        }) {
+            // Output is decoded lossily, so such a name can't be addressed.
+            if name.contains(char::REPLACEMENT_CHARACTER) {
+                return Err("Not checked: a Git filter name is not valid UTF-8".into());
+            }
             filters.insert(name);
         }
     }
@@ -214,62 +210,142 @@ fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// Reads a small regular file without blocking on a FIFO or opening a device.
+/// `Ok(None)` if it doesn't exist.
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let unsupported = || {
+        format!(
+            "Not checked: {} is not a small regular file",
+            path.display()
+        )
+    };
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(meta) if meta.is_file() && meta.len() <= 65536 => {}
+        _ => return Err(unsupported()),
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| unsupported())?;
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(unsupported());
+    }
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unsupported())?;
+    if bytes.len() > 65536 {
+        return Err(unsupported());
+    }
+    Ok(Some(bytes))
+}
+
 /// jj loads, and migrates into the user's config, a legacy repo or workspace config
 /// file found inside `.jj`. Files jj migrated itself are symlinks into that directory.
-fn jj_repository_config(root: &Path) -> Option<PathBuf> {
+fn jj_check_config(root: &Path) -> Result<(), String> {
     let dot_jj = root.join(".jj");
     // A secondary workspace names its repository in `.jj/repo`, read verbatim by jj.
-    let repo = match std::fs::read(dot_jj.join("repo")) {
-        Ok(target) => dot_jj.join(std::ffi::OsStr::from_bytes(&target)),
-        Err(_) => dot_jj.join("repo"),
+    let repo = match dot_jj.join("repo") {
+        dir if dir.is_dir() => dir,
+        file => match read_regular(&file)? {
+            Some(target) => dot_jj.join(std::ffi::OsStr::from_bytes(&target)),
+            None => file,
+        },
     };
     let trusted = dirs::config_dir().and_then(|dir| dir.join("jj").canonicalize().ok());
-    [
+    for file in [
         repo.join("config.toml"),
         dot_jj.join("workspace-config.toml"),
-    ]
-    .into_iter()
-    .find(|file| {
-        file.symlink_metadata().is_ok()
+    ] {
+        if file.symlink_metadata().is_ok()
             && !file
                 .canonicalize()
                 .ok()
                 .zip(trusted.as_ref())
                 .is_some_and(|(target, dir)| target.starts_with(dir))
-    })
+        {
+            return Err(format!(
+                "Not checked: jj would load config stored in the repository ({})",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
-/// Breezy opens the branch a checkout refers to, and the master of a bound branch,
-/// even for `status`; remote ones mean ssh or network access to a host named by the
-/// repository. Returns the first non-local location reachable from `root`.
-fn breezy_remote_branch(root: &Path) -> Option<String> {
-    fn local(location: &str) -> Option<PathBuf> {
-        let path = location.strip_prefix("file://").unwrap_or(location);
-        if !path.starts_with('/') {
-            return None;
-        }
-        // Drop segment parameters such as `,branch=name`; colocated branches are all checked.
-        let path = match path.rsplit_once('/') {
-            Some((dir, last)) => &path[..dir.len() + 1 + last.find(',').unwrap_or(last.len())],
-            None => path,
-        };
-        let (mut bytes, mut rest) = (Vec::new(), path.as_bytes());
-        while let Some((&b, tail)) = rest.split_first() {
-            let hex = tail
-                .get(..2)
-                .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
-            match (b, hex) {
-                (b'%', Some(byte)) => {
+/// Breezy opens the branch a checkout refers to, a bound branch's master and a stacked
+/// branch's fallback even for `status`, and those may be remote (ssh, http, bzr://).
+/// Only plainly local chains are checked: `file:///` URLs as Breezy writes them, in
+/// branch.conf files without quoting, comments after values, sections or expansion.
+fn breezy_check_locations(root: &Path) -> Result<(), String> {
+    fn refuse(what: impl std::fmt::Display) -> Result<(), String> {
+        Err(format!("Not checked: Breezy {what}"))
+    }
+    /// The local path for a URL Breezy would resolve to the same directory.
+    fn local(url: &str) -> Option<PathBuf> {
+        let path = url.strip_prefix("file:///")?;
+        let mut out = std::ffi::OsString::from("/");
+        for (i, segment) in path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .enumerate()
+        {
+            let (mut bytes, mut rest) = (Vec::new(), segment.as_bytes());
+            while let Some((&b, tail)) = rest.split_first() {
+                if b == b'%' {
+                    let hex = tail
+                        .get(..2)
+                        .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+                    let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
+                    if byte == 0 || byte == b'/' {
+                        return None;
+                    }
                     bytes.push(byte);
                     rest = &tail[2..];
-                }
-                _ => {
+                } else if b.is_ascii_alphanumeric() || b"-._~+@".contains(&b) {
                     bytes.push(b);
                     rest = tail;
+                } else {
+                    return None;
                 }
             }
+            if matches!(bytes.as_slice(), b"" | b"." | b"..") {
+                return None;
+            }
+            if i > 0 {
+                out.push("/");
+            }
+            out.push(std::ffi::OsStr::from_bytes(&bytes));
         }
-        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+        Some(out.into())
+    }
+    fn plain_conf(text: &str) -> Option<std::collections::HashMap<&str, &str>> {
+        let mut values = std::collections::HashMap::new();
+        for line in text.split('\n') {
+            let line = line.trim_matches([' ', '\t']);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (key, value) = line.split_once('=')?;
+            let (key, value) = (
+                key.trim_matches([' ', '\t']),
+                value.trim_matches([' ', '\t']),
+            );
+            let plain_key = key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+            let plain_value = !value.contains(|c: char| {
+                c.is_control() || "\"'#\\=[]{}\u{2028}\u{2029}\u{feff}".contains(c)
+            });
+            if key.is_empty() || !plain_key || !plain_value || values.insert(key, value).is_some() {
+                return None;
+            }
+        }
+        Some(values)
     }
     let mut pending = vec![root.to_owned()];
     let mut seen = std::collections::HashSet::new();
@@ -278,45 +354,51 @@ fn breezy_remote_branch(root: &Path) -> Option<String> {
             continue;
         }
         if seen.len() > 32 {
-            return Some("too many branch references".into());
+            return refuse("branch references nest too deeply");
         }
         let mut branches = vec![dir.join(".bzr/branch")];
         if let Ok(entries) = std::fs::read_dir(dir.join(".bzr/branches")) {
             branches.extend(entries.flatten().map(|e| e.path()));
         }
         for branch in branches {
-            let mut locations = Vec::new();
-            for file in ["location", "bound"] {
-                if let Ok(text) = std::fs::read_to_string(branch.join(file)) {
-                    locations.push(text.trim().to_owned());
-                }
+            if read_regular(&branch.join("bound"))?.is_some() {
+                return refuse("branch uses the legacy bound-branch format");
             }
-            let conf = std::fs::read_to_string(branch.join("branch.conf")).unwrap_or_default();
-            let value = |name: &str| {
-                conf.lines().find_map(|line| {
-                    let (key, value) = line.split_once('=')?;
-                    (key.trim() == name).then(|| value.trim().trim_matches('"').to_owned())
-                })
+            let mut locations = Vec::new();
+            if let Some(location) = read_regular(&branch.join("location"))? {
+                locations.push(String::from_utf8_lossy(&location).into_owned());
+            }
+            let conf = read_regular(&branch.join("branch.conf"))?.unwrap_or_default();
+            let Some(conf) = std::str::from_utf8(&conf).ok().and_then(plain_conf) else {
+                return refuse(format!(
+                    "{} has unsupported syntax",
+                    branch.join("branch.conf").display()
+                ));
             };
             // Unbinding keeps bound_location and sets bound = False.
-            let unbound = value("bound").is_some_and(|b| {
+            let unbound = conf.get("bound").is_some_and(|b| {
                 matches!(
                     b.to_ascii_lowercase().as_str(),
                     "false" | "0" | "no" | "n" | "off"
                 )
             });
             if !unbound {
-                locations.extend(value("bound_location"));
+                locations.extend(conf.get("bound_location").map(|l| l.to_string()));
             }
+            locations.extend(
+                conf.get("stacked_on_location")
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.to_string()),
+            );
             for location in locations {
                 match local(&location) {
                     Some(path) => pending.push(path),
-                    None => return Some(location),
+                    None => return refuse(format!("branch refers to {location}")),
                 }
             }
         }
     }
-    None
+    Ok(())
 }
 
 fn git_state(status: &str) -> String {
@@ -363,26 +445,14 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
         selection: String::new(),
     };
     let result = (|| -> Result<(), String> {
+        match system {
+            System::Jj => jj_check_config(&root)?,
+            System::Breezy => breezy_check_locations(&root)?,
+            System::Git | System::Hg => {}
+        }
         let safety = match system {
             System::Git => git_safety_args(&root)?,
-            System::Jj => match jj_repository_config(&root) {
-                Some(file) => {
-                    return Err(format!(
-                        "Not checked: jj would load config stored in the repository ({})",
-                        file.display()
-                    ));
-                }
-                None => Vec::new(),
-            },
-            System::Breezy => match breezy_remote_branch(&root) {
-                Some(location) => {
-                    return Err(format!(
-                        "Not checked: the branch refers to a non-local location ({location})"
-                    ));
-                }
-                None => Vec::new(),
-            },
-            System::Hg => Vec::new(),
+            _ => Vec::new(),
         };
         let git = |args: &[&str]| {
             let args: Vec<&str> = safety
@@ -889,21 +959,35 @@ mod tests {
         assert!(!hook_ran.exists() && !extension_ran.exists());
     }
     #[test]
+    fn git_filter_names_that_are_not_utf8_are_refused() {
+        let f = Fixture::new("git-non-utf8");
+        let root = &f.0;
+        command(root, "git", &["init", "-q", "-b", "fixture"]);
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join(".git/config"))
+            .unwrap();
+        std::io::Write::write_all(&mut config, b"[filter \"\xff\"]\n\tclean = false\n").unwrap();
+        let repo = inspect(root, [true, false, false, false]).unwrap();
+        assert_eq!(repo.state, "Status unavailable");
+        assert!(repo.details.contains("UTF-8"), "{}", repo.details);
+    }
+    #[test]
     fn jj_config_inside_the_repository_is_refused() {
         let f = Fixture::new("jj-config");
         let root = &f.0;
         std::fs::create_dir_all(root.join(".jj/repo")).unwrap();
-        assert_eq!(jj_repository_config(root), None);
+        assert!(jj_check_config(root).is_ok());
         let legacy = root.join(".jj/repo/config.toml");
         std::fs::write(&legacy, "").unwrap();
-        assert_eq!(jj_repository_config(root), Some(legacy.clone()));
+        assert!(jj_check_config(root).is_err());
         std::fs::remove_file(&legacy).unwrap();
         std::os::unix::fs::symlink("../../evil.toml", &legacy).unwrap();
-        assert_eq!(jj_repository_config(root), Some(legacy.clone()));
+        assert!(jj_check_config(root).is_err());
         std::fs::remove_file(&legacy).unwrap();
         let workspace = root.join(".jj/workspace-config.toml");
         std::fs::write(&workspace, "").unwrap();
-        assert_eq!(jj_repository_config(root), Some(workspace.clone()));
+        assert!(jj_check_config(root).is_err());
         std::fs::remove_file(&workspace).unwrap();
         // A secondary workspace's repository is found through `.jj/repo`.
         let other = root.join("main/.jj/repo");
@@ -912,10 +996,14 @@ mod tests {
         let ws = root.join("ws/.jj");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("repo"), "../../main/.jj/repo").unwrap();
-        assert!(jj_repository_config(&root.join("ws")).is_some());
         let repo = inspect(&root.join("ws"), [false, true, false, false]).unwrap();
         assert_eq!(repo.state, "Status unavailable");
         assert!(repo.details.contains("config.toml"), "{}", repo.details);
+        // A FIFO is refused instead of blocking the check.
+        std::fs::remove_file(ws.join("repo")).unwrap();
+        let fifo = std::ffi::CString::new(ws.join("repo").as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(jj_check_config(&root.join("ws")).is_err());
     }
     #[test]
     fn breezy_remote_branch_references_are_refused() {
@@ -923,39 +1011,47 @@ mod tests {
         let root = &f.0.join("co");
         let branch = root.join(".bzr/branch");
         std::fs::create_dir_all(&branch).unwrap();
-        assert_eq!(breezy_remote_branch(root), None);
-        std::fs::write(branch.join("location"), "bzr+ssh://attacker.invalid/x").unwrap();
-        assert_eq!(
-            breezy_remote_branch(root).as_deref(),
-            Some("bzr+ssh://attacker.invalid/x")
-        );
-        // A local reference is followed, including colocated branches and escapes.
+        let check = |location: &str| {
+            std::fs::write(branch.join("location"), location).unwrap();
+            breezy_check_locations(root)
+        };
+        assert!(breezy_check_locations(root).is_ok());
+        assert!(check("bzr+ssh://attacker.invalid/x").is_err());
+        // Local references are followed, including colocated branches and escapes.
         let target = f.0.join("my trunk");
         std::fs::create_dir_all(target.join(".bzr/branches/feature")).unwrap();
-        let url = format!(
-            "file://{}/,branch=feature",
-            f.0.join("my%20trunk").display()
-        );
-        std::fs::write(branch.join("location"), url).unwrap();
-        assert_eq!(breezy_remote_branch(root), None);
+        let url = format!("file://{}/", f.0.join("my%20trunk").display());
+        assert!(check(&url).is_ok());
         let conf = target.join(".bzr/branches/feature/branch.conf");
-        std::fs::write(
-            &conf,
-            "bound_location = http://attacker.invalid/\nbound = True\n",
-        )
-        .unwrap();
-        assert_eq!(
-            breezy_remote_branch(root).as_deref(),
-            Some("http://attacker.invalid/")
-        );
-        std::fs::write(
-            &conf,
-            "bound_location = http://attacker.invalid/\nbound = False\n",
-        )
-        .unwrap();
-        assert_eq!(breezy_remote_branch(root), None);
-        std::fs::write(branch.join("location"), "relative/path").unwrap();
-        assert!(breezy_remote_branch(root).is_some());
+        let remote = "http://attacker.invalid/";
+        for (text, ok) in [
+            (format!("bound_location = {remote}\nbound = True\n"), false),
+            (format!("bound_location = {remote}\nbound = False\n"), true),
+            (format!("stacked_on_location = {remote}\n"), false),
+            ("stacked_on_location =\nnickname = feature\n".into(), true),
+            // ConfigObj syntax this check doesn't model is refused.
+            (
+                format!("x = '''\nbound = False\n'''\nbound_location = {remote}\n"),
+                false,
+            ),
+            (format!("bound_location = {url} # comment\n"), false),
+            (format!("bound_location = {url}\rbound = True\n"), false),
+        ] {
+            std::fs::write(&conf, &text).unwrap();
+            assert_eq!(breezy_check_locations(root).is_ok(), ok, "{text:?}");
+        }
+        std::fs::remove_file(&conf).unwrap();
+        // Forms Breezy would resolve differently are refused.
+        for location in [
+            "relative/path".to_owned(),
+            target.display().to_string(),
+            format!("file://{}/,branch=feature", target.display()),
+            format!("file://{},branch=x/", target.display()),
+            format!("file://{}/../co", target.display()),
+            format!("{url}\n"),
+        ] {
+            assert!(check(&location).is_err(), "{location}");
+        }
         let repo = inspect(root, [false, false, true, false]).unwrap();
         assert_eq!(repo.state, "Status unavailable");
     }
