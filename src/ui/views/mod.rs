@@ -882,14 +882,32 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
     let resp = out.response.response;
     if !first && resp.lost_focus() {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
-        if let Some(r) = tab.rename.take() {
-            let text = r.text.trim().to_string();
-            if !esc && !text.is_empty() && !text.contains('/') {
-                sh.act(Action::RenameMany(vec![(r.path, text)]));
-            } else if text.contains('/') {
-                sh.act(Action::Toast("A name cannot contain \"/\"".into()));
-            }
+        if let Some(r) = tab.rename.take()
+            && !esc
+        {
+            commit_inline_rename(sh, r);
         }
+    }
+}
+
+/// New name for an ended inline rename: `None` when nothing changed or the field is blank.
+/// The text is used as typed: leading/trailing spaces are valid in names, and trimming them
+/// would rename an untouched " notes.txt" on focus loss.
+fn inline_rename_target(r: &crate::workspace::InlineRename) -> Result<Option<String>, &'static str> {
+    if r.path.file_name().and_then(|n| n.to_str()) == Some(r.text.as_str()) || r.text.trim().is_empty() {
+        return Ok(None);
+    }
+    if r.text.contains('/') {
+        return Err("A name cannot contain \"/\"");
+    }
+    Ok(Some(r.text.clone()))
+}
+
+fn commit_inline_rename(sh: &mut Shared, r: crate::workspace::InlineRename) {
+    match inline_rename_target(&r) {
+        Ok(Some(name)) => sh.act(Action::RenameMany(vec![(r.path, name)])),
+        Ok(None) => {}
+        Err(msg) => sh.act(Action::Toast(msg.into())),
     }
 }
 
@@ -912,10 +930,7 @@ pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&En
         return; // scrolling into view this frame
     }
     if let Some(r) = tab.rename.take() {
-        let text = r.text.trim().to_string();
-        if !text.is_empty() && !text.contains('/') {
-            sh.act(Action::RenameMany(vec![(r.path, text)]));
-        }
+        commit_inline_rename(sh, r);
     }
 }
 
@@ -927,6 +942,17 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn inline_rename_keeps_names_as_typed() {
+        let r = |path: &str, text: &str| crate::workspace::InlineRename { path: p(path), text: text.into(), just_started: false };
+        // untouched names with surrounding spaces are not renamed on focus loss
+        assert_eq!(inline_rename_target(&r("/d/ notes.txt", " notes.txt")), Ok(None));
+        assert_eq!(inline_rename_target(&r("/d/report.pdf ", "report.pdf ")), Ok(None));
+        assert_eq!(inline_rename_target(&r("/d/a.txt", "  ")), Ok(None));
+        assert_eq!(inline_rename_target(&r("/d/a.txt", " b.txt")), Ok(Some(" b.txt".into())));
+        assert!(inline_rename_target(&r("/d/a.txt", "x/y")).is_err());
     }
 
     fn setup() -> Vec<PathBuf> {
