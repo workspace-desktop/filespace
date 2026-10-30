@@ -882,6 +882,10 @@ impl CockpitApp {
                 if targets.len() > 1 {
                     self.popup = Some(Popup::BatchRename(ui::batch_rename::BatchRenameState::new(targets)));
                 } else if let Some(p) = targets.into_iter().next() {
+                    if p.file_name().is_some_and(|n| n.to_str().is_none()) {
+                        self.toast_err("This name is not valid UTF-8 and cannot be edited here");
+                        return;
+                    }
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let t = self.ws.tab_mut();
                     t.cursor = Some(p.clone());
@@ -1380,12 +1384,12 @@ impl CockpitApp {
                             t.cursor = Some(found[0].clone());
                             t.anchor = Some(found[0].clone());
                             t.scroll_to_cursor = true;
-                            if t.pending_rename && found.len() == 1 {
-                                let name =
-                                    found[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            if t.pending_rename && found.len() == 1
+                                && let Some(name) = found[0].file_name().and_then(|n| n.to_str())
+                            {
                                 t.rename = Some(crate::workspace::InlineRename {
                                     path: found[0].clone(),
-                                    text: name,
+                                    text: name.to_string(),
                                     just_started: true,
                                 });
                             }
