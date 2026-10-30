@@ -82,9 +82,10 @@ a release requirement.
   refresh every five seconds while displayed, and never fetch. Jujutsu uses the last
   snapshot without snapshotting live edits; it takes precedence in colocated repositories
   when enabled. Missing tools, timeouts and oversized output are reported as unavailable.
-  Repository-level hooks, fsmonitor, filters and extensions are disabled for these
-  checks, and repositories whose own config or branch references would still run
-  commands or contact a remote are reported as unavailable instead.
+  Repository-level hooks and extensions, fsmonitor and Git filters (including Git LFS, so
+  a just-touched LFS file can show as modified) are disabled for these checks;
+  repositories whose config or branch references would still run commands or contact a
+  remote are reported as unavailable instead.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
   recents.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
