@@ -145,6 +145,21 @@ impl ApprovedPrograms {
         let excess = self.0.len().saturating_sub(MAX_APPROVED);
         self.0.drain(..excess);
     }
+
+    /// Three-way merge for `userdata.json` written by several windows: approvals either side
+    /// added survive, ones dropped by the cap on either side stay dropped, still bounded.
+    pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
+        let keep = |s: &ProgramStamp| !base.0.contains(s) || (ours.0.contains(s) && theirs.0.contains(s));
+        let mut out: Vec<ProgramStamp> = theirs.0.iter().filter(|s| keep(s)).cloned().collect();
+        for s in &ours.0 {
+            if keep(s) && !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        let excess = out.len().saturating_sub(MAX_APPROVED);
+        out.drain(..excess);
+        ApprovedPrograms(out)
+    }
 }
 
 /// Run AppImages directly, but only once `approved` holds them; open other files with the default
@@ -1514,6 +1529,24 @@ mod tests {
         assert_eq!(approved.0.len(), MAX_APPROVED);
         assert_eq!(approved.0[0].path, "/x/10");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn program_approvals_merge_across_windows() {
+        let s = |i: u64| ProgramStamp { path: format!("/x/{i}"), dev: 0, ino: i, ctime: 0, ctime_nsec: 0 };
+        let base = ApprovedPrograms(vec![s(1), s(2)]);
+        let mut ours = base.clone();
+        ours.approve(s(3));
+        let mut theirs = base.clone();
+        theirs.approve(s(4));
+        theirs.0.retain(|p| p.ino != 1);
+        let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
+        // Both windows' approvals survive; one dropped on disk stays dropped.
+        assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
+        let big = ApprovedPrograms((0..MAX_APPROVED as u64).map(s).collect());
+        let mut more = big.clone();
+        more.approve(s(9999));
+        assert_eq!(ApprovedPrograms::merge(&ApprovedPrograms::default(), &more, &big).0.len(), MAX_APPROVED);
     }
 
     #[test]

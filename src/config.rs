@@ -345,6 +345,11 @@ impl Merge for UserData {
             recents,
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
+            approved_programs: crate::fs::launch::ApprovedPrograms::merge(
+                &base.approved_programs,
+                &ours.approved_programs,
+                &theirs.approved_programs,
+            ),
         }
     }
 }
