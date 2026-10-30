@@ -512,34 +512,27 @@ fn run_plans(plans: &[Plan], cancel: &AtomicBool, reset: impl Fn(), any_failure:
     Err(first_err.unwrap_or_else(|| "No suitable program found".into()))
 }
 
-/// Messages of tools that could not read the archive at all (or an entry's compression
-/// method), lowercase. Nothing in them concerns where a member would be written.
-const UNSUPPORTED: &[&str] = &[
-    "unrecognized archive format",
-    "unsupported",
-    "cannot open the file as",
-    "can not open the file as",
-    "is not archive",
-    "end-of-central-directory signature not found",
-    "cannot find zipfile directory",
+/// Whole lines (trimmed) with which tools other than bsdtar report that the file is not an
+/// archive they can open. Matched as whole lines so a member name cannot fake them.
+const NOT_AN_ARCHIVE: &[&str] = &[
+    "Is not archive",
+    "Can not open the file as archive",
+    "End-of-central-directory signature not found.  Either this file is not",
 ];
 
-/// Did the tool fail only because it cannot read the format? Every message line must say so
-/// (bsdtar adds a generic final line) and the output must be complete: any other line could
-/// be a refused member.
+/// Did the tool fail only because it cannot open the archive's format? For bsdtar (which
+/// refuses unsafe members where its fallbacks would not) only the archive-open failure counts,
+/// as the sole output: then no member was read, let alone refused. Member-level errors are
+/// never a reason to fall back, since their text includes attacker-chosen member names.
 fn only_unsupported(tool: &str, lines: &[&str], truncated: bool) -> bool {
-    let unsupported = |l: &str| {
-        let l = l.to_ascii_lowercase();
-        UNSUPPORTED.iter().any(|u| l.contains(u))
-    };
-    let noise = |l: &str| l.to_ascii_lowercase().contains("error exit delayed from previous errors");
-    if truncated || !lines.iter().any(|l| unsupported(l)) {
+    if truncated {
         return false;
     }
-    // bsdtar refuses unsafe members (its fallbacks would not); the other tools strip unsafe
-    // paths instead of refusing and wrap one message over several lines, or are followed
-    // only by bsdtar, so one such line is enough for them
-    tool != "bsdtar" || lines.iter().all(|l| unsupported(l) || noise(l))
+    if tool == "bsdtar" {
+        return lines == ["bsdtar: Error opening archive: Unrecognized archive format"];
+    }
+    // the others strip unsafe paths instead of refusing, or are followed only by bsdtar
+    lines.iter().any(|l| NOT_AN_ARCHIVE.contains(l))
 }
 
 /// Run one tool in its own session, polling for exit and killing its process group on cancel.
@@ -959,13 +952,13 @@ mod tests {
     fn fallback_only_for_unreadable_formats() {
         let u = |tool: &str, text: &str| only_unsupported(tool, &text.lines().collect::<Vec<_>>(), false);
         assert!(u("bsdtar", "bsdtar: Error opening archive: Unrecognized archive format"));
-        assert!(u("bsdtar", "a.txt: Unsupported ZIP compression method (120: ??)\nbsdtar: Error exit delayed from previous errors"));
-        // a refused member anywhere makes it final
-        assert!(!u("bsdtar", "../evil.txt: Path contains '..'\nbsdtar: Error exit delayed from previous errors"));
-        assert!(!u("bsdtar", "a.txt: Unsupported ZIP compression method\n../e: Path contains '..'"));
-        assert!(!u("bsdtar", "bsdtar: Error exit delayed from previous errors"));
+        // member-level errors are final, whatever the member is called
+        assert!(!u("bsdtar", "a.txt: Unsupported ZIP compression method (120: ??)\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!u("bsdtar", "../unsupported.txt: Path contains '..'\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!u("bsdtar", "../x: Unrecognized archive format\nbsdtar: Error exit delayed from previous errors"));
         assert!(!only_unsupported("bsdtar", &["bsdtar: Error opening archive: Unrecognized archive format"], true));
         assert!(u("7z", "ERROR: x.7z\nx.7z\nOpen ERROR: Cannot open the file as [7z] archive\nERRORS:\nIs not archive"));
+        assert!(!u("7z", "ERROR: Data Error : Is not archive"));
         assert!(!u("unrar", "ERROR: Bad archive x.rar"));
     }
 

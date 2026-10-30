@@ -508,22 +508,25 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
     match fs::remove_dir_all(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            make_dirs_writable(p);
+            make_dirs_writable(p, m.dev());
+            // folders that were unreadable before are visible now: check them too
+            super::ops::refuse_other_fs(p)?;
             fs::remove_dir_all(p)
         }
         Err(e) => Err(e),
     }
 }
 
-fn make_dirs_writable(p: &Path) {
+/// Make the folders under `p` that are on file system `dev` writable (never another one).
+fn make_dirs_writable(p: &Path, dev: u64) {
     let Ok(m) = fs::symlink_metadata(p) else { return };
-    if !m.is_dir() {
+    if !m.is_dir() || m.dev() != dev {
         return;
     }
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
-            make_dirs_writable(&e.path());
+            make_dirs_writable(&e.path(), dev);
         }
     }
 }
