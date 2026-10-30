@@ -1087,24 +1087,31 @@ fn worker(q: Arc<Queue>, tx: Sender<(Done, Option<Arc<AtomicBool>>)>, ctx: egui:
                 }
             }
             Task::Asset(key, _) if stale => Done::Dropped { key, epoch },
-            Task::Asset(key, _) => match load(&q, &key, cover.as_deref()) {
-                Loaded::Image(image, dims) => Done::Decoded {
-                    key,
-                    epoch,
-                    image,
-                    dims,
-                },
-                Loaded::Failed(msg) => Done::Failed { key, epoch, msg },
-                Loaded::NeedsExternal => {
-                    q.external.lock().push(Job {
-                        task: Task::Asset(key, cover),
+            // A panicking third-party decoder fails this file instead of killing the worker.
+            Task::Asset(key, _) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load(&q, &key, cover.as_deref())
+                }))
+                .unwrap_or_else(|_| Loaded::Failed("Decoder crashed".into()))
+                {
+                    Loaded::Image(image, dims) => Done::Decoded {
+                        key,
                         epoch,
-                        last_req,
-                    });
-                    q.ext_cv.notify_one();
-                    continue;
+                        image,
+                        dims,
+                    },
+                    Loaded::Failed(msg) => Done::Failed { key, epoch, msg },
+                    Loaded::NeedsExternal => {
+                        q.external.lock().push(Job {
+                            task: Task::Asset(key, cover),
+                            epoch,
+                            last_req,
+                        });
+                        q.ext_cv.notify_one();
+                        continue;
+                    }
                 }
-            },
+            }
         };
         if tx.send((msg, cover)).is_err() {
             return;
@@ -1128,7 +1135,11 @@ fn external_worker(q: Arc<Queue>, tx: Sender<(Done, Option<Arc<AtomicBool>>)>, c
             if q.is_stale(&last_req) || cover.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                 Done::Dropped { key, epoch }
             } else {
-                match load_external(&q, &key, cover.as_deref()) {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    load_external(&q, &key, cover.as_deref())
+                }))
+                .unwrap_or_else(|_| Err("Decoder crashed".into()))
+                {
                     Ok((image, dims)) => Done::Decoded {
                         key,
                         epoch,

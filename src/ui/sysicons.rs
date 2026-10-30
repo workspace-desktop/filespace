@@ -1253,7 +1253,10 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if job.epoch < q.epoch.load(Ordering::Relaxed) {
             continue;
         }
-        let image = rasterize(&job.key.path, job.key.px, job.key.mask, job.palette);
+        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rasterize(&job.key.path, job.key.px, job.key.mask, job.palette)
+        }))
+        .unwrap_or_else(|_| Err("icon renderer crashed".into()));
         if tx
             .send(Done {
                 key: job.key,
