@@ -19,6 +19,7 @@ pub struct PanelId(pub u64);
 
 /// Filter/search state of a tab. Changing any field marks the tab's visible list dirty.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Query {
     /// Fuzzy name filter text.
     pub text: String,
@@ -442,7 +443,9 @@ impl Tab {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TabSnapshot {
     pub location: PathBuf,
+    #[serde(default)]
     pub prefs: ViewPrefs,
+    #[serde(default)]
     pub query: Query,
     #[serde(default)]
     pub locked: bool,
