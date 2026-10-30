@@ -592,9 +592,15 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
     if !m.is_dir() {
         return fs::remove_file(p);
     }
-    // repair permissions first, so the mount check sees the whole tree before anything goes
-    make_dirs_writable(p, m.dev());
-    super::ops::refuse_other_fs(p)?;
+    // the whole tree is checked for mounts before anything goes; folders it cannot read are
+    // made writable (on the item's own file system only) and the check is repeated
+    match super::ops::refuse_other_fs(p) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            make_dirs_writable(p, m.dev());
+            super::ops::refuse_other_fs(p)?;
+        }
+        r => r?,
+    }
     fs::remove_dir_all(p)
 }
 
