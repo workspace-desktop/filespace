@@ -41,7 +41,7 @@ a release requirement.
   toggles.
 - **Starred** files and folders: right-click → Add to Starred; open the Starred
   collection below Recent in the sidebar. Stars persist between launches and follow
-  renames/moves performed in Cockpit. External renames are path-based and require restarring.
+  renames/moves performed in Cockpit. External renames are path-based and require restarting.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
@@ -147,6 +147,32 @@ Its upstream licenses are included.
 
 ## Build and install
 
+### Requirements
+
+- Rust 1.95 or newer (`rustup update stable`) and a C/C++ compiler.
+- A Wayland or X11 desktop with OpenGL. The egui edition loads Wayland, X11,
+  xkbcommon and GL libraries at runtime and needs no development headers to build.
+- The experimental GPUI edition (`--features gpui-ui`) additionally needs `pkg-config`
+  and the xkbcommon, xkbcommon-x11, fontconfig and freetype development files:
+
+```sh
+# Arch
+sudo pacman -S --needed base-devel pkgconf libxkbcommon libxkbcommon-x11 fontconfig freetype2
+# Debian/Ubuntu
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+  libfontconfig-dev libfreetype-dev
+# Fedora
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
+  libxkbcommon-x11-devel fontconfig-devel freetype-devel
+```
+
+Optional tools, used only when present: `bsdtar` (libarchive), `tar`, `zip`, `unzip`,
+`7z` and `unrar` for archives; libmpv for embedded playback; `ffmpeg` for audio
+visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
+thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-control status.
+
+### Build
+
 ```sh
 cargo run --release -- ~/Downloads        # run from the source tree
 ./packaging/install.sh                    # install to ~/.local (binary + .desktop entry)
@@ -223,7 +249,7 @@ same name. Subfolders become submenus. Hidden files and `*~` backups are ignored
 | Trash / delete permanently | Delete / Shift+Delete |
 | Copy path | Ctrl+Shift+C |
 | Hidden files | Ctrl+H |
-| Views | Ctrl+1 … Ctrl+4 |
+| Views | Ctrl+1 … Ctrl+5 |
 | Terminal here | F4, Ctrl+Alt+T |
 
 You can rebind everything under Options → Key Bindings.
