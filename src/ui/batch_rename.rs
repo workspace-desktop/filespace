@@ -317,7 +317,11 @@ pub fn apply_pipeline(original: &str, is_dir: bool, steps: &[Step], protect_ext:
 
 #[derive(Clone, Debug)]
 struct ItemMeta {
+    /// The name as text; lossy (U+FFFD) when `utf8` is false.
     original: String,
+    /// The real name is valid UTF-8. Otherwise transforming the lossy text would replace
+    /// the undecodable bytes, so such items cannot be renamed here.
+    utf8: bool,
     is_dir: bool,
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
@@ -357,6 +361,7 @@ impl BatchRenameState {
                 let m = std::fs::metadata(p).ok();
                 ItemMeta {
                     original: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    utf8: p.file_name().is_none_or(|n| n.to_str().is_some()),
                     is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
                     modified: m.as_ref().and_then(|m| m.modified().ok()),
                     created: m.as_ref().and_then(|m| m.created().ok()),
@@ -414,6 +419,11 @@ impl BatchRenameState {
         if names != self.validated {
             self.status = crate::fs::ops::validate_renames(&self.items);
             self.status.resize(self.items.len(), None);
+            for (i, m) in self.meta.iter().enumerate() {
+                if !m.utf8 && self.items[i].1 != m.original {
+                    self.status[i] = Some("This name contains bytes that are not valid text; it cannot be renamed here".into());
+                }
+            }
             self.validated = names;
         }
     }
@@ -992,5 +1002,18 @@ mod tests {
         s.redo();
         s.recompute();
         assert_eq!(s.items[0].1, "A.txt");
+    }
+
+    #[test]
+    fn non_utf8_names_are_refused_not_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/nonexistent/caf\xe9.txt"));
+        let mut s = BatchRenameState::new(vec![bad, "/nonexistent/b.txt".into()]);
+        assert_eq!(s.error_count(), 0); // unchanged names are fine
+        s.steps.push(Step::Case(CaseMode::Upper));
+        s.recompute();
+        assert!(s.validation_errors()[0].as_ref().is_some_and(|m| m.contains("not valid text")));
+        assert!(s.validation_errors()[1].is_none());
+        assert_eq!(s.error_count(), 1); // commit is blocked
     }
 }

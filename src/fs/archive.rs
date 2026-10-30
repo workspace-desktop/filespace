@@ -11,7 +11,11 @@
 //! Safety: archive paths passed to tools are absolute and file operands follow `--`, so names
 //! starting with `-` are never parsed as options. Tools run in their default safe modes: bsdtar
 //! without `-P` (refuses `..`, absolute paths and extraction through symlinks), GNU tar (strips
-//! leading `/`, skips `..` members), unzip without `-:`. Tools run in their own session (no
+//! leading `/`, skips `..` members), unzip without `-:`. Extraction falls back to the next tool
+//! only when a tool is missing or reports that it cannot read the archive's format; any other
+//! failure (in particular bsdtar refusing an unsafe member) is final, so a weaker tool never
+//! gets to extract what a stricter one refused. 7-Zip, which has the weakest path hardening,
+//! is not a zip fallback when bsdtar is installed. Tools run in their own session (no
 //! controlling terminal, stdin on /dev/null) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
 
@@ -190,7 +194,7 @@ fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &Atom
         let _ = fs::remove_dir(&tmp);
         return Err(format!("No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"));
     }
-    let result = run_plans(&plans, cancel, || clear_dir(&tmp)).and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
+    let result = run_plans(&plans, cancel, || clear_dir(&tmp), false).and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
     if result.is_err() {
         let _ = remove_tree_force(&tmp);
     }
@@ -240,7 +244,8 @@ fn compress_with(tools: &Tools, sources: &[PathBuf], dest: &Path, format: Archiv
     let cleanup = || {
         let _ = fs::remove_file(&tmp);
     };
-    if let Err(e) = run_plans(&plans, cancel, cleanup) {
+    // a failed attempt only ever wrote our own temp file: any failure may try the next tool
+    if let Err(e) = run_plans(&plans, cancel, cleanup, true) {
         cleanup();
         return Err(e);
     }
@@ -379,7 +384,10 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
             if let Some(u) = &tools.unzip {
                 out.push(Plan::new(u, &[s("-qq"), s("-n"), a, s("-d"), t]));
             }
-            sevenz(&mut out);
+            // 7-Zip's path hardening is the weakest: only when bsdtar can't have looked first
+            if tools.bsdtar.is_none() {
+                sevenz(&mut out);
+            }
         }
         Kind::SevenZ | Kind::Iso => {
             bsdtar(&mut out);
@@ -467,9 +475,23 @@ fn compress_plans(tools: &Tools, format: ArchiveFormat, out: &Path, names: &[OsS
 // ---------------------------------------------------------------------------------------------
 // Running tools
 
+/// Why a tool run failed.
+#[derive(Debug, PartialEq)]
+enum ToolErr {
+    Canceled,
+    /// The tool could not be started (missing, not executable).
+    NotRun(String),
+    /// The tool ran but cannot read this archive's format (nothing else went wrong).
+    Unsupported(String),
+    /// Anything else, including refusing unsafe members.
+    Failed(String),
+}
+
 /// Try `plans` in order until one succeeds; `reset` undoes partial output between attempts.
-/// Returns the first failure's message if all fail.
-fn run_plans(plans: &[Plan], cancel: &AtomicBool, reset: impl Fn()) -> Result<(), String> {
+/// The next plan is tried only after a tool could not run or could not read the format,
+/// unless `any_failure` (then after every failure). Returns the final failure's message, or
+/// the first one's when every tool merely could not run or read the archive.
+fn run_plans(plans: &[Plan], cancel: &AtomicBool, reset: impl Fn(), any_failure: bool) -> Result<(), String> {
     let mut first_err = None;
     for (i, p) in plans.iter().enumerate() {
         if i > 0 {
@@ -477,19 +499,46 @@ fn run_plans(plans: &[Plan], cancel: &AtomicBool, reset: impl Fn()) -> Result<()
         }
         match run_tool(p, cancel) {
             Ok(()) => return Ok(()),
-            Err(e) if e == CANCELED => return Err(e),
-            Err(e) => {
+            Err(ToolErr::Canceled) => return Err(CANCELED.into()),
+            Err(ToolErr::NotRun(e) | ToolErr::Unsupported(e)) => {
                 first_err.get_or_insert(e);
             }
+            Err(ToolErr::Failed(e)) if any_failure => {
+                first_err.get_or_insert(e);
+            }
+            Err(ToolErr::Failed(e)) => return Err(e),
         }
     }
     Err(first_err.unwrap_or_else(|| "No suitable program found".into()))
 }
 
+/// Whole lines (trimmed) with which tools other than bsdtar report that the file is not an
+/// archive they can open. Matched as whole lines so a member name cannot fake them.
+const NOT_AN_ARCHIVE: &[&str] = &[
+    "Is not archive",
+    "Can not open the file as archive",
+    "End-of-central-directory signature not found.  Either this file is not",
+];
+
+/// Did the tool fail only because it cannot open the archive's format? For bsdtar (which
+/// refuses unsafe members where its fallbacks would not) only the archive-open failure counts,
+/// as the sole output: then no member was read, let alone refused. Member-level errors are
+/// never a reason to fall back, since their text includes attacker-chosen member names.
+fn only_unsupported(tool: &str, lines: &[&str], truncated: bool) -> bool {
+    if truncated {
+        return false;
+    }
+    if tool == "bsdtar" {
+        return lines == ["bsdtar: Error opening archive: Unrecognized archive format"];
+    }
+    // the others strip unsafe paths instead of refusing, or are followed only by bsdtar
+    lines.iter().any(|l| NOT_AN_ARCHIVE.contains(l))
+}
+
 /// Run one tool in its own session, polling for exit and killing its process group on cancel.
-fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
+fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
     if cancel.load(Ordering::Relaxed) {
-        return Err(CANCELED.into());
+        return Err(ToolErr::Canceled);
     }
     let tool = plan.tool();
     let mut cmd = Command::new(&plan.argv[0]);
@@ -499,7 +548,7 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
     }
     match &plan.stdout {
         Some(f) => {
-            let file = File::create_new(f).map_err(|e| format!("{}: {e}", f.display()))?;
+            let file = File::create_new(f).map_err(|e| ToolErr::Failed(format!("{}: {e}", f.display())))?;
             cmd.stdout(file);
         }
         None => {
@@ -511,10 +560,11 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
     unsafe {
         cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{tool}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| ToolErr::NotRun(format!("{tool}: {e}")))?;
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut truncated = false;
         if let Some(e) = stderr.as_mut() {
             let mut chunk = [0u8; 4096];
             while let Ok(n) = e.read(&mut chunk) {
@@ -524,10 +574,11 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > 16 * 1024 {
                     buf.drain(..buf.len() - 8 * 1024);
+                    truncated = true;
                 }
             }
         }
-        buf
+        (buf, truncated)
     });
     let pid = child.id() as libc::pid_t;
     let mut delay = Duration::from_millis(5);
@@ -539,17 +590,17 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
             }
             let _ = child.wait();
             let _ = reader.join();
-            return Err(CANCELED.into());
+            return Err(ToolErr::Canceled);
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {}
-            Err(e) => return Err(format!("{tool}: {e}")),
+            Err(e) => return Err(ToolErr::Failed(format!("{tool}: {e}"))),
         }
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     };
-    let err = reader.join().unwrap_or_default();
+    let (err, truncated) = reader.join().unwrap_or_default();
     let code = status.code();
     // unzip and 7-Zip use exit code 1 for non-fatal warnings
     let warning_ok = code == Some(1) && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
@@ -560,12 +611,13 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(3)..].join("; ");
     let tail: String = tail.replace(&*plan.argv[0].to_string_lossy(), &tool).chars().take(400).collect();
-    Err(match (tail.is_empty(), code) {
+    let msg = match (tail.is_empty(), code) {
         (false, _) if tail.starts_with(&format!("{tool}:")) => tail,
         (false, _) => format!("{tool}: {tail}"),
         (true, Some(c)) => format!("{tool} failed (exit code {c})"),
         (true, None) => format!("{tool} was terminated"),
-    })
+    };
+    Err(if only_unsupported(&tool, &lines, truncated) { ToolErr::Unsupported(msg) } else { ToolErr::Failed(msg) })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -762,7 +814,10 @@ mod tests {
             ..Default::default()
         };
         let p = extract_plans(&t, Kind::Zip, Path::new("/a/x.zip"), Path::new("/t"), Path::new("/t/x"));
-        assert_eq!(p.iter().map(Plan::tool).collect::<Vec<_>>(), ["bsdtar", "unzip", "7z"]);
+        assert_eq!(p.iter().map(Plan::tool).collect::<Vec<_>>(), ["bsdtar", "unzip"]);
+        let no_bsdtar = Tools { bsdtar: None, ..t.clone() };
+        let p2 = extract_plans(&no_bsdtar, Kind::Zip, Path::new("/a/x.zip"), Path::new("/t"), Path::new("/t/x"));
+        assert_eq!(p2.iter().map(Plan::tool).collect::<Vec<_>>(), ["unzip", "7z"]);
         for plan in &p {
             assert!(!plan.argv.iter().any(|a| a == "-P" || a == "-:" || a == "--absolute-names"));
         }
@@ -889,8 +944,22 @@ mod tests {
         });
         let start = Instant::now();
         let r = run_tool(&Plan::new(&sleep, &[s("30")]), &cancel);
-        assert_eq!(r.unwrap_err(), CANCELED);
+        assert_eq!(r.unwrap_err(), ToolErr::Canceled);
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn fallback_only_for_unreadable_formats() {
+        let u = |tool: &str, text: &str| only_unsupported(tool, &text.lines().collect::<Vec<_>>(), false);
+        assert!(u("bsdtar", "bsdtar: Error opening archive: Unrecognized archive format"));
+        // member-level errors are final, whatever the member is called
+        assert!(!u("bsdtar", "a.txt: Unsupported ZIP compression method (120: ??)\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!u("bsdtar", "../unsupported.txt: Path contains '..'\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!u("bsdtar", "../x: Unrecognized archive format\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!only_unsupported("bsdtar", &["bsdtar: Error opening archive: Unrecognized archive format"], true));
+        assert!(u("7z", "ERROR: x.7z\nx.7z\nOpen ERROR: Cannot open the file as [7z] archive\nERRORS:\nIs not archive"));
+        assert!(!u("7z", "ERROR: Data Error : Is not archive"));
+        assert!(!u("unrar", "ERROR: Bad archive x.rar"));
     }
 
     /// A minimal ustar member (regular file).
@@ -942,6 +1011,10 @@ mod tests {
 
         let r = extract_with(tools, &root.join("evil.tar"), &dest, &AtomicBool::new(false));
         eprintln!("[{label}] evil.tar → {r:?}");
+        // bsdtar refuses the unsafe members; that is final, no weaker tool gets to try
+        if tools.bsdtar.is_some() {
+            assert!(r.as_ref().is_err_and(|e| e.starts_with("bsdtar")), "[{label}] {r:?}");
+        }
         assert!(!root.join("a/evil.txt").exists());
         assert!(!root.join("evil2.txt").exists());
         assert!(!abs_target.exists());

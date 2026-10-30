@@ -61,6 +61,30 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// The first folder at or below the folder `root` that is on another file system than its
+/// parent (an active mount point, or a btrfs subvolume), or `None`. A recursive delete would
+/// descend into such a folder and erase the other file system's contents. A folder that cannot
+/// be read is an error: it could hide a mount point, and nothing may be deleted before the
+/// whole tree has been checked.
+pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
+    let dev = fs::symlink_metadata(root)?.dev();
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if fs::metadata(parent).is_ok_and(|m| m.dev() != dev) {
+        return Ok(Some(root.to_path_buf()));
+    }
+    for e in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+        let e = e.map_err(|e| {
+            let path = e.path().map(|p| p.display().to_string()).unwrap_or_default();
+            let kind = e.io_error().map_or(ErrorKind::Other, |x| x.kind());
+            io::Error::new(kind, format!("“{path}” could not be checked: {}", e.io_error().map_or(e.to_string(), super::ops::io_msg)))
+        })?;
+        if e.file_type().is_dir() && e.metadata()?.dev() != dev {
+            return Ok(Some(e.into_path()));
+        }
+    }
+    Ok(None)
+}
+
 /// fsync a directory so the entries created in it are durable.
 ///
 /// EINVAL/EOPNOTSUPP mean the file system cannot sync directories at all (some FUSE
