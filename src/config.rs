@@ -501,7 +501,6 @@ impl<T: Storable> Store<T> {
             writable = false;
             problems.push(format!("could not be locked ({e})"));
         }
-        let mut base = None;
         let mut rewrite = false;
         let value = match std::fs::read_to_string(&path) {
             Ok(text) => match parse_lenient::<T>(&text, None) {
@@ -538,9 +537,11 @@ impl<T: Storable> Store<T> {
                                 problems.push(format!("the damaged file was saved as {}", aside.display()));
                                 // restore now: if Cockpit stops before its next save, the
                                 // missing file would otherwise load as defaults
-                                if save_json(&path, &value).is_err() {
-                                    base = Some(T::default());
-                                    rewrite = true;
+                                if let Err(e) = save_json(&path, &value) {
+                                    // put the damaged file back so the next start retries
+                                    let _ = std::fs::rename(&aside, &path);
+                                    writable = false;
+                                    problems.push(format!("could not be restored ({e})"));
                                 }
                             }
                             Err(e) => {
@@ -564,8 +565,7 @@ impl<T: Storable> Store<T> {
             let saved = if may_write && !writable { "; changes to it will not be saved this session" } else { "" };
             format!("{} {}{saved}", path.display(), problems.join("; "))
         });
-        let base = base.unwrap_or_else(|| value.clone());
-        (Store { path, base, writable, pending: None, writer: writer.clone() }, Loaded { value, message, rewrite })
+        (Store { path, base: value.clone(), writable, pending: None, writer: writer.clone() }, Loaded { value, message, rewrite })
     }
 
     pub fn base(&self) -> &T {
@@ -962,6 +962,22 @@ mod tests {
         std::fs::create_dir_all(dir.join("session.lock")).unwrap();
         let (mut stores, ..) = Stores::open(&dir);
         assert!(!stores.session.start(&Session::default()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_restore_puts_the_damaged_file_back() {
+        let dir = temp_dir("restore-fail");
+        let p = dir.join("userdata.json");
+        save_json(&p, &UserData { starred: vec!["/kept".into()], ..Default::default() }).unwrap();
+        save_json(&p, &UserData::default()).unwrap();
+        std::fs::write(&p, "{broken").unwrap();
+        // a directory in place of the temp file makes the restore write fail
+        std::fs::create_dir_all(p.with_extension(format!("json.{}.tmp", std::process::id()))).unwrap();
+        let (mut store, loaded) = Store::<UserData>::open(p.clone(), &Writer::spawn(), true);
+        assert_eq!(loaded.value.starred, vec![PathBuf::from("/kept")]);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
+        assert!(!store.start(&loaded.value));
         let _ = std::fs::remove_dir_all(dir);
     }
 }
