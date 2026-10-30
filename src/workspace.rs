@@ -114,6 +114,8 @@ pub struct Tab {
     /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.
     /// Empty unless the tab is in Tree view.
     pub tree_rows: std::sync::Arc<Vec<(usize, crate::model::Entry)>>,
+    /// The folder changed during an expanded (flattened) scan: rescan once it finishes.
+    pub rescan_pending: bool,
 }
 
 impl Tab {
@@ -154,6 +156,7 @@ impl Tab {
             cursor_hint: None,
             remembered_cursor: Default::default(),
             tree_rows: Default::default(),
+            rescan_pending: false,
         }
     }
 
@@ -564,7 +567,16 @@ impl Workspace {
             }
             panels.push(Panel {
                 id: *id,
-                tabs: lp.tabs.iter().map(Tab::from_snapshot).collect(),
+                // an expanded (flattened) view rescans the whole subtree: not on every launch
+                tabs: lp
+                    .tabs
+                    .iter()
+                    .map(|s| {
+                        let mut t = Tab::from_snapshot(s);
+                        t.query.flatten = false;
+                        t
+                    })
+                    .collect(),
                 active: lp.active.min(lp.tabs.len() - 1),
             });
         }

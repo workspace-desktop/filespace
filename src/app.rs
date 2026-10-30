@@ -192,10 +192,7 @@ impl CockpitApp {
         for err in [cfg_err, user_err].into_iter().flatten() {
             app.toast_err(err);
         }
-        let ids: Vec<TabId> = app.ws.all_tabs().map(|t| t.id).collect();
-        for id in ids {
-            app.load_tab(id);
-        }
+        app.load_all_probed();
         app
     }
 
@@ -270,6 +267,7 @@ impl CockpitApp {
         let Some(tab) = self.ws.find_tab_mut(id) else { return };
         tab.generation += 1;
         tab.listing.state = ScanState::Loading;
+        tab.rescan_pending = false;
         // keep old tree children visible until the fresh replies replace them
         let generation = tab.generation;
         let req = LoadRequest {
@@ -296,6 +294,26 @@ impl CockpitApp {
         let ids: Vec<TabId> = self.ws.all_tabs().map(|t| t.id).collect();
         for id in ids {
             self.load_tab(id);
+        }
+    }
+
+    /// Load every tab of a restored session or layout. Locations are probed first (in
+    /// parallel, 400 ms at most) so a tab on a dead network mount shows an error instead of
+    /// tying up a load worker.
+    fn load_all_probed(&mut self) {
+        let tabs: Vec<(TabId, PathBuf)> = self.ws.all_tabs().map(|t| (t.id, t.location.clone())).collect();
+        let paths: Vec<PathBuf> = tabs.iter().map(|(_, p)| p.clone()).collect::<HashSet<_>>().into_iter().collect();
+        let probed: std::collections::HashMap<PathBuf, Result<bool, String>> =
+            paths.iter().cloned().zip(probe_dirs(&paths)).collect();
+        for (id, path) in tabs {
+            match &probed[&path] {
+                Err(e) if e == NOT_RESPONDING => {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.listing.state = ScanState::Error(format!("{} is not responding", path.display()));
+                    }
+                }
+                _ => self.load_tab(id),
+            }
         }
     }
 
@@ -448,6 +466,9 @@ impl CockpitApp {
         let locked = t.locked;
         let mut pos = t.history_pos as isize;
         let entries = t.history.clone();
+        // each probe of an unresponsive folder blocks this frame for 400 ms: give up after a few
+        let mut slow = 0;
+        let mut dead: HashSet<&PathBuf> = HashSet::new();
         let target = loop {
             pos += delta;
             if pos < 0 || pos as usize >= entries.len() {
@@ -457,9 +478,21 @@ impl CockpitApp {
                 return;
             }
             let p = &entries[pos as usize];
-            if matches!(probe_dir(p), Ok(true)) {
-                break p.clone();
+            if dead.contains(p) {
+                continue;
             }
+            match probe_dir(p) {
+                Ok(true) => break p.clone(),
+                Err(e) if e == NOT_RESPONDING => {
+                    slow += 1;
+                    if slow >= 3 {
+                        self.toast_err(format!("{} is not responding", p.display()));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            dead.insert(p);
         };
         if locked {
             self.navigate(Some(tab_id), target, Destination::NewTab);
@@ -601,7 +634,7 @@ impl CockpitApp {
                 let id = t.id;
                 let loc = t.location.clone();
                 self.assets.clear();
-                self.dirs.invalidate_stats(&loc);
+                self.dirs.invalidate_stats_tree(&loc);
                 self.templates_scanned = None;
                 self.load_tab(id);
             }
@@ -1305,7 +1338,7 @@ impl CockpitApp {
             Action::LoadLayout(name) => {
                 if let Some(ws) = self.user.layouts.get(&name).and_then(Workspace::from_layout) {
                     self.ws = ws;
-                    self.reload_all();
+                    self.load_all_probed();
                 }
             }
             Action::DeleteLayout(name) => {
@@ -1353,7 +1386,16 @@ impl CockpitApp {
                     if t.generation != generation || t.location != path {
                         continue;
                     }
+                    // a rescan of an expanded tab keeps showing the previous result until it is done
+                    if listing.state == ScanState::Partial
+                        && t.query.flatten
+                        && t.listing.state == ScanState::Loading
+                        && t.listing.entries.first().is_some_and(|e| e.rel_parent.is_some())
+                    {
+                        continue;
+                    }
                     let finished = matches!(listing.state, ScanState::Done | ScanState::Error(_));
+                    let done = listing.state == ScanState::Done;
                     // remember where the cursor was so it can fall to the nearest survivor
                     let old_cursor_index = t.cursor.as_ref().and_then(|c| {
                         t.visible.order.iter().position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
@@ -1399,14 +1441,21 @@ impl CockpitApp {
                         t.pending_select.clear();
                         t.pending_rename = false;
                     }
+                    let rescan = std::mem::take(&mut t.rescan_pending);
+                    self.rewatch_if_lost(done, &path);
+                    if rescan {
+                        self.load_tab(tab);
+                    }
                 }
                 DirEvent::TreeChildren { tab, generation, dir, listing } => {
                     if let Some(t) = self.ws.find_tab_mut(tab) {
                         // drop late replies: older generation, or folder collapsed/left meanwhile
                         if t.generation == generation && t.tree_expanded.contains(&dir) && dir.starts_with(&t.location)
                         {
-                            t.tree_children.insert(dir, listing);
+                            let done = listing.state == ScanState::Done;
+                            t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
+                            self.rewatch_if_lost(done, &dir);
                         }
                     }
                 }
@@ -1426,6 +1475,15 @@ impl CockpitApp {
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
+                        // an expanded tab finishes its scan and then rescans once: restarting on
+                        // every change would never finish while something keeps writing below it
+                        if let Some(t) = self.ws.find_tab_mut(id)
+                            && t.query.flatten
+                            && matches!(t.listing.state, ScanState::Loading | ScanState::Partial)
+                        {
+                            t.rescan_pending = true;
+                            continue;
+                        }
                         self.load_tab(id);
                     }
                 }
@@ -1559,12 +1617,37 @@ impl CockpitApp {
         }
     }
 
-    fn update_watches(&mut self) {
-        let mut want: HashSet<PathBuf> = HashSet::new();
-        for t in self.ws.all_tabs() {
-            if !crate::fs::starred::is_virtual(&t.location) { want.insert(t.location.clone()); }
-            want.extend(t.tree_expanded.iter().cloned());
+    /// A folder that listed fine but has no live watch (deleted and recreated, or the watch
+    /// failed earlier) is dropped from the sent set so the next `update_watches` retries it.
+    fn rewatch_if_lost(&mut self, done: bool, dir: &Path) {
+        if done && self.watched.contains(dir) && !self.dirs.is_watched(dir) {
+            self.watched.remove(dir);
         }
+    }
+
+    fn update_watches(&mut self) {
+        // Only folders that listed successfully get a new watch (adding one stats the folder,
+        // which hangs on a dead mount); one being reloaded keeps its watch.
+        let watched = &self.watched;
+        let watchable = |dir: &Path, state: Option<&ScanState>| match state {
+            Some(ScanState::Done | ScanState::Partial) => true,
+            Some(ScanState::Error(_)) => false,
+            _ => watched.contains(dir),
+        };
+        let mut want: HashSet<PathBuf> = HashSet::new();
+        let mut children = HashSet::new();
+        for t in self.ws.all_tabs() {
+            if !crate::fs::starred::is_virtual(&t.location) && watchable(&t.location, Some(&t.listing.state)) {
+                want.insert(t.location.clone());
+            }
+            for d in &t.tree_expanded {
+                children.insert((t.id, d.clone()));
+                if watchable(d, t.tree_children.get(d).map(|l| &l.state)) {
+                    want.insert(d.clone());
+                }
+            }
+        }
+        self.dirs.set_children_wanted(children);
         if self.templates_dir_exists {
             want.insert(mounts::templates_dir());
         }
@@ -2119,21 +2202,44 @@ fn remember_cursor(t: &mut Tab) {
     }
 }
 
+/// `probe_dir` error for a path that did not answer in time.
+const NOT_RESPONDING: &str = "not responding";
+
 /// Check a path without risking a UI freeze on a hung network mount: the stat runs on a
 /// helper thread and we give up after 400 ms. Ok(true) = readable directory.
 fn probe_dir(path: &Path) -> Result<bool, String> {
-    if crate::fs::starred::is_virtual(path) { return Ok(true); }
-    let p = path.to_path_buf();
-    let (tx, rx) = crossbeam_channel::bounded(1);
-    std::thread::spawn(move || {
-        let r = match std::fs::metadata(&p) {
-            Ok(m) if m.is_dir() => std::fs::read_dir(&p).map(|_| true).map_err(|e| e.to_string()),
-            Ok(_) => Ok(false),
-            Err(e) => Err(e.to_string()),
-        };
-        let _ = tx.send(r);
-    });
-    rx.recv_timeout(Duration::from_millis(400)).unwrap_or_else(|_| Err("not responding".into()))
+    probe_dirs(std::slice::from_ref(&path.to_path_buf())).pop().unwrap_or(Ok(false))
+}
+
+/// `probe_dir` for several paths in parallel, sharing one 400 ms deadline.
+fn probe_dirs(paths: &[PathBuf]) -> Vec<Result<bool, String>> {
+    let pending: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            if crate::fs::starred::is_virtual(path) {
+                return None;
+            }
+            let p = path.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            std::thread::spawn(move || {
+                let r = match std::fs::metadata(&p) {
+                    Ok(m) if m.is_dir() => std::fs::read_dir(&p).map(|_| true).map_err(|e| e.to_string()),
+                    Ok(_) => Ok(false),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(r);
+            });
+            Some(rx)
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    pending
+        .into_iter()
+        .map(|rx| match rx {
+            None => Ok(true),
+            Some(rx) => rx.recv_deadline(deadline).unwrap_or_else(|_| Err(NOT_RESPONDING.into())),
+        })
+        .collect()
 }
 
 /// Commands that still fire while a text field has focus.
