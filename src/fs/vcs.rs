@@ -210,6 +210,46 @@ fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+/// Whether resolving `path` passes through /proc, whose `self` links lead elsewhere
+/// for Cockpit than for the command it runs (different working directory and pid).
+fn via_proc(path: &Path) -> bool {
+    use std::path::Component;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    let push = |rest: &mut Vec<_>, path: &Path| {
+        for c in path.components().rev() {
+            rest.push(c.as_os_str().to_owned());
+        }
+    };
+    push(&mut rest, path);
+    let (mut resolved, mut links) = (PathBuf::from("/"), 0);
+    while let Some(part) = rest.pop() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) => resolved = PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                if next.starts_with("/proc") {
+                    return true;
+                }
+                match std::fs::read_link(&next) {
+                    Ok(target) => {
+                        links += 1;
+                        if links > 40 {
+                            return true;
+                        }
+                        push(&mut rest, &target);
+                    }
+                    Err(_) => resolved = next,
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Reads a small regular file without blocking on a FIFO or opening a device.
 /// `Ok(None)` if it doesn't exist.
 fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -220,6 +260,9 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
             path.display()
         )
     };
+    if via_proc(path) {
+        return Err(unsupported());
+    }
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Ok(meta) if meta.is_file() && meta.len() <= 65536 => {}
@@ -249,7 +292,7 @@ fn jj_check_config(root: &Path) -> Result<(), String> {
     let dot_jj = root.join(".jj");
     // A secondary workspace names its repository in `.jj/repo`, read verbatim by jj.
     let repo = match dot_jj.join("repo") {
-        dir if dir.is_dir() => dir,
+        dir if dir.is_dir() && !via_proc(&dir) => dir,
         file => match read_regular(&file)? {
             Some(target) => dot_jj.join(std::ffi::OsStr::from_bytes(&target)),
             None => file,
@@ -260,13 +303,13 @@ fn jj_check_config(root: &Path) -> Result<(), String> {
         repo.join("config.toml"),
         dot_jj.join("workspace-config.toml"),
     ] {
-        if file.symlink_metadata().is_ok()
-            && !file
-                .canonicalize()
+        let trusted_symlink = || {
+            file.canonicalize()
                 .ok()
                 .zip(trusted.as_ref())
                 .is_some_and(|(target, dir)| target.starts_with(dir))
-        {
+        };
+        if via_proc(&file) || file.symlink_metadata().is_ok() && !trusted_symlink() {
             return Err(format!(
                 "Not checked: jj would load config stored in the repository ({})",
                 file.display()
@@ -313,7 +356,10 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
                     return None;
                 }
             }
-            if matches!(bytes.as_slice(), b"" | b"." | b"..") {
+            // Breezy decodes escapes as UTF-8, replacing invalid sequences.
+            if std::str::from_utf8(&bytes).is_err()
+                || matches!(bytes.as_slice(), b"" | b"." | b"..")
+            {
                 return None;
             }
             if i > 0 {
@@ -324,6 +370,12 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
         Some(out.into())
     }
     fn plain_conf(text: &str) -> Option<std::collections::HashMap<&str, &str>> {
+        // ConfigObj also splits lines at '\r' and Unicode separators, even in comments.
+        if text.contains(|c: char| {
+            (c.is_control() && c != '\n' && c != '\t') || "\u{2028}\u{2029}\u{feff}".contains(c)
+        }) {
+            return None;
+        }
         let mut values = std::collections::HashMap::new();
         for line in text.split('\n') {
             let line = line.trim_matches([' ', '\t']);
@@ -357,6 +409,9 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
             return refuse("branch references nest too deeply");
         }
         let mut branches = vec![dir.join(".bzr/branch")];
+        if via_proc(&dir) {
+            return refuse(format!("branch location {} is not stable", dir.display()));
+        }
         if let Ok(entries) = std::fs::read_dir(dir.join(".bzr/branches")) {
             branches.extend(entries.flatten().map(|e| e.path()));
         }
@@ -999,6 +1054,9 @@ mod tests {
         let repo = inspect(&root.join("ws"), [false, true, false, false]).unwrap();
         assert_eq!(repo.state, "Status unavailable");
         assert!(repo.details.contains("config.toml"), "{}", repo.details);
+        std::fs::remove_file(ws.join("repo")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd/main/.jj/repo", ws.join("repo")).unwrap();
+        assert!(jj_check_config(&root.join("ws")).is_err());
         // A FIFO is refused instead of blocking the check.
         std::fs::remove_file(ws.join("repo")).unwrap();
         let fifo = std::ffi::CString::new(ws.join("repo").as_os_str().as_bytes()).unwrap();
@@ -1036,10 +1094,19 @@ mod tests {
             ),
             (format!("bound_location = {url} # comment\n"), false),
             (format!("bound_location = {url}\rbound = True\n"), false),
+            (format!("# note\rstacked_on_location = {remote}\n"), false),
+            (
+                format!("# note\u{2028}stacked_on_location = {remote}\n"),
+                false,
+            ),
         ] {
             std::fs::write(&conf, &text).unwrap();
             assert_eq!(breezy_check_locations(root).is_ok(), ok, "{text:?}");
         }
+        // Breezy runs in the checkout; /proc/self/cwd would resolve differently here.
+        std::fs::remove_file(&conf).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd/remote.conf", &conf).unwrap();
+        assert!(breezy_check_locations(root).is_err());
         std::fs::remove_file(&conf).unwrap();
         // Forms Breezy would resolve differently are refused.
         for location in [
@@ -1049,6 +1116,8 @@ mod tests {
             format!("file://{},branch=x/", target.display()),
             format!("file://{}/../co", target.display()),
             format!("{url}\n"),
+            format!("{url}x%FF/"),
+            "file:///proc/self/cwd/".to_owned(),
         ] {
             assert!(check(&location).is_err(), "{location}");
         }
