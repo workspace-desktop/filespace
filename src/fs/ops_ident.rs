@@ -74,8 +74,9 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
 
 /// The first folder at or below the folder `root` that is on another file system than its
 /// parent (an active mount point, or a btrfs subvolume), or `None`. A recursive delete would
-/// descend into such a folder and erase the other file system's contents. Folders that cannot
-/// be read are skipped: a recursive delete cannot descend into them either.
+/// descend into such a folder and erase the other file system's contents. A folder that cannot
+/// be read is an error: it could hide a mount point, and nothing may be deleted before the
+/// whole tree has been checked.
 pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let dev = fs::symlink_metadata(root)?.dev();
     let parent = root
@@ -85,13 +86,22 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
     if fs::metadata(parent).is_ok_and(|m| m.dev() != dev) {
         return Ok(Some(root.to_path_buf()));
     }
-    for e in walkdir::WalkDir::new(root)
-        .min_depth(1)
-        .follow_links(false)
-        .into_iter()
-        .flatten()
-    {
-        if e.file_type().is_dir() && e.metadata().is_ok_and(|m| m.dev() != dev) {
+    for e in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+        let e = e.map_err(|e| {
+            let path = e
+                .path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let kind = e.io_error().map_or(ErrorKind::Other, |x| x.kind());
+            io::Error::new(
+                kind,
+                format!(
+                    "“{path}” could not be checked: {}",
+                    e.io_error().map_or(e.to_string(), super::ops::io_msg)
+                ),
+            )
+        })?;
+        if e.file_type().is_dir() && e.metadata()?.dev() != dev {
             return Ok(Some(e.into_path()));
         }
     }

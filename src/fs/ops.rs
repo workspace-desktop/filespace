@@ -4556,6 +4556,15 @@ mod tests {
             assert!(e.to_string().contains("mounted file system"), "{e}");
         }
         assert!(remove_tree(&t.p("d")).is_ok() && !t.p("d").exists());
+        // an unreadable folder could hide a mount: nothing is deleted before it is checked
+        write(&t.p("e/sibling"), "s");
+        fs::create_dir(t.p("e/locked")).unwrap();
+        fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(t.p("e/locked")).is_err() {
+            assert!(remove_tree(&t.p("e")).is_err());
+            assert_eq!(read(&t.p("e/sibling")), "s");
+        }
+        fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------
