@@ -180,6 +180,8 @@ impl Invocation {
         for p in selection {
             let abs = if p.is_absolute() { p.clone() } else { current_dir.join(p) };
             let arg = match abs.strip_prefix(current_dir) {
+                // `./-rf`, so a file name can't be read as an option
+                Ok(rel) if rel.as_os_str().as_bytes().starts_with(b"-") => Path::new(".").join(rel).into_os_string(),
                 Ok(rel) if !rel.as_os_str().is_empty() => rel.as_os_str().to_os_string(),
                 _ => abs.as_os_str().to_os_string(),
             };
@@ -307,6 +309,8 @@ mod tests {
             os("file:///home/u/dir/a%20b.txt\nfile:///home/u/dir/sub/c\nfile:///etc/x\nfile:///home/u/dir/rel\n")
         );
         assert_eq!(get("NAUTILUS_SCRIPT_CURRENT_URI"), os("file:///home/u/dir"));
+        let dashed = Invocation::new(&[PathBuf::from("/home/u/dir/-rf"), PathBuf::from("/home/u/dir/sub/-n")], cwd);
+        assert_eq!(dashed.args, [os("./-rf"), os("sub/-n")]);
         let empty = Invocation::new(&[], cwd);
         assert!(empty.args.is_empty());
         assert_eq!(empty.env[0].1, os(""));
@@ -334,7 +338,7 @@ mod tests {
         }
         let text = fs::read_to_string(&out).unwrap();
         let expected = format!(
-            "{w}\narg:-x\narg:/tmp\n{w}/-x\n/tmp\n{u}\n",
+            "{w}\narg:./-x\narg:/tmp\n{w}/-x\n/tmp\n{u}\n",
             w = fs::canonicalize(&work).unwrap().display(),
             u = file_uri(&work)
         );
