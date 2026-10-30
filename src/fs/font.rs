@@ -111,6 +111,37 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+/// Upper bound on cmap work spent discovering sample characters.
+const PROBE_WORK: usize = 1 << 26;
+/// Rough cost of one `Face::glyph_index` lookup, which tries every Unicode subtable in turn.
+/// Rejects character maps whose lookups would be pathologically slow (huge record lists, or
+/// long linearly scanned format 13 subtables), since text shaping pays this per character too.
+fn cmap_cost(face: &ttf_parser::Face) -> Result<usize, String> {
+    let complex = || Err("This font has an unusually complex character map".to_string());
+    let Some(cmap) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"cmap")) else {
+        return Ok(1);
+    };
+    let u16be = |o: usize| cmap.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let records = u16be(2).unwrap_or(0);
+    if records > 64 {
+        return complex();
+    }
+    let mut cost = 1;
+    for r in 0..records {
+        let Ok(offset) = u32be(cmap, 4 + r * 8 + 4) else {
+            continue;
+        };
+        cost += match u16be(offset) {
+            // Format 13 is searched group by group.
+            Some(13) => u32be(cmap, offset + 12).unwrap_or(0),
+            _ => 16,
+        };
+    }
+    if cost > 1 << 16 {
+        return complex();
+    }
+    Ok(cost)
+}
 fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
     use resvg::{tiny_skia, usvg};
     if cancel.load(Ordering::Relaxed) {
@@ -130,6 +161,7 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         .or_else(|| name(ttf_parser::name_id::SUBFAMILY))
         .unwrap_or_default();
     let glyphs = face.number_of_glyphs();
+    let cost = cmap_cost(&face)?;
     let latin = "AaBbCc".chars().all(|c| face.glyph_index(c).is_some());
     let samples: Vec<(u32, u32, String)> = if latin {
         vec![
@@ -142,22 +174,21 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
             (30, 755, "Sphinx of black quartz, judge my vow.".into()),
         ]
     } else {
+        // Probe codepoints ourselves instead of `Subtable::codepoints`, which walks every
+        // range of a crafted cmap in full and cannot be stopped.
+        let budget = (PROBE_WORK / cost).max(1);
         let mut chars = std::collections::BTreeSet::new();
-        if let Some(cmap) = face.tables().cmap {
-            for table in cmap.subtables {
-                if table.is_unicode() {
-                    table.codepoints(|code| {
-                        if chars.len() < 96 {
-                            if let Some(c) = char::from_u32(code)
-                                .filter(|c| !c.is_control() && !c.is_whitespace())
-                            {
-                                if face.glyph_index(c).is_some() {
-                                    chars.insert(c);
-                                }
-                            }
-                        }
-                    });
-                }
+        for (i, code) in (0x21..0x40000).take(budget).enumerate() {
+            if chars.len() >= 96 {
+                break;
+            }
+            if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            if let Some(c) = char::from_u32(code).filter(|c| !c.is_control() && !c.is_whitespace())
+                && face.glyph_index(c).is_some()
+            {
+                chars.insert(c);
             }
         }
         if chars.is_empty() {
@@ -294,5 +325,50 @@ mod tests {
         assert!(unpack_woff(&data).is_err());
         assert!(render(fixture(), &AtomicBool::new(true)).is_err());
         assert!(render(vec![0; 100], &AtomicBool::new(false)).is_err());
+    }
+    /// The fixture font with its `cmap` replaced by `records` copies of one subtable.
+    fn with_cmap(records: u16, subtable: &[u8]) -> Vec<u8> {
+        let mut data = fixture();
+        let n = u16::from_be_bytes(data[4..6].try_into().unwrap()) as usize;
+        let r = (0..n).map(|i| 12 + i * 16).find(|&r| &data[r..r + 4] == b"cmap").unwrap();
+        let mut cmap = vec![0, 0];
+        cmap.extend(records.to_be_bytes());
+        let offset = 4 + records as u32 * 8;
+        for _ in 0..records {
+            cmap.extend([0, 3, 0, 4]);
+            cmap.extend(offset.to_be_bytes());
+        }
+        cmap.extend_from_slice(subtable);
+        let start = data.len() as u32;
+        data[r + 8..r + 12].copy_from_slice(&start.to_be_bytes());
+        data[r + 12..r + 16].copy_from_slice(&(cmap.len() as u32).to_be_bytes());
+        data.extend(cmap);
+        data
+    }
+    fn groups(format: u16, groups: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut t = format.to_be_bytes().to_vec();
+        t.extend([0, 0]);
+        t.extend((16 + groups.len() as u32 * 12).to_be_bytes());
+        t.extend([0; 4]);
+        t.extend((groups.len() as u32).to_be_bytes());
+        for &(a, b, g) in groups {
+            t.extend(a.to_be_bytes());
+            t.extend(b.to_be_bytes());
+            t.extend(g.to_be_bytes());
+        }
+        t
+    }
+    #[test]
+    fn hostile_cmaps_finish_quickly() {
+        let cancel = AtomicBool::new(false);
+        // One format 12 group covering almost all of u32: walking it would take billions of steps.
+        let start = std::time::Instant::now();
+        let _ = render(with_cmap(1, &groups(12, &[(0x100, 0xFFFF_FFF0, 1)])), &cancel);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+        // Long linearly searched format 13 tables and huge record lists are rejected up front.
+        let many: Vec<_> = (0..100_000).map(|i| (0x1000_0000 + i * 2, 0x1000_0000 + i * 2, 1)).collect();
+        assert!(render(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex")));
+        let one = groups(12, &[(0x100, 0x200, 1)]);
+        assert!(render(with_cmap(65, &one), &cancel).is_err_and(|e| e.contains("complex")));
     }
 }
