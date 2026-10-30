@@ -146,12 +146,25 @@ commands! {
 pub enum Action {
     Run(CommandId),
     /// Navigate the given tab (or the focused tab when `None`).
-    Navigate { tab: Option<TabId>, path: PathBuf, dest: Destination },
+    Navigate {
+        tab: Option<TabId>,
+        path: PathBuf,
+        dest: Destination,
+    },
     /// Open a path: folders navigate, files launch with the default app.
-    Open { path: PathBuf, dest: Destination },
+    Open {
+        path: PathBuf,
+        dest: Destination,
+    },
     /// Reveal: navigate to the parent and put the cursor on the item.
-    Reveal { path: PathBuf, dest: Destination },
-    OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },
+    Reveal {
+        path: PathBuf,
+        dest: Destination,
+    },
+    OpenWithApp {
+        paths: Vec<PathBuf>,
+        desktop_id: String,
+    },
     /// Run a program the user just confirmed, if it is still the file they were asked about.
     RunProgram(crate::fs::launch::ProgramStamp),
     /// Run a user script with the current targets (Nautilus-compatible environment).
@@ -161,27 +174,76 @@ pub enum Action {
     /// Change the "Display newly opened folders as" option.
     SetNewFolderView(crate::config::NewFolderView),
     FocusPanel(PanelId),
-    SelectColumnItem { tab: TabId, dir: PathBuf, path: PathBuf },
-    ActivateTab { panel: PanelId, index: usize },
-    CloseTabAt { panel: PanelId, index: usize },
-    MoveTab { from: PanelId, index: usize, to: PanelId, to_index: usize },
+    SelectColumnItem {
+        tab: TabId,
+        dir: PathBuf,
+        path: PathBuf,
+    },
+    ActivateTab {
+        panel: PanelId,
+        index: usize,
+    },
+    CloseTabAt {
+        panel: PanelId,
+        index: usize,
+    },
+    MoveTab {
+        from: PanelId,
+        index: usize,
+        to: PanelId,
+        to_index: usize,
+    },
     /// Move a tab into a new split next to `target`.
-    SplitWithTab { from: PanelId, index: usize, target: PanelId, axis: crate::workspace::Axis, new_first: bool },
-    Copy { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Move { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Link { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    SplitWithTab {
+        from: PanelId,
+        index: usize,
+        target: PanelId,
+        axis: crate::workspace::Axis,
+        new_first: bool,
+    },
+    Copy {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Link {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     TrashPaths(Vec<PathBuf>),
     DeletePaths(Vec<PathBuf>),
     /// Commit an inline/batch rename: (old path, new file name).
     RenameMany(Vec<(PathBuf, String)>),
-    CreateFolder { dir: PathBuf, name: String },
-    CreateFile { dir: PathBuf, name: String },
-    CreateFromTemplate { template: PathBuf, dir: PathBuf },
+    CreateFolder {
+        dir: PathBuf,
+        name: String,
+    },
+    CreateFile {
+        dir: PathBuf,
+        name: String,
+    },
+    CreateFromTemplate {
+        template: PathBuf,
+        dir: PathBuf,
+    },
     /// Extract archives into `dest_dir` (a tracked job).
-    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    Extract {
+        archives: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     /// Create the archive `dest` from `sources` (a tracked job).
-    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: crate::fs::archive::ArchiveFormat },
-    SetStarred { paths: Vec<PathBuf>, starred: bool },
+    Compress {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        format: crate::fs::archive::ArchiveFormat,
+    },
+    SetStarred {
+        paths: Vec<PathBuf>,
+        starred: bool,
+    },
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
@@ -189,7 +251,11 @@ pub enum Action {
     DeleteLayout(String),
     SaveLayout(String),
     /// Ask for confirmation, then run the inner action.
-    Confirm { title: String, message: String, then: Box<Action> },
+    Confirm {
+        title: String,
+        message: String,
+        then: Box<Action>,
+    },
     /// Show a transient notification.
     Toast(String),
 }
@@ -289,10 +355,10 @@ impl Keymap {
                 continue;
             }
             for k in self.keys_for(other) {
-                if let Some(c) = Chord::parse(&k) {
-                    if mine.contains(&c) {
-                        out.push((c.display(), other));
-                    }
+                if let Some(c) = Chord::parse(&k)
+                    && mine.contains(&c)
+                {
+                    out.push((c.display(), other));
                 }
             }
         }

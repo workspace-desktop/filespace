@@ -91,12 +91,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             let indent = rect.left() + 6.0 + d as f32 * INDENT;
             let resp = ui.interact(rect, Id::new(("row", tab.id, &e.path)), Sense::click_and_drag());
             let caret_rect = Rect::from_center_size(egui::pos2(indent + 10.0, rect.center().y), vec2(20.0, row_h));
-            let icon_rect = Rect::from_center_size(egui::pos2(indent + 24.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+            let icon_rect =
+                Rect::from_center_size(egui::pos2(indent + 24.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
             let text_x = icon_rect.right() + 10.0;
             let text_w = (rect.right() - text_x - 8.0).max(8.0);
             let name = env.display_name(e);
             let cut = env.is_cut(&e.path);
-            let pre = painter.layout_job(env.name_job(name, theme.text, theme.accent, &env.font, text_w, 1, Align::LEFT));
+            let pre =
+                painter.layout_job(env.name_job(name, theme.text, theme.accent, &env.font, text_w, 1, Align::LEFT));
             let drag_zone = Rect::from_x_y_ranges(icon_rect.left() - 4.0..=text_x + pre.size().x + 6.0, rect.y_range());
             let out = item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
             if out.drop_ok {
@@ -125,7 +127,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             }
             if e.is_dir() {
                 let loading = expanded && !tab.tree_children.contains_key(&e.path);
-                let glyph = if expanded { egui_phosphor::regular::CARET_DOWN } else { egui_phosphor::regular::CARET_RIGHT };
+                let glyph =
+                    if expanded { egui_phosphor::regular::CARET_DOWN } else { egui_phosphor::regular::CARET_RIGHT };
                 let c = if selected { theme.selection_text } else { theme.text_dim };
                 let c = if loading { c.gamma_multiply(0.5) } else { c };
                 painter.text(caret_rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(13.0), c);

@@ -47,24 +47,55 @@ pub type JobId = u64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpRequest {
-    Copy { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Move { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Copy {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     /// Create symlinks in `dest_dir` pointing at the sources.
-    Link { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    Link {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     /// Copy each source next to itself as "name (copy).ext".
-    Duplicate { sources: Vec<PathBuf> },
-    Trash { paths: Vec<PathBuf> },
-    Delete { paths: Vec<PathBuf> },
+    Duplicate {
+        sources: Vec<PathBuf>,
+    },
+    Trash {
+        paths: Vec<PathBuf>,
+    },
+    Delete {
+        paths: Vec<PathBuf>,
+    },
     /// (old path, new file name in the same folder). Handles swaps/cycles via temp staging
     /// and case-only renames.
-    Rename { items: Vec<(PathBuf, String)> },
-    CreateDir { path: PathBuf },
-    CreateFile { path: PathBuf },
-    FromTemplate { template: PathBuf, dest_dir: PathBuf },
+    Rename {
+        items: Vec<(PathBuf, String)>,
+    },
+    CreateDir {
+        path: PathBuf,
+    },
+    CreateFile {
+        path: PathBuf,
+    },
+    FromTemplate {
+        template: PathBuf,
+        dest_dir: PathBuf,
+    },
     /// Extract each archive into `dest_dir` (smart extraction, see `archive::extract`).
-    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    Extract {
+        archives: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     /// Create the archive `dest` (made unique if taken) from `sources`, which share a folder.
-    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: ArchiveFormat },
+    Compress {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        format: ArchiveFormat,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -185,7 +216,11 @@ enum Task {
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
     /// Undo of an overwriting copy/move (see `UndoRecord::Replaced`).
-    UndoReplaced { moves: Vec<(PathBuf, PathBuf)>, created: Vec<PathBuf>, replaced: Vec<TrashRef> },
+    UndoReplaced {
+        moves: Vec<(PathBuf, PathBuf)>,
+        created: Vec<PathBuf>,
+        replaced: Vec<TrashRef>,
+    },
 }
 
 /// `lstat` identity of each item the task will act on, taken when the user acted.
@@ -258,7 +293,8 @@ impl OpService {
             .spawn(move || {
                 for job in rx {
                     let id = job.id;
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx)));
+                    let r =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Runner::run(job, &sh, &ctx, &etx)));
                     if r.is_err() {
                         // keep the queue alive; report the job as failed
                         let state = JobState::Failed("Internal error during the operation".into());
@@ -266,7 +302,13 @@ impl OpService {
                             s.status.state = state.clone();
                             s.finished_at = Some(Instant::now());
                         }
-                        let _ = etx.send(OpEvent::Finished { id, state, touched_dirs: Vec::new(), created: Vec::new(), undo: None });
+                        let _ = etx.send(OpEvent::Finished {
+                            id,
+                            state,
+                            touched_dirs: Vec::new(),
+                            created: Vec::new(),
+                            undo: None,
+                        });
                         crate::ui::wake::request(&ctx);
                     }
                 }
@@ -318,12 +360,9 @@ impl OpService {
         let mut pinned = Vec::new();
         let task = match rec {
             UndoRecord::Renames(pairs) => {
-                let same_dir = pairs.iter().all(|(cur, orig)| cur.parent() == orig.parent() && orig.file_name().is_some());
-                if same_dir {
-                    Task::RenameBack(pairs)
-                } else {
-                    Task::MoveBack(pairs)
-                }
+                let same_dir =
+                    pairs.iter().all(|(cur, orig)| cur.parent() == orig.parent() && orig.file_name().is_some());
+                if same_dir { Task::RenameBack(pairs) } else { Task::MoveBack(pairs) }
             }
             UndoRecord::Moves(pairs) => Task::MoveBack(pairs),
             UndoRecord::Created(items) => {
@@ -353,20 +392,22 @@ impl OpService {
     pub fn cancel(&self, id: JobId) {
         let jobs = self.shared.lock();
         if let Some(s) = jobs.iter().find(|s| s.status.id == id)
-            && !s.status.state.is_finished() {
-                s.cancel.store(true, Ordering::SeqCst);
-                // wake a worker parked on a conflict
-                let _ = s.decide.send((ConflictChoice::Cancel, false));
-            }
+            && !s.status.state.is_finished()
+        {
+            s.cancel.store(true, Ordering::SeqCst);
+            // wake a worker parked on a conflict
+            let _ = s.decide.send((ConflictChoice::Cancel, false));
+        }
     }
 
     /// Resolve the pending conflict of a job. `apply_to_all` reuses the choice for later conflicts.
     pub fn resolve(&self, id: JobId, choice: ConflictChoice, apply_to_all: bool) {
         let jobs = self.shared.lock();
         if let Some(s) = jobs.iter().find(|s| s.status.id == id)
-            && matches!(s.status.state, JobState::AwaitingDecision(_)) {
-                let _ = s.decide.send((choice, apply_to_all));
-            }
+            && matches!(s.status.state, JobState::AwaitingDecision(_))
+        {
+            let _ = s.decide.send((choice, apply_to_all));
+        }
     }
 
     /// Remove a finished job from `jobs()`.
@@ -429,7 +470,9 @@ fn title_for(task: &Task, undo: bool) -> String {
             OpRequest::CreateFile { path } => format!("Creating “{}”", display_name(path)),
             OpRequest::FromTemplate { template, .. } => format!("Creating “{}”", display_name(template)),
             OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
-            OpRequest::Compress { sources, dest, .. } => format!("Compressing {} to “{}”", what(sources), display_name(dest)),
+            OpRequest::Compress { sources, dest, .. } => {
+                format!("Compressing {} to “{}”", what(sources), display_name(dest))
+            }
         },
         Task::RenameBack(pairs) => {
             let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
@@ -476,7 +519,8 @@ mod trash_bk {
         let (Some(root), Some(stem)) = (info.parent().and_then(Path::parent), info.file_stem()) else {
             return Err("Invalid Trash entry".into());
         };
-        crate::fs::trash::restore_entry(&root.join("files").join(stem), info, &item.original_path()).map_err(|e| io_msg(&e))
+        crate::fs::trash::restore_entry(&root.join("files").join(stem), info, &item.original_path())
+            .map_err(|e| io_msg(&e))
     }
 }
 
@@ -501,7 +545,11 @@ fn trash_ids(items: &[trash::TrashItem]) -> HashSet<OsString> {
 /// entry id) and was trashed from exactly that path. `None` when there is no such entry or
 /// more than one (e.g. another program trashed an item of the same name concurrently): then
 /// we cannot know which one is ours, and guessing could restore someone else's item.
-fn match_new_entries(before: &HashSet<OsString>, after: &[trash::TrashItem], originals: &[PathBuf]) -> Vec<Option<OsString>> {
+fn match_new_entries(
+    before: &HashSet<OsString>,
+    after: &[trash::TrashItem],
+    originals: &[PathBuf],
+) -> Vec<Option<OsString>> {
     originals
         .iter()
         .map(|orig| {
@@ -652,7 +700,7 @@ impl<'a> Runner<'a> {
             }
         }
         let _ = events.send(OpEvent::Finished { id: job.id, state, touched_dirs: touched, created, undo });
-        crate::ui::wake::request(&ctx);
+        crate::ui::wake::request(ctx);
     }
 
     fn canceled(&self) -> bool {
@@ -670,7 +718,7 @@ impl<'a> Runner<'a> {
                 s.status = self.st.clone();
             }
         }
-        crate::ui::wake::request(&self.ctx);
+        crate::ui::wake::request(self.ctx);
     }
 
     fn set_state(&mut self, s: JobState) {
@@ -699,9 +747,10 @@ impl<'a> Runner<'a> {
 
     fn touch(&mut self, dir: Option<&Path>) {
         if let Some(d) = dir
-            && !d.as_os_str().is_empty() {
-                self.touched.push(d.to_path_buf());
-            }
+            && !d.as_os_str().is_empty()
+        {
+            self.touched.push(d.to_path_buf());
+        }
     }
 
     fn item_done(&mut self) {
@@ -740,7 +789,9 @@ impl<'a> Runner<'a> {
     fn note_created(&mut self, p: &Path) {
         match Ident::lstat(p) {
             Ok(id) => self.undo_created.push((p.to_path_buf(), id)),
-            Err(e) => self.err(p, format!("Created, but it could not be examined ({}); Undo will not remove it", io_msg(&e))),
+            Err(e) => {
+                self.err(p, format!("Created, but it could not be examined ({}); Undo will not remove it", io_msg(&e)))
+            }
         }
     }
 
@@ -755,9 +806,10 @@ impl<'a> Runner<'a> {
             return JobState::Completed;
         }
         if !self.progressed
-            && let Some((p, m)) = self.st.errors.first() {
-                return JobState::Failed(format!("{}: {m}", display_name(p)));
-            }
+            && let Some((p, m)) = self.st.errors.first()
+        {
+            return JobState::Failed(format!("{}: {m}", display_name(p)));
+        }
         JobState::Partial
     }
 
@@ -799,7 +851,9 @@ impl<'a> Runner<'a> {
             UndoRecord::Renames(v) | UndoRecord::Moves(v) => v.is_empty(),
             UndoRecord::Created(v) => v.is_empty(),
             UndoRecord::TrashEntries(v) => v.is_empty(),
-            UndoRecord::Replaced { moves, created, replaced } => moves.is_empty() && created.is_empty() && replaced.is_empty(),
+            UndoRecord::Replaced { moves, created, replaced } => {
+                moves.is_empty() && created.is_empty() && replaced.is_empty()
+            }
         };
         (!empty).then_some(rec)
     }
@@ -827,7 +881,8 @@ impl<'a> Runner<'a> {
                 None
             }
             Task::RenameBack(pairs) => {
-                let targets: Vec<(PathBuf, Result<PathBuf, String>)> = pairs.into_iter().map(|(cur, orig)| (cur, Ok(orig))).collect();
+                let targets: Vec<(PathBuf, Result<PathBuf, String>)> =
+                    pairs.into_iter().map(|(cur, orig)| (cur, Ok(orig))).collect();
                 self.rename_to(&targets);
                 None
             }
@@ -1041,7 +1096,12 @@ impl<'a> Runner<'a> {
             self.err(src, "Source and destination are the same item");
             return Placed::failed();
         }
-        let c = Conflict { source: src.to_path_buf(), dest: dst.to_path_buf(), source_is_dir: smeta.is_dir(), dest_is_dir: dmeta.is_dir() };
+        let c = Conflict {
+            source: src.to_path_buf(),
+            dest: dst.to_path_buf(),
+            source_is_dir: smeta.is_dir(),
+            dest_is_dir: dmeta.is_dir(),
+        };
         let choice = self.ask(c);
         // the decision may have taken long: the source must still be what the user acted on
         if !matches!(choice, ConflictChoice::Cancel | ConflictChoice::Skip) && !self.verify(src, mv) {
@@ -1056,7 +1116,8 @@ impl<'a> Runner<'a> {
             ConflictChoice::KeepBoth => {
                 let parent = dst.parent().unwrap_or(Path::new("/"));
                 let name = dst.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let alt = if smeta.is_dir() { unique_dir_name(parent, &name) } else { templates::unique_name(parent, &name) };
+                let alt =
+                    if smeta.is_dir() { unique_dir_name(parent, &name) } else { templates::unique_name(parent, &name) };
                 self.place_new(src, &alt, mv)
             }
             ConflictChoice::Merge => self.merge(src, dst, mv),
@@ -1187,8 +1248,12 @@ impl<'a> Runner<'a> {
             // only an empty folder is removed; anything that arrived meanwhile keeps it
             match fs::remove_dir(src) {
                 Ok(()) => {}
-                Err(e) if is_not_empty(&e) => self.err(src, "Folder kept: it contains items added after the move started"),
-                Err(e) => self.err(src, format!("Merged, but the original folder could not be removed: {}", io_msg(&e))),
+                Err(e) if is_not_empty(&e) => {
+                    self.err(src, "Folder kept: it contains items added after the move started")
+                }
+                Err(e) => {
+                    self.err(src, format!("Merged, but the original folder could not be removed: {}", io_msg(&e)))
+                }
             }
         }
         Placed { complete, at: Some(dst.to_path_buf()) }
@@ -1267,7 +1332,9 @@ impl<'a> Runner<'a> {
     fn swap_in(&mut self, tmp: &Path, dst: &Path, old: &Ident) -> io::Result<Swap> {
         match fs::symlink_metadata(dst) {
             Ok(m) if old.unchanged(&m) => {}
-            Ok(_) => return Err(io::Error::other("The item to be replaced changed in the meantime; nothing was replaced")),
+            Ok(_) => {
+                return Err(io::Error::other("The item to be replaced changed in the meantime; nothing was replaced"));
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 rename_noreplace(tmp, dst)?;
                 return Ok(Swap::Fresh);
@@ -1301,7 +1368,9 @@ impl<'a> Runner<'a> {
                 let tmeta = fs::symlink_metadata(tmp)?;
                 let dmeta = fs::symlink_metadata(dst)?;
                 if !old.unchanged(&dmeta) {
-                    return Err(io::Error::other("The item to be replaced changed in the meantime; nothing was replaced"));
+                    return Err(io::Error::other(
+                        "The item to be replaced changed in the meantime; nothing was replaced",
+                    ));
                 }
                 if !dmeta.is_dir() && !tmeta.is_dir() {
                     // explicit user-chosen overwrite: an atomic replacing rename is intended
@@ -1523,7 +1592,13 @@ impl<'a> Runner<'a> {
         dirs.extend(man.entries.iter().filter(|e| e.src.is_dir).map(|e| at(dst_root, &e.rel)));
         for d in &dirs {
             if let Err(e) = ident::sync_dir(d) {
-                self.err(src_root, format!("Copied, but the copy could not be flushed to disk ({}); the original was kept", io_msg(&e)));
+                self.err(
+                    src_root,
+                    format!(
+                        "Copied, but the copy could not be flushed to disk ({}); the original was kept",
+                        io_msg(&e)
+                    ),
+                );
                 return false;
             }
         }
@@ -1692,13 +1767,19 @@ impl<'a> Runner<'a> {
                 for ((p, original), id) in done.into_iter().zip(ids) {
                     match id {
                         Some(id) => self.trashed.push(TrashRef { original, id }),
-                        None => self.err(&p, "Moved to Trash, but its Trash entry could not be identified; Undo will not restore it"),
+                        None => self.err(
+                            &p,
+                            "Moved to Trash, but its Trash entry could not be identified; Undo will not restore it",
+                        ),
                     }
                 }
             }
             (Err(m), _) | (_, Err(m)) => {
                 for (p, _) in done {
-                    self.err(&p, format!("Moved to Trash, but the Trash could not be read ({m}); Undo will not restore it"));
+                    self.err(
+                        &p,
+                        format!("Moved to Trash, but the Trash could not be read ({m}); Undo will not restore it"),
+                    );
                 }
             }
         }
@@ -1804,10 +1885,15 @@ impl<'a> Runner<'a> {
         let targets: Vec<(PathBuf, Result<PathBuf, String>)> = items
             .iter()
             .zip(errs)
-            .map(|((src, name), e)| (src.clone(), match e {
-                Some(msg) => Err(msg),
-                None => Ok(src.with_file_name(name)),
-            }))
+            .map(|((src, name), e)| {
+                (
+                    src.clone(),
+                    match e {
+                        Some(msg) => Err(msg),
+                        None => Ok(src.with_file_name(name)),
+                    },
+                )
+            })
             .collect();
         self.rename_to(&targets);
     }
@@ -1985,7 +2071,11 @@ impl<'a> Runner<'a> {
         self.set_state(JobState::Running);
         self.touch(path.parent());
         let name = display_name(path);
-        let r = if dir { fs::create_dir(path) } else { OpenOptions::new().write(true).create_new(true).open(path).map(|_| ()) };
+        let r = if dir {
+            fs::create_dir(path)
+        } else {
+            OpenOptions::new().write(true).create_new(true).open(path).map(|_| ())
+        };
         match r {
             Ok(()) => {
                 self.progressed = true;
@@ -2066,7 +2156,8 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     let cf = cstr(from)?;
     let ct = cstr(to)?;
     // SAFETY: both pointers are valid NUL-terminated C strings for the duration of the call.
-    let r = unsafe { libc::renameat2(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), libc::RENAME_NOREPLACE) };
+    let r =
+        unsafe { libc::renameat2(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), libc::RENAME_NOREPLACE) };
     if r == 0 {
         return Ok(());
     }
@@ -2097,7 +2188,8 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         // that folder is then replaced, which loses no file data.)
         fs::create_dir(to)?;
         let reserved = fs::symlink_metadata(to)?;
-        let still_ours = || fs::symlink_metadata(to).is_ok_and(|n| n.dev() == reserved.dev() && n.ino() == reserved.ino());
+        let still_ours =
+            || fs::symlink_metadata(to).is_ok_and(|n| n.dev() == reserved.dev() && n.ino() == reserved.ino());
         let r = if still_ours() {
             fs::rename(from, to)
         } else {
@@ -2201,9 +2293,11 @@ fn strip_copy_suffix(stem: &str) -> &str {
     }
     if let Some(rest) = stem.strip_suffix(')')
         && let Some(i) = rest.rfind(" (copy ")
-            && rest[i + 7..].chars().all(|c| c.is_ascii_digit()) && i + 7 < rest.len() {
-                return &stem[..i];
-            }
+        && rest[i + 7..].chars().all(|c| c.is_ascii_digit())
+        && i + 7 < rest.len()
+    {
+        return &stem[..i];
+    }
     stem
 }
 
@@ -2288,7 +2382,8 @@ pub fn validate_renames(items: &[(PathBuf, String)]) -> Vec<Option<String>> {
                 continue;
             }
             let Ok(dm) = fs::symlink_metadata(dst) else { continue };
-            let vacated = items.iter().enumerate().any(|(j, (s, _))| j != i && s == dst && errs[j].is_none() && targets[j] != *s);
+            let vacated =
+                items.iter().enumerate().any(|(j, (s, _))| j != i && s == dst && errs[j].is_none() && targets[j] != *s);
             if vacated {
                 continue;
             }
@@ -2585,7 +2680,11 @@ mod tests {
         write(&t.p("dst/m/keep.txt"), "other");
         let mut s = svc();
         let id = s.submit(OpRequest::Move { sources: vec![t.p("src/x"), t.p("src/m")], dest_dir: t.p("dst") });
-        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false), (ConflictChoice::Merge, false), (ConflictChoice::Skip, false)]);
+        let d = wait_with(
+            &mut s,
+            id,
+            &[(ConflictChoice::Overwrite, false), (ConflictChoice::Merge, false), (ConflictChoice::Skip, false)],
+        );
         assert_eq!(d.state, JobState::Partial);
         assert_eq!(read(&t.p("dst/x")), "file");
         // the skipped child stays in the source; its folder is not deleted
@@ -2621,7 +2720,10 @@ mod tests {
         assert!(!t.p("D").exists());
 
         // chain A→B, B→C, C→D... with D free
-        let d = run(&mut s, OpRequest::Rename { items: vec![(t.p("A"), "B".into()), (t.p("B"), "C".into()), (t.p("C"), "D".into())] });
+        let d = run(
+            &mut s,
+            OpRequest::Rename { items: vec![(t.p("A"), "B".into()), (t.p("B"), "C".into()), (t.p("C"), "D".into())] },
+        );
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!((read(&t.p("B")), read(&t.p("C")), read(&t.p("D"))), ("a".into(), "b".into(), "c".into()));
     }
@@ -2742,7 +2844,13 @@ mod tests {
         s.dismiss(id);
         assert!(!s.jobs().iter().any(|j| j.id == id));
         assert_eq!(
-            title_for(&Task::Req(OpRequest::Copy { sources: vec!["/a".into(), "/b".into(), "/c".into()], dest_dir: "/home/u/Documents".into() }), false),
+            title_for(
+                &Task::Req(OpRequest::Copy {
+                    sources: vec!["/a".into(), "/b".into(), "/c".into()],
+                    dest_dir: "/home/u/Documents".into()
+                }),
+                false
+            ),
             "Copying 3 items to Documents"
         );
     }
@@ -2831,7 +2939,8 @@ mod tests {
 
         /// Inside the test's own temp dir (cleaned up with it) when there is one.
         fn root(p: &Path) -> PathBuf {
-            match p.ancestors().find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("cockpit-ops-"))) {
+            match p.ancestors().find(|a| a.file_name().is_some_and(|n| n.to_string_lossy().starts_with("cockpit-ops-")))
+            {
                 Some(t) => t.join(".faketrash"),
                 None => std::env::temp_dir().join(format!("cockpit-ops-faketrash-{}", std::process::id())),
             }
@@ -3141,7 +3250,11 @@ mod tests {
         let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
         assert_eq!(d.state, JobState::Partial);
         assert_eq!(read(&t.p("dst/notrash.txt")), "new");
-        assert!(d.status.errors.iter().any(|(_, m)| m.contains("could not be moved to the Trash")), "{:?}", d.status.errors);
+        assert!(
+            d.status.errors.iter().any(|(_, m)| m.contains("could not be moved to the Trash")),
+            "{:?}",
+            d.status.errors
+        );
         assert!(d.undo.is_none());
     }
 
@@ -3217,7 +3330,11 @@ mod tests {
         let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, false)]);
         fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(d.state, JobState::Partial);
-        assert!(d.status.errors.iter().any(|(p, m)| *p == t.p("ro/d") && m.contains("could not be removed")), "{:?}", d.status.errors);
+        assert!(
+            d.status.errors.iter().any(|(p, m)| *p == t.p("ro/d") && m.contains("could not be removed")),
+            "{:?}",
+            d.status.errors
+        );
         assert_eq!(read(&t.p("dst/d/a.txt")), "A");
         assert!(t.p("ro/d").is_dir());
     }
@@ -3232,7 +3349,13 @@ mod tests {
         write(&t.p("src/c.txt"), "c");
         fs::create_dir(t.p("dst")).unwrap();
         let mut s = svc();
-        let d = run(&mut s, OpRequest::Copy { sources: vec![t.p("src/a.txt"), t.p("src/b.txt"), t.p("src/c.txt")], dest_dir: t.p("dst") });
+        let d = run(
+            &mut s,
+            OpRequest::Copy {
+                sources: vec![t.p("src/a.txt"), t.p("src/b.txt"), t.p("src/c.txt")],
+                dest_dir: t.p("dst"),
+            },
+        );
         assert_eq!(d.state, JobState::Completed);
         // after the copy: one copy is edited in place, one is replaced by another file
         write(&t.p("dst/a.txt"), "edited by the user");
@@ -3328,7 +3451,10 @@ mod tests {
         fs::create_dir_all(t.p("out")).unwrap();
         let mut s = svc();
         let dest = t.p(&format!("out/Pack{}", format.extension()));
-        let d = run(&mut s, OpRequest::Compress { sources: vec![t.p("src/a"), t.p("src/b.txt")], dest: dest.clone(), format });
+        let d = run(
+            &mut s,
+            OpRequest::Compress { sources: vec![t.p("src/a"), t.p("src/b.txt")], dest: dest.clone(), format },
+        );
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!(d.created, vec![dest.clone()]);
         assert_eq!(d.touched, vec![t.p("out")]);
@@ -3364,7 +3490,10 @@ mod tests {
         write(&t.p("one.txt"), "1");
         let mut s = svc();
         let good = t.p(&format!("good{}", format.extension()));
-        assert_eq!(run(&mut s, OpRequest::Compress { sources: vec![t.p("one.txt")], dest: good.clone(), format }).state, JobState::Completed);
+        assert_eq!(
+            run(&mut s, OpRequest::Compress { sources: vec![t.p("one.txt")], dest: good.clone(), format }).state,
+            JobState::Completed
+        );
         let bad = t.p(&format!("bad{}", format.extension()));
         write(&bad, "this is not an archive");
         fs::create_dir_all(t.p("out")).unwrap();
@@ -3391,7 +3520,14 @@ mod tests {
         let t = TempDir::new("arcself");
         write(&t.p("d/f.txt"), "x");
         let mut s = svc();
-        let d = run(&mut s, OpRequest::Compress { sources: vec![t.p("d")], dest: t.p(&format!("d/self{}", format.extension())), format });
+        let d = run(
+            &mut s,
+            OpRequest::Compress {
+                sources: vec![t.p("d")],
+                dest: t.p(&format!("d/self{}", format.extension())),
+                format,
+            },
+        );
         assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
         assert_eq!(fs::read_dir(t.p("d")).unwrap().count(), 1);
         // a source replaced after selection is not archived

@@ -58,7 +58,9 @@ impl AudioVisual {
             return;
         }
         if duration > 1800. {
-            *self.result.lock().unwrap() = Some(Err("Audio visualization is limited to tracks up to 30 minutes. Playback is still available.".into()));
+            *self.result.lock().unwrap() = Some(Err(
+                "Audio visualization is limited to tracks up to 30 minutes. Playback is still available.".into(),
+            ));
             return;
         }
         let (cancel, out, ctx) = (self.cancel.clone(), self.result.clone(), ctx.clone());
@@ -85,8 +87,7 @@ fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, 
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let tool = crate::fs::launch::find_in_path("ffmpeg")
-        .ok_or("Install ffmpeg to enable audio visualizations")?;
+    let tool = crate::fs::launch::find_in_path("ffmpeg").ok_or("Install ffmpeg to enable audio visualizations")?;
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     let filter = match mode {
         AudioView::Waveform => {
@@ -131,10 +132,7 @@ fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, 
     // The filters buffer decoded audio; cap helper address space as well as output and time.
     unsafe {
         command.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 1024 * 1024 * 1024,
-                rlim_max: 1024 * 1024 * 1024,
-            };
+            let limit = libc::rlimit { rlim_cur: 1024 * 1024 * 1024, rlim_max: 1024 * 1024 * 1024 };
             if libc::setrlimit(libc::RLIMIT_AS, &limit) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -173,11 +171,7 @@ fn render(path: &Path, mode: AudioView, cancel: &AtomicBool) -> Result<Vec<u8>, 
                     }
                     bytes.extend_from_slice(&chunk[..n]);
                 }
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) => {}
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => {}
                 Err(e) => return Err(e.to_string()),
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -210,12 +204,7 @@ mod tests {
     #[test]
     fn cancelled_analysis_never_starts_helper() {
         assert_eq!(
-            render(
-                Path::new("/nonexistent"),
-                AudioView::Waveform,
-                &AtomicBool::new(true)
-            )
-            .unwrap_err(),
+            render(Path::new("/nonexistent"), AudioView::Waveform, &AtomicBool::new(true)).unwrap_err(),
             "Cancelled"
         );
     }
@@ -264,15 +253,7 @@ mod tests {
         let path = dir.join("tone.wav");
         assert!(
             Command::new("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "sine=frequency=440:duration=1",
-                    "-y"
-                ])
+                .args(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-y"])
                 .arg(&path)
                 .status()
                 .unwrap()

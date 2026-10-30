@@ -60,3 +60,10 @@ strip = true
 # deprecated ENOATTR alias; retain the upstream implementation with that alias fixed.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+
+[lints.clippy]
+# Kept as style choices; CI denies every other warning.
+field_reassign_with_default = "allow"
+too_many_arguments = "allow"
+nonminimal_bool = "allow"
+manual_checked_ops = "allow"

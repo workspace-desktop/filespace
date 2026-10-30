@@ -59,7 +59,8 @@ pub fn set_cached(nodes: Vec<ScriptNode>) {
 }
 
 pub fn scripts_dirs() -> Vec<PathBuf> {
-    let data = dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(".local/share"));
+    let data =
+        dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(".local/share"));
     vec![data.join("cockpit").join("scripts"), data.join("nautilus").join("scripts")]
 }
 
@@ -297,7 +298,12 @@ mod tests {
     #[test]
     fn invocation_args_and_env() {
         let cwd = Path::new("/home/u/dir");
-        let sel = vec![PathBuf::from("/home/u/dir/a b.txt"), PathBuf::from("/home/u/dir/sub/c"), PathBuf::from("/etc/x"), PathBuf::from("rel")];
+        let sel = vec![
+            PathBuf::from("/home/u/dir/a b.txt"),
+            PathBuf::from("/home/u/dir/sub/c"),
+            PathBuf::from("/etc/x"),
+            PathBuf::from("rel"),
+        ];
         let inv = Invocation::new(&sel, cwd);
         assert_eq!(inv.args, [os("a b.txt"), os("sub/c"), os("/etc/x"), os("rel")]);
         let get = |k: &str| inv.env.iter().find(|(n, _)| *n == k).unwrap().1.clone();

@@ -10,13 +10,7 @@ pub struct Diagnostics {
 }
 impl Default for Diagnostics {
     fn default() -> Self {
-        Self {
-            since: Instant::now(),
-            frames: 0,
-            fps: 0.,
-            rss: None,
-            content: 0,
-        }
+        Self { since: Instant::now(), frames: 0, fps: 0., rss: None, content: 0 }
     }
 }
 impl Diagnostics {
@@ -28,11 +22,7 @@ impl Diagnostics {
     }
     pub fn sample(&mut self, content: u64) {
         let seconds = self.since.elapsed().as_secs_f64();
-        self.fps = if seconds >= 0.25 {
-            self.frames as f64 / seconds
-        } else {
-            0.
-        };
+        self.fps = if seconds >= 0.25 { self.frames as f64 / seconds } else { 0. };
         self.frames = 0;
         self.since = Instant::now();
         self.rss = std::fs::read_to_string("/proc/self/statm")
@@ -42,10 +32,7 @@ impl Diagnostics {
     }
     pub fn lines(&self) -> [String; 3] {
         [
-            format!(
-                "RAM (RSS)  {}",
-                self.rss.map(mib).unwrap_or_else(|| "unavailable".into())
-            ),
+            format!("RAM (RSS)  {}", self.rss.map(mib).unwrap_or_else(|| "unavailable".into())),
             format!("Content/cache ≈ {}", mib(self.content)),
             format!("FPS (rendered)  {:.1}", self.fps),
         ]
@@ -85,9 +72,8 @@ pub fn content_bytes(ws: &crate::workspace::Workspace, ctx: &egui::Context) -> u
     let mut seen = std::collections::HashSet::new();
     let mut total = textures;
     for tab in ws.all_tabs() {
-        for entries in std::iter::once(&tab.listing.entries)
-            .chain(tab.tree_children.values().map(|l| &l.entries))
-            .chain(
+        for entries in
+            std::iter::once(&tab.listing.entries).chain(tab.tree_children.values().map(|l| &l.entries)).chain(
                 tab.column_ancestors
                     .iter()
                     .chain(tab.column_current.iter())

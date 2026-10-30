@@ -355,7 +355,8 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
         },
         Job::Children { tab, generation, dir, latest } => {
             let stale = || {
-                latest.load(Ordering::Relaxed) != generation || !loads.children_wanted.lock().contains(&(tab, dir.clone()))
+                latest.load(Ordering::Relaxed) != generation
+                    || !loads.children_wanted.lock().contains(&(tab, dir.clone()))
             };
             if stale() {
                 return;
@@ -379,11 +380,17 @@ fn run_load(req: &LoadRequest, latest: &AtomicU64, out: &Out) {
         }
     };
     if crate::fs::starred::is_starred(&req.path) {
-        let mut entries = Vec::new(); let mut errors = 0;
+        let mut entries = Vec::new();
+        let mut errors = 0;
         for path in &req.starred {
-            if cancelled() { return; }
+            if cancelled() {
+                return;
+            }
             match Entry::from_path(path) {
-                Ok(mut e) => { e.rel_parent = path.parent().map(|p| p.display().to_string()); entries.push(e); }
+                Ok(mut e) => {
+                    e.rel_parent = path.parent().map(|p| p.display().to_string());
+                    entries.push(e);
+                }
                 Err(_) => errors += 1,
             }
         }
@@ -392,7 +399,11 @@ fn run_load(req: &LoadRequest, latest: &AtomicU64, out: &Out) {
         if let Some(home) = dirs::home_dir() {
             crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
         } else {
-            send(Listing { entries: Arc::default(), state: ScanState::Error("Home folder unavailable".into()), error_count: 0 });
+            send(Listing {
+                entries: Arc::default(),
+                state: ScanState::Error("Home folder unavailable".into()),
+                error_count: 0,
+            });
         }
     } else if req.flatten {
         flatten_scan(req, &cancelled, &send);
@@ -416,7 +427,11 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            return Some(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 });
+            return Some(Listing {
+                entries: Arc::default(),
+                state: ScanState::Error(friendly_error(&e)),
+                error_count: 0,
+            });
         }
     };
     let mut entries = Vec::new();
@@ -779,7 +794,11 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            let p = std::env::temp_dir().join(format!("cockpit-dirload-{tag}-{}-{}", std::process::id(), crate::workspace::next_id()));
+            let p = std::env::temp_dir().join(format!(
+                "cockpit-dirload-{tag}-{}-{}",
+                std::process::id(),
+                crate::workspace::next_id()
+            ));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             TempDir(p)
@@ -820,7 +839,15 @@ mod tests {
     }
 
     fn req(tab: TabId, generation: u64, path: &Path, flatten: bool) -> LoadRequest {
-        LoadRequest { tab, generation, path: path.to_path_buf(), flatten, show_hidden: false, ignore: vec!["node_modules".into()], starred: vec![] }
+        LoadRequest {
+            tab,
+            generation,
+            path: path.to_path_buf(),
+            flatten,
+            show_hidden: false,
+            ignore: vec!["node_modules".into()],
+            starred: vec![],
+        }
     }
 
     #[test]
@@ -830,7 +857,8 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Listing { .. }));
-        let DirEvent::Listing { listing, generation, .. } = evs.into_iter().find(|e| matches!(e, DirEvent::Listing { .. })).unwrap()
+        let DirEvent::Listing { listing, generation, .. } =
+            evs.into_iter().find(|e| matches!(e, DirEvent::Listing { .. })).unwrap()
         else {
             unreachable!()
         };
@@ -853,7 +881,11 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0.join("nope"), false));
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Listing { .. }));
-        assert!(evs.iter().any(|e| matches!(e, DirEvent::Listing { listing, .. } if matches!(listing.state, ScanState::Error(_)))));
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, DirEvent::Listing { listing, .. } if matches!(listing.state, ScanState::Error(_)))
+            )
+        );
     }
 
     #[test]
@@ -862,9 +894,11 @@ mod tests {
         tree(&t.0);
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
-            matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done)
-        });
+        let evs = wait_for(
+            &mut svc,
+            Duration::from_secs(5),
+            |e| matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done),
+        );
         let listing = evs
             .into_iter()
             .find_map(|e| match e {
@@ -1077,9 +1111,11 @@ mod tests {
         }
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(5), 1, &t.0, true));
-        let evs = wait_for(&mut svc, Duration::from_secs(20), |e| {
-            matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done)
-        });
+        let evs = wait_for(
+            &mut svc,
+            Duration::from_secs(20),
+            |e| matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done),
+        );
         let done = evs
             .iter()
             .find_map(|e| match e {

@@ -949,7 +949,7 @@ mod smoke {
         assert!(env.actions.is_empty());
 
         // list dialogs render and close with Escape
-        let mut all = vec![
+        let mut all = [
             dialogs::Dialog::Properties { paths: vec![d.join("Alpha"), d.join("beta.txt")] },
             dialogs::Dialog::Properties { paths: vec![d.join("beta.txt")] },
             dialogs::Dialog::OpenWith { paths: vec![d.join("beta.txt")], show_all: true, filter: String::new() },

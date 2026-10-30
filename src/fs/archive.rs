@@ -50,8 +50,14 @@ pub enum ArchiveFormat {
 
 impl ArchiveFormat {
     /// All formats, in menu order.
-    pub const ALL: [ArchiveFormat; 6] =
-        [ArchiveFormat::Zip, ArchiveFormat::TarGz, ArchiveFormat::TarXz, ArchiveFormat::TarZst, ArchiveFormat::Tar, ArchiveFormat::SevenZ];
+    pub const ALL: [ArchiveFormat; 6] = [
+        ArchiveFormat::Zip,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::TarXz,
+        ArchiveFormat::TarZst,
+        ArchiveFormat::Tar,
+        ArchiveFormat::SevenZ,
+    ];
 
     /// File extension including the dot, e.g. ".tar.gz".
     pub fn extension(self) -> &'static str {
@@ -118,7 +124,9 @@ impl Tools {
 
     /// Is `archive` a recognized archive that some installed tool can extract?
     pub fn can_extract(&self, archive: &Path) -> bool {
-        kind_of(archive).is_some_and(|(k, _)| !extract_plans(self, k, Path::new("/a"), Path::new("/t"), Path::new("/t/x")).is_empty())
+        kind_of(archive).is_some_and(|(k, _)| {
+            !extract_plans(self, k, Path::new("/a"), Path::new("/t"), Path::new("/t/x")).is_empty()
+        })
     }
 
     /// Is some installed tool able to create `format`?
@@ -163,7 +171,8 @@ pub fn default_archive_stem(sources: &[PathBuf]) -> String {
     let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
     let stem = match sources {
         [] => None,
-        [one] => name_of(one).map(|n| if fs::metadata(one).is_ok_and(|m| m.is_dir()) { n } else { archive_stem(Path::new(&n)) }),
+        [one] => name_of(one)
+            .map(|n| if fs::metadata(one).is_ok_and(|m| m.is_dir()) { n } else { archive_stem(Path::new(&n)) }),
         [first, ..] => first.parent().and_then(name_of),
     };
     stem.unwrap_or_else(|| "Archive".to_string())
@@ -194,7 +203,8 @@ fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &Atom
         let _ = fs::remove_dir(&tmp);
         return Err(format!("No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"));
     }
-    let result = run_plans(&plans, cancel, || clear_dir(&tmp), false).and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
+    let result =
+        run_plans(&plans, cancel, || clear_dir(&tmp), false).and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
     if result.is_err() {
         let _ = remove_tree_force(&tmp);
     }
@@ -203,11 +213,22 @@ fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &Atom
 
 /// Create `dest` (made unique if it exists) as a `format` archive of `sources`, which must all
 /// be in the same folder. Returns the path actually written.
-pub fn compress(sources: &[PathBuf], dest: &Path, format: ArchiveFormat, cancel: &AtomicBool) -> Result<PathBuf, String> {
+pub fn compress(
+    sources: &[PathBuf],
+    dest: &Path,
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     compress_with(available_tools(), sources, dest, format, cancel)
 }
 
-fn compress_with(tools: &Tools, sources: &[PathBuf], dest: &Path, format: ArchiveFormat, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn compress_with(
+    tools: &Tools,
+    sources: &[PathBuf],
+    dest: &Path,
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     if sources.is_empty() {
         return Err("Nothing to compress".into());
     }
@@ -751,7 +772,8 @@ mod tests {
     }
 
     fn names(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> =
+            fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     }
@@ -759,8 +781,23 @@ mod tests {
     #[test]
     fn archive_detection() {
         for n in [
-            "a.zip", "A.ZIP", "a.tar", "a.tar.gz", "a.tgz", "a.tar.xz", "a.txz", "a.tar.bz2", "a.tbz2", "a.tar.zst", "a.7z", "a.rar", "a.iso",
-            "a.gz", "a.xz", "a.bz2", "a.zst",
+            "a.zip",
+            "A.ZIP",
+            "a.tar",
+            "a.tar.gz",
+            "a.tgz",
+            "a.tar.xz",
+            "a.txz",
+            "a.tar.bz2",
+            "a.tbz2",
+            "a.tar.zst",
+            "a.7z",
+            "a.rar",
+            "a.iso",
+            "a.gz",
+            "a.xz",
+            "a.bz2",
+            "a.zst",
         ] {
             assert!(is_archive(Path::new(n)), "{n}");
         }
@@ -892,7 +929,10 @@ mod tests {
             assert_eq!(extract(&arc3, &out, &cancel).unwrap(), out.join("notes (2).txt"));
 
             // no temp leftovers anywhere
-            assert!(names(&out).iter().chain(names(&root).iter()).all(|n| !n.starts_with(".cockpit-")), "[{label}] {ext}");
+            assert!(
+                names(&out).iter().chain(names(&root).iter()).all(|n| !n.starts_with(".cockpit-")),
+                "[{label}] {ext}"
+            );
             fs::remove_dir_all(&root).unwrap();
         }
     }
@@ -903,7 +943,13 @@ mod tests {
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("x"), "").unwrap();
         fs::write(root.join("a/y"), "").unwrap();
-        let err = compress(&[root.join("x"), root.join("a/y")], &root.join("o.zip"), ArchiveFormat::Zip, &AtomicBool::new(false)).unwrap_err();
+        let err = compress(
+            &[root.join("x"), root.join("a/y")],
+            &root.join("o.zip"),
+            ArchiveFormat::Zip,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(err.contains("same folder"));
         fs::remove_dir_all(&root).unwrap();
     }
@@ -953,11 +999,20 @@ mod tests {
         let u = |tool: &str, text: &str| only_unsupported(tool, &text.lines().collect::<Vec<_>>(), false);
         assert!(u("bsdtar", "bsdtar: Error opening archive: Unrecognized archive format"));
         // member-level errors are final, whatever the member is called
-        assert!(!u("bsdtar", "a.txt: Unsupported ZIP compression method (120: ??)\nbsdtar: Error exit delayed from previous errors"));
-        assert!(!u("bsdtar", "../unsupported.txt: Path contains '..'\nbsdtar: Error exit delayed from previous errors"));
+        assert!(!u(
+            "bsdtar",
+            "a.txt: Unsupported ZIP compression method (120: ??)\nbsdtar: Error exit delayed from previous errors"
+        ));
+        assert!(!u(
+            "bsdtar",
+            "../unsupported.txt: Path contains '..'\nbsdtar: Error exit delayed from previous errors"
+        ));
         assert!(!u("bsdtar", "../x: Unrecognized archive format\nbsdtar: Error exit delayed from previous errors"));
         assert!(!only_unsupported("bsdtar", &["bsdtar: Error opening archive: Unrecognized archive format"], true));
-        assert!(u("7z", "ERROR: x.7z\nx.7z\nOpen ERROR: Cannot open the file as [7z] archive\nERRORS:\nIs not archive"));
+        assert!(u(
+            "7z",
+            "ERROR: x.7z\nx.7z\nOpen ERROR: Cannot open the file as [7z] archive\nERRORS:\nIs not archive"
+        ));
         assert!(!u("7z", "ERROR: Data Error : Is not archive"));
         assert!(!u("unrar", "ERROR: Bad archive x.rar"));
     }

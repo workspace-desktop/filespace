@@ -15,10 +15,7 @@ impl WheelMotion {
         self.last.get_or_insert_with(Instant::now);
     }
     fn step(&mut self, now: Instant) -> f32 {
-        let seconds = self
-            .last
-            .replace(now)
-            .map_or(0., |last| now.duration_since(last).as_secs_f32());
+        let seconds = self.last.replace(now).map_or(0., |last| now.duration_since(last).as_secs_f32());
         let delta = advance(&mut self.pending, seconds);
         if self.pending == 0. {
             self.last = None;
@@ -50,16 +47,11 @@ impl Cockpit {
             return false;
         };
         let tab = panel.tab();
-        let horizontal =
-            tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty();
+        let horizontal = tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty();
         if tab.columns_active() {
             return false;
         }
-        let amount = if horizontal && delta.x != px(0.) {
-            delta.x
-        } else {
-            delta.y
-        };
+        let amount = if horizontal && delta.x != px(0.) { delta.x } else { delta.y };
         let amount = f32::from(amount) * self.core.cfg.scroll_speed;
         if smooth && self.core.cfg.animations {
             self.wheel_motions.entry(id).or_default().add(amount);
@@ -79,24 +71,19 @@ impl Cockpit {
             if let Some(scroll) = self.column_scrolls.get(&id) {
                 scroll.set_offset(scroll.offset() + point(px(amount), px(0.)));
             }
-        } else if !tab.columns_active() {
-            if let Some(scroll) = self.scrolls.get(&id) {
-                scroll.scroll_by(px(-amount));
-            }
+        } else if !tab.columns_active()
+            && let Some(scroll) = self.scrolls.get(&id)
+        {
+            scroll.scroll_by(px(-amount));
         }
     }
     pub(super) fn animate_wheel(&mut self, window: &Window) {
         let now = Instant::now();
-        let steps: Vec<_> = self
-            .wheel_motions
-            .iter_mut()
-            .map(|(id, motion)| (*id, motion.step(now)))
-            .collect();
+        let steps: Vec<_> = self.wheel_motions.iter_mut().map(|(id, motion)| (*id, motion.step(now))).collect();
         for (id, amount) in steps {
             self.apply_wheel(id, amount);
         }
-        self.wheel_motions
-            .retain(|id, motion| motion.pending != 0. && self.core.ws.panel(*id).is_some());
+        self.wheel_motions.retain(|id, motion| motion.pending != 0. && self.core.ws.panel(*id).is_some());
         if !self.wheel_motions.is_empty() {
             window.request_animation_frame();
         }
@@ -104,7 +91,7 @@ impl Cockpit {
 }
 #[cfg(test)]
 mod tests {
-    use super::{advance, WheelMotion};
+    use super::{WheelMotion, advance};
     #[test]
     fn same_distance_at_60_and_144_hz() {
         fn simulate(hz: usize) -> (f32, f32) {

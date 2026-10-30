@@ -30,12 +30,7 @@ pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
     render(data, cancel)
 }
 fn u32be(data: &[u8], offset: usize) -> Result<usize, String> {
-    Ok(u32::from_be_bytes(
-        data.get(offset..offset + 4)
-            .ok_or("Truncated WOFF")?
-            .try_into()
-            .unwrap(),
-    ) as usize)
+    Ok(u32::from_be_bytes(data.get(offset..offset + 4).ok_or("Truncated WOFF")?.try_into().unwrap()) as usize)
 }
 /// WOFF 1.0 table directory and zlib streams, with bounded expansion.
 fn unpack_woff(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -105,11 +100,7 @@ fn unpack_woff(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 fn xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 /// Upper bound on cmap work spent discovering sample characters.
 const PROBE_WORK: usize = 1 << 26;
@@ -148,12 +139,7 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         return Err("Cancelled".into());
     }
     let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("Cannot read font: {e:?}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id)
-            .find_map(|n| n.to_string())
-    };
+    let name = |id| face.names().into_iter().filter(|n| n.name_id == id).find_map(|n| n.to_string());
     let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
         .or_else(|| name(ttf_parser::name_id::FAMILY))
         .unwrap_or("Font preview".into());
@@ -199,35 +185,19 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
             .collect::<Vec<_>>()
             .chunks(12)
             .enumerate()
-            .map(|(i, row)| {
-                (
-                    76,
-                    110 + i as u32 * 94,
-                    row.iter()
-                        .map(|c| c.to_string())
-                        .collect::<Vec<_>>()
-                        .join(""),
-                )
-            })
+            .map(|(i, row)| (76, 110 + i as u32 * 94, row.iter().map(|c| c.to_string()).collect::<Vec<_>>().join("")))
             .collect()
     };
     let mut db = usvg::fontdb::Database::new();
     db.load_font_data(data);
-    let render_family = db
-        .faces()
-        .next()
-        .and_then(|f| f.families.first())
-        .map(|f| f.0.clone())
-        .ok_or("No usable font face")?;
+    let render_family =
+        db.faces().next().and_then(|f| f.families.first()).map(|f| f.0.clone()).ok_or("No usable font face")?;
     let mut svg = format!(
         "<svg xmlns='http://www.w3.org/2000/svg' width='1400' height='820'><g fill='white' font-family='{}'>",
         xml(&render_family)
     );
     for (size, y, text) in samples {
-        svg.push_str(&format!(
-            "<text x='35' y='{y}' font-size='{size}' letter-spacing='2'>{}</text>",
-            xml(&text)
-        ));
+        svg.push_str(&format!("<text x='35' y='{y}' font-size='{size}' letter-spacing='2'>{}</text>", xml(&text)));
     }
     svg.push_str("</g></svg>");
     let mut options = usvg::Options::default();
@@ -237,20 +207,11 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         return Err("Cancelled".into());
     }
     let mut pixels = tiny_skia::Pixmap::new(1400, 820).ok_or("Could not allocate font preview")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::identity(),
-        &mut pixels.as_mut(),
-    );
+    resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixels.as_mut());
     if !pixels.data().chunks_exact(4).any(|p| p[3] > 0) {
         return Err("This font has no renderable outlines".into());
     }
-    Ok(Specimen {
-        family,
-        style,
-        glyphs,
-        image: egui::ColorImage::from_rgba_premultiplied([1400, 820], pixels.data()),
-    })
+    Ok(Specimen { family, style, glyphs, image: egui::ColorImage::from_rgba_premultiplied([1400, 820], pixels.data()) })
 }
 
 #[cfg(test)]
@@ -258,13 +219,7 @@ mod tests {
     use super::*;
     use std::io::Write;
     fn fixture() -> Vec<u8> {
-        egui::FontDefinitions::default()
-            .font_data
-            .values()
-            .next()
-            .unwrap()
-            .font
-            .to_vec()
+        egui::FontDefinitions::default().font_data.values().next().unwrap().font.to_vec()
     }
     fn woff(sfnt: &[u8]) -> Vec<u8> {
         let n = u16::from_be_bytes(sfnt[4..6].try_into().unwrap()) as usize;
@@ -278,15 +233,10 @@ mod tests {
             let start = u32be(sfnt, r + 8).unwrap();
             let len = u32be(sfnt, r + 12).unwrap();
             let raw = &sfnt[start..start + len];
-            let mut encoder =
-                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
             encoder.write_all(raw).unwrap();
             let compressed = encoder.finish().unwrap();
-            let packed = if compressed.len() < len {
-                &compressed[..]
-            } else {
-                raw
-            };
+            let packed = if compressed.len() < len { &compressed[..] } else { raw };
             let offset = out.len();
             let d = 44 + i * 20;
             out[d..d + 4].copy_from_slice(&sfnt[r..r + 4]);

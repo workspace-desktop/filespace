@@ -28,7 +28,14 @@ pub struct Ident {
 
 impl Ident {
     pub fn of(m: &fs::Metadata) -> Ident {
-        Ident { dev: m.dev(), ino: m.ino(), is_dir: m.is_dir(), mtime: m.mtime(), mtime_nsec: m.mtime_nsec(), size: m.size() }
+        Ident {
+            dev: m.dev(),
+            ino: m.ino(),
+            is_dir: m.is_dir(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            size: m.size(),
+        }
     }
 
     /// `lstat` of `p` (symlinks are not followed).
@@ -41,7 +48,8 @@ impl Ident {
     }
 
     pub fn unchanged(&self, m: &fs::Metadata) -> bool {
-        self.same_object(m) && (self.is_dir || (self.mtime == m.mtime() && self.mtime_nsec == m.mtime_nsec() && self.size == m.size()))
+        self.same_object(m)
+            && (self.is_dir || (self.mtime == m.mtime() && self.mtime_nsec == m.mtime_nsec() && self.size == m.size()))
     }
 }
 
@@ -76,7 +84,10 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
         let e = e.map_err(|e| {
             let path = e.path().map(|p| p.display().to_string()).unwrap_or_default();
             let kind = e.io_error().map_or(ErrorKind::Other, |x| x.kind());
-            io::Error::new(kind, format!("“{path}” could not be checked: {}", e.io_error().map_or(e.to_string(), super::ops::io_msg)))
+            io::Error::new(
+                kind,
+                format!("“{path}” could not be checked: {}", e.io_error().map_or(e.to_string(), super::ops::io_msg)),
+            )
         })?;
         if e.file_type().is_dir() && e.metadata()?.dev() != dev {
             return Ok(Some(e.into_path()));

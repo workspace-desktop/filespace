@@ -47,23 +47,13 @@ impl Repository {
         format!("{} · {} · {}", self.system, self.branch, self.state)
     }
     pub fn tooltip(&self) -> String {
-        format!(
-            "{}\n{}\n{}\n{}",
-            self.summary(),
-            self.root.display(),
-            self.details,
-            self.selection
-        )
+        format!("{}\n{}\n{}\n{}", self.summary(), self.root.display(), self.details, self.selection)
     }
 }
 
 fn discover(path: &Path, enabled: [bool; 4]) -> Option<(PathBuf, System)> {
     let path = path.canonicalize().ok()?;
-    let dir = if path.is_dir() {
-        path.as_path()
-    } else {
-        path.parent()?
-    };
+    let dir = if path.is_dir() { path.as_path() } else { path.parent()? };
     for root in dir.ancestors() {
         // Prefer jj for colocated repositories, but allow Git when jj is disabled.
         for (on, marker, system) in [
@@ -99,17 +89,10 @@ fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
         .env("HGRCSKIPREPO", "1")
         .env("PAGER", "cat")
         .process_group(0);
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"] {
         command.env_remove(key);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("{} unavailable: {e}", system.command()))?;
+    let mut child = command.spawn().map_err(|e| format!("{} unavailable: {e}", system.command()))?;
     fn drain(mut pipe: impl Read) -> Vec<u8> {
         let mut out = Vec::new();
         let mut buf = [0; 4096];
@@ -130,9 +113,7 @@ fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if start.elapsed() < Duration::from_secs(4) => {
-                std::thread::sleep(Duration::from_millis(20))
-            }
+            Ok(None) if start.elapsed() < Duration::from_secs(4) => std::thread::sleep(Duration::from_millis(20)),
             _ => break None,
         }
     };
@@ -161,10 +142,7 @@ fn git_skips_lazy_fetch() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         let version = run(System::Git, Path::new("/"), &["--version"]).unwrap_or_default();
-        let mut parts = version
-            .trim_start_matches("git version ")
-            .split('.')
-            .map(|n| n.parse::<u32>().unwrap_or(0));
+        let mut parts = version.trim_start_matches("git version ").split('.').map(|n| n.parse::<u32>().unwrap_or(0));
         (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) >= (2, 44)
     })
 }
@@ -180,12 +158,10 @@ fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
     for entry in config.split('\0') {
         let key = entry.split_once('\n').map_or(entry, |(key, _)| key);
         promisor |= key == "extensions.partialclone"
-            || (key.starts_with("remote.")
-                && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")));
-        if let Some(name) = key.strip_prefix("filter.").and_then(|k| {
-            k.strip_suffix(".clean")
-                .or_else(|| k.strip_suffix(".process"))
-        }) {
+            || (key.starts_with("remote.") && (key.ends_with(".promisor") || key.ends_with(".partialclonefilter")));
+        if let Some(name) =
+            key.strip_prefix("filter.").and_then(|k| k.strip_suffix(".clean").or_else(|| k.strip_suffix(".process")))
+        {
             // Output is decoded lossily, so such a name can't be addressed.
             if name.contains(char::REPLACEMENT_CHARACTER) {
                 return Err("Not checked: a Git filter name is not valid UTF-8".into());
@@ -194,10 +170,7 @@ fn git_safety_args(root: &Path) -> Result<Vec<String>, String> {
         }
     }
     if promisor && !git_skips_lazy_fetch() {
-        return Err(
-            "Not checked: partial clones need Git 2.44 or newer to check status without fetching"
-                .into(),
-        );
+        return Err("Not checked: partial clones need Git 2.44 or newer to check status without fetching".into());
     }
     let mut args = vec!["-c".to_owned(), "core.fsmonitor=false".to_owned()];
     // --config-env, unlike -c, accepts driver names containing '='. An empty value
@@ -254,12 +227,7 @@ fn via_proc(path: &Path) -> bool {
 /// `Ok(None)` if it doesn't exist.
 fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
     use std::os::unix::fs::OpenOptionsExt;
-    let unsupported = || {
-        format!(
-            "Not checked: {} is not a small regular file",
-            path.display()
-        )
-    };
+    let unsupported = || format!("Not checked: {} is not a small regular file", path.display());
     if via_proc(path) {
         return Err(unsupported());
     }
@@ -268,18 +236,13 @@ fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, String> {
         Ok(meta) if meta.is_file() && meta.len() <= 65536 => {}
         _ => return Err(unsupported()),
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| unsupported())?;
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).map_err(|_| unsupported())?;
     if !file.metadata().is_ok_and(|meta| meta.is_file()) {
         return Err(unsupported());
     }
     let mut bytes = Vec::new();
-    file.take(65537)
-        .read_to_end(&mut bytes)
-        .map_err(|_| unsupported())?;
+    file.take(65537).read_to_end(&mut bytes).map_err(|_| unsupported())?;
     if bytes.len() > 65536 {
         return Err(unsupported());
     }
@@ -299,21 +262,11 @@ fn jj_check_config(root: &Path) -> Result<(), String> {
         },
     };
     let trusted = dirs::config_dir().and_then(|dir| dir.join("jj").canonicalize().ok());
-    for file in [
-        repo.join("config.toml"),
-        dot_jj.join("workspace-config.toml"),
-    ] {
-        let trusted_symlink = || {
-            file.canonicalize()
-                .ok()
-                .zip(trusted.as_ref())
-                .is_some_and(|(target, dir)| target.starts_with(dir))
-        };
+    for file in [repo.join("config.toml"), dot_jj.join("workspace-config.toml")] {
+        let trusted_symlink =
+            || file.canonicalize().ok().zip(trusted.as_ref()).is_some_and(|(target, dir)| target.starts_with(dir));
         if via_proc(&file) || file.symlink_metadata().is_ok() && !trusted_symlink() {
-            return Err(format!(
-                "Not checked: jj would load config stored in the repository ({})",
-                file.display()
-            ));
+            return Err(format!("Not checked: jj would load config stored in the repository ({})", file.display()));
         }
     }
     Ok(())
@@ -331,18 +284,11 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
     fn local(url: &str) -> Option<PathBuf> {
         let path = url.strip_prefix("file:///")?;
         let mut out = std::ffi::OsString::from("/");
-        for (i, segment) in path
-            .strip_suffix('/')
-            .unwrap_or(path)
-            .split('/')
-            .enumerate()
-        {
+        for (i, segment) in path.strip_suffix('/').unwrap_or(path).split('/').enumerate() {
             let (mut bytes, mut rest) = (Vec::new(), segment.as_bytes());
             while let Some((&b, tail)) = rest.split_first() {
                 if b == b'%' {
-                    let hex = tail
-                        .get(..2)
-                        .filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+                    let hex = tail.get(..2).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
                     let byte = u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?;
                     if byte == 0 || byte == b'/' {
                         return None;
@@ -357,9 +303,7 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
                 }
             }
             // Breezy decodes escapes as UTF-8, replacing invalid sequences.
-            if std::str::from_utf8(&bytes).is_err()
-                || matches!(bytes.as_slice(), b"" | b"." | b"..")
-            {
+            if std::str::from_utf8(&bytes).is_err() || matches!(bytes.as_slice(), b"" | b"." | b"..") {
                 return None;
             }
             if i > 0 {
@@ -371,9 +315,8 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
     }
     fn plain_conf(text: &str) -> Option<std::collections::HashMap<&str, &str>> {
         // ConfigObj also splits lines at '\r' and Unicode separators, even in comments.
-        if text.contains(|c: char| {
-            (c.is_control() && c != '\n' && c != '\t') || "\u{2028}\u{2029}\u{feff}".contains(c)
-        }) {
+        if text.contains(|c: char| (c.is_control() && c != '\n' && c != '\t') || "\u{2028}\u{2029}\u{feff}".contains(c))
+        {
             return None;
         }
         let mut values = std::collections::HashMap::new();
@@ -383,16 +326,10 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
                 continue;
             }
             let (key, value) = line.split_once('=')?;
-            let (key, value) = (
-                key.trim_matches([' ', '\t']),
-                value.trim_matches([' ', '\t']),
-            );
-            let plain_key = key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
-            let plain_value = !value.contains(|c: char| {
-                c.is_control() || "\"'#\\=[]{}\u{2028}\u{2029}\u{feff}".contains(c)
-            });
+            let (key, value) = (key.trim_matches([' ', '\t']), value.trim_matches([' ', '\t']));
+            let plain_key = key.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+            let plain_value =
+                !value.contains(|c: char| c.is_control() || "\"'#\\=[]{}\u{2028}\u{2029}\u{feff}".contains(c));
             if key.is_empty() || !plain_key || !plain_value || values.insert(key, value).is_some() {
                 return None;
             }
@@ -425,26 +362,16 @@ fn breezy_check_locations(root: &Path) -> Result<(), String> {
             }
             let conf = read_regular(&branch.join("branch.conf"))?.unwrap_or_default();
             let Some(conf) = std::str::from_utf8(&conf).ok().and_then(plain_conf) else {
-                return refuse(format!(
-                    "{} has unsupported syntax",
-                    branch.join("branch.conf").display()
-                ));
+                return refuse(format!("{} has unsupported syntax", branch.join("branch.conf").display()));
             };
             // Unbinding keeps bound_location and sets bound = False.
-            let unbound = conf.get("bound").is_some_and(|b| {
-                matches!(
-                    b.to_ascii_lowercase().as_str(),
-                    "false" | "0" | "no" | "n" | "off"
-                )
-            });
+            let unbound = conf
+                .get("bound")
+                .is_some_and(|b| matches!(b.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "n" | "off"));
             if !unbound {
                 locations.extend(conf.get("bound_location").map(|l| l.to_string()));
             }
-            locations.extend(
-                conf.get("stacked_on_location")
-                    .filter(|l| !l.is_empty())
-                    .map(|l| l.to_string()),
-            );
+            locations.extend(conf.get("stacked_on_location").filter(|l| !l.is_empty()).map(|l| l.to_string()));
             for location in locations {
                 match local(&location) {
                     Some(path) => pending.push(path),
@@ -476,17 +403,12 @@ fn git_state(status: &str) -> String {
             }
         }
     }
-    [
-        (staged, "staged"),
-        (modified, "unstaged"),
-        (untracked, "untracked"),
-        (conflicts, "conflicts"),
-    ]
-    .into_iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, label)| format!("{n} {label}"))
-    .collect::<Vec<_>>()
-    .join(" · ")
+    [(staged, "staged"), (modified, "unstaged"), (untracked, "untracked"), (conflicts, "conflicts")]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, label)| format!("{n} {label}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
@@ -510,11 +432,7 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
             _ => Vec::new(),
         };
         let git = |args: &[&str]| {
-            let args: Vec<&str> = safety
-                .iter()
-                .map(String::as_str)
-                .chain(args.iter().copied())
-                .collect();
+            let args: Vec<&str> = safety.iter().map(String::as_str).chain(args.iter().copied()).collect();
             run(system, &root, &args)
         };
         let (branch, status) = match system {
@@ -529,10 +447,7 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
                     "--ignore-submodules=dirty",
                 ])?;
                 let (branch, state) = output.split_once('\n').unwrap_or((&output, ""));
-                (
-                    branch.trim_start_matches("## ").to_owned(),
-                    state.to_owned(),
-                )
+                (branch.trim_start_matches("## ").to_owned(), state.to_owned())
             }
             System::Jj => {
                 let branch = run(
@@ -555,27 +470,13 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
                 let status = run(
                     system,
                     &root,
-                    &[
-                        "--ignore-working-copy",
-                        "--at-operation=@",
-                        "--color",
-                        "never",
-                        "--no-pager",
-                        "status",
-                    ],
+                    &["--ignore-working-copy", "--at-operation=@", "--color", "never", "--no-pager", "status"],
                 )?;
                 (branch, status)
             }
-            System::Breezy => (
-                run(system, &root, &["nick"])?,
-                run(system, &root, &["status", "--short"])?,
-            ),
+            System::Breezy => (run(system, &root, &["nick"])?, run(system, &root, &["status", "--short"])?),
             System::Hg => (
-                run(
-                    system,
-                    &root,
-                    &["identify", "--id", "--branch", "--bookmarks"],
-                )?,
+                run(system, &root, &["identify", "--id", "--branch", "--bookmarks"])?,
                 run(system, &root, &["status"])?,
             ),
         };
@@ -598,10 +499,7 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
         };
         let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
         if canonical != root {
-            let relative = canonical
-                .strip_prefix(&root)
-                .unwrap_or(&canonical)
-                .to_string_lossy();
+            let relative = canonical.strip_prefix(&root).unwrap_or(&canonical).to_string_lossy();
             let relative = format!("./{relative}");
             let status = match system {
                 System::Git => git(&[
@@ -615,15 +513,9 @@ pub fn inspect(path: &Path, enabled: [bool; 4]) -> Option<Repository> {
                 ])?,
                 System::Hg => run(system, &root, &["status", "--all", "--", &relative])?,
                 System::Breezy => run(system, &root, &["status", "--short", "--", &relative])?,
-                System::Jj => {
-                    "See snapshot status above (live file changes are not inspected)".into()
-                }
+                System::Jj => "See snapshot status above (live file changes are not inspected)".into(),
             };
-            repo.selection = if status.is_empty() {
-                "No reported changes for selection".into()
-            } else {
-                status
-            };
+            repo.selection = if status.is_empty() { "No reported changes for selection".into() } else { status };
         }
         Ok(())
     })();
@@ -651,16 +543,8 @@ mod tests {
         }
     }
     fn command(root: &Path, bin: &str, args: &[&str]) {
-        let out = Command::new(bin)
-            .args(args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new(bin).args(args).current_dir(root).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
     #[test]
     fn git_summary_distinguishes_conflicts_staged_and_untracked() {
@@ -687,16 +571,10 @@ mod tests {
         std::fs::create_dir(root.join(".jj")).unwrap();
         assert!(discover(root, [false; 4]).is_none());
         assert_eq!(discover(root, [true; 4]).unwrap().1, System::Jj);
-        assert_eq!(
-            discover(root, [true, false, false, false]).unwrap().1,
-            System::Git
-        );
+        assert_eq!(discover(root, [true, false, false, false]).unwrap().1, System::Git);
         for (marker, system) in [(".hg", System::Hg), (".bzr", System::Breezy)] {
             std::fs::create_dir(root.join("nested").join(marker)).unwrap();
-            assert_eq!(
-                discover(&root.join("nested/deep"), [true; 4]),
-                Some((root.join("nested"), system))
-            );
+            assert_eq!(discover(&root.join("nested/deep"), [true; 4]), Some((root.join("nested"), system)));
             std::fs::remove_dir(root.join("nested").join(marker)).unwrap();
         }
     }
@@ -736,17 +614,7 @@ mod tests {
         assert!(!status.selection.contains("untracked.txt"));
         assert_eq!(index, std::fs::read(root.join(".git/index")).unwrap());
         let linked = root.join("linked");
-        command(
-            root,
-            "git",
-            &[
-                "worktree",
-                "add",
-                "-b",
-                "linked-branch",
-                linked.to_str().unwrap(),
-            ],
-        );
+        command(root, "git", &["worktree", "add", "-b", "linked-branch", linked.to_str().unwrap()]);
         let repo = inspect(&linked, enabled).unwrap();
         assert_eq!(repo.root, linked);
         assert_eq!(repo.branch, "linked-branch");
@@ -774,41 +642,17 @@ mod tests {
         let f = Fixture::new("jj");
         let root = &f.0;
         command(root, "jj", &["git", "init"]);
-        let before = run(
-            System::Jj,
-            root,
-            &[
-                "--ignore-working-copy",
-                "op",
-                "log",
-                "--no-graph",
-                "--limit",
-                "1",
-                "-T",
-                "id",
-            ],
-        )
-        .unwrap();
+        let before =
+            run(System::Jj, root, &["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id"])
+                .unwrap();
         std::fs::write(root.join("new.txt"), "unsnapshotted").unwrap();
         let repo = inspect(root, [true, true, false, false]).unwrap();
         assert_eq!(repo.system, "Jujutsu");
         assert_eq!(repo.state, "snapshot status", "{}", repo.tooltip());
         assert!(!repo.branch.is_empty());
-        let after = run(
-            System::Jj,
-            root,
-            &[
-                "--ignore-working-copy",
-                "op",
-                "log",
-                "--no-graph",
-                "--limit",
-                "1",
-                "-T",
-                "id",
-            ],
-        )
-        .unwrap();
+        let after =
+            run(System::Jj, root, &["--ignore-working-copy", "op", "log", "--no-graph", "--limit", "1", "-T", "id"])
+                .unwrap();
         assert_eq!(before, after);
     }
     #[test]
@@ -833,13 +677,8 @@ mod tests {
     fn tripwire(dir: &Path, name: &str, exit: &str) -> (PathBuf, PathBuf) {
         let script = dir.join(format!("{name}.sh"));
         let marker = dir.join(format!("{name}.ran"));
-        std::fs::write(
-            &script,
-            format!("#!/bin/sh\ntouch '{}'\n{exit}\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n{exit}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         (script, marker)
     }
     fn make_stat_dirty(path: &Path) {
@@ -886,15 +725,7 @@ mod tests {
         command(
             &root,
             "git",
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "--quiet",
-                "add",
-                sub.to_str().unwrap(),
-                "sub",
-            ],
+            &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", sub.to_str().unwrap(), "sub"],
         );
         git_commit_all(&root);
         let (fsmonitor, fsmonitor_ran) = tripwire(&tools, "fsmonitor", "exit 1");
@@ -909,23 +740,11 @@ mod tests {
         config(&root, "filter.evil.required", "true");
         // `-c filter.e=vil.clean=` would set `filter.e` instead of disabling this driver.
         let include = tools.join("include.cfg");
-        std::fs::write(
-            &include,
-            format!("[filter \"e=vil\"]\n\tprocess = {}\n", included.display()),
-        )
-        .unwrap();
+        std::fs::write(&include, format!("[filter \"e=vil\"]\n\tprocess = {}\n", included.display())).unwrap();
         config(&root, "include.path", include.to_str().unwrap());
-        std::fs::write(
-            root.join(".git/info/attributes"),
-            "*.txt filter=evil\n*.md filter=e=vil\n",
-        )
-        .unwrap();
+        std::fs::write(root.join(".git/info/attributes"), "*.txt filter=evil\n*.md filter=e=vil\n").unwrap();
         let sub_git = root.join(".git/modules/sub");
-        config(
-            &root.join("sub"),
-            "filter.subevil.clean",
-            sub_clean.to_str().unwrap(),
-        );
+        config(&root.join("sub"), "filter.subevil.clean", sub_clean.to_str().unwrap());
         std::fs::write(sub_git.join("info/attributes"), "*.txt filter=subevil\n").unwrap();
         for file in ["a.txt", "b.md", "sub/s.txt"] {
             make_stat_dirty(&root.join(file));
@@ -957,24 +776,9 @@ mod tests {
         command(&source, "git", &["init", "-q", "-b", "main"]);
         std::fs::write(source.join("dir/file.txt"), "x").unwrap();
         git_commit_all(&source);
-        command(
-            &source,
-            "git",
-            &["config", "uploadpack.allowFilter", "true"],
-        );
+        command(&source, "git", &["config", "uploadpack.allowFilter", "true"]);
         let url = format!("file://{}", source.display());
-        command(
-            &f.0,
-            "git",
-            &[
-                "clone",
-                "-q",
-                "--no-checkout",
-                "--filter=tree:0",
-                &url,
-                clone.to_str().unwrap(),
-            ],
-        );
+        command(&f.0, "git", &["clone", "-q", "--no-checkout", "--filter=tree:0", &url, clone.to_str().unwrap()]);
         let (fetch, fetch_ran) = tripwire(&f.0, "fetch", "exit 1");
         let remote = format!("ext::{} %S", fetch.display());
         command(&clone, "git", &["config", "remote.origin.url", &remote]);
@@ -994,11 +798,7 @@ mod tests {
         let (hook, hook_ran) = tripwire(&f.0, "hook", "exit 0");
         let extension_ran = f.0.join("extension.ran");
         let extension = f.0.join("extension.py");
-        std::fs::write(
-            &extension,
-            format!("open({:?}, 'w').close()\n", extension_ran.to_str().unwrap()),
-        )
-        .unwrap();
+        std::fs::write(&extension, format!("open({:?}, 'w').close()\n", extension_ran.to_str().unwrap())).unwrap();
         std::fs::write(
             root.join(".hg/hgrc"),
             format!(
@@ -1018,10 +818,7 @@ mod tests {
         let f = Fixture::new("git-non-utf8");
         let root = &f.0;
         command(root, "git", &["init", "-q", "-b", "fixture"]);
-        let mut config = std::fs::OpenOptions::new()
-            .append(true)
-            .open(root.join(".git/config"))
-            .unwrap();
+        let mut config = std::fs::OpenOptions::new().append(true).open(root.join(".git/config")).unwrap();
         std::io::Write::write_all(&mut config, b"[filter \"\xff\"]\n\tclean = false\n").unwrap();
         let repo = inspect(root, [true, false, false, false]).unwrap();
         assert_eq!(repo.state, "Status unavailable");
@@ -1088,17 +885,11 @@ mod tests {
             (format!("stacked_on_location = {remote}\n"), false),
             ("stacked_on_location =\nnickname = feature\n".into(), true),
             // ConfigObj syntax this check doesn't model is refused.
-            (
-                format!("x = '''\nbound = False\n'''\nbound_location = {remote}\n"),
-                false,
-            ),
+            (format!("x = '''\nbound = False\n'''\nbound_location = {remote}\n"), false),
             (format!("bound_location = {url} # comment\n"), false),
             (format!("bound_location = {url}\rbound = True\n"), false),
             (format!("# note\rstacked_on_location = {remote}\n"), false),
-            (
-                format!("# note\u{2028}stacked_on_location = {remote}\n"),
-                false,
-            ),
+            (format!("# note\u{2028}stacked_on_location = {remote}\n"), false),
         ] {
             std::fs::write(&conf, &text).unwrap();
             assert_eq!(breezy_check_locations(root).is_ok(), ok, "{text:?}");

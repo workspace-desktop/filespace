@@ -96,9 +96,9 @@ fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 
 fn real_fs(fs: &str) -> bool {
     const REAL: &[&str] = &[
-        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "nfs", "nfs4",
-        "cifs", "smb3", "smbfs", "zfs", "iso9660", "udf", "bcachefs", "jfs", "reiserfs", "hfs", "hfsplus", "apfs",
-        "nilfs2", "ceph", "9p", "virtiofs", "erofs",
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "nfs",
+        "nfs4", "cifs", "smb3", "smbfs", "zfs", "iso9660", "udf", "bcachefs", "jfs", "reiserfs", "hfs", "hfsplus",
+        "apfs", "nilfs2", "ceph", "9p", "virtiofs", "erofs",
     ];
     if REAL.contains(&fs) {
         return true;
@@ -121,8 +121,21 @@ fn system_path(mp: &str) -> bool {
         return !mp.starts_with("/run/media/");
     }
     const SYSTEM: &[&str] = &[
-        "/proc", "/sys", "/dev", "/snap", "/var/lib/docker", "/var/lib/containers", "/var/snap", "/var/lib/snapd",
-        "/var/lib/flatpak", "/tmp", "/var/tmp", "/var/cache", "/var/log", "/.snapshots", "/efi/EFI",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/snap",
+        "/var/lib/docker",
+        "/var/lib/containers",
+        "/var/snap",
+        "/var/lib/snapd",
+        "/var/lib/flatpak",
+        "/tmp",
+        "/var/tmp",
+        "/var/cache",
+        "/var/log",
+        "/.snapshots",
+        "/efi/EFI",
     ];
     if SYSTEM.iter().any(|p| under(p)) {
         return true;
@@ -154,7 +167,9 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
     }
     let mut out: Vec<MountInfo> = order.into_iter().filter_map(|k| best.remove(&k)).collect();
     // "/" first, then by mount point
-    out.sort_by(|a, b| (a.mount_point != "/").cmp(&(b.mount_point != "/")).then_with(|| a.mount_point.cmp(&b.mount_point)));
+    out.sort_by(|a, b| {
+        (a.mount_point != "/").cmp(&(b.mount_point != "/")).then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
     out
 }
 
@@ -174,7 +189,12 @@ fn statvfs(p: &Path) -> Option<(u64, u64)> {
 
 fn is_removable(mi: &MountInfo) -> bool {
     let mp = &mi.mount_point;
-    if mp.starts_with("/run/media/") || mp.starts_with("/media/") || mp.starts_with("/mnt/") || mp == "/media" || mp == "/mnt" {
+    if mp.starts_with("/run/media/")
+        || mp.starts_with("/media/")
+        || mp.starts_with("/mnt/")
+        || mp == "/media"
+        || mp == "/mnt"
+    {
         return true;
     }
     // /sys/dev/block/MAJ:MIN -> …/block/sdb/sdb1; partitions inherit the disk's flag.

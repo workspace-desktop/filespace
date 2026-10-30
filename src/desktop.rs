@@ -126,7 +126,8 @@ const CMD_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Run a command with a timeout; stdout on success.
 pub(crate) fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child =
+        Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     // read on a helper thread so large output can't fill the pipe and stall the child
     let reader = std::thread::spawn(move || {
@@ -165,7 +166,8 @@ pub enum Desktop {
 
 /// Classify `XDG_CURRENT_DESKTOP` + `DESKTOP_SESSION` (colon/space separated, any case).
 pub fn parse_desktop(s: &str) -> Desktop {
-    let tokens: Vec<String> = s.split([':', ';', ' ', '/']).filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase()).collect();
+    let tokens: Vec<String> =
+        s.split([':', ';', ' ', '/']).filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase()).collect();
     let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
     if has(&["kde", "plasma", "plasmawayland", "plasmax11"]) {
         Desktop::Kde
@@ -177,7 +179,18 @@ pub fn parse_desktop(s: &str) -> Desktop {
         Desktop::Mate
     } else if has(&["lxqt"]) {
         Desktop::Lxqt
-    } else if has(&["gnome", "gnome-classic", "gnome-flashback", "budgie", "budgie-desktop", "pantheon", "unity", "ubuntu", "pop", "cosmic"]) {
+    } else if has(&[
+        "gnome",
+        "gnome-classic",
+        "gnome-flashback",
+        "budgie",
+        "budgie-desktop",
+        "pantheon",
+        "unity",
+        "ubuntu",
+        "pop",
+        "cosmic",
+    ]) {
         Desktop::Gnome
     } else {
         Desktop::Other
@@ -255,7 +268,11 @@ pub fn parse_gnome_layout(layout: &str) -> Option<(Vec<String>, Vec<String>)> {
     let layout = layout.trim().trim_matches('\'');
     let (l, r) = layout.split_once(':')?;
     let split = |x: &str| {
-        x.split(',').map(str::trim).filter(|b| matches!(*b, "minimize" | "maximize" | "close")).map(String::from).collect()
+        x.split(',')
+            .map(str::trim)
+            .filter(|b| matches!(*b, "minimize" | "maximize" | "close"))
+            .map(String::from)
+            .collect()
     };
     Some((split(l), split(r)))
 }
@@ -366,10 +383,10 @@ fn apply_gtk_ini(s: &mut DesktopSettings, text: &str) {
     if let Some(t) = get("gtk-icon-theme-name") {
         s.icon_theme = t.to_string();
     }
-    if let Some(d) = get("gtk-application-prefer-dark-theme") {
-        if matches!(d, "1" | "true" | "TRUE" | "True") {
-            s.prefer_dark = Some(true);
-        }
+    if let Some(d) = get("gtk-application-prefer-dark-theme")
+        && matches!(d, "1" | "true" | "TRUE" | "True")
+    {
+        s.prefer_dark = Some(true);
     }
     if s.prefer_dark.is_none() && get("gtk-theme-name").is_some_and(theme_name_is_dark) {
         s.prefer_dark = Some(true);
@@ -420,7 +437,9 @@ fn gsettings_schema(schema: &str) -> Option<BTreeMap<String, String>> {
 fn apply_gnome(s: &mut DesktopSettings, default_is_light: bool) -> bool {
     let Some(m) = gsettings_schema("org.gnome.desktop.interface") else { return false };
     apply_interface_keys(s, &m, default_is_light);
-    if let Some((l, r)) = run("gsettings", &["get", "org.gnome.desktop.wm.preferences", "button-layout"]).and_then(|t| parse_gnome_layout(&t)) {
+    if let Some((l, r)) = run("gsettings", &["get", "org.gnome.desktop.wm.preferences", "button-layout"])
+        .and_then(|t| parse_gnome_layout(&t))
+    {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
     true
@@ -431,8 +450,8 @@ fn apply_cinnamon(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.cinnamon.desktop.interface") {
         apply_interface_keys(s, &m, false);
     }
-    if let Some((l, r)) =
-        run("gsettings", &["get", "org.cinnamon.desktop.wm.preferences", "button-layout"]).and_then(|t| parse_gnome_layout(&t))
+    if let Some((l, r)) = run("gsettings", &["get", "org.cinnamon.desktop.wm.preferences", "button-layout"])
+        .and_then(|t| parse_gnome_layout(&t))
     {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
@@ -443,7 +462,9 @@ fn apply_mate(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.mate.interface") {
         apply_interface_keys(s, &m, false);
     }
-    if let Some((l, r)) = run("gsettings", &["get", "org.mate.Marco.general", "button-layout"]).and_then(|t| parse_gnome_layout(&t)) {
+    if let Some((l, r)) =
+        run("gsettings", &["get", "org.mate.Marco.general", "button-layout"]).and_then(|t| parse_gnome_layout(&t))
+    {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
 }
@@ -514,13 +535,15 @@ fn apply_lxqt(s: &mut DesktopSettings, text: &str) {
     if let Some(t) = ini_get(&ini, "General", "icon_theme") {
         s.icon_theme = t.to_string();
     }
-    if let Some((f, pt)) = ini_get(&ini, "Qt", "font").or_else(|| ini_get(&ini, "General", "font")).and_then(parse_qt_font) {
+    if let Some((f, pt)) =
+        ini_get(&ini, "Qt", "font").or_else(|| ini_get(&ini, "General", "font")).and_then(parse_qt_font)
+    {
         (s.font_family, s.font_size_pt) = (f, pt);
     }
-    if let Some(t) = ini_get(&ini, "General", "theme") {
-        if theme_name_is_dark(t) {
-            s.prefer_dark = Some(true);
-        }
+    if let Some(t) = ini_get(&ini, "General", "theme")
+        && theme_name_is_dark(t)
+    {
+        s.prefer_dark = Some(true);
     }
 }
 
@@ -573,7 +596,9 @@ pub fn read() -> DesktopSettings {
         }
         Desktop::Cinnamon => apply_cinnamon(&mut s),
         Desktop::Mate => apply_mate(&mut s),
-        Desktop::Kde => apply_kde(&mut s, read_file(&c.join("kdeglobals")).as_deref(), read_file(&c.join("kwinrc")).as_deref()),
+        Desktop::Kde => {
+            apply_kde(&mut s, read_file(&c.join("kdeglobals")).as_deref(), read_file(&c.join("kwinrc")).as_deref())
+        }
         Desktop::Xfce => apply_xfce(&mut s),
         Desktop::Lxqt => {
             if let Some(t) = read_file(&c.join("lxqt/lxqt.conf")) {
@@ -670,7 +695,9 @@ fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>
     let mut children: Vec<Child> = Vec::new();
     let schemas: &[&str] = match desktop {
         Desktop::Gnome | Desktop::Other => &["org.gnome.desktop.interface", "org.gnome.desktop.wm.preferences"],
-        Desktop::Cinnamon => &["org.gnome.desktop.interface", "org.cinnamon.desktop.interface", "org.cinnamon.desktop.wm.preferences"],
+        Desktop::Cinnamon => {
+            &["org.gnome.desktop.interface", "org.cinnamon.desktop.interface", "org.cinnamon.desktop.wm.preferences"]
+        }
         Desktop::Mate => &["org.gnome.desktop.interface", "org.mate.interface", "org.mate.Marco.general"],
         _ => &[],
     };
@@ -680,7 +707,14 @@ fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>
     let gsettings_ok = !children.is_empty();
     children.extend(spawn_monitor(
         "gdbus",
-        &["monitor", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop"],
+        &[
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+        ],
         ntx.clone(),
     ));
     drop(ntx);
@@ -777,10 +811,7 @@ mod tests {
     #[test]
     fn layouts() {
         assert_eq!(parse_gnome_layout("'appmenu:close'"), Some((vec![], vec!["close".into()])));
-        assert_eq!(
-            parse_gnome_layout("close,minimize:menu"),
-            Some((vec!["close".into(), "minimize".into()], vec![]))
-        );
+        assert_eq!(parse_gnome_layout("close,minimize:menu"), Some((vec!["close".into(), "minimize".into()], vec![])));
         assert_eq!(parse_kwin_buttons("HIAX"), vec!["minimize", "maximize", "close"]);
         assert_eq!(parse_kwin_buttons("MS"), Vec::<String>::new());
         assert_eq!(parse_xfwm_layout("O|HMC"), (vec![], vec!["minimize".into(), "maximize".into(), "close".into()]));
@@ -810,7 +841,11 @@ mod tests {
         assert!(s.buttons_right.is_empty());
 
         let mut s = DesktopSettings::default();
-        apply_kde(&mut s, Some("[Colors:Window]\nBackgroundNormal=239,240,241\n[Colors:Selection]\nBackgroundNormal=1,2,3\n"), None);
+        apply_kde(
+            &mut s,
+            Some("[Colors:Window]\nBackgroundNormal=239,240,241\n[Colors:Selection]\nBackgroundNormal=1,2,3\n"),
+            None,
+        );
         assert_eq!(s.prefer_dark, Some(false));
         assert_eq!(s.accent, [1, 2, 3]);
         assert_eq!(s.icon_theme, "breeze");
@@ -834,11 +869,16 @@ mod tests {
 
     #[test]
     fn xfconf_and_lxqt() {
-        let m = parse_xfconf_list("/Gtk/FontName                  Sans 10\n/Net/IconThemeName             elementary-xfce-dark\n");
+        let m = parse_xfconf_list(
+            "/Gtk/FontName                  Sans 10\n/Net/IconThemeName             elementary-xfce-dark\n",
+        );
         assert_eq!(m["/Gtk/FontName"], "Sans 10");
         assert_eq!(m["/Net/IconThemeName"], "elementary-xfce-dark");
         let mut s = DesktopSettings::default();
-        apply_lxqt(&mut s, "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\n");
+        apply_lxqt(
+            &mut s,
+            "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\n",
+        );
         assert_eq!(s.icon_theme, "Papirus");
         assert_eq!((s.font_family.as_str(), s.font_size_pt), ("Noto Sans", 11.0));
         assert_eq!(s.prefer_dark, Some(true));

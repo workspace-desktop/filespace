@@ -14,18 +14,11 @@ pub fn is_recent(path: &Path) -> bool {
     path == Path::new("recent://")
 }
 pub fn activity(entry: &Entry) -> Option<SystemTime> {
-    [entry.created, entry.modified, entry.accessed]
-        .into_iter()
-        .flatten()
-        .max()
+    [entry.created, entry.modified, entry.accessed].into_iter().flatten().max()
 }
 
 fn newest(entries: &mut Vec<Entry>) {
-    entries.sort_unstable_by(|a, b| {
-        activity(b)
-            .cmp(&activity(a))
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    entries.sort_unstable_by(|a, b| activity(b).cmp(&activity(a)).then_with(|| a.path.cmp(&b.path)));
     entries.truncate(LIMIT);
 }
 
@@ -40,10 +33,7 @@ fn application_roots(root: &Path) -> Vec<PathBuf> {
     ]
     .into_iter()
     .map(|(key, fallback)| {
-        std::env::var_os(key)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| root.join(fallback))
+        std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| root.join(fallback))
     })
     .filter(|p| p != root)
     .collect()
@@ -58,16 +48,9 @@ fn generated_directory(path: &Path, name: &str) -> bool {
         "target" => parent.join("Cargo.toml").is_file(),
         "venv" | "env" => path.join("pyvenv.cfg").is_file(),
         "build" | "dist" => {
-            [
-                "package.json",
-                "pyproject.toml",
-                "setup.py",
-                "CMakeLists.txt",
-                "build.gradle",
-                "build.gradle.kts",
-            ]
-            .iter()
-            .any(|marker| parent.join(marker).is_file())
+            ["package.json", "pyproject.toml", "setup.py", "CMakeLists.txt", "build.gradle", "build.gradle.kts"]
+                .iter()
+                .any(|marker| parent.join(marker).is_file())
                 || path.join("CMakeCache.txt").is_file()
         }
         _ => false,
@@ -79,9 +62,9 @@ fn generated_file(name: &str) -> bool {
         || name.starts_with("~$")
         || name.starts_with(".~lock.")
         || name.ends_with(".log")
-        || name.rsplit_once(".log.").is_some_and(|(_, suffix)| {
-            !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit())
-        })
+        || name
+            .rsplit_once(".log.")
+            .is_some_and(|(_, suffix)| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
         || [
             ".vbox-prev",
             ".nvram",
@@ -101,17 +84,9 @@ fn generated_file(name: &str) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-fn include(
-    path: &Path,
-    directory: bool,
-    _hidden: bool,
-    ignore: &[String],
-    app_roots: &[PathBuf],
-) -> bool {
+fn include(path: &Path, directory: bool, _hidden: bool, ignore: &[String], app_roots: &[PathBuf]) -> bool {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if ignore.iter().any(|ignored| name == ignored.as_str())
-        || app_roots.iter().any(|root| path.starts_with(root))
-    {
+    if ignore.iter().any(|ignored| name == ignored.as_str()) || app_roots.iter().any(|root| path.starts_with(root)) {
         return false;
     }
     if directory {
@@ -121,13 +96,7 @@ fn include(
     }
 }
 
-pub fn scan(
-    root: &Path,
-    hidden: bool,
-    ignore: &[String],
-    cancelled: &dyn Fn() -> bool,
-    send: &dyn Fn(Listing),
-) {
+pub fn scan(root: &Path, hidden: bool, ignore: &[String], cancelled: &dyn Fn() -> bool, send: &dyn Fn(Listing)) {
     let cutoff = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
     let mut entries = Vec::new();
     let mut errors = 0;
@@ -138,9 +107,7 @@ pub fn scan(
         .follow_links(false)
         .same_file_system(true)
         .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0 || include(e.path(), e.file_type().is_dir(), hidden, ignore, &app_roots)
-        });
+        .filter_entry(|e| e.depth() == 0 || include(e.path(), e.file_type().is_dir(), hidden, ignore, &app_roots));
     for result in walk {
         if cancelled() {
             return;
@@ -162,11 +129,7 @@ pub fn scan(
         }
         if published.elapsed() >= Duration::from_millis(250) {
             newest(&mut entries);
-            send(Listing {
-                entries: Arc::new(entries.clone()),
-                state: ScanState::Partial,
-                error_count: errors,
-            });
+            send(Listing { entries: Arc::new(entries.clone()), state: ScanState::Partial, error_count: errors });
             published = Instant::now();
         }
     }
@@ -174,11 +137,7 @@ pub fn scan(
         return;
     }
     newest(&mut entries);
-    send(Listing {
-        entries: Arc::new(entries),
-        state: ScanState::Done,
-        error_count: errors,
-    });
+    send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
 }
 
 #[cfg(test)]
@@ -192,9 +151,7 @@ mod tests {
         std::fs::write(root.join(".hidden"), "hidden").unwrap();
         std::os::unix::fs::symlink(root.join("nested"), root.join("loop")).unwrap();
         let results = std::cell::RefCell::new(Vec::new());
-        scan(&root, false, &[], &|| false, &|listing| {
-            *results.borrow_mut() = listing.entries.as_ref().clone()
-        });
+        scan(&root, false, &[], &|| false, &|listing| *results.borrow_mut() = listing.entries.as_ref().clone());
         let results = results.into_inner();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].name, "fresh.txt");
@@ -213,9 +170,7 @@ mod tests {
         newest(&mut many);
         assert_eq!(many.len(), LIMIT);
         assert!(activity(&many[0]) > activity(many.last().unwrap()));
-        scan(&root, false, &[], &|| true, &|_| {
-            panic!("cancelled scan published")
-        });
+        scan(&root, false, &[], &|| true, &|_| panic!("cancelled scan published"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -225,8 +180,7 @@ mod filtering_tests {
     use super::*;
     #[test]
     fn hidden_visibility_never_includes_application_storage_or_build_output() {
-        let root =
-            std::env::temp_dir().join(format!("cockpit-recent-filter-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cockpit-recent-filter-{}", std::process::id()));
         let keep = [
             "Pictures/screenshot.png",
             "Documents/report.txt",
@@ -263,11 +217,8 @@ mod filtering_tests {
         }
         let found = std::cell::RefCell::new(Vec::new());
         scan(&root, true, &[], &|| false, &|listing| {
-            *found.borrow_mut() = listing
-                .entries
-                .iter()
-                .map(|e| e.path.strip_prefix(&root).unwrap().to_path_buf())
-                .collect();
+            *found.borrow_mut() =
+                listing.entries.iter().map(|e| e.path.strip_prefix(&root).unwrap().to_path_buf()).collect();
         });
         let mut expected: Vec<_> = keep.iter().map(PathBuf::from).collect();
         expected.sort();
@@ -278,47 +229,11 @@ mod filtering_tests {
     #[test]
     fn relocated_application_dirs_are_excluded_without_extension_blacklists() {
         let roots = [PathBuf::from("/home/test/AppData")];
-        assert!(!include(
-            Path::new("/home/test/AppData"),
-            true,
-            true,
-            &[],
-            &roots
-        ));
-        assert!(!include(
-            Path::new("/home/test/AppData/program/state"),
-            false,
-            true,
-            &[],
-            &roots
-        ));
-        assert!(include(
-            Path::new("/home/test/Documents/data.sqlite"),
-            false,
-            true,
-            &[],
-            &roots
-        ));
-        assert!(!include(
-            Path::new("/home/test/Documents/server.log"),
-            false,
-            true,
-            &[],
-            &roots
-        ));
-        assert!(include(
-            Path::new("/home/test/AppDatabase/notes.txt"),
-            false,
-            true,
-            &[],
-            &roots
-        ));
-        assert!(!include(
-            Path::new("/home/test/Documents/.note"),
-            false,
-            false,
-            &[],
-            &roots
-        ));
+        assert!(!include(Path::new("/home/test/AppData"), true, true, &[], &roots));
+        assert!(!include(Path::new("/home/test/AppData/program/state"), false, true, &[], &roots));
+        assert!(include(Path::new("/home/test/Documents/data.sqlite"), false, true, &[], &roots));
+        assert!(!include(Path::new("/home/test/Documents/server.log"), false, true, &[], &roots));
+        assert!(include(Path::new("/home/test/AppDatabase/notes.txt"), false, true, &[], &roots));
+        assert!(!include(Path::new("/home/test/Documents/.note"), false, false, &[], &roots));
     }
 }

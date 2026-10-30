@@ -80,7 +80,8 @@ const MIN_NAME: f32 = 140.0;
 /// `MIN_NAME` and Size stays visible.
 fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
     let others: f32 = cols.iter().map(|c| w.get(*c)).sum();
-    let scale = if others > 0.0 && avail - others < MIN_NAME { ((avail - MIN_NAME) / others).clamp(0.5, 1.0) } else { 1.0 };
+    let scale =
+        if others > 0.0 && avail - others < MIN_NAME { ((avail - MIN_NAME) / others).clamp(0.5, 1.0) } else { 1.0 };
     let name_w = (avail - others * scale).max(MIN_NAME);
     let mut x = 0.0;
     cols.iter()
@@ -131,7 +132,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         let sample = format_date(Some(std::time::SystemTime::now()), &sh.cfg.date_format);
         let date_w = ui.painter().layout_no_wrap(sample, env.small.clone(), Color32::WHITE).size().x;
         let d = Widths::default();
-        Widths { folder: d.folder * k, modified: (date_w * 1.08 + 30.0).round().max(d.modified), kind: d.kind * k, size: d.size * k }
+        Widths {
+            folder: d.folder * k,
+            modified: (date_w * 1.08 + 30.0).round().max(d.modified),
+            kind: d.kind * k,
+            size: d.size * k,
+        }
     });
     let avail = ui.available_width();
     let lay = layout(&cols, &widths, avail);
@@ -165,15 +171,19 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             // sort arrow: the current direction, or a faint hint of what a click would do
             let asc = if active { tab.prefs.sort.ascending } else { true };
             let caret = if asc { egui_phosphor::regular::ARROW_UP } else { egui_phosphor::regular::ARROW_DOWN };
-            let cp = if right { egui::pos2(tr.left() - 5.0, r.center().y) } else { egui::pos2(tr.right() + 5.0, r.center().y) };
+            let cp = if right {
+                egui::pos2(tr.left() - 5.0, r.center().y)
+            } else {
+                egui::pos2(tr.right() + 5.0, r.center().y)
+            };
             let ca = if right { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
             let cc = if active { theme.accent } else { theme.text_dim.gamma_multiply(0.7) };
             painter.text(cp, ca, caret, FontId::proportional(env.small.size), cc);
         }
-        if resp.clicked() {
-            if let Some((_, cmd)) = c.sort() {
-                sh.run(cmd);
-            }
+        if resp.clicked()
+            && let Some((_, cmd)) = c.sort()
+        {
+            sh.run(cmd);
         }
         if c != Col::Name {
             // resize handle on the left edge of each metadata column
@@ -202,10 +212,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let alternating = sh.cfg.alternating_rows;
 
     // ------------------------------------------------------------- body
-    egui::ScrollArea::vertical()
-        .id_salt(("details", tab.id))
-        .auto_shrink([false, false])
-        .show_viewport(ui, |ui, vp| {
+    egui::ScrollArea::vertical().id_salt(("details", tab.id)).auto_shrink([false, false]).show_viewport(
+        ui,
+        |ui, vp| {
             let origin = ui.max_rect().min;
             let width = ui.max_rect().width().max(avail - 2.0);
             let total_h = n_rows as f32 * row_h + row_h * 2.0;
@@ -238,7 +247,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
                 // name cell geometry
                 let (_, nx0, nx1) = lay[0];
-                let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + nx0 + 10.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+                let icon_rect = Rect::from_center_size(
+                    egui::pos2(rect.left() + nx0 + 10.0 + icon / 2.0, rect.center().y),
+                    vec2(icon, icon),
+                );
                 let text_x = rect.left() + nx0 + name_text_dx;
                 let text_w = (rect.left() + nx1 - text_x - 6.0).max(10.0);
                 let cut = env.is_cut(&e.path);
@@ -246,8 +258,12 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let name = env.display_name(e);
                 let job_color = item_text_color(theme, selected_before, cut);
                 let accent = if selected_before { theme.selection_text } else { theme.accent };
-                let galley = painter.layout_job(env.name_job(name, job_color, accent, &env.font, text_w, 1, Align::LEFT));
-                let drag_zone = Rect::from_x_y_ranges(icon_rect.left() - 4.0..=text_x + galley.size().x.max(24.0) + 6.0, rect.y_range());
+                let galley =
+                    painter.layout_job(env.name_job(name, job_color, accent, &env.font, text_w, 1, Align::LEFT));
+                let drag_zone = Rect::from_x_y_ranges(
+                    icon_rect.left() - 4.0..=text_x + galley.size().x.max(24.0) + 6.0,
+                    rect.y_range(),
+                );
 
                 let out = item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
                 if out.drop_ok {
@@ -313,7 +329,11 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                                         egui::pos2(cell.left() - 2.0, rect.top() + 4.0),
                                         vec2(((cell.width() + 4.0) * frac).max(2.0), rect.height() - 8.0),
                                     );
-                                    let c = if selected { theme.selection_text.gamma_multiply(0.18) } else { theme.usage.gamma_multiply(0.14) };
+                                    let c = if selected {
+                                        theme.selection_text.gamma_multiply(0.18)
+                                    } else {
+                                        theme.usage.gamma_multiply(0.14)
+                                    };
                                     painter.rect_filled(bar, 2.0, faded(c));
                                 }
                             }
@@ -347,19 +367,29 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let a = ((r.min.y.max(0.0)) / row_h).floor() as usize;
                 let b = ((r.max.y / row_h).floor() as usize).min(n_rows - 1);
                 (a..=b)
-                    .filter_map(|i| if rows.is_empty() { Some(i) } else if let Row::Item(k) = rows[i] { Some(k) } else { None })
+                    .filter_map(|i| {
+                        if rows.is_empty() {
+                            Some(i)
+                        } else if let Row::Item(k) = rows[i] {
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
                     .filter(|&k| k < items.len())
                     .collect()
             };
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
-        });
+        },
+    );
 }
 
 /// Single-line elided job.
 pub(crate) fn plain_job(text: &str, color: Color32, font: &FontId, width: f32) -> LayoutJob {
     let mut job = LayoutJob::simple_singleline(text.to_string(), font.clone(), color);
-    job.wrap = TextWrapping { max_width: width.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    job.wrap =
+        TextWrapping { max_width: width.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     job
 }
 
@@ -372,9 +402,27 @@ fn group_header(ui: &Ui, tab: &mut Tab, theme: &Theme, env: &ViewEnv, g: usize, 
         painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), 6.0, theme.hover);
     }
     let caret = if collapsed { egui_phosphor::regular::CARET_RIGHT } else { egui_phosphor::regular::CARET_DOWN };
-    painter.text(egui::pos2(rect.left() + 20.0, rect.center().y), Align2::CENTER_CENTER, caret, FontId::proportional(13.0), theme.text_dim);
-    let lr = painter.text(egui::pos2(rect.left() + 34.0, rect.center().y), Align2::LEFT_CENTER, &label, env.font.clone(), theme.text);
-    let cr = painter.text(egui::pos2(lr.right() + 8.0, rect.center().y), Align2::LEFT_CENTER, count.to_string(), env.small.clone(), theme.text_dim);
+    painter.text(
+        egui::pos2(rect.left() + 20.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        caret,
+        FontId::proportional(13.0),
+        theme.text_dim,
+    );
+    let lr = painter.text(
+        egui::pos2(rect.left() + 34.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        &label,
+        env.font.clone(),
+        theme.text,
+    );
+    let cr = painter.text(
+        egui::pos2(lr.right() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        count.to_string(),
+        env.small.clone(),
+        theme.text_dim,
+    );
     painter.hline(cr.right() + 10.0..=rect.right() - 8.0, rect.center().y, Stroke::new(1.0, theme.separator));
     if resp.clicked() {
         if collapsed {
@@ -399,10 +447,12 @@ fn max_visible_size(ui: &Ui, tab: &Tab, items: &[&Entry], sh: &Shared) -> u64 {
     let id = Id::new(("details_max_size", tab.id));
     let ptr = std::sync::Arc::as_ptr(&tab.listing.entries) as usize;
     let cached: Option<MaxCache> = ui.ctx().data(|d| d.get_temp(id));
-    if let Some(c) = cached {
-        if c.entries == ptr && c.len == items.len() && c.at.elapsed() < Duration::from_millis(250) {
-            return c.max;
-        }
+    if let Some(c) = cached
+        && c.entries == ptr
+        && c.len == items.len()
+        && c.at.elapsed() < Duration::from_millis(250)
+    {
+        return c.max;
     }
     let mut max = 0u64;
     for e in items {

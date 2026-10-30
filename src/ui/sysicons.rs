@@ -64,7 +64,9 @@ impl DirInfo {
         match self.kind {
             DirType::Fixed => self.size == size,
             DirType::Scalable => self.min <= size && size <= self.max,
-            DirType::Threshold => self.size.saturating_sub(self.threshold) <= size && size <= self.size + self.threshold,
+            DirType::Threshold => {
+                self.size.saturating_sub(self.threshold) <= size && size <= self.size + self.threshold
+            }
         }
     }
 
@@ -197,7 +199,10 @@ fn data_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let dd = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let dd = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     for d in dd.split(':').filter(|d| !d.is_empty()) {
         let p = PathBuf::from(d);
         if !v.contains(&p) {
@@ -216,15 +221,17 @@ fn resolve_theme_name(requested: &str, bases: &[PathBuf]) -> String {
     if theme_exists(requested, bases) {
         return requested.to_string();
     }
-    ["Adwaita", "breeze", "hicolor"]
-        .into_iter()
-        .find(|n| theme_exists(n, bases))
-        .unwrap_or("hicolor")
-        .to_string()
+    ["Adwaita", "breeze", "hicolor"].into_iter().find(|n| theme_exists(n, bases)).unwrap_or("hicolor").to_string()
 }
 
 /// Depth-first inheritance; hicolor is skipped here and appended last by the caller.
-fn add_theme_chain(name: &str, bases: &[PathBuf], visited: &mut HashSet<String>, out: &mut Vec<ThemeData>, depth: usize) {
+fn add_theme_chain(
+    name: &str,
+    bases: &[PathBuf],
+    visited: &mut HashSet<String>,
+    out: &mut Vec<ThemeData>,
+    depth: usize,
+) {
     if depth > 16 || (name == "hicolor" && depth > 0) || !visited.insert(name.to_string()) {
         return;
     }
@@ -293,7 +300,9 @@ fn load_theme(name: &str, bases: &[PathBuf]) -> Option<(ThemeData, Vec<String>)>
     let ini = parse_ini(&std::fs::read_to_string(index).ok()?);
     let head = ini.get("Icon Theme")?;
     let list = |k: &str| -> Vec<String> {
-        head.get(k).map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default()
+        head.get(k)
+            .map(|v| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect())
+            .unwrap_or_default()
     };
     let inherits = list("Inherits");
     let mut subdirs = list("Directories");
@@ -313,7 +322,10 @@ fn load_theme(name: &str, bases: &[PathBuf]) -> Option<(ThemeData, Vec<String>)>
                 let fname = e.file_name();
                 let fname = fname.to_string_lossy();
                 if let Some((stem, _)) = icon_file_name(&fname) {
-                    t.icons.entry(stem.to_string()).or_default().push(IconFile { dir: idx, path: Arc::from(e.path().as_path()) });
+                    t.icons
+                        .entry(stem.to_string())
+                        .or_default()
+                        .push(IconFile { dir: idx, path: Arc::from(e.path().as_path()) });
                 }
             }
         }
@@ -462,7 +474,23 @@ pub fn is_network_fs(fs_type: &str) -> bool {
     let t = fs_type.strip_prefix("fuse.").unwrap_or(fs_type);
     matches!(
         t,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "sshfs" | "davfs" | "davfs2" | "9p" | "afs" | "ceph" | "glusterfs" | "rclone" | "gvfsd-fuse" | "s3fs" | "ftpfs" | "curlftpfs"
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "sshfs"
+            | "davfs"
+            | "davfs2"
+            | "9p"
+            | "afs"
+            | "ceph"
+            | "glusterfs"
+            | "rclone"
+            | "gvfsd-fuse"
+            | "s3fs"
+            | "ftpfs"
+            | "curlftpfs"
     )
 }
 
@@ -570,7 +598,12 @@ fn recolor_css(svg: &str, class: &str, color: egui::Color32) -> String {
 
 /// Read and rasterize an icon so its longest side is `px` pixels. `mask`: white + alpha.
 /// SVGs using KDE color-scheme classes are recolored with `palette` (then the flag is true).
-pub fn rasterize(path: &Path, px: u32, mask: bool, palette: Option<Palette>) -> Result<(egui::ColorImage, bool), String> {
+pub fn rasterize(
+    path: &Path,
+    px: u32,
+    mask: bool,
+    palette: Option<Palette>,
+) -> Result<(egui::ColorImage, bool), String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > MAX_ICON_BYTES {
         return Err("not an icon file".into());
@@ -616,7 +649,8 @@ fn render_svg(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
 }
 
 fn decode_raster(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().map_err(|e| e.to_string())?;
+    let mut reader =
+        image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
@@ -631,7 +665,10 @@ fn decode_raster(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
 }
 
 fn is_symbolic_file(path: &Path) -> bool {
-    path.file_name().and_then(|n| n.to_str()).and_then(|n| icon_file_name(n)).is_some_and(|(stem, _)| stem.ends_with("-symbolic"))
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| icon_file_name(n))
+        .is_some_and(|(stem, _)| stem.ends_with("-symbolic"))
 }
 
 /// Physical pixel bucket for `px` logical pixels.
@@ -725,7 +762,12 @@ impl SystemIcons {
     /// Starts indexing `theme_name` (falls back to Adwaita / breeze / hicolor when it is not
     /// installed) plus the MIME database on a background thread.
     pub fn new(ctx: egui::Context, theme_name: &str) -> SystemIcons {
-        let queue = Arc::new(Queue { jobs: Mutex::new(Vec::new()), cv: Condvar::new(), shutdown: AtomicBool::new(false), epoch: AtomicU64::new(0) });
+        let queue = Arc::new(Queue {
+            jobs: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+        });
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         for i in 0..WORKERS {
             let q = queue.clone();
@@ -888,7 +930,8 @@ impl SystemIcons {
             Some(Slot::Loading) => {}
             None => {
                 self.textures.insert(key.clone(), Slot::Loading);
-                let job = Job { key: key.clone(), epoch: self.epoch, palette: self.palette, palette_ver: self.palette_ver };
+                let job =
+                    Job { key: key.clone(), epoch: self.epoch, palette: self.palette, palette_ver: self.palette_ver };
                 self.queue.jobs.lock().push(job);
                 self.queue.cv.notify_one();
             }
@@ -994,8 +1037,10 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if job.epoch < q.epoch.load(Ordering::Relaxed) {
             continue;
         }
-        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rasterize(&job.key.path, job.key.px, job.key.mask, job.palette)))
-            .unwrap_or_else(|_| Err("icon renderer crashed".into()));
+        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rasterize(&job.key.path, job.key.px, job.key.mask, job.palette)
+        }))
+        .unwrap_or_else(|_| Err("icon renderer crashed".into()));
         if tx.send(Done { key: job.key, epoch: job.epoch, palette_ver: job.palette_ver, image }).is_err() {
             return;
         }
@@ -1078,10 +1123,16 @@ mod tests {
         assert!(idx.lookup("oldapp", 32, 1).unwrap().ends_with("pixmaps/oldapp.png"));
         assert!(idx.lookup("nope", 16, 1).is_none());
         // GTK order: the main theme's generic icon beats a specific one in a parent theme
-        assert_eq!(file(&idx.lookup_first(&["text-x-rust", "text-x-generic"], 32, 1)), "Adw/scalable/mimetypes/text-x-generic.svg");
-        assert_eq!(file(&idx.lookup_first(&["text-x-rust", "nothing"], 32, 1)), "Legacy/32x32/mimetypes/text-x-rust.png");
+        assert_eq!(
+            file(&idx.lookup_first(&["text-x-rust", "text-x-generic"], 32, 1)),
+            "Adw/scalable/mimetypes/text-x-generic.svg"
+        );
+        assert_eq!(
+            file(&idx.lookup_first(&["text-x-rust", "nothing"], 32, 1)),
+            "Legacy/32x32/mimetypes/text-x-rust.png"
+        );
         // missing theme falls back to an installed default (none here) -> hicolor
-        let idx = ThemeIndex::build_in("NotInstalled", &[sys.clone()], None);
+        let idx = ThemeIndex::build_in("NotInstalled", std::slice::from_ref(&sys), None);
         assert_eq!(idx.name, "hicolor");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1110,7 +1161,7 @@ mod tests {
         std::os::unix::fs::symlink("16", b.join("mimetypes/16@2x")).unwrap();
         touch(&b.join("mimetypes/64/text-plain.svg"));
         std::os::unix::fs::symlink("text-plain.svg", b.join("mimetypes/64/text-x-generic.svg")).unwrap();
-        let idx = ThemeIndex::build_in("Brz", &[root.clone()], None);
+        let idx = ThemeIndex::build_in("Brz", std::slice::from_ref(&root), None);
         assert_eq!(idx.chain(), vec!["Brz"]); // no hicolor installed in this fake root
         assert_eq!(file(&idx.lookup("folder", 16, 1)), "Brz/places/16/folder.svg");
         assert_eq!(file(&idx.lookup("folder", 16, 2)), "Brz/places/16@2x/folder.svg");
@@ -1163,7 +1214,11 @@ mod tests {
              50:text/x-makefile:makefile\n50:image/png:*.png\n10:text/x-readme:readme*\n50:application/pdf:*.pdf\n\
              50:application/x-shellscript:*.sh\n",
         );
-        add_pairs(&mut db.generic, "application/x-compressed-tar:package-x-generic\napplication/pdf:x-office-document\napplication/x-shellscript:text-x-script\n", ':');
+        add_pairs(
+            &mut db.generic,
+            "application/x-compressed-tar:package-x-generic\napplication/pdf:x-office-document\napplication/x-shellscript:text-x-script\n",
+            ':',
+        );
         add_pairs(&mut db.icons, "application/x-special:special-icon\n", ':');
         add_pairs(&mut db.aliases, "application/x-pdf application/pdf\n", ' ');
         db
@@ -1185,7 +1240,10 @@ mod tests {
         let db = db();
         assert_eq!(db.icon_names("text/rust"), ["text-rust", "text-x-generic"]);
         assert_eq!(db.icon_names("application/pdf"), ["application-pdf", "x-office-document", "application-x-generic"]);
-        assert_eq!(db.icon_names("application/x-special"), ["special-icon", "application-x-special", "application-x-generic"]);
+        assert_eq!(
+            db.icon_names("application/x-special"),
+            ["special-icon", "application-x-special", "application-x-generic"]
+        );
         assert_eq!(db.icon_names("image/png"), ["image-png", "image-x-generic", "application-x-generic"]);
         let f = |n: &str| names(&entry(n, EntryKind::File, 0o644), &db);
         assert_eq!(f("main.RS"), ["text-rust", "text-x-generic"]);
@@ -1202,7 +1260,10 @@ mod tests {
         assert_eq!(names(&entry("dangling", EntryKind::BrokenLink, 0), &db)[0], "inode-symlink");
         assert_eq!(names(&entry("dir", EntryKind::Dir, 0o755), &db), ["folder", "inode-directory"]);
         // keys are shared per type, not per name
-        assert_eq!(entry_key(&entry("x.rs", EntryKind::File, 0), &db, None, false), entry_key(&entry("y.rs", EntryKind::File, 0), &db, None, false));
+        assert_eq!(
+            entry_key(&entry("x.rs", EntryKind::File, 0), &db, None, false),
+            entry_key(&entry("y.rs", EntryKind::File, 0), &db, None, false)
+        );
     }
 
     #[test]
@@ -1214,7 +1275,10 @@ mod tests {
         assert_eq!(special_folder_icon("Trash"), Some("user-trash"));
         assert_eq!(special_folder_icon("Stuff"), None);
         let d = entry("Downloads", EntryKind::Dir, 0o755);
-        assert_eq!(names_for_key(&entry_key(&d, &db, Some("folder-download"), false), &db), ["folder-download", "folder", "inode-directory"]);
+        assert_eq!(
+            names_for_key(&entry_key(&d, &db, Some("folder-download"), false), &db),
+            ["folder-download", "folder", "inode-directory"]
+        );
         assert_eq!(names_for_key(&entry_key(&d, &db, None, true), &db)[0], "folder-remote");
         assert!(is_network_fs("fuse.sshfs") && is_network_fs("nfs4") && !is_network_fs("ext4"));
     }

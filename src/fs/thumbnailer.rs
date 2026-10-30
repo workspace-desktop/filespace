@@ -84,8 +84,9 @@ impl FileStamp {
 // MD5 (RFC 1321) — only used to name cache files.
 
 const MD5_S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4,
-    11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15,
+    21,
 ];
 
 const MD5_K: [u32; 64] = [
@@ -376,10 +377,11 @@ impl ThumbCache {
     /// Did a previous attempt for this exact file version fail?
     pub fn has_failed(&self, uri: &str, stamp: FileStamp) -> bool {
         Self::read_small(&self.fail_path(uri)).is_some_and(|b| {
-            thumb_matches(&b, stamp) && png_text_chunks(&b).is_some_and(|texts| {
-                // Retry failures recorded before the FFmpeg fallback was introduced.
-                text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
-            })
+            thumb_matches(&b, stamp)
+                && png_text_chunks(&b).is_some_and(|texts| {
+                    // Retry failures recorded before the FFmpeg fallback was introduced.
+                    text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
+                })
         })
     }
 
@@ -452,7 +454,9 @@ impl ThumbCache {
             .and_then(|()| load_output(&out, size.px()));
         // Some desktop thumbnailers fail on short clips. Decode the first frame directly
         // with FFmpeg, within the original timeout, before recording a permanent failure.
-        if res.is_err() && mime.starts_with("video/") && !cancel.load(Ordering::Relaxed)
+        if res.is_err()
+            && mime.starts_with("video/")
+            && !cancel.load(Ordering::Relaxed)
             && let Some(fallback) = video_thumbnailer()
             && t.name != fallback.name
             && let Some(remaining) = THUMBNAILER_TIMEOUT.checked_sub(started.elapsed())
@@ -485,7 +489,8 @@ fn load_output(out: &Path, max_px: u32) -> Result<image::RgbaImage, String> {
     if meta.len() > MAX_OUTPUT_FILE {
         return Err("Thumbnailer output too large".into());
     }
-    let mut reader = image::ImageReader::open(out).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
+    let mut reader =
+        image::ImageReader::open(out).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_OUTPUT_SIDE);
     limits.max_image_height = Some(MAX_OUTPUT_SIDE);
@@ -688,7 +693,8 @@ pub fn run_thumbnailer(
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let argv = expand_exec(&t.exec, input, uri, output, size);
-    let prog = find_program(&argv[0].to_string_lossy()).ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
+    let prog =
+        find_program(&argv[0].to_string_lossy()).ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
     let mut cmd = std::process::Command::new(prog);
     cmd.arg0(&argv[0])
         .args(&argv[1..])
@@ -744,7 +750,10 @@ pub fn data_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let sys = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let sys = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     for d in sys.split(':').filter(|d| !d.is_empty()) {
         let p = PathBuf::from(d);
         if !v.contains(&p) {
@@ -787,7 +796,8 @@ impl Registry {
                 let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                 let Some(t) = parse_thumbnailer(&name, &text) else { continue };
                 if check_exec
-                    && (t.try_exec.as_deref().is_some_and(|te| find_program(te).is_none()) || find_program(&t.exec[0]).is_none())
+                    && (t.try_exec.as_deref().is_some_and(|te| find_program(te).is_none())
+                        || find_program(&t.exec[0]).is_none())
                 {
                     continue;
                 }
@@ -881,13 +891,34 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
             try_exec: None,
             // Local files only: playlists inside untrusted videos must not fetch URLs.
             // Audio, subtitle and data streams are never decoded.
-            exec: ["ffmpeg", "-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", "%i",
-                "-an", "-sn", "-dn", "-frames:v", "1",
-                "-vf", "scale=%s:%s:force_original_aspect_ratio=decrease", "-threads", "1", "%o"]
-                .into_iter().map(String::from).collect(),
+            exec: [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+                "%i",
+                "-an",
+                "-sn",
+                "-dn",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=%s:%s:force_original_aspect_ratio=decrease",
+                "-threads",
+                "1",
+                "%o",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             mime_types: Vec::new(),
         })
-    }).as_ref()
+    })
+    .as_ref()
 }
 
 /// The system registry, loaded once (call early from a background thread to warm it).
@@ -939,7 +970,10 @@ mod tests {
         assert_eq!(file_uri(Path::new("/home/jens/photos/me.png")), "file:///home/jens/photos/me.png");
         assert_eq!(file_uri(Path::new("/tmp/a b/c#d%e.png")), "file:///tmp/a%20b/c%23d%25e.png");
         assert_eq!(file_uri(Path::new("/x/!$&'()*+,-.:=@_~.png")), "file:///x/!$&'()*+,-.:=@_~.png");
-        assert_eq!(file_uri(Path::new("/x/a;b?c\"[]{}^`|<>.png")), "file:///x/a%3Bb%3Fc%22%5B%5D%7B%7D%5E%60%7C%3C%3E.png");
+        assert_eq!(
+            file_uri(Path::new("/x/a;b?c\"[]{}^`|<>.png")),
+            "file:///x/a%3Bb%3Fc%22%5B%5D%7B%7D%5E%60%7C%3C%3E.png"
+        );
         assert_eq!(file_uri(Path::new("/x/Ünï.jpg")), "file:///x/%C3%9Cn%C3%AF.jpg");
         assert_eq!(file_uri(Path::new("/x/./y/../z.png")), "file:///x/z.png");
         let rel = file_uri(Path::new("rel.png"));
@@ -948,7 +982,10 @@ mod tests {
 
     #[test]
     fn exec_splitting_and_substitution() {
-        assert_eq!(split_exec("evince-thumbnailer -s %s %u %o").unwrap(), ["evince-thumbnailer", "-s", "%s", "%u", "%o"]);
+        assert_eq!(
+            split_exec("evince-thumbnailer -s %s %u %o").unwrap(),
+            ["evince-thumbnailer", "-s", "%s", "%u", "%o"]
+        );
         assert_eq!(split_exec(r#"a "b c" "d\"e" 'f g' h\ i"#).unwrap(), ["a", "b c", "d\"e", "f g", "h i"]);
         assert_eq!(split_exec(r#""/opt/My Tool/bin" --size=%s"#).unwrap(), ["/opt/My Tool/bin", "--size=%s"]);
         assert!(split_exec(r#"a "unterminated"#).is_none());
@@ -999,8 +1036,11 @@ mod tests {
         for dir in [user.join("thumbnailers"), sys.join("thumbnailers"), sys.join("mime")] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(user.join("thumbnailers/mine.thumbnailer"), "[Thumbnailer Entry]\nExec=mine %i %o\nMimeType=application/pdf;\n")
-            .unwrap();
+        std::fs::write(
+            user.join("thumbnailers/mine.thumbnailer"),
+            "[Thumbnailer Entry]\nExec=mine %i %o\nMimeType=application/pdf;\n",
+        )
+        .unwrap();
         std::fs::write(
             sys.join("thumbnailers/sys.thumbnailer"),
             "[Thumbnailer Entry]\nExec=sys %u %o\nMimeType=application/pdf;video/x-flv;\n",
@@ -1008,8 +1048,11 @@ mod tests {
         .unwrap();
         std::fs::write(sys.join("thumbnailers/ignored.txt"), "[Thumbnailer Entry]\nExec=x\nMimeType=a/b;\n").unwrap();
         std::fs::write(sys.join("mime/aliases"), "application/x-pdf application/pdf\nvideo/flv video/x-flv\n").unwrap();
-        std::fs::write(sys.join("mime/globs2"), "# hdr\n50:video/flv:*.flv\n50:application/x-gzip:*.gz\n55:application/x-compressed-tar:*.tar.gz\n")
-            .unwrap();
+        std::fs::write(
+            sys.join("mime/globs2"),
+            "# hdr\n50:video/flv:*.flv\n50:application/x-gzip:*.gz\n55:application/x-compressed-tar:*.tar.gz\n",
+        )
+        .unwrap();
         let r = Registry::load_from(&[user, sys], false);
         assert_eq!(r.thumbnailers().len(), 2);
         assert_eq!(r.for_mime("application/pdf").unwrap().name, "mine"); // user dir wins
@@ -1059,7 +1102,8 @@ mod tests {
         assert!(cache.lookup(&uri, FileStamp { mtime: stamp.mtime + 1, ..stamp }, ThumbSize::Normal).is_none());
         assert!(cache.lookup(&uri, FileStamp { size: stamp.size + 1, ..stamp }, ThumbSize::Normal).is_none());
         // Thumb::Size is optional
-        let no_size = encode_png(&img, &[("Thumb::URI", uri.clone()), ("Thumb::MTime", stamp.mtime.to_string())]).unwrap();
+        let no_size =
+            encode_png(&img, &[("Thumb::URI", uri.clone()), ("Thumb::MTime", stamp.mtime.to_string())]).unwrap();
         assert!(thumb_matches(&no_size, FileStamp { size: 999, ..stamp }));
         assert!(!thumb_matches(&encode_png(&img, &[]).unwrap(), stamp));
         assert!(!thumb_matches(b"garbage", stamp));
@@ -1091,7 +1135,15 @@ mod tests {
         let ok = Thumbnailer {
             name: "fake".into(),
             try_exec: None,
-            exec: vec!["sh".into(), "-c".into(), "test -f \"$1\" && cp \"$2\" \"$3\"".into(), "sh".into(), "%i".into(), png.to_string_lossy().into(), "%o".into()],
+            exec: vec![
+                "sh".into(),
+                "-c".into(),
+                "test -f \"$1\" && cp \"$2\" \"$3\"".into(),
+                "sh".into(),
+                "%i".into(),
+                png.to_string_lossy().into(),
+                "%o".into(),
+            ],
             mime_types: vec!["video/mp4".into()],
         };
         let cancel = AtomicBool::new(false);

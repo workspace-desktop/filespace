@@ -3,19 +3,18 @@
 //! frame is drawn. Per-tab view state (cursor, selection, scroll, inline rename) is mutated
 //! directly by the views since it is pure UI state.
 
-pub mod wake;
-pub mod diagnostics;
 pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
 pub mod context_menu;
+pub mod diagnostics;
 pub mod dialogs;
 pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;
-pub mod media;
 pub mod jobs;
+pub mod media;
 pub mod options;
 pub mod palette;
 pub mod panel;
@@ -24,6 +23,7 @@ pub mod source_control;
 pub mod sysicons;
 pub mod theme;
 pub mod views;
+pub mod wake;
 pub mod workspace_view;
 
 use crate::commands::{Action, CommandId};
@@ -197,7 +197,7 @@ fn load_system_font(family: &str, bold: bool) -> Option<egui::FontData> {
     let mut data = egui::FontData::from_owned(bytes);
     data.index = face;
     let want = if bold { 700.0 } else { 400.0 };
-    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag.to_string() == "wght") {
+    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag == "wght") {
         if (axis.default - want).abs() > 1.0 && axis.range.contains(want) {
             data.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", want)]);
         }
@@ -244,11 +244,7 @@ fn sfnt_ok(b: &[u8], index: u32) -> bool {
 
 fn sfnt_face_offset(b: &[u8], index: u32) -> Option<usize> {
     let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
-    if b.get(0..4)? == b"ttcf" {
-        Some(u32_at(12 + 4 * index as usize)? as usize)
-    } else {
-        Some(0)
-    }
+    if b.get(0..4)? == b"ttcf" { Some(u32_at(12 + 4 * index as usize)? as usize) } else { Some(0) }
 }
 
 /// Unmap the Private Use Area (U+E000–U+F8FF) in the font's cmap format 4 and 12 subtables,
@@ -298,7 +294,8 @@ fn strip_private_use(b: &mut [u8], index: u32) {
                 let deltas = starts + seg_x2;
                 let ranges = deltas + seg_x2;
                 for s in 0..seg_x2 / 2 {
-                    let (Some(start), Some(end), Some(ro)) = (rd16(b, starts + 2 * s), rd16(b, ends + 2 * s), rd16(b, ranges + 2 * s))
+                    let (Some(start), Some(end), Some(ro)) =
+                        (rd16(b, starts + 2 * s), rd16(b, ends + 2 * s), rd16(b, ranges + 2 * s))
                     else {
                         break;
                     };
@@ -324,7 +321,9 @@ fn strip_private_use(b: &mut [u8], index: u32) {
                 let Some(n) = rd32(b, sub + 12) else { continue };
                 for g in 0..n as usize {
                     let o = sub + 16 + 12 * g;
-                    let (Some(start), Some(end), Some(gid)) = (rd32(b, o), rd32(b, o + 4), rd32(b, o + 8)) else { break };
+                    let (Some(start), Some(end), Some(gid)) = (rd32(b, o), rd32(b, o + 4), rd32(b, o + 8)) else {
+                        break;
+                    };
                     if end < P0 || start > P1 || (start < P0 && end > P1) {
                         continue;
                     }
@@ -349,7 +348,9 @@ fn system_fallback_fonts() -> Vec<(String, egui::FontData)> {
     let mut seen: Vec<(String, u32)> = Vec::new();
     let mut out = Vec::new();
     for lang in ["ja", "ko", "zh-cn", "zh-tw", "ar", "he", "th", "hi", "bn", "ta", "el", "hy", "ka", "am"] {
-        let Some(text) = crate::desktop::run("fc-match", &["-f", "%{file}\t%{index}", &format!("sans-serif:lang={lang}")]) else {
+        let Some(text) =
+            crate::desktop::run("fc-match", &["-f", "%{file}\t%{index}", &format!("sans-serif:lang={lang}")])
+        else {
             if lang == "ja" {
                 return out; // no fontconfig
             }
@@ -448,7 +449,9 @@ mod font_tests {
     #[test]
     fn system_fonts_load_when_present() {
         // only meaningful where fontconfig knows the family; must never panic
-        for (fam, bold) in [("Adwaita Sans", false), ("Adwaita Sans", true), ("Adwaita Mono", false), ("DejaVu Sans", true)] {
+        for (fam, bold) in
+            [("Adwaita Sans", false), ("Adwaita Sans", true), ("Adwaita Mono", false), ("DejaVu Sans", true)]
+        {
             if let Some(d) = super::load_system_font(fam, bold) {
                 assert!(d.index < 0x10000);
                 eprintln!(
@@ -483,14 +486,16 @@ mod font_tests {
         let chain = egui::FontId::proportional(20.0);
         let icon_only = egui::FontId::new(20.0, FontFamily::Name("phosphor".into()));
         let text_only = egui::FontId::new(20.0, FontFamily::Name("t-only".into()));
-        let icons = [egui_phosphor::regular::HARD_DRIVES, egui_phosphor::regular::HOUSE, egui_phosphor::regular::FOLDER];
+        let icons =
+            [egui_phosphor::regular::HARD_DRIVES, egui_phosphor::regular::HOUSE, egui_phosphor::regular::FOLDER];
         let (icon_w, text_w) = ctx.fonts_mut(|f| {
             let icon_w: Vec<(f32, f32)> = icons
                 .iter()
                 .map(|i| i.chars().next().unwrap())
                 .map(|c| (f.glyph_width(&chain, c), f.glyph_width(&icon_only, c)))
                 .collect();
-            let text_w: Vec<(f32, f32)> = "Agé→".chars().map(|c| (f.glyph_width(&chain, c), f.glyph_width(&text_only, c))).collect();
+            let text_w: Vec<(f32, f32)> =
+                "Agé→".chars().map(|c| (f.glyph_width(&chain, c), f.glyph_width(&text_only, c))).collect();
             (icon_w, text_w)
         });
         for (a, b) in icon_w.into_iter().chain(text_w) {
@@ -498,7 +503,6 @@ mod font_tests {
         }
     }
 }
-
 
 pub mod audio_visual;
 

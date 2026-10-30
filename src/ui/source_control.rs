@@ -29,11 +29,7 @@ impl Service {
             while let Ok(job) = rx.recv() {
                 let value = crate::fs::vcs::inspect(&job.key.0, job.key.1).map(Arc::new);
                 if let Some(entry) = worker_cache.lock().unwrap().get_mut(&job.key) {
-                    *entry = Entry {
-                        value,
-                        checked: Instant::now(),
-                        pending: false,
-                    };
+                    *entry = Entry { value, checked: Instant::now(), pending: false };
                 }
                 crate::ui::wake::request(&job.ctx);
             }
@@ -47,19 +43,12 @@ pub fn get(ctx: &egui::Context, cfg: &Config, path: &Path) -> Option<Arc<Reposit
         return None;
     }
     let service = ctx.data_mut(|data| {
-        data.get_temp_mut_or_insert_with(egui::Id::new("source-control-service"), || {
-            Arc::new(Service::new())
-        })
-        .clone()
+        data.get_temp_mut_or_insert_with(egui::Id::new("source-control-service"), || Arc::new(Service::new())).clone()
     });
     let key = (path.to_owned(), enabled);
     let mut cache = service.cache.lock().unwrap();
     if cache.len() >= 32 && !cache.contains_key(&key) {
-        let oldest = cache
-            .iter()
-            .filter(|(_, e)| !e.pending)
-            .min_by_key(|(_, e)| e.checked)
-            .map(|(k, _)| k.clone());
+        let oldest = cache.iter().filter(|(_, e)| !e.pending).min_by_key(|(_, e)| e.checked).map(|(k, _)| k.clone());
         if let Some(oldest) = oldest {
             cache.remove(&oldest);
         } else {
@@ -71,17 +60,11 @@ pub fn get(ctx: &egui::Context, cfg: &Config, path: &Path) -> Option<Arc<Reposit
         checked: Instant::now() - Duration::from_secs(10),
         pending: false,
     });
-    if !entry.pending && entry.checked.elapsed() >= Duration::from_secs(5) {
-        if service
-            .tx
-            .try_send(Job {
-                key,
-                ctx: ctx.clone(),
-            })
-            .is_ok()
-        {
-            entry.pending = true;
-        }
+    if !entry.pending
+        && entry.checked.elapsed() >= Duration::from_secs(5)
+        && service.tx.try_send(Job { key, ctx: ctx.clone() }).is_ok()
+    {
+        entry.pending = true;
     }
     ctx.request_repaint_after(Duration::from_secs(5));
     entry.value.clone()

@@ -176,7 +176,9 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
                 let _ = fs::remove_file(&info_path);
                 match e.raw_os_error() {
                     Some(libc::EEXIST) => continue,
-                    Some(libc::EXDEV) => return Err(format!("{NO_TRASH_ON_DRIVE} (it is on another file system than the Trash)")),
+                    Some(libc::EXDEV) => {
+                        return Err(format!("{NO_TRASH_ON_DRIVE} (it is on another file system than the Trash)"));
+                    }
                     _ => return Err(io_msg(&e)),
                 }
             }
@@ -206,7 +208,9 @@ fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
     match fs::DirBuilder::new().mode(0o700).create(&own) {
         Ok(()) => Ok(own),
         Err(e) if e.kind() == ErrorKind::AlreadyExists && ours(&own) => Ok(own),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => unusable(format!("“{}” is not a folder of yours", own.display())),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            unusable(format!("“{}” is not a folder of yours", own.display()))
+        }
         Err(e) => unusable(format!("its Trash folder could not be created: {}", super::ops::io_msg(&e))),
     }
 }
@@ -428,7 +432,8 @@ fn is_trash_dir_with(path: &Path, home_trash: Option<&Path>, uid: u32) -> bool {
     if name.as_bytes() == format!(".Trash-{uid}").as_bytes() {
         return true;
     }
-    name.as_bytes() == uid.to_string().as_bytes() && root.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".Trash")
+    name.as_bytes() == uid.to_string().as_bytes()
+        && root.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".Trash")
 }
 
 /// The volume top directory for a trash folder (for relative `Path=` values).
@@ -575,7 +580,10 @@ mod tests {
         // relative paths need a topdir
         let text = "[Trash Info]\nPath=photos/a.jpg\n";
         assert_eq!(parse_trashinfo(text, None), None);
-        assert_eq!(parse_trashinfo(text, Some(Path::new("/media/usb"))).unwrap().original_path, Path::new("/media/usb/photos/a.jpg"));
+        assert_eq!(
+            parse_trashinfo(text, Some(Path::new("/media/usb"))).unwrap().original_path,
+            Path::new("/media/usb/photos/a.jpg")
+        );
 
         assert_eq!(parse_trashinfo("[Trash Info]\nDeletionDate=2024-01-01T00:00:00\n", None), None);
         assert_eq!(parse_trashinfo("Path=/a\n", None), None);
@@ -620,11 +628,16 @@ mod tests {
         fs::create_dir_all(root.join("files")).unwrap();
         fs::create_dir_all(root.join("info")).unwrap();
         fs::write(root.join("files/a b.txt"), "hello").unwrap();
-        fs::write(root.join("info/a b.txt.trashinfo"), "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n").unwrap();
+        fs::write(
+            root.join("info/a b.txt.trashinfo"),
+            "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n",
+        )
+        .unwrap();
         fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
         fs::set_permissions(root.join("files/dir/inner/locked"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(root.join("files/dir/inner"), fs::Permissions::from_mode(0o500)).unwrap();
-        fs::write(root.join("info/dir.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("taken").display())).unwrap();
+        fs::write(root.join("info/dir.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("taken").display()))
+            .unwrap();
         fs::create_dir_all(vol.join("taken")).unwrap();
         fs::write(root.join("files/orphan"), "").unwrap();
 
@@ -665,7 +678,8 @@ mod tests {
         fs::write(root.join("files/ro/sub/f"), "").unwrap();
         fs::write(root.join("files/ro/w"), "").unwrap();
         fs::set_permissions(root.join("files/ro/sub"), fs::Permissions::from_mode(0o500)).unwrap();
-        fs::write(root.join("info/ro.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("ro").display())).unwrap();
+        fs::write(root.join("info/ro.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("ro").display()))
+            .unwrap();
         let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
         assert_eq!(purge(std::slice::from_ref(&ro)).unwrap(), 1);
         assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
@@ -682,15 +696,18 @@ mod tests {
         fs::create_dir_all(root.join("info")).unwrap();
         fs::create_dir(vol.join("target")).unwrap();
         std::os::unix::fs::symlink(vol.join("target"), root.join("files/link")).unwrap();
-        fs::write(root.join("info/link.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("link").display())).unwrap();
+        fs::write(root.join("info/link.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("link").display()))
+            .unwrap();
         let it = item_for_trashed_path(&root.join("files/link")).unwrap();
         restore(std::slice::from_ref(&it)).unwrap();
         assert!(fs::symlink_metadata(vol.join("link")).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_link(vol.join("link")).unwrap(), vol.join("target"));
         assert!(!it.info_path.exists());
         // the trashed item is gone: the error is reported and nothing appears at its path
-        fs::write(root.join("info/gone.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("gone").display())).unwrap();
-        let err = restore_entry(&root.join("files/gone"), &root.join("info/gone.trashinfo"), &vol.join("gone")).unwrap_err();
+        fs::write(root.join("info/gone.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("gone").display()))
+            .unwrap();
+        let err =
+            restore_entry(&root.join("files/gone"), &root.join("info/gone.trashinfo"), &vol.join("gone")).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(fs::symlink_metadata(vol.join("gone")).is_err());
         fs::remove_dir_all(&vol).unwrap();

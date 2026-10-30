@@ -289,10 +289,10 @@ impl UserData {
         }
         let mut cur = dir.parent();
         while let Some(p) = cur {
-            if let Some(r) = self.folder_rules.get(p) {
-                if r.recursive {
-                    return Some(r.prefs.clone());
-                }
+            if let Some(r) = self.folder_rules.get(p)
+                && r.recursive
+            {
+                return Some(r.prefs.clone());
             }
             cur = p.parent();
         }
@@ -312,10 +312,11 @@ pub struct Session {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") { return PathBuf::from(path); }
+    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") {
+        return PathBuf::from(path);
+    }
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cockpit")
 }
-
 
 /// Three-way merge for files several Cockpit processes (Ctrl+N windows) write: `base` is
 /// the version this process last read or wrote, `ours` its current state, `theirs` what is
@@ -537,7 +538,8 @@ impl<T: Storable> Store<T> {
                         .ok()
                         .and_then(|t| parse_lenient::<T>(&t, None).ok())
                         .map(|(v, _)| v);
-                    problems.push(if backup.is_some() { "the backup was loaded" } else { "defaults were loaded" }.into());
+                    problems
+                        .push(if backup.is_some() { "the backup was loaded" } else { "defaults were loaded" }.into());
                     let value = backup.unwrap_or_default();
                     if writable {
                         let aside = aside_path(&path);
@@ -574,7 +576,10 @@ impl<T: Storable> Store<T> {
             let saved = if may_write && !writable { "; changes to it will not be saved this session" } else { "" };
             format!("{} {}{saved}", path.display(), problems.join("; "))
         });
-        (Store { path, base: value.clone(), writable, pending: None, writer: writer.clone() }, Loaded { value, message, rewrite })
+        (
+            Store { path, base: value.clone(), writable, pending: None, writer: writer.clone() },
+            Loaded { value, message, rewrite },
+        )
     }
 
     pub fn base(&self) -> &T {
@@ -656,11 +661,8 @@ fn lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("json.lock"))?;
+    let f =
+        std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("json.lock"))?;
     match f.lock() {
         Ok(()) => Ok(Some(f)),
         Err(e) if locking_unsupported(&e) => Ok(None),
@@ -722,10 +724,10 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
         let _ = std::fs::copy(path, path.with_extension("json.bak"));
     }
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
     }
     Ok(())
 }
@@ -745,7 +747,8 @@ mod tests {
     #[test]
     fn old_appearance_migrates_once() {
         let mut c: Config =
-            serde_json::from_str(r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#).unwrap();
+            serde_json::from_str(r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#)
+                .unwrap();
         assert_eq!(c.appearance_version, 0);
         assert!(c.migrate_appearance());
         assert_eq!((c.dark_scheme.as_str(), c.light_scheme.as_str()), ("System", "Paper"));

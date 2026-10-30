@@ -125,7 +125,8 @@ fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Bu
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
-    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_) | Action::RunProgram(_)) || title.to_lowercase().contains("delete")
+    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_) | Action::RunProgram(_))
+        || title.to_lowercase().contains("delete")
 }
 
 fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, then: &Action) -> bool {
@@ -707,29 +708,29 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                     ui.label(LOADING);
                     ui.end_row();
                 }
-            } else if n == 1 {
-                if let Some(e) = ok.first().and_then(|i| i.entry.as_ref()) {
-                    if let Some(t) = &e.link_target {
-                        key(ui, "Link target");
-                        ui.label(t.display().to_string());
-                        ui.end_row();
-                    }
-                    key(ui, "Modified");
-                    ui.label(fmt_time(e.modified, &date_fmt));
-                    ui.end_row();
-                    key(ui, "Created");
-                    ui.label(fmt_time(e.created, &date_fmt));
-                    ui.end_row();
-                    key(ui, "Accessed");
-                    ui.label(fmt_time(e.accessed, &date_fmt));
-                    ui.end_row();
-                    key(ui, "Owner");
-                    ui.label(format!("{} ({})", ok[0].owner, e.uid));
-                    ui.end_row();
-                    key(ui, "Group");
-                    ui.label(format!("{} ({})", ok[0].group, e.gid));
+            } else if n == 1
+                && let Some(e) = ok.first().and_then(|i| i.entry.as_ref())
+            {
+                if let Some(t) = &e.link_target {
+                    key(ui, "Link target");
+                    ui.label(t.display().to_string());
                     ui.end_row();
                 }
+                key(ui, "Modified");
+                ui.label(fmt_time(e.modified, &date_fmt));
+                ui.end_row();
+                key(ui, "Created");
+                ui.label(fmt_time(e.created, &date_fmt));
+                ui.end_row();
+                key(ui, "Accessed");
+                ui.label(fmt_time(e.accessed, &date_fmt));
+                ui.end_row();
+                key(ui, "Owner");
+                ui.label(format!("{} ({})", ok[0].owner, e.uid));
+                ui.end_row();
+                key(ui, "Group");
+                ui.label(format!("{} ({})", ok[0].group, e.gid));
+                ui.end_row();
             }
         });
         if loading {
@@ -808,7 +809,7 @@ fn group_digits(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1074,7 +1075,7 @@ fn search_tabs(
                 scored.push((sc + if r.open.is_some() { 1 } else { 0 }, r));
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
         rows = scored.into_iter().map(|(_, r)| r).collect();
     }
     let keys = palette::list_keys(ctx, selected, rows.len());
@@ -1262,10 +1263,10 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
             if ui.button(format!("{} Save current layout…", ph::PLUS)).clicked() {
                 save_new = true;
             }
-            if let Some(name) = rows.get(*selected).map(|r| r.0.clone()) {
-                if ui.button(format!("{} Delete \"{name}\"", ph::TRASH)).clicked() {
-                    delete = Some(name);
-                }
+            if let Some(name) = rows.get(*selected).map(|r| r.0.clone())
+                && ui.button(format!("{} Delete \"{name}\"", ph::TRASH)).clicked()
+            {
+                delete = Some(name);
             }
         });
         palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "load"), ("Escape", "dismiss")]);

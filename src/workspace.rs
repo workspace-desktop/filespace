@@ -168,7 +168,9 @@ impl Tab {
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.
     pub fn column_navigate(&mut self, next: &Path) {
         if self.columns_active() && next.parent() == Some(self.location.as_path()) {
-            if let Some(column) = self.column_current.clone() { self.column_ancestors.push(column); }
+            if let Some(column) = self.column_current.clone() {
+                self.column_ancestors.push(column);
+            }
         } else if let Some(index) = self.column_ancestors.iter().position(|column| column.path == next) {
             self.column_ancestors.truncate(index);
         } else {
@@ -179,8 +181,12 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        if crate::fs::recent::is_recent(&self.location) { return "Recent".into(); }
-        if crate::fs::starred::is_starred(&self.location) { return "Starred".into(); }
+        if crate::fs::recent::is_recent(&self.location) {
+            return "Recent".into();
+        }
+        if crate::fs::starred::is_starred(&self.location) {
+            return "Starred".into();
+        }
         self.location
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -492,13 +498,13 @@ impl Workspace {
     /// an unknown destination leaves everything unchanged.
     pub fn move_tab(&mut self, from: PanelId, index: usize, to: PanelId, to_index: usize) {
         if from == to {
-            if let Some(p) = self.panel_mut(from) {
-                if index < p.tabs.len() {
-                    let t = p.tabs.remove(index);
-                    let i = to_index.min(p.tabs.len());
-                    p.tabs.insert(i, t);
-                    p.active = i;
-                }
+            if let Some(p) = self.panel_mut(from)
+                && index < p.tabs.len()
+            {
+                let t = p.tabs.remove(index);
+                let i = to_index.min(p.tabs.len());
+                p.tabs.insert(i, t);
+                p.active = i;
             }
             return;
         }
@@ -550,7 +556,11 @@ impl Workspace {
             panels: self
                 .panels
                 .iter()
-                .map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(|t| t.snapshot()).collect(), active: p.active })
+                .map(|p| LayoutPanel {
+                    id: p.id,
+                    tabs: p.tabs.iter().map(|t| t.snapshot()).collect(),
+                    active: p.active,
+                })
                 .collect(),
             focused: self.focused,
         }
@@ -654,11 +664,15 @@ mod tests {
     #[test]
     fn targets_ignore_filtered_selection() {
         let mut t = Tab::new("/".into(), Default::default());
-        let mk = |n: &str| crate::model::Entry::from_path(std::path::Path::new("/")).map(|mut e| {
-            e.path = format!("/{n}").into();
-            e.name = n.into();
-            e
-        }).unwrap();
+        let mk = |n: &str| {
+            crate::model::Entry::from_path(std::path::Path::new("/"))
+                .map(|mut e| {
+                    e.path = format!("/{n}").into();
+                    e.name = n.into();
+                    e
+                })
+                .unwrap()
+        };
         t.listing.entries = std::sync::Arc::new(vec![mk("a"), mk("b")]);
         t.visible.order = vec![0];
         t.selection = ["/a".into(), "/b".into()].into_iter().collect();

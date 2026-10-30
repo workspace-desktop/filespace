@@ -18,9 +18,7 @@ impl Model {
 pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Model, String> {
     let file = super::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     let mut data = Vec::new();
-    file.take(32 * 1024 * 1024 + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
+    file.take(32 * 1024 * 1024 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
     if data.len() > 32 * 1024 * 1024 {
         return Err("Model exceeds the 32 MiB preview limit".into());
     }
@@ -31,8 +29,7 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
     let mut triangles = Vec::new();
     if stl
         && data.len() >= 84
-        && 84u64 + u32::from_le_bytes(data[80..84].try_into().unwrap()) as u64 * 50
-            == data.len() as u64
+        && 84u64 + u32::from_le_bytes(data[80..84].try_into().unwrap()) as u64 * 50 == data.len() as u64
     {
         let n = (data.len() - 84) / 50;
         if n > MAX_TRIANGLES {
@@ -80,12 +77,8 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
                         if face.len() >= 1024 {
                             return Err("Polygon has too many vertices".into());
                         }
-                        let index: i64 = field
-                            .split('/')
-                            .next()
-                            .unwrap_or("")
-                            .parse()
-                            .map_err(|_| "Invalid face index")?;
+                        let index: i64 =
+                            field.split('/').next().unwrap_or("").parse().map_err(|_| "Invalid face index")?;
                         let index = if index > 0 {
                             index - 1
                         } else if index < 0 {
@@ -144,11 +137,7 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
 fn vertex<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<[f32; 3], String> {
     let mut p = [0.; 3];
     for v in &mut p {
-        *v = fields
-            .next()
-            .ok_or("Incomplete vertex")?
-            .parse()
-            .map_err(|_| "Invalid vertex")?;
+        *v = fields.next().ok_or("Incomplete vertex")?.parse().map_err(|_| "Invalid vertex")?;
     }
     Ok(p)
 }
@@ -166,10 +155,7 @@ mod tests {
         assert!(parse(b"v NaN 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3", false, &cancel).is_err());
         assert!(parse(b"v 0 0 0\nf 1 2 3", false, &cancel).is_err());
         assert!(parse(obj, false, &AtomicBool::new(true)).is_err());
-        let big = format!(
-            "v 0 0 0\nv 1 0 0\nv 0 1 0\n{}",
-            "f 1 2 3\n".repeat(MAX_TRIANGLES + 1)
-        );
+        let big = format!("v 0 0 0\nv 1 0 0\nv 0 1 0\n{}", "f 1 2 3\n".repeat(MAX_TRIANGLES + 1));
         assert!(parse(big.as_bytes(), false, &cancel).is_err());
     }
     #[test]

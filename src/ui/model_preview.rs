@@ -10,31 +10,13 @@ pub struct ViewState {
 }
 impl Default for ViewState {
     fn default() -> Self {
-        Self {
-            yaw: -0.5,
-            pitch: 0.4,
-            zoom: 1.,
-            pan: egui::Vec2::ZERO,
-            wire: false,
-        }
+        Self { yaw: -0.5, pitch: 0.4, zoom: 1., pan: egui::Vec2::ZERO, wire: false }
     }
 }
-pub fn show(
-    ui: &mut egui::Ui,
-    model: &crate::fs::mesh::Model,
-    state: &mut ViewState,
-    theme: &super::Theme,
-) {
-    egui::Frame::NONE
-        .inner_margin(8.)
-        .show(ui, |ui| show_inner(ui, model, state, theme));
+pub fn show(ui: &mut egui::Ui, model: &crate::fs::mesh::Model, state: &mut ViewState, theme: &super::Theme) {
+    egui::Frame::NONE.inner_margin(8.).show(ui, |ui| show_inner(ui, model, state, theme));
 }
-fn show_inner(
-    ui: &mut egui::Ui,
-    model: &crate::fs::mesh::Model,
-    state: &mut ViewState,
-    theme: &super::Theme,
-) {
+fn show_inner(ui: &mut egui::Ui, model: &crate::fs::mesh::Model, state: &mut ViewState, theme: &super::Theme) {
     ui.horizontal_wrapped(|ui| {
         if ui.button("Reset view").clicked() {
             *state = ViewState::default();
@@ -42,18 +24,11 @@ fn show_inner(
         ui.checkbox(&mut state.wire, "Wireframe");
     });
     ui.label(
-        egui::RichText::new(format!(
-            "{} triangles · Geometry only",
-            model.triangles.len()
-        ))
-        .small()
-        .color(theme.text_dim),
-    );
-    ui.label(
-        egui::RichText::new("Drag to rotate · Scroll to zoom · Shift-drag to pan")
+        egui::RichText::new(format!("{} triangles · Geometry only", model.triangles.len()))
             .small()
             .color(theme.text_dim),
     );
+    ui.label(egui::RichText::new("Drag to rotate · Scroll to zoom · Shift-drag to pan").small().color(theme.text_dim));
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     if response.double_clicked() {
@@ -92,37 +67,18 @@ fn show_inner(
         let points = tri.map(project);
         if state.wire {
             for i in 0..3 {
-                painter.line_segment(
-                    [points[i], points[(i + 1) % 3]],
-                    Stroke::new(1., theme.text_dim),
-                );
+                painter.line_segment([points[i], points[(i + 1) % 3]], Stroke::new(1., theme.text_dim));
             }
         } else {
             let a = std::array::from_fn::<_, 3, _>(|i| tri[1][i] - tri[0][i]);
             let b = std::array::from_fn::<_, 3, _>(|i| tri[2][i] - tri[0][i]);
-            let n = [
-                a[1] * b[2] - a[2] * b[1],
-                a[2] * b[0] - a[0] * b[2],
-                a[0] * b[1] - a[1] * b[0],
-            ];
+            let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
             let len = n.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-10);
-            let shade = 0.3
-                + 0.7
-                    * ((n[0] * 0.25 + n[1] * 0.4 + n[2] * 0.88) / len)
-                        .abs()
-                        .min(1.);
-            let color = Color32::from_rgb(
-                (165. * shade) as u8,
-                (185. * shade) as u8,
-                (210. * shade) as u8,
-            );
+            let shade = 0.3 + 0.7 * ((n[0] * 0.25 + n[1] * 0.4 + n[2] * 0.88) / len).abs().min(1.);
+            let color = Color32::from_rgb((165. * shade) as u8, (185. * shade) as u8, (210. * shade) as u8);
             let i = mesh.vertices.len() as u32;
             for pos in points {
-                mesh.vertices.push(egui::epaint::Vertex {
-                    pos,
-                    uv: pos2(0., 0.),
-                    color,
-                });
+                mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(0., 0.), color });
             }
             mesh.indices.extend_from_slice(&[i, i + 1, i + 2]);
         }

@@ -27,7 +27,10 @@ pub enum Asset {
     /// Not supported for this file type (no thumbnail possible).
     None,
     Loading,
-    Ready { tex: egui::TextureHandle, size: [usize; 2] },
+    Ready {
+        tex: egui::TextureHandle,
+        size: [usize; 2],
+    },
     Failed(String),
 }
 
@@ -41,7 +44,10 @@ pub enum FolderPreview {
     Loading,
     /// `thumbs`: up to 4 thumbnails of previewable children (may be empty);
     /// `count`: number of non-hidden children.
-    Ready { thumbs: Vec<egui::TextureHandle>, count: usize },
+    Ready {
+        thumbs: Vec<egui::TextureHandle>,
+        count: usize,
+    },
 }
 
 /// Files larger than this are never decoded.
@@ -92,7 +98,9 @@ enum FolderSlot {
 impl FolderSlot {
     fn mtime(&self) -> Option<SystemTime> {
         match self {
-            FolderSlot::Listing { mtime, .. } | FolderSlot::Listed { mtime, .. } | FolderSlot::Failed { mtime, .. } => *mtime,
+            FolderSlot::Listing { mtime, .. } | FolderSlot::Listed { mtime, .. } | FolderSlot::Failed { mtime, .. } => {
+                *mtime
+            }
         }
     }
 }
@@ -114,11 +122,28 @@ struct Listing {
 }
 
 enum Done {
-    Decoded { key: Key, epoch: u64, image: egui::ColorImage, dims: Option<[u32; 2]> },
-    Failed { key: Key, epoch: u64, msg: String },
-    Dropped { key: Key, epoch: u64 },
+    Decoded {
+        key: Key,
+        epoch: u64,
+        image: egui::ColorImage,
+        dims: Option<[u32; 2]>,
+    },
+    Failed {
+        key: Key,
+        epoch: u64,
+        msg: String,
+    },
+    Dropped {
+        key: Key,
+        epoch: u64,
+    },
     /// `listing: None` = dropped as stale.
-    Listed { dir: PathBuf, mtime: Option<SystemTime>, epoch: u64, listing: Option<Result<Listing, String>> },
+    Listed {
+        dir: PathBuf,
+        mtime: Option<SystemTime>,
+        epoch: u64,
+        listing: Option<Result<Listing, String>>,
+    },
 }
 
 struct Queue {
@@ -261,7 +286,9 @@ impl AssetCache {
             let q = queue.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
-            let _ = std::thread::Builder::new().name(format!("cockpit-thumbext-{i}")).spawn(move || external_worker(q, tx, ctx));
+            let _ = std::thread::Builder::new()
+                .name(format!("cockpit-thumbext-{i}"))
+                .spawn(move || external_worker(q, tx, ctx));
         }
         AssetCache {
             icons: crate::ui::sysicons::SystemIcons::new(ctx.clone(), "Adwaita"),
@@ -361,7 +388,10 @@ impl AssetCache {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "svg" | "svgz" | "blend" | "png"
+            "svg"
+                | "svgz"
+                | "blend"
+                | "png"
                 | "jpg"
                 | "jpeg"
                 | "jpe"
@@ -428,7 +458,9 @@ impl AssetCache {
                     let keep_after = tick.saturating_sub(1);
                     self.folders.retain(|_, s| match s {
                         FolderSlot::Listing { .. } => true,
-                        FolderSlot::Listed { last_used, .. } | FolderSlot::Failed { last_used, .. } => *last_used >= keep_after,
+                        FolderSlot::Listed { last_used, .. } | FolderSlot::Failed { last_used, .. } => {
+                            *last_used >= keep_after
+                        }
                     });
                 }
                 let last_req = Arc::new(AtomicU64::new(now));
@@ -531,7 +563,8 @@ impl AssetCache {
                     }
                 }
                 Done::Listed { dir, mtime, epoch, listing } => {
-                    let pending = matches!(self.folders.get(&dir), Some(s @ FolderSlot::Listing { .. }) if s.mtime() == mtime);
+                    let pending =
+                        matches!(self.folders.get(&dir), Some(s @ FolderSlot::Listing { .. }) if s.mtime() == mtime);
                     if epoch != self.epoch || !pending {
                         continue;
                     }
@@ -658,7 +691,10 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     }
     let image = AssetCache::is_image(path);
     // Inspector-sized previews of images: direct decode, the cache stops at 1024 px.
-    let vector = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+    let vector = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if vector || (key.bucket > ThumbSize::XLarge.px() && image) {
         return match decode_file(path, key.bucket, &q.mem, &q.shutdown) {
             Ok((rgba, dims)) => Loaded::Image(to_color_image(&rgba), Some(dims)),
@@ -853,14 +889,21 @@ fn decode_reader<R: std::io::BufRead + std::io::Seek>(
 /// set on the decoder as well; and the estimated peak is reserved from the shared `mem` budget.
 /// JPEG: the image crate's zune-jpeg wrapper exposes no scaled (DCT) decode, so JPEGs are
 /// decoded at full size (within the limits above) and then resized.
-fn decode_file(path: &Path, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+fn decode_file(
+    path: &Path,
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
     let file = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES {
         return Err("File too large to preview".into());
     }
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "svg" | "svgz") { return decode_svg(file, &ext, max_side, mem, cancel); }
+    if matches!(ext.as_str(), "svg" | "svgz") {
+        return decode_svg(file, &ext, max_side, mem, cancel);
+    }
     if ext == "blend" {
         let rgba = crate::fs::blend::thumbnail(file, cancel)?;
         let dims = [rgba.width(), rgba.height()];
@@ -934,8 +977,8 @@ fn raster_pixels(data: &[u8]) -> Option<u64> {
 /// past [`SVG_DOCUMENT_PIXELS`]: resvg decodes them at full size on every render. Nested SVG
 /// images are limited to [`SVG_NESTING`] levels and [`SVG_MAX_BYTES`] of decompressed text.
 pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
-    use resvg::usvg::{ImageKind, Options, Tree};
     use image::ImageFormat as F;
+    use resvg::usvg::{ImageKind, Options, Tree};
     use std::sync::atomic::AtomicUsize;
     let mut options = Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
@@ -987,7 +1030,7 @@ pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
 /// [`SVG_RENDER_NODES`] node visits? resvg renders a pattern, clip path or mask (and decodes the
 /// images in it) once per use, so a few shared definitions can multiply the work enormously.
 fn svg_render_bounded(tree: &resvg::usvg::Tree) -> bool {
-    use resvg::usvg::{filter, ImageKind, Node, Paint};
+    use resvg::usvg::{ImageKind, Node, Paint, filter};
     let (mut pixels, mut nodes) = (0u64, 0usize);
     let mut stack = vec![tree.root()];
     while let Some(g) = stack.pop() {
@@ -1018,7 +1061,9 @@ fn svg_render_bounded(tree: &resvg::usvg::Tree) -> bool {
             match node {
                 Node::Group(child) => stack.push(child),
                 Node::Path(path) => {
-                    for paint in [path.fill().map(|f| f.paint()), path.stroke().map(|s| s.paint())].into_iter().flatten() {
+                    for paint in
+                        [path.fill().map(|f| f.paint()), path.stroke().map(|s| s.paint())].into_iter().flatten()
+                    {
                         if let Paint::Pattern(pattern) = paint {
                             stack.push(pattern.root());
                         }
@@ -1059,18 +1104,36 @@ pub(crate) fn parse_svg(bytes: &[u8], options: &resvg::usvg::Options) -> Result<
     Ok(tree)
 }
 
-fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+fn decode_svg(
+    file: std::fs::File,
+    ext: &str,
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
+    use resvg::{tiny_skia, usvg};
     use std::io::Read;
-    use resvg::{usvg, tiny_skia};
     let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else { return Err("Cancelled".into()) };
-    let reader: Box<dyn Read> = if ext == "svgz" { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
-    let mut bytes = Vec::new(); reader.take(SVG_MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > SVG_MAX_BYTES { return Err("SVG exceeds the 16 MiB preview limit".into()); }
+    let reader: Box<dyn Read> =
+        if ext == "svgz" { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
+    let mut bytes = Vec::new();
+    reader.take(SVG_MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > SVG_MAX_BYTES {
+        return Err("SVG exceeds the 16 MiB preview limit".into());
+    }
     let mut options = svg_options();
     static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    options.fontdb = FONTS.get_or_init(|| { let mut db = usvg::fontdb::Database::new(); db.load_system_fonts(); Arc::new(db) }).clone();
+    options.fontdb = FONTS
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone();
     let tree = parse_svg(&bytes, &options)?;
-    if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let size = tree.size();
     let dims = [size.width().ceil().max(1.) as u32, size.height().ceil().max(1.) as u32];
     let scale = max_side as f32 / size.width().max(size.height());
@@ -1081,19 +1144,33 @@ fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, ca
     let mut rgba = pixmap.take();
     for pixel in rgba.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
-        if a > 0 { for c in &mut pixel[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8; } }
+        if a > 0 {
+            for c in &mut pixel[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
     }
     Ok((image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?, dims))
 }
 
 /// Decode a cached thumbnail PNG.
-fn decode_png_bytes(bytes: &[u8], max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+fn decode_png_bytes(
+    bytes: &[u8],
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
     let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     decode_reader(reader, max_side, mem, cancel)
 }
 
 #[cfg(test)]
-fn decode(path: &Path, bucket: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(egui::ColorImage, [u32; 2]), String> {
+fn decode(
+    path: &Path,
+    bucket: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(egui::ColorImage, [u32; 2]), String> {
     decode_file(path, bucket, mem, cancel).map(|(rgba, dims)| (to_color_image(&rgba), dims))
 }
 
@@ -1131,7 +1208,8 @@ mod tests {
     #[test]
     fn svg_limits_frames_nesting_gzip_and_reuse() {
         let options = svg_options();
-        let resolve = |mime: &str, data: Vec<u8>| (options.image_href_resolver.resolve_data)(mime, Arc::new(data), &options);
+        let resolve =
+            |mime: &str, data: Vec<u8>| (options.image_href_resolver.resolve_data)(mime, Arc::new(data), &options);
         // GIF whose 1×1 logical screen hides a 5000×5000 first frame.
         let mut gif = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
         gif.extend(b"\x21\xF9\x04\0\0\0\0\0\x2C\0\0\0\0\x88\x13\x88\x13\0\x02\x02\x44\x01\0\x3B");
@@ -1144,7 +1222,10 @@ mod tests {
         // Nested SVG images stop at SVG_NESTING levels.
         let mut svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_string();
         for _ in 0..6 {
-            svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image width="1" height="1" href="{}"/></svg>"#, data_uri("image/svg+xml", svg.as_bytes()));
+            svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image width="1" height="1" href="{}"/></svg>"#,
+                data_uri("image/svg+xml", svg.as_bytes())
+            );
         }
         fn depth(tree: &resvg::usvg::Tree) -> usize {
             let mut stack = vec![tree.root()];
@@ -1152,14 +1233,20 @@ mod tests {
                 for node in g.children() {
                     match node {
                         resvg::usvg::Node::Group(g) => stack.push(g),
-                        resvg::usvg::Node::Image(i) => if let resvg::usvg::ImageKind::SVG(t) = i.kind() { return 1 + depth(t) },
+                        resvg::usvg::Node::Image(i) => {
+                            if let resvg::usvg::ImageKind::SVG(t) = i.kind() {
+                                return 1 + depth(t);
+                            }
+                        }
                         _ => {}
                     }
                 }
             }
             0
         }
-        let Some(resvg::usvg::ImageKind::SVG(tree)) = resolve("image/svg+xml", svg.into_bytes()) else { panic!("nested SVG not resolved") };
+        let Some(resvg::usvg::ImageKind::SVG(tree)) = resolve("image/svg+xml", svg.into_bytes()) else {
+            panic!("nested SVG not resolved")
+        };
         assert_eq!(1 + depth(&tree), SVG_NESTING);
         // One gzip layer is fine; a second (which usvg would inflate without a limit) is not.
         let plain = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
@@ -1176,7 +1263,8 @@ mod tests {
         assert!(decode_file(&file, 64, &mem, &cancel).is_ok());
         // A pattern holding one 4 MP image, filled into 32 shapes: 128 MP of decoding.
         let pattern = |uses: usize| {
-            let rects: String = (0..uses).map(|i| format!(r#"<rect x="{i}" width="1" height="1" fill="url(#p)"/>"#)).collect();
+            let rects: String =
+                (0..uses).map(|i| format!(r#"<rect x="{i}" width="1" height="1" fill="url(#p)"/>"#)).collect();
             format!(
                 r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="1"><pattern id="p" width="1" height="1"><image width="1" height="1" href="{}"/></pattern>{rects}</svg>"#,
                 data_uri("image/png", &sized_png(2048, 2048))
@@ -1189,10 +1277,15 @@ mod tests {
         // One filter with 2000 primitives applied to 600 shapes: 1.2 million primitive runs.
         let offsets = "<feOffset dx=\"0\"/>".repeat(2000);
         let shapes = r#"<rect width="1" height="1" filter="url(#f)"/>"#.repeat(600);
-        let filtered = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><filter id="f">{offsets}</filter>{shapes}</svg>"#);
+        let filtered = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><filter id="f">{offsets}</filter>{shapes}</svg>"#
+        );
         assert_eq!(parse_svg(filtered.as_bytes(), &svg_options()).unwrap_err(), "SVG too complex to preview");
         // A 1 MiB nested SVG instantiated 20 times: each `<use>` parses it again, within 16 MiB in total.
-        let big = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--{}--></svg>"#, "x".repeat(1 << 20));
+        let big = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--{}--></svg>"#,
+            "x".repeat(1 << 20)
+        );
         let uses = r##"<use href="#i"/>"##.repeat(20);
         let reused = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><defs><image id="i" width="1" height="1" href="{}"/></defs>{uses}</svg>"#,
@@ -1205,7 +1298,9 @@ mod tests {
             for node in g.children() {
                 match node {
                     resvg::usvg::Node::Group(g) => stack.push(g),
-                    resvg::usvg::Node::Image(i) => nested += matches!(i.kind(), resvg::usvg::ImageKind::SVG(_)) as usize,
+                    resvg::usvg::Node::Image(i) => {
+                        nested += matches!(i.kind(), resvg::usvg::ImageKind::SVG(_)) as usize
+                    }
                     _ => {}
                 }
             }
@@ -1244,8 +1339,11 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for size in [128, 1024] {
             let (image, dims) = decode_file(&path, size, &mem, &cancel).unwrap();
-            assert_eq!(dims, [40,20]); assert_eq!(image.dimensions(), (size,size/2));
-            let pixel = image.get_pixel(size/2,size/4); assert_eq!(pixel[0],255); assert!((127..=129).contains(&pixel[3]));
+            assert_eq!(dims, [40, 20]);
+            assert_eq!(image.dimensions(), (size, size / 2));
+            let pixel = image.get_pixel(size / 2, size / 4);
+            assert_eq!(pixel[0], 255);
+            assert!((127..=129).contains(&pixel[3]));
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -1403,14 +1501,17 @@ mod tests {
     #[test]
     fn folder_listing_picks_images_first() {
         let d = tmp_dir("folder");
-        for n in ["b.png", "a.jpg", "z.txt", ".hidden.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png", "i.png"] {
+        for n in
+            ["b.png", "a.jpg", "z.txt", ".hidden.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png", "i.png"]
+        {
             std::fs::write(d.join(n), b"x").unwrap();
         }
         std::fs::write(d.join("empty.png"), b"").unwrap();
         std::fs::create_dir(d.join("sub.png")).unwrap();
         let l = list_folder(&d).unwrap();
         assert_eq!(l.count, 12); // everything but .hidden.png
-        let names: Vec<String> = l.items.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> =
+            l.items.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names, ["a.jpg", "b.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png"]);
         assert!(list_folder(&d.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(d);
@@ -1424,7 +1525,9 @@ mod tests {
         let d = tmp_dir("e2e");
         let media = std::env::var("COCKPIT_THUMB_DIR").map(PathBuf::from).unwrap_or_else(|_| {
             for i in 0..3 {
-                image::RgbaImage::from_pixel(640, 480, image::Rgba([60 * i, 120, 200, 255])).save(d.join(format!("img{i}.png"))).unwrap();
+                image::RgbaImage::from_pixel(640, 480, image::Rgba([60 * i, 120, 200, 255]))
+                    .save(d.join(format!("img{i}.png")))
+                    .unwrap();
             }
             d.clone()
         });
@@ -1432,7 +1535,8 @@ mod tests {
         let cache = ThumbCache::new(d.join("thumbnails"), d.join("scratch"));
         let mut assets = AssetCache::with_cache(ctx.clone(), 256, Some(cache));
         let mtime = std::fs::metadata(&media).unwrap().modified().ok();
-        let files: Vec<PathBuf> = std::fs::read_dir(&media).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        let files: Vec<PathBuf> =
+            std::fs::read_dir(&media).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
         let t0 = Instant::now();
         let preview = loop {
             assets.poll();

@@ -70,6 +70,22 @@ pub fn request_after(ctx: &egui::Context, delay: Duration) {
         ctx.request_repaint_after(delay);
     }
 }
+
+/// Register before checking the flag so a worker cannot wake between those operations.
+pub struct WakeFuture(Arc<NativeWake>);
+impl Future for WakeFuture {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut waiter = self.0.waiter.lock().unwrap();
+        if self.0.notified.swap(false, Ordering::AcqRel) {
+            *waiter = None;
+            Poll::Ready(())
+        } else {
+            *waiter = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,21 +139,5 @@ mod tests {
         request_after(&ctx, Duration::ZERO);
         assert!(wake.take_ready());
         assert!(!wake.take_ready());
-    }
-}
-
-/// Register before checking the flag so a worker cannot wake between those operations.
-pub struct WakeFuture(Arc<NativeWake>);
-impl Future for WakeFuture {
-    type Output = ();
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let mut waiter = self.0.waiter.lock().unwrap();
-        if self.0.notified.swap(false, Ordering::AcqRel) {
-            *waiter = None;
-            Poll::Ready(())
-        } else {
-            *waiter = Some(cx.waker().clone());
-            Poll::Pending
-        }
     }
 }

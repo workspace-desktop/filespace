@@ -39,7 +39,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let rect_of = |k: usize| {
         let c = (k % cols) as f32;
         let r = (k / cols) as f32;
-        Rect::from_min_size(egui::pos2(PAD + c * tile_w + GAP / 2.0, PAD + r * tile_h + GAP / 2.0), vec2(tile_w - GAP, tile_h - GAP))
+        Rect::from_min_size(
+            egui::pos2(PAD + c * tile_w + GAP / 2.0, PAD + r * tile_h + GAP / 2.0),
+            vec2(tile_w - GAP, tile_h - GAP),
+        )
     };
     let thumbs = sh.cfg.show_thumbnails;
     let ppp = ui.ctx().pixels_per_point();
@@ -76,23 +79,27 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             };
             paint_item_bg(&painter, rect, look, env.focused, theme, 10.0);
 
-            let icon_rect = Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 7.0 + zoom / 2.0), vec2(zoom, zoom));
+            let icon_rect =
+                Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 7.0 + zoom / 2.0), vec2(zoom, zoom));
             let mut ip = painter.clone();
             if cut {
                 ip.multiply_opacity(0.45);
             }
             let mut drew = false;
-            if thumbs && !e.is_dir() && sh.assets.can_thumbnail(&e.path) {
-                if let Asset::Ready { tex, size } = sh.assets.thumbnail(&e.path, e.modified, (zoom * ppp).round() as u32) {
-                    let (w, h) = (size[0] as f32 / ppp, size[1] as f32 / ppp);
-                    let s = (zoom / w.max(1.0)).min(zoom / h.max(1.0)).min(4.0);
-                    let r = Rect::from_center_size(icon_rect.center(), vec2(w * s, h * s));
-                    ip.image(tex.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                    if e.is_symlink {
-                        icons::paint_link_overlay(&ip, r.left_bottom(), zoom.min(32.0), theme);
-                    }
-                    drew = true;
+            if thumbs
+                && !e.is_dir()
+                && sh.assets.can_thumbnail(&e.path)
+                && let Asset::Ready { tex, size } =
+                    sh.assets.thumbnail(&e.path, e.modified, (zoom * ppp).round() as u32)
+            {
+                let (w, h) = (size[0] as f32 / ppp, size[1] as f32 / ppp);
+                let s = (zoom / w.max(1.0)).min(zoom / h.max(1.0)).min(4.0);
+                let r = Rect::from_center_size(icon_rect.center(), vec2(w * s, h * s));
+                ip.image(tex.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                if e.is_symlink {
+                    icons::paint_link_overlay(&ip, r.left_bottom(), zoom.min(32.0), theme);
                 }
+                drew = true;
             }
             if !drew {
                 icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
@@ -100,11 +107,20 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if thumbs && e.is_dir() && zoom >= 48.0 {
                     let preview = sh.assets.folder_preview(&e.path, e.modified);
                     let folder_tex = sh.assets.icons.for_entry(e, zoom);
-                    crate::ui::folder_preview::paint_folder_preview(&ip, icon_rect, &preview, folder_tex.as_ref(), theme);
+                    crate::ui::folder_preview::paint_folder_preview(
+                        &ip,
+                        icon_rect,
+                        &preview,
+                        folder_tex.as_ref(),
+                        theme,
+                    );
                 }
             }
 
-            let name_rect = Rect::from_min_size(egui::pos2(rect.left() + 6.0, icon_rect.bottom() + 8.0), vec2(rect.width() - 12.0, 2.0 * line_h));
+            let name_rect = Rect::from_min_size(
+                egui::pos2(rect.left() + 6.0, icon_rect.bottom() + 8.0),
+                vec2(rect.width() - 12.0, 2.0 * line_h),
+            );
             let mut name_h = line_h;
             if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
                 let er = Rect::from_min_size(name_rect.min, vec2(name_rect.width(), line_h + 4.0));
@@ -113,7 +129,15 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let color = item_text_color(theme, selected, cut);
                 let accent = if selected { theme.selection_text } else { theme.accent };
                 let name = env.display_name(e);
-                let g = painter.layout_job(env.name_job(name, color, accent, &name_font, name_rect.width(), 2, Align::Center));
+                let g = painter.layout_job(env.name_job(
+                    name,
+                    color,
+                    accent,
+                    &name_font,
+                    name_rect.width(),
+                    2,
+                    Align::Center,
+                ));
                 name_h = g.size().y.max(line_h);
                 // halign=Center lays out around x=0
                 painter.galley(egui::pos2(name_rect.center().x, name_rect.top()), g, color);

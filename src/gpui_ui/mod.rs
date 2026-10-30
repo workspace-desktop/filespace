@@ -74,18 +74,9 @@ pub(super) struct Cockpit {
     input: Entity<InputState>,
     modal: Option<dialogs::Modal>,
     modal_index: usize,
-    app_choices: Option<(
-        Vec<crate::fs::launch::DesktopApp>,
-        Vec<crate::fs::launch::DesktopApp>,
-    )>,
-    app_choices_pending: Arc<
-        std::sync::Mutex<
-            Option<(
-                Vec<crate::fs::launch::DesktopApp>,
-                Vec<crate::fs::launch::DesktopApp>,
-            )>,
-        >,
-    >,
+    app_choices: Option<(Vec<crate::fs::launch::DesktopApp>, Vec<crate::fs::launch::DesktopApp>)>,
+    app_choices_pending:
+        Arc<std::sync::Mutex<Option<(Vec<crate::fs::launch::DesktopApp>, Vec<crate::fs::launch::DesktopApp>)>>>,
     goto: crate::ui::goto::GoToState,
     go_items: Vec<crate::ui::goto::GoItem>,
     fields: HashMap<String, Entity<InputState>>,
@@ -113,13 +104,7 @@ impl Cockpit {
 
         let input = cx.new(|cx| InputState::new(window, cx));
         let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1000.).step(1.));
-        let volume_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.)
-                .max(100.)
-                .step(1.)
-                .default_value(80.)
-        });
+        let volume_slider = cx.new(|_| SliderState::new().min(0.).max(100.).step(1.).default_value(80.));
         let subscriptions = vec![
             cx.subscribe(&seek_slider, |this, _, event: &SliderEvent, _| {
                 let SliderEvent::Change(value) = event;
@@ -144,9 +129,7 @@ impl Cockpit {
         ];
         let ticker = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
+                cx.background_executor().timer(Duration::from_millis(40)).await;
                 if this.update(cx, |this, cx| this.tick(cx)).is_err() {
                     break;
                 }
@@ -223,30 +206,20 @@ impl Cockpit {
         if toast_count != self.core.toasts.len() {
             cx.notify();
         }
-        self.finder_scroll
-            .retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
-        self.finder_depths
-            .retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
-        self.finder_vertical
-            .retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
-        self.filters
-            .retain(|id, _| self.core.ws.all_tabs().any(|tab| tab.id == *id));
-        self.filter_subscriptions
-            .retain(|id, _| self.filters.contains_key(id));
-        self.scrolls
-            .retain(|id, _| self.core.ws.panel(*id).is_some());
-        self.display_rows
-            .retain(|id, _| self.core.ws.panel(*id).is_some());
-        self.layout_keys
-            .retain(|id, _| self.core.ws.panel(*id).is_some());
-        self.panel_bounds
-            .retain(|id, _| self.core.ws.panel(*id).is_some());
-        self.column_scrolls
-            .retain(|id, _| self.core.ws.panel(*id).is_some());
+        self.finder_scroll.retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
+        self.finder_depths.retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
+        self.finder_vertical.retain(|id, _| self.core.ws.all_tabs().any(|t| t.id == *id));
+        self.filters.retain(|id, _| self.core.ws.all_tabs().any(|tab| tab.id == *id));
+        self.filter_subscriptions.retain(|id, _| self.filters.contains_key(id));
+        self.scrolls.retain(|id, _| self.core.ws.panel(*id).is_some());
+        self.display_rows.retain(|id, _| self.core.ws.panel(*id).is_some());
+        self.layout_keys.retain(|id, _| self.core.ws.panel(*id).is_some());
+        self.panel_bounds.retain(|id, _| self.core.ws.panel(*id).is_some());
+        self.column_scrolls.retain(|id, _| self.core.ws.panel(*id).is_some());
         self.core.assets.poll();
         if self.core.cfg.show_diagnostics && self.core.diagnostics.due() {
-            let content = crate::ui::diagnostics::content_bytes(&self.core.ws, &self.bridge)
-                + self.preview.content_bytes();
+            let content =
+                crate::ui::diagnostics::content_bytes(&self.core.ws, &self.bridge) + self.preview.content_bytes();
             self.core.diagnostics.sample(content);
             cx.notify();
         }
@@ -289,15 +262,11 @@ impl Cockpit {
                     let [r, g, b, a] = p.to_array();
                     pixels.extend([b, g, r, a]);
                 }
-                if let Some(image) =
-                    image::RgbaImage::from_raw(data.size[0] as u32, data.size[1] as u32, pixels)
+                if let Some(image) = image::RgbaImage::from_raw(data.size[0] as u32, data.size[1] as u32, pixels)
+                    && let Some(old) =
+                        self.images.insert(id, Arc::new(RenderImage::new(vec![image::Frame::new(image)])))
                 {
-                    if let Some(old) = self.images.insert(
-                        id,
-                        Arc::new(RenderImage::new(vec![image::Frame::new(image)])),
-                    ) {
-                        self.retired_images.push(old);
-                    }
+                    self.retired_images.push(old);
                 }
             }
         }
@@ -362,13 +331,13 @@ impl Cockpit {
             CommandId::GoTo => Some(egui_phosphor::regular::PENCIL_SIMPLE),
             CommandId::NewTab => Some(egui_phosphor::regular::PLUS),
             CommandId::ToggleInspector => Some(egui_phosphor::regular::X),
-            CommandId::ToggleInspectorDock => Some(
-                if self.core.cfg.inspector_dock == crate::config::InspectorDock::Right {
+            CommandId::ToggleInspectorDock => {
+                Some(if self.core.cfg.inspector_dock == crate::config::InspectorDock::Right {
                     egui_phosphor::regular::ROWS
                 } else {
                     egui_phosphor::regular::COLUMNS
-                },
-            ),
+                })
+            }
             CommandId::TypeFilter => Some(egui_phosphor::regular::FUNNEL),
             CommandId::ToggleFiles => Some(egui_phosphor::regular::FILE),
             CommandId::ToggleFolders => Some(egui_phosphor::regular::FOLDER_SIMPLE),
@@ -386,15 +355,11 @@ impl Cockpit {
             .hover(move |s| s.bg(hover))
             .child(
                 div()
-                    .when(glyph.is_some(), |s| {
-                        s.font_family("Phosphor").text_size(px(18.))
-                    })
+                    .when(glyph.is_some(), |s| s.font_family("Phosphor").text_size(px(18.)))
                     .child(glyph.map(SharedString::from).unwrap_or(label)),
             )
             .when(self.core.cfg.show_tooltips, |s| {
-                s.tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(command.description()).build(w, cx)
-                })
+                s.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(command.description()).build(w, cx))
             })
             .on_click(cx.listener(move |this, _, w, cx| this.command(command, w, cx)))
     }
@@ -451,13 +416,10 @@ impl Cockpit {
                 && e.keystroke.modifiers.control
                 && e.keystroke.key == "d"
             {
-                if let Some(command) = crate::ui::palette::native_commands(
-                    &self.input.read(cx).value(),
-                    &self.core.cfg,
-                    &self.bridge,
-                )
-                .get(self.modal_index)
-                .copied()
+                if let Some(command) =
+                    crate::ui::palette::native_commands(&self.input.read(cx).value(), &self.core.cfg, &self.bridge)
+                        .get(self.modal_index)
+                        .copied()
                 {
                     let favorites = &mut self.core.cfg.favorite_commands;
                     if favorites.contains(&command) {
@@ -472,8 +434,7 @@ impl Cockpit {
                 return;
             }
             if e.keystroke.key == "enter"
-                && (!matches!(self.modal, Some(dialogs::Modal::Batch(_)))
-                    || e.keystroke.modifiers.control)
+                && (!matches!(self.modal, Some(dialogs::Modal::Batch(_))) || e.keystroke.modifiers.control)
             {
                 cx.stop_propagation();
                 if self.enter_submits() {
@@ -499,9 +460,7 @@ impl Cockpit {
                 cx.notify();
                 return;
             }
-            if let Some(rows) =
-                self.chooser(self.modal.as_ref().unwrap(), &self.input.read(cx).value())
-            {
+            if let Some(rows) = self.chooser(self.modal.as_ref().unwrap(), &self.input.read(cx).value()) {
                 let count = rows.len();
                 match e.keystroke.key.as_str() {
                     "up" => {
@@ -516,10 +475,8 @@ impl Cockpit {
                     }
                     "tab" if matches!(self.modal, Some(dialogs::Modal::GoTo)) => {
                         if let Some(item) = self.go_items.get(self.modal_index) {
-                            let text = item
-                                .complete_to
-                                .clone()
-                                .unwrap_or_else(|| item.path.to_string_lossy().into_owned());
+                            let text =
+                                item.complete_to.clone().unwrap_or_else(|| item.path.to_string_lossy().into_owned());
                             self.input.update(cx, |s, cx| s.set_value(text, window, cx));
                         }
                         cx.stop_propagation();
@@ -556,10 +513,7 @@ impl Cockpit {
             .bindings
             .iter()
             .find(|(c, _)| {
-                c.key.eq_ignore_ascii_case(key)
-                    && c.ctrl == m.control
-                    && c.alt == m.alt
-                    && c.shift == m.shift
+                c.key.eq_ignore_ascii_case(key) && c.ctrl == m.control && c.alt == m.alt && c.shift == m.shift
             })
             .map(|(_, id)| *id)
         {
@@ -584,50 +538,34 @@ impl Cockpit {
         if !m.alt && matches!(key, "Left" | "Right") && self.core.ws.tab().columns_active() {
             if key == "Left" {
                 self.command(CommandId::GoUp, window, cx);
-            } else if self
-                .core
-                .ws
-                .tab()
-                .cursor_entry()
-                .is_some_and(|e| e.is_dir())
-            {
+            } else if self.core.ws.tab().cursor_entry().is_some_and(|e| e.is_dir()) {
                 self.command(CommandId::OpenItem, window, cx);
             }
             return;
         }
-        if !m.alt && matches!(key, "Left" | "Right") && self.core.ws.tab().tree_active() {
-            if let Some(path) = self.core.ws.tab().cursor.clone() {
-                let tab = self.core.ws.tab();
-                let expanded = tab.tree_expanded.contains(&path);
-                if tab.entry(&path).is_some_and(|e| e.is_dir())
-                    && ((key == "Right" && !expanded) || (key == "Left" && expanded))
-                {
-                    self.toggle_tree(path, cx);
-                    return;
-                }
+        if !m.alt
+            && matches!(key, "Left" | "Right")
+            && self.core.ws.tab().tree_active()
+            && let Some(path) = self.core.ws.tab().cursor.clone()
+        {
+            let tab = self.core.ws.tab();
+            let expanded = tab.tree_expanded.contains(&path);
+            if tab.entry(&path).is_some_and(|e| e.is_dir())
+                && ((key == "Right" && !expanded) || (key == "Left" && expanded))
+            {
+                self.toggle_tree(path, cx);
+                return;
             }
         }
-        if !m.alt
-            && matches!(
-                key,
-                "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "PageUp" | "PageDown"
-            )
-        {
+        if !m.alt && matches!(key, "Up" | "Down" | "Left" | "Right" | "Home" | "End" | "PageUp" | "PageDown") {
             let tab = self.core.ws.tab();
             let paths: Vec<_> = tab.visible_paths().cloned().collect();
             if paths.is_empty() {
                 return;
             }
-            let position = tab
-                .cursor
-                .as_ref()
-                .and_then(|p| paths.iter().position(|x| x == p));
+            let position = tab.cursor.as_ref().and_then(|p| paths.iter().position(|x| x == p));
             let index = position.unwrap_or(0);
-            let columns = if tab.prefs.mode == ViewMode::Grid {
-                self.grid_columns(window)
-            } else {
-                1
-            };
+            let columns = if tab.prefs.mode == ViewMode::Grid { self.grid_columns(window) } else { 1 };
             use crate::ui::views::{Nav, step_columns, step_grid, step_linear};
             let nav = match key {
                 "Up" => Nav::Up,
@@ -639,24 +577,14 @@ impl Cockpit {
                 "PageUp" => Nav::PageUp,
                 _ => Nav::PageDown,
             };
-            let height = self
-                .panel_bounds
-                .get(&self.core.ws.focused)
-                .map(|b| f32::from(b.size.height))
-                .unwrap_or(500.);
-            let page = (height / self.core.theme.row_height.max(30.))
-                .floor()
-                .max(1.) as usize;
+            let height = self.panel_bounds.get(&self.core.ws.focused).map(|b| f32::from(b.size.height)).unwrap_or(500.);
+            let page = (height / self.core.theme.row_height.max(30.)).floor().max(1.) as usize;
             let tree_target = if tab.tree_active() {
                 position.and_then(|k| {
                     let depth = tab.tree_rows[k].0;
                     match key {
                         "Left" if depth > 0 => (0..k).rev().find(|&i| tab.tree_rows[i].0 < depth),
-                        "Right"
-                            if k + 1 < tab.tree_rows.len() && tab.tree_rows[k + 1].0 > depth =>
-                        {
-                            Some(k + 1)
-                        }
+                        "Right" if k + 1 < tab.tree_rows.len() && tab.tree_rows[k + 1].0 > depth => Some(k + 1),
                         _ => None,
                     }
                 })
@@ -689,45 +617,43 @@ impl Cockpit {
                 m.control,
             );
             tab.cursor = Some(paths[next].clone());
-            if self.core.ws.tab().columns_active() {
-                if let Some(scroll) = self.finder_vertical.get(&self.core.ws.tab().id) {
-                    scroll.scroll_to_item(next, ScrollStrategy::Top);
-                }
+            if self.core.ws.tab().columns_active()
+                && let Some(scroll) = self.finder_vertical.get(&self.core.ws.tab().id)
+            {
+                scroll.scroll_to_item(next, ScrollStrategy::Top);
             }
             if let Some(scroll) = self.scrolls.get(&panel) {
                 let row = self
                     .display_rows
                     .get(&panel)
                     .and_then(|rows| {
-                        rows.iter().position(
-                            |r| matches!(r,views::Row::Items(range) if range.contains(&next)),
-                        )
+                        rows.iter().position(|r| matches!(r,views::Row::Items(range) if range.contains(&next)))
                     })
                     .unwrap_or(next / columns);
                 scroll.scroll_to_reveal_item(row);
             }
-            if self.core.ws.tab().prefs.mode == ViewMode::List {
-                if let Some(scroll) = self.column_scrolls.get(&panel) {
-                    scroll.set_offset(point(px(-((next / page) as f32) * 260.), px(0.)));
-                }
+            if self.core.ws.tab().prefs.mode == ViewMode::List
+                && let Some(scroll) = self.column_scrolls.get(&panel)
+            {
+                scroll.set_offset(point(px(-((next / page) as f32) * 260.), px(0.)));
             }
             self.dirty.store(true, Ordering::Relaxed);
             self.tick(cx);
             cx.notify();
             return;
         }
-        if !m.control && !m.alt && !m.platform {
-            if let Some(text) = &e.keystroke.key_char {
-                if !text.chars().any(char::is_control) {
-                    if let Some(filter) = self.filters.get(&self.core.ws.tab().id) {
-                        filter.update(cx, |s, cx| {
-                            s.set_value(text.clone(), window, cx);
-                            s.focus(window, cx);
-                        });
-                        cx.stop_propagation();
-                    }
-                }
-            }
+        if !m.control
+            && !m.alt
+            && !m.platform
+            && let Some(text) = &e.keystroke.key_char
+            && !text.chars().any(char::is_control)
+            && let Some(filter) = self.filters.get(&self.core.ws.tab().id)
+        {
+            filter.update(cx, |s, cx| {
+                s.set_value(text.clone(), window, cx);
+                s.focus(window, cx);
+            });
+            cx.stop_propagation();
         }
     }
     fn grid_columns(&self, window: &Window) -> usize {
@@ -735,63 +661,62 @@ impl Cockpit {
     }
     fn icon(&mut self, e: &Entry, size: f32) -> AnyElement {
         let asset = if self.core.cfg.show_thumbnails && !e.is_dir() {
-            self.core
-                .assets
-                .thumbnail(&e.path, e.modified, (size * self.scale) as u32)
+            self.core.assets.thumbnail(&e.path, e.modified, (size * self.scale) as u32)
         } else {
             crate::ui::assets::Asset::None
         };
         let texture = match asset {
             crate::ui::assets::Asset::Ready { tex, .. } => Some(tex),
-            _ => self
-                .core
-                .assets
-                .icons
-                .entry_icon(e, size * self.scale, false)
-                .map(|i| i.tex),
+            _ => self.core.assets.icons.entry_icon(e, size * self.scale, false).map(|i| i.tex),
         };
-        let mut icon = div()
-            .relative()
-            .size(px(size))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center();
+        let mut icon = div().relative().size(px(size)).flex_shrink_0().flex().items_center().justify_center();
         let folder_image = texture.as_ref().and_then(|t| self.images.get(&t.id()).cloned());
         if let Some(image) = folder_image.clone() {
             icon = icon.child(img(image).size(px(size)).object_fit(ObjectFit::Contain));
         } else {
-            icon = icon
-                .text_color(color(self.core.theme.folder))
-                .child(if e.is_dir() { "▰" } else { "◇" });
+            icon = icon.text_color(color(self.core.theme.folder)).child(if e.is_dir() { "▰" } else { "◇" });
         }
-        if e.is_dir() && size >= crate::ui::folder_preview::MIN_PREVIEW_ICON && self.core.cfg.show_thumbnails {
-            if let crate::ui::assets::FolderPreview::Ready { thumbs, .. } =
+        if e.is_dir()
+            && size >= crate::ui::folder_preview::MIN_PREVIEW_ICON
+            && self.core.cfg.show_thumbnails
+            && let crate::ui::assets::FolderPreview::Ready { thumbs, .. } =
                 self.core.assets.folder_preview(&e.path, e.modified)
-            {
-                let has_thumbs = !thumbs.is_empty();
-                for (index, texture) in thumbs.into_iter().take(3).enumerate() {
-                    if let Some(image) = self.images.get(&texture.id()).cloned() {
-                        icon = icon.child(
-                            div()
+        {
+            let has_thumbs = !thumbs.is_empty();
+            for (index, texture) in thumbs.into_iter().take(3).enumerate() {
+                if let Some(image) = self.images.get(&texture.id()).cloned() {
+                    icon = icon.child(
+                        div()
+                            .absolute()
+                            .left(px(size * (0.22 + index as f32 * 0.12)))
+                            .top(px(size * (0.18 + index as f32 * 0.035)))
+                            .w(px(size * 0.44))
+                            .h(px(size * 0.44))
+                            .border_1()
+                            .border_color(rgb(0xffffff))
+                            .bg(rgb(0x222222))
+                            .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+                    );
+                }
+            }
+            if has_thumbs && let Some(image) = folder_image {
+                icon = icon.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(size * 0.60))
+                        .w(px(size))
+                        .h(px(size * 0.40))
+                        .overflow_hidden()
+                        .child(
+                            img(image)
                                 .absolute()
-                                .left(px(size * (0.22 + index as f32 * 0.12)))
-                                .top(px(size * (0.18 + index as f32 * 0.035)))
-                                .w(px(size * 0.44))
-                                .h(px(size * 0.44))
-                                .border_1()
-                                .border_color(rgb(0xffffff))
-                                .bg(rgb(0x222222))
-                                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
-                        );
-                    }
-                }
-                if has_thumbs {
-                    if let Some(image) = folder_image {
-                        icon = icon.child(div().absolute().left_0().top(px(size * 0.60)).w(px(size)).h(px(size * 0.40)).overflow_hidden()
-                            .child(img(image).absolute().top(px(-size * 0.60)).left_0().size(px(size)).object_fit(ObjectFit::Contain)));
-                    }
-                }
+                                .top(px(-size * 0.60))
+                                .left_0()
+                                .size(px(size))
+                                .object_fit(ObjectFit::Contain),
+                        ),
+                );
             }
         }
         icon.into_any_element()
@@ -818,11 +743,7 @@ impl Cockpit {
             self.core.theme.bg
         };
         let hover = color(self.core.theme.hover);
-        let drag = FileDrag(if selected {
-            tab.targets()
-        } else {
-            vec![e.path.clone()]
-        });
+        let drag = FileDrag(if selected { tab.targets() } else { vec![e.path.clone()] });
         let tree = tab.tree_active();
         let expanded = tab.tree_expanded.contains(&e.path);
         let icon = self.icon(&e, if grid { zoom } else { 20. });
@@ -836,17 +757,11 @@ impl Cockpit {
         } else {
             e.size
         };
-        let list_mode = matches!(
-            self.core.ws.panel(panel).unwrap().tab().prefs.mode,
-            ViewMode::List | ViewMode::Columns
-        );
+        let list_mode =
+            matches!(self.core.ws.panel(panel).unwrap().tab().prefs.mode, ViewMode::List | ViewMode::Columns);
         let flatten = self.core.ws.panel(panel).unwrap().tab().query.flatten;
         let widths = self.metadata_widths(panel);
-        let cut = self
-            .core
-            .clipboard
-            .peek()
-            .is_some_and(|clip| clip.cut && clip.paths.contains(&e.path));
+        let cut = self.core.clipboard.peek().is_some_and(|clip| clip.cut && clip.paths.contains(&e.path));
         let name = if self.core.cfg.show_extensions || dir {
             e.name.clone()
         } else {
@@ -856,20 +771,14 @@ impl Cockpit {
             .id(("entry", index))
             .when(self.core.cfg.show_tooltips, |item| {
                 let full_name = e.name.clone();
-                item.tooltip(move |w, cx| {
-                    gpui_component::tooltip::Tooltip::new(full_name.clone()).build(w, cx)
-                })
+                item.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(full_name.clone()).build(w, cx))
             })
             .flex()
             .when(cut, |s| s.opacity(0.5))
             .bg(color(bg))
             .rounded(px(if grid { 10. } else { self.core.theme.corner_radius as f32 }))
             .border_1()
-            .border_color(if cursor {
-                color(self.core.theme.cursor)
-            } else {
-                rgba(0)
-            })
+            .border_color(if cursor { color(self.core.theme.cursor) } else { rgba(0) })
             .hover(move |s| if selected { s } else { s.bg(hover) })
             .cursor_pointer()
             .on_drag(drag, |drag: &FileDrag, _, _, cx| cx.new(|_| drag.clone()))
@@ -878,9 +787,9 @@ impl Cockpit {
                 s.on_drop(cx.listener(move |this, files: &ExternalPaths, w, cx| {
                     this.drop_external(files, external_path.clone(), w, cx);
                 }))
-                .on_drop(cx.listener(move |this, files: &FileDrag, w, cx| {
-                    this.drop_files(files, drop_path.clone(), w, cx)
-                }))
+                .on_drop(
+                    cx.listener(move |this, files: &FileDrag, w, cx| this.drop_files(files, drop_path.clone(), w, cx)),
+                )
             })
             .on_mouse_down(
                 MouseButton::Left,
@@ -889,20 +798,11 @@ impl Cockpit {
                     this.select(panel, index, event.modifiers, w, cx);
                     if event.click_count == 2
                         || ((this.core.cfg.click_mode == crate::config::ClickMode::Single
-                            || (dir
-                                && this.core.cfg.click_mode
-                                    == crate::config::ClickMode::SingleFolders))
+                            || (dir && this.core.cfg.click_mode == crate::config::ClickMode::SingleFolders))
                             && !event.modifiers.control
                             && !event.modifiers.shift)
                     {
-                        this.action(
-                            Action::Open {
-                                path: path.clone(),
-                                dest: Destination::CurrentTab,
-                            },
-                            w,
-                            cx,
-                        );
+                        this.action(Action::Open { path: path.clone(), dest: Destination::CurrentTab }, w, cx);
                     }
                 }),
             );
@@ -910,17 +810,14 @@ impl Cockpit {
             // GPUI's line_clamp can leave an over-wide final line, which centered
             // text then clips at both ends. Measure and elide each line explicitly.
             let label_width = px(zoom + 46.);
-            let mut wrapper = cx.text_system().line_wrapper(
-                font(self.core.desktop.font_family.clone()),
-                px(self.core.cfg.ui_font_size),
-            );
+            let mut wrapper = cx
+                .text_system()
+                .line_wrapper(font(self.core.desktop.font_family.clone()), px(self.core.cfg.ui_font_size));
             let label = name.replace(['\n', '\r', '\t'], " ");
             let fragments = [LineFragment::text(&label)];
-            let split = wrapper.wrap_line(&fragments, label_width).next()
-                .map_or(label.len(), |boundary| boundary.ix);
-            let lines = [&label[..split], &label[split..]].map(|line| {
-                wrapper.truncate_line(line.trim().to_owned().into(), label_width, "…", &mut Vec::new())
-            });
+            let split = wrapper.wrap_line(&fragments, label_width).next().map_or(label.len(), |boundary| boundary.ix);
+            let lines = [&label[..split], &label[split..]]
+                .map(|line| wrapper.truncate_line(line.trim().to_owned().into(), label_width, "…", &mut Vec::new()));
             item = item
                 .flex_col()
                 .items_center()
@@ -940,9 +837,9 @@ impl Cockpit {
                         .line_height(px(16.))
                         .text_center()
                         .overflow_hidden()
-                        .children(lines.into_iter().map(|line| {
-                            div().w_full().h(px(16.)).whitespace_nowrap().child(line)
-                        })),
+                        .children(
+                            lines.into_iter().map(|line| div().w_full().h(px(16.)).whitespace_nowrap().child(line)),
+                        ),
                 )
                 .child(
                     div()
@@ -962,20 +859,14 @@ impl Cockpit {
                 .pl(px(8. + depth as f32 * 18.))
                 .pr_3()
                 .when(tree && dir, |s| {
-                    s.child(
-                        div()
-                            .id("expand")
-                            .w(px(16.))
-                            .child(if expanded { "▾" } else { "▸" })
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.core.ws.focused = panel;
-                                    this.toggle_tree(tree_path.clone(), cx);
-                                }),
-                            ),
-                    )
+                    s.child(div().id("expand").w(px(16.)).child(if expanded { "▾" } else { "▸" }).on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.core.ws.focused = panel;
+                            this.toggle_tree(tree_path.clone(), cx);
+                        }),
+                    ))
                 })
                 .child(icon)
                 .child(div().flex_1().truncate().child(name.clone()))
@@ -996,10 +887,7 @@ impl Cockpit {
                             .flex_shrink_0()
                             .truncate()
                             .text_color(color(self.core.theme.text_dim))
-                            .child(crate::ui::dialogs::fmt_time(
-                                e.modified,
-                                &self.core.cfg.date_format,
-                            )),
+                            .child(crate::ui::dialogs::fmt_time(e.modified, &self.core.cfg.date_format)),
                     )
                     .child(
                         div()
@@ -1025,16 +913,13 @@ impl Cockpit {
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, w, cx| {
                 this.core.ws.focused = panel;
-                if !this.core.ws.tab().selection.contains(
-                    &this
-                        .core
-                        .ws
-                        .tab()
-                        .visible_paths()
-                        .nth(index)
-                        .cloned()
-                        .unwrap_or_default(),
-                ) {
+                if !this
+                    .core
+                    .ws
+                    .tab()
+                    .selection
+                    .contains(&this.core.ws.tab().visible_paths().nth(index).cloned().unwrap_or_default())
+                {
                     this.select(panel, index, event.modifiers, w, cx);
                 }
             }),
@@ -1045,16 +930,10 @@ impl Cockpit {
     fn panel(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let panel = self.core.ws.panel(id).unwrap();
         let tab = panel.tab();
-        let count = if tab.tree_active() {
-            tab.tree_rows.len()
-        } else {
-            tab.visible.order.len()
-        };
+        let count = if tab.tree_active() { tab.tree_rows.len() } else { tab.visible.order.len() };
         let scan_state = tab.listing.state.clone();
-        let details = !matches!(
-            tab.prefs.mode,
-            ViewMode::Grid | ViewMode::List | ViewMode::Columns
-        ) || tab.query.flatten;
+        let details =
+            !matches!(tab.prefs.mode, ViewMode::Grid | ViewMode::List | ViewMode::Columns) || tab.query.flatten;
         let tab_id = tab.id;
         let filter_value = tab.query.text.clone();
         let drop_dir = tab.location.clone();
@@ -1062,8 +941,13 @@ impl Cockpit {
         let selected = tab.selection.len();
         let folders = tab.visible.n_dirs;
         let files = tab.visible.n_files;
-        let selected_bytes: u64 = tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.path))
-            .filter_map(|e| if e.is_dir() { self.core.dirs.stats(&e.path).map(|s| s.bytes) } else { e.size }).sum();
+        let selected_bytes: u64 = tab
+            .listing
+            .entries
+            .iter()
+            .filter(|e| tab.selection.contains(&e.path))
+            .filter_map(|e| if e.is_dir() { self.core.dirs.stats(&e.path).map(|s| s.bytes) } else { e.size })
+            .sum();
         let panel_width = self.panel_bounds.get(&id).map(|b| f32::from(b.size.width)).unwrap_or(320.);
         let compact_footer = panel_width < 560.;
         let toolbar = div()
@@ -1120,9 +1004,7 @@ impl Cockpit {
                 .text_color(color(self.core.theme.text_dim))
                 .child(match scan_state {
                     crate::model::ScanState::Error(error) => error,
-                    crate::model::ScanState::Loading | crate::model::ScanState::Partial => {
-                        "Loading folder…".into()
-                    }
+                    crate::model::ScanState::Loading | crate::model::ScanState::Partial => "Loading folder…".into(),
                     _ => {
                         if filter_value.is_empty() {
                             "This folder is empty".into()
@@ -1160,11 +1042,7 @@ impl Cockpit {
                         if event.modifiers.control {
                             this.core.ws.focused = id;
                             this.command(
-                                if delta.y > px(0.) {
-                                    CommandId::ZoomIn
-                                } else {
-                                    CommandId::ZoomOut
-                                },
+                                if delta.y > px(0.) { CommandId::ZoomIn } else { CommandId::ZoomOut },
                                 window,
                                 cx,
                             );
@@ -1191,13 +1069,8 @@ impl Cockpit {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, _| this.core.ws.focused = id),
-            )
-            .on_drop(cx.listener(move |this, files: &FileDrag, w, cx| {
-                this.drop_files(files, drop_dir.clone(), w, cx)
-            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, _| this.core.ws.focused = id))
+            .on_drop(cx.listener(move |this, files: &FileDrag, w, cx| this.drop_files(files, drop_dir.clone(), w, cx)))
             .on_drop(cx.listener(move |this, drag: &TabDrag, w, cx| {
                 let bounds = this.panel_bounds.get(&id).copied();
                 let position = w.mouse_position();
@@ -1217,13 +1090,7 @@ impl Cockpit {
                     }
                 });
                 let action = if let Some((axis, new_first)) = edge {
-                    Action::SplitWithTab {
-                        from: drag.panel,
-                        index: drag.index,
-                        target: id,
-                        axis,
-                        new_first,
-                    }
+                    Action::SplitWithTab { from: drag.panel, index: drag.index, target: id, axis, new_first }
                 } else {
                     Action::MoveTab {
                         from: drag.panel,
@@ -1249,24 +1116,16 @@ impl Cockpit {
                     .min_h_0()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, w, cx| {
-                            this.begin_band(id, event, w, cx)
-                        }),
+                        cx.listener(move |this, event: &MouseDownEvent, w, cx| this.begin_band(id, event, w, cx)),
                     )
                     .child(measure)
                     .child(
                         div()
                             .size_full()
-                            .opacity(if self.core.ws.focused == id {
-                                1.
-                            } else {
-                                self.core.cfg.inactive_panel_opacity
-                            })
+                            .opacity(if self.core.ws.focused == id { 1. } else { self.core.cfg.inactive_panel_opacity })
                             .child(list),
                     )
-                    .context_menu(move |menu, _, _| {
-                        menus::background_menu(menu, menu_view.clone())
-                    }),
+                    .context_menu(move |menu, _, _| menus::background_menu(menu, menu_view.clone())),
             )
             .child(self.panel_footer(&filter, compact_footer, selected, selected_bytes, folders, files, cx))
             .into_any_element()
@@ -1349,11 +1208,7 @@ impl Render for Cockpit {
         self.consume_popup(window, cx);
         if gpui_component::Theme::global(cx).is_dark() != self.core.theme.dark {
             gpui_component::Theme::change(
-                if self.core.theme.dark {
-                    gpui_component::ThemeMode::Dark
-                } else {
-                    gpui_component::ThemeMode::Light
-                },
+                if self.core.theme.dark { gpui_component::ThemeMode::Dark } else { gpui_component::ThemeMode::Light },
                 Some(window),
                 cx,
             );
@@ -1362,8 +1217,8 @@ impl Render for Cockpit {
         theme.font_family = self.core.desktop.font_family.clone().into();
         theme.font_size = px(self.core.cfg.ui_font_size);
         theme.radius = px(self.core.theme.corner_radius as f32);
-        theme.colors.background = gpui::transparent_black().into();
-        theme.colors.window_border = gpui::transparent_black().into();
+        theme.colors.background = gpui::transparent_black();
+        theme.colors.window_border = gpui::transparent_black();
         theme.colors.foreground = color(self.core.theme.text).into();
         theme.colors.popover = color(self.core.theme.popup).into();
         theme.colors.popover_foreground = color(self.core.theme.text).into();
@@ -1381,26 +1236,29 @@ impl Render for Cockpit {
 
         let right = self.core.cfg.show_inspector && self.core.cfg.inspector_dock == crate::config::InspectorDock::Right;
         let width = f32::from(window.viewport_size().width) - 26.;
-        self.core.cfg.sidebar_width = self.core.cfg.sidebar_width.clamp(140., 480.)
-            .min((width - 320. - if right { 261. } else { 0. }).max(0.));
+        self.core.cfg.sidebar_width =
+            self.core.cfg.sidebar_width.clamp(140., 480.).min((width - 320. - if right { 261. } else { 0. }).max(0.));
         let available = width - if self.core.cfg.show_sidebar { self.core.cfg.sidebar_width + 1. } else { 0. };
         let maximum = if self.core.cfg.inspector_dock == crate::config::InspectorDock::Right {
             available - 321.
-        } else { f32::from(window.viewport_size().height) - 280. };
+        } else {
+            f32::from(window.viewport_size().height) - 280.
+        };
         self.core.cfg.inspector_size = self.core.cfg.inspector_size.max(180.).min(maximum.max(0.));
         // Keep the same rounded shell when snapped or maximized as the egui edition.
         let rounded = !window.is_fullscreen();
         self.window_rounded = rounded;
         let mut body = div().flex().size_full().min_h_0();
         if self.core.cfg.show_sidebar {
-            body = body
-                .child(self.sidebar(cx))
-                .child(self.resize_bar(Resize::Sidebar, true, cx));
+            body = body.child(self.sidebar(cx)).child(self.resize_bar(Resize::Sidebar, true, cx));
         }
-        let mut work = div().flex().flex_1().min_w_0().min_h_0().h_full().when(
-            self.core.cfg.inspector_dock == crate::config::InspectorDock::Bottom,
-            |s| s.flex_col(),
-        );
+        let mut work = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .when(self.core.cfg.inspector_dock == crate::config::InspectorDock::Bottom, |s| s.flex_col());
         work = work.child(div().flex_1().min_w_0().min_h_0().child(self.workspace(
             self.core.ws.root.clone(),
             Vec::new(),
@@ -1444,20 +1302,15 @@ impl Render for Cockpit {
             .flex_col()
             .child(self.titlebar(cx))
             .child(div().flex_1().min_h_0().child(body));
-        for (direction, key) in [
-            (NavigationDirection::Back, "Mouse4"),
-            (NavigationDirection::Forward, "Mouse5"),
-        ] {
+        for (direction, key) in [(NavigationDirection::Back, "Mouse4"), (NavigationDirection::Forward, "Mouse5")] {
             root = root.on_mouse_down(
                 MouseButton::Navigate(direction),
                 cx.listener(move |this, event: &MouseDownEvent, w, cx| {
                     if this.modal.is_some() {
                         return;
                     }
-                    if let Some((&panel, _)) = this
-                        .panel_bounds
-                        .iter()
-                        .find(|(_, bounds)| bounds.contains(&event.position))
+                    if let Some((&panel, _)) =
+                        this.panel_bounds.iter().find(|(_, bounds)| bounds.contains(&event.position))
                     {
                         this.core.ws.focused = panel;
                     }
@@ -1467,10 +1320,7 @@ impl Render for Cockpit {
                         .bindings
                         .iter()
                         .find(|(chord, _)| {
-                            chord.key == key
-                                && chord.ctrl == m.control
-                                && chord.alt == m.alt
-                                && chord.shift == m.shift
+                            chord.key == key && chord.ctrl == m.control && chord.alt == m.alt && chord.shift == m.shift
                         })
                         .map(|(_, command)| *command)
                     {
@@ -1495,16 +1345,9 @@ impl Render for Cockpit {
                     .border_color(color(self.core.theme.separator))
                     .font_family("monospace")
                     .text_size(px(12.))
-                    .children(
-                        self.core
-                            .diagnostics
-                            .lines()
-                            .into_iter()
-                            .map(|line| div().child(line)),
-                    )
+                    .children(self.core.diagnostics.lines().into_iter().map(|line| div().child(line)))
                     .tooltip(|w, cx| {
-                        gpui_component::tooltip::Tooltip::new(crate::ui::diagnostics::EXPLANATION)
-                            .build(w, cx)
+                        gpui_component::tooltip::Tooltip::new(crate::ui::diagnostics::EXPLANATION).build(w, cx)
                     }),
             );
         }
@@ -1546,16 +1389,13 @@ pub fn run() {
                 }
             }
         }
-        if !alternate.join("themes").exists() {
-            if let Ok(entries) = std::fs::read_dir(original.join("themes")) {
-                let _ = std::fs::create_dir_all(alternate.join("themes"));
-                for entry in entries.flatten() {
-                    if entry.path().extension().is_some_and(|ext| ext == "json") {
-                        let _ = std::fs::copy(
-                            entry.path(),
-                            alternate.join("themes").join(entry.file_name()),
-                        );
-                    }
+        if !alternate.join("themes").exists()
+            && let Ok(entries) = std::fs::read_dir(original.join("themes"))
+        {
+            let _ = std::fs::create_dir_all(alternate.join("themes"));
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "json") {
+                    let _ = std::fs::copy(entry.path(), alternate.join("themes").join(entry.file_name()));
                 }
             }
         }
@@ -1563,57 +1403,46 @@ pub fn run() {
             std::env::set_var("COCKPIT_CONFIG_DIR", alternate);
         }
     }
-    let start = std::env::args_os()
-        .nth(1)
-        .map(crate::launch_args::arg_to_path)
-        .map(|path| {
-            let path = if path.is_relative() {
-                std::env::current_dir().unwrap_or_default().join(path)
-            } else {
-                path
-            };
-            crate::app::normalize(&path)
-        });
-    Application::new()
-        .with_assets(component_assets::Assets)
-        .run(move |cx| {
-            gpui_component::init(cx);
-            cx.text_system()
-                .add_fonts(vec![std::borrow::Cow::Borrowed(
-                    egui_phosphor::Variant::Regular.font_bytes(),
-                )])
-                .expect("load toolbar icons");
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit();
-                }
-            })
-            .detach();
-            let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: std::env::var_os("COCKPIT_COMMANDS").is_none(),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Cockpit - GPUI".into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    window_decorations: Some(WindowDecorations::Client),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    window_min_size: Some(size(px(800.), px(480.))),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    let view = cx.new(|cx| Cockpit::new(window, cx, start));
-                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
-                },
-            )
-            .expect("open Cockpit GPUI window");
-            if std::env::var_os("COCKPIT_COMMANDS").is_none() {
-                cx.activate(true);
+    let start = std::env::args_os().nth(1).map(crate::launch_args::arg_to_path).map(|path| {
+        let path = if path.is_relative() { std::env::current_dir().unwrap_or_default().join(path) } else { path };
+        crate::app::normalize(&path)
+    });
+    Application::new().with_assets(component_assets::Assets).run(move |cx| {
+        gpui_component::init(cx);
+        cx.text_system()
+            .add_fonts(vec![std::borrow::Cow::Borrowed(egui_phosphor::Variant::Regular.font_bytes())])
+            .expect("load toolbar icons");
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
             }
-        });
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: std::env::var_os("COCKPIT_COMMANDS").is_none(),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Cockpit - GPUI".into()),
+                    appears_transparent: true,
+                    ..Default::default()
+                }),
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: WindowBackgroundAppearance::Transparent,
+                window_min_size: Some(size(px(800.), px(480.))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| Cockpit::new(window, cx, start));
+                cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            },
+        )
+        .expect("open Cockpit GPUI window");
+        if std::env::var_os("COCKPIT_COMMANDS").is_none() {
+            cx.activate(true);
+        }
+    });
 }
 
 #[cfg(test)]

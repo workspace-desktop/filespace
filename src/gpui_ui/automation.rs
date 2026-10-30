@@ -23,17 +23,10 @@ impl Cockpit {
         if self.automation.finished {
             return;
         }
-        if !matches!(
-            self.core.ws.tab().listing.state,
-            crate::model::ScanState::Done
-        ) {
+        if !matches!(self.core.ws.tab().listing.state, crate::model::ScanState::Done) {
             return;
         }
-        if self
-            .automation
-            .next
-            .is_some_and(|t| t > std::time::Instant::now())
-        {
+        if self.automation.next.is_some_and(|t| t > std::time::Instant::now()) {
             return;
         }
         let Some(step) = self.automation.steps.pop_front() else {
@@ -44,18 +37,17 @@ impl Cockpit {
         if let Some(n) = step.strip_prefix("wait_ms:") {
             self.automation.next = Some(std::time::Instant::now() + Duration::from_millis(n.parse().unwrap()));
         } else if let Some(path) = step.strip_prefix("open_dir:") {
-            self.action(Action::Navigate { tab: Some(self.core.ws.tab().id), path: path.into(), dest: Destination::CurrentTab }, window, cx);
-        } else if let Some(n) = step.strip_prefix("wait:") {
-            self.automation.next = Some(
-                std::time::Instant::now()
-                    + Duration::from_millis(n.parse::<u64>().unwrap_or(1) * 40),
+            self.action(
+                Action::Navigate { tab: Some(self.core.ws.tab().id), path: path.into(), dest: Destination::CurrentTab },
+                window,
+                cx,
             );
+        } else if let Some(n) = step.strip_prefix("wait:") {
+            self.automation.next =
+                Some(std::time::Instant::now() + Duration::from_millis(n.parse::<u64>().unwrap_or(1) * 40));
         } else if let Some(name) = step.strip_prefix("select:") {
             let tab = self.core.ws.tab_mut();
-            let path = tab
-                .visible_paths()
-                .find(|p| p.file_name().is_some_and(|n| n == name))
-                .cloned();
+            let path = tab.visible_paths().find(|p| p.file_name().is_some_and(|n| n == name)).cloned();
             if let Some(path) = path {
                 tab.selection.clear();
                 tab.selection.insert(path.clone());
@@ -78,11 +70,7 @@ impl Cockpit {
             let text = text.to_owned();
             window.defer(cx, move |w, cx| {
                 w.dispatch_keystroke(
-                    Keystroke {
-                        modifiers: Modifiers::default(),
-                        key: text.clone(),
-                        key_char: Some(text),
-                    },
+                    Keystroke { modifiers: Modifiers::default(), key: text.clone(), key_char: Some(text) },
                     cx,
                 );
             });
@@ -99,9 +87,13 @@ impl Cockpit {
             self.preview.zoom_image(delta, self.preview.image_center(), window.scale_factor());
             cx.notify();
         } else if let Some(dimensions) = step.strip_prefix("resize:") {
-            if let Some((w,h)) = dimensions.split_once('x') { window.resize(size(px(w.parse().unwrap()), px(h.parse().unwrap()))); }
+            if let Some((w, h)) = dimensions.split_once('x') {
+                window.resize(size(px(w.parse().unwrap()), px(h.parse().unwrap())));
+            }
         } else if step == "play" {
-            if std::env::var_os("COCKPIT_BENCHMARK").is_some() { self.preview.volume(0.); }
+            if std::env::var_os("COCKPIT_BENCHMARK").is_some() {
+                self.preview.volume(0.);
+            }
             self.preview.set_playing(true);
         } else if step == "pause" {
             self.preview.set_playing(false);
@@ -111,9 +103,7 @@ impl Cockpit {
             if let Err(error) = std::fs::write(path, serde_json::to_vec_pretty(&report).unwrap()) {
                 eprintln!("Smoke report failed: {error}");
             }
-        } else if let Ok(command) =
-            serde_json::from_value::<CommandId>(serde_json::Value::String(step.clone()))
-        {
+        } else if let Ok(command) = serde_json::from_value::<CommandId>(serde_json::Value::String(step.clone())) {
             self.command(command, window, cx);
         } else {
             eprintln!("Unsupported GPUI smoke step: {step}");

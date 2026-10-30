@@ -100,7 +100,8 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
 }
 
 /// Double extensions that are kept together when making names unique.
-const DOUBLE_EXTS: &[&str] = &["tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.Z", "tar.lz4", "tar.br"];
+const DOUBLE_EXTS: &[&str] =
+    &["tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.Z", "tar.lz4", "tar.br"];
 
 /// Split a file name into (stem, extension-with-dot). Hidden names without a further dot
 /// (".bashrc") and names without a dot have an empty extension; `.tar.gz`-style double

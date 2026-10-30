@@ -123,9 +123,7 @@ pub fn compute_visible(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<
     let by_score = !text.is_empty() && tab.prefs.sort.key == SortKey::Name;
     let spec = tab.prefs.sort;
     let ff = cfg.folders_first;
-    let cmp = |a: &Item, b: &Item| {
-        a.group.cmp(&b.group).then_with(|| compare(entries, a, b, spec, ff, by_score))
-    };
+    let cmp = |a: &Item, b: &Item| a.group.cmp(&b.group).then_with(|| compare(entries, a, b, spec, ff, by_score));
     let cacheable = !by_score && labels.is_empty() && spec.key != SortKey::Size && items.len() > PAR_THRESHOLD;
     if cacheable {
         // Big folder, plain sort: reuse the full sorted order of this listing (cached per
@@ -177,7 +175,8 @@ pub fn tree_rows(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<DirSta
         let v = compute_visible(tab, cfg, stats);
         return v.order.iter().map(|&i| (0, tab.listing.entries[i].clone())).collect();
     }
-    let mut ctx = TreeCtx { tab, cfg, stats, fz: Fuzzy::default(), text: tab.query.text.trim().to_string(), out: Vec::new() };
+    let mut ctx =
+        TreeCtx { tab, cfg, stats, fz: Fuzzy::default(), text: tab.query.text.trim().to_string(), out: Vec::new() };
     ctx.level(&tab.listing.entries, 0);
     ctx.out
 }
@@ -215,7 +214,12 @@ impl TreeCtx<'_> {
             .iter()
             .enumerate()
             .filter(|(_, e)| self.cfg.show_hidden || !e.hidden)
-            .map(|(idx, e)| Item { idx, group: 0, score: 0, size: if need_sizes { size_key(e, self.stats) } else { None } })
+            .map(|(idx, e)| Item {
+                idx,
+                group: 0,
+                score: 0,
+                size: if need_sizes { size_key(e, self.stats) } else { None },
+            })
             .collect();
         let spec = self.tab.prefs.sort;
         let ff = self.cfg.folders_first;
@@ -603,7 +607,14 @@ mod tests {
 
     #[test]
     fn name_sort_folders_first_and_hidden() {
-        let t = tab_with(vec![file("b.txt", 1), dir("zdir"), file("a10.txt", 1), file("a9.txt", 1), dir("Adir"), file(".hid", 1)]);
+        let t = tab_with(vec![
+            file("b.txt", 1),
+            dir("zdir"),
+            file("a10.txt", 1),
+            file("a9.txt", 1),
+            dir("Adir"),
+            file(".hid", 1),
+        ]);
         let mut cfg = Config::default();
         assert_eq!(run(&t, &cfg), vec!["Adir", "zdir", "a9.txt", "a10.txt", "b.txt"]);
         cfg.folders_first = false;
@@ -660,7 +671,14 @@ mod tests {
 
     #[test]
     fn files_folders_toggles_and_type_counts() {
-        let mut t = tab_with(vec![file("a.png", 0), file("b.PNG", 0), file("c.txt", 0), file("Makefile", 0), dir("src"), file(".x.png", 0)]);
+        let mut t = tab_with(vec![
+            file("a.png", 0),
+            file("b.PNG", 0),
+            file("c.txt", 0),
+            file("Makefile", 0),
+            dir("src"),
+            file(".x.png", 0),
+        ]);
         let cfg = Config::default();
         let v = compute_visible(&t, &cfg, &no_stats);
         assert_eq!(v.n_dirs, 1);
@@ -686,7 +704,8 @@ mod tests {
 
     #[test]
     fn fuzzy_filter_orders_by_score() {
-        let mut t = tab_with(vec![file("my_animation.rs", 0), file("main.rs", 0), file("lib.rs", 0), dir("maintenance")]);
+        let mut t =
+            tab_with(vec![file("my_animation.rs", 0), file("main.rs", 0), file("lib.rs", 0), dir("maintenance")]);
         let cfg = Config::default();
         t.query.text = "main".into();
         let got = run(&t, &cfg);
@@ -759,7 +778,15 @@ mod tests {
         let labels: Vec<_> = v.groups.iter().map(|g| g.0.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["Folders", "Empty (0 B)", "Tiny (< 16 KB)", "Small (< 1 MB)", "Medium (< 128 MB)", "Large (< 1 GB)", "Huge (≥ 1 GB)"]
+            vec![
+                "Folders",
+                "Empty (0 B)",
+                "Tiny (< 16 KB)",
+                "Small (< 1 MB)",
+                "Medium (< 128 MB)",
+                "Large (< 1 GB)",
+                "Huge (≥ 1 GB)"
+            ]
         );
     }
 
@@ -843,7 +870,8 @@ mod tests {
     fn perf_100k() {
         let entries: Vec<Entry> = (0..100_000)
             .map(|i| {
-                let mut e = if i % 10 == 0 { dir(&format!("dir_{i}")) } else { file(&format!("file_{i}_{}.txt", i % 97), i) };
+                let mut e =
+                    if i % 10 == 0 { dir(&format!("dir_{i}")) } else { file(&format!("file_{i}_{}.txt", i % 97), i) };
                 e.dev_ino = (0, i);
                 e
             })

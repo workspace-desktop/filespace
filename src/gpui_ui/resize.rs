@@ -69,16 +69,19 @@ impl Cockpit {
             .when(!vertical, |s| s.h(px(1.)).w_full())
             .bg(color(self.core.theme.separator))
             // Keep a generous invisible hit target without painting a thick gutter.
-            .child(gpui::deferred(div().absolute()
-                .when(vertical, |s| s.left(px(-3.)).top_0().w(px(7.)).h_full().cursor_col_resize())
-                .when(!vertical, |s| s.top(px(-3.)).left_0().h(px(7.)).w_full().cursor_row_resize())
-                .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.resize = Some(kind.clone());
-                    cx.stop_propagation();
-                }),
-            )))
+            .child(gpui::deferred(
+                div()
+                    .absolute()
+                    .when(vertical, |s| s.left(px(-3.)).top_0().w(px(7.)).h_full().cursor_col_resize())
+                    .when(!vertical, |s| s.top(px(-3.)).left_0().h(px(7.)).w_full().cursor_row_resize())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.resize = Some(kind.clone());
+                            cx.stop_propagation();
+                        }),
+                    ),
+            ))
             .into_any_element()
     }
 }

@@ -50,7 +50,9 @@ impl Automation {
         let mut steps = Vec::new();
         for part in command_steps() {
             let part = part.trim();
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Some(n) = part.strip_prefix("wait_ms:") {
                 steps.push(Step::WaitMs(n.parse().expect("wait_ms must be an integer")));
             } else if let Some(path) = part.strip_prefix("open_dir:") {
@@ -219,16 +221,27 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
         }
         "scroll_at" => {
             let (xy, delta) = rest.rsplit_once(':')?;
-            Some(vec![vec![egui::Event::PointerMoved(point(xy)?), egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., delta.parse().ok()?),
-                modifiers: Default::default(), phase: egui::TouchPhase::Move,
-            }]])
+            Some(vec![vec![
+                egui::Event::PointerMoved(point(xy)?),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta.parse().ok()?),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ]])
         }
         "scroll" => {
             let delta = rest.parse::<f32>().ok()?;
-            Some(vec![vec![egui::Event::PointerMoved(egui::pos2(500., 350.)),
-                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., delta), modifiers: Default::default(), phase: egui::TouchPhase::Move }]])
+            Some(vec![vec![
+                egui::Event::PointerMoved(egui::pos2(500., 350.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ]])
         }
         "text" => Some(vec![vec![egui::Event::Text(rest.to_string())]]),
         "key" => {
@@ -265,7 +278,8 @@ mod idle_tests {
             screenshot: None,
             exit: false,
             frame: 0,
-            wait_until: 0, wall_wait: None,
+            wait_until: 0,
+            wall_wait: None,
             requested: false,
             done: true,
         };

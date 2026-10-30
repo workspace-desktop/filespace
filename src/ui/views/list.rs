@@ -34,10 +34,9 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
     ui.scope(|ui| {
         ui.style_mut().always_scroll_the_only_direction = true;
-        egui::ScrollArea::horizontal()
-            .id_salt(("list", tab.id))
-            .auto_shrink([false, false])
-            .show_viewport(ui, |ui, vp| {
+        egui::ScrollArea::horizontal().id_salt(("list", tab.id)).auto_shrink([false, false]).show_viewport(
+            ui,
+            |ui, vp| {
                 let origin = ui.max_rect().min;
                 let content_w = PAD * 2.0 + n_cols as f32 * col_w + col_w * 0.5;
                 ui.set_min_size(vec2(content_w.max(vp.width()), avail_h));
@@ -55,13 +54,25 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let e = items[k];
                         let rect = rect_of(k).translate(origin.to_vec2());
                         let resp = ui.interact(rect, Id::new(("row", tab.id, &e.path)), Sense::click_and_drag());
-                        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 8.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+                        let icon_rect = Rect::from_center_size(
+                            egui::pos2(rect.left() + 8.0 + icon / 2.0, rect.center().y),
+                            vec2(icon, icon),
+                        );
                         let text_x = icon_rect.right() + 10.0;
                         let text_w = (rect.right() - text_x - 8.0).max(8.0);
                         let cut = env.is_cut(&e.path);
                         let name = env.display_name(e);
-                        let pre = painter.layout_job(env.name_job(name, theme.text, theme.accent, &env.font, text_w, 1, Align::LEFT));
-                        let drag_zone = Rect::from_x_y_ranges(rect.left()..=text_x + pre.size().x + 6.0, rect.y_range());
+                        let pre = painter.layout_job(env.name_job(
+                            name,
+                            theme.text,
+                            theme.accent,
+                            &env.font,
+                            text_w,
+                            1,
+                            Align::LEFT,
+                        ));
+                        let drag_zone =
+                            Rect::from_x_y_ranges(rect.left()..=text_x + pre.size().x + 6.0, rect.y_range());
                         let out = item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
                         if out.drop_ok {
                             hovered_dir = Some(e.path.clone());
@@ -86,7 +97,15 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         } else {
                             let color = item_text_color(theme, selected, cut);
                             let accent = if selected { theme.selection_text } else { theme.accent };
-                            let g = painter.layout_job(env.name_job(name, color, accent, &env.font, text_w, 1, Align::LEFT));
+                            let g = painter.layout_job(env.name_job(
+                                name,
+                                color,
+                                accent,
+                                &env.font,
+                                text_w,
+                                1,
+                                Align::LEFT,
+                            ));
                             painter.galley(egui::pos2(text_x, rect.center().y - g.size().y / 2.0), g, color);
                         }
                     }
@@ -113,6 +132,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 };
                 band_update(ui, tab, &items, origin, clip, theme, &hit);
                 drag_autoscroll(ui, env, clip);
-            });
+            },
+        );
     });
 }

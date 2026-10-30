@@ -8,8 +8,8 @@
 //!   `origin` passed around converts content space to screen space.
 //! - The background is interacted first (lowest), rows after it, editors last (topmost).
 
-pub mod details;
 pub mod columns;
+pub mod details;
 pub mod grid;
 pub mod list;
 pub mod tree;
@@ -21,7 +21,9 @@ use crate::model::{Entry, ScanState};
 use crate::ui::{FileDrag, Shared, Theme};
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
+use egui::{
+    Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, vec2,
+};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -64,7 +66,13 @@ pub fn span(a: usize, b: usize) -> std::ops::RangeInclusive<usize> {
 }
 
 /// Apply a click on `paths[target]` (display order) to `sel`/`anchor`.
-pub fn click_select(sel: &mut HashSet<PathBuf>, anchor: &mut Option<PathBuf>, paths: &[&Path], target: usize, kind: ClickKind) {
+pub fn click_select(
+    sel: &mut HashSet<PathBuf>,
+    anchor: &mut Option<PathBuf>,
+    paths: &[&Path],
+    target: usize,
+    kind: ClickKind,
+) {
     let Some(&t) = paths.get(target) else { return };
     match kind {
         ClickKind::Replace => {
@@ -327,10 +335,24 @@ impl ViewEnv {
 
     /// Layout job for an item name with fuzzy-match highlighting, elided to `max_rows` lines.
     #[allow(clippy::too_many_arguments)]
-    pub fn name_job(&self, text: &str, color: Color32, accent: Color32, font: &FontId, width: f32, max_rows: usize, halign: Align) -> LayoutJob {
+    pub fn name_job(
+        &self,
+        text: &str,
+        color: Color32,
+        accent: Color32,
+        font: &FontId,
+        width: f32,
+        max_rows: usize,
+        halign: Align,
+    ) -> LayoutJob {
         let idx = self.match_indices(text);
         let mut job = LayoutJob::default();
-        job.wrap = TextWrapping { max_width: width.max(1.0), max_rows, break_anywhere: max_rows <= 1, overflow_character: Some('…') };
+        job.wrap = TextWrapping {
+            max_width: width.max(1.0),
+            max_rows,
+            break_anywhere: max_rows <= 1,
+            overflow_character: Some('…'),
+        };
         job.halign = halign;
         let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
         if idx.is_empty() {
@@ -436,7 +458,13 @@ pub fn paint_item_bg(painter: &egui::Painter, rect: Rect, look: Look, focused: b
         painter.rect_filled(rect, radius, theme.hover);
     }
     if look.drop {
-        painter.rect(rect, radius, theme.accent.gamma_multiply(0.25), Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+        painter.rect(
+            rect,
+            radius,
+            theme.accent.gamma_multiply(0.25),
+            Stroke::new(1.5, theme.accent),
+            StrokeKind::Inside,
+        );
     }
     if look.cursor {
         let c = if focused { theme.cursor } else { theme.cursor.gamma_multiply(0.3) };
@@ -488,10 +516,7 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 /// Keyboard input goes to the view only when its panel is focused, no text field has focus,
 /// no popup/menu is open and no inline rename is active.
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
-    focused
-        && tab.rename.is_none()
-        && !ui.ctx().egui_wants_keyboard_input()
-        && !egui::Popup::is_any_open(ui.ctx())
+    focused && tab.rename.is_none() && !ui.ctx().egui_wants_keyboard_input() && !egui::Popup::is_any_open(ui.ctx())
 }
 
 /// Consume navigation key presses (arrows, PageUp/Down, Home/End) in order.
@@ -657,10 +682,11 @@ pub fn item_interact(
         }
     }
 
-    if e.is_dir() && resp.contains_pointer() {
-        if let Some(d) = &env.drag {
-            out.drop_ok = can_drop(&d.paths, &e.path);
-        }
+    if e.is_dir()
+        && resp.contains_pointer()
+        && let Some(d) = &env.drag
+    {
+        out.drop_ok = can_drop(&d.paths, &e.path);
     }
 
     {
@@ -708,13 +734,12 @@ pub fn drop_logic(ui: &Ui, sh: &mut Shared, tab: &Tab, env: &ViewEnv, clip: Rect
     if hovered_dir.is_none() && ok {
         ui.painter().rect_stroke(clip.shrink(1.0), 4.0, Stroke::new(2.0, sh.theme.accent), StrokeKind::Inside);
     }
-    if ui.input(|i| i.pointer.any_released()) {
-        if let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx()) {
-            if ok {
-                let op = DropOp::from_modifiers(&env.modifiers);
-                sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
-            }
-        }
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+        && ok
+    {
+        let op = DropOp::from_modifiers(&env.modifiers);
+        sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
     }
 }
 
@@ -762,7 +787,15 @@ pub fn band_begin(ui: &Ui, tab: &Tab, start_content: Pos2, additive: bool) {
 
 /// Update an active rubber band: select hits, paint the rectangle and autoscroll near the
 /// edges of `clip`. `hit` maps a content-space rect to item positions.
-pub fn band_update(ui: &mut Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, clip: Rect, theme: &Theme, hit: &dyn Fn(Rect) -> Vec<usize>) {
+pub fn band_update(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    origin: Pos2,
+    clip: Rect,
+    theme: &Theme,
+    hit: &dyn Fn(Rect) -> Vec<usize>,
+) {
     let id = band_id(tab);
     let Some(band) = ui.ctx().data(|d| d.get_temp::<Band>(id)) else { return };
     let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
@@ -776,13 +809,19 @@ pub fn band_update(ui: &mut Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, c
     let hits = hit(r);
     let paths = paths_of(items);
     band_select(&mut tab.selection, &band.base, &paths, &hits);
-    if let Some(&last) = hits.last() {
-        if tab.cursor.is_none() {
-            tab.cursor = Some(paths[last].to_path_buf());
-        }
+    if let Some(&last) = hits.last()
+        && tab.cursor.is_none()
+    {
+        tab.cursor = Some(paths[last].to_path_buf());
     }
     let screen = r.translate(origin.to_vec2()).intersect(clip);
-    ui.painter().rect(screen, 2.0, theme.accent.gamma_multiply(0.15), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+    ui.painter().rect(
+        screen,
+        2.0,
+        theme.accent.gamma_multiply(0.15),
+        Stroke::new(1.0, theme.accent),
+        StrokeKind::Inside,
+    );
     autoscroll(ui, clip, pos);
 }
 
@@ -811,10 +850,10 @@ pub fn drag_autoscroll(ui: &mut Ui, env: &ViewEnv, clip: Rect) {
     if env.drag.is_none() {
         return;
     }
-    if let Some(p) = ui.ctx().pointer_latest_pos() {
-        if clip.expand(8.0).contains(p) {
-            autoscroll(ui, clip.shrink(4.0), p);
-        }
+    if let Some(p) = ui.ctx().pointer_latest_pos()
+        && clip.expand(8.0).contains(p)
+    {
+        autoscroll(ui, clip.shrink(4.0), p);
     }
 }
 
@@ -946,7 +985,11 @@ mod tests {
 
     #[test]
     fn inline_rename_keeps_names_as_typed() {
-        let r = |path: &str, text: &str| crate::workspace::InlineRename { path: p(path), text: text.into(), just_started: false };
+        let r = |path: &str, text: &str| crate::workspace::InlineRename {
+            path: p(path),
+            text: text.into(),
+            just_started: false,
+        };
         // untouched names with surrounding spaces are not renamed on focus loss
         assert_eq!(inline_rename_target(&r("/d/ notes.txt", " notes.txt")), Ok(None));
         assert_eq!(inline_rename_target(&r("/d/report.pdf ", "report.pdf ")), Ok(None));

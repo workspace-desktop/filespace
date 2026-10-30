@@ -36,20 +36,23 @@ pub enum Category {
 pub fn category_of_ext(ext: &str) -> Category {
     use Category::*;
     match ext {
-        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "tga" | "qoi" | "pbm" | "pgm"
-        | "ppm" | "pnm" | "pam" | "exr" | "hdr" | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
-        | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp" | "ogv" | "ts_video" => Video,
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "mid" | "midi" | "ape" => Audio,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst" | "7z" | "rar" | "lz" | "lzma" | "lz4"
-        | "cab" | "ar" | "cpio" | "z" => Archive,
+        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "tga" | "qoi"
+        | "pbm" | "pgm" | "ppm" | "pnm" | "pam" | "exr" | "hdr" | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic"
+        | "heif" | "jxl" | "raw" | "cr2" | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp" | "ogv"
+        | "ts_video" => Video,
+        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "mid" | "midi"
+        | "ape" => Audio,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst" | "7z" | "rar" | "lz"
+        | "lzma" | "lz4" | "cab" | "ar" | "cpio" | "z" => Archive,
         "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar" | "war" => Package,
         "pdf" | "xps" | "djvu" => Pdf,
-        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx"
-        | "go" | "java" | "kt" | "kts" | "scala" | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl" | "pm" | "lua"
-        | "r" | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj" | "el" | "lisp" | "scm" | "sql"
-        | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte"
-        | "cmake" | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed" | "patch" | "diff" => Code,
+        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc" | "cpp" | "cxx"
+        | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "kts" | "scala" | "swift" | "m" | "mm" | "cs" | "fs" | "vb"
+        | "rb" | "php" | "pl" | "pm" | "lua" | "r" | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex"
+        | "exs" | "erl" | "clj" | "el" | "lisp" | "scm" | "sql" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
+        | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte" | "cmake" | "mk" | "makefile"
+        | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed" | "patch" | "diff" => Code,
         "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "wasm" => Web,
         "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "sub" | "asc" | "rtf" => Text,
         "md" | "markdown" | "mdx" | "org" | "adoc" => Markdown,
@@ -59,11 +62,11 @@ pub fn category_of_ext(ext: &str) -> Category {
         "ttf" | "otf" | "woff" | "woff2" | "pcf" | "bdf" | "pfb" => Font,
         "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd_disk" | "vhdx" | "squashfs" | "appimage" => DiskImage,
         "exe" | "msi" | "bin" | "run" | "elf" | "so" | "dll" | "o" | "a" | "ko" | "out" => Executable,
-        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "config" | "env" | "properties" | "desktop"
-        | "service" | "rules" | "lock" | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore" | "plist" | "reg" => Config,
-        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather" | "h5" | "hdf5" | "npy" | "npz" => {
-            Database
-        }
+        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "config" | "env"
+        | "properties" | "desktop" | "service" | "rules" | "lock" | "editorconfig" | "gitignore" | "gitattributes"
+        | "dockerignore" | "plist" | "reg" => Config,
+        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather" | "h5" | "hdf5"
+        | "npy" | "npz" => Database,
         "pem" | "crt" | "cer" | "der" | "key_file" | "pub" | "gpg" | "pgp" | "sig" | "p12" | "pfx" | "kdbx" => Key,
         _ => Other,
     }
@@ -80,7 +83,8 @@ pub fn category(entry: &Entry) -> Category {
             if c == Category::Other {
                 let lower = entry.name.to_ascii_lowercase();
                 match lower.as_str() {
-                    "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt" | "pkgbuild" | "rakefile" => {
+                    "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt" | "pkgbuild"
+                    | "rakefile" => {
                         return Category::Code;
                     }
                     "readme" | "license" | "licence" | "copying" | "authors" | "changelog" | "news" | "todo" => {
@@ -240,7 +244,13 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut S
 
 /// Draw a theme icon fitted into a `size` square centered at `center`; symbolic icons are tinted
 /// with `tint`. Returns the painted rect.
-pub fn paint_sys_icon(painter: &Painter, icon: &crate::ui::sysicons::SysIcon, center: Pos2, size: f32, tint: Color32) -> Rect {
+pub fn paint_sys_icon(
+    painter: &Painter,
+    icon: &crate::ui::sysicons::SysIcon,
+    center: Pos2,
+    size: f32,
+    tint: Color32,
+) -> Rect {
     use egui::emath::GuiRounding;
     let [w, h] = icon.tex.size();
     let s = size / (w.max(h).max(1) as f32);
@@ -283,7 +293,13 @@ fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size
         painter.text(c, Align2::CENTER_CENTER, glyph, FontId::new(size, fill_family()), color);
         if let Some(badge) = special_folder_badge(entry) {
             let dark = Color32::from_black_alpha(150);
-            painter.text(c + vec2(0.0, size * 0.08), Align2::CENTER_CENTER, badge, FontId::proportional(size * 0.42), dark);
+            painter.text(
+                c + vec2(0.0, size * 0.08),
+                Align2::CENTER_CENTER,
+                badge,
+                FontId::proportional(size * 0.42),
+                dark,
+            );
         }
     } else {
         painter.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(size), color);
@@ -418,11 +434,7 @@ pub fn type_label(entry: &Entry) -> String {
         EntryKind::File => {
             let ext = entry.ext();
             if ext.is_empty() {
-                if category(entry) == Category::Executable {
-                    "Program".into()
-                } else {
-                    "File".into()
-                }
+                if category(entry) == Category::Executable { "Program".into() } else { "File".into() }
             } else {
                 type_label_ext(&ext)
             }

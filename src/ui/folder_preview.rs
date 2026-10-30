@@ -62,7 +62,15 @@ pub fn paint_folder_preview(
 
 /// One photo card: soft shadow, light rounded frame, the thumbnail (center-cropped to a
 /// moderate aspect ratio) inset in it, all rotated by `angle` around `center`.
-fn paint_card(painter: &egui::Painter, tex: &TextureHandle, center: Pos2, max_side: f32, angle: f32, icon_w: f32, theme: &Theme) {
+fn paint_card(
+    painter: &egui::Painter,
+    tex: &TextureHandle,
+    center: Pos2,
+    max_side: f32,
+    angle: f32,
+    icon_w: f32,
+    theme: &Theme,
+) {
     let [tw, th] = tex.size();
     let aspect = (tw.max(1) as f32 / th.max(1) as f32).clamp(0.75, 1.34);
     // crop the texture to `aspect`
@@ -129,7 +137,10 @@ fn paint_pocket(painter: &egui::Painter, rect: Rect, folder_icon: Option<&Textur
         }
         None => {
             let w = rect.width();
-            let front = Rect::from_min_max(pos2(rect.left() + w * 0.09, top), pos2(rect.right() - w * 0.09, rect.top() + rect.height() * 0.82));
+            let front = Rect::from_min_max(
+                pos2(rect.left() + w * 0.09, top),
+                pos2(rect.right() - w * 0.09, rect.top() + rect.height() * 0.82),
+            );
             let radius = (w * 0.05).clamp(2.0, 10.0);
             painter.rect_filled(front, radius, theme.folder);
             // a lighter lip along the top edge

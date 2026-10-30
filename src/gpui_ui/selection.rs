@@ -79,15 +79,15 @@ impl Cockpit {
             return;
         };
         band.screen_end = event.position;
-        if event.position.y < bounds.top() + px(12.) {
-            if let Some(state) = self.scrolls.get(&band.panel) {
-                state.scroll_by(px(-16.));
-            }
+        if event.position.y < bounds.top() + px(12.)
+            && let Some(state) = self.scrolls.get(&band.panel)
+        {
+            state.scroll_by(px(-16.));
         }
-        if event.position.y > bounds.bottom() - px(12.) {
-            if let Some(state) = self.scrolls.get(&band.panel) {
-                state.scroll_by(px(16.));
-            }
+        if event.position.y > bounds.bottom() - px(12.)
+            && let Some(state) = self.scrolls.get(&band.panel)
+        {
+            state.scroll_by(px(16.));
         }
         let end = event.position - bounds.origin + self.content_offset(band.panel);
         let left = band.start.x.min(end.x);
@@ -116,10 +116,10 @@ impl Cockpit {
                     views::Row::Items(range) => {
                         for (column, index) in range.clone().enumerate() {
                             let width = if grid { tab.prefs.zoom + 64. } else { f32::from(bounds.size.width) };
-                            if hit(column as f32 * width, y, width, item_h) {
-                                if let Some(path) = paths.get(index) {
-                                    selected.insert(path.clone());
-                                }
+                            if hit(column as f32 * width, y, width, item_h)
+                                && let Some(path) = paths.get(index)
+                            {
+                                selected.insert(path.clone());
                             }
                         }
                         y += item_h;

@@ -19,10 +19,10 @@ impl Properties {
         Self { pending: Some(pending), ..Default::default() }
     }
     pub fn poll(&mut self) {
-        if let Some(pending) = &self.pending {
-            if let Some(items) = pending.lock().unwrap().take() {
-                self.items = items;
-            }
+        if let Some(pending) = &self.pending
+            && let Some(items) = pending.lock().unwrap().take()
+        {
+            self.items = items;
         }
         for (index, result) in self.changes.lock().unwrap().drain(..) {
             match result {

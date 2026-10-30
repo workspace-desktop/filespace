@@ -37,7 +37,13 @@ impl Player {
     /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
     /// Measure both active and retained RAM: a smaller decode queue does not guarantee
     /// lower idle memory with every renderer/allocator combination.
-    pub fn with_decoder_threads(ctx: &egui::Context, path: PathBuf, playing: bool, volume: f64, decoder_threads: usize) -> Self {
+    pub fn with_decoder_threads(
+        ctx: &egui::Context,
+        path: PathBuf,
+        playing: bool,
+        volume: f64,
+        decoder_threads: usize,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -147,14 +153,8 @@ impl Api {
                 "mpv_set_option_string",
                 unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int
             ),
-            command: symbol!(
-                "mpv_command_async",
-                unsafe extern "C" fn(Handle, u64, *const *const c_char) -> c_int
-            ),
-            observe: symbol!(
-                "mpv_observe_property",
-                unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int
-            ),
+            command: symbol!("mpv_command_async", unsafe extern "C" fn(Handle, u64, *const *const c_char) -> c_int),
+            observe: symbol!("mpv_observe_property", unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int),
             wait: symbol!("mpv_wait_event", unsafe extern "C" fn(Handle, f64) -> *const Event),
             destroy: symbol!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
             render_create: symbol!(
@@ -198,11 +198,7 @@ impl Engine {
         if handle.is_null() {
             return Err("Could not create media player".into());
         }
-        let mut engine = Self {
-            api,
-            handle,
-            renderer: std::ptr::null_mut(),
-        };
+        let mut engine = Self { api, handle, renderer: std::ptr::null_mut() };
         for (name, value) in [
             ("config", "no"),
             ("terminal", "no"),
@@ -228,25 +224,14 @@ impl Engine {
         if unsafe { (engine.api.initialize)(handle) } < 0 {
             return Err("Could not initialize media player".into());
         }
-        let mut params = [
-            Param {
-                kind: 1,
-                data: c"sw".as_ptr().cast_mut().cast(),
-            },
-            Param {
-                kind: 0,
-                data: std::ptr::null_mut(),
-            },
-        ];
+        let mut params =
+            [Param { kind: 1, data: c"sw".as_ptr().cast_mut().cast() }, Param { kind: 0, data: std::ptr::null_mut() }];
         if unsafe { (engine.api.render_create)(&mut engine.renderer, handle, params.as_mut_ptr()) } < 0 {
             return Err("This libmpv build cannot render embedded video".into());
         }
-        for (id, name, format) in [
-            (1, c"time-pos", 5),
-            (2, c"duration", 5),
-            (3, c"eof-reached", 3),
-            (4, c"video-params/aspect", 5),
-        ] {
+        for (id, name, format) in
+            [(1, c"time-pos", 5), (2, c"duration", 5), (3, c"eof-reached", 3), (4, c"video-params/aspect", 5)]
+        {
             unsafe {
                 (engine.api.observe)(handle, id, name.as_ptr(), format);
             }
@@ -344,30 +329,12 @@ fn run(
             let mut pixels = vec![0u8; stride * height];
             let mut timing: c_int = 0;
             let mut params = [
-                Param {
-                    kind: 17,
-                    data: size.as_mut_ptr().cast(),
-                },
-                Param {
-                    kind: 18,
-                    data: c"rgb0".as_ptr().cast_mut().cast(),
-                },
-                Param {
-                    kind: 19,
-                    data: (&mut stride as *mut usize).cast(),
-                },
-                Param {
-                    kind: 20,
-                    data: pixels.as_mut_ptr().cast(),
-                },
-                Param {
-                    kind: 12,
-                    data: (&mut timing as *mut c_int).cast(),
-                },
-                Param {
-                    kind: 0,
-                    data: std::ptr::null_mut(),
-                },
+                Param { kind: 17, data: size.as_mut_ptr().cast() },
+                Param { kind: 18, data: c"rgb0".as_ptr().cast_mut().cast() },
+                Param { kind: 19, data: (&mut stride as *mut usize).cast() },
+                Param { kind: 20, data: pixels.as_mut_ptr().cast() },
+                Param { kind: 12, data: (&mut timing as *mut c_int).cast() },
+                Param { kind: 0, data: std::ptr::null_mut() },
             ];
             if unsafe { (engine.api.render)(engine.renderer, params.as_mut_ptr()) } < 0 {
                 return Err("Could not render video frame".into());
@@ -386,7 +353,7 @@ fn run(
         }
         if changed {
             *output.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-            crate::ui::wake::request(&ctx);
+            crate::ui::wake::request(ctx);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

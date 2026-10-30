@@ -22,27 +22,18 @@ pub fn archive(path: &Path, cancel: &AtomicBool) -> Result<PreviewText, String> 
 }
 
 pub fn pdf(path: &Path, cancel: &AtomicBool) -> Result<PreviewText, String> {
-    run(
-        "pdftotext",
-        &["-f", "1", "-l", "10", "-layout", "-nopgbrk", INPUT, "-"],
-        path,
-        cancel,
-    )
+    run("pdftotext", &["-f", "1", "-l", "10", "-layout", "-nopgbrk", INPUT, "-"], path, cancel)
 }
 
 fn run(program: &str, args: &[&str], path: &Path, cancel: &AtomicBool) -> Result<PreviewText, String> {
-    let tool = crate::fs::launch::find_in_path(program).ok_or_else(|| format!("Install {program} to enable this preview"))?;
+    let tool =
+        crate::fs::launch::find_in_path(program).ok_or_else(|| format!("Install {program} to enable this preview"))?;
     let file = crate::fs::launch::open_regular_file(path).map_err(|e| format!("Could not read: {e}"))?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
     let mut command = Command::new(tool);
-    command
-        .args(args)
-        .stdin(file)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0);
+    command.args(args).stdin(file).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
     capture(command, cancel, TIMEOUT)
 }
 
@@ -89,10 +80,7 @@ fn capture(mut command: Command, cancel: &AtomicBool, timeout: Duration) -> Resu
         }
         let truncated = bytes.len() > LIMIT;
         bytes.truncate(LIMIT);
-        Ok(PreviewText {
-            text: String::from_utf8_lossy(&bytes).into_owned(),
-            truncated,
-        })
+        Ok(PreviewText { text: String::from_utf8_lossy(&bytes).into_owned(), truncated })
     })();
     // Also reap helpers on cancellation, timeout, excessive output, and read errors.
     unsafe {
@@ -112,18 +100,8 @@ mod tests {
     fn real_preview_helpers() {
         let dir = std::path::PathBuf::from(std::env::var("COCKPIT_PREVIEW_TEST").expect("fixture directory"));
         let cancel = AtomicBool::new(false);
-        assert!(
-            pdf(&dir.join("document.pdf"), &cancel)
-                .unwrap()
-                .text
-                .contains("PDF inspector preview")
-        );
-        assert!(
-            archive(&dir.join("archive.zip"), &cancel)
-                .unwrap()
-                .text
-                .contains("documents/notes.txt")
-        );
+        assert!(pdf(&dir.join("document.pdf"), &cancel).unwrap().text.contains("PDF inspector preview"));
+        assert!(archive(&dir.join("archive.zip"), &cancel).unwrap().text.contains("documents/notes.txt"));
     }
 
     #[test]
@@ -137,12 +115,7 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", "sleep 30"]).stdout(Stdio::piped()).process_group(0);
         let start = Instant::now();
-        assert!(
-            capture(command, &cancel, Duration::from_millis(100))
-                .err()
-                .unwrap()
-                .contains("timed out")
-        );
+        assert!(capture(command, &cancel, Duration::from_millis(100)).err().unwrap().contains("timed out"));
         assert!(start.elapsed() < Duration::from_secs(2));
     }
 }

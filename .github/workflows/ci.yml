@@ -32,11 +32,12 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
       - run: cargo build --locked
       - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - name: Check the experimental GPUI edition
         run: cargo check --features gpui-ui --bins --locked
 

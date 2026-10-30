@@ -44,8 +44,7 @@ impl Default for Preview {
                     request = next;
                 }
                 let (path, cancel) = request;
-                let data =
-                    crate::ui::inspector::inspect(&path, AssetCache::is_image(&path), &cancel);
+                let data = crate::ui::inspector::inspect(&path, AssetCache::is_image(&path), &cancel);
                 if !cancel.load(Ordering::Relaxed) && results.send((path, data)).is_err() {
                     break;
                 }
@@ -95,21 +94,21 @@ impl Preview {
         let pan = rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
         let next = (old * (delta * 0.004).exp()).clamp(0.01, 32.);
         let pointer = pointer - center;
-        self.image_pan = crate::ui::inspector::zoom_pan(pan,
-            egui::vec2(f32::from(pointer.x), f32::from(pointer.y)), old / scale, next / scale);
+        self.image_pan = crate::ui::inspector::zoom_pan(
+            pan,
+            egui::vec2(f32::from(pointer.x), f32::from(pointer.y)),
+            old / scale,
+            next / scale,
+        );
         self.zoom = next;
         self.fit = false;
     }
-    pub fn image_center(&self) -> Point<Pixels> { self.image_bounds.center() }
+    pub fn image_center(&self) -> Point<Pixels> {
+        self.image_bounds.center()
+    }
     pub fn content_bytes(&self) -> u64 {
-        self.data
-            .as_ref()
-            .map_or(0, |data| data.content.estimated_bytes())
-            + self
-                .lines
-                .iter()
-                .map(|line| line.capacity() as u64)
-                .sum::<u64>()
+        self.data.as_ref().map_or(0, |data| data.content.estimated_bytes())
+            + self.lines.iter().map(|line| line.capacity() as u64).sum::<u64>()
     }
     pub fn invalidate(&mut self) {
         self.reload = true;
@@ -124,10 +123,11 @@ impl Preview {
         }
     }
     pub fn actively_playing(&self) -> bool {
-        self.playing && self.player.as_ref().is_some_and(|player| {
-            let status = player.status();
-            !status.eof && status.error.is_none()
-        })
+        self.playing
+            && self.player.as_ref().is_some_and(|player| {
+                let status = player.status();
+                !status.eof && status.error.is_none()
+            })
     }
     pub fn audio_report(&self) -> serde_json::Value {
         match self.audio.result() {
@@ -160,10 +160,8 @@ impl Preview {
         } else {
             core.ws.tab().cursor.clone()
         };
-        let stamp = path
-            .as_ref()
-            .and_then(|p| core.ws.all_tabs().find_map(|t| t.entry(p)))
-            .map(|e| (e.modified, e.size));
+        let stamp =
+            path.as_ref().and_then(|p| core.ws.all_tabs().find_map(|t| t.entry(p))).map(|e| (e.modified, e.size));
         if path != self.path || stamp != self.stamp || self.reload {
             self.stamp = stamp;
             self.reload = false;
@@ -183,7 +181,7 @@ impl Preview {
             if let Some(path) = path {
                 let _ = self.tx.send((path, self.cancel.clone()));
             }
-            crate::ui::wake::request(&bridge);
+            crate::ui::wake::request(bridge);
         }
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
@@ -194,47 +192,29 @@ impl Preview {
                     Content::Text(doc) => doc
                         .text
                         .lines()
-                        .map(|s| {
-                            s.chars()
-                                .take(4000)
-                                .collect::<String>()
-                                .replace('\t', "    ")
-                        })
+                        .map(|s| s.chars().take(4000).collect::<String>().replace('\t', "    "))
                         .collect(),
                     Content::Preview { text, .. } => text.lines().map(str::to_owned).collect(),
                     Content::Hex { lines, .. } => lines.clone(),
                     _ => Vec::new(),
                 });
                 self.data = Some(data);
-                crate::ui::wake::request(&bridge);
+                crate::ui::wake::request(bridge);
             }
         }
-        if matches!(
-            self.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
-        ) {
-            if let (Some(path), Some(player)) = (&self.path, &self.player) {
-                self.audio.sync(
-                    path,
-                    core.cfg.inspector_audio_view,
-                    player.status().duration,
-                    bridge,
-                );
-            }
+        if matches!(self.data.as_ref().map(|d| &d.content), Some(Content::Media { video: false }))
+            && let (Some(path), Some(player)) = (&self.path, &self.player)
+        {
+            self.audio.sync(path, core.cfg.inspector_audio_view, player.status().duration, bridge);
         }
-
     }
 }
 impl Cockpit {
     pub(super) fn inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bottom = self.core.cfg.inspector_dock == crate::config::InspectorDock::Bottom;
         let mut pane = div()
-            .when(bottom, |s| {
-                s.w_full().h(px(self.core.cfg.inspector_size))
-            })
-            .when(!bottom, |s| {
-                s.w(px(self.core.cfg.inspector_size)).h_full()
-            })
+            .when(bottom, |s| s.w_full().h(px(self.core.cfg.inspector_size)))
+            .when(!bottom, |s| s.w(px(self.core.cfg.inspector_size)).h_full())
             .flex_shrink_0()
             .flex()
             .flex_col();
@@ -245,51 +225,50 @@ impl Cockpit {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Inspector".into());
-        pane = pane
-            .child(
-                div()
-                    .h(px(46.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .bg(color(self.core.theme.surface))
-                    .border_b_1()
-                    .border_color(color(self.core.theme.separator))
-                    .child(self.button("close-inspector", "×", CommandId::ToggleInspector, cx))
-                    .child(
-                        div()
-                            .id("pin")
-                            .px_2()
-                            .cursor_pointer()
-                            .font_family("Phosphor")
-                            .text_size(px(18.))
-                            .child(if self.preview.pinned {
-                                egui_phosphor::regular::PUSH_PIN_SLASH
-                            } else {
-                                egui_phosphor::regular::PUSH_PIN
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.pinned = !this.preview.pinned;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1().truncate().child(title))
-                    .child(self.button("inspector-dock", "⇥", CommandId::ToggleInspectorDock, cx))
-                    .child(
-                        div()
-                            .id("properties-toggle")
-                            .px_2()
-                            .font_family("Phosphor")
-                            .text_size(px(18.))
-                            .child(egui_phosphor::regular::INFO)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.show_properties = !this.preview.show_properties;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        pane = pane.child(
+            div()
+                .h(px(46.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .bg(color(self.core.theme.surface))
+                .border_b_1()
+                .border_color(color(self.core.theme.separator))
+                .child(self.button("close-inspector", "×", CommandId::ToggleInspector, cx))
+                .child(
+                    div()
+                        .id("pin")
+                        .px_2()
+                        .cursor_pointer()
+                        .font_family("Phosphor")
+                        .text_size(px(18.))
+                        .child(if self.preview.pinned {
+                            egui_phosphor::regular::PUSH_PIN_SLASH
+                        } else {
+                            egui_phosphor::regular::PUSH_PIN
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.pinned = !this.preview.pinned;
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1().truncate().child(title))
+                .child(self.button("inspector-dock", "⇥", CommandId::ToggleInspectorDock, cx))
+                .child(
+                    div()
+                        .id("properties-toggle")
+                        .px_2()
+                        .font_family("Phosphor")
+                        .text_size(px(18.))
+                        .child(egui_phosphor::regular::INFO)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.show_properties = !this.preview.show_properties;
+                            cx.notify();
+                        })),
+                ),
+        );
         let mut media_controls = None;
         let mut content = div()
             .id("preview")
@@ -301,31 +280,30 @@ impl Cockpit {
             .p_4();
         if let Some(data) = &self.preview.data {
             if let Some(error) = &data.error {
-                content = content.child(
-                    div()
-                        .text_color(color(self.core.theme.error))
-                        .child(error.clone()),
-                );
+                content = content.child(div().text_color(color(self.core.theme.error)).child(error.clone()));
             }
             let texture = match &data.content {
                 Content::Image => match self.core.assets.image(
                     self.preview.path.as_ref().unwrap(),
                     data.entry.as_ref().and_then(|e| e.modified),
-                    if self.preview.fit { 1600 } else { (self.preview.image_dims.max_elem() * self.preview.zoom).clamp(1600., 4096.) as u32 },
+                    if self.preview.fit {
+                        1600
+                    } else {
+                        (self.preview.image_dims.max_elem() * self.preview.zoom).clamp(1600., 4096.) as u32
+                    },
                 ) {
                     Asset::Ready { tex, .. } => Some(tex),
                     _ => None,
                 },
-                Content::Media { .. } => self
-                    .preview
-                    .player
-                    .as_ref()
-                    .and_then(|p| p.status().texture),
+                Content::Media { .. } => self.preview.player.as_ref().and_then(|p| p.status().texture),
                 _ => None,
             };
             if let Some(image) = texture.and_then(|t| self.images.get(&t.id()).cloned()) {
                 if matches!(data.content, Content::Image) {
-                    let dims = self.core.assets.image_dims(self.preview.path.as_ref().unwrap())
+                    let dims = self
+                        .core
+                        .assets
+                        .image_dims(self.preview.path.as_ref().unwrap())
                         .unwrap_or([image.size(0).width.0 as u32, image.size(0).height.0 as u32]);
                     self.preview.image_dims = egui::vec2(dims[0] as f32, dims[1] as f32);
                     content = image_canvas(&self.preview, image, window, cx);
@@ -334,66 +312,51 @@ impl Cockpit {
                 }
             }
             if matches!(data.content, Content::Image) {
-                pane =
-                    pane.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1()
-                            .bg(color(self.core.theme.surface))
-                            .child(
-                                div()
-                                    .id("image-fit")
-                                    .px_2()
-                                    .child("Fit")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.preview.fit = true;
-                                        this.preview.image_pan = egui::Vec2::ZERO;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().id("image-actual").px_2().child("1:1").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.preview.fit = false;
-                                    this.preview.zoom = 1.;
-                                    this.preview.image_pan = egui::Vec2::ZERO;
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .bg(color(self.core.theme.surface))
+                        .child(div().id("image-fit").px_2().child("Fit").on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.fit = true;
+                            this.preview.image_pan = egui::Vec2::ZERO;
+                            cx.notify();
+                        })))
+                        .child(div().id("image-actual").px_2().child("1:1").on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.fit = false;
+                            this.preview.zoom = 1.;
+                            this.preview.image_pan = egui::Vec2::ZERO;
+                            cx.notify();
+                        })))
+                        .child(div().id("image-out").px_2().child("−").on_click(cx.listener(|this, _, window, cx| {
+                            let (_, zoom) =
+                                image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
+                            this.preview.fit = false;
+                            this.preview.zoom = (zoom / 1.25).max(0.01);
+                            cx.notify();
+                        })))
+                        .child(
+                            div()
+                                .id("image-checker")
+                                .px_2()
+                                .font_family("Phosphor")
+                                .child(egui_phosphor::regular::CHECKERBOARD)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preview.checker = !this.preview.checker;
                                     cx.notify();
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .id("image-out")
-                                    .px_2()
-                                    .child("−")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let (_, zoom) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
-                                        this.preview.fit = false;
-                                        this.preview.zoom = (zoom / 1.25).max(0.01);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("image-checker")
-                                    .px_2()
-                                    .font_family("Phosphor")
-                                    .child(egui_phosphor::regular::CHECKERBOARD)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.preview.checker = !this.preview.checker;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().id("image-in").px_2().child("+").on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    let (_, zoom) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
-                                    this.preview.fit = false;
-                                    this.preview.zoom = (zoom * 1.25).min(32.);
-                                    cx.notify();
-                                },
-                            ))),
-                    );
+                                })),
+                        )
+                        .child(div().id("image-in").px_2().child("+").on_click(cx.listener(|this, _, window, cx| {
+                            let (_, zoom) =
+                                image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
+                            this.preview.fit = false;
+                            this.preview.zoom = (zoom * 1.25).min(32.);
+                            cx.notify();
+                        }))),
+                );
             }
             match &data.content {
                 Content::Text(_) | Content::Preview { .. } | Content::Hex { .. } => {
@@ -407,11 +370,7 @@ impl Cockpit {
                             doc.encoding,
                             doc.ending,
                             if doc.truncated { " · truncated" } else { "" },
-                            if doc.lossy {
-                                " · invalid characters replaced"
-                            } else {
-                                ""
-                            }
+                            if doc.lossy { " · invalid characters replaced" } else { "" }
                         ),
                         Content::Preview { title, .. } => title.to_string(),
                         Content::Hex { total, .. } => format!("Hex · {total} bytes"),
@@ -430,33 +389,19 @@ impl Cockpit {
                             .px_3()
                             .py_2()
                             .child(div().text_size(px(11.)).child(note))
-                            .child(div().id("copy-preview").px_2().child("Copy text").on_click(
-                                move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                                },
-                            )),
+                            .child(div().id("copy-preview").px_2().child("Copy text").on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                            })),
                     );
-                    if matches!(
-                        data.content,
-                        Content::Preview {
-                            thumbnail: true,
-                            ..
-                        }
-                    ) {
-                        if let Asset::Ready { tex, .. } = self.core.assets.thumbnail(
+                    if matches!(data.content, Content::Preview { thumbnail: true, .. })
+                        && let Asset::Ready { tex, .. } = self.core.assets.thumbnail(
                             self.preview.path.as_ref().unwrap(),
                             data.entry.as_ref().and_then(|e| e.modified),
                             600,
-                        ) {
-                            if let Some(image) = self.images.get(&tex.id()) {
-                                pane = pane.child(
-                                    img(image.clone())
-                                        .w_full()
-                                        .h(px(180.))
-                                        .object_fit(ObjectFit::Contain),
-                                );
-                            }
-                        }
+                        )
+                        && let Some(image) = self.images.get(&tex.id())
+                    {
+                        pane = pane.child(img(image.clone()).w_full().h(px(180.)).object_fit(ObjectFit::Contain));
                     }
                     let list = uniform_list("preview-lines", lines.len(), move |range, _, _| {
                         range
@@ -467,13 +412,7 @@ impl Cockpit {
                                     .gap_3()
                                     .font_family("monospace")
                                     .text_size(px(font_size))
-                                    .child(
-                                        div()
-                                            .w(px(48.))
-                                            .text_right()
-                                            .text_color(dim)
-                                            .child((index + 1).to_string()),
-                                    )
+                                    .child(div().w(px(48.)).text_right().text_color(dim).child((index + 1).to_string()))
                                     .child(lines[index].clone())
                             })
                             .collect::<Vec<_>>()
@@ -482,26 +421,14 @@ impl Cockpit {
                     .size_full();
                     content = div().id("preview-text").flex_1().min_h_0().child(list);
                 }
-                Content::Folder {
-                    children,
-                    n_dirs,
-                    n_files,
-                    truncated,
-                    error,
-                    ..
-                } => {
+                Content::Folder { children, n_dirs, n_files, truncated, error, .. } => {
                     let children = Arc::new(children.clone());
                     pane = pane.child(div().px_3().py_2().child(format!(
                         "{n_dirs} folders · {n_files} files{}",
                         if *truncated { " · truncated" } else { "" }
                     )));
                     if let Some(error) = error {
-                        pane = pane.child(
-                            div()
-                                .px_3()
-                                .text_color(color(self.core.theme.error))
-                                .child(error.clone()),
-                        );
+                        pane = pane.child(div().px_3().text_color(color(self.core.theme.error)).child(error.clone()));
                     }
                     let list = uniform_list(
                         "preview-folder",
@@ -510,40 +437,33 @@ impl Cockpit {
                             range
                                 .map(|index| {
                                     let path = children[index].path.clone();
-                                    div()
-                                        .id(index)
-                                        .h(px(30.))
-                                        .px_3()
-                                        .child(children[index].name.clone())
-                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                    div().id(index).h(px(30.)).px_3().child(children[index].name.clone()).on_click(
+                                        cx.listener(move |this, _, w, cx| {
                                             this.action(
-                                                Action::Open {
-                                                    path: path.clone(),
-                                                    dest: Destination::CurrentTab,
-                                                },
+                                                Action::Open { path: path.clone(), dest: Destination::CurrentTab },
                                                 w,
                                                 cx,
                                             )
-                                        }))
+                                        }),
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         }),
                     )
                     .size_full();
-                    content = div()
-                        .id("preview-folder-content")
-                        .flex_1()
-                        .min_h_0()
-                        .child(list);
+                    content = div().id("preview-folder-content").flex_1().min_h_0().child(list);
                 }
-                Content::Font(font) => { content = content.child(format!("{} · {} · Font specimens are available in the main egui edition.", font.family, font.style)); }
-                Content::Model(_) => { content = content.child("Interactive 3D preview is available in the main egui edition."); }
+                Content::Font(font) => {
+                    content = content.child(format!(
+                        "{} · {} · Font specimens are available in the main egui edition.",
+                        font.family, font.style
+                    ));
+                }
+                Content::Model(_) => {
+                    content = content.child("Interactive 3D preview is available in the main egui edition.");
+                }
                 Content::Unsupported { reason } => {
-                    content = content.child(
-                        reason
-                            .clone()
-                            .unwrap_or_else(|| "No preview available".into()),
-                    );
+                    content = content.child(reason.clone().unwrap_or_else(|| "No preview available".into()));
                 }
                 Content::Media { .. } => {
                     if let Some(player) = &self.preview.player {
@@ -551,13 +471,11 @@ impl Cockpit {
                         if status.duration > 0. {
                             let value = (status.position / status.duration * 1000.) as f32;
                             if (self.seek_slider.read(cx).value().start() - value).abs() > 1. {
-                                self.seek_slider
-                                    .update(cx, |s, cx| s.set_value(value, window, cx));
+                                self.seek_slider.update(cx, |s, cx| s.set_value(value, window, cx));
                             }
                         }
                         if let Some(error) = status.error {
-                            content = content
-                                .child(div().text_color(color(self.core.theme.error)).child(error));
+                            content = content.child(div().text_color(color(self.core.theme.error)).child(error));
                         }
                         media_controls = Some(
                             div()
@@ -579,55 +497,34 @@ impl Cockpit {
                                                 .py_2()
                                                 .rounded_md()
                                                 .bg(color(self.core.theme.hover))
-                                                .child(if self.preview.playing {
-                                                    "Pause"
-                                                } else {
-                                                    "Play"
-                                                })
+                                                .child(if self.preview.playing { "Pause" } else { "Play" })
                                                 .on_click(cx.listener(|this, _, w, cx| {
                                                     this.preview.set_playing(!this.preview.playing);
                                                     this.focus.focus(w);
                                                     cx.notify();
                                                 })),
                                         )
-                                        .child(format!(
-                                            "{} / {}",
-                                            time(status.position),
-                                            time(status.duration)
-                                        )),
+                                        .child(format!("{} / {}", time(status.position), time(status.duration))),
                                 )
                                 .child(
                                     div()
                                         .mt_2()
                                         .flex()
                                         .gap_3()
-                                        .child(
-                                            div()
-                                                .id("rewind")
-                                                .px_2()
-                                                .py_1()
-                                                .child("−10 s")
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    if let Some(p) = &this.preview.player {
-                                                        p.seek((p.status().position - 10.).max(0.));
-                                                    }
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("forward-media")
-                                                .px_2()
-                                                .py_1()
-                                                .child("+10 s")
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    if let Some(p) = &this.preview.player {
-                                                        p.seek(
-                                                            (p.status().position + 10.)
-                                                                .min(p.status().duration),
-                                                        );
-                                                    }
-                                                })),
-                                        ),
+                                        .child(div().id("rewind").px_2().py_1().child("−10 s").on_click(cx.listener(
+                                            |this, _, _, _| {
+                                                if let Some(p) = &this.preview.player {
+                                                    p.seek((p.status().position - 10.).max(0.));
+                                                }
+                                            },
+                                        )))
+                                        .child(div().id("forward-media").px_2().py_1().child("+10 s").on_click(
+                                            cx.listener(|this, _, _, _| {
+                                                if let Some(p) = &this.preview.player {
+                                                    p.seek((p.status().position + 10.).min(p.status().duration));
+                                                }
+                                            }),
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -636,9 +533,7 @@ impl Cockpit {
                                         .items_center()
                                         .gap_3()
                                         .child("Volume")
-                                        .child(
-                                            div().flex_1().child(Slider::new(&self.volume_slider)),
-                                        ),
+                                        .child(div().flex_1().child(Slider::new(&self.volume_slider))),
                                 )
                                 .child(
                                     Checkbox::new("keep-playing")
@@ -647,11 +542,7 @@ impl Cockpit {
                                         .label("Keep playing when switching files")
                                         .checked(self.core.cfg.inspector_keep_playing)
                                         .on_click(cx.listener(|this, _, w, cx| {
-                                            this.command(
-                                                CommandId::ToggleInspectorKeepPlaying,
-                                                w,
-                                                cx,
-                                            )
+                                            this.command(CommandId::ToggleInspectorKeepPlaying, w, cx)
                                         })),
                                 )
                                 .into_any_element(),
@@ -667,10 +558,7 @@ impl Cockpit {
                 "Select a file to preview"
             });
         }
-        if matches!(
-            self.preview.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
-        ) {
+        if matches!(self.preview.data.as_ref().map(|d| &d.content), Some(Content::Media { video: false })) {
             content = content.child(self.audio_visualization(cx));
         }
         let view = cx.entity().downgrade();
@@ -683,16 +571,7 @@ impl Cockpit {
         .absolute()
         .size_full();
         pane = pane
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(measure)
-                    .child(content),
-            )
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(measure).child(content))
             .children(media_controls);
         if let Some(path) = self.preview.path.clone() {
             pane = pane.child(
@@ -716,36 +595,19 @@ impl Cockpit {
                             .bg(color(self.core.theme.hover))
                             .child("↗  Open in default app")
                             .on_click(cx.listener(move |this, _, w, cx| {
-                                this.action(
-                                    Action::Open {
-                                        path: path.clone(),
-                                        dest: Destination::CurrentTab,
-                                    },
-                                    w,
-                                    cx,
-                                )
+                                this.action(Action::Open { path: path.clone(), dest: Destination::CurrentTab }, w, cx)
                             })),
                     )
                     .children(
-                        self.preview
-                            .data
-                            .as_ref()
-                            .filter(|_| self.preview.show_properties)
-                            .into_iter()
-                            .flat_map(|data| {
+                        self.preview.data.as_ref().filter(|_| self.preview.show_properties).into_iter().flat_map(
+                            |data| {
                                 let mut lines = vec![
-                                    format!(
-                                        "Path   {}",
-                                        self.preview.path.as_ref().unwrap().display()
-                                    ),
+                                    format!("Path   {}", self.preview.path.as_ref().unwrap().display()),
                                     format!("Type   {}", data.mime),
                                     format!("Owner   {} · {}", data.owner, data.group),
                                 ];
                                 if let Some(e) = &data.entry {
-                                    lines.push(format!(
-                                        "Size   {}",
-                                        crate::ui::goto::fmt_size(e.size.unwrap_or(0))
-                                    ));
+                                    lines.push(format!("Size   {}", crate::ui::goto::fmt_size(e.size.unwrap_or(0))));
                                     lines.push(format!(
                                         "Modified   {}",
                                         crate::ui::dialogs::fmt_time(e.modified, "%Y-%m-%d %H:%M")
@@ -760,10 +622,9 @@ impl Cockpit {
                                     ));
                                     lines.push(format!("Permissions   {:o}", e.mode & 0o7777));
                                 }
-                                lines
-                                    .into_iter()
-                                    .map(|line| div().text_size(px(12.)).child(line))
-                            }),
+                                lines.into_iter().map(|line| div().text_size(px(12.)).child(line))
+                            },
+                        ),
                     ),
             );
         }
@@ -803,40 +664,22 @@ impl Cockpit {
             match self.preview.audio.result() {
                 Some(Ok(texture)) => {
                     if let Some(image) = self.images.get(&texture.id()).cloned() {
-                        let status = self
-                            .preview
-                            .player
-                            .as_ref()
-                            .map(|p| p.status())
-                            .unwrap_or_default();
-                        let fraction =
-                            crate::ui::audio_visual::fraction(status.position, status.duration);
-                        let plot_height =
-                            (f32::from(self.preview.viewport.height) - 125.).clamp(64., 260.);
+                        let status = self.preview.player.as_ref().map(|p| p.status()).unwrap_or_default();
+                        let fraction = crate::ui::audio_visual::fraction(status.position, status.duration);
+                        let plot_height = (f32::from(self.preview.viewport.height) - 125.).clamp(64., 260.);
                         let view = cx.entity().downgrade();
                         let measure = canvas(
                             move |bounds, _, cx| {
-                                let _ =
-                                    view.update(cx, |this, _| this.preview.audio_bounds = bounds);
+                                let _ = view.update(cx, |this, _| this.preview.audio_bounds = bounds);
                             },
                             move |bounds, _, window, _| {
-                                let _ = window.paint_image(
-                                    bounds,
-                                    Corners::default(),
-                                    image.clone(),
-                                    0,
-                                    false,
-                                );
+                                let _ = window.paint_image(bounds, Corners::default(), image.clone(), 0, false);
                             },
                         )
                         .absolute()
                         .size_full();
                         if mode == AudioView::Spectrogram {
-                            body = body.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .child("Frequency: low → high (bottom to top)"),
-                            );
+                            body = body.child(div().text_size(px(12.)).child("Frequency: low → high (bottom to top)"));
                         }
                         body = body.child(
                             div()
@@ -865,8 +708,7 @@ impl Cockpit {
                                         let b = this.preview.audio_bounds;
                                         if b.size.width > px(0.) {
                                             this.preview.seek(f64::from(
-                                                ((event.position.x - b.origin.x) / b.size.width)
-                                                    .clamp(0., 1.),
+                                                ((event.position.x - b.origin.x) / b.size.width).clamp(0., 1.),
                                             ));
                                         }
                                         cx.stop_propagation();
@@ -890,15 +732,7 @@ impl Cockpit {
                 None => body = body.child("Analyzing audio…"),
             }
         }
-        div()
-            .size_full()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(choices)
-            .child(body)
-            .into_any_element()
+        div().size_full().p_3().flex().flex_col().gap_3().child(choices).child(body).into_any_element()
     }
 }
 
@@ -911,9 +745,20 @@ fn image_geometry(preview: &Preview, bounds: Bounds<Pixels>, scale: f32) -> (egu
     let pan = if preview.fit { egui::Vec2::ZERO } else { preview.image_pan };
     let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
     let pan = pan.clamp(-limit, limit);
-    (egui::Rect::from_center_size(egui::pos2(f32::from(bounds.center().x), f32::from(bounds.center().y)) + pan, display), zoom)
+    (
+        egui::Rect::from_center_size(
+            egui::pos2(f32::from(bounds.center().x), f32::from(bounds.center().y)) + pan,
+            display,
+        ),
+        zoom,
+    )
 }
-fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx: &mut Context<Cockpit>) -> Stateful<Div> {
+fn image_canvas(
+    preview: &Preview,
+    image: Arc<RenderImage>,
+    window: &Window,
+    cx: &mut Context<Cockpit>,
+) -> Stateful<Div> {
     let dims = preview.image_dims;
     let fit = preview.fit;
     let zoom = preview.zoom;
@@ -921,67 +766,104 @@ fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx:
     let checker = preview.checker;
     let scale = window.scale_factor();
     let view = cx.entity().downgrade();
-    let paint = canvas(move |bounds, _, cx| {
-        let _ = view.update(cx, |this, _| this.preview.image_bounds = bounds);
-    }, move |bounds, _, window, _| {
-        let view = egui::vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let zoom = if fit { crate::ui::inspector::fit_zoom(dims, view, scale) } else { zoom };
-        let display = dims * (zoom / scale);
-        let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
-        let pan = if fit { egui::Vec2::ZERO } else { pan.clamp(-limit, limit) };
-        let image_bounds = Bounds::new(bounds.center() + point(px(pan.x - display.x / 2.), px(pan.y - display.y / 2.)), size(px(display.x), px(display.y)));
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if checker {
-                let shown = image_bounds.intersect(&bounds);
-                for y in 0..(f32::from(shown.size.height) / 12.).ceil() as usize {
-                    for x in 0..(f32::from(shown.size.width) / 12.).ceil() as usize {
-                        let cell = Bounds::new(shown.origin + point(px(x as f32 * 12.), px(y as f32 * 12.)), size(px(12.), px(12.))).intersect(&shown);
-                        window.paint_quad(fill(cell, if (x+y)%2 == 0 { rgb(0x454545) } else { rgb(0x666666) }));
+    let paint = canvas(
+        move |bounds, _, cx| {
+            let _ = view.update(cx, |this, _| this.preview.image_bounds = bounds);
+        },
+        move |bounds, _, window, _| {
+            let view = egui::vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let zoom = if fit { crate::ui::inspector::fit_zoom(dims, view, scale) } else { zoom };
+            let display = dims * (zoom / scale);
+            let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
+            let pan = if fit { egui::Vec2::ZERO } else { pan.clamp(-limit, limit) };
+            let image_bounds = Bounds::new(
+                bounds.center() + point(px(pan.x - display.x / 2.), px(pan.y - display.y / 2.)),
+                size(px(display.x), px(display.y)),
+            );
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if checker {
+                    let shown = image_bounds.intersect(&bounds);
+                    for y in 0..(f32::from(shown.size.height) / 12.).ceil() as usize {
+                        for x in 0..(f32::from(shown.size.width) / 12.).ceil() as usize {
+                            let cell = Bounds::new(
+                                shown.origin + point(px(x as f32 * 12.), px(y as f32 * 12.)),
+                                size(px(12.), px(12.)),
+                            )
+                            .intersect(&shown);
+                            window.paint_quad(fill(cell, if (x + y) % 2 == 0 { rgb(0x454545) } else { rgb(0x666666) }));
+                        }
                     }
                 }
-            }
-            let _ = window.paint_image(image_bounds, Corners::default(), image.clone(), 0, false);
-            if display.x > view.x + 1. || display.y > view.y + 1. {
-                let factor = (100. / display.x).min(75. / display.y);
-                let mini = Bounds::new(bounds.bottom_right() - point(px(display.x * factor + 8.), px(display.y * factor + 8.)), size(px(display.x * factor), px(display.y * factor)));
-                window.paint_quad(fill(mini, rgb(0x222222)));
-                let _ = window.paint_image(mini, Corners::default(), image.clone(), 0, false);
-                let shown = image_bounds.intersect(&bounds);
-                let rect = Bounds::new(mini.origin + (shown.origin - image_bounds.origin) * factor, size(shown.size.width * factor, shown.size.height * factor));
-                window.paint_quad(outline(rect, rgb(0xffffff), BorderStyle::Solid));
-            }
-        });
-    }).size_full();
-    div().id("preview-image").relative().flex_1().min_h_0().overflow_hidden().child(paint)
+                let _ = window.paint_image(image_bounds, Corners::default(), image.clone(), 0, false);
+                if display.x > view.x + 1. || display.y > view.y + 1. {
+                    let factor = (100. / display.x).min(75. / display.y);
+                    let mini = Bounds::new(
+                        bounds.bottom_right() - point(px(display.x * factor + 8.), px(display.y * factor + 8.)),
+                        size(px(display.x * factor), px(display.y * factor)),
+                    );
+                    window.paint_quad(fill(mini, rgb(0x222222)));
+                    let _ = window.paint_image(mini, Corners::default(), image.clone(), 0, false);
+                    let shown = image_bounds.intersect(&bounds);
+                    let rect = Bounds::new(
+                        mini.origin + (shown.origin - image_bounds.origin) * factor,
+                        size(shown.size.width * factor, shown.size.height * factor),
+                    );
+                    window.paint_quad(outline(rect, rgb(0xffffff), BorderStyle::Solid));
+                }
+            });
+        },
+    )
+    .size_full();
+    div()
+        .id("preview-image")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(paint)
         .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
             let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
             this.preview.zoom_image(delta, event.position, window.scale_factor());
-            cx.stop_propagation(); cx.notify();
+            cx.stop_propagation();
+            cx.notify();
         }))
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
-            let bounds = this.preview.image_bounds;
-            let (display, _) = image_geometry(&this.preview, bounds, window.scale_factor());
-            let factor = (100. / display.width()).min(75. / display.height());
-            let mini = Bounds::new(bounds.bottom_right() - point(px(display.width() * factor + 8.), px(display.height() * factor + 8.)), size(px(display.width() * factor), px(display.height() * factor)));
-            if (display.width() > f32::from(bounds.size.width) + 1. || display.height() > f32::from(bounds.size.height) + 1.) && mini.contains(&event.position) {
-                let local = event.position - mini.origin;
-                this.preview.image_pan = display.size() * 0.5 - egui::vec2(f32::from(local.x), f32::from(local.y)) / factor;
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                let bounds = this.preview.image_bounds;
+                let (display, _) = image_geometry(&this.preview, bounds, window.scale_factor());
+                let factor = (100. / display.width()).min(75. / display.height());
+                let mini = Bounds::new(
+                    bounds.bottom_right()
+                        - point(px(display.width() * factor + 8.), px(display.height() * factor + 8.)),
+                    size(px(display.width() * factor), px(display.height() * factor)),
+                );
+                if (display.width() > f32::from(bounds.size.width) + 1.
+                    || display.height() > f32::from(bounds.size.height) + 1.)
+                    && mini.contains(&event.position)
+                {
+                    let local = event.position - mini.origin;
+                    this.preview.image_pan =
+                        display.size() * 0.5 - egui::vec2(f32::from(local.x), f32::from(local.y)) / factor;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.click_count == 2 {
+                    this.preview.fit = !this.preview.fit;
+                    this.preview.zoom = 1.;
+                    this.preview.image_pan = egui::Vec2::ZERO;
+                } else {
+                    let (rect, _) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
+                    let center = this.preview.image_bounds.center();
+                    this.preview.image_pan = rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
+                    this.preview.pan =
+                        Some((event.position, point(px(this.preview.image_pan.x), px(this.preview.image_pan.y))));
+                }
                 cx.stop_propagation();
                 cx.notify();
-                return;
-            }
-            if event.click_count == 2 {
-                this.preview.fit = !this.preview.fit;
-                this.preview.zoom = 1.;
-                this.preview.image_pan = egui::Vec2::ZERO;
-            } else {
-                let (rect, _) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
-                let center = this.preview.image_bounds.center();
-                this.preview.image_pan = rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
-                this.preview.pan = Some((event.position, point(px(this.preview.image_pan.x), px(this.preview.image_pan.y))));
-            }
-            cx.stop_propagation(); cx.notify();
-        }))
+            }),
+        )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
             if event.pressed_button == Some(MouseButton::Left) {
                 if let Some((start, offset)) = this.preview.pan {
@@ -989,7 +871,9 @@ fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx:
                     this.preview.image_pan = egui::vec2(f32::from(pan.x), f32::from(pan.y));
                     cx.notify();
                 }
-            } else { this.preview.pan = None; }
+            } else {
+                this.preview.pan = None;
+            }
         }))
         .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.preview.pan = None))
 }

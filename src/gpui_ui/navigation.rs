@@ -33,30 +33,58 @@ impl Cockpit {
         let last = ancestors.len().saturating_sub(1);
         for (index, ancestor) in ancestors.into_iter().enumerate() {
             let is_home = home.as_deref() == Some(ancestor);
-            let label = if is_home { "Home".into() } else {
+            let label = if is_home {
+                "Home".into()
+            } else {
                 ancestor.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
             };
             let path = ancestor.to_path_buf();
-            if index > 0 { crumbs = crumbs.child(div().flex_shrink_0().text_color(color(self.core.theme.text_dim)).child("/")); }
+            if index > 0 {
+                crumbs = crumbs.child(div().flex_shrink_0().text_color(color(self.core.theme.text_dim)).child("/"));
+            }
             crumbs = crumbs.child(
-                div().id(index).px_2().h(px(28.)).min_w_0().flex().items_center().gap_1()
+                div()
+                    .id(index)
+                    .px_2()
+                    .h(px(28.))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .when(index == last, |s| s.flex_1().font_weight(FontWeight::MEDIUM))
                     .when(index != last, |s| s.flex_shrink_0())
-                    .rounded(px(5.)).hover(|s| s.bg(rgba(0xffffff12)))
-                    .when(is_home, |s| s.child(div().font_family("Phosphor").flex_shrink_0().child(egui_phosphor::regular::HOUSE)))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgba(0xffffff12)))
+                    .when(is_home, |s| {
+                        s.child(div().font_family("Phosphor").flex_shrink_0().child(egui_phosphor::regular::HOUSE))
+                    })
                     .when(!is_home || width >= 480., |s| s.child(div().min_w_0().flex_1().truncate().child(label)))
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.core.ws.focused = id;
-                        this.action(Action::Navigate { tab: Some(tab_id), path: path.clone(), dest: Destination::CurrentTab }, w, cx);
+                        this.action(
+                            Action::Navigate { tab: Some(tab_id), path: path.clone(), dest: Destination::CurrentTab },
+                            w,
+                            cx,
+                        );
                     })),
             );
         }
-        crumbs.on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, w, cx| {
-            if event.click_count == 2 { this.command(CommandId::GoTo, w, cx); }
-        })).into_any_element()
+        crumbs
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, w, cx| {
+                    if event.click_count == 2 {
+                        this.command(CommandId::GoTo, w, cx);
+                    }
+                }),
+            )
+            .into_any_element()
     }
     pub(super) fn view_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_component::{button::{Button, ButtonVariants}, menu::DropdownMenu};
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::DropdownMenu,
+        };
         let view = cx.entity().downgrade();
         let glyph = match self.core.ws.tab().prefs.mode {
             ViewMode::Grid => egui_phosphor::regular::SQUARES_FOUR,
@@ -64,56 +92,135 @@ impl Cockpit {
             ViewMode::Tree => egui_phosphor::regular::TREE_STRUCTURE,
             _ => egui_phosphor::regular::LIST,
         };
-        Button::new("view-menu").ghost().font_family("Phosphor")
+        Button::new("view-menu")
+            .ghost()
+            .font_family("Phosphor")
             .label(format!("{} {}", glyph, egui_phosphor::regular::CARET_DOWN))
             .tooltip("View mode")
             .dropdown_menu(move |mut menu, _, _| {
-                for command in [CommandId::ViewDetails, CommandId::ViewList, CommandId::ViewGrid, CommandId::ViewTree, CommandId::ViewColumns] {
+                for command in [
+                    CommandId::ViewDetails,
+                    CommandId::ViewList,
+                    CommandId::ViewGrid,
+                    CommandId::ViewTree,
+                    CommandId::ViewColumns,
+                ] {
                     menu = menu.item(menus::command_item(view.clone(), command));
                 }
                 menu
-            }).into_any_element()
+            })
+            .into_any_element()
     }
     pub(super) fn panel_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_component::{button::{Button, ButtonVariants}, menu::DropdownMenu};
+        use gpui_component::{
+            button::{Button, ButtonVariants},
+            menu::DropdownMenu,
+        };
         let view = cx.entity().downgrade();
-        Button::new("panel-menu").ghost().font_family("Phosphor").label(egui_phosphor::regular::DOTS_THREE_VERTICAL)
+        Button::new("panel-menu")
+            .ghost()
+            .font_family("Phosphor")
+            .label(egui_phosphor::regular::DOTS_THREE_VERTICAL)
             .tooltip("Folder options")
             .dropdown_menu(move |mut menu, _, _| {
-                for command in [CommandId::ToggleInspector, CommandId::AddBookmark, CommandId::GoTo, CommandId::ToggleHidden, CommandId::SortByName, CommandId::SortBySize, CommandId::SortByModified] {
+                for command in [
+                    CommandId::ToggleInspector,
+                    CommandId::AddBookmark,
+                    CommandId::GoTo,
+                    CommandId::ToggleHidden,
+                    CommandId::SortByName,
+                    CommandId::SortBySize,
+                    CommandId::SortByModified,
+                ] {
                     menu = menu.item(menus::command_item(view.clone(), command));
                 }
                 menu
-            }).into_any_element()
+            })
+            .into_any_element()
     }
-    pub(super) fn panel_footer(&self, filter: &Entity<InputState>, compact: bool, selected: usize, bytes: u64, folders: usize, files: usize, cx: &mut Context<Self>) -> AnyElement {
-        use gpui_component::Sizable;
+    pub(super) fn panel_footer(
+        &self,
+        filter: &Entity<InputState>,
+        compact: bool,
+        selected: usize,
+        bytes: u64,
+        folders: usize,
+        files: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         use egui_phosphor::regular as ph;
+        use gpui_component::Sizable;
         let mut tools = div().flex().items_center().flex_shrink_0();
-        for (id, glyph, command) in [("expand-filter", ph::TREE_STRUCTURE, CommandId::ToggleExpand), ("type-filter", ph::FUNNEL, CommandId::TypeFilter), ("toggle-folders", ph::FOLDER_SIMPLE, CommandId::ToggleFolders), ("toggle-files", ph::FILE, CommandId::ToggleFiles)] {
-            tools = tools.child(div().id(id).w(px(26.)).h(px(28.)).flex().items_center().justify_center().rounded(px(4.))
-                .font_family("Phosphor").text_size(px(15.)).text_color(color(self.core.theme.text_dim))
-                .hover(|s| s.bg(color(self.core.theme.hover)))
-                .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(command.description()).build(w, cx))
-                .child(glyph).on_click(cx.listener(move |this, _, w, cx| this.command(command, w, cx))));
+        for (id, glyph, command) in [
+            ("expand-filter", ph::TREE_STRUCTURE, CommandId::ToggleExpand),
+            ("type-filter", ph::FUNNEL, CommandId::TypeFilter),
+            ("toggle-folders", ph::FOLDER_SIMPLE, CommandId::ToggleFolders),
+            ("toggle-files", ph::FILE, CommandId::ToggleFiles),
+        ] {
+            tools = tools.child(
+                div()
+                    .id(id)
+                    .w(px(26.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .font_family("Phosphor")
+                    .text_size(px(15.))
+                    .text_color(color(self.core.theme.text_dim))
+                    .hover(|s| s.bg(color(self.core.theme.hover)))
+                    .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(command.description()).build(w, cx))
+                    .child(glyph)
+                    .on_click(cx.listener(move |this, _, w, cx| this.command(command, w, cx))),
+            );
         }
-        let filter = div().min_w(px(120.)).flex_1().h(px(28.)).flex().items_center().rounded(px(6.)).bg(color(self.core.theme.bg))
-            .child(Input::new(filter).small().appearance(false).py_0().prefix(div().font_family("Phosphor").text_color(color(self.core.theme.text_dim)).child(ph::MAGNIFYING_GLASS)));
+        let filter = div()
+            .min_w(px(120.))
+            .flex_1()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(color(self.core.theme.bg))
+            .child(Input::new(filter).small().appearance(false).py_0().prefix(
+                div().font_family("Phosphor").text_color(color(self.core.theme.text_dim)).child(ph::MAGNIFYING_GLASS),
+            ));
         let mut status = div().flex().items_center().gap_2().text_size(px(12.)).flex_shrink_0().whitespace_nowrap();
         if selected > 0 {
-            status = status.child(format!("{selected} selected{}", if bytes > 0 { format!(" · {}", crate::query::format_size(bytes)) } else { String::new() }));
+            status = status.child(format!(
+                "{selected} selected{}",
+                if bytes > 0 { format!(" · {}", crate::query::format_size(bytes)) } else { String::new() }
+            ));
         }
         for (glyph, count) in [(ph::FOLDER_SIMPLE, folders), (ph::FILE, files)] {
-            status = status.child(div().flex().items_center().gap_1().text_color(color(self.core.theme.text_dim))
-                .child(div().font_family("Phosphor").child(glyph)).child(count.to_string()));
+            status = status.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_color(color(self.core.theme.text_dim))
+                    .child(div().font_family("Phosphor").child(glyph))
+                    .child(count.to_string()),
+            );
         }
         let row = div().flex().items_center().gap_1().h(px(36.)).child(filter).child(tools);
-        div().bg(color(self.core.theme.surface)).flex_shrink_0().px_2()
+        div()
+            .bg(color(self.core.theme.surface))
+            .flex_shrink_0()
+            .px_2()
             .when(self.window_rounded && !self.core.cfg.show_sidebar, |s| s.rounded_bl(px(12.)))
             .when(self.window_rounded && !self.core.cfg.show_inspector, |s| s.rounded_br(px(12.)))
-            .map(|s| if compact {
-                s.flex().flex_col().child(row).child(div().h(px(22.)).flex().justify_end().items_center().child(status))
-            } else { s.flex().items_center().gap_3().child(row.flex_1()).child(status) })
+            .map(|s| {
+                if compact {
+                    s.flex()
+                        .flex_col()
+                        .child(row)
+                        .child(div().h(px(22.)).flex().justify_end().items_center().child(status))
+                } else {
+                    s.flex().items_center().gap_3().child(row.flex_1()).child(status)
+                }
+            })
             .into_any_element()
     }
     pub(super) fn metadata_widths(&self, id: PanelId) -> [f32; 4] {

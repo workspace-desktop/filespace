@@ -197,7 +197,9 @@ impl Theme {
     /// Selection is the accent at ~30% over the background with the text unchanged, as in
     /// GTK 4 list views; the focus cursor and accent controls use the accent itself.
     pub fn system(dark: bool, accent: Color32) -> Theme {
-        let a = |c: Color32, alpha: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
+        let a = |c: Color32, alpha: f32| {
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8)
+        };
         let rgb = Color32::from_rgb;
         if dark {
             let bg = rgb(0x1d, 0x1d, 0x20); // view
@@ -383,8 +385,11 @@ pub fn themes_dir() -> PathBuf {
 /// Load every `*.json` in the themes dir; invalid files are reported on stderr and skipped.
 pub fn load_user_schemes() -> Vec<Theme> {
     let Ok(rd) = std::fs::read_dir(themes_dir()) else { return Vec::new() };
-    let mut files: Vec<PathBuf> =
-        rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))).collect();
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")))
+        .collect();
     files.sort();
     let mut out = Vec::new();
     for p in files {
@@ -513,8 +518,10 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, t.separator);
     v.window_corner_radius = big_r;
     v.menu_corner_radius = big_r;
-    v.window_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if t.dark { 110 } else { 40 }) };
-    v.popup_shadow = Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 30 }) };
+    v.window_shadow =
+        Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if t.dark { 110 } else { 40 }) };
+    v.popup_shadow =
+        Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 30 }) };
     v.window_highlight_topmost = false;
     v.extreme_bg_color = mix(t.bg, shade, if t.dark { 0.28 } else { 0.7 });
     v.text_edit_bg_color = Some(mix(t.bg, fg, if t.dark { 0.08 } else { 0.06 }));
@@ -606,8 +613,11 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
 
     let animate = cfg.animations;
     style.animation_time = if animate { 1.0 / 10.0 } else { 0.0 };
-    style.scroll_animation =
-        if animate { egui::style::ScrollAnimation::new(2400.0, egui::Rangef::new(0.08, 0.2)) } else { egui::style::ScrollAnimation::none() };
+    style.scroll_animation = if animate {
+        egui::style::ScrollAnimation::new(2400.0, egui::Rangef::new(0.08, 0.2))
+    } else {
+        egui::style::ScrollAnimation::none()
+    };
 
     if cfg.show_tooltips {
         style.interaction.tooltip_delay = 0.5;

@@ -46,25 +46,16 @@ fn read_thumbnail(mut input: impl Read, cancel: &AtomicBool) -> Result<image::Rg
     };
     let number = |b: &[u8]| -> u32 {
         let b: [u8; 4] = b.try_into().unwrap();
-        if little {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        }
+        if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
     };
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         let mut block = vec![0; block_size];
-        input
-            .read_exact(&mut block)
-            .map_err(|_| "No saved preview in this Blender file")?;
-        let len = if modern {
-            u64::from_le_bytes(block[16..24].try_into().unwrap())
-        } else {
-            number(&block[4..8]) as u64
-        };
+        input.read_exact(&mut block).map_err(|_| "No saved preview in this Blender file")?;
+        let len =
+            if modern { u64::from_le_bytes(block[16..24].try_into().unwrap()) } else { number(&block[4..8]) as u64 };
         match &block[..4] {
             b"TEST" => {
                 let mut shape = [0; 8];
@@ -74,30 +65,19 @@ fn read_thumbnail(mut input: impl Read, cancel: &AtomicBool) -> Result<image::Rg
                     return Err("Invalid Blender preview dimensions".into());
                 }
                 let count = w as u64 * h as u64 * 4;
-                if w == 0
-                    || h == 0
-                    || w > 4096
-                    || h > 4096
-                    || count > 16 * 1024 * 1024
-                    || count + 8 != len
-                {
+                if w == 0 || h == 0 || w > 4096 || h > 4096 || count > 16 * 1024 * 1024 || count + 8 != len {
                     return Err("Invalid Blender preview dimensions".into());
                 }
                 let mut pixels = vec![0; count as usize];
                 input.read_exact(&mut pixels).map_err(|e| e.to_string())?;
-                let mut image =
-                    image::RgbaImage::from_raw(w, h, pixels).ok_or("Invalid preview pixels")?;
+                let mut image = image::RgbaImage::from_raw(w, h, pixels).ok_or("Invalid preview pixels")?;
                 image::imageops::flip_vertical_in_place(&mut image);
                 return Ok(image);
             }
             b"REND" if len < 1024 * 1024 => {
-                std::io::copy(&mut input.by_ref().take(len), &mut std::io::sink())
-                    .map_err(|e| e.to_string())?;
+                std::io::copy(&mut input.by_ref().take(len), &mut std::io::sink()).map_err(|e| e.to_string())?;
             }
-            _ => return Err(
-                "No saved preview. Enable Save Preview Images in Blender and save the file again."
-                    .into(),
-            ),
+            _ => return Err("No saved preview. Enable Save Preview Images in Blender and save the file again.".into()),
         }
     }
 }
@@ -118,19 +98,13 @@ mod tests {
         bytes.extend([20, 40, 60, 255]);
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gzip.write_all(&bytes).unwrap();
-        for (i, data) in [
-            bytes.clone(),
-            gzip.finish().unwrap(),
-            zstd::stream::encode_all(bytes.as_slice(), 1).unwrap(),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, data) in [bytes.clone(), gzip.finish().unwrap(), zstd::stream::encode_all(bytes.as_slice(), 1).unwrap()]
+            .into_iter()
+            .enumerate()
         {
-            let path = std::env::temp_dir()
-                .join(format!("cockpit-blend-{}-{i}.blend", std::process::id()));
+            let path = std::env::temp_dir().join(format!("cockpit-blend-{}-{i}.blend", std::process::id()));
             std::fs::write(&path, data).unwrap();
-            let image =
-                thumbnail(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false)).unwrap();
+            let image = thumbnail(std::fs::File::open(&path).unwrap(), &AtomicBool::new(false)).unwrap();
             assert_eq!(image.get_pixel(0, 0).0, [20, 40, 60, 255]);
             std::fs::remove_file(path).unwrap();
         }

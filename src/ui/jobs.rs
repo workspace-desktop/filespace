@@ -99,7 +99,12 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(if t.corner_radius > 0 { 6 } else { 0 })
         .inner_margin(Margin::symmetric(10, 8))
-        .shadow(egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if t.dark { 70 } else { 25 }) })
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(if t.dark { 70 } else { 25 }),
+        })
         .show(ui, |ui| {
             ui.set_width(CARD_WIDTH - 20.0);
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -109,14 +114,15 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 state_icon(ui, &j.state, t);
                 let close_w = 20.0;
                 let title_w = (ui.available_width() - close_w - 6.0).max(20.0);
-                ui.add_sized(
-                    vec2(title_w, 18.0),
-                    egui::Label::new(RichText::new(&j.title).color(t.text)).truncate(),
-                )
-                .on_hover_text(&j.title);
+                ui.add_sized(vec2(title_w, 18.0), egui::Label::new(RichText::new(&j.title).color(t.text)).truncate())
+                    .on_hover_text(&j.title);
                 let (glyph, tip) = if finished { (ph::X, "Dismiss") } else { (ph::X, "Cancel") };
                 let b = ui
-                    .add(egui::Button::new(RichText::new(glyph).color(t.text_dim)).frame(false).min_size(vec2(close_w, 18.0)))
+                    .add(
+                        egui::Button::new(RichText::new(glyph).color(t.text_dim))
+                            .frame(false)
+                            .min_size(vec2(close_w, 18.0)),
+                    )
                     .on_hover_text(tip);
                 if b.clicked() {
                     actions.push(if finished { CardAction::Dismiss(j.id) } else { CardAction::Cancel(j.id) });
@@ -163,17 +169,28 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
-                    egui::CollapsingHeader::new(RichText::new(format!("{n} error{}", if n == 1 { "" } else { "s" })).small().color(t.error))
-                        .id_salt(("job-errors", j.id))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(140.0).id_salt(("job-err-scroll", j.id)).show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{n} error{}", if n == 1 { "" } else { "s" })).small().color(t.error),
+                    )
+                    .id_salt(("job-errors", j.id))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(140.0).id_salt(("job-err-scroll", j.id)).show(
+                            ui,
+                            |ui| {
                                 for (p, msg) in j.errors.iter().take(500) {
-                                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-                                    ui.add(egui::Label::new(RichText::new(format!("{name}: {msg}")).small().color(t.text)).wrap())
-                                        .on_hover_text(p.display().to_string());
+                                    let name = p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| p.display().to_string());
+                                    ui.add(
+                                        egui::Label::new(RichText::new(format!("{name}: {msg}")).small().color(t.text))
+                                            .wrap(),
+                                    )
+                                    .on_hover_text(p.display().to_string());
                                 }
-                            });
-                        });
+                            },
+                        );
+                    });
                 }
             }
         });
@@ -213,7 +230,10 @@ fn progress_bar(ui: &mut egui::Ui, frac: Option<f32>, t: &Theme) {
             let time = ui.input(|i| i.time) as f32;
             let w = rect.width() * 0.3;
             let x = rect.left() + ((time * 0.8).fract() * (rect.width() + w)) - w;
-            let seg = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + w).min(rect.right()), rect.bottom()));
+            let seg = Rect::from_min_max(
+                pos2(x.max(rect.left()), rect.top()),
+                pos2((x + w).min(rect.right()), rect.bottom()),
+            );
             if seg.width() > 0.0 {
                 ui.painter().rect_filled(seg, 2.0, t.accent);
             }
@@ -276,7 +296,11 @@ struct SideInfo {
 
 fn side_info(p: &Path) -> Option<SideInfo> {
     let m = std::fs::metadata(p).ok()?;
-    Some(SideInfo { size: if m.is_dir() { None } else { Some(m.len()) }, modified: m.modified().ok(), is_dir: m.is_dir() })
+    Some(SideInfo {
+        size: if m.is_dir() { None } else { Some(m.len()) },
+        modified: m.modified().ok(),
+        is_dir: m.is_dir(),
+    })
 }
 
 fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c: &Conflict) {
@@ -303,14 +327,16 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         ui.set_width(440.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(ph::WARNING).size(20.0).color(t.warning));
-            ui.label(RichText::new(if c.dest_is_dir { "Folder already exists" } else { "File already exists" }).heading().color(t.text));
+            ui.label(
+                RichText::new(if c.dest_is_dir { "Folder already exists" } else { "File already exists" })
+                    .heading()
+                    .color(t.text),
+            );
         });
         ui.add_space(4.0);
         let name = c.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let dir = c.dest.parent().map(|p| p.display().to_string()).unwrap_or_default();
-        ui.add(
-            egui::Label::new(RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim)).wrap(),
-        );
+        ui.add(egui::Label::new(RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim)).wrap());
         ui.add_space(8.0);
 
         egui::Grid::new(("conflict-grid", id)).striped(false).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
@@ -324,7 +350,10 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         ui.horizontal(|ui| {
             let both_dirs = c.source_is_dir && c.dest_is_dir;
             if both_dirs
-                && ui.button(format!("{}  Merge", ph::FOLDER_OPEN)).on_hover_text("Combine the folders' contents").clicked()
+                && ui
+                    .button(format!("{}  Merge", ph::FOLDER_OPEN))
+                    .on_hover_text("Combine the folders' contents")
+                    .clicked()
             {
                 choice = Some(ConflictChoice::Merge);
             }
@@ -338,7 +367,8 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 choice = Some(ConflictChoice::Skip);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("Cancel").color(t.error)).on_hover_text("Stop the whole operation").clicked() {
+                if ui.button(RichText::new("Cancel").color(t.error)).on_hover_text("Stop the whole operation").clicked()
+                {
                     choice = Some(ConflictChoice::Cancel);
                 }
             });
@@ -365,7 +395,8 @@ fn side_rows(ui: &mut egui::Ui, t: &Theme, label: &str, path: &Path, info: Optio
     let text = match info {
         None => "unavailable".to_string(),
         Some(i) => {
-            let size = if i.is_dir { "Folder".to_string() } else { i.size.map(crate::query::format_size).unwrap_or_default() };
+            let size =
+                if i.is_dir { "Folder".to_string() } else { i.size.map(crate::query::format_size).unwrap_or_default() };
             let date = i
                 .modified
                 .map(|m| chrono::DateTime::<chrono::Local>::from(m).format("%Y-%m-%d %H:%M").to_string())

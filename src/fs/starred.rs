@@ -14,10 +14,8 @@ pub fn is_virtual(path: &Path) -> bool {
 pub fn remap(starred: &mut Vec<PathBuf>, moves: &[(PathBuf, PathBuf)]) -> bool {
     let mut changed = false;
     for path in starred.iter_mut() {
-        if let Some((to, from)) = moves
-            .iter()
-            .filter(|(_, from)| path.starts_with(from))
-            .max_by_key(|(_, from)| from.components().count())
+        if let Some((to, from)) =
+            moves.iter().filter(|(_, from)| path.starts_with(from)).max_by_key(|(_, from)| from.components().count())
         {
             *path = to.join(path.strip_prefix(from).unwrap());
             changed = true;
@@ -34,10 +32,7 @@ mod tests {
     fn keeps_stars_when_files_or_parents_move() {
         let mut paths = vec![PathBuf::from("/a/file"), PathBuf::from("/other")];
         assert!(remap(&mut paths, &[("/b".into(), "/a".into())]));
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("/b/file"), PathBuf::from("/other")]
-        );
+        assert_eq!(paths, vec![PathBuf::from("/b/file"), PathBuf::from("/other")]);
         assert!(is_virtual(&location()));
         assert!(!is_virtual(Path::new("/home")));
     }

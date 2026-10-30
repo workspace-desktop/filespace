@@ -67,7 +67,9 @@ impl Playback {
         self.audio = Default::default();
         self.player = None;
         self.seek = None;
-        if !keep_playing { self.playing = false; }
+        if !keep_playing {
+            self.playing = false;
+        }
     }
 }
 
@@ -75,20 +77,36 @@ impl InspectorState {
     pub fn preview_kind(&self) -> Option<&'static str> {
         let data = self.rt.load.as_ref()?.slot.lock().ok()?;
         Some(match &data.as_ref()?.content {
-            Content::Font(_) => "font", Content::Image => "image", Content::Model(_) => "model", Content::Text(_) => "text",
-            Content::Media { .. } => "media", Content::Preview { .. } => "document",
-            Content::Hex { .. } => "hex", Content::Folder { .. } => "folder", Content::Unsupported { .. } => "unsupported",
+            Content::Font(_) => "font",
+            Content::Image => "image",
+            Content::Model(_) => "model",
+            Content::Text(_) => "text",
+            Content::Media { .. } => "media",
+            Content::Preview { .. } => "document",
+            Content::Hex { .. } => "hex",
+            Content::Folder { .. } => "folder",
+            Content::Unsupported { .. } => "unsupported",
         })
     }
     pub fn content_bytes(&self) -> u64 {
-        self.rt.load.as_ref().and_then(|load| load.slot.lock().ok()).and_then(|data| data.as_ref().map(|data| data.content.estimated_bytes())).unwrap_or(0)
+        self.rt
+            .load
+            .as_ref()
+            .and_then(|load| load.slot.lock().ok())
+            .and_then(|data| data.as_ref().map(|data| data.content.estimated_bytes()))
+            .unwrap_or(0)
     }
     pub fn automation_play(&mut self, playing: bool) {
         self.playback.playing = playing;
         self.playback.volume = Some(0.);
-        if let Some(player) = &self.playback.player { player.volume(0.); player.pause(!playing); }
+        if let Some(player) = &self.playback.player {
+            player.volume(0.);
+            player.pause(!playing);
+        }
     }
-    pub fn stop_playback(&mut self) { self.playback.switch_file(false); }
+    pub fn stop_playback(&mut self) {
+        self.playback.switch_file(false);
+    }
 
     /// The current preview request has produced a result.
     #[cfg(test)]
@@ -157,9 +175,13 @@ impl Content {
         match self {
             Self::Font(font) => (font.image.pixels.len() * 4) as u64,
             Self::Model(model) => model.estimated_bytes(),
-            Self::Text(doc) => (doc.text.capacity() + doc.lines.capacity() * std::mem::size_of::<Range<usize>>()) as u64,
+            Self::Text(doc) => {
+                (doc.text.capacity() + doc.lines.capacity() * std::mem::size_of::<Range<usize>>()) as u64
+            }
             Self::Preview { text, .. } => text.capacity() as u64,
-            Self::Hex { lines, .. } => lines.iter().map(|s| s.capacity() as u64 + std::mem::size_of::<String>() as u64).sum(),
+            Self::Hex { lines, .. } => {
+                lines.iter().map(|s| s.capacity() as u64 + std::mem::size_of::<String>() as u64).sum()
+            }
             Self::Folder { children, .. } => crate::ui::diagnostics::entries_bytes(children),
             _ => 0,
         }
@@ -284,7 +306,9 @@ pub(crate) fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspe
             } else if known_binary_ext(&e.ext()) || known_binary_mime(&out.mime) {
                 Content::Unsupported { reason: None }
             } else if size > TEXT_MAX_FILE && !out.mime.starts_with("text/") {
-                Content::Unsupported { reason: Some(format!("Too large to preview ({})", crate::query::format_size(size))) }
+                Content::Unsupported {
+                    reason: Some(format!("Too large to preview ({})", crate::query::format_size(size))),
+                }
             } else {
                 read_text_or_hex(path, size)
             }
@@ -305,13 +329,18 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
     }
     if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
         return Some(match crate::fs::font::load(path, cancel) {
-            Ok(font) => Content::Font(font), Err(reason) => Content::Unsupported { reason: Some(reason) },
+            Ok(font) => Content::Font(font),
+            Err(reason) => Content::Unsupported { reason: Some(reason) },
         });
     }
     let thumbnail = crate::fs::thumbnailer::registry().for_path(path).is_some();
-    let video = mime.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv");
-    let audio = mime.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac");
-    if video || audio { return Some(Content::Media { video }); }
+    let video =
+        mime.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv");
+    let audio =
+        mime.starts_with("audio/") || matches!(ext.as_str(), "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac");
+    if video || audio {
+        return Some(Content::Media { video });
+    }
     let (title, result, thumbnail) = if mime == "application/pdf" || ext == "pdf" {
         ("PDF · text from the first 10 pages", crate::fs::preview::pdf(path, cancel), thumbnail)
     } else if crate::fs::archive::is_archive(path) || matches!(ext.as_str(), "jar" | "apk" | "epub") {
@@ -325,9 +354,16 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         Ok(result) => {
             let mut text = result.text;
             if text.trim().is_empty() {
-                text = if mime == "application/pdf" || ext == "pdf" { "No extractable text (this PDF may contain scanned pages)" } else { "No entries" }.into();
+                text = if mime == "application/pdf" || ext == "pdf" {
+                    "No extractable text (this PDF may contain scanned pages)"
+                } else {
+                    "No entries"
+                }
+                .into();
             }
-            if result.truncated { text.push_str("\n… Preview truncated at 512 KB"); }
+            if result.truncated {
+                text.push_str("\n… Preview truncated at 512 KB");
+            }
             text
         }
         Err(error) => error,
@@ -339,7 +375,8 @@ fn read_text_or_hex(path: &Path, size: u64) -> Content {
     use std::io::Read;
     let mut buf = Vec::with_capacity((size as usize).min(TEXT_READ_LIMIT));
     // regular files only (never blocks on a FIFO / device swapped in after the stat)
-    let res = crate::fs::launch::open_regular_file(path).and_then(|f| f.take(TEXT_READ_LIMIT as u64).read_to_end(&mut buf));
+    let res =
+        crate::fs::launch::open_regular_file(path).and_then(|f| f.take(TEXT_READ_LIMIT as u64).read_to_end(&mut buf));
     if let Err(e) = res {
         return Content::Unsupported { reason: Some(format!("Could not read: {e}")) };
     }
@@ -356,13 +393,16 @@ fn read_text_or_hex(path: &Path, size: u64) -> Content {
 pub fn decode_text(mut buf: Vec<u8>, truncated: bool) -> TextDoc {
     if buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]) {
         let little = buf[0] == 0xFF;
-        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|b| {
-            if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) }
-        }).collect();
+        let units: Vec<u16> = buf[2..]
+            .chunks_exact(2)
+            .map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) })
+            .collect();
         let mut units = units;
         // A read boundary may cut a surrogate pair in half.
-        if truncated && units.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) { units.pop(); }
-        let lossy = String::from_utf16(&units).is_err() || (!truncated && buf.len() % 2 != 0);
+        if truncated && units.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) {
+            units.pop();
+        }
+        let lossy = String::from_utf16(&units).is_err() || (!truncated && !buf.len().is_multiple_of(2));
         let mut doc = decode_text(String::from_utf16_lossy(&units).into_bytes(), truncated);
         doc.lossy = lossy;
         doc.encoding = if little { "UTF-16 LE" } else { "UTF-16 BE" };
@@ -397,7 +437,14 @@ fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
     let rd = match std::fs::read_dir(path) {
         Ok(rd) => rd,
         Err(e) => {
-            return Content::Folder { children: vec![], truncated: false, error: Some(e.to_string()), n_dirs: 0, n_files: 0, bytes: 0 };
+            return Content::Folder {
+                children: vec![],
+                truncated: false,
+                error: Some(e.to_string()),
+                n_dirs: 0,
+                n_files: 0,
+                bytes: 0,
+            };
         }
     };
     let mut children = Vec::new();
@@ -424,16 +471,72 @@ fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
 fn known_binary_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "pdf" | "zip" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "7z" | "rar" | "tar" | "iso" | "img" | "dmg" | "deb" | "rpm"
-            | "apk" | "jar" | "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "mp4" | "mkv" | "webm" | "avi"
-            | "mov" | "wmv" | "m4v" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "epub"
-            | "psd" | "xcf" | "kra" | "blend" | "ttf" | "otf" | "woff" | "woff2" | "sqlite" | "db" | "exe" | "dll" | "msi"
-            | "appimage" | "flatpak" | "snap"
+        "pdf"
+            | "zip"
+            | "gz"
+            | "tgz"
+            | "xz"
+            | "bz2"
+            | "zst"
+            | "7z"
+            | "rar"
+            | "tar"
+            | "iso"
+            | "img"
+            | "dmg"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "jar"
+            | "mp3"
+            | "flac"
+            | "ogg"
+            | "opus"
+            | "wav"
+            | "m4a"
+            | "aac"
+            | "mp4"
+            | "mkv"
+            | "webm"
+            | "avi"
+            | "mov"
+            | "wmv"
+            | "m4v"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+            | "psd"
+            | "xcf"
+            | "kra"
+            | "blend"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "sqlite"
+            | "db"
+            | "exe"
+            | "dll"
+            | "msi"
+            | "appimage"
+            | "flatpak"
+            | "snap"
     )
 }
 
 fn known_binary_mime(m: &str) -> bool {
-    m.starts_with("video/") || m.starts_with("audio/") || m.starts_with("font/") || m == "application/pdf" || m.contains("zip")
+    m.starts_with("video/")
+        || m.starts_with("audio/")
+        || m.starts_with("font/")
+        || m == "application/pdf"
+        || m.contains("zip")
 }
 
 /// Heuristic: NUL bytes or many control characters in the first 8 KB mean binary.
@@ -553,7 +656,8 @@ pub fn permission_string(mode: u32, kind: EntryKind, is_symlink: bool) -> String
 static NAMES: Mutex<Option<HashMap<(bool, u32), String>>> = Mutex::new(None);
 
 fn cached_name(group: bool, id: u32, lookup: impl FnOnce() -> Option<String>) -> String {
-    if let Some(n) = NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&(group, id)) {
+    if let Some(n) = NAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&(group, id))
+    {
         return n.clone();
     }
     let n = lookup().unwrap_or_else(|| id.to_string());
@@ -670,7 +774,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties {
-        let frame = egui::Frame::new().fill(sh.theme.surface).inner_margin(egui::Margin::symmetric(8, 6))
+        let frame = egui::Frame::new()
+            .fill(sh.theme.surface)
+            .inner_margin(egui::Margin::symmetric(8, 6))
             // docked at the window's bottom-right corner (rounded with client-side decorations)
             .corner_radius(crate::ui::chrome::corners_at(ui.ctx(), false, false, false, true));
         let body = |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
@@ -704,15 +810,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         drop(guard);
         image_view(ui2, state, sh, &path, mtime, rect);
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("blend")) {
-            ui2.painter().text(rect.left_bottom() + vec2(10., -10.), egui::Align2::LEFT_BOTTOM, "Saved Blender preview", egui::FontId::proportional(12.), sh.theme.text_dim);
+            ui2.painter().text(
+                rect.left_bottom() + vec2(10., -10.),
+                egui::Align2::LEFT_BOTTOM,
+                "Saved Blender preview",
+                egui::FontId::proportional(12.),
+                sh.theme.text_dim,
+            );
         }
     } else {
         match insp {
             None => loading(ui2, sh.theme, rect),
-            Some(i) if i.entry.is_none() => message(ui2, sh.theme, rect, ph::WARNING_CIRCLE, i.error.as_deref().unwrap_or("Not available")),
+            Some(i) if i.entry.is_none() => {
+                message(ui2, sh.theme, rect, ph::WARNING_CIRCLE, i.error.as_deref().unwrap_or("Not available"))
+            }
             Some(i) => match &i.content {
                 Content::Media { video } => player_view(ui2, &mut state.playback, sh, &path, *video),
-                Content::Preview { title, text, thumbnail } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
+                Content::Preview { title, text, thumbnail } => {
+                    preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail)
+                }
                 Content::Text(doc) => text_view(ui2, sh, doc),
                 Content::Hex { lines, total } => hex_view(ui2, sh, &path, lines, *total),
                 Content::Folder { children, truncated, error, n_dirs, n_files, bytes } => {
@@ -720,14 +836,25 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 }
                 Content::Unsupported { reason } => unsupported(ui2, sh, &path, entry.as_ref(), reason.as_deref()),
                 Content::Font(font) => {
-                    let texture = state.rt.font_texture.get_or_insert_with(|| ui2.ctx().load_texture("inspector-font-specimen", font.image.clone(), egui::TextureOptions::LINEAR));
+                    let texture = state.rt.font_texture.get_or_insert_with(|| {
+                        ui2.ctx().load_texture(
+                            "inspector-font-specimen",
+                            font.image.clone(),
+                            egui::TextureOptions::LINEAR,
+                        )
+                    });
                     egui::Frame::NONE.inner_margin(12.).show(ui2, |ui| {
                         ui.heading(&font.family);
-                        ui.label(egui::RichText::new(format!("{} · {} glyphs", font.style, font.glyphs)).color(sh.theme.text_dim));
+                        ui.label(
+                            egui::RichText::new(format!("{} · {} glyphs", font.style, font.glyphs))
+                                .color(sh.theme.text_dim),
+                        );
                         ui.add_space(12.);
                         egui::ScrollArea::vertical().id_salt("font-specimen").show(ui, |ui| {
                             let width = ui.available_width().max(1.);
-                            ui.add(egui::Image::new((texture.id(), vec2(width, width * 820. / 1400.))).tint(sh.theme.text));
+                            ui.add(
+                                egui::Image::new((texture.id(), vec2(width, width * 820. / 1400.))).tint(sh.theme.text),
+                            );
                         });
                     });
                 }
@@ -754,7 +881,13 @@ fn tool_text_button(ui: &mut egui::Ui, t: &Theme, text: &str, selected: bool, ti
     } else if resp.hovered() {
         ui.painter().rect_filled(rect, t.corner_radius, t.hover);
     }
-    let color = if selected { t.accent } else if resp.hovered() { t.text } else { t.text_dim };
+    let color = if selected {
+        t.accent
+    } else if resp.hovered() {
+        t.text
+    } else {
+        t.text_dim
+    };
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_text(tip)
 }
@@ -767,7 +900,9 @@ fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path:
     ui.painter().rect_filled(rect, 0.0, chrome::header_bg(t));
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, t.separator));
     let mut bar = ui.new_child(
-        egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8.0, 6.0))).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        egui::UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(8.0, 6.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     bar.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut bar;
@@ -786,7 +921,9 @@ fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path:
     let collection = crate::fs::starred::is_virtual(path);
     let pinned = state.pinned.is_some();
     let pin_tip = if pinned { "Unpin (follow the cursor again)" } else { "Pin this item" };
-    if !collection && tool_button(ui, t, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, pinned, pin_tip).clicked() {
+    if !collection
+        && tool_button(ui, t, if pinned { ph::PUSH_PIN_SLASH } else { ph::PUSH_PIN }, pinned, pin_tip).clicked()
+    {
         state.pinned = if pinned { None } else { Some(path.to_path_buf()) };
     }
     separator(ui, t);
@@ -836,12 +973,17 @@ fn toolbar(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path:
         sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
     }
     // file name, right-aligned
-    let name = if collection { if crate::fs::starred::is_starred(path) { "Starred".into() } else { "Recent".into() } } else { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()) };
+    let name = if collection {
+        if crate::fs::starred::is_starred(path) { "Starred".into() } else { "Recent".into() }
+    } else {
+        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string())
+    };
     let avail = ui.available_width() - 6.0;
     if avail > 30.0 {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(name).color(t.text)).truncate()).on_hover_text(path.display().to_string());
+            ui.add(egui::Label::new(RichText::new(name).color(t.text)).truncate())
+                .on_hover_text(path.display().to_string());
         });
     }
 }
@@ -853,7 +995,10 @@ fn tip_with_key(sh: &Shared, label: &str, id: CommandId) -> String {
 
 fn separator(ui: &mut egui::Ui, t: &Theme) {
     let (r, _) = ui.allocate_exact_size(vec2(9.0, ui.spacing().interact_size.y), Sense::hover());
-    ui.painter().line_segment([pos2(r.center().x, r.top() + 3.0), pos2(r.center().x, r.bottom() - 3.0)], Stroke::new(1.0, t.separator));
+    ui.painter().line_segment(
+        [pos2(r.center().x, r.top() + 3.0), pos2(r.center().x, r.bottom() - 3.0)],
+        Stroke::new(1.0, t.separator),
+    );
 }
 
 fn loading(ui: &mut egui::Ui, t: &Theme, rect: Rect) {
@@ -864,7 +1009,8 @@ fn loading(ui: &mut egui::Ui, t: &Theme, rect: Rect) {
 fn message(ui: &mut egui::Ui, t: &Theme, rect: Rect, icon: &str, text: &str) {
     let c = rect.center();
     ui.painter().text(c - vec2(0.0, 14.0), egui::Align2::CENTER_CENTER, icon, FontId::proportional(28.0), t.text_dim);
-    let g = ui.painter().layout(text.to_string(), FontId::proportional(13.0), t.text_dim, (rect.width() - 24.0).max(40.0));
+    let g =
+        ui.painter().layout(text.to_string(), FontId::proportional(13.0), t.text_dim, (rect.width() - 24.0).max(40.0));
     ui.painter().galley(pos2(c.x - g.size().x / 2.0, c.y + 8.0), g, t.text_dim);
 }
 
@@ -929,10 +1075,11 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let gutter_bg = t.surface;
     let line_no = t.text_dim.gamma_multiply(0.75);
 
-    let out = egui::ScrollArea::both()
-        .id_salt("inspector-text")
-        .auto_shrink([false, false])
-        .show_rows(ui, row_h, doc.lines.len(), |ui, range| {
+    let out = egui::ScrollArea::both().id_salt("inspector-text").auto_shrink([false, false]).show_rows(
+        ui,
+        row_h,
+        doc.lines.len(),
+        |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let w = content_w.max(ui.available_width());
             ui.set_min_width(w);
@@ -942,13 +1089,26 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
                 let line = &doc.text[doc.lines[i].clone()];
                 let shown = expand_tabs(line);
                 let p = ui.painter();
-                p.text(pos2(rect.left() + gutter + 8.0, rect.top()), egui::Align2::LEFT_TOP, shown, font.clone(), t.text);
+                p.text(
+                    pos2(rect.left() + gutter + 8.0, rect.top()),
+                    egui::Align2::LEFT_TOP,
+                    shown,
+                    font.clone(),
+                    t.text,
+                );
                 // sticky gutter at the visible left edge
                 let gx = clip.left().max(rect.left());
                 p.rect_filled(Rect::from_min_size(pos2(gx, rect.top()), vec2(gutter, row_h)), 0.0, gutter_bg);
-                p.text(pos2(gx + gutter - 6.0, rect.top()), egui::Align2::RIGHT_TOP, (i + 1).to_string(), font.clone(), line_no);
+                p.text(
+                    pos2(gx + gutter - 6.0, rect.top()),
+                    egui::Align2::RIGHT_TOP,
+                    (i + 1).to_string(),
+                    font.clone(),
+                    line_no,
+                );
             }
-        });
+        },
+    );
     let area = out.inner_rect;
     let resp = ui.interact(area, Id::new("inspector-text-menu"), Sense::click());
     resp.context_menu(|ui| {
@@ -973,7 +1133,11 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
             .color(t.text_dim),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT)).on_hover_text("Open with the default application").clicked() {
+            if ui
+                .small_button(format!("{}  Open", ph::ARROW_SQUARE_OUT))
+                .on_hover_text("Open with the default application")
+                .clicked()
+            {
                 sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
             }
         });
@@ -981,15 +1145,32 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
     let font = FontId::monospace((sh.cfg.inspector_font_size - 1.0).clamp(6.0, 40.0));
     let (row_h, char_w) = mono_metrics(ui, &font);
     let w = 80.0 * char_w + 16.0;
-    egui::ScrollArea::both().id_salt("inspector-hex").auto_shrink([false, false]).show_rows(ui, row_h, lines.len(), |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for i in range {
-            let (rect, _) = ui.allocate_exact_size(vec2(w.max(ui.available_width()), row_h), Sense::hover());
-            let (off, rest) = lines[i].split_at(8);
-            ui.painter().text(pos2(rect.left() + 8.0, rect.top()), egui::Align2::LEFT_TOP, off, font.clone(), t.text_dim);
-            ui.painter().text(pos2(rect.left() + 8.0 + 8.0 * char_w, rect.top()), egui::Align2::LEFT_TOP, rest, font.clone(), t.text);
-        }
-    });
+    egui::ScrollArea::both().id_salt("inspector-hex").auto_shrink([false, false]).show_rows(
+        ui,
+        row_h,
+        lines.len(),
+        |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for i in range {
+                let (rect, _) = ui.allocate_exact_size(vec2(w.max(ui.available_width()), row_h), Sense::hover());
+                let (off, rest) = lines[i].split_at(8);
+                ui.painter().text(
+                    pos2(rect.left() + 8.0, rect.top()),
+                    egui::Align2::LEFT_TOP,
+                    off,
+                    font.clone(),
+                    t.text_dim,
+                );
+                ui.painter().text(
+                    pos2(rect.left() + 8.0 + 8.0 * char_w, rect.top()),
+                    egui::Align2::LEFT_TOP,
+                    rest,
+                    font.clone(),
+                    t.text,
+                );
+            }
+        },
+    );
 }
 
 // ---- folder
@@ -1046,12 +1227,21 @@ fn folder_view(
                 let icon_px = (fs + 2.0).round().max(16.0);
                 let icon_rect = egui::Rect::from_center_size(pos2(ix, rect.center().y), vec2(icon_px, icon_px));
                 crate::ui::icons::paint_entry_icon(ui.painter(), icon_rect, e, sh, icon_px);
-                let size_text = if e.is_dir() { String::new() } else { e.size.map(crate::query::format_size).unwrap_or_default() };
+                let size_text =
+                    if e.is_dir() { String::new() } else { e.size.map(crate::query::format_size).unwrap_or_default() };
                 let size_g = ui.painter().layout_no_wrap(size_text, FontId::proportional(fs * 0.9), t.text_dim);
                 let size_w = size_g.size().x;
-                ui.painter().galley(pos2(rect.right() - 10.0 - size_w, rect.center().y - size_g.size().y / 2.0), size_g, t.text_dim);
+                ui.painter().galley(
+                    pos2(rect.right() - 10.0 - size_w, rect.center().y - size_g.size().y / 2.0),
+                    size_g,
+                    t.text_dim,
+                );
                 let tx = rect.left() + 10.0 + fs * 1.1 + 8.0;
-                let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), FontId::proportional(fs), if e.hidden { t.text_dim } else { t.text });
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    e.name.clone(),
+                    FontId::proportional(fs),
+                    if e.hidden { t.text_dim } else { t.text },
+                );
                 job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - 20.0 - size_w - tx).max(20.0));
                 let g = ui.painter().layout_job(job);
                 ui.painter().galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, t.text);
@@ -1074,16 +1264,23 @@ fn folder_view(
 
 fn timestamp(seconds: f64) -> String {
     let n = seconds.max(0.0) as u64;
-    if n >= 3600 { format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60) }
-    else { format!("{}:{:02}", n / 60, n % 60) }
+    if n >= 3600 {
+        format!("{}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
+    } else {
+        format!("{}:{:02}", n / 60, n % 60)
+    }
 }
 
 fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path: &Path, video: bool) {
     let volume = *playback.volume.get_or_insert(70.0);
-    let player = playback.player.get_or_insert_with(|| crate::ui::media::Player::with_decoder_threads(ui.ctx(), path.to_path_buf(), playback.playing, volume, 4));
+    let player = playback.player.get_or_insert_with(|| {
+        crate::ui::media::Player::with_decoder_threads(ui.ctx(), path.to_path_buf(), playback.playing, volume, 4)
+    });
     let status = player.status();
     let t = sh.theme;
-    if !video { playback.audio.sync(path, sh.cfg.inspector_audio_view, status.duration, ui.ctx()); }
+    if !video {
+        playback.audio.sync(path, sh.cfg.inspector_audio_view, status.duration, ui.ctx());
+    }
     egui::Panel::bottom("inspector-player-controls")
         .frame(egui::Frame::new().fill(t.surface).inner_margin(8.0))
         .show(ui, |ui| {
@@ -1139,49 +1336,108 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
         if let Some(tex) = &status.texture {
             let size = tex.size_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y).max(0.0);
-            ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), size * scale),
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
-        } else { loading(ui, t, rect); }
+            ui.painter().image(
+                tex.id(),
+                Rect::from_center_size(rect.center(), size * scale),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            loading(ui, t, rect);
+        }
     } else if status.loaded {
         use crate::ui::audio_visual::AudioView;
         ui.horizontal_wrapped(|ui| {
-            for (mode, command) in [(AudioView::None, CommandId::AudioViewNone), (AudioView::Waveform, CommandId::AudioViewWaveform), (AudioView::Spectrogram, CommandId::AudioViewSpectrogram)] {
+            for (mode, command) in [
+                (AudioView::None, CommandId::AudioViewNone),
+                (AudioView::Waveform, CommandId::AudioViewWaveform),
+                (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
+            ] {
                 let response = ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
-                if response.clicked() { response.surrender_focus(); sh.run(command); }
+                if response.clicked() {
+                    response.surrender_focus();
+                    sh.run(command);
+                }
             }
         });
-        let area = ui.available_rect_before_wrap().shrink2(vec2(16.,28.));
+        let area = ui.available_rect_before_wrap().shrink2(vec2(16., 28.));
         if sh.cfg.inspector_audio_view == AudioView::None {
             message(ui, t, area, ph::MUSIC_NOTES, "Audio");
         } else {
             match playback.audio.result() {
                 Some(Ok(texture)) => {
-                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().min(320.).max(1.)));
-                    ui.painter().rect_filled(plot, 0., Color32::from_rgb(20,20,24));
-                    ui.painter().image(texture.id(), plot, Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
-                    let x = plot.left() + plot.width() * crate::ui::audio_visual::fraction(status.position, status.duration);
-                    ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(4.,Color32::BLACK));
-                    ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(2.,Color32::WHITE));
+                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().clamp(1., 320.)));
+                    ui.painter().rect_filled(plot, 0., Color32::from_rgb(20, 20, 24));
+                    ui.painter().image(
+                        texture.id(),
+                        plot,
+                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                    let x = plot.left()
+                        + plot.width() * crate::ui::audio_visual::fraction(status.position, status.duration);
+                    ui.painter().line_segment(
+                        [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                        egui::Stroke::new(4., Color32::BLACK),
+                    );
+                    ui.painter().line_segment(
+                        [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                        egui::Stroke::new(2., Color32::WHITE),
+                    );
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag()).on_hover_text("Click or drag to seek");
-                    if hit.clicked() || hit.dragged() {
-                        if let Some(pos) = hit.interact_pointer_pos() { player.seek(((pos.x-plot.left()) / plot.width()).clamp(0.,1.) as f64 * status.duration); }
+                    if (hit.clicked() || hit.dragged())
+                        && let Some(pos) = hit.interact_pointer_pos()
+                    {
+                        player.seek(((pos.x - plot.left()) / plot.width()).clamp(0., 1.) as f64 * status.duration);
                     }
-                    ui.painter().text(plot.left_bottom()+vec2(0.,8.), egui::Align2::LEFT_TOP, "0:00", FontId::proportional(12.),t.text_dim);
-                    ui.painter().text(plot.right_bottom()+vec2(0.,8.), egui::Align2::RIGHT_TOP, timestamp(status.duration), FontId::proportional(12.),t.text_dim);
+                    ui.painter().text(
+                        plot.left_bottom() + vec2(0., 8.),
+                        egui::Align2::LEFT_TOP,
+                        "0:00",
+                        FontId::proportional(12.),
+                        t.text_dim,
+                    );
+                    ui.painter().text(
+                        plot.right_bottom() + vec2(0., 8.),
+                        egui::Align2::RIGHT_TOP,
+                        timestamp(status.duration),
+                        FontId::proportional(12.),
+                        t.text_dim,
+                    );
                     if sh.cfg.inspector_audio_view == AudioView::Spectrogram {
-                        ui.painter().text(plot.left_top()-vec2(0.,8.), egui::Align2::LEFT_BOTTOM,"Frequency: low → high (bottom to top)",FontId::proportional(12.),t.text_dim);
+                        ui.painter().text(
+                            plot.left_top() - vec2(0., 8.),
+                            egui::Align2::LEFT_BOTTOM,
+                            "Frequency: low → high (bottom to top)",
+                            FontId::proportional(12.),
+                            t.text_dim,
+                        );
                     }
                 }
-                Some(Err(error)) => { message(ui,t,area,ph::WARNING_CIRCLE,&error); }
-                None => { message(ui,t,area,ph::WAVEFORM,"Analyzing audio…"); }
+                Some(Err(error)) => {
+                    message(ui, t, area, ph::WARNING_CIRCLE, &error);
+                }
+                None => {
+                    message(ui, t, area, ph::WAVEFORM, "Analyzing audio…");
+                }
             }
         }
-    } else { loading(ui, t, rect); }
+    } else {
+        loading(ui, t, rect);
+    }
 }
 
 // ---- media, documents and archives
 
-fn preview_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&Entry>, title: &str, text: &str, thumbnail: bool) {
+fn preview_view(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    path: &Path,
+    entry: Option<&Entry>,
+    title: &str,
+    text: &str,
+    thumbnail: bool,
+) {
     note(ui, sh.theme, &[title.into()]);
     if thumbnail {
         let available = ui.available_rect_before_wrap();
@@ -1196,13 +1452,20 @@ fn preview_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&
                 ui.painter().image(tex.id(), dest, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
             }
             Asset::Loading => loading(ui, sh.theme, rect),
-            Asset::Failed(_) | Asset::None => message(ui, sh.theme, rect, ph::FILE, "Visual preview unavailable · open externally to view"),
+            Asset::Failed(_) | Asset::None => {
+                message(ui, sh.theme, rect, ph::FILE, "Visual preview unavailable · open externally to view")
+            }
         }
     }
     if !text.is_empty() {
         egui::ScrollArea::both().id_salt(("inspector-preview", path)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(12.0).show(ui, |ui| {
-                ui.add(egui::Label::new(RichText::new(text).monospace().size(sh.cfg.inspector_font_size).color(sh.theme.text)).selectable(true));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text).monospace().size(sh.cfg.inspector_font_size).color(sh.theme.text),
+                    )
+                    .selectable(true),
+                );
             });
         });
     }
@@ -1229,7 +1492,8 @@ fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&E
         if text.is_empty() {
             continue;
         }
-        let g = ui.painter().layout(text, FontId::proportional(sh.cfg.ui_font_size), col, (rect.width() - 24.0).max(40.0));
+        let g =
+            ui.painter().layout(text, FontId::proportional(sh.cfg.ui_font_size), col, (rect.width() - 24.0).max(40.0));
         ui.painter().galley(pos2(c.x - g.size().x / 2.0, y), g.clone(), col);
         y += g.size().y + 4.0;
     }
@@ -1239,7 +1503,8 @@ fn unsupported(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&E
         let font = FontId::proportional(sh.cfg.ui_font_size);
         let width = (ui.painter().layout_no_wrap(label.clone(), font, t.text).size().x + 24.0).min(rect.width() - 24.0);
         let b = Rect::from_center_size(pos2(c.x, y + 24.0), vec2(width, chrome::BUTTON));
-        let resp = ui.put(b, egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate))
+        let resp = ui
+            .put(b, egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate))
             .on_hover_text("Open in the default application for this file type");
         if resp.clicked() {
             sh.act(Action::Open { path: path.to_path_buf(), dest: Destination::CurrentTab });
@@ -1282,7 +1547,8 @@ pub fn clamp_pan(pan: Vec2, disp: Vec2, view: Vec2) -> Vec2 {
 
 fn checker_texture(state: &mut InspectorState, ctx: &egui::Context) -> egui::TextureId {
     state
-        .rt.checker
+        .rt
+        .checker
         .get_or_insert_with(|| {
             let (a, b) = (Color32::from_gray(255), Color32::from_gray(214));
             let img = egui::ColorImage::new([2, 2], vec![a, b, b, a]);
@@ -1291,7 +1557,14 @@ fn checker_texture(state: &mut InspectorState, ctx: &egui::Context) -> egui::Tex
         .id()
 }
 
-fn image_view(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, path: &Path, mtime: Option<SystemTime>, rect: Rect) {
+fn image_view(
+    ui: &mut egui::Ui,
+    state: &mut InspectorState,
+    sh: &mut Shared,
+    path: &Path,
+    mtime: Option<SystemTime>,
+    rect: Rect,
+) {
     let t = sh.theme;
     let ppp = ui.ctx().pixels_per_point();
     let view = rect.shrink(1.0);
@@ -1446,7 +1719,9 @@ fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&En
         rows.push(("Branch / revision", repo.branch.clone()));
         rows.push(("Working state", repo.state.clone()));
         rows.push(("Status details", repo.details.clone()));
-        if !repo.selection.is_empty() { rows.push(("Selection status", repo.selection.clone())); }
+        if !repo.selection.is_empty() {
+            rows.push(("Selection status", repo.selection.clone()));
+        }
     }
 
     if let Some(e) = entry {
@@ -1459,7 +1734,8 @@ fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&En
             sh.dirs.request_stats(&e.path);
             let v = match sh.dirs.stats(&e.path) {
                 Some(s) => {
-                    let mut v = format!("{} · {} files, {} folders", crate::query::format_size(s.bytes), s.files, s.dirs);
+                    let mut v =
+                        format!("{} · {} files, {} folders", crate::query::format_size(s.bytes), s.files, s.dirs);
                     if !s.done {
                         v.push_str(" (counting…)");
                     }
@@ -1481,7 +1757,10 @@ fn properties(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, entry: Option<&En
         rows.push(("Modified", format_time(e.modified, &fmt)));
         rows.push(("Created", format_time(e.created, &fmt)));
         rows.push(("Accessed", format_time(e.accessed, &fmt)));
-        rows.push(("Permissions", format!("{}  {:04o}", permission_string(e.mode, e.kind, e.is_symlink), e.mode & 0o7777)));
+        rows.push((
+            "Permissions",
+            format!("{}  {:04o}", permission_string(e.mode, e.kind, e.is_symlink), e.mode & 0o7777),
+        ));
         match insp {
             Some(i) if i.entry.is_some() => {
                 rows.push(("Owner", format!("{} ({})", i.owner, e.uid)));

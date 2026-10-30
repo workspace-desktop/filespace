@@ -188,7 +188,13 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
 // ---------------------------------------------------------------------- sections & rows
 
 /// Collapsible section with a small-caps header. Returns whether it is open.
-fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: impl FnOnce(&mut egui::Ui, &mut Shared)) -> bool {
+fn section(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    key: &str,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui, &mut Shared),
+) -> bool {
     let id = Id::new(("qa-section", key));
     let collapsed = ui.ctx().data_mut(|d| *d.get_persisted_mut_or_default::<bool>(id));
     let t = sh.theme;
@@ -248,7 +254,13 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
     let resp = ui.interact(rect, id, Sense::click());
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), spec.active, drag_over);
-    let fg = if spec.active { t.selection_text } else if spec.dim { t.text_dim } else { t.text };
+    let fg = if spec.active {
+        t.selection_text
+    } else if spec.dim {
+        t.text_dim
+    } else {
+        t.text
+    };
     let icon_color = if spec.active && !spec.warn { t.selection_text } else { spec.icon_color };
     let fs = ui_fs(ui);
     let icon_x = rect.left() + 16.0;
@@ -259,7 +271,13 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
             crate::ui::icons::paint_sys_icon(ui.painter(), &ic, icon_center, sidebar_icon_px(fs), fg);
         }
         None => {
-            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, spec.icon, FontId::proportional(fs + 2.0), icon_color);
+            ui.painter().text(
+                icon_center,
+                egui::Align2::CENTER_CENTER,
+                spec.icon,
+                FontId::proportional(fs + 2.0),
+                icon_color,
+            );
         }
     }
     if spec.link {
@@ -289,7 +307,13 @@ fn link_overlay(p: &egui::Painter, icon_center: egui::Pos2, fs: f32, t: &Theme, 
     let c = icon_center + vec2(-fs * 0.42, fs * 0.38);
     let bg = if active { t.selection } else { t.surface };
     p.circle_filled(c, fs * 0.36, bg);
-    p.text(c, egui::Align2::CENTER_CENTER, ph::ARROW_BEND_UP_RIGHT, FontId::proportional(fs * 0.62), if active { t.selection_text } else { t.text });
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        ph::ARROW_BEND_UP_RIGHT,
+        FontId::proportional(fs * 0.62),
+        if active { t.selection_text } else { t.text },
+    );
 }
 
 /// Single-line galley truncated with "…" to `width`.
@@ -359,7 +383,12 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
                 }
             }
             PathRowKind::Place => {
-                let label = sh.places.iter().find(|(_, p)| p == path).map(|(label, _)| label.clone()).unwrap_or_else(|| "Trash".into());
+                let label = sh
+                    .places
+                    .iter()
+                    .find(|(_, p)| p == path)
+                    .map(|(label, _)| label.clone())
+                    .unwrap_or_else(|| "Trash".into());
                 remove_place_menu(ui, sh, path, &label);
             }
             PathRowKind::Recent => {
@@ -455,7 +484,13 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let dim = if active { t.selection_text.gamma_multiply(0.8) } else { t.text_dim };
     let icon_x = rect.left() + 16.0;
     let first_y = rect.top() + line_h / 2.0 + 1.0;
-    let icon = if m.removable { ph::USB } else if m.mount_point == Path::new("/") { ph::HARD_DRIVES } else { ph::HARD_DRIVE };
+    let icon = if m.removable {
+        ph::USB
+    } else if m.mount_point == Path::new("/") {
+        ph::HARD_DRIVES
+    } else {
+        ph::HARD_DRIVE
+    };
     let sys: &[&str] = if m.removable {
         &["drive-removable-media-symbolic"]
     } else if crate::ui::sysicons::is_network_fs(&m.fs_type) {
@@ -485,7 +520,13 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
             ui.painter().rect_filled(b, t.corner_radius, t.hover);
         }
         let glyph = if ejecting { ph::CIRCLE_NOTCH } else { ph::EJECT };
-        ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(fs), if br.hovered() { t.text } else { dim });
+        ui.painter().text(
+            b.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(fs),
+            if br.hovered() { t.text } else { dim },
+        );
         let br = br.on_hover_text("Eject");
         if br.clicked() && !ejecting {
             start_eject(ui.ctx().clone(), m.clone());
@@ -498,10 +539,19 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
 
     // usage bar
     let frac = m.used_fraction().clamp(0.0, 1.0);
-    let bar = Rect::from_min_max(pos2(text_x, rect.top() + line_h + 1.0), pos2(rect.right() - 12.0, rect.top() + line_h + 4.0));
+    let bar = Rect::from_min_max(
+        pos2(text_x, rect.top() + line_h + 1.0),
+        pos2(rect.right() - 12.0, rect.top() + line_h + 4.0),
+    );
     let track = if t.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(22) };
     ui.painter().rect_filled(bar, 2.0, track);
-    let fill_color = if frac > 0.9 { t.warning } else if active { t.selection_text } else { t.usage };
+    let fill_color = if frac > 0.9 {
+        t.warning
+    } else if active {
+        t.selection_text
+    } else {
+        t.usage
+    };
     let mut filled = bar;
     filled.set_right(bar.left() + bar.width() * frac);
     ui.painter().rect_filled(filled, 2.0, fill_color);
@@ -526,7 +576,12 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         sh.act(Action::Navigate { tab: None, path: m.mount_point.clone(), dest });
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
-        drop_files_into(sh, &drag, &m.mount_point, crate::ui::views::DropOp::from_modifiers(&ui.input(|i| i.modifiers)));
+        drop_files_into(
+            sh,
+            &drag,
+            &m.mount_point,
+            crate::ui::views::DropOp::from_modifiers(&ui.input(|i| i.modifiers)),
+        );
     }
     let mp = m.mount_point.clone();
     let removable = m.removable;
@@ -608,7 +663,9 @@ fn sidebar_row_h(t: &Theme) -> f32 {
 
 /// Nautilus-style symbolic icon names for a place row.
 pub(crate) fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
-    if label == "Applications" { return &["applications-other-symbolic", "folder-symbolic"]; }
+    if label == "Applications" {
+        return &["applications-other-symbolic", "folder-symbolic"];
+    }
     match place_icon(label, path) {
         g if g == ph::HOUSE => &["user-home-symbolic"],
         g if g == ph::DESKTOP => &["user-desktop-symbolic"],

@@ -421,7 +421,8 @@ impl BatchRenameState {
             self.status.resize(self.items.len(), None);
             for (i, m) in self.meta.iter().enumerate() {
                 if !m.utf8 && self.items[i].1 != m.original {
-                    self.status[i] = Some("This name contains bytes that are not valid text; it cannot be renamed here".into());
+                    self.status[i] =
+                        Some("This name contains bytes that are not valid text; it cannot be renamed here".into());
                 }
             }
             self.validated = names;
@@ -511,10 +512,10 @@ fn at_combo(ui: &mut egui::Ui, salt: &str, at: &mut InsertAt, edit: &mut Option<
             }
         }
     });
-    if let InsertAt::Position(p) = &mut v {
-        if ui.add(egui::DragValue::new(p).range(0..=255)).changed() {
-            *edit = Some(key.clone());
-        }
+    if let InsertAt::Position(p) = &mut v
+        && ui.add(egui::DragValue::new(p).range(0..=255)).changed()
+    {
+        *edit = Some(key.clone());
     }
     if v != *at {
         *at = v;

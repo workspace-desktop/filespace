@@ -7,9 +7,10 @@ Bug reports, fixes and focused improvements are welcome.
 See [Requirements](README.md#requirements) for the toolchain and system packages.
 
 ```sh
+cargo fmt                                    # rustfmt.toml sets the style
 cargo build
 cargo test                                   # unit and headless UI tests
-cargo clippy --all-targets
+cargo clippy --all-targets -- -D warnings
 cargo check --features gpui-ui --bins        # experimental GPUI edition still compiles
 ```
 
@@ -31,8 +32,8 @@ CI runs the same commands plus `cargo deny` license and advisory checks.
   behaviour changes.
 - Add a test when the surrounding module has tests (most use `#[cfg(test)] mod tests`
   with temporary directories).
-- Run `cargo test` and `cargo clippy --all-targets` before opening the pull request,
-  and do not add new warnings.
+- Run `cargo fmt`, `cargo test` and `cargo clippy --all-targets -- -D warnings` before
+  opening the pull request; CI fails on unformatted code and on any clippy warning.
 - Describe what changed, why, and how you checked it. Include a screenshot for
   visible UI changes.
 - Anything that deletes, moves or overwrites files needs extra care: say how the

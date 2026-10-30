@@ -280,11 +280,12 @@ impl CockpitApp {
             ignore,
             starred: self.user.starred.clone(),
         };
-        let expanded: Vec<PathBuf> = if matches!(tab.prefs.mode, ViewMode::Tree | ViewMode::Columns) && !tab.query.flatten {
-            tab.tree_expanded.iter().cloned().collect()
-        } else {
-            vec![]
-        };
+        let expanded: Vec<PathBuf> =
+            if matches!(tab.prefs.mode, ViewMode::Tree | ViewMode::Columns) && !tab.query.flatten {
+                tab.tree_expanded.iter().cloned().collect()
+            } else {
+                vec![]
+            };
         self.dirs.load(req);
         for d in expanded {
             self.dirs.load_children(id, generation, d, show_hidden);
@@ -357,7 +358,9 @@ impl CockpitApp {
             .unwrap_or((false, false));
         if dest == Destination::CurrentTab {
             if same {
-                if crate::fs::starred::is_virtual(&path) { self.load_tab(tab_id); }
+                if crate::fs::starred::is_virtual(&path) {
+                    self.load_tab(tab_id);
+                }
                 return Some(tab_id);
             }
             if locked {
@@ -572,7 +575,20 @@ impl CockpitApp {
 
     fn run(&mut self, ctx: &egui::Context, id: CommandId) {
         use CommandId::*;
-        if crate::fs::starred::is_virtual(&self.current_dir()) && matches!(id, NewFolder | NewFile | NewFromTemplate | Paste | OpenTerminal | AddBookmark | ExtractHere | Compress | ToggleExpand) {
+        if crate::fs::starred::is_virtual(&self.current_dir())
+            && matches!(
+                id,
+                NewFolder
+                    | NewFile
+                    | NewFromTemplate
+                    | Paste
+                    | OpenTerminal
+                    | AddBookmark
+                    | ExtractHere
+                    | Compress
+                    | ToggleExpand
+            )
+        {
             self.toast("Choose a folder for this action; Recent is a collection of files.");
             return;
         }
@@ -1180,8 +1196,13 @@ impl CockpitApp {
 
     fn execute(&mut self, ctx: &egui::Context, action: Action) {
         let destination = match &action {
-            Action::Copy { dest_dir, .. } | Action::Move { dest_dir, .. } | Action::Link { dest_dir, .. } | Action::Extract { dest_dir, .. } => Some(dest_dir.as_path()),
-            Action::CreateFolder { dir, .. } | Action::CreateFile { dir, .. } | Action::CreateFromTemplate { dir, .. } => Some(dir.as_path()),
+            Action::Copy { dest_dir, .. }
+            | Action::Move { dest_dir, .. }
+            | Action::Link { dest_dir, .. }
+            | Action::Extract { dest_dir, .. } => Some(dest_dir.as_path()),
+            Action::CreateFolder { dir, .. }
+            | Action::CreateFile { dir, .. }
+            | Action::CreateFromTemplate { dir, .. } => Some(dir.as_path()),
             Action::AddBookmark(path) => Some(path.as_path()),
             _ => None,
         };
@@ -1195,15 +1216,15 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
-                if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab) {
-                    if let Some(t) = self.tab_mut(id) {
-                        t.pending_cursor = Some(path.clone());
-                        t.pending_select = vec![path.clone()];
-                        if t.listing.entries.iter().any(|entry| entry.path == path) {
-                            t.cursor = Some(path.clone());
-                            t.selection.clear();
-                            t.selection.insert(path);
-                        }
+                if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
+                    && let Some(t) = self.tab_mut(id)
+                {
+                    t.pending_cursor = Some(path.clone());
+                    t.pending_select = vec![path.clone()];
+                    if t.listing.entries.iter().any(|entry| entry.path == path) {
+                        t.cursor = Some(path.clone());
+                        t.selection.clear();
+                        t.selection.insert(path);
                     }
                 }
             }
@@ -1260,10 +1281,10 @@ impl CockpitApp {
             }
             Action::FocusPanel(id) => self.ws.focused = id,
             Action::ActivateTab { panel, index } => {
-                if let Some(p) = self.ws.panel_mut(panel) {
-                    if index < p.tabs.len() {
-                        p.active = index;
-                    }
+                if let Some(p) = self.ws.panel_mut(panel)
+                    && index < p.tabs.len()
+                {
+                    p.active = index;
                 }
                 self.ws.focused = panel;
             }
@@ -1326,13 +1347,23 @@ impl CockpitApp {
             }
             Action::SetStarred { paths, starred } => {
                 for path in paths {
-                    if crate::fs::starred::is_virtual(&path) { continue; }
-                    if starred { if !self.user.starred.contains(&path) { self.user.starred.push(path); } }
-                    else { self.user.starred.retain(|p| p != &path); }
+                    if crate::fs::starred::is_virtual(&path) {
+                        continue;
+                    }
+                    if starred {
+                        if !self.user.starred.contains(&path) {
+                            self.user.starred.push(path);
+                        }
+                    } else {
+                        self.user.starred.retain(|p| p != &path);
+                    }
                 }
                 self.user_dirty = true;
-                let tabs: Vec<_> = self.ws.all_tabs().filter(|t| crate::fs::starred::is_starred(&t.location)).map(|t| t.id).collect();
-                for tab in tabs { self.load_tab(tab); }
+                let tabs: Vec<_> =
+                    self.ws.all_tabs().filter(|t| crate::fs::starred::is_starred(&t.location)).map(|t| t.id).collect();
+                for tab in tabs {
+                    self.load_tab(tab);
+                }
             }
             Action::AddBookmark(p) => {
                 if !self.user.is_bookmarked(&p) {
@@ -1342,7 +1373,10 @@ impl CockpitApp {
                 }
             }
             Action::HidePlace(p) => {
-                if !self.cfg.hidden_places.contains(&p) { self.cfg.hidden_places.push(p); self.cfg_dirty = true; }
+                if !self.cfg.hidden_places.contains(&p) {
+                    self.cfg.hidden_places.push(p);
+                    self.cfg_dirty = true;
+                }
             }
             Action::RemoveBookmark(p) => {
                 self.user.bookmarks.retain(|b| b.path != p);
@@ -1368,7 +1402,10 @@ impl CockpitApp {
             Action::RunProgram(stamp) => {
                 let path = PathBuf::from(&stamp.path);
                 if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
-                    self.toast_err(format!("{} changed after you were asked; open it again to confirm", path.display()));
+                    self.toast_err(format!(
+                        "{} changed after you were asked; open it again to confirm",
+                        path.display()
+                    ));
                 } else {
                     self.user.approved_programs.approve(stamp);
                     self.user_dirty = true;
@@ -1433,11 +1470,11 @@ impl CockpitApp {
                     let expanded = &t.tree_expanded;
                     let keep = |p: &Path| present.contains(p) || p.parent().is_some_and(|d| expanded.contains(d));
                     t.selection.retain(|p| keep(p));
-                    if let Some(pc) = t.pending_cursor.take() {
-                        if present.contains(pc.as_path()) {
-                            t.cursor = Some(pc);
-                            t.scroll_to_cursor = true;
-                        }
+                    if let Some(pc) = t.pending_cursor.take()
+                        && present.contains(pc.as_path())
+                    {
+                        t.cursor = Some(pc);
+                        t.scroll_to_cursor = true;
                     }
                     if t.cursor.as_deref().is_some_and(|c| !keep(c)) {
                         t.cursor = None;
@@ -1451,7 +1488,8 @@ impl CockpitApp {
                             t.cursor = Some(found[0].clone());
                             t.anchor = Some(found[0].clone());
                             t.scroll_to_cursor = true;
-                            if t.pending_rename && found.len() == 1
+                            if t.pending_rename
+                                && found.len() == 1
                                 && let Some(name) = found[0].file_name().and_then(|n| n.to_str())
                             {
                                 t.rename = Some(crate::workspace::InlineRename {
@@ -1528,26 +1566,31 @@ impl CockpitApp {
         for ev in self.ops.poll() {
             let OpEvent::Finished { id, state, touched_dirs, created, undo } = ev;
             if let Some(u) = undo {
-                let moves = match &u { UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(), UndoRecord::Replaced { moves, .. } => moves.as_slice(), _ => &[] };
-                if crate::fs::starred::remap(&mut self.user.starred, moves) { self.user_dirty = true; }
+                let moves = match &u {
+                    UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
+                    UndoRecord::Replaced { moves, .. } => moves.as_slice(),
+                    _ => &[],
+                };
+                if crate::fs::starred::remap(&mut self.user.starred, moves) {
+                    self.user_dirty = true;
+                }
                 self.undo_stack.push(u);
                 if self.undo_stack.len() > 50 {
                     self.undo_stack.remove(0);
                 }
             }
-            if let Some(clip_gen) = self.cut_jobs.remove(&id) {
-                if state == JobState::Completed {
-                    self.clipboard.clear_if(clip_gen);
-                }
+            if let Some(clip_gen) = self.cut_jobs.remove(&id)
+                && state == JobState::Completed
+            {
+                self.clipboard.clear_if(clip_gen);
             }
             let origin = self.job_tabs.remove(&id);
-            if let Some((tab, rename)) = origin {
-                if !created.is_empty() {
-                    if let Some(t) = self.ws.find_tab_mut(tab) {
-                        t.pending_select = created.clone();
-                        t.pending_rename = rename && created.len() == 1;
-                    }
-                }
+            if let Some((tab, rename)) = origin
+                && !created.is_empty()
+                && let Some(t) = self.ws.find_tab_mut(tab)
+            {
+                t.pending_select = created.clone();
+                t.pending_rename = rename && created.len() == 1;
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
@@ -1557,7 +1600,10 @@ impl CockpitApp {
                 .ws
                 .all_tabs()
                 .filter(|t| {
-                    crate::fs::starred::is_virtual(&t.location) || touched_dirs.iter().any(|d| *d == t.location || (t.query.flatten && d.starts_with(&t.location)))
+                    crate::fs::starred::is_virtual(&t.location)
+                        || touched_dirs
+                            .iter()
+                            .any(|d| *d == t.location || (t.query.flatten && d.starts_with(&t.location)))
                         || origin.is_some_and(|(o, _)| o == t.id && !t.pending_select.is_empty())
                 })
                 .map(|t| t.id)
@@ -1580,7 +1626,9 @@ impl CockpitApp {
                 };
                 self.actions.push(Action::Confirm {
                     title: "Delete Permanently".into(),
-                    message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
+                    message: format!(
+                        "{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."
+                    ),
                     then: Box::new(Action::DeletePaths(no_trash)),
                 });
             }
@@ -1646,10 +1694,10 @@ impl CockpitApp {
     }
 
     fn refresh_mounts(&mut self) {
-        if let Some(m) = self.mounts_bg.take() {
-            if m != self.mounts_cache {
-                self.mounts_cache = m;
-            }
+        if let Some(m) = self.mounts_bg.take()
+            && m != self.mounts_cache
+        {
+            self.mounts_cache = m;
         }
         if self.mounts_refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.mounts_refreshed = Some(Instant::now());
@@ -1717,11 +1765,12 @@ impl CockpitApp {
                     Default::default()
                 };
                 t.visible_dirty = false;
-                if let Some(i) = t.cursor_hint.take() {
-                    if t.cursor.is_none() && !t.visible.order.is_empty() {
-                        let idx = t.visible.order[i.min(t.visible.order.len() - 1)];
-                        t.cursor = Some(t.listing.entries[idx].path.clone());
-                    }
+                if let Some(i) = t.cursor_hint.take()
+                    && t.cursor.is_none()
+                    && !t.visible.order.is_empty()
+                {
+                    let idx = t.visible.order[i.min(t.visible.order.len() - 1)];
+                    t.cursor = Some(t.listing.entries[idx].path.clone());
                 }
             }
             crate::ui::views::columns::prepare(t, cfg, dirs, changed);
@@ -1754,13 +1803,13 @@ impl CockpitApp {
                                 && (c.shift == modifiers.shift || shift_insensitive(*key))
                                 && key_matches(&c.key, *key)
                         });
-                        if let Some((_, id)) = hit {
-                            if !restricted || allowed_while_typing(*id) {
-                                consumed = true;
-                                key_consumed = true;
-                                if !*repeat || repeatable(*id) {
-                                    fired.push(*id);
-                                }
+                        if let Some((_, id)) = hit
+                            && (!restricted || allowed_while_typing(*id))
+                        {
+                            consumed = true;
+                            key_consumed = true;
+                            if !*repeat || repeatable(*id) {
+                                fired.push(*id);
                             }
                         }
                     }
@@ -1770,12 +1819,11 @@ impl CockpitApp {
                             egui::PointerButton::Extra2 => "Mouse5",
                             _ => "",
                         };
-                        if !name.is_empty() {
-                            if let Some((_, id)) =
+                        if !name.is_empty()
+                            && let Some((_, id)) =
                                 bindings.iter().find(|(c, _)| !c.ctrl && !c.alt && !c.shift && c.key == name)
-                            {
-                                fired.push(*id);
-                            }
+                        {
+                            fired.push(*id);
                         }
                     }
                     egui::Event::Text(t) if !restricted => {
@@ -1822,10 +1870,10 @@ impl CockpitApp {
         if !self.cfg.show_inspector {
             self.inspector.stop_playback();
         }
-        if let Some(d) = self.desktop_watcher.poll() {
-            if d != self.desktop {
-                self.set_desktop(ctx, d);
-            }
+        if let Some(d) = self.desktop_watcher.poll()
+            && d != self.desktop
+        {
+            self.set_desktop(ctx, d);
         }
         // while following the desktop, cfg.ui_font_size mirrors the effective size so every
         // reader of it (sidebar, inspector, Options slider) sees the real value
@@ -1949,7 +1997,11 @@ impl CockpitApp {
                     .resizable(true)
                     .default_size(sh.cfg.inspector_size)
                     .min_size(if right { 240.0 } else { 160.0 })
-                    .max_size(if right { (ui.available_width() - 320.0).max(0.0) } else { (ui.available_height() - 220.0).max(0.0) })
+                    .max_size(if right {
+                        (ui.available_width() - 320.0).max(0.0)
+                    } else {
+                        (ui.available_height() - 220.0).max(0.0)
+                    })
                     .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                     .show(ui, |ui| {
                         if right {
@@ -2081,7 +2133,9 @@ impl eframe::App for CockpitApp {
             for a in auto.tick(&ctx, ready) {
                 match a {
                     crate::automation::AutoAction::OpenDir(path) => self.actions.push(Action::Navigate {
-                        tab: Some(self.ws.tab().id), path, dest: Destination::CurrentTab,
+                        tab: Some(self.ws.tab().id),
+                        path,
+                        dest: Destination::CurrentTab,
                     }),
                     crate::automation::AutoAction::Play(playing) => self.inspector.automation_play(playing),
                     crate::automation::AutoAction::Report(path) => {
@@ -2148,11 +2202,23 @@ impl eframe::App for CockpitApp {
                 let content = ui::diagnostics::content_bytes(&self.ws, &ctx) + self.inspector.content_bytes();
                 self.diagnostics.sample(content);
             }
-            egui::Area::new(egui::Id::new("performance-overlay")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12., -48.)).order(egui::Order::Tooltip).show(&ctx, |ui| {
-                egui::Frame::new().fill(self.theme.popup).stroke(egui::Stroke::new(1., self.theme.separator)).corner_radius(6).inner_margin(10).show(ui, |ui| {
-                    for line in self.diagnostics.lines() { ui.monospace(line); }
-                }).response.on_hover_text(ui::diagnostics::EXPLANATION);
-            });
+            egui::Area::new(egui::Id::new("performance-overlay"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-12., -48.))
+                .order(egui::Order::Tooltip)
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(self.theme.popup)
+                        .stroke(egui::Stroke::new(1., self.theme.separator))
+                        .corner_radius(6)
+                        .inner_margin(10)
+                        .show(ui, |ui| {
+                            for line in self.diagnostics.lines() {
+                                ui.monospace(line);
+                            }
+                        })
+                        .response
+                        .on_hover_text(ui::diagnostics::EXPLANATION);
+                });
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         if !self.reported_ready && std::env::var_os("COCKPIT_TIMING").is_some() {
@@ -2332,7 +2398,9 @@ fn set_cursor_if_present(t: &mut Tab, path: &Path) {
 
 /// Lexically normalize `.` and `..` components (no symlink resolution).
 pub fn normalize(p: &Path) -> PathBuf {
-    if crate::fs::starred::is_virtual(p) { return p.to_path_buf(); }
+    if crate::fs::starred::is_virtual(p) {
+        return p.to_path_buf();
+    }
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {

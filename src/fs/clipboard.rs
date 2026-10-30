@@ -116,7 +116,27 @@ pub fn shell_quote(s: &str) -> String {
 // Encoding / decoding
 
 fn is_uri_safe(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@')
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'-' | b'.'
+                | b'_'
+                | b'~'
+                | b'/'
+                | b'!'
+                | b'$'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'*'
+                | b'+'
+                | b','
+                | b';'
+                | b'='
+                | b':'
+                | b'@'
+        )
 }
 
 /// Percent-encode raw bytes (keeps unreserved chars, sub-delims, ':', '@' and '/').
@@ -220,11 +240,7 @@ pub fn parse_gnome_copied_files(s: &str) -> Option<ClipContents> {
 
 /// Parse `text/uri-list` (comments skipped, non-file URIs ignored).
 pub fn parse_uri_list(s: &str) -> Vec<PathBuf> {
-    s.lines()
-        .map(|l| l.trim())
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(uri_to_path)
-        .collect()
+    s.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).filter_map(uri_to_path).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -261,7 +277,12 @@ fn publish(c: &ClipContents) -> bool {
 
 fn clear_system() {
     let r = match backend() {
-        Some(Backend::Wayland) => Command::new("wl-copy").arg("--clear").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(),
+        Some(Backend::Wayland) => Command::new("wl-copy")
+            .arg("--clear")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn(),
         Some(Backend::X11) => {
             let r = Command::new("xclip")
                 .args(["-selection", "clipboard", "-i"])
@@ -354,9 +375,10 @@ fn read_system() -> Option<ClipContents> {
     let types = String::from_utf8_lossy(&types);
     let has = |t: &str| types.lines().any(|l| l.trim() == t);
     if has(GNOME_COPIED_FILES)
-        && let Some(c) = read_type(b, GNOME_COPIED_FILES).and_then(|s| parse_gnome_copied_files(&s)) {
-            return Some(c);
-        }
+        && let Some(c) = read_type(b, GNOME_COPIED_FILES).and_then(|s| parse_gnome_copied_files(&s))
+    {
+        return Some(c);
+    }
     if has(URI_LIST) {
         let paths = parse_uri_list(&read_type(b, URI_LIST)?);
         return (!paths.is_empty()).then_some(ClipContents { paths, cut: false });
@@ -405,7 +427,10 @@ mod tests {
         assert_eq!(parse_gnome_copied_files(&s), Some(c.clone()));
         let c2 = ClipContents { cut: false, ..c };
         assert_eq!(encode_gnome_copied_files(&c2), "copy\nfile:///a%20b\nfile:///c");
-        assert_eq!(parse_gnome_copied_files("copy\r\nfile:///x\r\n"), Some(ClipContents { paths: vec!["/x".into()], cut: false }));
+        assert_eq!(
+            parse_gnome_copied_files("copy\r\nfile:///x\r\n"),
+            Some(ClipContents { paths: vec!["/x".into()], cut: false })
+        );
         assert_eq!(
             parse_gnome_copied_files("x-special/nautilus-clipboard\ncut\nfile:///y\n"),
             Some(ClipContents { paths: vec!["/y".into()], cut: true })

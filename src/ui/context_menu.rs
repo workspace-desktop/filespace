@@ -50,7 +50,8 @@ fn cmd_label(ui: &mut Ui, sh: &mut Shared, glyph: &str, label: &str, id: Command
 /// Checkable entry (radio-like) that runs a command.
 fn check_cmd(ui: &mut Ui, sh: &mut Shared, checked: bool, label: &str, id: CommandId) {
     let glyph = if checked { ph::CHECK } else { " " };
-    let b = Button::new((icon_text(sh.theme, glyph, Some(sh.theme.accent)), label.to_string())).shortcut_text(sh.shortcut(id));
+    let b = Button::new((icon_text(sh.theme, glyph, Some(sh.theme.accent)), label.to_string()))
+        .shortcut_text(sh.shortcut(id));
     if ui.add(b).clicked() {
         sh.run(id);
         ui.close();
@@ -224,14 +225,25 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
                 (ph::BOOKMARK_SIMPLE, "Add To Quick Access")
             };
             if entry(ui, sh, glyph, label, Some(CommandId::AddBookmark), true) {
-                sh.act(if bookmarked { Action::RemoveBookmark(e.path.clone()) } else { Action::AddBookmark(e.path.clone()) });
+                sh.act(if bookmarked {
+                    Action::RemoveBookmark(e.path.clone())
+                } else {
+                    Action::AddBookmark(e.path.clone())
+                });
                 ui.close();
             }
         }
     }
     let paths = tab.targets();
     let all_starred = !paths.is_empty() && paths.iter().all(|p| sh.user.starred.contains(p));
-    if entry(ui, sh, ph::STAR, if all_starred { "Remove from Starred" } else { "Add to Starred" }, Some(CommandId::ToggleStar), !paths.is_empty()) {
+    if entry(
+        ui,
+        sh,
+        ph::STAR,
+        if all_starred { "Remove from Starred" } else { "Add to Starred" },
+        Some(CommandId::ToggleStar),
+        !paths.is_empty(),
+    ) {
         sh.act(Action::SetStarred { paths, starred: !all_starred });
         ui.close();
     }
@@ -268,7 +280,10 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let theme = sh.theme.clone();
     let dir = tab.location.clone();
     if crate::fs::trash::is_trash_dir(&dir) {
-        let b = Button::new((icon_text(sh.theme, ph::TRASH, Some(sh.theme.error)), RichText::new("Empty Trash").color(sh.theme.error)));
+        let b = Button::new((
+            icon_text(sh.theme, ph::TRASH, Some(sh.theme.error)),
+            RichText::new("Empty Trash").color(sh.theme.error),
+        ));
         if ui.add(b).clicked() {
             sh.run(CommandId::EmptyTrash);
             ui.close();
@@ -331,7 +346,8 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
     cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenInSystemFileManager);
     if entry(ui, sh, ph::INFO, "Properties", Some(CommandId::Properties), true) {
-        *sh.open_popup = Some(crate::ui::Popup::Dialog(crate::ui::dialogs::Dialog::Properties { paths: vec![dir.clone()] }));
+        *sh.open_popup =
+            Some(crate::ui::Popup::Dialog(crate::ui::dialogs::Dialog::Properties { paths: vec![dir.clone()] }));
         ui.close();
     }
 }
@@ -367,7 +383,14 @@ fn template_nodes(ui: &mut Ui, sh: &mut Shared, nodes: &[TemplateNode], dir: &Pa
 
 /// Tab menu with access to the clicked tab (lock state, location for Copy Path / New Window).
 /// Every entry first activates the clicked tab, then runs its command.
-pub fn tab_menu_for(ui: &mut egui::Ui, sh: &mut Shared, panel: PanelId, index: usize, tab_count: usize, tab: Option<&Tab>) {
+pub fn tab_menu_for(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    panel: PanelId,
+    index: usize,
+    tab_count: usize,
+    tab: Option<&Tab>,
+) {
     let run = |ui: &mut Ui, sh: &mut Shared, glyph: &str, label: &str, id: CommandId, enabled: bool| {
         if entry(ui, sh, glyph, label, Some(id), enabled) {
             sh.act(Action::ActivateTab { panel, index });

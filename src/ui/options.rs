@@ -160,7 +160,11 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Appearance,
             "Density",
             "Spacing between rows and controls",
-            Kind::Choice(|c| c.density.min(2) as usize, |c, v| c.density = v as u8, &["Compact", "Normal", "Comfortable"]),
+            Kind::Choice(
+                |c| c.density.min(2) as usize,
+                |c, v| c.density = v as u8,
+                &["Compact", "Normal", "Comfortable"],
+            ),
         ),
         s(
             Appearance,
@@ -218,7 +222,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Show extensions in file names",
             Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
         ),
-        s(Files, "Folders first", "Sort folders before files", Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v)),
+        s(
+            Files,
+            "Folders first",
+            "Sort folders before files",
+            Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v),
+        ),
         s(
             Files,
             "Path bar opens GoTo popup",
@@ -281,7 +290,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Format dates using your locale instead of the custom format",
             Kind::Bool(|c| c.locale_dates, |c, v| c.locale_dates = v),
         ),
-        s(Files, "Date format", "strftime-style format for dates, e.g. %Y-%m-%d %H:%M", Kind::Custom(date_format_control)),
+        s(
+            Files,
+            "Date format",
+            "strftime-style format for dates, e.g. %Y-%m-%d %H:%M",
+            Kind::Custom(date_format_control),
+        ),
         s(
             Files,
             "Track recent locations",
@@ -344,8 +358,14 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     SortKey::Activity => 5,
                 },
                 |c, v| {
-                    c.default_view.sort.key =
-                        [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created, SortKey::Type, SortKey::Activity][v]
+                    c.default_view.sort.key = [
+                        SortKey::Name,
+                        SortKey::Size,
+                        SortKey::Modified,
+                        SortKey::Created,
+                        SortKey::Type,
+                        SortKey::Activity,
+                    ][v]
                 },
                 &["Name", "Size", "Date modified", "Date created", "Type", "Recent activity"],
             ),
@@ -385,7 +405,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- layout
-        s(Layout, "Places", "Restore removed Places shortcuts, including Applications when that folder exists. Your folders and bookmarks are unchanged.", Kind::Custom(places_control)),
+        s(
+            Layout,
+            "Places",
+            "Restore removed Places shortcuts, including Applications when that folder exists. Your folders and bookmarks are unchanged.",
+            Kind::Custom(places_control),
+        ),
         s(
             Layout,
             "Quick Access sidebar",
@@ -405,8 +430,18 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 suffix: " px",
             },
         ),
-        s(Layout, "Keep playing when switching files", "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.", Kind::Bool(|c| c.inspector_keep_playing, |c, v| c.inspector_keep_playing = v)),
-        s(Layout, "Inspector", "Show the Inspector preview panel", Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v)),
+        s(
+            Layout,
+            "Keep playing when switching files",
+            "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
+            Kind::Bool(|c| c.inspector_keep_playing, |c, v| c.inspector_keep_playing = v),
+        ),
+        s(
+            Layout,
+            "Inspector",
+            "Show the Inspector preview panel",
+            Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v),
+        ),
         s(
             Layout,
             "Inspector position",
@@ -434,10 +469,30 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- integration
-        s(Integration, "Git integration", "Show local branch, tracking and working-tree status (requires git)", Kind::Bool(|c| c.vcs_git, |c, v| c.vcs_git = v)),
-        s(Integration, "Jujutsu integration", "Show jj bookmarks and last snapshot status without updating the working copy (requires jj)", Kind::Bool(|c| c.vcs_jj, |c, v| c.vcs_jj = v)),
-        s(Integration, "Breezy integration", "Show branch nickname and working-tree status (requires brz)", Kind::Bool(|c| c.vcs_breezy, |c, v| c.vcs_breezy = v)),
-        s(Integration, "Mercurial integration", "Show branch, bookmarks, revision and working-tree status (requires hg)", Kind::Bool(|c| c.vcs_mercurial, |c, v| c.vcs_mercurial = v)),
+        s(
+            Integration,
+            "Git integration",
+            "Show local branch, tracking and working-tree status (requires git)",
+            Kind::Bool(|c| c.vcs_git, |c, v| c.vcs_git = v),
+        ),
+        s(
+            Integration,
+            "Jujutsu integration",
+            "Show jj bookmarks and last snapshot status without updating the working copy (requires jj)",
+            Kind::Bool(|c| c.vcs_jj, |c, v| c.vcs_jj = v),
+        ),
+        s(
+            Integration,
+            "Breezy integration",
+            "Show branch nickname and working-tree status (requires brz)",
+            Kind::Bool(|c| c.vcs_breezy, |c, v| c.vcs_breezy = v),
+        ),
+        s(
+            Integration,
+            "Mercurial integration",
+            "Show branch, bookmarks, revision and working-tree status (requires hg)",
+            Kind::Bool(|c| c.vcs_mercurial, |c, v| c.vcs_mercurial = v),
+        ),
         s(
             Integration,
             "Terminal command",
@@ -708,10 +763,8 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
             }
             None => {}
         }
-    } else if !palette::take_key(ctx, Key::Escape).is_empty() {
-        if state.pending_bind.take().is_none() {
-            return (false, None);
-        }
+    } else if !palette::take_key(ctx, Key::Escape).is_empty() && state.pending_bind.take().is_none() {
+        return (false, None);
     }
 
     let id = Id::new("cockpit_options");
@@ -727,7 +780,14 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
         });
         ui.add_space(4.0);
         let focus_search = just_opened && state.capturing.is_none();
-        palette::search_field(ui, &theme, id.with("search"), &mut state.search, "Search options and key bindings…", focus_search);
+        palette::search_field(
+            ui,
+            &theme,
+            id.with("search"),
+            &mut state.search,
+            "Search options and key bindings…",
+            focus_search,
+        );
         let q = state.search.trim().to_string();
         let footer_h = 36.0;
         let body_h = (ui.available_height() - footer_h).max(80.0);
@@ -766,9 +826,11 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
             ui.separator();
             // ---- settings
             ui.vertical(|ui| {
-                egui::ScrollArea::vertical().id_salt("options_scroll").max_height(body_h).auto_shrink([false, false]).show(
-                    ui,
-                    |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("options_scroll")
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         if q.is_empty() {
                             if state.category == Category::KeyBindings {
                                 key_bindings(ui, state, &theme, "");
@@ -795,8 +857,10 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                                     continue;
                                 }
                                 let fz = &mut state.fuzzy;
-                                let defs: Vec<&SettingDef> =
-                                    SETTINGS.iter().filter(|d| d.category == cat && setting_matches(fz, &q, d)).collect();
+                                let defs: Vec<&SettingDef> = SETTINGS
+                                    .iter()
+                                    .filter(|d| d.category == cat && setting_matches(fz, &q, d))
+                                    .collect();
                                 if defs.is_empty() {
                                     continue;
                                 }
@@ -811,8 +875,7 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                                 ui.label(RichText::new("No matching options").color(theme.text_dim));
                             }
                         }
-                    },
-                );
+                    });
             });
         });
         // ---- footer
@@ -853,11 +916,15 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
         let w = ui.available_width();
         let control_w = 240.0f32.min(w * 0.45);
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(vec2(w - control_w - 12.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(w - control_w - 12.0);
-                ui.label(RichText::new(d.label).color(theme.text));
-                ui.label(RichText::new(d.description).small().color(theme.text_dim));
-            });
+            ui.allocate_ui_with_layout(
+                vec2(w - control_w - 12.0, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(w - control_w - 12.0);
+                    ui.label(RichText::new(d.label).color(theme.text));
+                    ui.label(RichText::new(d.description).small().color(theme.text_dim));
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &d.kind {
                 Kind::Bool(get, set) => {
                     let mut v = get(cfg);
@@ -922,37 +989,49 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
     ui.add_space(4.0);
     // pending conflicting binding
     if let Some((id, chord, others)) = state.pending_bind.clone() {
-        egui::Frame::new().stroke(egui::Stroke::new(1.0, theme.warning)).corner_radius(4).inner_margin(8).show(ui, |ui| {
-            let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
-            ui.colored_label(
-                theme.warning,
-                format!("{} {chord} is already used by {}. Assign it to {} too?", ph::WARNING, names.join(", "), id.label()),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Assign anyway").clicked() {
-                    add_binding(&mut state.draft, id, &chord);
-                    state.pending_bind = None;
-                }
-                if ui.button(format!("Move to {}", id.label())).on_hover_text("Remove it from the other commands").clicked() {
-                    let want = Chord::parse(&chord).map(|c| c.display());
-                    for o in &others {
-                        let keys: Vec<String> = state
-                            .draft
-                            .keymap
-                            .keys_for(*o)
-                            .into_iter()
-                            .filter(|k| Chord::parse(k).map(|c| c.display()) != want)
-                            .collect();
-                        set_keys(&mut state.draft, *o, keys);
+        egui::Frame::new().stroke(egui::Stroke::new(1.0, theme.warning)).corner_radius(4).inner_margin(8).show(
+            ui,
+            |ui| {
+                let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
+                ui.colored_label(
+                    theme.warning,
+                    format!(
+                        "{} {chord} is already used by {}. Assign it to {} too?",
+                        ph::WARNING,
+                        names.join(", "),
+                        id.label()
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Assign anyway").clicked() {
+                        add_binding(&mut state.draft, id, &chord);
+                        state.pending_bind = None;
                     }
-                    add_binding(&mut state.draft, id, &chord);
-                    state.pending_bind = None;
-                }
-                if ui.button("Cancel").clicked() {
-                    state.pending_bind = None;
-                }
-            });
-        });
+                    if ui
+                        .button(format!("Move to {}", id.label()))
+                        .on_hover_text("Remove it from the other commands")
+                        .clicked()
+                    {
+                        let want = Chord::parse(&chord).map(|c| c.display());
+                        for o in &others {
+                            let keys: Vec<String> = state
+                                .draft
+                                .keymap
+                                .keys_for(*o)
+                                .into_iter()
+                                .filter(|k| Chord::parse(k).map(|c| c.display()) != want)
+                                .collect();
+                            set_keys(&mut state.draft, *o, keys);
+                        }
+                        add_binding(&mut state.draft, id, &chord);
+                        state.pending_bind = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.pending_bind = None;
+                    }
+                });
+            },
+        );
         ui.add_space(6.0);
     }
     // chord -> commands, for conflict display
@@ -983,11 +1062,16 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                     let mut remove: Option<usize> = None;
                     for (i, k) in keys.iter().enumerate() {
                         let disp = Chord::parse(k).map(|c| c.display()).unwrap_or_else(|| k.clone());
-                        let others: Vec<CommandId> =
-                            by_chord.get(&disp).map(|v| v.iter().copied().filter(|o| *o != id).collect()).unwrap_or_default();
+                        let others: Vec<CommandId> = by_chord
+                            .get(&disp)
+                            .map(|v| v.iter().copied().filter(|o| *o != id).collect())
+                            .unwrap_or_default();
                         let color = if others.is_empty() { theme.text } else { theme.warning };
                         let r = egui::Frame::new()
-                            .stroke(egui::Stroke::new(1.0, if others.is_empty() { theme.separator } else { theme.warning }))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if others.is_empty() { theme.separator } else { theme.warning },
+                            ))
                             .fill(theme.surface)
                             .corner_radius(3)
                             .inner_margin(egui::Margin::symmetric(5, 1))
@@ -995,7 +1079,10 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(k).small().color(color));
                                 if ui
-                                    .add(egui::Button::new(RichText::new(ph::X).small().color(theme.text_dim)).frame(false))
+                                    .add(
+                                        egui::Button::new(RichText::new(ph::X).small().color(theme.text_dim))
+                                            .frame(false),
+                                    )
                                     .on_hover_text("Remove binding")
                                     .clicked()
                                 {
@@ -1020,7 +1107,10 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         state.pending_bind = None;
                     }
                     if state.draft.keymap.overrides.contains_key(&id)
-                        && ui.small_button(ph::ARROW_COUNTER_CLOCKWISE).on_hover_text("Reset to default bindings").clicked()
+                        && ui
+                            .small_button(ph::ARROW_COUNTER_CLOCKWISE)
+                            .on_hover_text("Reset to default bindings")
+                            .clicked()
                     {
                         state.draft.keymap.overrides.remove(&id);
                     }
