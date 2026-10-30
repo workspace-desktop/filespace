@@ -504,15 +504,17 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
     if !m.is_dir() {
         return fs::remove_file(p);
     }
-    // the whole tree is checked for mounts before anything goes; folders it cannot read are
-    // made writable (on the item's own file system only) and the check is repeated
+    // The whole tree is checked for mounts before anything goes. Unless a mount (or another
+    // error) was found, folders are then made writable (on the item's own file system only;
+    // read-only folders are common in trashed trees) and the check is repeated over the
+    // folders that were unreadable before.
     match super::ops::refuse_other_fs(p) {
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            make_dirs_writable(p, m.dev());
-            super::ops::refuse_other_fs(p)?;
-        }
-        r => r?,
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e),
     }
+    make_dirs_writable(p, m.dev());
+    super::ops::refuse_other_fs(p)?;
     fs::remove_dir_all(p)
 }
 
@@ -657,6 +659,16 @@ mod tests {
 
         assert_eq!(purge(std::slice::from_ref(&d)).unwrap(), 1);
         assert!(!d.trashed_path.exists() && !d.info_path.exists());
+
+        // a readable but read-only folder (nothing unreadable inside) is purged too
+        fs::create_dir_all(root.join("files/ro/sub")).unwrap();
+        fs::write(root.join("files/ro/sub/f"), "").unwrap();
+        fs::write(root.join("files/ro/w"), "").unwrap();
+        fs::set_permissions(root.join("files/ro/sub"), fs::Permissions::from_mode(0o500)).unwrap();
+        fs::write(root.join("info/ro.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("ro").display())).unwrap();
+        let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
+        assert_eq!(purge(std::slice::from_ref(&ro)).unwrap(), 1);
+        assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
         fs::remove_dir_all(&vol).unwrap();
     }
 
