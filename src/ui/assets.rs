@@ -1541,15 +1541,18 @@ pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
                 if depth.load(Ordering::Relaxed) >= SVG_NESTING {
                     return None;
                 }
+                // Every nested document is parsed again per `<use>`, so all of them share one text budget.
+                let left = SVG_MAX_BYTES.saturating_sub(inflated.load(Ordering::Relaxed));
                 let unpacked;
                 let text: &[u8] = if data.starts_with(&GZIP) {
-                    let left = SVG_MAX_BYTES.saturating_sub(inflated.load(Ordering::Relaxed));
                     unpacked = gunzip_capped(&data, left)?;
-                    inflated.fetch_add(unpacked.len(), Ordering::Relaxed);
                     &unpacked
-                } else {
+                } else if data.len() <= left {
                     &data
+                } else {
+                    return None;
                 };
+                inflated.fetch_add(text.len(), Ordering::Relaxed);
                 // usvg would inflate a second gzip layer without any limit
                 if text.starts_with(&GZIP) {
                     return None;
@@ -1595,9 +1598,13 @@ fn svg_render_bounded(tree: &resvg::usvg::Tree) -> bool {
             mask = m.mask();
         }
         for primitive in g.filters().iter().flat_map(|f| f.primitives()) {
+            nodes += 1;
             if let filter::Kind::Image(image) = primitive.kind() {
                 stack.push(image.root());
             }
+        }
+        if nodes > SVG_RENDER_NODES {
+            return false;
         }
         for node in g.children() {
             match node {
@@ -1634,6 +1641,29 @@ fn svg_render_bounded(tree: &resvg::usvg::Tree) -> bool {
     true
 }
 
+/// Parse an untrusted SVG (`options` from [`svg_options`]) and check it renders within bounds.
+pub(crate) fn parse_svg(
+    bytes: &[u8],
+    options: &resvg::usvg::Options,
+) -> Result<resvg::usvg::Tree, String> {
+    let unpacked;
+    let mut bytes = bytes;
+    // usvg inflates gzip data itself, without a limit
+    if bytes.starts_with(&GZIP) {
+        unpacked =
+            gunzip_capped(bytes, SVG_MAX_BYTES).ok_or("SVG exceeds the 16 MiB preview limit")?;
+        bytes = &unpacked;
+    }
+    if bytes.starts_with(&GZIP) {
+        return Err("Invalid SVG".into());
+    }
+    let tree = resvg::usvg::Tree::from_data(bytes, options).map_err(|e| e.to_string())?;
+    if !svg_render_bounded(&tree) {
+        return Err("SVG too complex to preview".into());
+    }
+    Ok(tree)
+}
+
 fn decode_svg(
     file: std::fs::File,
     ext: &str,
@@ -1655,10 +1685,7 @@ fn decode_svg(
             Arc::new(db)
         })
         .clone();
-    let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| e.to_string())?;
-    if !svg_render_bounded(&tree) {
-        return Err("SVG too complex to preview".into());
-    }
+    let tree = parse_svg(&bytes, &options)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -1703,14 +1730,6 @@ fn read_svg(file: std::fs::File, ext: &str) -> Result<Vec<u8>, String> {
     if bytes.len() > SVG_MAX_BYTES {
         return Err("SVG exceeds the 16 MiB preview limit".into());
     }
-    // usvg inflates gzip data itself, without a limit
-    if bytes.starts_with(&GZIP) {
-        bytes =
-            gunzip_capped(&bytes, SVG_MAX_BYTES).ok_or("SVG exceeds the 16 MiB preview limit")?;
-    }
-    if bytes.starts_with(&GZIP) {
-        return Err("Invalid SVG".into());
-    }
     Ok(bytes)
 }
 
@@ -1726,7 +1745,7 @@ pub(crate) fn natural_size(path: &Path) -> Option<[u32; 2]> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if matches!(ext.as_str(), "svg" | "svgz") {
         let bytes = read_svg(file, &ext).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
+        let tree = parse_svg(&bytes, &svg_options()).ok()?;
         return Some(svg_dims(&tree));
     }
     let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
@@ -1886,6 +1905,44 @@ mod tests {
         );
         let tree = resvg::usvg::Tree::from_str(&pattern(8), &svg_options()).unwrap();
         assert!(svg_render_bounded(&tree));
+        // One filter with 2000 primitives applied to 600 shapes: 1.2 million primitive runs.
+        let offsets = "<feOffset dx=\"0\"/>".repeat(2000);
+        let shapes = r#"<rect width="1" height="1" filter="url(#f)"/>"#.repeat(600);
+        let filtered = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><filter id="f">{offsets}</filter>{shapes}</svg>"#
+        );
+        assert_eq!(
+            parse_svg(filtered.as_bytes(), &svg_options()).unwrap_err(),
+            "SVG too complex to preview"
+        );
+        // A 1 MiB nested SVG instantiated 20 times: each `<use>` parses it again, within 16 MiB in total.
+        let big = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--{}--></svg>"#,
+            "x".repeat(1 << 20)
+        );
+        let uses = r##"<use href="#i"/>"##.repeat(20);
+        let reused = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><defs><image id="i" width="1" height="1" href="{}"/></defs>{uses}</svg>"#,
+            data_uri("image/svg+xml", big.as_bytes())
+        );
+        let tree = parse_svg(reused.as_bytes(), &svg_options()).unwrap();
+        let mut nested = 0;
+        let mut stack = vec![tree.root()];
+        while let Some(g) = stack.pop() {
+            for node in g.children() {
+                match node {
+                    resvg::usvg::Node::Group(g) => stack.push(g),
+                    resvg::usvg::Node::Image(i) => {
+                        nested += matches!(i.kind(), resvg::usvg::ImageKind::SVG(_)) as usize
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            (1..16).contains(&nested),
+            "{nested} nested documents parsed"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
