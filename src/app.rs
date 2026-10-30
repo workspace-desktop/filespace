@@ -1078,11 +1078,11 @@ impl CockpitApp {
             }
             OpenInSystemFileManager => {
                 let dir = self.current_dir();
-                let r = std::process::Command::new("gio")
-                    .args(["open"])
-                    .arg(&dir)
-                    .spawn()
-                    .or_else(|_| std::process::Command::new("xdg-open").arg(&dir).spawn());
+                let mut gio = std::process::Command::new("gio");
+                gio.arg("open").arg(&dir);
+                let mut xdg = std::process::Command::new("xdg-open");
+                xdg.arg(&dir);
+                let r = launch::spawn_command(gio).or_else(|_| launch::spawn_command(xdg));
                 if let Err(e) = r {
                     self.toast_err(format!("Could not launch file manager: {e}"));
                 }
@@ -1161,8 +1161,20 @@ impl CockpitApp {
     }
 
     fn open_file(&mut self, p: &Path) {
-        if let Err(e) = launch::open_default(p) {
-            self.toast_err(format!("Could not open {}: {e}", p.display()));
+        match launch::open_default(p, &self.user.approved_programs) {
+            Ok(None) => {}
+            Ok(Some(stamp)) => {
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                self.actions.push(Action::Confirm {
+                    title: "Run Program".into(),
+                    message: format!(
+                        "\u{201c}{name}\u{201d} is a program. It will run with access to everything your account can reach.\n\n\
+                         Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
+                    ),
+                    then: Box::new(Action::RunProgram(stamp)),
+                });
+            }
+            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
         }
     }
 
@@ -1352,6 +1364,16 @@ impl CockpitApp {
                 self.user.layouts.insert(name.clone(), self.ws.layout());
                 self.user_dirty = true;
                 self.toast(format!("Saved layout \"{name}\""));
+            }
+            Action::RunProgram(stamp) => {
+                let path = PathBuf::from(&stamp.path);
+                if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
+                    self.toast_err(format!("{} changed after you were asked; open it again to confirm", path.display()));
+                } else {
+                    self.user.approved_programs.approve(stamp);
+                    self.user_dirty = true;
+                    self.open_file(&path);
+                }
             }
             Action::Confirm { title, message, then } => {
                 self.popup = Some(Popup::Dialog(Dialog::Confirm { title, message, then: *then }));

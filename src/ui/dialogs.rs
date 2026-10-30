@@ -125,7 +125,7 @@ fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Bu
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
-    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_)) || title.to_lowercase().contains("delete")
+    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_) | Action::RunProgram(_)) || title.to_lowercase().contains("delete")
 }
 
 fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, then: &Action) -> bool {
@@ -136,7 +136,8 @@ fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, the
     if escape {
         return false;
     }
-    if enter {
+    // Running a program needs a click: a held Enter (key repeat) must not confirm it.
+    if enter && !matches!(then, Action::RunProgram(_)) {
         sh.act(then.clone());
         return false;
     }

@@ -879,7 +879,10 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
         Some(Thumbnailer {
             name: "cockpit-ffmpeg".into(),
             try_exec: None,
-            exec: ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", "%i", "-frames:v", "1",
+            // Local files only: playlists inside untrusted videos must not fetch URLs.
+            // Audio, subtitle and data streams are never decoded.
+            exec: ["ffmpeg", "-v", "error", "-nostdin", "-y", "-protocol_whitelist", "file", "-i", "%i",
+                "-an", "-sn", "-dn", "-frames:v", "1",
                 "-vf", "scale=%s:%s:force_original_aspect_ratio=decrease", "-threads", "1", "%o"]
                 .into_iter().map(String::from).collect(),
             mime_types: Vec::new(),
