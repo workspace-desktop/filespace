@@ -131,7 +131,7 @@ pub fn compute_visible(tab: &Tab, cfg: &Config, stats: &dyn Fn(&Path) -> Option<
         // Big folder, plain sort: reuse the full sorted order of this listing (cached per
         // listing + sort spec) and keep only the matching items — a linear pass instead of
         // a 100k-element sort on every filter keystroke.
-        let rank = sorted_rank(entries, Arc::as_ptr(&tab.listing.entries) as usize, spec, ff);
+        let rank = sorted_rank(&tab.listing.entries, spec, ff);
         items.par_sort_unstable_by_key(|it| rank[it.idx]);
     } else if items.len() > PAR_THRESHOLD {
         items.par_sort_unstable_by(cmp);
@@ -326,12 +326,15 @@ pub fn format_size(bytes: u64) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Position of every entry in the full sorted order of a listing, cached for the most
-/// recent few (listing, sort spec) combinations.
-fn sorted_rank(entries: &[Entry], listing_id: usize, spec: SortSpec, folders_first: bool) -> Arc<Vec<u32>> {
-    type Key = (usize, usize, SortKey, bool, bool);
+/// recent few (listing, sort spec) combinations. The cache holds a `Weak` to each listing,
+/// which keeps its allocation reserved: a new listing can never reuse a cached address.
+fn sorted_rank(listing: &Arc<Vec<Entry>>, spec: SortSpec, folders_first: bool) -> Arc<Vec<u32>> {
+    type Key = (std::sync::Weak<Vec<Entry>>, SortKey, bool, bool);
     static CACHE: std::sync::Mutex<Vec<(Key, Arc<Vec<u32>>)>> = std::sync::Mutex::new(Vec::new());
-    let key: Key = (listing_id, entries.len(), spec.key, spec.ascending, folders_first);
-    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())) {
+    let entries: &[Entry] = listing;
+    let key: Key = (Arc::downgrade(listing), spec.key, spec.ascending, folders_first);
+    let same = |a: &Key, b: &Key| a.0.ptr_eq(&b.0) && (a.1, a.2, a.3) == (b.1, b.2, b.3);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| c.iter().find(|(k, _)| same(k, &key)).map(|(_, v)| v.clone())) {
         return hit;
     }
     let mut all: Vec<Item> = (0..entries.len()).map(|idx| Item { idx, group: 0, score: 0, size: None }).collect();
@@ -342,7 +345,7 @@ fn sorted_rank(entries: &[Entry], listing_id: usize, spec: SortSpec, folders_fir
     }
     let rank = Arc::new(rank);
     if let Ok(mut c) = CACHE.lock() {
-        c.retain(|(k, _)| *k != key);
+        c.retain(|(k, _)| !same(k, &key));
         c.insert(0, (key, rank.clone()));
         c.truncate(6);
     }
@@ -542,6 +545,17 @@ mod tests {
     }
     fn dir(name: &str) -> Entry {
         ent(name, EntryKind::Dir, 0)
+    }
+
+    #[test]
+    fn sorted_rank_is_per_listing_not_per_address() {
+        let spec = SortSpec { key: SortKey::Name, ascending: true };
+        let a = Arc::new(vec![file("b", 1), file("a", 1)]);
+        assert_eq!(*sorted_rank(&a, spec, false), vec![1, 0]);
+        drop(a);
+        // same length, freed predecessor: must not get the cached order
+        let b = Arc::new(vec![file("a", 1), file("b", 1)]);
+        assert_eq!(*sorted_rank(&b, spec, false), vec![0, 1]);
     }
 
     fn tab_with(entries: Vec<Entry>) -> Tab {
