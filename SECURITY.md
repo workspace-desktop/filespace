@@ -6,9 +6,12 @@ Cockpit has no releases yet. Security fixes go to the latest `main` branch only.
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through GitHub's
-[private vulnerability reporting](https://github.com/Silas-Vogt-Softwaresystem/Cockpit/security/advisories/new)
-(Security → Report a vulnerability). Do not open a public issue.
+Email [silas@silas.systems](mailto:silas@silas.systems) to report vulnerabilities
+privately. Do not include exploit details in a public issue.
+
+You can also use GitHub's
+[Report a vulnerability form](https://github.com/Silas-Vogt-Softwaresystem/Cockpit/security/advisories/new)
+when it is available for this repository. If GitHub does not show the form, use email.
 
 Include the affected commit, steps to reproduce, and the impact you observed.
 

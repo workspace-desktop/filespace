@@ -178,7 +178,7 @@ thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-contro
 ### Build
 
 ```sh
-cargo run --release -- ~/Downloads        # run from the source tree
+cargo run --locked --release -- ~/Downloads        # run from the source tree
 ./packaging/install.sh                    # install to ~/.local (binary + .desktop entry)
 ./packaging/install.sh --default          # also make it the default handler for folders
 ```
@@ -200,6 +200,8 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
 - Moving across filesystems syncs the copies to disk before removing anything. A source
   that changed during the copy is kept.
 - Overwritten items go to the trash, so Undo can bring them back.
+- Undo checks the identity, size and modification time captured when a file was
+  created and skips changed files.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
   devices) are never opened. Opt-in source control runs only the tools you installed and
   configured, never commands named by a repository's own config.
@@ -306,3 +308,9 @@ This does not delete folders or change bookmarks.
 
 Cockpit is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
 upstream MIT/Apache-2.0 licenses.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and pull-request
+guidelines, [SECURITY.md](SECURITY.md) for private vulnerability reporting, and
+[CHANGELOG.md](CHANGELOG.md) for changes toward the first release.

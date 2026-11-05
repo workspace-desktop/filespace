@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 8 * * 1'
 
 permissions:
   contents: read
@@ -14,46 +17,84 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
 
 jobs:
   build:
-    name: Build, test and lint
-    runs-on: ubuntu-latest
+    name: Rust ${{ matrix.toolchain }}
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ['1.95.0', '1.96.0']
     steps:
-      - uses: actions/checkout@v4
-      # The egui edition loads Wayland, X11, xkbcommon and GL at runtime and only
-      # needs a C compiler to build. The experimental GPUI edition links
-      # xkbcommon(-x11) and finds fontconfig/freetype through pkg-config.
-      - name: Install system packages
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             libxkbcommon-dev libxkbcommon-x11-dev libfontconfig-dev libfreetype-dev
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked
-      - run: cargo test --locked
-      - run: cargo clippy --all-targets --locked
-      - name: Check the experimental GPUI edition
-        run: cargo check --features gpui-ui --bins --locked
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check both editions (including MSRV)
+        run: cargo check --locked --all-features --bins
+      - name: Check formatting
+        if: matrix.toolchain == '1.96.0'
+        run: cargo fmt --all -- --check
+      - name: Install integration-test tools
+        if: matrix.toolchain == '1.96.0'
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            git mercurial brz libarchive-tools zip unzip p7zip-full
+          curl -fsSL --retry 3 \
+            https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz \
+            -o "$RUNNER_TEMP/jj.tar.gz"
+          echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  $RUNNER_TEMP/jj.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/jj-bin"
+          tar -xzf "$RUNNER_TEMP/jj.tar.gz" -C "$RUNNER_TEMP/jj-bin" ./jj
+          echo "$RUNNER_TEMP/jj-bin" >> "$GITHUB_PATH"
+      - name: Build
+        if: matrix.toolchain == '1.96.0'
+        run: cargo build --locked
+      - name: Test with an isolated profile
+        if: matrix.toolchain == '1.96.0'
+        env:
+          XDG_CONFIG_HOME: ${{ runner.temp }}/cockpit/config
+          XDG_DATA_HOME: ${{ runner.temp }}/cockpit/data
+          XDG_CACHE_HOME: ${{ runner.temp }}/cockpit/cache
+          XDG_STATE_HOME: ${{ runner.temp }}/cockpit/state
+          COCKPIT_CONFIG_DIR: ${{ runner.temp }}/cockpit/profile
+        run: |
+          git --version
+          hg --version
+          jj --version
+          brz --version
+          cargo test --locked
+          python3 scripts/test-benchmark-media.py
+      - name: Lint
+        if: matrix.toolchain == '1.96.0'
+        run: cargo clippy --locked --all-targets -- -D warnings
 
   deny:
-    name: cargo-deny (${{ matrix.checks }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        checks:
-          - advisories
-          - bans licenses sources
-    # New advisories appear independently of code changes; report them without
-    # blocking unrelated pull requests.
-    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    name: Dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          command: check ${{ matrix.checks }}
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+        with:
+          rust-version: 1.96.0
+          arguments: --locked --all-features
+          command: check
+          # Keep maintenance notices visible; vulnerabilities still fail this job.
+          command-arguments: --warn unmaintained
