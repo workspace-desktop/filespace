@@ -83,6 +83,10 @@ fn discover(path: &Path, enabled: [bool; 4]) -> Option<(PathBuf, System)> {
 /// Bound both wall time and stored output, including helpers spawned by a CLI.
 fn run(system: System, root: &Path, args: &[&str]) -> Result<String, String> {
     let mut command = Command::new(system.command());
+    if system == System::Hg {
+        // Even `identify` can run Git in a subrepo, bypassing our Git safety args.
+        command.args(["--config", "subrepos.allowed=False"]);
+    }
     command
         .current_dir(root)
         .args(args)
@@ -1012,6 +1016,86 @@ mod tests {
         let repo = inspect(&root.join("new.txt"), [false, false, false, true]).unwrap();
         assert!(repo.selection.contains("? new.txt"), "{}", repo.tooltip());
         assert!(!hook_ran.exists() && !extension_ran.exists());
+    }
+    #[test]
+    fn mercurial_does_not_run_commands_in_git_subrepositories() {
+        if Command::new("hg").arg("--version").output().is_err() {
+            return;
+        }
+        let f = Fixture::new("hg-git-subrepo");
+        let root = f.0.join("repo");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        command(&root, "hg", &["init"]);
+        command(&sub, "git", &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("tracked.txt"), "fixture").unwrap();
+        git_commit_all(&sub);
+        let revision = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&sub)
+            .output()
+            .unwrap();
+        assert!(revision.status.success());
+        std::fs::write(root.join(".hgsub"), "sub = [git]sub\n").unwrap();
+        std::fs::write(
+            root.join(".hgsubstate"),
+            format!(
+                "{} sub\n",
+                String::from_utf8(revision.stdout).unwrap().trim()
+            ),
+        )
+        .unwrap();
+        command(&root, "hg", &["add", ".hgsub", ".hgsubstate"]);
+        command(
+            &root,
+            "hg",
+            &[
+                "--config",
+                "subrepos.git:allowed=True",
+                "commit",
+                "-u",
+                "Fixture <fixture@example.invalid>",
+                "-m",
+                "fixture",
+            ],
+        );
+        let (fsmonitor, marker) = tripwire(&f.0, "subrepo-fsmonitor", "exit 1");
+        command(
+            &sub,
+            "git",
+            &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+        );
+        // Equivalent to a trusted user enabling Git subrepos in their Mercurial config.
+        let args = [
+            "--config",
+            "subrepos.git:allowed=True",
+            "identify",
+            "--id",
+            "--branch",
+            "--bookmarks",
+        ];
+        let result = run(System::Hg, &root, &args);
+        assert!(
+            !marker.exists(),
+            "Mercurial executed the subrepo's fsmonitor"
+        );
+        assert!(result.is_err_and(|error| error.contains("subrepo")));
+        let plain = Command::new("hg")
+            .args(args)
+            .current_dir(&root)
+            .env("HGRCSKIPREPO", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            plain.status.success(),
+            "{}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        assert!(
+            marker.exists(),
+            "The unprotected command did not exercise fsmonitor"
+        );
     }
     #[test]
     fn git_filter_names_that_are_not_utf8_are_refused() {
