@@ -501,11 +501,10 @@ fn at_combo(ui: &mut egui::Ui, salt: &str, at: &mut InsertAt, edit: &mut Option<
             }
         }
     });
-    if let InsertAt::Position(p) = &mut v {
-        if ui.add(egui::DragValue::new(p).range(0..=255)).changed() {
+    if let InsertAt::Position(p) = &mut v
+        && ui.add(egui::DragValue::new(p).range(0..=255)).changed() {
             *edit = Some(key.clone());
         }
-    }
     if v != *at {
         *at = v;
         *edit = Some(format!("{key}.combo"));

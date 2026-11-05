@@ -708,11 +708,10 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
             }
             None => {}
         }
-    } else if !palette::take_key(ctx, Key::Escape).is_empty() {
-        if state.pending_bind.take().is_none() {
+    } else if !palette::take_key(ctx, Key::Escape).is_empty()
+        && state.pending_bind.take().is_none() {
             return (false, None);
         }
-    }
 
     let id = Id::new("cockpit_options");
     let just_opened = std::mem::replace(&mut state.just_opened, false);

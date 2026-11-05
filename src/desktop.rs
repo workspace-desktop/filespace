@@ -366,11 +366,10 @@ fn apply_gtk_ini(s: &mut DesktopSettings, text: &str) {
     if let Some(t) = get("gtk-icon-theme-name") {
         s.icon_theme = t.to_string();
     }
-    if let Some(d) = get("gtk-application-prefer-dark-theme") {
-        if matches!(d, "1" | "true" | "TRUE" | "True") {
+    if let Some(d) = get("gtk-application-prefer-dark-theme")
+        && matches!(d, "1" | "true" | "TRUE" | "True") {
             s.prefer_dark = Some(true);
         }
-    }
     if s.prefer_dark.is_none() && get("gtk-theme-name").is_some_and(theme_name_is_dark) {
         s.prefer_dark = Some(true);
     }
@@ -517,11 +516,10 @@ fn apply_lxqt(s: &mut DesktopSettings, text: &str) {
     if let Some((f, pt)) = ini_get(&ini, "Qt", "font").or_else(|| ini_get(&ini, "General", "font")).and_then(parse_qt_font) {
         (s.font_family, s.font_size_pt) = (f, pt);
     }
-    if let Some(t) = ini_get(&ini, "General", "theme") {
-        if theme_name_is_dark(t) {
+    if let Some(t) = ini_get(&ini, "General", "theme")
+        && theme_name_is_dark(t) {
             s.prefer_dark = Some(true);
         }
-    }
 }
 
 fn portal_read(key: &str) -> Option<String> {

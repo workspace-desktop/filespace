@@ -640,7 +640,7 @@ impl<'a> Runner<'a> {
             }
         }
         let _ = events.send(OpEvent::Finished { id: job.id, state, touched_dirs: touched, created, undo });
-        crate::ui::wake::request(&ctx);
+        crate::ui::wake::request(ctx);
     }
 
     fn canceled(&self) -> bool {
@@ -658,7 +658,7 @@ impl<'a> Runner<'a> {
                 s.status = self.st.clone();
             }
         }
-        crate::ui::wake::request(&self.ctx);
+        crate::ui::wake::request(self.ctx);
     }
 
     fn set_state(&mut self, s: JobState) {

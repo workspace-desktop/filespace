@@ -82,8 +82,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 ip.multiply_opacity(0.45);
             }
             let mut drew = false;
-            if thumbs && !e.is_dir() && sh.assets.can_thumbnail(&e.path) {
-                if let Asset::Ready { tex, size } = sh.assets.thumbnail(&e.path, e.modified, (zoom * ppp).round() as u32) {
+            if thumbs && !e.is_dir() && sh.assets.can_thumbnail(&e.path)
+                && let Asset::Ready { tex, size } = sh.assets.thumbnail(&e.path, e.modified, (zoom * ppp).round() as u32) {
                     let (w, h) = (size[0] as f32 / ppp, size[1] as f32 / ppp);
                     let s = (zoom / w.max(1.0)).min(zoom / h.max(1.0)).min(4.0);
                     let r = Rect::from_center_size(icon_rect.center(), vec2(w * s, h * s));
@@ -93,7 +93,6 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     }
                     drew = true;
                 }
-            }
             if !drew {
                 icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
                 // folders show a peek of what's inside (thumbnails of their first images/videos)
@@ -119,7 +118,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 painter.galley(egui::pos2(name_rect.center().x, name_rect.top()), g, color);
             }
             let (size_text, pending, _) = size_info(e, sh);
-            if !size_text.is_empty() && !(pending && size_text == "—") {
+            if !(size_text.is_empty() || pending && size_text == "—") {
                 let c = if selected { theme.selection_text.gamma_multiply(0.75) } else { theme.text_dim };
                 let c = if pending || cut { c.gamma_multiply(0.6) } else { c };
                 painter.text(

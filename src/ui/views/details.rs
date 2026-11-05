@@ -170,11 +170,10 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             let cc = if active { theme.accent } else { theme.text_dim.gamma_multiply(0.7) };
             painter.text(cp, ca, caret, FontId::proportional(env.small.size), cc);
         }
-        if resp.clicked() {
-            if let Some((_, cmd)) = c.sort() {
+        if resp.clicked()
+            && let Some((_, cmd)) = c.sort() {
                 sh.run(cmd);
             }
-        }
         if c != Col::Name {
             // resize handle on the left edge of each metadata column
             painter.vline(r.left(), r.y_range().shrink(8.0), Stroke::new(1.0, theme.separator));
@@ -399,11 +398,10 @@ fn max_visible_size(ui: &Ui, tab: &Tab, items: &[&Entry], sh: &Shared) -> u64 {
     let id = Id::new(("details_max_size", tab.id));
     let ptr = std::sync::Arc::as_ptr(&tab.listing.entries) as usize;
     let cached: Option<MaxCache> = ui.ctx().data(|d| d.get_temp(id));
-    if let Some(c) = cached {
-        if c.entries == ptr && c.len == items.len() && c.at.elapsed() < Duration::from_millis(250) {
+    if let Some(c) = cached
+        && c.entries == ptr && c.len == items.len() && c.at.elapsed() < Duration::from_millis(250) {
             return c.max;
         }
-    }
     let mut max = 0u64;
     for e in items {
         let b = if e.is_dir() {

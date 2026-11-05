@@ -287,11 +287,10 @@ impl Keymap {
                 continue;
             }
             for k in self.keys_for(other) {
-                if let Some(c) = Chord::parse(&k) {
-                    if mine.contains(&c) {
+                if let Some(c) = Chord::parse(&k)
+                    && mine.contains(&c) {
                         out.push((c.display(), other));
                     }
-                }
             }
         }
         out

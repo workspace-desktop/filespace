@@ -52,11 +52,10 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     // Any press inside the panel focuses it (before other actions of this frame).
     if !focused {
         let press = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
-        if let Some(p) = press {
-            if rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()) {
+        if let Some(p) = press
+            && rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()) {
                 sh.act(Action::FocusPanel(pid));
             }
-        }
     }
 
     let strip = Rect::from_min_size(rect.min, vec2(rect.width(), STRIP_H));
@@ -388,8 +387,8 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
 
     // dragging a tab over this strip: show the insertion point; drop → move
     if let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(ui.ctx()) {
-        if let Some(p) = ui.ctx().pointer_latest_pos() {
-            if strip.contains(p) && !tab_rects.is_empty() {
+        if let Some(p) = ui.ctx().pointer_latest_pos()
+            && strip.contains(p) && !tab_rects.is_empty() {
                 let idx = tab_rects.iter().position(|r| p.x < r.center().x).unwrap_or(tab_rects.len());
                 let x = if idx < tab_rects.len() { tab_rects[idx].left() - 2.0 } else { tab_rects[idx - 1].right() + 2.0 };
                 let x = x.clamp(left, right + 2.0);
@@ -406,17 +405,15 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     }
                 }
             }
-        }
         // floating label for the dragged tab
-        if drag.panel == pid {
-            if let (Some(p), Some(t)) = (ui.ctx().pointer_latest_pos(), panel.tabs.get(drag.index)) {
+        if drag.panel == pid
+            && let (Some(p), Some(t)) = (ui.ctx().pointer_latest_pos(), panel.tabs.get(drag.index)) {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("tab_drag_preview")));
                 let g = painter.layout_no_wrap(format!("{}  {}", ph::FOLDER, t.title()), font.clone(), theme.text);
                 let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size() + vec2(20.0, 12.0));
                 painter.rect(r, 8.0, theme.popup, Stroke::new(1.0, theme.accent), StrokeKind::Inside);
                 painter.galley(r.min + vec2(10.0, 6.0), g, theme.text);
             }
-        }
     }
     for a in actions {
         sh.act(a);
@@ -919,12 +916,11 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     };
     let dir = [(ph::SORT_ASCENDING, asc_label), (ph::SORT_DESCENDING, desc_label)];
     let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
-    if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false) {
-        if i != cur {
+    if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false)
+        && i != cur {
             tab.prefs.sort.ascending = i == 0;
             view_changed(tab);
         }
-    }
 
     // ---- grouping
     section_label(ui, theme, "Group by");
@@ -1309,14 +1305,13 @@ fn put_cursor_on_first(tab: &mut Tab) {
         .cursor
         .as_deref()
         .is_some_and(|c| tab.visible.order.iter().any(|&i| entries.get(i).is_some_and(|e| e.path == c)));
-    if !visible_has_cursor {
-        if let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i)) {
+    if !visible_has_cursor
+        && let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i)) {
             let p = e.path.clone();
             tab.cursor = Some(p.clone());
             tab.selection = [p.clone()].into_iter().collect();
             tab.anchor = Some(p);
         }
-    }
     tab.scroll_to_cursor = true;
 }
 
@@ -1337,11 +1332,10 @@ fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
     }
     let key = (std::sync::Arc::as_ptr(&tab.listing.entries) as usize, tab.selection.len(), x);
     let id = Id::new(("sel_bytes", tab.id));
-    if let Some(c) = ui.ctx().data(|d| d.get_temp::<SelCache>(id)) {
-        if c.key == key {
+    if let Some(c) = ui.ctx().data(|d| d.get_temp::<SelCache>(id))
+        && c.key == key {
             return c.bytes;
         }
-    }
     let mut bytes = 0u64;
     for e in tab.listing.entries.iter() {
         if tab.selection.contains(&e.path) {

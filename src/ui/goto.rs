@@ -347,11 +347,10 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
     if keys.tab {
         complete(state);
     }
-    if let Some(m) = keys.accept {
-        if accept(state, sh, m) {
+    if let Some(m) = keys.accept
+        && accept(state, sh, m) {
             return false;
         }
-    }
 
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     if std::mem::take(&mut state.cursor_to_end) {

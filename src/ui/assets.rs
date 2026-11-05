@@ -892,7 +892,11 @@ fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, ca
     let mut rgba = pixmap.take();
     for pixel in rgba.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
-        if a > 0 { for c in &mut pixel[..3] { *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8; } }
+        for c in &mut pixel[..3] {
+            if let Some(value) = (*c as u32 * 255 + a / 2).checked_div(a) {
+                *c = value.min(255) as u8;
+            }
+        }
     }
     Ok((image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?, dims))
 }

@@ -49,7 +49,7 @@ impl Player {
             if cancelled.load(Ordering::Acquire) {
                 return;
             }
-            if let Err(error) = run(&ctx, path, playing, volume, rx, &out, &cancelled, decoder_threads) {
+            if let Err(error) = run(&ctx, path, StartOptions { playing, volume, decoder_threads }, rx, &out, &cancelled) {
                 out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
                 crate::ui::wake::request(&ctx);
             }
@@ -261,21 +261,25 @@ impl Engine {
     }
 }
 
+struct StartOptions {
+    playing: bool,
+    volume: f64,
+    decoder_threads: usize,
+}
+
 fn run(
     ctx: &egui::Context,
     path: PathBuf,
-    playing: bool,
-    volume: f64,
+    options: StartOptions,
     rx: crossbeam_channel::Receiver<Command>,
     output: &Mutex<Status>,
     stop: &AtomicBool,
-    decoder_threads: usize,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
     // file replacement races and prevents opening a FIFO disguised as a media file.
     let file = crate::fs::launch::open_regular_file(&path).map_err(|e| format!("Cannot open media: {e}"))?;
-    let engine = Engine::new(!playing, volume, decoder_threads)?;
+    let engine = Engine::new(!options.playing, options.volume, options.decoder_threads)?;
     let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
     engine.command(&[c"loadfile", &input])?;
     let mut status = Status::default();
@@ -386,7 +390,7 @@ fn run(
         }
         if changed {
             *output.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-            crate::ui::wake::request(&ctx);
+            crate::ui::wake::request(ctx);
         }
         std::thread::sleep(Duration::from_millis(10));
     }

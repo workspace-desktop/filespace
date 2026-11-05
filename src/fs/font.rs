@@ -283,8 +283,7 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         ));
     }
     svg.push_str("</g></svg>");
-    let mut options = usvg::Options::default();
-    options.fontdb = std::sync::Arc::new(db);
+    let options = usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
     let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());

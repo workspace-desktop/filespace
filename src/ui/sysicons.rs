@@ -1080,7 +1080,7 @@ mod tests {
         assert_eq!(file(&idx.lookup_first(&["text-x-rust", "text-x-generic"], 32, 1)), "Adw/scalable/mimetypes/text-x-generic.svg");
         assert_eq!(file(&idx.lookup_first(&["text-x-rust", "nothing"], 32, 1)), "Legacy/32x32/mimetypes/text-x-rust.png");
         // missing theme falls back to an installed default (none here) -> hicolor
-        let idx = ThemeIndex::build_in("NotInstalled", &[sys.clone()], None);
+        let idx = ThemeIndex::build_in("NotInstalled", std::slice::from_ref(&sys), None);
         assert_eq!(idx.name, "hicolor");
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1109,7 +1109,7 @@ mod tests {
         std::os::unix::fs::symlink("16", b.join("mimetypes/16@2x")).unwrap();
         touch(&b.join("mimetypes/64/text-plain.svg"));
         std::os::unix::fs::symlink("text-plain.svg", b.join("mimetypes/64/text-x-generic.svg")).unwrap();
-        let idx = ThemeIndex::build_in("Brz", &[root.clone()], None);
+        let idx = ThemeIndex::build_in("Brz", std::slice::from_ref(&root), None);
         assert_eq!(idx.chain(), vec!["Brz"]); // no hicolor installed in this fake root
         assert_eq!(file(&idx.lookup("folder", 16, 1)), "Brz/places/16/folder.svg");
         assert_eq!(file(&idx.lookup("folder", 16, 2)), "Brz/places/16@2x/folder.svg");

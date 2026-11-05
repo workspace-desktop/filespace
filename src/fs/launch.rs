@@ -1383,8 +1383,7 @@ mod tests {
             file: PathBuf::new(),
             path: None,
         };
-        let mut db = AppDb::default();
-        db.entries = vec![mk("b.desktop", "Bravo", &["text/plain"]), mk("a.desktop", "Alpha", &["text/plain"]), mk("r.desktop", "Rusty", &["text/x-rust"])];
+        let mut db = AppDb { entries: vec![mk("b.desktop", "Bravo", &["text/plain"]), mk("a.desktop", "Alpha", &["text/plain"]), mk("r.desktop", "Rusty", &["text/x-rust"])], ..Default::default() };
         for (i, e) in db.entries.iter().enumerate() {
             db.by_id.insert(e.id.clone(), i);
         }

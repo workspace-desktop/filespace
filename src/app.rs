@@ -1143,8 +1143,8 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
-                if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab) {
-                    if let Some(t) = self.tab_mut(id) {
+                if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
+                    && let Some(t) = self.tab_mut(id) {
                         t.pending_cursor = Some(path.clone());
                         t.pending_select = vec![path.clone()];
                         if t.listing.entries.iter().any(|entry| entry.path == path) {
@@ -1153,7 +1153,6 @@ impl CockpitApp {
                             t.selection.insert(path);
                         }
                     }
-                }
             }
             Action::Open { path, dest } => {
                 if path.is_dir() {
@@ -1208,11 +1207,10 @@ impl CockpitApp {
             }
             Action::FocusPanel(id) => self.ws.focused = id,
             Action::ActivateTab { panel, index } => {
-                if let Some(p) = self.ws.panel_mut(panel) {
-                    if index < p.tabs.len() {
+                if let Some(p) = self.ws.panel_mut(panel)
+                    && index < p.tabs.len() {
                         p.active = index;
                     }
-                }
                 self.ws.focused = panel;
             }
             Action::CloseTabAt { panel, index } => self.ws.close_tab(panel, index),
@@ -1362,12 +1360,11 @@ impl CockpitApp {
                     let expanded = &t.tree_expanded;
                     let keep = |p: &Path| present.contains(p) || p.parent().is_some_and(|d| expanded.contains(d));
                     t.selection.retain(|p| keep(p));
-                    if let Some(pc) = t.pending_cursor.take() {
-                        if present.contains(pc.as_path()) {
+                    if let Some(pc) = t.pending_cursor.take()
+                        && present.contains(pc.as_path()) {
                             t.cursor = Some(pc);
                             t.scroll_to_cursor = true;
                         }
-                    }
                     if t.cursor.as_deref().is_some_and(|c| !keep(c)) {
                         t.cursor = None;
                         t.cursor_hint = old_cursor_index;
@@ -1448,20 +1445,17 @@ impl CockpitApp {
                     self.undo_stack.remove(0);
                 }
             }
-            if let Some(clip_gen) = self.cut_jobs.remove(&id) {
-                if state == JobState::Completed {
+            if let Some(clip_gen) = self.cut_jobs.remove(&id)
+                && state == JobState::Completed {
                     self.clipboard.clear_if(clip_gen);
                 }
-            }
             let origin = self.job_tabs.remove(&id);
-            if let Some((tab, rename)) = origin {
-                if !created.is_empty() {
-                    if let Some(t) = self.ws.find_tab_mut(tab) {
+            if let Some((tab, rename)) = origin
+                && !created.is_empty()
+                    && let Some(t) = self.ws.find_tab_mut(tab) {
                         t.pending_select = created.clone();
                         t.pending_rename = rename && created.len() == 1;
                     }
-                }
-            }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
             }
@@ -1541,11 +1535,10 @@ impl CockpitApp {
     }
 
     fn refresh_mounts(&mut self) {
-        if let Some(m) = self.mounts_bg.take() {
-            if m != self.mounts_cache {
+        if let Some(m) = self.mounts_bg.take()
+            && m != self.mounts_cache {
                 self.mounts_cache = m;
             }
-        }
         if self.mounts_refreshed.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.mounts_refreshed = Some(Instant::now());
             // statvfs can hang on dead network mounts: never call it on the UI thread.
@@ -1587,12 +1580,11 @@ impl CockpitApp {
                     Default::default()
                 };
                 t.visible_dirty = false;
-                if let Some(i) = t.cursor_hint.take() {
-                    if t.cursor.is_none() && !t.visible.order.is_empty() {
+                if let Some(i) = t.cursor_hint.take()
+                    && t.cursor.is_none() && !t.visible.order.is_empty() {
                         let idx = t.visible.order[i.min(t.visible.order.len() - 1)];
                         t.cursor = Some(t.listing.entries[idx].path.clone());
                     }
-                }
             }
             crate::ui::views::columns::prepare(t, cfg, dirs, changed);
         }
@@ -1624,15 +1616,14 @@ impl CockpitApp {
                                 && (c.shift == modifiers.shift || shift_insensitive(*key))
                                 && key_matches(&c.key, *key)
                         });
-                        if let Some((_, id)) = hit {
-                            if !restricted || allowed_while_typing(*id) {
+                        if let Some((_, id)) = hit
+                            && (!restricted || allowed_while_typing(*id)) {
                                 consumed = true;
                                 key_consumed = true;
                                 if !*repeat || repeatable(*id) {
                                     fired.push(*id);
                                 }
                             }
-                        }
                     }
                     egui::Event::PointerButton { button, pressed: true, .. } if !restricted => {
                         let name = match button {
@@ -1640,13 +1631,12 @@ impl CockpitApp {
                             egui::PointerButton::Extra2 => "Mouse5",
                             _ => "",
                         };
-                        if !name.is_empty() {
-                            if let Some((_, id)) =
+                        if !name.is_empty()
+                            && let Some((_, id)) =
                                 bindings.iter().find(|(c, _)| !c.ctrl && !c.alt && !c.shift && c.key == name)
                             {
                                 fired.push(*id);
                             }
-                        }
                     }
                     egui::Event::Text(t) if !restricted => {
                         // type-to-filter: printable text that is not part of a command chord
@@ -1692,11 +1682,10 @@ impl CockpitApp {
         if !self.cfg.show_inspector {
             self.inspector.stop_playback();
         }
-        if let Some(d) = self.desktop_watcher.poll() {
-            if d != self.desktop {
+        if let Some(d) = self.desktop_watcher.poll()
+            && d != self.desktop {
                 self.set_desktop(ctx, d);
             }
-        }
         // while following the desktop, cfg.ui_font_size mirrors the effective size so every
         // reader of it (sidebar, inspector, Options slider) sees the real value
         if self.cfg.ui_font_follow_system {

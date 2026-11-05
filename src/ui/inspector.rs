@@ -362,7 +362,7 @@ pub fn decode_text(mut buf: Vec<u8>, truncated: bool) -> TextDoc {
         let mut units = units;
         // A read boundary may cut a surrogate pair in half.
         if truncated && units.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) { units.pop(); }
-        let lossy = String::from_utf16(&units).is_err() || (!truncated && buf.len() % 2 != 0);
+        let lossy = String::from_utf16(&units).is_err() || (!truncated && !buf.len().is_multiple_of(2));
         let mut doc = decode_text(String::from_utf16_lossy(&units).into_bytes(), truncated);
         doc.lossy = lossy;
         doc.encoding = if little { "UTF-16 LE" } else { "UTF-16 BE" };
@@ -1156,16 +1156,15 @@ fn player_view(ui: &mut egui::Ui, playback: &mut Playback, sh: &mut Shared, path
         } else {
             match playback.audio.result() {
                 Some(Ok(texture)) => {
-                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().min(320.).max(1.)));
+                    let plot = Rect::from_center_size(area.center(), vec2(area.width(), area.height().clamp(1., 320.)));
                     ui.painter().rect_filled(plot, 0., Color32::from_rgb(20,20,24));
                     ui.painter().image(texture.id(), plot, Rect::from_min_max(Pos2::ZERO, pos2(1.,1.)), Color32::WHITE);
                     let x = plot.left() + plot.width() * crate::ui::audio_visual::fraction(status.position, status.duration);
                     ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(4.,Color32::BLACK));
                     ui.painter().line_segment([pos2(x,plot.top()),pos2(x,plot.bottom())], egui::Stroke::new(2.,Color32::WHITE));
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag()).on_hover_text("Click or drag to seek");
-                    if hit.clicked() || hit.dragged() {
-                        if let Some(pos) = hit.interact_pointer_pos() { player.seek(((pos.x-plot.left()) / plot.width()).clamp(0.,1.) as f64 * status.duration); }
-                    }
+                    if (hit.clicked() || hit.dragged())
+                        && let Some(pos) = hit.interact_pointer_pos() { player.seek(((pos.x-plot.left()) / plot.width()).clamp(0.,1.) as f64 * status.duration); }
                     ui.painter().text(plot.left_bottom()+vec2(0.,8.), egui::Align2::LEFT_TOP, "0:00", FontId::proportional(12.),t.text_dim);
                     ui.painter().text(plot.right_bottom()+vec2(0.,8.), egui::Align2::RIGHT_TOP, timestamp(status.duration), FontId::proportional(12.),t.text_dim);
                     if sh.cfg.inspector_audio_view == AudioView::Spectrogram {

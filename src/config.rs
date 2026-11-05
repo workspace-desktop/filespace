@@ -281,11 +281,10 @@ impl UserData {
         }
         let mut cur = dir.parent();
         while let Some(p) = cur {
-            if let Some(r) = self.folder_rules.get(p) {
-                if r.recursive {
+            if let Some(r) = self.folder_rules.get(p)
+                && r.recursive {
                     return Some(r.prefs.clone());
                 }
-            }
             cur = p.parent();
         }
         None
@@ -341,9 +340,9 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<Strin
 /// Load the config. If it fails to parse only because of key bindings / favorites (e.g. a
 /// command id from another version), drop those two fields instead of resetting everything.
 pub fn load_config(path: &Path) -> (Config, Option<String>) {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if serde_json::from_str::<Config>(&text).is_err() {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
+    if let Ok(text) = std::fs::read_to_string(path)
+        && serde_json::from_str::<Config>(&text).is_err()
+            && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
                 if let Some(obj) = v.as_object_mut() {
                     obj.remove("keymap");
                     obj.remove("favorite_commands");
@@ -352,8 +351,6 @@ pub fn load_config(path: &Path) -> (Config, Option<String>) {
                     return (c, Some("Some key bindings in config.json were not recognized and were reset".into()));
                 }
             }
-        }
-    }
     load_json(path)
 }
 
@@ -377,11 +374,10 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
         let _ = std::fs::copy(path, path.with_extension("json.bak"));
     }
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir) {
             let _ = d.sync_all();
         }
-    }
     Ok(())
 }
 
@@ -415,10 +411,8 @@ mod tests {
     #[test]
     fn folder_rule_precedence() {
         let mut u = UserData::default();
-        let mut grid = ViewPrefs::default();
-        grid.mode = crate::model::ViewMode::Grid;
-        let mut list = ViewPrefs::default();
-        list.mode = crate::model::ViewMode::List;
+        let grid = ViewPrefs { mode: crate::model::ViewMode::Grid, ..Default::default() };
+        let list = ViewPrefs { mode: crate::model::ViewMode::List, ..Default::default() };
         u.folder_rules.insert("/a".into(), FolderRule { prefs: grid.clone(), recursive: true });
         u.folder_rules.insert("/a/b".into(), FolderRule { prefs: list.clone(), recursive: false });
         let d = ViewPrefs::default();

@@ -197,7 +197,7 @@ fn load_system_font(family: &str, bold: bool) -> Option<egui::FontData> {
     let mut data = egui::FontData::from_owned(bytes);
     data.index = face;
     let want = if bold { 700.0 } else { 400.0 };
-    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag.to_string() == "wght") {
+    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag == "wght") {
         if (axis.default - want).abs() > 1.0 && axis.range.contains(want) {
             data.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", want)]);
         }

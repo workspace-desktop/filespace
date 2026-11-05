@@ -486,14 +486,13 @@ impl Workspace {
     /// an unknown destination leaves everything unchanged.
     pub fn move_tab(&mut self, from: PanelId, index: usize, to: PanelId, to_index: usize) {
         if from == to {
-            if let Some(p) = self.panel_mut(from) {
-                if index < p.tabs.len() {
+            if let Some(p) = self.panel_mut(from)
+                && index < p.tabs.len() {
                     let t = p.tabs.remove(index);
                     let i = to_index.min(p.tabs.len());
                     p.tabs.insert(i, t);
                     p.active = i;
                 }
-            }
             return;
         }
         if self.panel(to).is_none() || self.panel(from).is_none_or(|p| index >= p.tabs.len()) {

@@ -532,8 +532,7 @@ fn palette_rows(
 
 #[allow(dead_code)] // consumed by the optional GPUI binary
 pub(crate) fn native_commands(text: &str, cfg: &crate::config::Config, ctx: &egui::Context) -> Vec<CommandId> {
-    let mut state = PaletteState::default();
-    state.text = text.to_owned();
+    let mut state = PaletteState { text: text.to_owned(), ..Default::default() };
     palette_rows(&mut state, cfg, &cfg.favorite_commands, &recent_commands(ctx)).into_iter().map(|row| row.id).collect()
 }
 
@@ -949,15 +948,13 @@ mod smoke {
         assert!(env.actions.is_empty());
 
         // list dialogs render and close with Escape
-        let mut all = vec![
-            dialogs::Dialog::Properties { paths: vec![d.join("Alpha"), d.join("beta.txt")] },
+        let mut all = [dialogs::Dialog::Properties { paths: vec![d.join("Alpha"), d.join("beta.txt")] },
             dialogs::Dialog::Properties { paths: vec![d.join("beta.txt")] },
             dialogs::Dialog::OpenWith { paths: vec![d.join("beta.txt")], show_all: true, filter: String::new() },
             dialogs::Dialog::SearchTabs { text: String::new(), selected: 0, just_opened: true },
             dialogs::Dialog::Layouts { selected: 0 },
             dialogs::Dialog::NewDocument { dir: d.clone() },
-            dialogs::Dialog::Message { title: "Hi".into(), message: "There".into() },
-        ];
+            dialogs::Dialog::Message { title: "Hi".into(), message: "There".into() }];
         for dl in all.iter_mut() {
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));

@@ -329,9 +329,7 @@ impl ViewEnv {
     #[allow(clippy::too_many_arguments)]
     pub fn name_job(&self, text: &str, color: Color32, accent: Color32, font: &FontId, width: f32, max_rows: usize, halign: Align) -> LayoutJob {
         let idx = self.match_indices(text);
-        let mut job = LayoutJob::default();
-        job.wrap = TextWrapping { max_width: width.max(1.0), max_rows, break_anywhere: max_rows <= 1, overflow_character: Some('…') };
-        job.halign = halign;
+        let mut job = LayoutJob { wrap: TextWrapping { max_width: width.max(1.0), max_rows, break_anywhere: max_rows <= 1, overflow_character: Some('…') }, halign, ..Default::default() };
         let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
         if idx.is_empty() {
             job.append(text, 0.0, plain);
@@ -657,11 +655,10 @@ pub fn item_interact(
         }
     }
 
-    if e.is_dir() && resp.contains_pointer() {
-        if let Some(d) = &env.drag {
+    if e.is_dir() && resp.contains_pointer()
+        && let Some(d) = &env.drag {
             out.drop_ok = can_drop(&d.paths, &e.path);
         }
-    }
 
     {
         let tab_ref: &Tab = tab;
@@ -708,14 +705,12 @@ pub fn drop_logic(ui: &Ui, sh: &mut Shared, tab: &Tab, env: &ViewEnv, clip: Rect
     if hovered_dir.is_none() && ok {
         ui.painter().rect_stroke(clip.shrink(1.0), 4.0, Stroke::new(2.0, sh.theme.accent), StrokeKind::Inside);
     }
-    if ui.input(|i| i.pointer.any_released()) {
-        if let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx()) {
-            if ok {
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+            && ok {
                 let op = DropOp::from_modifiers(&env.modifiers);
                 sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
             }
-        }
-    }
 }
 
 /// Floating label next to the pointer while files are dragged from `panel`.
@@ -776,11 +771,10 @@ pub fn band_update(ui: &mut Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, c
     let hits = hit(r);
     let paths = paths_of(items);
     band_select(&mut tab.selection, &band.base, &paths, &hits);
-    if let Some(&last) = hits.last() {
-        if tab.cursor.is_none() {
+    if let Some(&last) = hits.last()
+        && tab.cursor.is_none() {
             tab.cursor = Some(paths[last].to_path_buf());
         }
-    }
     let screen = r.translate(origin.to_vec2()).intersect(clip);
     ui.painter().rect(screen, 2.0, theme.accent.gamma_multiply(0.15), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
     autoscroll(ui, clip, pos);
@@ -811,11 +805,10 @@ pub fn drag_autoscroll(ui: &mut Ui, env: &ViewEnv, clip: Rect) {
     if env.drag.is_none() {
         return;
     }
-    if let Some(p) = ui.ctx().pointer_latest_pos() {
-        if clip.expand(8.0).contains(p) {
+    if let Some(p) = ui.ctx().pointer_latest_pos()
+        && clip.expand(8.0).contains(p) {
             autoscroll(ui, clip.shrink(4.0), p);
         }
-    }
 }
 
 // ============================================================================ scrolling
