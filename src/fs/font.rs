@@ -185,8 +185,9 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
             if i % 1024 == 0 && cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
-            if let Some(c) = char::from_u32(code).filter(|c| !c.is_control() && !c.is_whitespace())
-                && face.glyph_index(c).is_some()
+            // Samples become SVG text: exclude XML-invalid scalars and the missing glyph.
+            if let Some(c) = char::from_u32(code).filter(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
+                && face.glyph_index(c).is_some_and(|glyph| glyph.0 != 0)
             {
                 chars.insert(c);
             }
@@ -378,5 +379,19 @@ mod tests {
         let glyph = ttf_parser::Face::parse(&original, 0).unwrap().glyph_index('A').unwrap().0;
         let font = with_cmap(1, &groups(12, &[(0xF0001, 0xF0001, glyph.into())]));
         render(font, &AtomicBool::new(false)).unwrap();
+    }
+    #[test]
+    fn symbol_samples_skip_missing_glyphs_and_non_xml_characters() {
+        let original = fixture();
+        let glyph = ttf_parser::Face::parse(&original, 0).unwrap().glyph_index('A').unwrap().0 as u32;
+        let font = with_cmap(1, &groups(12, &[
+            (0xE0A0, 0xE0A0, glyph),
+            (0xE0B0, 0xE0B0, 0),
+            (0xFFFE, 0xFFFE, glyph),
+            (0xFFFF, 0xFFFF, 0),
+        ]));
+        let specimen = render(font, &AtomicBool::new(false)).unwrap();
+        let expected = render(with_cmap(1, &groups(12, &[(0xE0A0, 0xE0A0, glyph)])), &AtomicBool::new(false)).unwrap();
+        assert_eq!(specimen.image.pixels, expected.image.pixels);
     }
 }
