@@ -178,7 +178,7 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         // range of a crafted cmap in full and cannot be stopped.
         let budget = (PROBE_WORK / cost).max(1);
         let mut chars = std::collections::BTreeSet::new();
-        for (i, code) in (0x21..0x40000).take(budget).enumerate() {
+        for (i, code) in (0x21..=0x10FFFF).take(budget).enumerate() {
             if chars.len() >= 96 {
                 break;
             }
@@ -335,7 +335,8 @@ mod tests {
         cmap.extend(records.to_be_bytes());
         let offset = 4 + records as u32 * 8;
         for _ in 0..records {
-            cmap.extend([0, 3, 0, 4]);
+            // Windows full-Unicode encoding, including supplementary planes.
+            cmap.extend([0, 3, 0, 10]);
             cmap.extend(offset.to_be_bytes());
         }
         cmap.extend_from_slice(subtable);
@@ -370,5 +371,12 @@ mod tests {
         assert!(render(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex")));
         let one = groups(12, &[(0x100, 0x200, 1)]);
         assert!(render(with_cmap(65, &one), &cancel).is_err_and(|e| e.contains("complex")));
+    }
+    #[test]
+    fn supplementary_private_use_font_still_previews() {
+        let original = fixture();
+        let glyph = ttf_parser::Face::parse(&original, 0).unwrap().glyph_index('A').unwrap().0;
+        let font = with_cmap(1, &groups(12, &[(0xF0001, 0xF0001, glyph.into())]));
+        render(font, &AtomicBool::new(false)).unwrap();
     }
 }
