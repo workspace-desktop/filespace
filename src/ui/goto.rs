@@ -75,7 +75,11 @@ type DirList = Arc<Vec<(String, bool)>>;
 const DIR_CACHE_TTL: Duration = Duration::from_secs(3);
 /// How long the UI thread waits for fresh completions right after a keystroke (avoids a frame
 /// of stale rows for local folders; a slow folder just shows the previous results).
-const COMPLETION_WAIT: Duration = if cfg!(test) { Duration::from_secs(5) } else { Duration::from_millis(15) };
+const COMPLETION_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(5)
+} else {
+    Duration::from_millis(15)
+};
 /// Enter on a typed path: give up checking that it exists after this long.
 const VALIDATE_TIMEOUT: Duration = Duration::from_millis(300);
 /// A completion request outstanding for this long marks the worker as stuck (hung mount); the
@@ -117,10 +121,12 @@ impl Completer {
         let (resp_tx, rx) = crossbeam_channel::unbounded::<CompletionResp>();
         let ctx = ctx.clone();
         LIVE_WORKERS.fetch_add(1, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new().name("goto-complete".into()).spawn(move || {
-            completion_worker(req_rx, resp_tx, ctx);
-            LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("goto-complete".into())
+            .spawn(move || {
+                completion_worker(req_rx, resp_tx, ctx);
+                LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            });
         if spawned.is_err() {
             LIVE_WORKERS.fetch_sub(1, Ordering::SeqCst);
             return None;
@@ -136,8 +142,20 @@ fn completion_worker(rx: Receiver<CompletionReq>, tx: Sender<CompletionResp>, ct
         while let Ok(newer) = rx.try_recv() {
             req = newer; // only the latest request matters
         }
-        let items = completions(&mut cache, &mut fuzzy, &req.query, &req.base, req.show_hidden);
-        if tx.send(CompletionResp { generation: req.generation, items }).is_err() {
+        let items = completions(
+            &mut cache,
+            &mut fuzzy,
+            &req.query,
+            &req.base,
+            req.show_hidden,
+        );
+        if tx
+            .send(CompletionResp {
+                generation: req.generation,
+                items,
+            })
+            .is_err()
+        {
             return; // popup closed
         }
         crate::ui::wake::request(&ctx);
@@ -173,14 +191,18 @@ impl DirCache {
         if self.map.len() > 64 {
             self.map.retain(|_, (t, _)| t.elapsed() < DIR_CACHE_TTL);
         }
-        self.map.insert(dir.to_path_buf(), (Instant::now(), v.clone()));
+        self.map
+            .insert(dir.to_path_buf(), (Instant::now(), v.clone()));
         v
     }
 }
 
 /// Run `f` on a helper thread and wait at most `timeout` for it (`None` = timed out; the
 /// helper finishes in the background).
-fn with_timeout<T: Send + 'static>(timeout: Duration, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+fn with_timeout<T: Send + 'static>(
+    timeout: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("goto-check".into())
@@ -241,7 +263,10 @@ impl GoToState {
             return;
         }
         // a worker stuck on a hung mount is abandoned (it exits once unblocked)
-        let stuck = self.pending.as_ref().is_some_and(|p| p.since.elapsed() > WORKER_STUCK_AFTER);
+        let stuck = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.since.elapsed() > WORKER_STUCK_AFTER);
         if stuck && LIVE_WORKERS.load(Ordering::SeqCst) < MAX_WORKERS {
             self.completer = None;
         }
@@ -250,14 +275,25 @@ impl GoToState {
         }
         let Some(c) = &self.completer else { return };
         self.next_generation += 1;
-        let req = CompletionReq { generation: self.next_generation, query: q, base: self.base.clone(), show_hidden };
+        let req = CompletionReq {
+            generation: self.next_generation,
+            query: q,
+            base: self.base.clone(),
+            show_hidden,
+        };
         if c.tx.send(req).is_ok() {
             let since = if stuck {
                 Instant::now()
             } else {
-                self.pending.as_ref().map(|p| p.since).unwrap_or_else(Instant::now)
+                self.pending
+                    .as_ref()
+                    .map(|p| p.since)
+                    .unwrap_or_else(Instant::now)
             };
-            self.pending = Some(Pending { generation: self.next_generation, since });
+            self.pending = Some(Pending {
+                generation: self.next_generation,
+                since,
+            });
         } else {
             self.completer = None;
         }
@@ -265,14 +301,19 @@ impl GoToState {
 
     /// Take the newest completions if they arrived (waiting up to `wait`). True when updated.
     fn poll_completions(&mut self, wait: Duration) -> bool {
-        let (Some(c), Some(want)) = (&self.completer, self.pending.as_ref().map(|p| p.generation)) else {
+        let (Some(c), Some(want)) = (&self.completer, self.pending.as_ref().map(|p| p.generation))
+        else {
             return false;
         };
         let deadline = Instant::now() + wait;
         let mut changed = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let resp = if left.is_zero() { c.rx.try_recv().ok() } else { c.rx.recv_timeout(left).ok() };
+            let resp = if left.is_zero() {
+                c.rx.try_recv().ok()
+            } else {
+                c.rx.recv_timeout(left).ok()
+            };
             let Some(resp) = resp else { return changed };
             self.path_items = resp.items;
             changed = true;
@@ -309,7 +350,9 @@ impl GoToState {
 
     /// Completions are outstanding for longer than a moment (slow or hung folder).
     fn completion_slow(&self) -> bool {
-        self.pending.as_ref().is_some_and(|p| p.since.elapsed() > Duration::from_millis(500))
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.since.elapsed() > Duration::from_millis(500))
     }
 }
 
@@ -348,9 +391,10 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         complete(state);
     }
     if let Some(m) = keys.accept
-        && accept(state, sh, m) {
-            return false;
-        }
+        && accept(state, sh, m)
+    {
+        return false;
+    }
 
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     if std::mem::take(&mut state.cursor_to_end) {
@@ -379,7 +423,10 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                 }
             });
             if ui
-                .add(egui::Button::new(egui::RichText::new(ph::ARROW_UP).color(theme.text_dim)).frame(false))
+                .add(
+                    egui::Button::new(egui::RichText::new(ph::ARROW_UP).color(theme.text_dim))
+                        .frame(false),
+                )
                 .on_hover_text("Parent folder (Alt+Up)")
                 .clicked()
             {
@@ -395,7 +442,11 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
             ui.horizontal(|ui| {
                 ui.add_space(8.0);
                 ui.add(egui::Spinner::new().size(12.0).color(theme.text_dim));
-                ui.label(egui::RichText::new("Folder not responding…").small().color(theme.text_dim));
+                ui.label(
+                    egui::RichText::new("Folder not responding…")
+                        .small()
+                        .color(theme.text_dim),
+                );
             });
         }
         palette::list_area(ui, "goto_list", palette::max_list_height(ctx), |ui| {
@@ -425,7 +476,11 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
                         if sel { theme.selection_text } else { color },
                     );
                     let x1 = x0 + 22.0;
-                    let hl = if sel { theme.selection_text } else { theme.accent };
+                    let hl = if sel {
+                        theme.selection_text
+                    } else {
+                        theme.accent
+                    };
                     let lr = palette::paint_job_centered(
                         ui,
                         rect,
@@ -501,12 +556,19 @@ fn place_icon(label: &str) -> &'static str {
 
 /// A metadata-free `Entry` for icon lookup (no stat).
 pub fn fake_entry(path: &Path, is_dir: bool) -> Entry {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Entry {
         path: path.to_path_buf(),
         hidden: name.starts_with('.'),
         name,
-        kind: if is_dir { EntryKind::Dir } else { EntryKind::File },
+        kind: if is_dir {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        },
         size: None,
         modified: None,
         created: None,
@@ -534,9 +596,16 @@ fn destination(m: Modifiers) -> Destination {
 fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
     let dest = destination(m);
     if is_dir {
-        sh.act(Action::Navigate { tab: None, path: path.to_path_buf(), dest });
+        sh.act(Action::Navigate {
+            tab: None,
+            path: path.to_path_buf(),
+            dest,
+        });
     } else {
-        sh.act(Action::Reveal { path: path.to_path_buf(), dest });
+        sh.act(Action::Reveal {
+            path: path.to_path_buf(),
+            dest,
+        });
     }
 }
 
@@ -584,7 +653,9 @@ fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
 
 /// Tab: replace the text with the highlighted entry (folders get a trailing '/').
 fn complete(state: &mut GoToState) {
-    let Some(it) = state.items.get(state.selected) else { return };
+    let Some(it) = state.items.get(state.selected) else {
+        return;
+    };
     let mut t = match &it.complete_to {
         Some(c) => c.clone(),
         None => display_path(&it.path),
@@ -604,7 +675,11 @@ fn parent_text(state: &mut GoToState) {
         state.base.clone()
     } else {
         let p = resolve_input(&state.text, &state.base);
-        if state.text.ends_with('/') { p } else { p.parent().map(Path::to_path_buf).unwrap_or(p) }
+        if state.text.ends_with('/') {
+            p
+        } else {
+            p.parent().map(Path::to_path_buf).unwrap_or(p)
+        }
     };
     let parent = cur.parent().map(Path::to_path_buf).unwrap_or(cur);
     let mut t = display_path(&parent);
@@ -662,7 +737,10 @@ fn recompute_sources(
         if items.iter().filter(|i| i.section == section).count() >= cap {
             return;
         }
-        if items.iter().any(|i| i.path == path && i.section != Section::Paths) {
+        if items
+            .iter()
+            .any(|i| i.path == path && i.section != Section::Paths)
+        {
             return;
         }
         let hl = if filter {
@@ -670,7 +748,9 @@ fn recompute_sources(
             match fz.indices(&pattern, &label) {
                 Some((_, hl)) => hl,
                 None => {
-                    if fz.score(&pattern, &shown).is_none() && fz.score(&pattern, &path.to_string_lossy()).is_none() {
+                    if fz.score(&pattern, &shown).is_none()
+                        && fz.score(&pattern, &path.to_string_lossy()).is_none()
+                    {
                         return;
                     }
                     Vec::new()
@@ -679,33 +759,84 @@ fn recompute_sources(
         } else {
             Vec::new()
         };
-        items.push(GoItem { section, label, detail, path: path.to_path_buf(), is_dir: true, hl, complete_to: None });
+        items.push(GoItem {
+            section,
+            label,
+            detail,
+            path: path.to_path_buf(),
+            is_dir: true,
+            hl,
+            complete_to: None,
+        });
     };
     let cap = if filter { 6 } else { 50 };
     for b in &user.bookmarks {
         let label = b.label.clone().unwrap_or_else(|| name_of(&b.path));
-        add(&mut items, &mut state.fuzzy, Section::Bookmarks, label, &b.path, display_path(&b.path), cap);
+        add(
+            &mut items,
+            &mut state.fuzzy,
+            Section::Bookmarks,
+            label,
+            &b.path,
+            display_path(&b.path),
+            cap,
+        );
     }
     for r in user.recents.iter().take(if filter { 50 } else { 10 }) {
-        add(&mut items, &mut state.fuzzy, Section::Recents, name_of(r), r, display_path(r), cap);
+        add(
+            &mut items,
+            &mut state.fuzzy,
+            Section::Recents,
+            name_of(r),
+            r,
+            display_path(r),
+            cap,
+        );
     }
     for (label, p) in places {
-        add(&mut items, &mut state.fuzzy, Section::Places, label.clone(), p, display_path(p), cap);
+        add(
+            &mut items,
+            &mut state.fuzzy,
+            Section::Places,
+            label.clone(),
+            p,
+            display_path(p),
+            cap,
+        );
     }
     for m in mounts {
-        let label = if m.label.is_empty() { m.mount_point.display().to_string() } else { m.label.clone() };
+        let label = if m.label.is_empty() {
+            m.mount_point.display().to_string()
+        } else {
+            m.label.clone()
+        };
         let detail = if m.total > 0 {
-            format!("{} · {} free of {}", m.mount_point.display(), fmt_size(m.free), fmt_size(m.total))
+            format!(
+                "{} · {} free of {}",
+                m.mount_point.display(),
+                fmt_size(m.free),
+                fmt_size(m.total)
+            )
         } else {
             m.mount_point.display().to_string()
         };
-        add(&mut items, &mut state.fuzzy, Section::Drives, label, &m.mount_point, detail, cap);
+        add(
+            &mut items,
+            &mut state.fuzzy,
+            Section::Drives,
+            label,
+            &m.mount_point,
+            detail,
+            cap,
+        );
     }
     state.items = items;
 }
 
 fn name_of(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 /// Human size; same formatting as the file lists.
@@ -723,7 +854,13 @@ fn split_typed(q: &str) -> (Option<&str>, &str) {
 
 /// Typed-path completions for `q`. Touches the filesystem (read_dir / stat), so it only runs
 /// on the completion worker.
-fn completions(cache: &mut DirCache, fuzzy: &mut Fuzzy, q: &str, base: &Path, show_hidden: bool) -> Vec<GoItem> {
+fn completions(
+    cache: &mut DirCache,
+    fuzzy: &mut Fuzzy,
+    q: &str,
+    base: &Path,
+    show_hidden: bool,
+) -> Vec<GoItem> {
     let mut out = Vec::new();
     let unquoted = strip_quotes(q);
     if unquoted.starts_with("file://") {
@@ -764,8 +901,12 @@ fn completions(cache: &mut DirCache, fuzzy: &mut Fuzzy, q: &str, base: &Path, sh
         Some(d) => resolve_input(d, base),
         None => base.to_path_buf(),
     };
-    let Some(dir) = correct_case(&dir) else { return out };
-    let Some(list) = cache.list(&dir) else { return out };
+    let Some(dir) = correct_case(&dir) else {
+        return out;
+    };
+    let Some(list) = cache.list(&dir) else {
+        return out;
+    };
     let typed_prefix = dir_part.unwrap_or("").to_string();
     if dir_part.is_some() && seg.is_empty() {
         // "folder/": the folder itself comes first so Enter opens it; Down moves into children
@@ -793,15 +934,30 @@ fn completions(cache: &mut DirCache, fuzzy: &mut Fuzzy, q: &str, base: &Path, sh
         }
         let nl = name.to_lowercase();
         if nl == seg_l {
-            scored.push((0, *is_dir, 0, name.clone(), (0..name.chars().count()).collect()));
+            scored.push((
+                0,
+                *is_dir,
+                0,
+                name.clone(),
+                (0..name.chars().count()).collect(),
+            ));
         } else if nl.starts_with(&seg_l) {
-            scored.push((1, *is_dir, 0, name.clone(), (0..seg.chars().count()).collect()));
+            scored.push((
+                1,
+                *is_dir,
+                0,
+                name.clone(),
+                (0..seg.chars().count()).collect(),
+            ));
         } else if let Some((s, hl)) = fuzzy.indices(seg, name) {
             scored.push((2, *is_dir, s, name.clone(), hl));
         }
     }
     scored.sort_by(|a, b| {
-        a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then_with(|| a.3.to_lowercase().cmp(&b.3.to_lowercase()))
+        a.0.cmp(&b.0)
+            .then(b.1.cmp(&a.1))
+            .then(b.2.cmp(&a.2))
+            .then_with(|| a.3.to_lowercase().cmp(&b.3.to_lowercase()))
     });
     for (_, is_dir, _, name, hl) in scored.into_iter().take(MAX_COMPLETIONS) {
         let path = dir.join(&name);
@@ -835,7 +991,12 @@ pub fn correct_case(p: &Path) -> Option<PathBuf> {
                     continue;
                 }
                 let want = name.to_string_lossy().to_lowercase();
-                let rd = std::fs::read_dir(if cur.as_os_str().is_empty() { Path::new(".") } else { &cur }).ok()?;
+                let rd = std::fs::read_dir(if cur.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    &cur
+                })
+                .ok()?;
                 let mut found: Option<PathBuf> = None;
                 for e in rd.flatten().take(MAX_DIR_ENTRIES * 4) {
                     if e.file_name().to_string_lossy().to_lowercase() == want {
@@ -861,7 +1022,9 @@ fn strip_quotes(s: &str) -> &str {
         }
     }
     // an unterminated leading quote while typing
-    s.strip_prefix('"').or_else(|| s.strip_prefix('\'')).unwrap_or(s)
+    s.strip_prefix('"')
+        .or_else(|| s.strip_prefix('\''))
+        .unwrap_or(s)
 }
 
 fn percent_decode(s: &str) -> std::ffi::OsString {
@@ -871,7 +1034,9 @@ fn percent_decode(s: &str) -> std::ffi::OsString {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+            let h = std::str::from_utf8(&b[i + 1..i + 3])
+                .ok()
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
             if let Some(v) = h {
                 out.push(v);
                 i += 3;
@@ -936,7 +1101,11 @@ fn normalize(p: &Path) -> PathBuf {
             other => out.push(other.as_os_str()),
         }
     }
-    if out.as_os_str().is_empty() { PathBuf::from("/") } else { out }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
 }
 
 /// Expand `~`, `$VAR`/`${VAR}`, strip surrounding quotes, resolve relative to `base`, and
@@ -959,7 +1128,11 @@ pub fn resolve_input(input: &str, base: &std::path::Path) -> PathBuf {
     } else {
         PathBuf::from(expand_vars(s))
     };
-    let abs = if expanded.is_absolute() { expanded } else { base.join(expanded) };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
     normalize(&abs)
 }
 
@@ -986,7 +1159,10 @@ mod tests {
         assert_eq!(resolve_input("${HOME}/a", b), home().join("a"));
         assert_eq!(resolve_input("$HOME/a/b", b), home().join("a/b"));
         // unknown variables stay literal (relative to base)
-        assert_eq!(resolve_input("$NO_SUCH_VAR_COCKPIT/x", b), PathBuf::from("/base/$NO_SUCH_VAR_COCKPIT/x"));
+        assert_eq!(
+            resolve_input("$NO_SUCH_VAR_COCKPIT/x", b),
+            PathBuf::from("/base/$NO_SUCH_VAR_COCKPIT/x")
+        );
     }
 
     #[test]
@@ -1001,7 +1177,10 @@ mod tests {
     fn relative_and_dots() {
         let b = Path::new("/base/dir");
         assert_eq!(resolve_input("sub", b), PathBuf::from("/base/dir/sub"));
-        assert_eq!(resolve_input("./sub/./x", b), PathBuf::from("/base/dir/sub/x"));
+        assert_eq!(
+            resolve_input("./sub/./x", b),
+            PathBuf::from("/base/dir/sub/x")
+        );
         assert_eq!(resolve_input("..", b), PathBuf::from("/base"));
         assert_eq!(resolve_input("../../..", b), PathBuf::from("/"));
         assert_eq!(resolve_input("/a/b/../c", b), PathBuf::from("/a/c"));
@@ -1018,8 +1197,14 @@ mod tests {
     #[test]
     fn file_uri() {
         let b = Path::new("/base");
-        assert_eq!(resolve_input("file:///tmp/a%20b/%C3%A9", b), PathBuf::from("/tmp/a b/é"));
-        assert_eq!(resolve_input("file://localhost/etc/hosts", b), PathBuf::from("/etc/hosts"));
+        assert_eq!(
+            resolve_input("file:///tmp/a%20b/%C3%A9", b),
+            PathBuf::from("/tmp/a b/é")
+        );
+        assert_eq!(
+            resolve_input("file://localhost/etc/hosts", b),
+            PathBuf::from("/etc/hosts")
+        );
         assert_eq!(resolve_input("'file:///x/y/'", b), PathBuf::from("/x/y"));
         assert_eq!(resolve_input("file:///a/100%", b), PathBuf::from("/a/100%"));
     }
@@ -1049,7 +1234,10 @@ mod tests {
             st.poll_completions(Duration::from_millis(50));
             assert!(t0.elapsed() < Duration::from_secs(5));
         }
-        assert_eq!(st.path_items.first().map(|i| i.label.as_str()), Some("Banana"));
+        assert_eq!(
+            st.path_items.first().map(|i| i.label.as_str()),
+            Some("Banana")
+        );
         // empty text clears immediately, without the worker
         st.text.clear();
         st.request_completions(&ctx, false);
@@ -1075,7 +1263,9 @@ mod tests {
     fn validation_times_out() {
         assert_eq!(with_timeout(Duration::from_millis(300), || 7), Some(7));
         let t = Instant::now();
-        let r = with_timeout(Duration::from_millis(50), || std::thread::sleep(Duration::from_secs(2)));
+        let r = with_timeout(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(2))
+        });
         assert!(r.is_none());
         assert!(t.elapsed() < Duration::from_millis(500));
     }

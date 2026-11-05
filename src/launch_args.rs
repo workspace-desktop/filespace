@@ -17,12 +17,14 @@ fn percent_decode(s: &str) -> std::ffi::OsString {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
         out.push(b[i]);
         i += 1;
     }
@@ -35,8 +37,14 @@ mod tests {
 
     #[test]
     fn file_uri_args() {
-        assert_eq!(arg_to_path("file:///home/a%20b".into()), PathBuf::from("/home/a b"));
-        assert_eq!(arg_to_path("file://localhost/tmp".into()), PathBuf::from("/tmp"));
+        assert_eq!(
+            arg_to_path("file:///home/a%20b".into()),
+            PathBuf::from("/home/a b")
+        );
+        assert_eq!(
+            arg_to_path("file://localhost/tmp".into()),
+            PathBuf::from("/tmp")
+        );
         assert_eq!(arg_to_path("/x/%41".into()), PathBuf::from("/x/%41"));
         assert_eq!(arg_to_path("file:///x%".into()), PathBuf::from("/x%"));
     }

@@ -121,7 +121,10 @@ fn cmap_cost(face: &ttf_parser::Face) -> Result<usize, String> {
     let Some(cmap) = face.raw_face().table(ttf_parser::Tag::from_bytes(b"cmap")) else {
         return Ok(1);
     };
-    let u16be = |o: usize| cmap.get(o..o + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize);
+    let u16be = |o: usize| {
+        cmap.get(o..o + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
     let records = u16be(2).unwrap_or(0);
     if records > 64 {
         return complex();
@@ -143,26 +146,40 @@ fn cmap_cost(face: &ttf_parser::Face) -> Result<usize, String> {
     Ok(cost)
 }
 /// Discover actual mapped ranges, so lookup budgets do not cut off supplementary planes.
-fn cmap_samples(face: &ttf_parser::Face, cost: usize, cancel: &AtomicBool) -> Result<std::collections::BTreeSet<char>, String> {
+fn cmap_samples(
+    face: &ttf_parser::Face,
+    cost: usize,
+    cancel: &AtomicBool,
+) -> Result<std::collections::BTreeSet<char>, String> {
     use ttf_parser::cmap::Format;
     let mut chars = std::collections::BTreeSet::new();
-    let Some(cmap) = face.tables().cmap else { return Ok(chars) };
-    let raw = face.raw_face().table(ttf_parser::Tag::from_bytes(b"cmap")).ok_or("Missing character map")?;
+    let Some(cmap) = face.tables().cmap else {
+        return Ok(chars);
+    };
+    let raw = face
+        .raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"cmap"))
+        .ok_or("Missing character map")?;
     let mut remaining = PROBE_WORK;
     let mut probe = |start: u32, end: u32| -> Result<bool, String> {
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
         // Charge range visits too: malformed maps may contain millions of empty ranges.
-        remaining = remaining.checked_sub(1).ok_or("This font has an unusually complex character map")?;
+        remaining = remaining
+            .checked_sub(1)
+            .ok_or("This font has an unusually complex character map")?;
         for code in start.max(0x21)..=end.min(0x10FFFF) {
-            remaining = remaining.checked_sub(cost).ok_or("This font has an unusually complex character map")?;
+            remaining = remaining
+                .checked_sub(cost)
+                .ok_or("This font has an unusually complex character map")?;
             if code % 1024 == 0 && cancel.load(Ordering::Relaxed) {
                 return Err("Cancelled".into());
             }
             // Samples become SVG text: exclude XML-invalid scalars and the missing glyph.
-            if let Some(c) = char::from_u32(code).filter(|c| !c.is_control() && !c.is_whitespace() && !matches!(c, '\u{FFFE}' | '\u{FFFF}'))
-                && face.glyph_index(c).is_some_and(|glyph| glyph.0 != 0)
+            if let Some(c) = char::from_u32(code).filter(|c| {
+                !c.is_control() && !c.is_whitespace() && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+            }) && face.glyph_index(c).is_some_and(|glyph| glyph.0 != 0)
             {
                 chars.insert(c);
                 if chars.len() >= 96 {
@@ -174,7 +191,9 @@ fn cmap_samples(face: &ttf_parser::Face, cost: usize, cancel: &AtomicBool) -> Re
     };
     let mut seen = std::collections::BTreeSet::new();
     'tables: for index in 0..cmap.subtables.len() {
-        let Some(table) = cmap.subtables.get(index).filter(|table| table.is_unicode()) else { continue };
+        let Some(table) = cmap.subtables.get(index).filter(|table| table.is_unicode()) else {
+            continue;
+        };
         let offset = u32be(raw, 8 + index as usize * 8)?;
         // Unicode and Windows records commonly share the same subtable.
         if !seen.insert(offset) {
@@ -186,7 +205,12 @@ fn cmap_samples(face: &ttf_parser::Face, cost: usize, cancel: &AtomicBool) -> Re
                 // ttf-parser's callback enumeration cannot stop inside an attacker-sized range.
                 let data = raw.get(offset..).ok_or("Invalid character map offset")?;
                 let count = u32be(data, 12)?;
-                for group in data.get(16..).ok_or("Truncated character map")?.chunks_exact(12).take(count) {
+                for group in data
+                    .get(16..)
+                    .ok_or("Truncated character map")?
+                    .chunks_exact(12)
+                    .take(count)
+                {
                     if probe(u32be(group, 0)? as u32, u32be(group, 4)? as u32)? {
                         break 'tables;
                     }
@@ -196,7 +220,12 @@ fn cmap_samples(face: &ttf_parser::Face, cost: usize, cancel: &AtomicBool) -> Re
                 if table.glyphs.is_empty() {
                     continue;
                 }
-                if probe(table.first_code_point, table.first_code_point.saturating_add(table.glyphs.len() - 1))? {
+                if probe(
+                    table.first_code_point,
+                    table
+                        .first_code_point
+                        .saturating_add(table.glyphs.len() - 1),
+                )? {
                     break;
                 }
             }
@@ -283,7 +312,10 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
         ));
     }
     svg.push_str("</g></svg>");
-    let options = usvg::Options { fontdb: std::sync::Arc::new(db), ..Default::default() };
+    let options = usvg::Options {
+        fontdb: std::sync::Arc::new(db),
+        ..Default::default()
+    };
     let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
@@ -382,7 +414,10 @@ mod tests {
     fn with_cmap(records: u16, subtable: &[u8]) -> Vec<u8> {
         let mut data = fixture();
         let n = u16::from_be_bytes(data[4..6].try_into().unwrap()) as usize;
-        let r = (0..n).map(|i| 12 + i * 16).find(|&r| &data[r..r + 4] == b"cmap").unwrap();
+        let r = (0..n)
+            .map(|i| 12 + i * 16)
+            .find(|&r| &data[r..r + 4] == b"cmap")
+            .unwrap();
         let mut cmap = vec![0, 0];
         cmap.extend(records.to_be_bytes());
         let offset = 4 + records as u32 * 8;
@@ -416,35 +451,61 @@ mod tests {
         let cancel = AtomicBool::new(false);
         // One format 12 group covering almost all of u32: walking it would take billions of steps.
         let start = std::time::Instant::now();
-        let _ = render(with_cmap(1, &groups(12, &[(0x100, 0xFFFF_FFF0, 1)])), &cancel);
+        let _ = render(
+            with_cmap(1, &groups(12, &[(0x100, 0xFFFF_FFF0, 1)])),
+            &cancel,
+        );
         assert!(start.elapsed() < std::time::Duration::from_secs(20));
         // Long linearly searched format 13 tables and huge record lists are rejected up front.
-        let many: Vec<_> = (0..100_000).map(|i| (0x1000_0000 + i * 2, 0x1000_0000 + i * 2, 1)).collect();
-        assert!(render(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex")));
+        let many: Vec<_> = (0..100_000)
+            .map(|i| (0x1000_0000 + i * 2, 0x1000_0000 + i * 2, 1))
+            .collect();
+        assert!(
+            render(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex"))
+        );
         let one = groups(12, &[(0x100, 0x200, 1)]);
         assert!(render(with_cmap(65, &one), &cancel).is_err_and(|e| e.contains("complex")));
     }
     #[test]
     fn supplementary_private_use_font_still_previews() {
         let original = fixture();
-        let glyph = ttf_parser::Face::parse(&original, 0).unwrap().glyph_index('A').unwrap().0;
+        let glyph = ttf_parser::Face::parse(&original, 0)
+            .unwrap()
+            .glyph_index('A')
+            .unwrap()
+            .0;
         for (records, code) in [(1, 0xF0001), (4, 0x100001), (5, 0xF0001), (64, 0x100001)] {
             let font = with_cmap(records, &groups(12, &[(code, code, glyph.into())]));
-            render(font, &AtomicBool::new(false)).unwrap_or_else(|e| panic!("{records} records, U+{code:X}: {e}"));
+            render(font, &AtomicBool::new(false))
+                .unwrap_or_else(|e| panic!("{records} records, U+{code:X}: {e}"));
         }
     }
     #[test]
     fn symbol_samples_skip_missing_glyphs_and_non_xml_characters() {
         let original = fixture();
-        let glyph = ttf_parser::Face::parse(&original, 0).unwrap().glyph_index('A').unwrap().0 as u32;
-        let font = with_cmap(1, &groups(12, &[
-            (0xE0A0, 0xE0A0, glyph),
-            (0xE0B0, 0xE0B0, 0),
-            (0xFFFE, 0xFFFE, glyph),
-            (0xFFFF, 0xFFFF, 0),
-        ]));
+        let glyph = ttf_parser::Face::parse(&original, 0)
+            .unwrap()
+            .glyph_index('A')
+            .unwrap()
+            .0 as u32;
+        let font = with_cmap(
+            1,
+            &groups(
+                12,
+                &[
+                    (0xE0A0, 0xE0A0, glyph),
+                    (0xE0B0, 0xE0B0, 0),
+                    (0xFFFE, 0xFFFE, glyph),
+                    (0xFFFF, 0xFFFF, 0),
+                ],
+            ),
+        );
         let specimen = render(font, &AtomicBool::new(false)).unwrap();
-        let expected = render(with_cmap(1, &groups(12, &[(0xE0A0, 0xE0A0, glyph)])), &AtomicBool::new(false)).unwrap();
+        let expected = render(
+            with_cmap(1, &groups(12, &[(0xE0A0, 0xE0A0, glyph)])),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(specimen.image.pixels, expected.image.pixels);
     }
 }

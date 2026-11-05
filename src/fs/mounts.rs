@@ -24,7 +24,9 @@ struct MountInfo {
 /// Mounts of the same device are shown once: "/" wins, then the mount of the filesystem root,
 /// then the shortest mount point. May block on dead network mounts — call off the UI thread.
 pub fn list_mounts() -> Vec<Mount> {
-    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return Vec::new();
+    };
     select_mounts(parse_mountinfo(&text))
         .into_iter()
         .map(|mi| {
@@ -60,8 +62,13 @@ fn unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
-            let v = (b[i + 1] - b'0') as u32 * 64 + (b[i + 2] - b'0') as u32 * 8 + (b[i + 3] - b'0') as u32;
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            let v = (b[i + 1] - b'0') as u32 * 64
+                + (b[i + 2] - b'0') as u32 * 8
+                + (b[i + 3] - b'0') as u32;
             if v <= 255 {
                 out.push(v as u8);
                 i += 4;
@@ -79,7 +86,9 @@ fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
     for line in text.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         // id parent maj:min root mount_point options [optional...] - fstype source superopts
-        let Some(sep) = fields.iter().position(|f| *f == "-") else { continue };
+        let Some(sep) = fields.iter().position(|f| *f == "-") else {
+            continue;
+        };
         if fields.len() < 6 || sep < 6 || fields.len() < sep + 3 {
             continue;
         }
@@ -96,16 +105,24 @@ fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 
 fn real_fs(fs: &str) -> bool {
     const REAL: &[&str] = &[
-        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk", "nfs", "nfs4",
-        "cifs", "smb3", "smbfs", "zfs", "iso9660", "udf", "bcachefs", "jfs", "reiserfs", "hfs", "hfsplus", "apfs",
-        "nilfs2", "ceph", "9p", "virtiofs", "erofs",
+        "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "msdos", "exfat", "ntfs", "ntfs3",
+        "fuseblk", "nfs", "nfs4", "cifs", "smb3", "smbfs", "zfs", "iso9660", "udf", "bcachefs",
+        "jfs", "reiserfs", "hfs", "hfsplus", "apfs", "nilfs2", "ceph", "9p", "virtiofs", "erofs",
     ];
     if REAL.contains(&fs) {
         return true;
     }
     if let Some(sub) = fs.strip_prefix("fuse.") {
-        const PSEUDO_FUSE: &[&str] =
-            &["portal", "gvfsd-fuse", "lxcfs", "snapfuse", "xdg-document-portal", "kio-fuse", "doc", "flatpak"];
+        const PSEUDO_FUSE: &[&str] = &[
+            "portal",
+            "gvfsd-fuse",
+            "lxcfs",
+            "snapfuse",
+            "xdg-document-portal",
+            "kio-fuse",
+            "doc",
+            "flatpak",
+        ];
         let l = sub.to_ascii_lowercase();
         return !PSEUDO_FUSE.contains(&l.as_str()) && !l.contains("appimage");
     }
@@ -121,8 +138,21 @@ fn system_path(mp: &str) -> bool {
         return !mp.starts_with("/run/media/");
     }
     const SYSTEM: &[&str] = &[
-        "/proc", "/sys", "/dev", "/snap", "/var/lib/docker", "/var/lib/containers", "/var/snap", "/var/lib/snapd",
-        "/var/lib/flatpak", "/tmp", "/var/tmp", "/var/cache", "/var/log", "/.snapshots", "/efi/EFI",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/snap",
+        "/var/lib/docker",
+        "/var/lib/containers",
+        "/var/snap",
+        "/var/lib/snapd",
+        "/var/lib/flatpak",
+        "/tmp",
+        "/var/tmp",
+        "/var/cache",
+        "/var/log",
+        "/.snapshots",
+        "/efi/EFI",
     ];
     if SYSTEM.iter().any(|p| under(p)) {
         return true;
@@ -132,15 +162,25 @@ fn system_path(mp: &str) -> bool {
 }
 
 fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
-    let candidates: Vec<MountInfo> =
-        all.into_iter().filter(|m| real_fs(&m.fs_type) && !system_path(&m.mount_point)).collect();
+    let candidates: Vec<MountInfo> = all
+        .into_iter()
+        .filter(|m| real_fs(&m.fs_type) && !system_path(&m.mount_point))
+        .collect();
     // dedupe by device; preference: "/" > filesystem root > shortest mount point
     let pref = |m: &MountInfo| (m.mount_point != "/", m.root != "/", m.mount_point.len());
     let mut best: HashMap<String, MountInfo> = HashMap::new();
     let mut order: Vec<String> = Vec::new();
     for m in candidates {
         // network filesystems share anonymous device numbers per mount; key them by source too
-        let key = format!("{}|{}", m.dev, if m.source.starts_with('/') { "" } else { m.source.as_str() });
+        let key = format!(
+            "{}|{}",
+            m.dev,
+            if m.source.starts_with('/') {
+                ""
+            } else {
+                m.source.as_str()
+            }
+        );
         match best.get(&key) {
             Some(cur) if pref(cur) <= pref(&m) => {}
             Some(_) => {
@@ -154,7 +194,11 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
     }
     let mut out: Vec<MountInfo> = order.into_iter().filter_map(|k| best.remove(&k)).collect();
     // "/" first, then by mount point
-    out.sort_by(|a, b| (a.mount_point != "/").cmp(&(b.mount_point != "/")).then_with(|| a.mount_point.cmp(&b.mount_point)));
+    out.sort_by(|a, b| {
+        (a.mount_point != "/")
+            .cmp(&(b.mount_point != "/"))
+            .then_with(|| a.mount_point.cmp(&b.mount_point))
+    });
     out
 }
 
@@ -168,28 +212,51 @@ fn statvfs(p: &Path) -> Option<(u64, u64)> {
     if r != 0 {
         return None;
     }
-    let frsize = if s.f_frsize > 0 { s.f_frsize as u64 } else { s.f_bsize as u64 };
+    let frsize = if s.f_frsize > 0 {
+        s.f_frsize as u64
+    } else {
+        s.f_bsize as u64
+    };
     Some((s.f_blocks as u64 * frsize, s.f_bavail as u64 * frsize))
 }
 
 fn is_removable(mi: &MountInfo) -> bool {
     let mp = &mi.mount_point;
-    if mp.starts_with("/run/media/") || mp.starts_with("/media/") || mp.starts_with("/mnt/") || mp == "/media" || mp == "/mnt" {
+    if mp.starts_with("/run/media/")
+        || mp.starts_with("/media/")
+        || mp.starts_with("/mnt/")
+        || mp == "/media"
+        || mp == "/mnt"
+    {
         return true;
     }
     // /sys/dev/block/MAJ:MIN -> …/block/sdb/sdb1; partitions inherit the disk's flag.
-    let Ok(sys) = std::fs::canonicalize(format!("/sys/dev/block/{}", mi.dev)) else { return false };
-    let dir = if sys.join("partition").exists() { sys.parent().map(Path::to_path_buf).unwrap_or(sys) } else { sys };
-    std::fs::read_to_string(dir.join("removable")).map(|s| s.trim() == "1").unwrap_or(false)
+    let Ok(sys) = std::fs::canonicalize(format!("/sys/dev/block/{}", mi.dev)) else {
+        return false;
+    };
+    let dir = if sys.join("partition").exists() {
+        sys.parent().map(Path::to_path_buf).unwrap_or(sys)
+    } else {
+        sys
+    };
+    std::fs::read_to_string(dir.join("removable"))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
 }
 
 /// XDG user directories in display order: Home, Desktop, Documents, Downloads, Music,
 /// Pictures, Videos, Templates, Public — only those that exist. Parses ~/.config/user-dirs.dirs.
 /// "Trash" (~/.local/share/Trash/files) is appended when it exists.
 pub fn user_places() -> Vec<(String, PathBuf)> {
-    let Some(home) = dirs::home_dir() else { return Vec::new() };
-    let cfg = dirs::config_dir().unwrap_or_else(|| home.join(".config")).join("user-dirs.dirs");
-    let xdg = std::fs::read_to_string(cfg).map(|t| parse_user_dirs(&t, &home)).unwrap_or_default();
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let cfg = dirs::config_dir()
+        .unwrap_or_else(|| home.join(".config"))
+        .join("user-dirs.dirs");
+    let xdg = std::fs::read_to_string(cfg)
+        .map(|t| parse_user_dirs(&t, &home))
+        .unwrap_or_default();
     let fallback = |key: &str| -> Option<PathBuf> {
         match key {
             "DESKTOP" => dirs::desktop_dir(),
@@ -214,7 +281,11 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
         ("TEMPLATES", "Templates"),
         ("PUBLICSHARE", "Public"),
     ] {
-        let path = xdg.get(key).cloned().or_else(|| fallback(key)).or_else(|| Some(home.join(label)));
+        let path = xdg
+            .get(key)
+            .cloned()
+            .or_else(|| fallback(key))
+            .or_else(|| Some(home.join(label)));
         if let Some(p) = path {
             // xdg-user-dirs sets disabled entries to $HOME itself
             if p != home && p.is_dir() {
@@ -226,7 +297,9 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
     if home.join("Applications").is_dir() {
         out.push(("Applications".into(), home.join("Applications")));
     }
-    let trash = dirs::data_dir().unwrap_or_else(|| home.join(".local/share")).join("Trash/files");
+    let trash = dirs::data_dir()
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("Trash/files");
     if trash.is_dir() {
         out.push(("Trash".to_string(), trash));
     }
@@ -241,10 +314,21 @@ fn parse_user_dirs(text: &str, home: &Path) -> HashMap<String, PathBuf> {
         if line.starts_with('#') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
-        let Some(key) = k.trim().strip_prefix("XDG_").and_then(|k| k.strip_suffix("_DIR")) else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(key) = k
+            .trim()
+            .strip_prefix("XDG_")
+            .and_then(|k| k.strip_suffix("_DIR"))
+        else {
+            continue;
+        };
         let v = v.trim();
-        let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+        let v = v
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(v);
         // shell-escaped: drop backslashes before the escaped character
         let mut val = String::with_capacity(v.len());
         let mut chars = v.chars();
@@ -284,7 +368,11 @@ pub fn eject(mount: &Mount) -> Result<(), String> {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => {
                 let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                Err(if e.is_empty() { format!("exited with {}", o.status) } else { e })
+                Err(if e.is_empty() {
+                    format!("exited with {}", o.status)
+                } else {
+                    e
+                })
             }
             Err(e) => Err(e.to_string()),
         }
@@ -299,9 +387,17 @@ pub fn eject(mount: &Mount) -> Result<(), String> {
             Err(e) => err = e,
         }
     }
-    match run(Command::new("gio").arg("mount").arg("-e").arg(&mount.mount_point)) {
+    match run(Command::new("gio")
+        .arg("mount")
+        .arg("-e")
+        .arg(&mount.mount_point))
+    {
         Ok(()) => Ok(()),
-        Err(e) => Err(if err.is_empty() { e } else { format!("{err}\n{e}") }),
+        Err(e) => Err(if err.is_empty() {
+            e
+        } else {
+            format!("{err}\n{e}")
+        }),
     }
 }
 
@@ -330,7 +426,10 @@ mod tests {
 
     #[test]
     fn unescape_octal() {
-        assert_eq!(unescape("/run/media/u/My\\040Stick"), "/run/media/u/My Stick");
+        assert_eq!(
+            unescape("/run/media/u/My\\040Stick"),
+            "/run/media/u/My Stick"
+        );
         assert_eq!(unescape("a\\011b\\134c"), "a\tb\\c");
         assert_eq!(unescape("trailing\\04"), "trailing\\04");
         assert_eq!(unescape("plain"), "plain");
@@ -338,8 +437,21 @@ mod tests {
 
     #[test]
     fn selects_real_mounts() {
-        let got: Vec<String> = select_mounts(parse_mountinfo(SAMPLE)).into_iter().map(|m| m.mount_point).collect();
-        assert_eq!(got, vec!["/", "/boot", "/home/u/remote", "/mnt/nas", "/mnt/scratch", "/run/media/u/My Stick"]);
+        let got: Vec<String> = select_mounts(parse_mountinfo(SAMPLE))
+            .into_iter()
+            .map(|m| m.mount_point)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                "/",
+                "/boot",
+                "/home/u/remote",
+                "/mnt/nas",
+                "/mnt/scratch",
+                "/run/media/u/My Stick"
+            ]
+        );
     }
 
     #[test]

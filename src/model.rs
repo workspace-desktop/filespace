@@ -79,7 +79,11 @@ impl Entry {
             hidden: name.starts_with('.'),
             name,
             kind,
-            size: if kind == EntryKind::Dir { None } else { Some(meta.len()) },
+            size: if kind == EntryKind::Dir {
+                None
+            } else {
+                Some(meta.len())
+            },
             modified: meta.modified().ok(),
             created: meta.created().ok(),
             accessed: meta.accessed().ok(),
@@ -88,7 +92,11 @@ impl Entry {
             gid: meta.gid(),
             dev_ino: (meta.dev(), meta.ino()),
             is_symlink,
-            link_target: if is_symlink { std::fs::read_link(path).ok() } else { None },
+            link_target: if is_symlink {
+                std::fs::read_link(path).ok()
+            } else {
+                None
+            },
             rel_parent: None,
             path: path.to_path_buf(),
         })
@@ -175,7 +183,10 @@ pub struct SortSpec {
 
 impl Default for SortSpec {
     fn default() -> Self {
-        SortSpec { key: SortKey::Name, ascending: true }
+        SortSpec {
+            key: SortKey::Name,
+            ascending: true,
+        }
     }
 }
 
@@ -191,7 +202,12 @@ pub struct ViewPrefs {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { mode: ViewMode::Details, sort: SortSpec::default(), group: GroupBy::None, zoom: 96.0 }
+        ViewPrefs {
+            mode: ViewMode::Details,
+            sort: SortSpec::default(),
+            group: GroupBy::None,
+            zoom: 96.0,
+        }
     }
 }
 
@@ -219,6 +235,10 @@ pub struct Mount {
 
 impl Mount {
     pub fn used_fraction(&self) -> f32 {
-        if self.total == 0 { 0.0 } else { 1.0 - self.free as f32 / self.total as f32 }
+        if self.total == 0 {
+            0.0
+        } else {
+            1.0 - self.free as f32 / self.total as f32
+        }
     }
 }

@@ -16,7 +16,10 @@ impl Properties {
             *output.lock().unwrap() = Some(items);
             crate::ui::wake::request(&bridge);
         });
-        Self { pending: Some(pending), ..Default::default() }
+        Self {
+            pending: Some(pending),
+            ..Default::default()
+        }
     }
     pub fn poll(&mut self) {
         if let Some(pending) = &self.pending {
@@ -39,15 +42,29 @@ impl Properties {
 }
 impl Cockpit {
     pub(super) fn properties_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let mut rows = div().id("properties-scroll").overflow_y_scroll().max_h(px(500.)).flex().flex_col().gap_3();
+        let mut rows = div()
+            .id("properties-scroll")
+            .overflow_y_scroll()
+            .max_h(px(500.))
+            .flex()
+            .flex_col()
+            .gap_3();
         if let Some(error) = &self.properties.error {
-            rows = rows.child(div().text_color(color(self.core.theme.error)).child(error.clone()));
+            rows = rows.child(
+                div()
+                    .text_color(color(self.core.theme.error))
+                    .child(error.clone()),
+            );
         }
         if self.properties.items.is_empty() {
             rows = rows.child("Loading properties…");
         }
         for (index, item) in self.properties.items.iter().enumerate() {
-            let mut row = div().flex().flex_col().gap_2().child(item.path.to_string_lossy().into_owned());
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(item.path.to_string_lossy().into_owned());
             if let Some(error) = &item.error {
                 row = row.child(error.clone());
             }
@@ -55,9 +72,18 @@ impl Cockpit {
                 let mut lines = vec![
                     format!("Type: {}", item.mime),
                     format!("Owner: {} · Group: {}", item.owner, item.group),
-                    format!("Modified: {}", crate::ui::dialogs::fmt_time(entry.modified, &self.core.cfg.date_format)),
-                    format!("Created: {}", crate::ui::dialogs::fmt_time(entry.created, &self.core.cfg.date_format)),
-                    format!("Accessed: {}", crate::ui::dialogs::fmt_time(entry.accessed, &self.core.cfg.date_format)),
+                    format!(
+                        "Modified: {}",
+                        crate::ui::dialogs::fmt_time(entry.modified, &self.core.cfg.date_format)
+                    ),
+                    format!(
+                        "Created: {}",
+                        crate::ui::dialogs::fmt_time(entry.created, &self.core.cfg.date_format)
+                    ),
+                    format!(
+                        "Accessed: {}",
+                        crate::ui::dialogs::fmt_time(entry.accessed, &self.core.cfg.date_format)
+                    ),
                 ];
                 if let Some(target) = &entry.link_target {
                     lines.push(format!("Link target: {}", target.display()));
@@ -89,7 +115,11 @@ impl Cockpit {
                     row = row.child(div().text_size(px(12.)).child(line));
                 }
                 for (label, shift) in [("Owner", 6), ("Group", 3), ("Others", 0)] {
-                    let mut permissions = div().flex().items_center().gap_3().child(div().w(px(65.)).child(label));
+                    let mut permissions = div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(div().w(px(65.)).child(label));
                     for (name, mask) in [("Read", 4), ("Write", 2), ("Execute", 1)] {
                         let bit = mask << shift;
                         let on = entry.mode & bit != 0;
@@ -116,10 +146,18 @@ impl Cockpit {
                                             if (!meta.is_dir() && !meta.is_file())
                                                 || (meta.dev(), meta.ino()) != identity
                                             {
-                                                return Err(std::io::Error::other("File changed; reopen Properties"));
+                                                return Err(std::io::Error::other(
+                                                    "File changed; reopen Properties",
+                                                ));
                                             }
-                                            let mode = if on { meta.mode() & !bit } else { meta.mode() | bit };
-                                            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                                            let mode = if on {
+                                                meta.mode() & !bit
+                                            } else {
+                                                meta.mode() | bit
+                                            };
+                                            file.set_permissions(std::fs::Permissions::from_mode(
+                                                mode,
+                                            ))?;
                                             Ok(mode)
                                         })()
                                         .map_err(|e| format!("{}: {e}", path.display()));

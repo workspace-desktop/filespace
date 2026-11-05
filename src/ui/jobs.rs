@@ -33,7 +33,9 @@ pub fn show(ctx: &egui::Context, ops: &mut OpService, theme: &Theme) {
                 if now - t > AUTO_DISMISS_SECS {
                     to_dismiss.push(j.id);
                 } else {
-                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(AUTO_DISMISS_SECS - (now - t) + 0.05));
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        AUTO_DISMISS_SECS - (now - t) + 0.05,
+                    ));
                 }
             }
         }
@@ -44,7 +46,14 @@ pub fn show(ctx: &egui::Context, ops: &mut OpService, theme: &Theme) {
     }
 
     let mut actions: Vec<CardAction> = Vec::new();
-    let visible: Vec<&JobStatus> = jobs.iter().rev().take(MAX_CARDS).collect::<Vec<_>>().into_iter().rev().collect();
+    let visible: Vec<&JobStatus> = jobs
+        .iter()
+        .rev()
+        .take(MAX_CARDS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     let hidden = jobs.len().saturating_sub(MAX_CARDS);
 
     egui::Area::new(Id::new("cockpit-jobs"))
@@ -54,7 +63,11 @@ pub fn show(ctx: &egui::Context, ops: &mut OpService, theme: &Theme) {
             ui.set_width(CARD_WIDTH);
             ui.spacing_mut().item_spacing.y = 6.0;
             if hidden > 0 {
-                ui.label(RichText::new(format!("+{hidden} more operations")).small().color(theme.text_dim));
+                ui.label(
+                    RichText::new(format!("+{hidden} more operations"))
+                        .small()
+                        .color(theme.text_dim),
+                );
             }
             for j in visible {
                 card(ui, j, theme, now, &mut actions);
@@ -99,7 +112,12 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(if t.corner_radius > 0 { 6 } else { 0 })
         .inner_margin(Margin::symmetric(10, 8))
-        .shadow(egui::Shadow { offset: [0, 3], blur: 10, spread: 0, color: Color32::from_black_alpha(if t.dark { 70 } else { 25 }) })
+        .shadow(egui::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: Color32::from_black_alpha(if t.dark { 70 } else { 25 }),
+        })
         .show(ui, |ui| {
             ui.set_width(CARD_WIDTH - 20.0);
             ui.spacing_mut().item_spacing.y = 3.0;
@@ -114,12 +132,24 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                     egui::Label::new(RichText::new(&j.title).color(t.text)).truncate(),
                 )
                 .on_hover_text(&j.title);
-                let (glyph, tip) = if finished { (ph::X, "Dismiss") } else { (ph::X, "Cancel") };
+                let (glyph, tip) = if finished {
+                    (ph::X, "Dismiss")
+                } else {
+                    (ph::X, "Cancel")
+                };
                 let b = ui
-                    .add(egui::Button::new(RichText::new(glyph).color(t.text_dim)).frame(false).min_size(vec2(close_w, 18.0)))
+                    .add(
+                        egui::Button::new(RichText::new(glyph).color(t.text_dim))
+                            .frame(false)
+                            .min_size(vec2(close_w, 18.0)),
+                    )
                     .on_hover_text(tip);
                 if b.clicked() {
-                    actions.push(if finished { CardAction::Dismiss(j.id) } else { CardAction::Cancel(j.id) });
+                    actions.push(if finished {
+                        CardAction::Dismiss(j.id)
+                    } else {
+                        CardAction::Cancel(j.id)
+                    });
                 }
             });
 
@@ -137,43 +167,72 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 if j.total_items > 0 {
                     parts.push(format!("{} of {} items", j.done_items, j.total_items));
                 }
-                let started = ui.ctx().data(|d| d.get_temp::<f64>(Id::new(("job-start", j.id)))).unwrap_or(now);
+                let started = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<f64>(Id::new(("job-start", j.id))))
+                    .unwrap_or(now);
                 let elapsed = now - started;
                 if j.done_bytes > 0 && elapsed > 1.0 {
                     let speed = j.done_bytes as f64 / elapsed;
                     parts.push(format!("{}/s", crate::query::format_size(speed as u64)));
                     if j.total_bytes > j.done_bytes && speed > 0.0 {
-                        parts.push(format!("{} left", format_eta((j.total_bytes - j.done_bytes) as f64 / speed)));
+                        parts.push(format!(
+                            "{} left",
+                            format_eta((j.total_bytes - j.done_bytes) as f64 / speed)
+                        ));
                     }
                 }
                 match &j.state {
                     JobState::Preparing => parts.insert(0, "Preparing…".into()),
-                    JobState::AwaitingDecision(_) => parts.insert(0, "Waiting for your decision".into()),
+                    JobState::AwaitingDecision(_) => {
+                        parts.insert(0, "Waiting for your decision".into())
+                    }
                     _ => {}
                 }
                 if !parts.is_empty() {
                     ui.label(RichText::new(parts.join("  ·  ")).small().color(t.text_dim));
                 }
                 if !j.current.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&j.current).small().color(t.text_dim)).truncate());
+                    ui.add(
+                        egui::Label::new(RichText::new(&j.current).small().color(t.text_dim))
+                            .truncate(),
+                    );
                 }
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
             } else {
                 let (summary, color) = summary(j, t);
                 ui.add(egui::Label::new(RichText::new(summary).small().color(color)).wrap());
                 if !j.errors.is_empty() {
                     let n = j.errors.len();
-                    egui::CollapsingHeader::new(RichText::new(format!("{n} error{}", if n == 1 { "" } else { "s" })).small().color(t.error))
-                        .id_salt(("job-errors", j.id))
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical().max_height(140.0).id_salt(("job-err-scroll", j.id)).show(ui, |ui| {
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{n} error{}", if n == 1 { "" } else { "s" }))
+                            .small()
+                            .color(t.error),
+                    )
+                    .id_salt(("job-errors", j.id))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(140.0)
+                            .id_salt(("job-err-scroll", j.id))
+                            .show(ui, |ui| {
                                 for (p, msg) in j.errors.iter().take(500) {
-                                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-                                    ui.add(egui::Label::new(RichText::new(format!("{name}: {msg}")).small().color(t.text)).wrap())
-                                        .on_hover_text(p.display().to_string());
+                                    let name = p
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| p.display().to_string());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("{name}: {msg}"))
+                                                .small()
+                                                .color(t.text),
+                                        )
+                                        .wrap(),
+                                    )
+                                    .on_hover_text(p.display().to_string());
                                 }
                             });
-                        });
+                    });
                 }
             }
         });
@@ -200,7 +259,11 @@ fn state_icon(ui: &mut egui::Ui, s: &JobState, t: &Theme) {
 
 fn progress_bar(ui: &mut egui::Ui, frac: Option<f32>, t: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
-    let track = if t.dark { Color32::from_white_alpha(20) } else { Color32::from_black_alpha(20) };
+    let track = if t.dark {
+        Color32::from_white_alpha(20)
+    } else {
+        Color32::from_black_alpha(20)
+    };
     ui.painter().rect_filled(rect, 2.0, track);
     match frac {
         Some(f) => {
@@ -213,7 +276,10 @@ fn progress_bar(ui: &mut egui::Ui, frac: Option<f32>, t: &Theme) {
             let time = ui.input(|i| i.time) as f32;
             let w = rect.width() * 0.3;
             let x = rect.left() + ((time * 0.8).fract() * (rect.width() + w)) - w;
-            let seg = Rect::from_min_max(pos2(x.max(rect.left()), rect.top()), pos2((x + w).min(rect.right()), rect.bottom()));
+            let seg = Rect::from_min_max(
+                pos2(x.max(rect.left()), rect.top()),
+                pos2((x + w).min(rect.right()), rect.bottom()),
+            );
             if seg.width() > 0.0 {
                 ui.painter().rect_filled(seg, 2.0, t.accent);
             }
@@ -236,7 +302,10 @@ pub fn progress_fraction(j: &JobStatus) -> Option<f32> {
 fn summary(j: &JobStatus, t: &Theme) -> (String, Color32) {
     let items = |n: u64| format!("{n} item{}", if n == 1 { "" } else { "s" });
     match &j.state {
-        JobState::Completed => (format!("Done · {}", items(j.done_items.max(j.total_items))), t.text_dim),
+        JobState::Completed => (
+            format!("Done · {}", items(j.done_items.max(j.total_items))),
+            t.text_dim,
+        ),
         JobState::Partial => {
             let mut parts = vec![format!("{} done", items(j.done_items))];
             if !j.errors.is_empty() {
@@ -248,7 +317,14 @@ fn summary(j: &JobStatus, t: &Theme) -> (String, Color32) {
             (parts.join(", "), t.warning)
         }
         JobState::Failed(msg) => (format!("Failed: {msg}"), t.error),
-        JobState::Canceled => (format!("Canceled after {} of {}", j.done_items, items(j.total_items)), t.text_dim),
+        JobState::Canceled => (
+            format!(
+                "Canceled after {} of {}",
+                j.done_items,
+                items(j.total_items)
+            ),
+            t.text_dim,
+        ),
         _ => (String::new(), t.text_dim),
     }
 }
@@ -276,7 +352,11 @@ struct SideInfo {
 
 fn side_info(p: &Path) -> Option<SideInfo> {
     let m = std::fs::metadata(p).ok()?;
-    Some(SideInfo { size: if m.is_dir() { None } else { Some(m.len()) }, modified: m.modified().ok(), is_dir: m.is_dir() })
+    Some(SideInfo {
+        size: if m.is_dir() { None } else { Some(m.len()) },
+        modified: m.modified().ok(),
+        is_dir: m.is_dir(),
+    })
 }
 
 fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c: &Conflict) {
@@ -299,51 +379,91 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
         .stroke(Stroke::new(1.0, t.separator))
         .corner_radius(if t.corner_radius > 0 { 8 } else { 0 })
         .inner_margin(Margin::same(16));
-    egui::Modal::new(Id::new(("conflict-modal", id))).frame(frame).show(ctx, |ui| {
-        ui.set_width(440.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(ph::WARNING).size(20.0).color(t.warning));
-            ui.label(RichText::new(if c.dest_is_dir { "Folder already exists" } else { "File already exists" }).heading().color(t.text));
-        });
-        ui.add_space(4.0);
-        let name = c.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dir = c.dest.parent().map(|p| p.display().to_string()).unwrap_or_default();
-        ui.add(
-            egui::Label::new(RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim)).wrap(),
-        );
-        ui.add_space(8.0);
+    egui::Modal::new(Id::new(("conflict-modal", id)))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ph::WARNING).size(20.0).color(t.warning));
+                ui.label(
+                    RichText::new(if c.dest_is_dir {
+                        "Folder already exists"
+                    } else {
+                        "File already exists"
+                    })
+                    .heading()
+                    .color(t.text),
+                );
+            });
+            ui.add_space(4.0);
+            let name = c
+                .dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let dir = c
+                .dest
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("“{name}” already exists in {dir}.")).color(t.text_dim),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
 
-        egui::Grid::new(("conflict-grid", id)).striped(false).num_columns(2).spacing([16.0, 4.0]).show(ui, |ui| {
-            side_rows(ui, t, "Incoming", &c.source, infos.0.as_ref());
-            side_rows(ui, t, "Existing", &c.dest, infos.1.as_ref());
-        });
-        ui.add_space(10.0);
-        ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
-        ui.add_space(8.0);
+            egui::Grid::new(("conflict-grid", id))
+                .striped(false)
+                .num_columns(2)
+                .spacing([16.0, 4.0])
+                .show(ui, |ui| {
+                    side_rows(ui, t, "Incoming", &c.source, infos.0.as_ref());
+                    side_rows(ui, t, "Existing", &c.dest, infos.1.as_ref());
+                });
+            ui.add_space(10.0);
+            ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
+            ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            let both_dirs = c.source_is_dir && c.dest_is_dir;
-            if both_dirs
-                && ui.button(format!("{}  Merge", ph::FOLDER_OPEN)).on_hover_text("Combine the folders' contents").clicked()
-            {
-                choice = Some(ConflictChoice::Merge);
-            }
-            if ui.button("Overwrite").on_hover_text("Replace the existing item").clicked() {
-                choice = Some(ConflictChoice::Overwrite);
-            }
-            if ui.button("Keep Both").on_hover_text("Give the incoming item a new name").clicked() {
-                choice = Some(ConflictChoice::KeepBoth);
-            }
-            if ui.button("Skip").clicked() {
-                choice = Some(ConflictChoice::Skip);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(RichText::new("Cancel").color(t.error)).on_hover_text("Stop the whole operation").clicked() {
-                    choice = Some(ConflictChoice::Cancel);
+            ui.horizontal(|ui| {
+                let both_dirs = c.source_is_dir && c.dest_is_dir;
+                if both_dirs
+                    && ui
+                        .button(format!("{}  Merge", ph::FOLDER_OPEN))
+                        .on_hover_text("Combine the folders' contents")
+                        .clicked()
+                {
+                    choice = Some(ConflictChoice::Merge);
                 }
+                if ui
+                    .button("Overwrite")
+                    .on_hover_text("Replace the existing item")
+                    .clicked()
+                {
+                    choice = Some(ConflictChoice::Overwrite);
+                }
+                if ui
+                    .button("Keep Both")
+                    .on_hover_text("Give the incoming item a new name")
+                    .clicked()
+                {
+                    choice = Some(ConflictChoice::KeepBoth);
+                }
+                if ui.button("Skip").clicked() {
+                    choice = Some(ConflictChoice::Skip);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(RichText::new("Cancel").color(t.error))
+                        .on_hover_text("Stop the whole operation")
+                        .clicked()
+                    {
+                        choice = Some(ConflictChoice::Cancel);
+                    }
+                });
             });
         });
-    });
 
     if let Some(ch) = choice {
         ops.resolve(id, ch, apply_all);
@@ -358,17 +478,32 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
 
 fn side_rows(ui: &mut egui::Ui, t: &Theme, label: &str, path: &Path, info: Option<&SideInfo>) {
     ui.label(RichText::new(label).strong().color(t.text));
-    ui.add(egui::Label::new(RichText::new(path.display().to_string()).small().color(t.text_dim)).truncate())
-        .on_hover_text(path.display().to_string());
+    ui.add(
+        egui::Label::new(
+            RichText::new(path.display().to_string())
+                .small()
+                .color(t.text_dim),
+        )
+        .truncate(),
+    )
+    .on_hover_text(path.display().to_string());
     ui.end_row();
     ui.label("");
     let text = match info {
         None => "unavailable".to_string(),
         Some(i) => {
-            let size = if i.is_dir { "Folder".to_string() } else { i.size.map(crate::query::format_size).unwrap_or_default() };
+            let size = if i.is_dir {
+                "Folder".to_string()
+            } else {
+                i.size.map(crate::query::format_size).unwrap_or_default()
+            };
             let date = i
                 .modified
-                .map(|m| chrono::DateTime::<chrono::Local>::from(m).format("%Y-%m-%d %H:%M").to_string())
+                .map(|m| {
+                    chrono::DateTime::<chrono::Local>::from(m)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
                 .unwrap_or_default();
             format!("{size}  ·  modified {date}")
         }

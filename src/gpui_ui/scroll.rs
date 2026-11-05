@@ -104,7 +104,7 @@ impl Cockpit {
 }
 #[cfg(test)]
 mod tests {
-    use super::{advance, WheelMotion};
+    use super::{WheelMotion, advance};
     #[test]
     fn same_distance_at_60_and_144_hz() {
         fn simulate(hz: usize) -> (f32, f32) {

@@ -14,8 +14,8 @@ use crate::ui::{FileDrag, Shared, TabDrag, Theme, context_menu, icons};
 use crate::workspace::{Destination, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, Ui, UiBuilder, pos2, vec2,
+    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Rect, Response,
+    RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::collections::BTreeSet;
@@ -43,7 +43,13 @@ pub struct HeaderRole {
     pub close_panel: bool,
 }
 
-pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, role: HeaderRole) {
+pub fn show(
+    outer: &mut egui::Ui,
+    panel: &mut Panel,
+    sh: &mut Shared,
+    focused: bool,
+    role: HeaderRole,
+) {
     let ui = &mut *outer;
     let rect = ui.max_rect();
     let pid = panel.id;
@@ -51,19 +57,36 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
 
     // Any press inside the panel focuses it (before other actions of this frame).
     if !focused {
-        let press = ui.input(|i| if i.pointer.any_pressed() { i.pointer.interact_pos() } else { None });
-        if let Some(p) = press
-            && rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()) {
-                sh.act(Action::FocusPanel(pid));
+        let press = ui.input(|i| {
+            if i.pointer.any_pressed() {
+                i.pointer.interact_pos()
+            } else {
+                None
             }
+        });
+        if let Some(p) = press
+            && rect.contains(p)
+            && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+        {
+            sh.act(Action::FocusPanel(pid));
+        }
     }
 
     let strip = Rect::from_min_size(rect.min, vec2(rect.width(), STRIP_H));
     let header = Rect::from_min_size(pos2(rect.left(), strip.bottom()), vec2(rect.width(), LOC_H));
     let repository = super::source_control::get(ui.ctx(), sh.cfg, &panel.tab().location);
     let footer_height = FOOTER_H + if repository.is_some() { 24.0 } else { 0.0 };
-    let footer = Rect::from_min_max(pos2(rect.left(), (rect.bottom() - footer_height).max(header.bottom())), rect.max);
-    let content = Rect::from_min_max(pos2(rect.left(), header.bottom()), pos2(rect.right(), footer.top()));
+    let footer = Rect::from_min_max(
+        pos2(
+            rect.left(),
+            (rect.bottom() - footer_height).max(header.bottom()),
+        ),
+        rect.max,
+    );
+    let content = Rect::from_min_max(
+        pos2(rect.left(), header.bottom()),
+        pos2(rect.right(), footer.top()),
+    );
 
     // Backgrounds and window controls are never dimmed: the header must read as one bar.
     let mut base = outer.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel_base", pid)));
@@ -75,8 +98,16 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     painter.rect_filled(header, 0.0, hdr_bg);
     painter.rect_filled(content, chrome::corners(&ctx, content), theme.bg);
     painter.rect_filled(footer, chrome::corners(&ctx, footer), theme.surface);
-    painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, theme.separator));
-    painter.hline(footer.x_range(), footer.top() + 0.5, Stroke::new(1.0, theme.separator));
+    painter.hline(
+        header.x_range(),
+        header.bottom() - 0.5,
+        Stroke::new(1.0, theme.separator),
+    );
+    painter.hline(
+        footer.x_range(),
+        footer.top() + 0.5,
+        Stroke::new(1.0, theme.separator),
+    );
     let tabs_area = header_edges(&mut base, sh, role, strip);
 
     let mut ui = base.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", pid)));
@@ -90,7 +121,12 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
     header_bar(&mut ui, tab, sh, header);
 
     {
-        let mut cui = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)).id_salt("content"));
+        let mut cui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(content)
+                .layout(Layout::top_down(Align::Min))
+                .id_salt("content"),
+        );
         cui.set_clip_rect(content.intersect(ui.clip_rect()));
         let env = ViewEnv::new(&cui, sh, tab, focused, pid);
         if tab.columns_active() || !empty_state(&mut cui, tab, sh, &env, content) {
@@ -108,13 +144,34 @@ pub fn show(outer: &mut egui::Ui, panel: &mut Panel, sh: &mut Shared, focused: b
         }
     }
 
-    let controls = Rect::from_min_max(pos2(footer.left(), (footer.bottom() - FOOTER_H).max(footer.top())), footer.max);
+    let controls = Rect::from_min_max(
+        pos2(
+            footer.left(),
+            (footer.bottom() - FOOTER_H).max(footer.top()),
+        ),
+        footer.max,
+    );
     if let Some(repo) = repository {
-        let status_rect = Rect::from_min_max(footer.min + vec2(8.0, 0.0), pos2(footer.right() - 8.0, controls.top()));
-        ui.scope_builder(UiBuilder::new().max_rect(status_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.add(egui::Label::new(RichText::new(repo.summary()).size(sh.cfg.ui_font_size * 0.9).color(theme.text_dim)).truncate())
+        let status_rect = Rect::from_min_max(
+            footer.min + vec2(8.0, 0.0),
+            pos2(footer.right() - 8.0, controls.top()),
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(status_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(repo.summary())
+                            .size(sh.cfg.ui_font_size * 0.9)
+                            .color(theme.text_dim),
+                    )
+                    .truncate(),
+                )
                 .on_hover_text(repo.tooltip());
-        });
+            },
+        );
     }
     footer_bar(&mut ui, tab, sh, controls, focused);
     views::paint_drag_preview(ui.ctx(), theme, pid);
@@ -156,13 +213,31 @@ fn header_edges(ui: &mut Ui, sh: &mut Shared, role: HeaderRole, strip: Rect) -> 
 // ================================================================================== small widgets
 
 /// Flat icon button painted in `rect`.
-fn icon_btn(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, active: bool, theme: &Theme) -> Response {
-    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+fn icon_btn(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    glyph: &str,
+    enabled: bool,
+    active: bool,
+    theme: &Theme,
+) -> Response {
+    let resp = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
         p.rect_filled(rect, 6.0, theme.accent.gamma_multiply(0.18));
-    } else if let Some(c) = chrome::button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
+    } else if let Some(c) =
+        chrome::button_fill(theme, enabled && resp.hovered(), enabled && pressed)
+    {
         p.rect_filled(rect, 6.0, c);
     }
     let color = if !enabled {
@@ -174,7 +249,13 @@ fn icon_btn(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, active: boo
     } else {
         theme.text_dim
     };
-    p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(16.0), color);
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(16.0),
+        color,
+    );
     resp
 }
 
@@ -183,7 +264,11 @@ fn tip(resp: Response, sh: &Shared, text: &str, cmd: Option<CommandId>) -> Respo
         return resp;
     }
     let sc = cmd.map(|c| sh.shortcut(c)).unwrap_or_default();
-    if sc.is_empty() { resp.on_hover_text(text) } else { resp.on_hover_text(format!("{text}  ({sc})")) }
+    if sc.is_empty() {
+        resp.on_hover_text(text)
+    } else {
+        resp.on_hover_text(format!("{text}  ({sc})"))
+    }
 }
 
 /// Menu entry with an optional check mark and shortcut text.
@@ -193,7 +278,11 @@ fn menu_item(ui: &mut Ui, checked: Option<bool>, label: &str, shortcut: &str) ->
         Some(false) => "\u{2003}",
         None => "",
     };
-    let text = if mark.is_empty() { label.to_string() } else { format!("{mark}  {label}") };
+    let text = if mark.is_empty() {
+        label.to_string()
+    } else {
+        format!("{mark}  {label}")
+    };
     let mut b = egui::Button::new(text);
     if !shortcut.is_empty() {
         b = b.shortcut_text(RichText::new(shortcut).weak());
@@ -216,7 +305,15 @@ fn body_font(ui: &Ui) -> FontId {
 // ================================================================================== tab strip
 
 #[allow(clippy::too_many_arguments)]
-fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, role: HeaderRole, strip: Rect, area: (f32, f32)) {
+fn tab_strip(
+    ui: &mut Ui,
+    panel: &mut Panel,
+    sh: &mut Shared,
+    focused: bool,
+    role: HeaderRole,
+    strip: Rect,
+    area: (f32, f32),
+) {
     let theme = sh.theme;
     let pid = panel.id;
     let n = panel.tabs.len();
@@ -227,7 +324,22 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
     let mut end = area.1;
     if role.close_panel {
         let close = Rect::from_center_size(pos2(end - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
-        if tip(icon_btn(ui, close, Id::new(("pane_close", pid)), ph::X, true, false, theme), sh, "Close split pane", Some(CommandId::ClosePanel)).clicked() {
+        if tip(
+            icon_btn(
+                ui,
+                close,
+                Id::new(("pane_close", pid)),
+                ph::X,
+                true,
+                false,
+                theme,
+            ),
+            sh,
+            "Close split pane",
+            Some(CommandId::ClosePanel),
+        )
+        .clicked()
+        {
             sh.act(Action::FocusPanel(pid));
             sh.run(CommandId::ClosePanel);
         }
@@ -239,21 +351,44 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
     // empty strip space (behind the tabs): window drag + double-click maximize in the window
     // header, double-click → new tab elsewhere; right-click → tab menu for the active tab
     let bg_rect = Rect::from_x_y_ranges(left..=right.max(left), strip.y_range());
-    let er = ui.interact(bg_rect, Id::new(("tabstrip_bg", pid)), Sense::click_and_drag());
+    let er = ui.interact(
+        bg_rect,
+        Id::new(("tabstrip_bg", pid)),
+        Sense::click_and_drag(),
+    );
     if role.window && chrome::csd() {
         chrome::handle_window_drag(ui, &er);
     } else if er.double_clicked() {
         sh.run(CommandId::NewTab);
     }
-    er.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, active, n, panel.tabs.get(active)));
+    er.context_menu(|ui| {
+        context_menu::tab_menu_for(ui, sh, pid, active, n, panel.tabs.get(active))
+    });
 
-    let pr = icon_btn(ui, plus, Id::new(("tab_plus", pid)), ph::PLUS, true, false, theme);
+    let pr = icon_btn(
+        ui,
+        plus,
+        Id::new(("tab_plus", pid)),
+        ph::PLUS,
+        true,
+        false,
+        theme,
+    );
     if tip(pr, sh, "New tab", Some(CommandId::NewTab)).clicked() {
         sh.run(CommandId::NewTab);
     }
 
-    let titles: Vec<String> =
-        panel.tabs.iter().map(|t| if t.query.flatten { format!("{} […]", t.title()) } else { t.title() }).collect();
+    let titles: Vec<String> = panel
+        .tabs
+        .iter()
+        .map(|t| {
+            if t.query.flatten {
+                format!("{} […]", t.title())
+            } else {
+                t.title()
+            }
+        })
+        .collect();
     let mut tab_rects: Vec<Rect> = Vec::with_capacity(n);
     let mut actions: Vec<Action> = Vec::new();
     let avail = (right - left).max(40.0);
@@ -263,48 +398,83 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
         let t = &panel.tabs[0];
         let title_font = FontId::proportional(font.size + 0.5);
         let lock_w = if t.locked { 20.0 } else { 0.0 };
-        let g = ui.painter().layout_job(views::details::plain_job(&titles[0], theme.text, &title_font, (avail - 24.0 - lock_w).max(8.0)));
+        let g = ui.painter().layout_job(views::details::plain_job(
+            &titles[0],
+            theme.text,
+            &title_font,
+            (avail - 24.0 - lock_w).max(8.0),
+        ));
         let w = (g.size().x + 24.0 + lock_w).min(avail);
-        let cx = strip.center().x.clamp(left + w / 2.0, (right - w / 2.0).max(left + w / 2.0));
+        let cx = strip
+            .center()
+            .x
+            .clamp(left + w / 2.0, (right - w / 2.0).max(left + w / 2.0));
         let r = Rect::from_center_size(pos2(cx, cy), vec2(w, TAB_H));
         tab_rects.push(r);
         let resp = ui.interact(r, Id::new(("tab", pid, t.id)), Sense::click_and_drag());
         if role.window && chrome::csd() {
             chrome::handle_window_drag(ui, &resp);
         } else {
-            resp.dnd_set_drag_payload(TabDrag { panel: pid, index: 0 });
+            resp.dnd_set_drag_payload(TabDrag {
+                panel: pid,
+                index: 0,
+            });
         }
         let p = ui.painter();
         if focused && !role.window {
             p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
         }
-        let fg = if focused || !role.window { theme.text } else { theme.text_dim };
+        let fg = if focused || !role.window {
+            theme.text
+        } else {
+            theme.text_dim
+        };
         let tx = r.left() + 12.0;
         p.galley(pos2(tx, cy - g.size().y / 2.0), g.clone(), fg);
         if t.locked {
-            p.text(pos2(tx + g.size().x + 12.0, cy), Align2::CENTER_CENTER, ph::LOCK_SIMPLE, FontId::proportional(13.0), theme.text_dim);
+            p.text(
+                pos2(tx + g.size().x + 12.0, cy),
+                Align2::CENTER_CENTER,
+                ph::LOCK_SIMPLE,
+                FontId::proportional(13.0),
+                theme.text_dim,
+            );
         }
         if resp.middle_clicked() {
-            actions.push(Action::CloseTabAt { panel: pid, index: 0 });
+            actions.push(Action::CloseTabAt {
+                panel: pid,
+                index: 0,
+            });
         }
-        let resp = if sh.cfg.show_tooltips && !resp.dragged() { resp.on_hover_text(t.location.display().to_string()) } else { resp };
+        let resp = if sh.cfg.show_tooltips && !resp.dragged() {
+            resp.on_hover_text(t.location.display().to_string())
+        } else {
+            resp
+        };
         resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, 0, n, Some(t)));
     } else {
         let mut widths: Vec<f32> = titles
             .iter()
             .zip(&panel.tabs)
             .map(|(s, t)| {
-                let tw = ui.painter().layout_no_wrap(s.clone(), font.clone(), theme.text).size().x;
+                let tw = ui
+                    .painter()
+                    .layout_no_wrap(s.clone(), font.clone(), theme.text)
+                    .size()
+                    .x;
                 (tw + 34.0 + 34.0 + if t.locked { 18.0 } else { 0.0 }).clamp(120.0, 240.0)
             })
             .collect();
         let total: f32 = widths.iter().sum::<f32>() + 4.0 * (n as f32 - 1.0);
         if total > avail {
-            let w = ((avail - 4.0 * (n as f32 - 1.0)) / n as f32).floor().max(88.0);
+            let w = ((avail - 4.0 * (n as f32 - 1.0)) / n as f32)
+                .floor()
+                .max(88.0);
             widths.iter_mut().for_each(|x| *x = x.min(w));
         }
         let total: f32 = widths.iter().sum::<f32>() + 4.0 * (n as f32 - 1.0);
-        let tabs_rect = Rect::from_min_size(pos2(left, strip.top()), vec2(total.min(avail), STRIP_H));
+        let tabs_rect =
+            Rect::from_min_size(pos2(left, strip.top()), vec2(total.min(avail), STRIP_H));
         let last_active_id = Id::new(("tab_last_active", pid));
         let scroll_active = ui.ctx().data(|d| d.get_temp::<usize>(last_active_id)) != Some(active);
         ui.ctx().data_mut(|d| d.insert_temp(last_active_id, active));
@@ -322,7 +492,10 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                 let mut x = 0.0;
                 for i in 0..n {
                     let w = widths[i];
-                    let r = Rect::from_min_size(origin + vec2(x, (STRIP_H - TAB_H) / 2.0), vec2(w, TAB_H));
+                    let r = Rect::from_min_size(
+                        origin + vec2(x, (STRIP_H - TAB_H) / 2.0),
+                        vec2(w, TAB_H),
+                    );
                     x += w + 4.0;
                     tab_rects.push(r);
                     let t = &panel.tabs[i];
@@ -333,53 +506,118 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
                     }
                     let p = ui.painter();
                     if is_active {
-                        p.rect_filled(r, 8.0, theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }));
+                        p.rect_filled(
+                            r,
+                            8.0,
+                            theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }),
+                        );
                     } else if resp.hovered() {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
-                        p.vline(r.right() + 2.0, r.y_range().shrink(9.0), Stroke::new(1.0, theme.separator));
+                        p.vline(
+                            r.right() + 2.0,
+                            r.y_range().shrink(9.0),
+                            Stroke::new(1.0, theme.separator),
+                        );
                     }
-                    let fg = if is_active { theme.text } else { theme.text_dim };
+                    let fg = if is_active {
+                        theme.text
+                    } else {
+                        theme.text_dim
+                    };
                     p.text(
                         pos2(r.left() + 20.0, r.center().y),
                         Align2::CENTER_CENTER,
                         ph::FOLDER,
                         FontId::new(15.0, icons::fill_family()),
-                        if is_active { theme.folder } else { theme.folder.gamma_multiply(0.75) },
+                        if is_active {
+                            theme.folder
+                        } else {
+                            theme.folder.gamma_multiply(0.75)
+                        },
                     );
                     let mut right = r.right() - 8.0;
                     let show_close = resp.hovered() || is_active;
-                    let close_r = Rect::from_center_size(pos2(r.right() - 19.0, r.center().y), vec2(24.0, 24.0));
+                    let close_r = Rect::from_center_size(
+                        pos2(r.right() - 19.0, r.center().y),
+                        vec2(24.0, 24.0),
+                    );
                     if t.locked {
-                        let lx = if show_close { close_r.left() - 9.0 } else { r.right() - 16.0 };
-                        p.text(pos2(lx, r.center().y), Align2::CENTER_CENTER, ph::LOCK_SIMPLE, FontId::proportional(13.0), theme.text_dim);
+                        let lx = if show_close {
+                            close_r.left() - 9.0
+                        } else {
+                            r.right() - 16.0
+                        };
+                        p.text(
+                            pos2(lx, r.center().y),
+                            Align2::CENTER_CENTER,
+                            ph::LOCK_SIMPLE,
+                            FontId::proportional(13.0),
+                            theme.text_dim,
+                        );
                         right = lx - 9.0;
                     } else if show_close {
                         right = close_r.left() - 2.0;
                     }
                     let tx = r.left() + 34.0;
-                    let galley = p.layout_job(views::details::plain_job(&titles[i], fg, &font, (right - tx).max(8.0)));
+                    let galley = p.layout_job(views::details::plain_job(
+                        &titles[i],
+                        fg,
+                        &font,
+                        (right - tx).max(8.0),
+                    ));
                     p.galley(pos2(tx, r.center().y - galley.size().y / 2.0), galley, fg);
 
                     if show_close {
-                        let cr = ui.interact(close_r, Id::new(("tab_close", pid, t.id)), Sense::click());
+                        let cr =
+                            ui.interact(close_r, Id::new(("tab_close", pid, t.id)), Sense::click());
                         let p = ui.painter();
                         if cr.hovered() {
-                            p.circle_filled(close_r.center(), 11.0, theme.text.gamma_multiply(0.12));
+                            p.circle_filled(
+                                close_r.center(),
+                                11.0,
+                                theme.text.gamma_multiply(0.12),
+                            );
                         }
-                        p.text(close_r.center(), Align2::CENTER_CENTER, ph::X, FontId::proportional(13.0), if cr.hovered() { theme.text } else { theme.text_dim });
+                        p.text(
+                            close_r.center(),
+                            Align2::CENTER_CENTER,
+                            ph::X,
+                            FontId::proportional(13.0),
+                            if cr.hovered() {
+                                theme.text
+                            } else {
+                                theme.text_dim
+                            },
+                        );
                         if cr.clicked() {
-                            actions.push(Action::CloseTabAt { panel: pid, index: i });
+                            actions.push(Action::CloseTabAt {
+                                panel: pid,
+                                index: i,
+                            });
                         }
                     }
                     if resp.clicked() {
-                        actions.push(Action::ActivateTab { panel: pid, index: i });
+                        actions.push(Action::ActivateTab {
+                            panel: pid,
+                            index: i,
+                        });
                     }
                     if resp.middle_clicked() {
-                        actions.push(Action::CloseTabAt { panel: pid, index: i });
+                        actions.push(Action::CloseTabAt {
+                            panel: pid,
+                            index: i,
+                        });
                     }
-                    resp.dnd_set_drag_payload(TabDrag { panel: pid, index: i });
-                    let resp = if sh.cfg.show_tooltips && !resp.dragged() { resp.on_hover_text(t.location.display().to_string()) } else { resp };
+                    resp.dnd_set_drag_payload(TabDrag {
+                        panel: pid,
+                        index: i,
+                    });
+                    let resp = if sh.cfg.show_tooltips && !resp.dragged() {
+                        resp.on_hover_text(t.location.display().to_string())
+                    } else {
+                        resp
+                    };
                     resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
                 }
             });
@@ -388,32 +626,69 @@ fn tab_strip(ui: &mut Ui, panel: &mut Panel, sh: &mut Shared, focused: bool, rol
     // dragging a tab over this strip: show the insertion point; drop → move
     if let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(ui.ctx()) {
         if let Some(p) = ui.ctx().pointer_latest_pos()
-            && strip.contains(p) && !tab_rects.is_empty() {
-                let idx = tab_rects.iter().position(|r| p.x < r.center().x).unwrap_or(tab_rects.len());
-                let x = if idx < tab_rects.len() { tab_rects[idx].left() - 2.0 } else { tab_rects[idx - 1].right() + 2.0 };
-                let x = x.clamp(left, right + 2.0);
-                ui.painter().vline(x, strip.y_range().shrink(8.0), Stroke::new(2.0, theme.accent));
-                if ui.input(|i| i.pointer.any_released()) {
-                    egui::DragAndDrop::clear_payload(ui.ctx());
-                    if drag.panel == pid {
-                        let to = if drag.index < idx { idx - 1 } else { idx };
-                        if to != drag.index {
-                            actions.push(Action::MoveTab { from: pid, index: drag.index, to: pid, to_index: to });
-                        }
-                    } else {
-                        actions.push(Action::MoveTab { from: drag.panel, index: drag.index, to: pid, to_index: idx });
+            && strip.contains(p)
+            && !tab_rects.is_empty()
+        {
+            let idx = tab_rects
+                .iter()
+                .position(|r| p.x < r.center().x)
+                .unwrap_or(tab_rects.len());
+            let x = if idx < tab_rects.len() {
+                tab_rects[idx].left() - 2.0
+            } else {
+                tab_rects[idx - 1].right() + 2.0
+            };
+            let x = x.clamp(left, right + 2.0);
+            ui.painter().vline(
+                x,
+                strip.y_range().shrink(8.0),
+                Stroke::new(2.0, theme.accent),
+            );
+            if ui.input(|i| i.pointer.any_released()) {
+                egui::DragAndDrop::clear_payload(ui.ctx());
+                if drag.panel == pid {
+                    let to = if drag.index < idx { idx - 1 } else { idx };
+                    if to != drag.index {
+                        actions.push(Action::MoveTab {
+                            from: pid,
+                            index: drag.index,
+                            to: pid,
+                            to_index: to,
+                        });
                     }
+                } else {
+                    actions.push(Action::MoveTab {
+                        from: drag.panel,
+                        index: drag.index,
+                        to: pid,
+                        to_index: idx,
+                    });
                 }
             }
+        }
         // floating label for the dragged tab
         if drag.panel == pid
-            && let (Some(p), Some(t)) = (ui.ctx().pointer_latest_pos(), panel.tabs.get(drag.index)) {
-                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("tab_drag_preview")));
-                let g = painter.layout_no_wrap(format!("{}  {}", ph::FOLDER, t.title()), font.clone(), theme.text);
-                let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size() + vec2(20.0, 12.0));
-                painter.rect(r, 8.0, theme.popup, Stroke::new(1.0, theme.accent), StrokeKind::Inside);
-                painter.galley(r.min + vec2(10.0, 6.0), g, theme.text);
-            }
+            && let (Some(p), Some(t)) = (ui.ctx().pointer_latest_pos(), panel.tabs.get(drag.index))
+        {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                Id::new("tab_drag_preview"),
+            ));
+            let g = painter.layout_no_wrap(
+                format!("{}  {}", ph::FOLDER, t.title()),
+                font.clone(),
+                theme.text,
+            );
+            let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size() + vec2(20.0, 12.0));
+            painter.rect(
+                r,
+                8.0,
+                theme.popup,
+                Stroke::new(1.0, theme.accent),
+                StrokeKind::Inside,
+            );
+            painter.galley(r.min + vec2(10.0, 6.0), g, theme.text);
+        }
     }
     for a in actions {
         sh.act(a);
@@ -429,26 +704,48 @@ struct Crumb {
 }
 
 fn crumbs(loc: &Path) -> Vec<Crumb> {
-    if crate::fs::starred::is_starred(loc) { return vec![Crumb { label: "Starred".into(), path: loc.into(), icon: Some(ph::STAR) }]; }
+    if crate::fs::starred::is_starred(loc) {
+        return vec![Crumb {
+            label: "Starred".into(),
+            path: loc.into(),
+            icon: Some(ph::STAR),
+        }];
+    }
     if crate::fs::recent::is_recent(loc) {
-        return vec![Crumb { label: "Recent".into(), path: loc.into(), icon: Some(ph::CLOCK_COUNTER_CLOCKWISE) }];
+        return vec![Crumb {
+            label: "Recent".into(),
+            path: loc.into(),
+            icon: Some(ph::CLOCK_COUNTER_CLOCKWISE),
+        }];
     }
     let mut out = Vec::new();
     let home = dirs::home_dir();
     let rest: &Path = match home.as_deref() {
         Some(h) if loc.starts_with(h) && h != Path::new("/") => {
-            out.push(Crumb { label: "Home".into(), path: h.to_path_buf(), icon: Some(ph::HOUSE) });
+            out.push(Crumb {
+                label: "Home".into(),
+                path: h.to_path_buf(),
+                icon: Some(ph::HOUSE),
+            });
             loc.strip_prefix(h).unwrap_or(Path::new(""))
         }
         _ => {
-            out.push(Crumb { label: String::new(), path: PathBuf::from("/"), icon: Some(ph::HARD_DRIVES) });
+            out.push(Crumb {
+                label: String::new(),
+                path: PathBuf::from("/"),
+                icon: Some(ph::HARD_DRIVES),
+            });
             loc.strip_prefix("/").unwrap_or(loc)
         }
     };
     let mut cur = out[0].path.clone();
     for c in rest.components() {
         cur.push(c.as_os_str());
-        out.push(Crumb { label: c.as_os_str().to_string_lossy().into_owned(), path: cur.clone(), icon: None });
+        out.push(Crumb {
+            label: c.as_os_str().to_string_lossy().into_owned(),
+            path: cur.clone(),
+            icon: None,
+        });
     }
     out
 }
@@ -465,32 +762,81 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     };
 
     let r = next(BUTTON);
-    let b = icon_btn(ui, r, Id::new(("hdr_back", tid)), ph::ARROW_LEFT, tab.can_back(), false, theme);
+    let b = icon_btn(
+        ui,
+        r,
+        Id::new(("hdr_back", tid)),
+        ph::ARROW_LEFT,
+        tab.can_back(),
+        false,
+        theme,
+    );
     if tip(b, sh, "Back", Some(CommandId::GoBack)).clicked() {
         sh.run(CommandId::GoBack);
     }
     let r = next(BUTTON);
-    let b = icon_btn(ui, r, Id::new(("hdr_fwd", tid)), ph::ARROW_RIGHT, tab.can_forward(), false, theme);
+    let b = icon_btn(
+        ui,
+        r,
+        Id::new(("hdr_fwd", tid)),
+        ph::ARROW_RIGHT,
+        tab.can_forward(),
+        false,
+        theme,
+    );
     if tip(b, sh, "Forward", Some(CommandId::GoForward)).clicked() {
         sh.run(CommandId::GoForward);
     }
     let r = next(BUTTON);
     let can_up = tab.location.parent().is_some();
-    let b = icon_btn(ui, r, Id::new(("hdr_up", tid)), ph::ARROW_UP, can_up, false, theme);
+    let b = icon_btn(
+        ui,
+        r,
+        Id::new(("hdr_up", tid)),
+        ph::ARROW_UP,
+        can_up,
+        false,
+        theme,
+    );
     if tip(b, sh, "Up", Some(CommandId::GoUp)).clicked() {
         sh.run(CommandId::GoUp);
     }
     let r = next(22.0);
-    let hist = icon_btn(ui, r, Id::new(("hdr_hist", tid)), ph::CARET_DOWN, tab.history.len() > 1, false, theme);
+    let hist = icon_btn(
+        ui,
+        r,
+        Id::new(("hdr_hist", tid)),
+        ph::CARET_DOWN,
+        tab.history.len() > 1,
+        false,
+        theme,
+    );
     let hist = tip(hist, sh, "Recent locations in this tab", None);
     egui::Popup::menu(&hist).show(|ui| {
         ui.set_min_width(240.0);
         let pos = tab.history_pos;
         for (i, p) in tab.history.iter().enumerate().rev() {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string());
-            let resp = ui.add(egui::Button::selectable(i == pos, format!("{}  {name}", ph::FOLDER)).right_text(RichText::new(p.parent().map(|q| q.display().to_string()).unwrap_or_default()).weak().small()));
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string());
+            let resp = ui.add(
+                egui::Button::selectable(i == pos, format!("{}  {name}", ph::FOLDER)).right_text(
+                    RichText::new(
+                        p.parent()
+                            .map(|q| q.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                    .weak()
+                    .small(),
+                ),
+            );
             if resp.clicked() && i != pos {
-                let cmd = if i < pos { CommandId::GoBack } else { CommandId::GoForward };
+                let cmd = if i < pos {
+                    CommandId::GoBack
+                } else {
+                    CommandId::GoForward
+                };
                 for _ in 0..i.abs_diff(pos) {
                     sh.run(cmd);
                 }
@@ -500,11 +846,21 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     });
 
     // right side (right to left): panel menu, bookmark star, View & Sort button
-    let menu_r = Rect::from_center_size(pos2(rect.right() - 8.0 - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
+    let menu_r = Rect::from_center_size(
+        pos2(rect.right() - 8.0 - BUTTON / 2.0, cy),
+        vec2(BUTTON, BUTTON),
+    );
     let star_r = menu_r.translate(vec2(-(BUTTON + 2.0), 0.0));
-    let mode = if tab.query.flatten { ViewMode::Details } else { tab.prefs.mode };
+    let mode = if tab.query.flatten {
+        ViewMode::Details
+    } else {
+        tab.prefs.mode
+    };
     let view_w = 58.0;
-    let view_r = Rect::from_center_size(pos2(star_r.left() - 6.0 - view_w / 2.0, cy), vec2(view_w, BUTTON));
+    let view_r = Rect::from_center_size(
+        pos2(star_r.left() - 6.0 - view_w / 2.0, cy),
+        vec2(view_w, BUTTON),
+    );
 
     let vb = ui.interact(view_r, Id::new(("hdr_view", tid)), Sense::click());
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&vb));
@@ -518,8 +874,20 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
             0.09
         };
         p.rect_filled(view_r, 8.0, theme.text.gamma_multiply(k));
-        p.text(pos2(view_r.left() + 20.0, cy), Align2::CENTER_CENTER, mode_icon(mode), FontId::proportional(17.0), theme.text);
-        p.text(pos2(view_r.right() - 15.0, cy + 1.0), Align2::CENTER_CENTER, ph::CARET_DOWN, FontId::proportional(12.0), theme.text);
+        p.text(
+            pos2(view_r.left() + 20.0, cy),
+            Align2::CENTER_CENTER,
+            mode_icon(mode),
+            FontId::proportional(17.0),
+            theme.text,
+        );
+        p.text(
+            pos2(view_r.right() - 15.0, cy + 1.0),
+            Align2::CENTER_CENTER,
+            ph::CARET_DOWN,
+            FontId::proportional(12.0),
+            theme.text,
+        );
     }
     let vb = tip(vb, sh, "View and sort options", None);
     egui::Popup::from_toggle_button_response(&vb)
@@ -539,20 +907,57 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         let (font, color) = if bookmarked {
             (FontId::new(16.0, icons::fill_family()), theme.accent)
         } else {
-            (FontId::proportional(16.0), if sb.hovered() { theme.text } else { theme.text_dim })
+            (
+                FontId::proportional(16.0),
+                if sb.hovered() {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+            )
         };
-        p.text(star_r.center(), Align2::CENTER_CENTER, ph::STAR, font, color);
+        p.text(
+            star_r.center(),
+            Align2::CENTER_CENTER,
+            ph::STAR,
+            font,
+            color,
+        );
     }
-    let sb = tip(sb, sh, if bookmarked { "Remove bookmark" } else { "Bookmark this folder" }, Some(CommandId::AddBookmark));
+    let sb = tip(
+        sb,
+        sh,
+        if bookmarked {
+            "Remove bookmark"
+        } else {
+            "Bookmark this folder"
+        },
+        Some(CommandId::AddBookmark),
+    );
     if sb.clicked() {
-        sh.act(if bookmarked { Action::RemoveBookmark(tab.location.clone()) } else { Action::AddBookmark(tab.location.clone()) });
+        sh.act(if bookmarked {
+            Action::RemoveBookmark(tab.location.clone())
+        } else {
+            Action::AddBookmark(tab.location.clone())
+        });
     }
-    let mb = icon_btn(ui, menu_r, Id::new(("hdr_menu", tid)), ph::DOTS_THREE_VERTICAL, true, false, theme);
+    let mb = icon_btn(
+        ui,
+        menu_r,
+        Id::new(("hdr_menu", tid)),
+        ph::DOTS_THREE_VERTICAL,
+        true,
+        false,
+        theme,
+    );
     let mb = tip(mb, sh, "Panel options", None);
     egui::Popup::menu(&mb).show(|ui| panel_menu(ui, tab, sh));
 
     // path bar
-    let area = Rect::from_x_y_ranges(x + 6.0..=view_r.left() - 8.0, (cy - BUTTON / 2.0)..=(cy + BUTTON / 2.0));
+    let area = Rect::from_x_y_ranges(
+        x + 6.0..=view_r.left() - 8.0,
+        (cy - BUTTON / 2.0)..=(cy + BUTTON / 2.0),
+    );
     if area.width() > 40.0 {
         breadcrumbs(ui, tab, sh, area);
     }
@@ -560,8 +965,11 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
 
 /// Respect the path-bar preference for both background and current-folder clicks.
 fn edit_location(tab: &mut Tab, sh: &mut Shared) {
-    if sh.cfg.breadcrumb_popup { sh.run(CommandId::GoTo); }
-    else { tab.location_edit = Some((tab.location.display().to_string(), true)); }
+    if sh.cfg.breadcrumb_popup {
+        sh.run(CommandId::GoTo);
+    } else {
+        tab.location_edit = Some((tab.location.display().to_string(), true));
+    }
 }
 
 fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
@@ -570,31 +978,65 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
         let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut response = egui::TextEdit::singleline(&mut text).id(id)
-            .vertical_align(Align::Center).margin(vec2(10., 0.)).desired_width(area.width() - 20.).min_size(area.size())
+        let mut response = egui::TextEdit::singleline(&mut text)
+            .id(id)
+            .vertical_align(Align::Center)
+            .margin(vec2(10., 0.))
+            .desired_width(area.width() - 20.)
+            .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
         if first {
             response.response.request_focus();
-            response.state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()))));
+            response.state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(text.chars().count()),
+            )));
             response.state.store(ui.ctx(), id);
         }
         let enter = ui.input(|i| i.key_pressed(Key::Enter));
-        if enter { response.response.request_focus(); }
-        if escape { response.response.surrender_focus(); }
+        if enter {
+            response.response.request_focus();
+        }
+        if escape {
+            response.response.surrender_focus();
+        }
         if !escape && (first || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
             if enter && !text.trim().is_empty() {
-                let base = if crate::fs::starred::is_virtual(&tab.location) { dirs::home_dir().unwrap_or_default() } else { tab.location.clone() };
-                let path = if text.trim() == "starred://" { crate::fs::starred::location() } else if text.trim() == "recent://" { crate::fs::recent::location() } else { super::goto::resolve_input(&text, &base) };
-                if path == tab.location { tab.location_edit = None; }
-                else { sh.act(Action::Navigate { tab: Some(tid), path, dest: Destination::CurrentTab }); }
+                let base = if crate::fs::starred::is_virtual(&tab.location) {
+                    dirs::home_dir().unwrap_or_default()
+                } else {
+                    tab.location.clone()
+                };
+                let path = if text.trim() == "starred://" {
+                    crate::fs::starred::location()
+                } else if text.trim() == "recent://" {
+                    crate::fs::recent::location()
+                } else {
+                    super::goto::resolve_input(&text, &base)
+                };
+                if path == tab.location {
+                    tab.location_edit = None;
+                } else {
+                    sh.act(Action::Navigate {
+                        tab: Some(tid),
+                        path,
+                        dest: Destination::CurrentTab,
+                    });
+                }
             }
         }
         return;
     }
     // Empty field background starts inline editing by default.
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
-    ui.painter().rect_filled(area, 8.0, theme.text.gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }));
+    ui.painter().rect_filled(
+        area,
+        8.0,
+        theme
+            .text
+            .gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }),
+    );
     if bg.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
@@ -611,8 +1053,19 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let widths: Vec<f32> = segs
         .iter()
         .map(|s| {
-            let tw = if s.label.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(s.label.clone(), font.clone(), theme.text).size().x };
-            tw + if s.icon.is_some() { if s.label.is_empty() { 18.0 } else { 24.0 } } else { 0.0 } + 20.0
+            let tw = if s.label.is_empty() {
+                0.0
+            } else {
+                ui.painter()
+                    .layout_no_wrap(s.label.clone(), font.clone(), theme.text)
+                    .size()
+                    .x
+            };
+            tw + if s.icon.is_some() {
+                if s.label.is_empty() { 18.0 } else { 24.0 }
+            } else {
+                0.0
+            } + 20.0
         })
         .collect();
     let expanded_tag = tab.query.flatten;
@@ -640,12 +1093,26 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         shown.push(0);
     }
     shown.reverse();
-    let first_shown_tail = if n > 1 { shown.get(1).copied().unwrap_or(n - 1) } else { 0 };
-    let hidden: Vec<usize> = if collapsed { (1..first_shown_tail).collect() } else { Vec::new() };
+    let first_shown_tail = if n > 1 {
+        shown.get(1).copied().unwrap_or(n - 1)
+    } else {
+        0
+    };
+    let hidden: Vec<usize> = if collapsed {
+        (1..first_shown_tail).collect()
+    } else {
+        Vec::new()
+    };
 
     let painter = ui.painter_at(area);
     let sep = |x: f32| {
-        painter.text(pos2(x + sep_w / 2.0, inner.center().y), Align2::CENTER_CENTER, "/", font.clone(), theme.text_dim.gamma_multiply(0.7));
+        painter.text(
+            pos2(x + sep_w / 2.0, inner.center().y),
+            Align2::CENTER_CENTER,
+            "/",
+            font.clone(),
+            theme.text_dim.gamma_multiply(0.7),
+        );
     };
     let mut x = inner.left();
     let drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
@@ -661,11 +1128,24 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 if resp.hovered() {
                     painter.rect_filled(er, 6.0, theme.text.gamma_multiply(0.10));
                 }
-                painter.text(er.center(), Align2::CENTER_CENTER, "…", font.clone(), theme.text_dim);
+                painter.text(
+                    er.center(),
+                    Align2::CENTER_CENTER,
+                    "…",
+                    font.clone(),
+                    theme.text_dim,
+                );
                 egui::Popup::menu(&resp).show(|ui| {
                     for &h in hidden.iter().rev() {
-                        if ui.button(format!("{}  {}", ph::FOLDER, segs[h].label)).clicked() {
-                            sh.act(Action::Navigate { tab: Some(tid), path: segs[h].path.clone(), dest: Destination::CurrentTab });
+                        if ui
+                            .button(format!("{}  {}", ph::FOLDER, segs[h].label))
+                            .clicked()
+                        {
+                            sh.act(Action::Navigate {
+                                tab: Some(tid),
+                                path: segs[h].path.clone(),
+                                dest: Destination::CurrentTab,
+                            });
                             ui.close();
                         }
                     }
@@ -681,44 +1161,104 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let r = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
         x += w;
         let resp = ui.interact(r, Id::new(("crumb", tid, i)), Sense::click());
-        let drop_ok = drag.as_ref().is_some_and(|d| resp.contains_pointer() && views::can_drop(&d.paths, &s.path));
+        let drop_ok = drag
+            .as_ref()
+            .is_some_and(|d| resp.contains_pointer() && views::can_drop(&d.paths, &s.path));
         if drop_ok {
-            painter.rect(r, 6.0, theme.accent.gamma_multiply(0.25), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+            painter.rect(
+                r,
+                6.0,
+                theme.accent.gamma_multiply(0.25),
+                Stroke::new(1.0, theme.accent),
+                StrokeKind::Inside,
+            );
             if let Some(d) = resp.dnd_release_payload::<FileDrag>() {
                 sh.act(DropOp::from_modifiers(&mods).action(d.paths.clone(), s.path.clone()));
             }
         } else if last {
-            painter.rect_filled(r, 6.0, theme.text.gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }));
+            painter.rect_filled(
+                r,
+                6.0,
+                theme
+                    .text
+                    .gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }),
+            );
         } else if resp.hovered() {
-            painter.rect_filled(r, 6.0, theme.text.gamma_multiply(if resp.is_pointer_button_down_on() { 0.16 } else { 0.10 }));
+            painter.rect_filled(
+                r,
+                6.0,
+                theme
+                    .text
+                    .gamma_multiply(if resp.is_pointer_button_down_on() {
+                        0.16
+                    } else {
+                        0.10
+                    }),
+            );
         }
-        let color = if last || resp.hovered() { theme.text } else { theme.text_dim };
+        let color = if last || resp.hovered() {
+            theme.text
+        } else {
+            theme.text_dim
+        };
         let mut tx = r.left() + 10.0;
         if let Some(ic) = s.icon {
-            painter.text(pos2(tx + 8.0, r.center().y), Align2::CENTER_CENTER, ic, FontId::proportional(16.0), color);
+            painter.text(
+                pos2(tx + 8.0, r.center().y),
+                Align2::CENTER_CENTER,
+                ic,
+                FontId::proportional(16.0),
+                color,
+            );
             tx += if s.label.is_empty() { 18.0 } else { 24.0 };
         }
         if !s.label.is_empty() {
-            let g = painter.layout_job(views::details::plain_job(&s.label, color, &font, (r.right() - tx - 6.0).max(4.0)));
+            let g = painter.layout_job(views::details::plain_job(
+                &s.label,
+                color,
+                &font,
+                (r.right() - tx - 6.0).max(4.0),
+            ));
             painter.galley(pos2(tx, r.center().y - g.size().y / 2.0), g, color);
         }
         if resp.clicked() && !last {
-            sh.act(Action::Navigate { tab: Some(tid), path: s.path.clone(), dest: Destination::CurrentTab });
+            sh.act(Action::Navigate {
+                tab: Some(tid),
+                path: s.path.clone(),
+                dest: Destination::CurrentTab,
+            });
         }
         if resp.clicked() && last {
             edit_location(tab, sh);
         }
         if resp.middle_clicked() {
-            sh.act(Action::Navigate { tab: Some(tid), path: s.path.clone(), dest: Destination::BackgroundTab });
+            sh.act(Action::Navigate {
+                tab: Some(tid),
+                path: s.path.clone(),
+                dest: Destination::BackgroundTab,
+            });
         }
-        let resp = if sh.cfg.show_tooltips { resp.on_hover_text(s.path.display().to_string()) } else { resp };
+        let resp = if sh.cfg.show_tooltips {
+            resp.on_hover_text(s.path.display().to_string())
+        } else {
+            resp
+        };
         resp.context_menu(|ui| crumb_menu(ui, sh, &s.path));
     }
     if expanded_tag {
-        let r = Rect::from_min_size(pos2(x + 8.0, inner.center().y - 11.0), vec2(tag_w - 12.0, 22.0));
+        let r = Rect::from_min_size(
+            pos2(x + 8.0, inner.center().y - 11.0),
+            vec2(tag_w - 12.0, 22.0),
+        );
         if r.right() <= inner.right() {
             painter.rect_filled(r, 11.0, theme.accent.gamma_multiply(0.2));
-            painter.text(r.center(), Align2::CENTER_CENTER, format!("{} expanded", ph::TREE_STRUCTURE), FontId::proportional(12.0), theme.accent);
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("{} expanded", ph::TREE_STRUCTURE),
+                FontId::proportional(12.0),
+                theme.accent,
+            );
         }
     }
 }
@@ -737,7 +1277,11 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
         ("Open In New Window", Destination::NewWindow),
     ] {
         if ui.button(label).clicked() {
-            sh.act(Action::Navigate { tab: None, path: path.to_path_buf(), dest });
+            sh.act(Action::Navigate {
+                tab: None,
+                path: path.to_path_buf(),
+                dest,
+            });
             ui.close();
         }
     }
@@ -751,11 +1295,41 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
 /// Panel menu: filters and panel/layout actions (view and sort live in the View popover).
 fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
     ui.set_min_width(240.0);
-    run_item(ui, sh, Some(tab.query.flatten), "Expand Folder", CommandId::ToggleExpand);
-    run_item(ui, sh, Some(sh.cfg.show_hidden), "Show Hidden Files", CommandId::ToggleHidden);
-    run_item(ui, sh, Some(sh.cfg.show_extensions), "Show File Extensions", CommandId::ToggleExtensions);
-    run_item(ui, sh, Some(tab.query.show_files), "Show Files", CommandId::ToggleFiles);
-    run_item(ui, sh, Some(tab.query.show_folders), "Show Folders", CommandId::ToggleFolders);
+    run_item(
+        ui,
+        sh,
+        Some(tab.query.flatten),
+        "Expand Folder",
+        CommandId::ToggleExpand,
+    );
+    run_item(
+        ui,
+        sh,
+        Some(sh.cfg.show_hidden),
+        "Show Hidden Files",
+        CommandId::ToggleHidden,
+    );
+    run_item(
+        ui,
+        sh,
+        Some(sh.cfg.show_extensions),
+        "Show File Extensions",
+        CommandId::ToggleExtensions,
+    );
+    run_item(
+        ui,
+        sh,
+        Some(tab.query.show_files),
+        "Show Files",
+        CommandId::ToggleFiles,
+    );
+    run_item(
+        ui,
+        sh,
+        Some(tab.query.show_folders),
+        "Show Folders",
+        CommandId::ToggleFolders,
+    );
     ui.separator();
     run_item(ui, sh, None, "New Tab", CommandId::NewTab);
     run_item(ui, sh, None, "Split Right", CommandId::SplitRight);
@@ -767,12 +1341,24 @@ fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
 
 fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(4.0);
-    ui.label(RichText::new(text).size(body_font(ui).size * 0.86).strong().color(theme.text_dim));
+    ui.label(
+        RichText::new(text)
+            .size(body_font(ui).size * 0.86)
+            .strong()
+            .color(theme.text_dim),
+    );
     ui.add_space(2.0);
 }
 
 /// Segmented control (libadwaita "linked" toggle group). Returns the clicked index.
-fn segmented(ui: &mut Ui, theme: &Theme, id: Id, items: &[(&str, &str)], selected: Option<usize>, tall: bool) -> Option<usize> {
+fn segmented(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    items: &[(&str, &str)],
+    selected: Option<usize>,
+    tall: bool,
+) -> Option<usize> {
     let h = if tall { 56.0 } else { 34.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter().clone();
@@ -782,7 +1368,10 @@ fn segmented(ui: &mut Ui, theme: &Theme, id: Id, items: &[(&str, &str)], selecte
     let font = body_font(ui);
     let mut clicked = None;
     for (i, (icon, label)) in items.iter().enumerate() {
-        let r = Rect::from_min_size(pos2(rect.left() + 3.0 + i as f32 * w, rect.top() + 3.0), vec2(w, h - 6.0));
+        let r = Rect::from_min_size(
+            pos2(rect.left() + 3.0 + i as f32 * w, rect.top() + 3.0),
+            vec2(w, h - 6.0),
+        );
         let resp = ui.interact(r, id.with(i), Sense::click());
         let sel = selected == Some(i);
         if sel {
@@ -792,11 +1381,32 @@ fn segmented(ui: &mut Ui, theme: &Theme, id: Id, items: &[(&str, &str)], selecte
         }
         let fg = if sel { Color32::WHITE } else { theme.text };
         if tall {
-            p.text(pos2(r.center().x, r.top() + 16.0), Align2::CENTER_CENTER, *icon, FontId::proportional(19.0), fg);
-            p.text(pos2(r.center().x, r.bottom() - 13.0), Align2::CENTER_CENTER, *label, FontId::proportional((font.size * 0.86).round()), fg);
+            p.text(
+                pos2(r.center().x, r.top() + 16.0),
+                Align2::CENTER_CENTER,
+                *icon,
+                FontId::proportional(19.0),
+                fg,
+            );
+            p.text(
+                pos2(r.center().x, r.bottom() - 13.0),
+                Align2::CENTER_CENTER,
+                *label,
+                FontId::proportional((font.size * 0.86).round()),
+                fg,
+            );
         } else {
-            let text = if icon.is_empty() { label.to_string() } else { format!("{icon} {label}") };
-            let g = p.layout_job(views::details::plain_job(&text, fg, &FontId::proportional((font.size * 0.93).round()), r.width() - 8.0));
+            let text = if icon.is_empty() {
+                label.to_string()
+            } else {
+                format!("{icon} {label}")
+            };
+            let g = p.layout_job(views::details::plain_job(
+                &text,
+                fg,
+                &FontId::proportional((font.size * 0.93).round()),
+                r.width() - 8.0,
+            ));
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
         if resp.clicked() {
@@ -821,7 +1431,13 @@ fn radio_row(ui: &mut Ui, theme: &Theme, id: Id, selected: bool, label: &str) ->
     } else {
         p.circle_stroke(c, 7.5, Stroke::new(1.5, theme.text_dim));
     }
-    p.text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, label, body_font(ui), theme.text);
+    p.text(
+        pos2(r.left() + 34.0, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        body_font(ui),
+        theme.text,
+    );
     resp.clicked()
 }
 
@@ -833,10 +1449,21 @@ fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool
     if resp.hovered() {
         p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.07));
     }
-    p.text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, label, body_font(ui), theme.text);
-    let track = Rect::from_center_size(pos2(r.right() - 8.0 - 21.0, r.center().y), vec2(42.0, 24.0));
+    p.text(
+        pos2(r.left() + 8.0, r.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        body_font(ui),
+        theme.text,
+    );
+    let track =
+        Rect::from_center_size(pos2(r.right() - 8.0 - 21.0, r.center().y), vec2(42.0, 24.0));
     let t = ui.ctx().animate_bool(id.with("anim"), on);
-    let bg = if on { theme.accent } else { theme.text.gamma_multiply(0.18) };
+    let bg = if on {
+        theme.accent
+    } else {
+        theme.text.gamma_multiply(0.18)
+    };
     p.rect_filled(track, 12.0, bg);
     let knob_x = egui::lerp(track.left() + 12.0..=track.right() - 12.0, t);
     p.circle_filled(pos2(knob_x, track.center().y), 9.0, Color32::WHITE);
@@ -852,8 +1479,15 @@ fn small_button(ui: &mut Ui, theme: &Theme, rect: Rect, id: Id, glyph: &str) -> 
     } else {
         0.07
     };
-    ui.painter().rect_filled(rect, 6.0, theme.text.gamma_multiply(k));
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(15.0), theme.text);
+    ui.painter()
+        .rect_filled(rect, 6.0, theme.text.gamma_multiply(k));
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(15.0),
+        theme.text,
+    );
     resp
 }
 
@@ -868,7 +1502,11 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let theme = sh.theme;
     let tid = tab.id;
     ui.spacing_mut().item_spacing.y = 4.0;
-    let mode = if tab.query.flatten { ViewMode::Details } else { tab.prefs.mode };
+    let mode = if tab.query.flatten {
+        ViewMode::Details
+    } else {
+        tab.prefs.mode
+    };
 
     // ---- view mode
     let modes = [
@@ -898,7 +1536,14 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let mut picked: Option<SortKey> = None;
     ui.columns(2, |cols| {
         for (i, (k, label)) in keys.iter().enumerate() {
-            if radio_row(&mut cols[i % 2], theme, Id::new(("vp_sort", tid, *k as u8)), sort.key == *k, label) && sort.key != *k {
+            if radio_row(
+                &mut cols[i % 2],
+                theme,
+                Id::new(("vp_sort", tid, *k as u8)),
+                sort.key == *k,
+                label,
+            ) && sort.key != *k
+            {
                 picked = Some(*k);
             }
         }
@@ -914,13 +1559,17 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         SortKey::Size => ("Smallest", "Largest"),
         SortKey::Modified | SortKey::Created | SortKey::Activity => ("Oldest", "Newest"),
     };
-    let dir = [(ph::SORT_ASCENDING, asc_label), (ph::SORT_DESCENDING, desc_label)];
+    let dir = [
+        (ph::SORT_ASCENDING, asc_label),
+        (ph::SORT_DESCENDING, desc_label),
+    ];
     let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
     if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false)
-        && i != cur {
-            tab.prefs.sort.ascending = i == 0;
-            view_changed(tab);
-        }
+        && i != cur
+    {
+        tab.prefs.sort.ascending = i == 0;
+        view_changed(tab);
+    }
 
     // ---- grouping
     section_label(ui, theme, "Group by");
@@ -938,10 +1587,22 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
 
     ui.add_space(4.0);
     ui.separator();
-    if switch_row(ui, theme, Id::new(("vp_hidden", tid)), sh.cfg.show_hidden, "Show hidden files") {
+    if switch_row(
+        ui,
+        theme,
+        Id::new(("vp_hidden", tid)),
+        sh.cfg.show_hidden,
+        "Show hidden files",
+    ) {
         sh.run(CommandId::ToggleHidden);
     }
-    if switch_row(ui, theme, Id::new(("vp_folders_first", tid)), sh.cfg.folders_first, "Folders first") {
+    if switch_row(
+        ui,
+        theme,
+        Id::new(("vp_folders_first", tid)),
+        sh.cfg.folders_first,
+        "Folders first",
+    ) {
         sh.run(CommandId::ToggleFoldersFirst);
     }
 
@@ -951,23 +1612,50 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let minus = Rect::from_min_size(row.min, vec2(32.0, 32.0));
     let reset = Rect::from_min_size(pos2(row.right() - 32.0, row.top()), vec2(32.0, 32.0));
     let plus = reset.translate(vec2(-36.0, 0.0));
-    if small_button(ui, theme, minus, Id::new(("vp_zoom_out", tid)), ph::MINUS).on_hover_text("Smaller icons").clicked() {
+    if small_button(ui, theme, minus, Id::new(("vp_zoom_out", tid)), ph::MINUS)
+        .on_hover_text("Smaller icons")
+        .clicked()
+    {
         sh.run(CommandId::ZoomOut);
     }
-    if small_button(ui, theme, plus, Id::new(("vp_zoom_in", tid)), ph::PLUS).on_hover_text("Larger icons").clicked() {
+    if small_button(ui, theme, plus, Id::new(("vp_zoom_in", tid)), ph::PLUS)
+        .on_hover_text("Larger icons")
+        .clicked()
+    {
         sh.run(CommandId::ZoomIn);
     }
-    let rr = small_button(ui, theme, reset, Id::new(("vp_zoom_reset", tid)), ph::ARROW_COUNTER_CLOCKWISE);
-    if rr.on_hover_text(format!("Reset icon size ({} px)", sh.cfg.default_view.zoom.round())).clicked() {
+    let rr = small_button(
+        ui,
+        theme,
+        reset,
+        Id::new(("vp_zoom_reset", tid)),
+        ph::ARROW_COUNTER_CLOCKWISE,
+    );
+    if rr
+        .on_hover_text(format!(
+            "Reset icon size ({} px)",
+            sh.cfg.default_view.zoom.round()
+        ))
+        .clicked()
+    {
         sh.run(CommandId::ZoomReset);
     }
     let slider_r = Rect::from_x_y_ranges(minus.right() + 8.0..=plus.left() - 8.0, row.y_range());
     let mut z = tab.prefs.zoom;
     let r = ui
-        .scope_builder(UiBuilder::new().max_rect(slider_r).layout(Layout::left_to_right(Align::Center)), |ui| {
-            ui.spacing_mut().slider_width = slider_r.width();
-            ui.add(egui::Slider::new(&mut z, 16.0..=256.0).logarithmic(true).show_value(false))
-        })
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(slider_r)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().slider_width = slider_r.width();
+                ui.add(
+                    egui::Slider::new(&mut z, 16.0..=256.0)
+                        .logarithmic(true)
+                        .show_value(false),
+                )
+            },
+        )
         .inner;
     let r = r.on_hover_text(format!("Icon size {} px", tab.prefs.zoom.round()));
     if r.changed() {
@@ -998,25 +1686,52 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let w = (row.width() - 8.0) / 3.0;
     let font = FontId::proportional((body_font(ui).size * 0.93).round());
     for (i, (label, tip, cmd)) in [
-        ("This folder", "Use this view whenever this folder is opened", CommandId::SaveFolderView),
-        ("Subfolders", "Use this view for this folder and everything below it", CommandId::SaveFolderViewTree),
-        ("Reset", "Forget the saved view for this folder", CommandId::ResetFolderView),
+        (
+            "This folder",
+            "Use this view whenever this folder is opened",
+            CommandId::SaveFolderView,
+        ),
+        (
+            "Subfolders",
+            "Use this view for this folder and everything below it",
+            CommandId::SaveFolderViewTree,
+        ),
+        (
+            "Reset",
+            "Forget the saved view for this folder",
+            CommandId::ResetFolderView,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let r = Rect::from_min_size(pos2(row.left() + i as f32 * (w + 4.0), row.top()), vec2(w, row.height()));
+        let r = Rect::from_min_size(
+            pos2(row.left() + i as f32 * (w + 4.0), row.top()),
+            vec2(w, row.height()),
+        );
         let resp = ui.interact(r, Id::new(("vp_remember", tid, i)), Sense::click());
-        let k = if resp.is_pointer_button_down_on() { 0.18 } else if resp.hovered() { 0.12 } else { 0.07 };
-        ui.painter().rect_filled(r, 6.0, theme.text.gamma_multiply(k));
-        let g = ui.painter().layout_job(views::details::plain_job(label, theme.text, &font, r.width() - 8.0));
-        ui.painter().galley(r.center() - g.size() / 2.0, g, theme.text);
+        let k = if resp.is_pointer_button_down_on() {
+            0.18
+        } else if resp.hovered() {
+            0.12
+        } else {
+            0.07
+        };
+        ui.painter()
+            .rect_filled(r, 6.0, theme.text.gamma_multiply(k));
+        let g = ui.painter().layout_job(views::details::plain_job(
+            label,
+            theme.text,
+            &font,
+            r.width() - 8.0,
+        ));
+        ui.painter()
+            .galley(r.center() - g.size() / 2.0, g, theme.text);
         if resp.on_hover_text(tip).clicked() {
             sh.run(cmd);
         }
     }
 }
-
 
 // ================================================================================== empty states
 
@@ -1054,7 +1769,15 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
         constraints.push(format!("name matches “{}”", tab.query.text.trim()));
     }
     if let Some(t) = &tab.query.types {
-        constraints.push(if t.is_empty() { "no types selected".into() } else { format!("{} type{} selected", t.len(), if t.len() == 1 { "" } else { "s" }) });
+        constraints.push(if t.is_empty() {
+            "no types selected".into()
+        } else {
+            format!(
+                "{} type{} selected",
+                t.len(),
+                if t.len() == 1 { "" } else { "s" }
+            )
+        });
     }
     if !tab.query.show_files {
         constraints.push("files hidden".into());
@@ -1071,35 +1794,107 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
 
     let (icon, title, sub, color): (&str, String, String, Color32) = match &kind {
         Kind::Loading => ("", "Loading…".into(), String::new(), theme.text_dim),
-        Kind::Searching => ("", "Searching…".into(), constraints.join(" · "), theme.text_dim),
-        Kind::Error(m) => (ph::WARNING_CIRCLE, "This folder can't be read".into(), m.clone(), theme.error),
-        Kind::Empty if crate::fs::starred::is_starred(&tab.location) => (ph::STAR, "No starred items".into(), "Right-click a file or folder and choose Add to Starred".into(), theme.text_dim),
-        Kind::Empty => (ph::FOLDER_DASHED, "This folder is empty".into(), if sh.cfg.show_hidden { String::new() } else { "Hidden files are not shown".into() }, theme.text_dim),
-        Kind::NoMatch => (ph::MAGNIFYING_GLASS, "No matching items".into(), constraints.join(" · "), theme.text_dim),
+        Kind::Searching => (
+            "",
+            "Searching…".into(),
+            constraints.join(" · "),
+            theme.text_dim,
+        ),
+        Kind::Error(m) => (
+            ph::WARNING_CIRCLE,
+            "This folder can't be read".into(),
+            m.clone(),
+            theme.error,
+        ),
+        Kind::Empty if crate::fs::starred::is_starred(&tab.location) => (
+            ph::STAR,
+            "No starred items".into(),
+            "Right-click a file or folder and choose Add to Starred".into(),
+            theme.text_dim,
+        ),
+        Kind::Empty => (
+            ph::FOLDER_DASHED,
+            "This folder is empty".into(),
+            if sh.cfg.show_hidden {
+                String::new()
+            } else {
+                "Hidden files are not shown".into()
+            },
+            theme.text_dim,
+        ),
+        Kind::NoMatch => (
+            ph::MAGNIFYING_GLASS,
+            "No matching items".into(),
+            constraints.join(" · "),
+            theme.text_dim,
+        ),
     };
 
-    let center = egui::pos2(rect.center().x, rect.top() + (rect.height() * 0.38).max(60.0));
+    let center = egui::pos2(
+        rect.center().x,
+        rect.top() + (rect.height() * 0.38).max(60.0),
+    );
     let painter = ui.painter();
     if icon.is_empty() {
         let sr = Rect::from_center_size(center, vec2(22.0, 22.0));
-        egui::Spinner::new().size(22.0).color(theme.accent).paint_at(ui, sr);
+        egui::Spinner::new()
+            .size(22.0)
+            .color(theme.accent)
+            .paint_at(ui, sr);
         ui.ctx().request_repaint();
     } else {
-        painter.text(center, Align2::CENTER_CENTER, icon, FontId::proportional(40.0), color.gamma_multiply(0.8));
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(40.0),
+            color.gamma_multiply(0.8),
+        );
     }
-    painter.text(center + vec2(0.0, 34.0), Align2::CENTER_CENTER, title, FontId::proportional(15.0), if matches!(kind, Kind::Error(_)) { theme.error } else { theme.text });
+    painter.text(
+        center + vec2(0.0, 34.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(15.0),
+        if matches!(kind, Kind::Error(_)) {
+            theme.error
+        } else {
+            theme.text
+        },
+    );
     if !sub.is_empty() {
-        let g = painter.layout(sub, env.small.clone(), theme.text_dim, (rect.width() - 40.0).max(60.0));
+        let g = painter.layout(
+            sub,
+            env.small.clone(),
+            theme.text_dim,
+            (rect.width() - 40.0).max(60.0),
+        );
         let mut job_pos = center + vec2(-g.size().x / 2.0, 52.0);
         job_pos.x = job_pos.x.max(rect.left() + 20.0);
         painter.galley(job_pos, g, theme.text_dim);
     }
-    if matches!(kind, Kind::NoMatch) && (tab.query.flatten || !tab.query.text.is_empty() || tab.query.types.is_some() || !tab.query.show_files || !tab.query.show_folders) {
+    if matches!(kind, Kind::NoMatch)
+        && (tab.query.flatten
+            || !tab.query.text.is_empty()
+            || tab.query.types.is_some()
+            || !tab.query.show_files
+            || !tab.query.show_folders)
+    {
         let br = Rect::from_center_size(center + vec2(0.0, 90.0), vec2(120.0, 26.0));
         let resp = ui.interact(br, Id::new(("clear_filters", tab.id)), Sense::click());
-        let fill = if resp.hovered() { theme.accent } else { theme.accent.gamma_multiply(0.8) };
+        let fill = if resp.hovered() {
+            theme.accent
+        } else {
+            theme.accent.gamma_multiply(0.8)
+        };
         ui.painter().rect_filled(br, 5.0, fill);
-        ui.painter().text(br.center(), Align2::CENTER_CENTER, "Clear filters", FontId::proportional(12.5), Color32::WHITE);
+        ui.painter().text(
+            br.center(),
+            Align2::CENTER_CENTER,
+            "Clear filters",
+            FontId::proportional(12.5),
+            Color32::WHITE,
+        );
         if resp.clicked() {
             sh.run(CommandId::ClearFilter);
         }
@@ -1124,7 +1919,14 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         fbox,
         8.0,
         theme.bg,
-        Stroke::new(1.0, if has_focus { theme.accent } else { theme.separator }),
+        Stroke::new(
+            1.0,
+            if has_focus {
+                theme.accent
+            } else {
+                theme.separator
+            },
+        ),
         StrokeKind::Inside,
     );
     let active_filter = !tab.query.text.is_empty();
@@ -1133,13 +1935,18 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         Align2::CENTER_CENTER,
         ph::MAGNIFYING_GLASS,
         FontId::proportional(15.0),
-        if active_filter || has_focus { theme.accent } else { theme.text_dim },
+        if active_filter || has_focus {
+            theme.accent
+        } else {
+            theme.text_dim
+        },
     );
     if tab.focus_filter {
         tab.focus_filter = false;
         let end = tab.query.text.chars().count();
         let mut st = egui::TextEdit::load_state(ui.ctx(), fid).unwrap_or_default();
-        st.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+        st.cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
         egui::TextEdit::store_state(ui.ctx(), fid, st);
         ui.ctx().memory_mut(|m| m.request_focus(fid));
     }
@@ -1150,19 +1957,34 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         to_list = true;
     }
     let clear_w = if active_filter { 20.0 } else { 0.0 };
-    let edit_r = Rect::from_min_max(pos2(fbox.left() + 28.0, fbox.top()), pos2(fbox.right() - 4.0 - clear_w, fbox.bottom()));
+    let edit_r = Rect::from_min_max(
+        pos2(fbox.left() + 28.0, fbox.top()),
+        pos2(fbox.right() - 4.0 - clear_w, fbox.bottom()),
+    );
     let before = tab.query.text.clone();
     let out = ui
-        .scope_builder(UiBuilder::new().max_rect(edit_r).layout(Layout::left_to_right(Align::Center)), |ui| {
-            egui::TextEdit::singleline(&mut tab.query.text)
-                .id(fid)
-                .hint_text(RichText::new(if tab.query.flatten { "Search subfolders…" } else { "Filter…" }).color(theme.text_dim))
-                .font(font.clone())
-                .text_color(theme.text)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 2)))
-                .desired_width(edit_r.width())
-                .show(ui)
-        })
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(edit_r)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                egui::TextEdit::singleline(&mut tab.query.text)
+                    .id(fid)
+                    .hint_text(
+                        RichText::new(if tab.query.flatten {
+                            "Search subfolders…"
+                        } else {
+                            "Filter…"
+                        })
+                        .color(theme.text_dim),
+                    )
+                    .font(font.clone())
+                    .text_color(theme.text)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(2, 2)))
+                    .desired_width(edit_r.width())
+                    .show(ui)
+            },
+        )
         .inner;
     let resp = out.response.response;
     if tab.query.text != before {
@@ -1185,7 +2007,15 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     }
     if active_filter {
         let cr = Rect::from_center_size(pos2(fbox.right() - 14.0, cy), vec2(22.0, 22.0));
-        let c = icon_btn(ui, cr, Id::new(("filter_clear", tid)), ph::X, true, false, theme);
+        let c = icon_btn(
+            ui,
+            cr,
+            Id::new(("filter_clear", tid)),
+            ph::X,
+            true,
+            false,
+            theme,
+        );
         if c.clicked() {
             tab.query.text.clear();
             tab.visible_dirty = true;
@@ -1199,24 +2029,85 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         x += 32.0;
         r
     };
-    let b = icon_btn(ui, slot(), Id::new(("f_expand", tid)), ph::TREE_STRUCTURE, true, tab.query.flatten, theme);
-    if tip(b, sh, "Expand: search all subfolders", Some(CommandId::ToggleExpand)).clicked() {
+    let b = icon_btn(
+        ui,
+        slot(),
+        Id::new(("f_expand", tid)),
+        ph::TREE_STRUCTURE,
+        true,
+        tab.query.flatten,
+        theme,
+    );
+    if tip(
+        b,
+        sh,
+        "Expand: search all subfolders",
+        Some(CommandId::ToggleExpand),
+    )
+    .clicked()
+    {
         sh.run(CommandId::ToggleExpand);
     }
     let types_on = tab.query.types.is_some();
-    let tb = icon_btn(ui, slot(), Id::new(("f_types", tid)), ph::FUNNEL, true, types_on, theme);
+    let tb = icon_btn(
+        ui,
+        slot(),
+        Id::new(("f_types", tid)),
+        ph::FUNNEL,
+        true,
+        types_on,
+        theme,
+    );
     let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
     egui::Popup::from_toggle_button_response(&tb)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(280.0)
         .show(|ui| type_popup(ui, tab, sh));
-    let fb = icon_btn(ui, slot(), Id::new(("f_folders", tid)), ph::FOLDER, true, !tab.query.show_folders, theme);
-    if tip(fb, sh, if tab.query.show_folders { "Hide folders" } else { "Show folders" }, None).clicked() {
+    let fb = icon_btn(
+        ui,
+        slot(),
+        Id::new(("f_folders", tid)),
+        ph::FOLDER,
+        true,
+        !tab.query.show_folders,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_folders {
+            "Hide folders"
+        } else {
+            "Show folders"
+        },
+        None,
+    )
+    .clicked()
+    {
         tab.query.show_folders = !tab.query.show_folders;
         tab.visible_dirty = true;
     }
-    let fb = icon_btn(ui, slot(), Id::new(("f_files", tid)), ph::FILE, true, !tab.query.show_files, theme);
-    if tip(fb, sh, if tab.query.show_files { "Hide files" } else { "Show files" }, None).clicked() {
+    let fb = icon_btn(
+        ui,
+        slot(),
+        Id::new(("f_files", tid)),
+        ph::FILE,
+        true,
+        !tab.query.show_files,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_files {
+            "Hide files"
+        } else {
+            "Show files"
+        },
+        None,
+    )
+    .clicked()
+    {
         tab.query.show_files = !tab.query.show_files;
         tab.visible_dirty = true;
     }
@@ -1225,18 +2116,50 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     // ---------------------------------------------------------------- right side (right to left)
     let mut rx = rect.right() - 10.0;
     // counts
-    let (tot_dirs, tot_files) = tab.listing.entries.iter().fold((0usize, 0usize), |(d, f), e| if e.is_dir() { (d + 1, f) } else { (d, f + 1) });
+    let (tot_dirs, tot_files) = tab
+        .listing
+        .entries
+        .iter()
+        .fold((0usize, 0usize), |(d, f), e| {
+            if e.is_dir() { (d + 1, f) } else { (d, f + 1) }
+        });
     let filtered = tab.query.types.is_some() || !tab.query.text.trim().is_empty();
-    let fmt = |v: usize, t: usize| if filtered && v != t { format!("{v}/{t}") } else { v.to_string() };
-    right_label(ui, &mut rx, left_end, cy, format!("{}  {}", ph::FILE, fmt(tab.visible.n_files, tot_files)), theme.text_dim, font.clone());
-    let r = right_label(ui, &mut rx, left_end, cy, format!("{}  {}", ph::FOLDER, fmt(tab.visible.n_dirs, tot_dirs)), theme.text_dim, font.clone());
+    let fmt = |v: usize, t: usize| {
+        if filtered && v != t {
+            format!("{v}/{t}")
+        } else {
+            v.to_string()
+        }
+    };
+    right_label(
+        ui,
+        &mut rx,
+        left_end,
+        cy,
+        format!("{}  {}", ph::FILE, fmt(tab.visible.n_files, tot_files)),
+        theme.text_dim,
+        font.clone(),
+    );
+    let r = right_label(
+        ui,
+        &mut rx,
+        left_end,
+        cy,
+        format!("{}  {}", ph::FOLDER, fmt(tab.visible.n_dirs, tot_dirs)),
+        theme.text_dim,
+        font.clone(),
+    );
     rx = r.left() - 14.0;
 
     // selection
     if !tab.selection.is_empty() {
         let bytes = selection_bytes(ui, tab, sh);
         let n = tab.selection.len();
-        let mut text = if bytes > 0 { format!("{n} selected · {}", crate::query::format_size(bytes)) } else { format!("{n} selected") };
+        let mut text = if bytes > 0 {
+            format!("{n} selected · {}", crate::query::format_size(bytes))
+        } else {
+            format!("{n} selected")
+        };
         let hidden = tab.hidden_selection_count();
         if hidden > 0 {
             text.push_str(&format!(" ({hidden} hidden by filter)"));
@@ -1252,35 +2175,79 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
             } else {
                 "Loading…".to_string()
             };
-            let r = right_label(ui, &mut rx, left_end, cy, label, theme.text_dim, font.clone());
+            let r = right_label(
+                ui,
+                &mut rx,
+                left_end,
+                cy,
+                label,
+                theme.text_dim,
+                font.clone(),
+            );
             let sr = Rect::from_center_size(egui::pos2(r.left() - 10.0, cy), vec2(12.0, 12.0));
             if sr.left() > left_end {
-                egui::Spinner::new().size(12.0).color(theme.accent).paint_at(ui, sr);
+                egui::Spinner::new()
+                    .size(12.0)
+                    .color(theme.accent)
+                    .paint_at(ui, sr);
             }
             rx = sr.left() - 12.0;
             let _ = rx;
         }
         ScanState::Error(m) if !tab.listing.entries.is_empty() => {
             let short: String = m.chars().take(48).collect();
-            right_label(ui, &mut rx, left_end, cy, format!("{}  {short}", ph::WARNING_CIRCLE), theme.error, font.clone());
+            right_label(
+                ui,
+                &mut rx,
+                left_end,
+                cy,
+                format!("{}  {short}", ph::WARNING_CIRCLE),
+                theme.error,
+                font.clone(),
+            );
         }
         _ => {}
     }
     if tab.listing.error_count > 0 {
         let n = tab.listing.error_count;
-        let r = right_label(ui, &mut rx, left_end, cy, format!("{}  {n} error{}", ph::WARNING, if n == 1 { "" } else { "s" }), theme.warning, font.clone());
+        let r = right_label(
+            ui,
+            &mut rx,
+            left_end,
+            cy,
+            format!(
+                "{}  {n} error{}",
+                ph::WARNING,
+                if n == 1 { "" } else { "s" }
+            ),
+            theme.warning,
+            font.clone(),
+        );
         if sh.cfg.show_tooltips {
             ui.interact(r, Id::new(("f_errs", tid)), Sense::hover())
-                .on_hover_text("Some items could not be read (permission denied or vanished during the scan)");
+                .on_hover_text(
+                    "Some items could not be read (permission denied or vanished during the scan)",
+                );
         }
     }
     let _ = focused;
 }
 
 /// Paint a label right-aligned at `*rx` (moving `*rx` left); hidden if it would overlap `left_end`.
-fn right_label(ui: &Ui, rx: &mut f32, left_end: f32, cy: f32, text: String, color: Color32, font: FontId) -> Rect {
+fn right_label(
+    ui: &Ui,
+    rx: &mut f32,
+    left_end: f32,
+    cy: f32,
+    text: String,
+    color: Color32,
+    font: FontId,
+) -> Rect {
     let g = ui.painter().layout_no_wrap(text, font, color);
-    let r = Rect::from_min_size(egui::pos2(*rx - g.size().x, cy - g.size().y / 2.0), g.size());
+    let r = Rect::from_min_size(
+        egui::pos2(*rx - g.size().x, cy - g.size().y / 2.0),
+        g.size(),
+    );
     if r.left() > left_end {
         ui.painter().galley(r.min, g, color);
     }
@@ -1301,17 +2268,19 @@ fn mode_icon(m: ViewMode) -> &'static str {
 /// Put the cursor on the first visible item if it is not on a visible one (filter → list).
 fn put_cursor_on_first(tab: &mut Tab) {
     let entries = &tab.listing.entries;
-    let visible_has_cursor = tab
-        .cursor
-        .as_deref()
-        .is_some_and(|c| tab.visible.order.iter().any(|&i| entries.get(i).is_some_and(|e| e.path == c)));
-    if !visible_has_cursor
-        && let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i)) {
-            let p = e.path.clone();
-            tab.cursor = Some(p.clone());
-            tab.selection = [p.clone()].into_iter().collect();
-            tab.anchor = Some(p);
-        }
+    let visible_has_cursor = tab.cursor.as_deref().is_some_and(|c| {
+        tab.visible
+            .order
+            .iter()
+            .any(|&i| entries.get(i).is_some_and(|e| e.path == c))
+    });
+    if !visible_has_cursor && let Some(e) = tab.visible.order.first().and_then(|&i| entries.get(i))
+    {
+        let p = e.path.clone();
+        tab.cursor = Some(p.clone());
+        tab.selection = [p.clone()].into_iter().collect();
+        tab.anchor = Some(p);
+    }
     tab.scroll_to_cursor = true;
 }
 
@@ -1330,19 +2299,29 @@ fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
         p.hash(&mut h);
         x ^= h.finish();
     }
-    let key = (std::sync::Arc::as_ptr(&tab.listing.entries) as usize, tab.selection.len(), x);
+    let key = (
+        std::sync::Arc::as_ptr(&tab.listing.entries) as usize,
+        tab.selection.len(),
+        x,
+    );
     let id = Id::new(("sel_bytes", tab.id));
     if let Some(c) = ui.ctx().data(|d| d.get_temp::<SelCache>(id))
-        && c.key == key {
-            return c.bytes;
-        }
+        && c.key == key
+    {
+        return c.bytes;
+    }
     let mut bytes = 0u64;
     for e in tab.listing.entries.iter() {
         if tab.selection.contains(&e.path) {
-            bytes += if e.is_dir() { sh.dirs.stats(&e.path).map(|s| s.bytes).unwrap_or(0) } else { e.size.unwrap_or(0) };
+            bytes += if e.is_dir() {
+                sh.dirs.stats(&e.path).map(|s| s.bytes).unwrap_or(0)
+            } else {
+                e.size.unwrap_or(0)
+            };
         }
     }
-    ui.ctx().data_mut(|d| d.insert_temp(id, SelCache { key, bytes }));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(id, SelCache { key, bytes }));
     bytes
 }
 
@@ -1372,40 +2351,85 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         }
     });
     ui.separator();
-    let all: BTreeSet<String> = tab.visible.type_counts.iter().map(|(e, _)| e.clone()).collect();
+    let all: BTreeSet<String> = tab
+        .visible
+        .type_counts
+        .iter()
+        .map(|(e, _)| e.clone())
+        .collect();
     let q = search.to_lowercase();
     let mut toggle: Option<String> = None;
-    egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, true]).show(ui, |ui| {
-        if tab.visible.type_counts.is_empty() {
-            ui.label(RichText::new("No types in this folder").color(theme.text_dim));
-        }
-        for (ext, count) in &tab.visible.type_counts {
-            let label = icons::type_label_ext(ext);
-            let shown_ext = if ext == "/" || ext.is_empty() { String::new() } else { format!(".{ext}") };
-            if !q.is_empty() && !label.to_lowercase().contains(&q) && !ext.contains(&q) {
-                continue;
+    egui::ScrollArea::vertical()
+        .max_height(320.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            if tab.visible.type_counts.is_empty() {
+                ui.label(RichText::new("No types in this folder").color(theme.text_dim));
             }
-            let checked = tab.query.types.as_ref().is_none_or(|s| s.contains(ext));
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(r, 4.0, theme.hover);
+            for (ext, count) in &tab.visible.type_counts {
+                let label = icons::type_label_ext(ext);
+                let shown_ext = if ext == "/" || ext.is_empty() {
+                    String::new()
+                } else {
+                    format!(".{ext}")
+                };
+                if !q.is_empty() && !label.to_lowercase().contains(&q) && !ext.contains(&q) {
+                    continue;
+                }
+                let checked = tab.query.types.as_ref().is_none_or(|s| s.contains(ext));
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(r, 4.0, theme.hover);
+                }
+                let cb = Rect::from_center_size(
+                    egui::pos2(r.left() + 12.0, r.center().y),
+                    vec2(13.0, 13.0),
+                );
+                if checked {
+                    p.rect_filled(cb, 3.0, theme.accent);
+                    p.text(
+                        cb.center(),
+                        Align2::CENTER_CENTER,
+                        ph::CHECK,
+                        FontId::proportional(10.0),
+                        Color32::WHITE,
+                    );
+                } else {
+                    p.rect_stroke(
+                        cb,
+                        3.0,
+                        Stroke::new(1.0, theme.text_dim),
+                        StrokeKind::Inside,
+                    );
+                }
+                let tr = p.text(
+                    egui::pos2(r.left() + 26.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &label,
+                    FontId::proportional(12.5),
+                    theme.text,
+                );
+                p.text(
+                    egui::pos2(tr.right() + 6.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    shown_ext,
+                    FontId::proportional(11.0),
+                    theme.text_dim,
+                );
+                p.text(
+                    egui::pos2(r.right() - 6.0, r.center().y),
+                    Align2::RIGHT_CENTER,
+                    count.to_string(),
+                    FontId::proportional(11.5),
+                    theme.text_dim,
+                );
+                if resp.clicked() {
+                    toggle = Some(ext.clone());
+                }
             }
-            let cb = Rect::from_center_size(egui::pos2(r.left() + 12.0, r.center().y), vec2(13.0, 13.0));
-            if checked {
-                p.rect_filled(cb, 3.0, theme.accent);
-                p.text(cb.center(), Align2::CENTER_CENTER, ph::CHECK, FontId::proportional(10.0), Color32::WHITE);
-            } else {
-                p.rect_stroke(cb, 3.0, Stroke::new(1.0, theme.text_dim), StrokeKind::Inside);
-            }
-            let tr = p.text(egui::pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, &label, FontId::proportional(12.5), theme.text);
-            p.text(egui::pos2(tr.right() + 6.0, r.center().y), Align2::LEFT_CENTER, shown_ext, FontId::proportional(11.0), theme.text_dim);
-            p.text(egui::pos2(r.right() - 6.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), FontId::proportional(11.5), theme.text_dim);
-            if resp.clicked() {
-                toggle = Some(ext.clone());
-            }
-        }
-    });
+        });
     if let Some(ext) = toggle {
         let mut set = tab.query.types.clone().unwrap_or_else(|| all.clone());
         if !set.remove(&ext) {

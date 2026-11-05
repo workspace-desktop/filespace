@@ -13,7 +13,9 @@ impl AssetSource for Assets {
             "icons/x.svg" | "icons/close.svg" => "<path d='m6 6 12 12M6 18 18 6'/>",
             "icons/circle-x.svg" => "<circle cx='12' cy='12' r='9'/><path d='m9 9 6 6m-6 0 6-6'/>",
             "icons/search.svg" => "<circle cx='10' cy='10' r='6'/><path d='m15 15 5 5'/>",
-            "icons/copy.svg" => "<rect x='8' y='8' width='12' height='12' rx='2'/><path d='M16 8V4H4v12h4'/>",
+            "icons/copy.svg" => {
+                "<rect x='8' y='8' width='12' height='12' rx='2'/><path d='M16 8V4H4v12h4'/>"
+            }
             "icons/loader-circle.svg" | "icons/loader.svg" => "<path d='M20 12a8 8 0 1 1-8-8'/>",
             _ => return Ok(None),
         };

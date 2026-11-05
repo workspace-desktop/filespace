@@ -46,8 +46,14 @@ pub enum ArchiveFormat {
 
 impl ArchiveFormat {
     /// All formats, in menu order.
-    pub const ALL: [ArchiveFormat; 6] =
-        [ArchiveFormat::Zip, ArchiveFormat::TarGz, ArchiveFormat::TarXz, ArchiveFormat::TarZst, ArchiveFormat::Tar, ArchiveFormat::SevenZ];
+    pub const ALL: [ArchiveFormat; 6] = [
+        ArchiveFormat::Zip,
+        ArchiveFormat::TarGz,
+        ArchiveFormat::TarXz,
+        ArchiveFormat::TarZst,
+        ArchiveFormat::Tar,
+        ArchiveFormat::SevenZ,
+    ];
 
     /// File extension including the dot, e.g. ".tar.gz".
     pub fn extension(self) -> &'static str {
@@ -76,7 +82,9 @@ impl ArchiveFormat {
     /// The format whose extension `path` ends with (case-insensitive), if any.
     pub fn from_path(path: &Path) -> Option<ArchiveFormat> {
         let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-        ArchiveFormat::ALL.into_iter().find(|f| name.len() > f.extension().len() && name.ends_with(f.extension()))
+        ArchiveFormat::ALL
+            .into_iter()
+            .find(|f| name.len() > f.extension().len() && name.ends_with(f.extension()))
     }
 }
 
@@ -103,7 +111,9 @@ impl Tools {
             tar: find_in_path("tar"),
             unzip: find_in_path("unzip"),
             zip: find_in_path("zip"),
-            sevenz: find_in_path("7z").or_else(|| find_in_path("7zz")).or_else(|| find_in_path("7za")),
+            sevenz: find_in_path("7z")
+                .or_else(|| find_in_path("7zz"))
+                .or_else(|| find_in_path("7za")),
             unrar: find_in_path("unrar"),
             zstd: find_in_path("zstd"),
             xz: find_in_path("xz"),
@@ -114,7 +124,9 @@ impl Tools {
 
     /// Is `archive` a recognized archive that some installed tool can extract?
     pub fn can_extract(&self, archive: &Path) -> bool {
-        kind_of(archive).is_some_and(|(k, _)| !extract_plans(self, k, Path::new("/a"), Path::new("/t"), Path::new("/t/x")).is_empty())
+        kind_of(archive).is_some_and(|(k, _)| {
+            !extract_plans(self, k, Path::new("/a"), Path::new("/t"), Path::new("/t/x")).is_empty()
+        })
     }
 
     /// Is some installed tool able to create `format`?
@@ -138,28 +150,49 @@ pub fn is_archive(path: &Path) -> bool {
 /// The archive's file name without its archive extension ("photos.tar.gz" → "photos",
 /// "notes.txt.gz" → "notes.txt"); "Archive" if nothing would be left.
 pub fn archive_stem(path: &Path) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let stem = match kind_of(path) {
         Some((_, suffix_len)) => &name[..name.len() - suffix_len],
         None => templates::split_name(&name).0,
     };
-    if stem.is_empty() { "Archive".to_string() } else { stem.to_string() }
+    if stem.is_empty() {
+        "Archive".to_string()
+    } else {
+        stem.to_string()
+    }
 }
 
 /// Suggested archive file name (with ".zip") for `sources`; see [`default_archive_stem`].
 #[allow(dead_code)] // the Compress dialog edits the stem and shows the extension separately
 pub fn default_archive_name(sources: &[PathBuf]) -> String {
-    format!("{}{}", default_archive_stem(sources), ArchiveFormat::Zip.extension())
+    format!(
+        "{}{}",
+        default_archive_stem(sources),
+        ArchiveFormat::Zip.extension()
+    )
 }
 
 /// Suggested archive name without extension: the item's name for a single folder, the file
 /// stem for a single file ("report.pdf" → "report"), the parent folder's name for several
 /// items, and "Archive" as a fallback.
 pub fn default_archive_stem(sources: &[PathBuf]) -> String {
-    let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty());
+    let name_of = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+    };
     let stem = match sources {
         [] => None,
-        [one] => name_of(one).map(|n| if fs::metadata(one).is_ok_and(|m| m.is_dir()) { n } else { archive_stem(Path::new(&n)) }),
+        [one] => name_of(one).map(|n| {
+            if fs::metadata(one).is_ok_and(|m| m.is_dir()) {
+                n
+            } else {
+                archive_stem(Path::new(&n))
+            }
+        }),
         [first, ..] => first.parent().and_then(name_of),
     };
     stem.unwrap_or_else(|| "Archive".to_string())
@@ -171,12 +204,24 @@ pub fn extract(archive: &Path, dest_parent: &Path, cancel: &AtomicBool) -> Resul
     extract_with(available_tools(), archive, dest_parent, cancel)
 }
 
-fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn extract_with(
+    tools: &Tools,
+    archive: &Path,
+    dest_parent: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     let archive = absolute(archive)?;
     let dest_parent = absolute(dest_parent)?;
-    let display = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let (kind, _) = kind_of(&archive).ok_or_else(|| format!("“{display}” is not a supported archive"))?;
-    if !fs::metadata(&archive).map_err(|e| format!("“{display}”: {e}"))?.is_file() {
+    let display = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (kind, _) =
+        kind_of(&archive).ok_or_else(|| format!("“{display}” is not a supported archive"))?;
+    if !fs::metadata(&archive)
+        .map_err(|e| format!("“{display}”: {e}"))?
+        .is_file()
+    {
         return Err(format!("“{display}” is not a file"));
     }
     if !fs::metadata(&dest_parent).is_ok_and(|m| m.is_dir()) {
@@ -188,9 +233,12 @@ fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &Atom
     let plans = extract_plans(tools, kind, &archive, &tmp, &single_out);
     if plans.is_empty() {
         let _ = fs::remove_dir(&tmp);
-        return Err(format!("No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"));
+        return Err(format!(
+            "No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"
+        ));
     }
-    let result = run_plans(&plans, cancel, || clear_dir(&tmp)).and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
+    let result = run_plans(&plans, cancel, || clear_dir(&tmp))
+        .and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
     if result.is_err() {
         let _ = remove_tree_force(&tmp);
     }
@@ -199,11 +247,22 @@ fn extract_with(tools: &Tools, archive: &Path, dest_parent: &Path, cancel: &Atom
 
 /// Create `dest` (made unique if it exists) as a `format` archive of `sources`, which must all
 /// be in the same folder. Returns the path actually written.
-pub fn compress(sources: &[PathBuf], dest: &Path, format: ArchiveFormat, cancel: &AtomicBool) -> Result<PathBuf, String> {
+pub fn compress(
+    sources: &[PathBuf],
+    dest: &Path,
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     compress_with(available_tools(), sources, dest, format, cancel)
 }
 
-fn compress_with(tools: &Tools, sources: &[PathBuf], dest: &Path, format: ArchiveFormat, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn compress_with(
+    tools: &Tools,
+    sources: &[PathBuf],
+    dest: &Path,
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
     if sources.is_empty() {
         return Err("Nothing to compress".into());
     }
@@ -233,9 +292,15 @@ fn compress_with(tools: &Tools, sources: &[PathBuf], dest: &Path, format: Archiv
     }
     let parent = parent.unwrap();
     let tmp = temp_path(dest_dir, "archive", format.extension());
-    let plans = compress_plans(tools, format, &tmp, &names).into_iter().map(|p| p.cwd(&parent)).collect::<Vec<_>>();
+    let plans = compress_plans(tools, format, &tmp, &names)
+        .into_iter()
+        .map(|p| p.cwd(&parent))
+        .collect::<Vec<_>>();
     if plans.is_empty() {
-        return Err(format!("No program to create {} archives was found", format.extension()));
+        return Err(format!(
+            "No program to create {} archives was found",
+            format.extension()
+        ));
     }
     let cleanup = || {
         let _ = fs::remove_file(&tmp);
@@ -299,7 +364,10 @@ const SUFFIXES: &[(&str, Kind)] = &[
 /// Archive kind and the byte length of the matched suffix.
 fn kind_of(path: &Path) -> Option<(Kind, usize)> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
-    SUFFIXES.iter().find(|(s, _)| name.len() > s.len() && name.ends_with(s)).map(|&(s, k)| (k, s.len()))
+    SUFFIXES
+        .iter()
+        .find(|(s, _)| name.len() > s.len() && name.ends_with(s))
+        .map(|&(s, k)| (k, s.len()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -318,7 +386,11 @@ impl Plan {
     fn new(prog: &Path, args: &[&OsStr]) -> Plan {
         let mut argv = vec![prog.as_os_str().to_os_string()];
         argv.extend(args.iter().map(|a| a.to_os_string()));
-        Plan { argv, cwd: None, stdout: None }
+        Plan {
+            argv,
+            cwd: None,
+            stdout: None,
+        }
     }
     fn cwd(mut self, d: &Path) -> Plan {
         self.cwd = Some(d.to_path_buf());
@@ -329,7 +401,10 @@ impl Plan {
         self
     }
     fn tool(&self) -> String {
-        Path::new(&self.argv[0]).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        Path::new(&self.argv[0])
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -362,7 +437,10 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
     };
     let sevenz = |out: &mut Vec<Plan>| {
         if let Some(z) = &tools.sevenz {
-            out.push(Plan::new(z, &[s("x"), s("-y"), s("-bd"), s("-bb0"), &o7, s("--"), a]));
+            out.push(Plan::new(
+                z,
+                &[s("x"), s("-y"), s("-bd"), s("-bb0"), &o7, s("--"), a],
+            ));
         }
     };
     match kind {
@@ -389,7 +467,19 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
             if let Some(u) = &tools.unrar {
                 let mut dir = t.to_os_string();
                 dir.push("/");
-                out.push(Plan::new(u, &[s("x"), s("-idq"), s("-p-"), s("-o-"), s("-y"), s("--"), a, &dir]));
+                out.push(Plan::new(
+                    u,
+                    &[
+                        s("x"),
+                        s("-idq"),
+                        s("-p-"),
+                        s("-o-"),
+                        s("-y"),
+                        s("--"),
+                        a,
+                        &dir,
+                    ],
+                ));
             }
             sevenz(&mut out);
             bsdtar(&mut out);
@@ -412,7 +502,12 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
 }
 
 /// Candidate commands to write archive `out` from `names` (relative to the plan's cwd).
-fn compress_plans(tools: &Tools, format: ArchiveFormat, out: &Path, names: &[OsString]) -> Vec<Plan> {
+fn compress_plans(
+    tools: &Tools,
+    format: ArchiveFormat,
+    out: &Path,
+    names: &[OsString],
+) -> Vec<Plan> {
     let o = out.as_os_str();
     let with_names = |mut p: Plan| {
         p.argv.push("--".into());
@@ -429,24 +524,39 @@ fn compress_plans(tools: &Tools, format: ArchiveFormat, out: &Path, names: &[OsS
     match format {
         ArchiveFormat::Zip => {
             if let Some(b) = &tools.bsdtar {
-                v.push(with_names(Plan::new(b, &[s("-c"), s("--format"), s("zip"), s("-f"), o])));
+                v.push(with_names(Plan::new(
+                    b,
+                    &[s("-c"), s("--format"), s("zip"), s("-f"), o],
+                )));
             }
             if let Some(z) = &tools.zip {
                 v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), s("-q"), o])));
             }
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(z, &[s("a"), s("-tzip"), s("-y"), s("-bd"), s("-bb0"), o])));
+                v.push(with_names(Plan::new(
+                    z,
+                    &[s("a"), s("-tzip"), s("-y"), s("-bd"), s("-bb0"), o],
+                )));
             }
         }
         ArchiveFormat::SevenZ => {
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(z, &[s("a"), s("-t7z"), s("-y"), s("-bd"), s("-bb0"), o])));
+                v.push(with_names(Plan::new(
+                    z,
+                    &[s("a"), s("-t7z"), s("-y"), s("-bd"), s("-bb0"), o],
+                )));
             }
             if let Some(b) = &tools.bsdtar {
-                v.push(with_names(Plan::new(b, &[s("-c"), s("--format"), s("7zip"), s("-f"), o])));
+                v.push(with_names(Plan::new(
+                    b,
+                    &[s("-c"), s("--format"), s("7zip"), s("-f"), o],
+                )));
             }
         }
-        ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarXz | ArchiveFormat::TarZst => {
+        ArchiveFormat::Tar
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarZst => {
             let flag = tar_flag(format);
             let mut args = vec![s("-c")];
             args.extend(flag.map(|f| f.0));
@@ -493,7 +603,9 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
     }
     let tool = plan.tool();
     let mut cmd = Command::new(&plan.argv[0]);
-    cmd.args(&plan.argv[1..]).stdin(Stdio::null()).stderr(Stdio::piped());
+    cmd.args(&plan.argv[1..])
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
     if let Some(d) = &plan.cwd {
         cmd.current_dir(d);
     }
@@ -509,7 +621,13 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
     // SAFETY: setsid is async-signal-safe; detaching from the controlling terminal makes
     // password prompts on /dev/tty fail instead of blocking, and gives us a process group.
     unsafe {
-        cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
     }
     let mut child = cmd.spawn().map_err(|e| format!("{tool}: {e}"))?;
     let mut stderr = child.stderr.take();
@@ -557,9 +675,17 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), String> {
         return Ok(());
     }
     let text = String::from_utf8_lossy(&err);
-    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     let tail = lines[lines.len().saturating_sub(3)..].join("; ");
-    let tail: String = tail.replace(&*plan.argv[0].to_string_lossy(), &tool).chars().take(400).collect();
+    let tail: String = tail
+        .replace(&*plan.argv[0].to_string_lossy(), &tool)
+        .chars()
+        .take(400)
+        .collect();
     Err(match (tail.is_empty(), code) {
         (false, _) if tail.starts_with(&format!("{tool}:")) => tail,
         (false, _) => format!("{tool}: {tail}"),
@@ -576,8 +702,13 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 fn temp_path(dir: &Path, tag: &str, ext: &str) -> PathBuf {
     loop {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
-        let p = dir.join(format!(".cockpit-{tag}-{}-{n}-{nanos:08x}{ext}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        let p = dir.join(format!(
+            ".cockpit-{tag}-{}-{n}-{nanos:08x}{ext}",
+            std::process::id()
+        ));
         if fs::symlink_metadata(&p).is_err() {
             return p;
         }
@@ -590,7 +721,12 @@ fn make_temp_dir(parent: &Path) -> Result<PathBuf, String> {
         match fs::create_dir(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Cannot create a folder in “{}”: {e}", parent.display())),
+            Err(e) => {
+                return Err(format!(
+                    "Cannot create a folder in “{}”: {e}",
+                    parent.display()
+                ));
+            }
         }
     }
     Err("Cannot create a temporary folder".into())
@@ -598,7 +734,10 @@ fn make_temp_dir(parent: &Path) -> Result<PathBuf, String> {
 
 /// Move the extraction result out of `tmp` into `dest_parent`.
 fn place_extracted(tmp: &Path, dest_parent: &Path, stem: &str) -> Result<PathBuf, String> {
-    let entries: Vec<_> = fs::read_dir(tmp).map_err(|e| e.to_string())?.flatten().collect();
+    let entries: Vec<_> = fs::read_dir(tmp)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
     match entries.as_slice() {
         [] => Err("The archive is empty".into()),
         [one] => {
@@ -648,7 +787,9 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
     if p.is_absolute() {
         Ok(p.to_path_buf())
     } else {
-        std::env::current_dir().map(|d| d.join(p)).map_err(|e| e.to_string())
+        std::env::current_dir()
+            .map(|d| d.join(p))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -675,9 +816,14 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
 }
 
 fn make_dirs_writable(p: &Path) {
-    let Ok(m) = fs::symlink_metadata(p) else { return };
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return;
+    };
     if m.is_dir() {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
+        let _ = fs::set_permissions(
+            p,
+            fs::Permissions::from_mode(m.permissions().mode() | 0o700),
+        );
         if let Ok(rd) = fs::read_dir(p) {
             for e in rd.flatten() {
                 make_dirs_writable(&e.path());
@@ -692,14 +838,22 @@ mod tests {
     use std::time::Instant;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let d = std::env::temp_dir().join(format!("cockpit-archive-{tag}-{}-{n}", std::process::id()));
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d =
+            std::env::temp_dir().join(format!("cockpit-archive-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn names(dir: &Path) -> Vec<String> {
-        let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
         v.sort();
         v
     }
@@ -707,16 +861,45 @@ mod tests {
     #[test]
     fn archive_detection() {
         for n in [
-            "a.zip", "A.ZIP", "a.tar", "a.tar.gz", "a.tgz", "a.tar.xz", "a.txz", "a.tar.bz2", "a.tbz2", "a.tar.zst", "a.7z", "a.rar", "a.iso",
-            "a.gz", "a.xz", "a.bz2", "a.zst",
+            "a.zip",
+            "A.ZIP",
+            "a.tar",
+            "a.tar.gz",
+            "a.tgz",
+            "a.tar.xz",
+            "a.txz",
+            "a.tar.bz2",
+            "a.tbz2",
+            "a.tar.zst",
+            "a.7z",
+            "a.rar",
+            "a.iso",
+            "a.gz",
+            "a.xz",
+            "a.bz2",
+            "a.zst",
         ] {
             assert!(is_archive(Path::new(n)), "{n}");
         }
-        for n in ["a.txt", "zip", ".zip", "a.deb", "a.rpm", "a.tar.gz.part", "a"] {
+        for n in [
+            "a.txt",
+            "zip",
+            ".zip",
+            "a.deb",
+            "a.rpm",
+            "a.tar.gz.part",
+            "a",
+        ] {
             assert!(!is_archive(Path::new(n)), "{n}");
         }
-        assert_eq!(kind_of(Path::new("x.tar.gz")).unwrap().0, Kind::Tar(Comp::Gz));
-        assert_eq!(kind_of(Path::new("x.txt.gz")).unwrap().0, Kind::Single(Comp::Gz));
+        assert_eq!(
+            kind_of(Path::new("x.tar.gz")).unwrap().0,
+            Kind::Tar(Comp::Gz)
+        );
+        assert_eq!(
+            kind_of(Path::new("x.txt.gz")).unwrap().0,
+            Kind::Single(Comp::Gz)
+        );
     }
 
     #[test]
@@ -731,12 +914,21 @@ mod tests {
         fs::create_dir(d.join("My Folder.v2")).unwrap();
         fs::write(d.join("report.pdf"), "").unwrap();
         fs::write(d.join("README"), "").unwrap();
-        assert_eq!(default_archive_name(&[d.join("My Folder.v2")]), "My Folder.v2.zip");
+        assert_eq!(
+            default_archive_name(&[d.join("My Folder.v2")]),
+            "My Folder.v2.zip"
+        );
         assert_eq!(default_archive_name(&[d.join("report.pdf")]), "report.zip");
         assert_eq!(default_archive_name(&[d.join("README")]), "README.zip");
         let parent = d.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(default_archive_name(&[d.join("report.pdf"), d.join("README")]), format!("{parent}.zip"));
-        assert_eq!(default_archive_name(&[PathBuf::from("/a"), PathBuf::from("/b")]), "Archive.zip");
+        assert_eq!(
+            default_archive_name(&[d.join("report.pdf"), d.join("README")]),
+            format!("{parent}.zip")
+        );
+        assert_eq!(
+            default_archive_name(&[PathBuf::from("/a"), PathBuf::from("/b")]),
+            "Archive.zip"
+        );
         assert_eq!(default_archive_name(&[]), "Archive.zip");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -746,7 +938,10 @@ mod tests {
         for f in ArchiveFormat::ALL {
             assert!(f.extension().starts_with('.'));
             assert!(f.label().contains(f.extension()));
-            assert_eq!(ArchiveFormat::from_path(Path::new(&format!("x{}", f.extension()))), Some(f));
+            assert_eq!(
+                ArchiveFormat::from_path(Path::new(&format!("x{}", f.extension()))),
+                Some(f)
+            );
             assert!(is_archive(Path::new(&format!("x{}", f.extension()))));
         }
         assert_eq!(ArchiveFormat::from_path(Path::new("x.rar")), None);
@@ -761,17 +956,45 @@ mod tests {
             sevenz: Some("/bin/7z".into()),
             ..Default::default()
         };
-        let p = extract_plans(&t, Kind::Zip, Path::new("/a/x.zip"), Path::new("/t"), Path::new("/t/x"));
-        assert_eq!(p.iter().map(Plan::tool).collect::<Vec<_>>(), ["bsdtar", "unzip", "7z"]);
+        let p = extract_plans(
+            &t,
+            Kind::Zip,
+            Path::new("/a/x.zip"),
+            Path::new("/t"),
+            Path::new("/t/x"),
+        );
+        assert_eq!(
+            p.iter().map(Plan::tool).collect::<Vec<_>>(),
+            ["bsdtar", "unzip", "7z"]
+        );
         for plan in &p {
-            assert!(!plan.argv.iter().any(|a| a == "-P" || a == "-:" || a == "--absolute-names"));
+            assert!(
+                !plan
+                    .argv
+                    .iter()
+                    .any(|a| a == "-P" || a == "-:" || a == "--absolute-names")
+            );
         }
         // gzip helper missing: GNU tar can't do .tar.gz, bsdtar still can
-        let p = extract_plans(&t, Kind::Tar(Comp::Gz), Path::new("/a/x.tgz"), Path::new("/t"), Path::new("/t/x"));
+        let p = extract_plans(
+            &t,
+            Kind::Tar(Comp::Gz),
+            Path::new("/a/x.tgz"),
+            Path::new("/t"),
+            Path::new("/t/x"),
+        );
         assert_eq!(p.iter().map(Plan::tool).collect::<Vec<_>>(), ["bsdtar"]);
         assert!(!t.can_compress(ArchiveFormat::TarGz) || t.bsdtar.is_some());
-        let p = compress_plans(&t, ArchiveFormat::Tar, Path::new("/d/o.tar"), &["-x".into()]);
-        assert_eq!(p[0].argv.iter().rev().take(2).collect::<Vec<_>>(), ["-x", "--"]);
+        let p = compress_plans(
+            &t,
+            ArchiveFormat::Tar,
+            Path::new("/d/o.tar"),
+            &["-x".into()],
+        );
+        assert_eq!(
+            p[0].argv.iter().rev().take(2).collect::<Vec<_>>(),
+            ["-x", "--"]
+        );
         assert!(!Tools::default().can_compress(ArchiveFormat::Zip));
         assert!(!Tools::default().can_extract(Path::new("a.zip")));
     }
@@ -787,13 +1010,24 @@ mod tests {
     /// The installed tools, plus restricted subsets to exercise the fallbacks.
     fn tool_sets() -> Vec<(String, Tools)> {
         let all = available_tools().clone();
-        let no_bsdtar = Tools { bsdtar: None, ..all.clone() };
-        let only_7z = Tools { sevenz: all.sevenz.clone(), ..Default::default() };
-        vec![("all".into(), all), ("no-bsdtar".into(), no_bsdtar), ("7z-only".into(), only_7z)]
+        let no_bsdtar = Tools {
+            bsdtar: None,
+            ..all.clone()
+        };
+        let only_7z = Tools {
+            sevenz: all.sevenz.clone(),
+            ..Default::default()
+        };
+        vec![
+            ("all".into(), all),
+            ("no-bsdtar".into(), no_bsdtar),
+            ("7z-only".into(), only_7z),
+        ]
     }
 
     fn roundtrip(label: &str, tools: &Tools) {
-        let compress = |a: &[PathBuf], b: &Path, c, d: &AtomicBool| compress_with(tools, a, b, c, d);
+        let compress =
+            |a: &[PathBuf], b: &Path, c, d: &AtomicBool| compress_with(tools, a, b, c, d);
         let extract = |a: &Path, b: &Path, c: &AtomicBool| extract_with(tools, a, b, c);
         let cancel = AtomicBool::new(false);
         for format in ArchiveFormat::ALL {
@@ -813,31 +1047,69 @@ mod tests {
             fs::write(src.join("notes.txt"), "N").unwrap();
 
             // one folder → the folder itself comes out, unique on repeat
-            let arc = compress(&[src.join("photos")], &root.join(format!("photos{ext}")), format, &cancel).unwrap();
+            let arc = compress(
+                &[src.join("photos")],
+                &root.join(format!("photos{ext}")),
+                format,
+                &cancel,
+            )
+            .unwrap();
             assert_eq!(arc, root.join(format!("photos{ext}")), "[{label}] {ext}");
             let x = extract(&arc, &out, &cancel).unwrap();
             assert_eq!(x, out.join("photos"));
-            assert_eq!(fs::read_to_string(out.join("photos/sub/b.jpg")).unwrap(), "B");
-            assert_eq!(extract(&arc, &out, &cancel).unwrap(), out.join("photos (2)"));
+            assert_eq!(
+                fs::read_to_string(out.join("photos/sub/b.jpg")).unwrap(),
+                "B"
+            );
+            assert_eq!(
+                extract(&arc, &out, &cancel).unwrap(),
+                out.join("photos (2)")
+            );
 
             // several items (one starting with '-') → folder named after the archive
-            let srcs = [src.join("-dash.txt"), src.join("notes.txt"), src.join("photos")];
-            let arc2 = compress(&srcs, &root.join(format!("bundle{ext}")), format, &cancel).unwrap();
+            let srcs = [
+                src.join("-dash.txt"),
+                src.join("notes.txt"),
+                src.join("photos"),
+            ];
+            let arc2 =
+                compress(&srcs, &root.join(format!("bundle{ext}")), format, &cancel).unwrap();
             let x = extract(&arc2, &out, &cancel).unwrap();
             assert_eq!(x, out.join("bundle"), "[{label}] {ext}");
             assert_eq!(names(&x), ["-dash.txt", "notes.txt", "photos"]);
             assert_eq!(fs::read_to_string(x.join("-dash.txt")).unwrap(), "D");
-            assert_eq!(extract(&arc2, &out, &cancel).unwrap(), out.join("bundle (2)"));
+            assert_eq!(
+                extract(&arc2, &out, &cancel).unwrap(),
+                out.join("bundle (2)")
+            );
 
             // compressing onto an existing name picks a unique one
-            let arc3 = compress(&[src.join("notes.txt")], &root.join(format!("bundle{ext}")), format, &cancel).unwrap();
+            let arc3 = compress(
+                &[src.join("notes.txt")],
+                &root.join(format!("bundle{ext}")),
+                format,
+                &cancel,
+            )
+            .unwrap();
             assert_eq!(arc3, root.join(format!("bundle (2){ext}")));
             // single file inside → the file itself, unique with its extension kept
-            assert_eq!(extract(&arc3, &out, &cancel).unwrap(), out.join("notes.txt"));
-            assert_eq!(extract(&arc3, &out, &cancel).unwrap(), out.join("notes (2).txt"));
+            assert_eq!(
+                extract(&arc3, &out, &cancel).unwrap(),
+                out.join("notes.txt")
+            );
+            assert_eq!(
+                extract(&arc3, &out, &cancel).unwrap(),
+                out.join("notes (2).txt")
+            );
 
             // no temp leftovers anywhere
-            assert!(names(&out).iter().chain(names(&root).iter()).all(|n| !n.starts_with(".cockpit-")), "[{label}] {ext}");
+            assert!(
+                names(&out)
+                    .iter()
+                    .chain(names(&root).iter())
+                    .all(|n| !n.starts_with(".cockpit-")),
+                "[{label}] {ext}"
+            );
             fs::remove_dir_all(&root).unwrap();
         }
     }
@@ -848,17 +1120,31 @@ mod tests {
         fs::create_dir_all(root.join("a")).unwrap();
         fs::write(root.join("x"), "").unwrap();
         fs::write(root.join("a/y"), "").unwrap();
-        let err = compress(&[root.join("x"), root.join("a/y")], &root.join("o.zip"), ArchiveFormat::Zip, &AtomicBool::new(false)).unwrap_err();
+        let err = compress(
+            &[root.join("x"), root.join("a/y")],
+            &root.join("o.zip"),
+            ArchiveFormat::Zip,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
         assert!(err.contains("same folder"));
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn single_file_decompression() {
-        let Some(gzip) = available_tools().gzip.clone() else { return };
+        let Some(gzip) = available_tools().gzip.clone() else {
+            return;
+        };
         let root = tmpdir("gz");
         fs::write(root.join("notes.txt"), "hello").unwrap();
-        assert!(Command::new(gzip).arg(root.join("notes.txt")).status().unwrap().success());
+        assert!(
+            Command::new(gzip)
+                .arg(root.join("notes.txt"))
+                .status()
+                .unwrap()
+                .success()
+        );
         let x = extract(&root.join("notes.txt.gz"), &root, &AtomicBool::new(false)).unwrap();
         assert_eq!(x, root.join("notes.txt"));
         assert_eq!(fs::read_to_string(&x).unwrap(), "hello");
@@ -873,14 +1159,19 @@ mod tests {
         if tools.can_extract(Path::new("x.zip")) {
             assert!(extract(&root.join("bad.zip"), &root, &AtomicBool::new(false)).is_err());
         }
-        assert_eq!(extract(&root.join("bad.zip"), &root, &AtomicBool::new(true)).unwrap_err(), CANCELED);
+        assert_eq!(
+            extract(&root.join("bad.zip"), &root, &AtomicBool::new(true)).unwrap_err(),
+            CANCELED
+        );
         assert_eq!(names(&root), ["bad.zip"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn cancel_kills_running_tool() {
-        let Some(sleep) = find_in_path("sleep") else { return };
+        let Some(sleep) = find_in_path("sleep") else {
+            return;
+        };
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let c2 = cancel.clone();
         std::thread::spawn(move || {
@@ -919,7 +1210,13 @@ mod tests {
     fn traversal_is_contained() {
         let mut sets = tool_sets();
         let all = available_tools();
-        sets.push(("gnu-tar".into(), Tools { tar: all.tar.clone(), ..Default::default() }));
+        sets.push((
+            "gnu-tar".into(),
+            Tools {
+                tar: all.tar.clone(),
+                ..Default::default()
+            },
+        ));
         for (label, tools) in sets {
             if tools.can_extract(Path::new("x.tar")) {
                 traversal(&label, &tools);
@@ -940,7 +1237,12 @@ mod tests {
         tar.extend([0u8; 1024]);
         fs::write(root.join("evil.tar"), &tar).unwrap();
 
-        let r = extract_with(tools, &root.join("evil.tar"), &dest, &AtomicBool::new(false));
+        let r = extract_with(
+            tools,
+            &root.join("evil.tar"),
+            &dest,
+            &AtomicBool::new(false),
+        );
         eprintln!("[{label}] evil.tar → {r:?}");
         assert!(!root.join("a/evil.txt").exists());
         assert!(!root.join("evil2.txt").exists());

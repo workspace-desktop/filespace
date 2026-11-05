@@ -27,7 +27,10 @@ pub enum Asset {
     /// Not supported for this file type (no thumbnail possible).
     None,
     Loading,
-    Ready { tex: egui::TextureHandle, size: [usize; 2] },
+    Ready {
+        tex: egui::TextureHandle,
+        size: [usize; 2],
+    },
     Failed(String),
 }
 
@@ -41,7 +44,10 @@ pub enum FolderPreview {
     Loading,
     /// `thumbs`: up to 4 thumbnails of previewable children (may be empty);
     /// `count`: number of non-hidden children.
-    Ready { thumbs: Vec<egui::TextureHandle>, count: usize },
+    Ready {
+        thumbs: Vec<egui::TextureHandle>,
+        count: usize,
+    },
 }
 
 /// Files larger than this are never decoded.
@@ -76,30 +82,53 @@ struct Key {
 }
 
 enum Slot {
-    Loading { last_req: Arc<AtomicU64> },
-    Ready { tex: egui::TextureHandle, size: [usize; 2], bytes: usize, last_used: u64 },
+    Loading {
+        last_req: Arc<AtomicU64>,
+    },
+    Ready {
+        tex: egui::TextureHandle,
+        size: [usize; 2],
+        bytes: usize,
+        last_used: u64,
+    },
     Failed(String),
 }
 
 type Children = Arc<[(PathBuf, Option<SystemTime>)]>;
 
 enum FolderSlot {
-    Listing { mtime: Option<SystemTime>, last_req: Arc<AtomicU64> },
-    Listed { mtime: Option<SystemTime>, count: usize, items: Children, last_used: u64 },
-    Failed { mtime: Option<SystemTime>, last_used: u64 },
+    Listing {
+        mtime: Option<SystemTime>,
+        last_req: Arc<AtomicU64>,
+    },
+    Listed {
+        mtime: Option<SystemTime>,
+        count: usize,
+        items: Children,
+        last_used: u64,
+    },
+    Failed {
+        mtime: Option<SystemTime>,
+        last_used: u64,
+    },
 }
 
 impl FolderSlot {
     fn mtime(&self) -> Option<SystemTime> {
         match self {
-            FolderSlot::Listing { mtime, .. } | FolderSlot::Listed { mtime, .. } | FolderSlot::Failed { mtime, .. } => *mtime,
+            FolderSlot::Listing { mtime, .. }
+            | FolderSlot::Listed { mtime, .. }
+            | FolderSlot::Failed { mtime, .. } => *mtime,
         }
     }
 }
 
 enum Task {
     Asset(Key),
-    Folder { dir: PathBuf, mtime: Option<SystemTime> },
+    Folder {
+        dir: PathBuf,
+        mtime: Option<SystemTime>,
+    },
 }
 
 struct Job {
@@ -114,11 +143,28 @@ struct Listing {
 }
 
 enum Done {
-    Decoded { key: Key, epoch: u64, image: egui::ColorImage, dims: Option<[u32; 2]> },
-    Failed { key: Key, epoch: u64, msg: String },
-    Dropped { key: Key, epoch: u64 },
+    Decoded {
+        key: Key,
+        epoch: u64,
+        image: egui::ColorImage,
+        dims: Option<[u32; 2]>,
+    },
+    Failed {
+        key: Key,
+        epoch: u64,
+        msg: String,
+    },
+    Dropped {
+        key: Key,
+        epoch: u64,
+    },
     /// `listing: None` = dropped as stale.
-    Listed { dir: PathBuf, mtime: Option<SystemTime>, epoch: u64, listing: Option<Result<Listing, String>> },
+    Listed {
+        dir: PathBuf,
+        mtime: Option<SystemTime>,
+        epoch: u64,
+        listing: Option<Result<Listing, String>>,
+    },
 }
 
 struct Queue {
@@ -151,7 +197,11 @@ struct MemGuard<'a> {
 
 impl MemBudget {
     fn new(cap: u64) -> MemBudget {
-        MemBudget { used: Mutex::new(0), cv: Condvar::new(), cap }
+        MemBudget {
+            used: Mutex::new(0),
+            cv: Condvar::new(),
+            cap,
+        }
     }
 
     /// Reserve `bytes`; `None` when `cancel` became true while waiting.
@@ -164,7 +214,10 @@ impl MemBudget {
             self.cv.wait_for(&mut used, Duration::from_millis(100));
         }
         *used += bytes;
-        Some(MemGuard { budget: self, bytes })
+        Some(MemGuard {
+            budget: self,
+            bytes,
+        })
     }
 }
 
@@ -194,7 +247,9 @@ impl Queue {
     }
 
     fn is_stale(&self, last_req: &AtomicU64) -> bool {
-        self.now_ms().saturating_sub(last_req.load(Ordering::Relaxed)) > STALE_AFTER.as_millis() as u64
+        self.now_ms()
+            .saturating_sub(last_req.load(Ordering::Relaxed))
+            > STALE_AFTER.as_millis() as u64
     }
 
     /// Block until a job is available (LIFO); `None` on shutdown.
@@ -246,22 +301,28 @@ impl AssetCache {
     /// Like [`AssetCache::new`] with an explicit thumbnail cache (`None`: in-memory only).
     pub fn with_cache(ctx: egui::Context, budget_mb: u32, cache: Option<ThumbCache>) -> AssetCache {
         // warm the thumbnailer registry off the UI thread
-        let _ = std::thread::Builder::new().name("cockpit-thumb-registry".into()).spawn(|| {
-            thumbnailer::registry();
-        });
+        let _ = std::thread::Builder::new()
+            .name("cockpit-thumb-registry".into())
+            .spawn(|| {
+                thumbnailer::registry();
+            });
         let queue = Arc::new(Queue::new(cache));
         let (tx, rx) = crossbeam_channel::unbounded();
         for i in 0..WORKERS {
             let q = queue.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
-            let _ = std::thread::Builder::new().name(format!("cockpit-thumb-{i}")).spawn(move || worker(q, tx, ctx));
+            let _ = std::thread::Builder::new()
+                .name(format!("cockpit-thumb-{i}"))
+                .spawn(move || worker(q, tx, ctx));
         }
         for i in 0..EXTERNAL_WORKERS {
             let q = queue.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
-            let _ = std::thread::Builder::new().name(format!("cockpit-thumbext-{i}")).spawn(move || external_worker(q, tx, ctx));
+            let _ = std::thread::Builder::new()
+                .name(format!("cockpit-thumbext-{i}"))
+                .spawn(move || external_worker(q, tx, ctx));
         }
         AssetCache {
             icons: crate::ui::sysicons::SystemIcons::new(ctx.clone(), "Adwaita"),
@@ -292,13 +353,25 @@ impl AssetCache {
         if !self.can_thumbnail(path) {
             return Asset::None;
         }
-        let key = Key { path: path.to_path_buf(), mtime, bucket };
+        let key = Key {
+            path: path.to_path_buf(),
+            mtime,
+            bucket,
+        };
         let tick = self.tick;
         let now = self.queue.now_ms();
         match self.slots.get_mut(&key) {
-            Some(Slot::Ready { tex, size, last_used, .. }) => {
+            Some(Slot::Ready {
+                tex,
+                size,
+                last_used,
+                ..
+            }) => {
                 *last_used = tick;
-                return Asset::Ready { tex: tex.clone(), size: *size };
+                return Asset::Ready {
+                    tex: tex.clone(),
+                    size: *size,
+                };
             }
             Some(Slot::Failed(m)) => return Asset::Failed(m.clone()),
             Some(Slot::Loading { last_req }) => {
@@ -306,8 +379,17 @@ impl AssetCache {
             }
             None => {
                 let last_req = Arc::new(AtomicU64::new(now));
-                self.slots.insert(key.clone(), Slot::Loading { last_req: last_req.clone() });
-                self.queue.jobs.lock().push(Job { task: Task::Asset(key.clone()), epoch: self.epoch, last_req });
+                self.slots.insert(
+                    key.clone(),
+                    Slot::Loading {
+                        last_req: last_req.clone(),
+                    },
+                );
+                self.queue.jobs.lock().push(Job {
+                    task: Task::Asset(key.clone()),
+                    epoch: self.epoch,
+                    last_req,
+                });
                 self.queue.cv.notify_one();
             }
         }
@@ -316,10 +398,23 @@ impl AssetCache {
             if b == bucket {
                 continue;
             }
-            let k = Key { path: key.path.clone(), mtime, bucket: b };
-            if let Some(Slot::Ready { tex, size, last_used, .. }) = self.slots.get_mut(&k) {
+            let k = Key {
+                path: key.path.clone(),
+                mtime,
+                bucket: b,
+            };
+            if let Some(Slot::Ready {
+                tex,
+                size,
+                last_used,
+                ..
+            }) = self.slots.get_mut(&k)
+            {
                 *last_used = tick;
-                return Asset::Ready { tex: tex.clone(), size: *size };
+                return Asset::Ready {
+                    tex: tex.clone(),
+                    size: *size,
+                };
             }
         }
         Asset::Loading
@@ -358,10 +453,15 @@ impl AssetCache {
 
     /// Whether we can decode this file as an image (by extension).
     pub fn is_image(path: &Path) -> bool {
-        let Some(ext) = path.extension().and_then(|e| e.to_str()) else { return false };
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "svg" | "svgz" | "blend" | "png"
+            "svg"
+                | "svgz"
+                | "blend"
+                | "png"
                 | "jpg"
                 | "jpeg"
                 | "jpe"
@@ -392,7 +492,9 @@ impl AssetCache {
         if Self::is_image(path) {
             return true;
         }
-        let Some(ext) = path.extension() else { return false };
+        let Some(ext) = path.extension() else {
+            return false;
+        };
         let ext = ext.to_ascii_lowercase();
         if let Some(&b) = self.ext_support.get(&ext) {
             return b;
@@ -411,11 +513,19 @@ impl AssetCache {
         let tick = self.tick;
         let now = self.queue.now_ms();
         let (count, items) = match self.folders.get_mut(dir) {
-            Some(FolderSlot::Listed { mtime: m, count, items, last_used }) if *m == mtime => {
+            Some(FolderSlot::Listed {
+                mtime: m,
+                count,
+                items,
+                last_used,
+            }) if *m == mtime => {
                 *last_used = tick;
                 (*count, items.clone())
             }
-            Some(FolderSlot::Failed { mtime: m, last_used }) if *m == mtime => {
+            Some(FolderSlot::Failed {
+                mtime: m,
+                last_used,
+            }) if *m == mtime => {
                 *last_used = tick;
                 return FolderPreview::None;
             }
@@ -428,13 +538,27 @@ impl AssetCache {
                     let keep_after = tick.saturating_sub(1);
                     self.folders.retain(|_, s| match s {
                         FolderSlot::Listing { .. } => true,
-                        FolderSlot::Listed { last_used, .. } | FolderSlot::Failed { last_used, .. } => *last_used >= keep_after,
+                        FolderSlot::Listed { last_used, .. }
+                        | FolderSlot::Failed { last_used, .. } => *last_used >= keep_after,
                     });
                 }
                 let last_req = Arc::new(AtomicU64::new(now));
-                self.folders.insert(dir.to_path_buf(), FolderSlot::Listing { mtime, last_req: last_req.clone() });
-                let task = Task::Folder { dir: dir.to_path_buf(), mtime };
-                self.queue.jobs.lock().push(Job { task, epoch: self.epoch, last_req });
+                self.folders.insert(
+                    dir.to_path_buf(),
+                    FolderSlot::Listing {
+                        mtime,
+                        last_req: last_req.clone(),
+                    },
+                );
+                let task = Task::Folder {
+                    dir: dir.to_path_buf(),
+                    mtime,
+                };
+                self.queue.jobs.lock().push(Job {
+                    task,
+                    epoch: self.epoch,
+                    last_req,
+                });
                 self.queue.cv.notify_one();
                 return FolderPreview::Loading;
             }
@@ -500,19 +624,36 @@ impl AssetCache {
         self.tick += 1;
         while let Ok(done) = self.rx.try_recv() {
             match done {
-                Done::Decoded { key, epoch, image, dims } => {
-                    if epoch != self.epoch || !matches!(self.slots.get(&key), Some(Slot::Loading { .. })) {
+                Done::Decoded {
+                    key,
+                    epoch,
+                    image,
+                    dims,
+                } => {
+                    if epoch != self.epoch
+                        || !matches!(self.slots.get(&key), Some(Slot::Loading { .. }))
+                    {
                         continue;
                     }
                     let size = image.size;
                     let bytes = size[0] * size[1] * 4;
                     let name = format!("thumb:{}@{}", key.path.display(), key.bucket);
-                    let tex = self.ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+                    let tex = self
+                        .ctx
+                        .load_texture(name, image, egui::TextureOptions::LINEAR);
                     if let Some(dims) = dims {
                         self.dims.insert(key.path.clone(), dims);
                     }
                     self.used += bytes;
-                    self.slots.insert(key, Slot::Ready { tex, size, bytes, last_used: self.tick });
+                    self.slots.insert(
+                        key,
+                        Slot::Ready {
+                            tex,
+                            size,
+                            bytes,
+                            last_used: self.tick,
+                        },
+                    );
                 }
                 Done::Failed { key, epoch, msg } => {
                     if epoch != self.epoch {
@@ -526,11 +667,18 @@ impl AssetCache {
                     self.slots.insert(key, Slot::Failed(msg));
                 }
                 Done::Dropped { key, epoch } => {
-                    if epoch == self.epoch && matches!(self.slots.get(&key), Some(Slot::Loading { .. })) {
+                    if epoch == self.epoch
+                        && matches!(self.slots.get(&key), Some(Slot::Loading { .. }))
+                    {
                         self.slots.remove(&key);
                     }
                 }
-                Done::Listed { dir, mtime, epoch, listing } => {
+                Done::Listed {
+                    dir,
+                    mtime,
+                    epoch,
+                    listing,
+                } => {
                     let pending = matches!(self.folders.get(&dir), Some(s @ FolderSlot::Listing { .. }) if s.mtime() == mtime);
                     if epoch != self.epoch || !pending {
                         continue;
@@ -541,11 +689,17 @@ impl AssetCache {
                             self.folders.remove(&dir);
                         }
                         Some(Ok(l)) => {
-                            let slot = FolderSlot::Listed { mtime, count: l.count, items: l.items.into(), last_used };
+                            let slot = FolderSlot::Listed {
+                                mtime,
+                                count: l.count,
+                                items: l.items.into(),
+                                last_used,
+                            };
                             self.folders.insert(dir, slot);
                         }
                         Some(Err(_)) => {
-                            self.folders.insert(dir, FolderSlot::Failed { mtime, last_used });
+                            self.folders
+                                .insert(dir, FolderSlot::Failed { mtime, last_used });
                         }
                     }
                 }
@@ -554,8 +708,14 @@ impl AssetCache {
         self.evict();
         // Keep frames coming while work is pending so visible requests stay fresh (an idle UI
         // would otherwise let them go stale behind slow thumbnailers).
-        let pending = self.slots.values().any(|s| matches!(s, Slot::Loading { .. }))
-            || self.folders.values().any(|s| matches!(s, FolderSlot::Listing { .. }));
+        let pending = self
+            .slots
+            .values()
+            .any(|s| matches!(s, Slot::Loading { .. }))
+            || self
+                .folders
+                .values()
+                .any(|s| matches!(s, FolderSlot::Listing { .. }));
         if pending {
             crate::ui::wake::request_after(&self.ctx, Duration::from_millis(300));
         }
@@ -570,7 +730,9 @@ impl AssetCache {
             .slots
             .iter()
             .filter_map(|(k, s)| match s {
-                Slot::Ready { last_used, bytes, .. } => Some((*last_used, k.clone(), *bytes)),
+                Slot::Ready {
+                    last_used, bytes, ..
+                } => Some((*last_used, k.clone(), *bytes)),
                 _ => None,
             })
             .collect();
@@ -589,19 +751,38 @@ impl AssetCache {
 /// In-process worker: cache lookups, image decodes, folder listings. Jobs that need an
 /// external thumbnailer are handed to the external queue.
 fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
-    while let Some(Job { task, epoch, last_req }) = q.pop(&q.jobs, &q.cv) {
+    while let Some(Job {
+        task,
+        epoch,
+        last_req,
+    }) = q.pop(&q.jobs, &q.cv)
+    {
         let stale = q.is_stale(&last_req);
         let msg = match task {
             Task::Folder { dir, mtime } => {
                 let listing = (!stale).then(|| list_folder(&dir));
-                Done::Listed { dir, mtime, epoch, listing }
+                Done::Listed {
+                    dir,
+                    mtime,
+                    epoch,
+                    listing,
+                }
             }
             Task::Asset(key) if stale => Done::Dropped { key, epoch },
             Task::Asset(key) => match load(&q, &key) {
-                Loaded::Image(image, dims) => Done::Decoded { key, epoch, image, dims },
+                Loaded::Image(image, dims) => Done::Decoded {
+                    key,
+                    epoch,
+                    image,
+                    dims,
+                },
                 Loaded::Failed(msg) => Done::Failed { key, epoch, msg },
                 Loaded::NeedsExternal => {
-                    q.external.lock().push(Job { task: Task::Asset(key), epoch, last_req });
+                    q.external.lock().push(Job {
+                        task: Task::Asset(key),
+                        epoch,
+                        last_req,
+                    });
                     q.ext_cv.notify_one();
                     continue;
                 }
@@ -616,13 +797,23 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
 
 /// Runs external thumbnailers, one process per worker ([`EXTERNAL_WORKERS`] in total).
 fn external_worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
-    while let Some(Job { task, epoch, last_req }) = q.pop(&q.external, &q.ext_cv) {
+    while let Some(Job {
+        task,
+        epoch,
+        last_req,
+    }) = q.pop(&q.external, &q.ext_cv)
+    {
         let Task::Asset(key) = task else { continue };
         let msg = if q.is_stale(&last_req) {
             Done::Dropped { key, epoch }
         } else {
             match load_external(&q, &key) {
-                Ok((image, dims)) => Done::Decoded { key, epoch, image, dims },
+                Ok((image, dims)) => Done::Decoded {
+                    key,
+                    epoch,
+                    image,
+                    dims,
+                },
                 Err(msg) => Done::Failed { key, epoch, msg },
             }
         };
@@ -653,7 +844,10 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     }
     let image = AssetCache::is_image(path);
     // Inspector-sized previews of images: direct decode, the cache stops at 1024 px.
-    let vector = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
+    let vector = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if vector || (key.bucket > ThumbSize::XLarge.px() && image) {
         return match decode_file(path, key.bucket, &q.mem, &q.shutdown) {
             Ok((rgba, dims)) => Loaded::Image(to_color_image(&rgba), Some(dims)),
@@ -669,7 +863,11 @@ fn load(q: &Queue, key: &Key) -> Loaded {
         && let Some((bytes, _)) = c.lookup(&uri, stamp, size)
         && let Ok((rgba, _)) = decode_png_bytes(&bytes, key.bucket, &q.mem, &q.shutdown)
     {
-        let dims = if image { thumbnailer::thumb_image_dims(&bytes) } else { None };
+        let dims = if image {
+            thumbnailer::thumb_image_dims(&bytes)
+        } else {
+            None
+        };
         return Loaded::Image(to_color_image(&rgba), dims);
     }
     let external = thumbnailer::registry().for_path(path).is_some();
@@ -689,7 +887,9 @@ fn load(q: &Queue, key: &Key) -> Loaded {
             Err(_) => {}
         }
     }
-    let Some(c) = cache else { return Loaded::Failed("No thumbnail".into()) };
+    let Some(c) = cache else {
+        return Loaded::Failed("No thumbnail".into());
+    };
     if !external {
         return Loaded::Failed("No thumbnailer for this type".into());
     }
@@ -711,8 +911,12 @@ fn load_external(q: &Queue, key: &Key) -> Result<(egui::ColorImage, Option<[u32;
     {
         return Ok((to_color_image(&rgba), None));
     }
-    let (t, mime) = thumbnailer::registry().for_path(path).ok_or("No thumbnailer for this type")?;
-    let Some(_reserved) = q.mem.acquire(EXTERNAL_DECODE_RESERVE, &q.shutdown) else { return Err("Cancelled".into()) };
+    let (t, mime) = thumbnailer::registry()
+        .for_path(path)
+        .ok_or("No thumbnailer for this type")?;
+    let Some(_reserved) = q.mem.acquire(EXTERNAL_DECODE_RESERVE, &q.shutdown) else {
+        return Err("Cancelled".into());
+    };
     let rgba = cache.generate(t, path, &mime, size, &q.shutdown)?;
     Ok((to_color_image(&fit(rgba, key.bucket)), None))
 }
@@ -783,7 +987,11 @@ fn image_err(e: image::ImageError) -> String {
         // some decoders (BMP) enforce their own size limits as format errors
         e => {
             let s = e.to_string();
-            if s.to_ascii_lowercase().contains("too large") { TOO_LARGE.into() } else { s }
+            if s.to_ascii_lowercase().contains("too large") {
+                TOO_LARGE.into()
+            } else {
+                s
+            }
         }
     }
 }
@@ -812,7 +1020,9 @@ fn fit(rgba: image::RgbaImage, max_side: u32) -> image::RgbaImage {
     if rgba.width().max(rgba.height()) <= max_side {
         return rgba;
     }
-    image::DynamicImage::ImageRgba8(rgba).thumbnail(max_side, max_side).to_rgba8()
+    image::DynamicImage::ImageRgba8(rgba)
+        .thumbnail(max_side, max_side)
+        .to_rgba8()
 }
 
 /// Decode with limits and the shared memory budget, apply EXIF orientation, fit `max_side`.
@@ -829,8 +1039,12 @@ fn decode_reader<R: std::io::BufRead + std::io::Seek>(
     let mut decoder = reader.into_decoder().map_err(image_err)?;
     let (w, h) = decoder.dimensions();
     let cost = decode_cost(w, h, decoder.total_bytes())?;
-    let Some(_reserved) = mem.acquire(cost, cancel) else { return Err("Cancelled".into()) };
-    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let Some(_reserved) = mem.acquire(cost, cancel) else {
+        return Err("Cancelled".into());
+    };
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).map_err(image_err)?;
     img.apply_orientation(orientation);
     let dims = [img.width(), img.height()];
@@ -848,14 +1062,25 @@ fn decode_reader<R: std::io::BufRead + std::io::Seek>(
 /// set on the decoder as well; and the estimated peak is reserved from the shared `mem` budget.
 /// JPEG: the image crate's zune-jpeg wrapper exposes no scaled (DCT) decode, so JPEGs are
 /// decoded at full size (within the limits above) and then resized.
-fn decode_file(path: &Path, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+fn decode_file(
+    path: &Path,
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
     let file = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if meta.len() > MAX_FILE_BYTES {
         return Err("File too large to preview".into());
     }
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-    if matches!(ext.as_str(), "svg" | "svgz") { return decode_svg(file, &ext, max_side, mem, cancel); }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(ext.as_str(), "svg" | "svgz") {
+        return decode_svg(file, &ext, max_side, mem, cancel);
+    }
     if ext == "blend" {
         let rgba = crate::fs::blend::thumbnail(file, cancel)?;
         let dims = [rgba.width(), rgba.height()];
@@ -868,27 +1093,60 @@ fn decode_file(path: &Path, max_side: u32, mem: &MemBudget, cancel: &AtomicBool)
     decode_reader(reader, max_side, mem, cancel)
 }
 
-fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
+fn decode_svg(
+    file: std::fs::File,
+    ext: &str,
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
+    use resvg::{tiny_skia, usvg};
     use std::io::Read;
-    use resvg::{usvg, tiny_skia};
-    let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else { return Err("Cancelled".into()) };
-    let reader: Box<dyn Read> = if ext == "svgz" { Box::new(flate2::read::GzDecoder::new(file)) } else { Box::new(file) };
-    let mut bytes = Vec::new(); reader.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 * 1024 { return Err("SVG exceeds the 16 MiB preview limit".into()); }
+    let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else {
+        return Err("Cancelled".into());
+    };
+    let reader: Box<dyn Read> = if ext == "svgz" {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("SVG exceeds the 16 MiB preview limit".into());
+    }
     let mut options = usvg::Options::default();
     // Previews resolve embedded images only, never arbitrary linked local files.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
-    options.fontdb = FONTS.get_or_init(|| { let mut db = usvg::fontdb::Database::new(); db.load_system_fonts(); Arc::new(db) }).clone();
+    options.fontdb = FONTS
+        .get_or_init(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        })
+        .clone();
     let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| e.to_string())?;
-    if cancel.load(Ordering::Relaxed) { return Err("Cancelled".into()); }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let size = tree.size();
-    let dims = [size.width().ceil().max(1.) as u32, size.height().ceil().max(1.) as u32];
+    let dims = [
+        size.width().ceil().max(1.) as u32,
+        size.height().ceil().max(1.) as u32,
+    ];
     let scale = max_side as f32 / size.width().max(size.height());
     let w = (size.width() * scale).round().clamp(1., max_side as f32) as u32;
     let h = (size.height() * scale).round().clamp(1., max_side as f32) as u32;
     let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
-    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
+    resvg::render(
+        &tree,
+        tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
     let mut rgba = pixmap.take();
     for pixel in rgba.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
@@ -898,17 +1156,31 @@ fn decode_svg(file: std::fs::File, ext: &str, max_side: u32, mem: &MemBudget, ca
             }
         }
     }
-    Ok((image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?, dims))
+    Ok((
+        image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?,
+        dims,
+    ))
 }
 
 /// Decode a cached thumbnail PNG.
-fn decode_png_bytes(bytes: &[u8], max_side: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(image::RgbaImage, [u32; 2]), String> {
-    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+fn decode_png_bytes(
+    bytes: &[u8],
+    max_side: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(image::RgbaImage, [u32; 2]), String> {
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
     decode_reader(reader, max_side, mem, cancel)
 }
 
 #[cfg(test)]
-fn decode(path: &Path, bucket: u32, mem: &MemBudget, cancel: &AtomicBool) -> Result<(egui::ColorImage, [u32; 2]), String> {
+fn decode(
+    path: &Path,
+    bucket: u32,
+    mem: &MemBudget,
+    cancel: &AtomicBool,
+) -> Result<(egui::ColorImage, [u32; 2]), String> {
     decode_file(path, bucket, mem, cancel).map(|(rgba, dims)| (to_color_image(&rgba), dims))
 }
 
@@ -924,8 +1196,11 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for size in [128, 1024] {
             let (image, dims) = decode_file(&path, size, &mem, &cancel).unwrap();
-            assert_eq!(dims, [40,20]); assert_eq!(image.dimensions(), (size,size/2));
-            let pixel = image.get_pixel(size/2,size/4); assert_eq!(pixel[0],255); assert!((127..=129).contains(&pixel[3]));
+            assert_eq!(dims, [40, 20]);
+            assert_eq!(image.dimensions(), (size, size / 2));
+            let pixel = image.get_pixel(size / 2, size / 4);
+            assert_eq!(pixel[0], 255);
+            assert!((127..=129).contains(&pixel[3]));
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -943,7 +1218,11 @@ mod tests {
         for &b in data {
             c ^= b as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
         }
         !c
@@ -1003,7 +1282,11 @@ mod tests {
             std::fs::write(&p, bytes).unwrap();
             let t = Instant::now();
             let r = decode(&p, 256, &mem, &cancel);
-            assert!(t.elapsed() < Duration::from_millis(500), "{name} took {:?}", t.elapsed());
+            assert!(
+                t.elapsed() < Duration::from_millis(500),
+                "{name} took {:?}",
+                t.elapsed()
+            );
             match r {
                 Err(e) => assert_eq!(e, TOO_LARGE, "{name}"),
                 Ok(_) => panic!("{name} decoded"),
@@ -1012,7 +1295,10 @@ mod tests {
         }
         // a bomb in the thumbnail cache is rejected the same way
         let t = Instant::now();
-        assert_eq!(decode_png_bytes(&png_bomb(60_000, 60_000), 128, &mem, &cancel).unwrap_err(), TOO_LARGE);
+        assert_eq!(
+            decode_png_bytes(&png_bomb(60_000, 60_000), 128, &mem, &cancel).unwrap_err(),
+            TOO_LARGE
+        );
         assert!(t.elapsed() < Duration::from_millis(500));
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1021,7 +1307,9 @@ mod tests {
     fn decodes_normal_images_and_skips_fifos() {
         let d = tmp_dir("ok");
         let p = d.join("small.png");
-        image::RgbaImage::from_pixel(300, 100, image::Rgba([10, 20, 30, 255])).save(&p).unwrap();
+        image::RgbaImage::from_pixel(300, 100, image::Rgba([10, 20, 30, 255]))
+            .save(&p)
+            .unwrap();
         let mem = MemBudget::new(INFLIGHT_BUDGET);
         let cancel = AtomicBool::new(false);
         let (img, dims) = decode(&p, 128, &mem, &cancel).unwrap();
@@ -1036,8 +1324,15 @@ mod tests {
         let t = Instant::now();
         assert!(decode(&fifo, 128, &mem, &cancel).is_err());
         assert!(t.elapsed() < Duration::from_millis(500));
-        let q = Queue::new(Some(ThumbCache::new(d.join("thumbnails"), d.join("scratch"))));
-        let key = Key { path: fifo, mtime: None, bucket: 128 };
+        let q = Queue::new(Some(ThumbCache::new(
+            d.join("thumbnails"),
+            d.join("scratch"),
+        )));
+        let key = Key {
+            path: fifo,
+            mtime: None,
+            bucket: 128,
+        };
         assert!(matches!(load(&q, &key), Loaded::Failed(_)));
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1048,9 +1343,17 @@ mod tests {
         let cache = ThumbCache::new(d.join("thumbnails"), d.join("scratch"));
         let q = Queue::new(Some(cache.clone()));
         let p = d.join("photo 1.png");
-        image::RgbaImage::from_pixel(800, 400, image::Rgba([9, 99, 199, 255])).save(&p).unwrap();
-        let key = Key { path: p.clone(), mtime: None, bucket: 64 };
-        let Loaded::Image(img, dims) = load(&q, &key) else { panic!("not decoded") };
+        image::RgbaImage::from_pixel(800, 400, image::Rgba([9, 99, 199, 255]))
+            .save(&p)
+            .unwrap();
+        let key = Key {
+            path: p.clone(),
+            mtime: None,
+            bucket: 64,
+        };
+        let Loaded::Image(img, dims) = load(&q, &key) else {
+            panic!("not decoded")
+        };
         assert_eq!((img.size, dims), ([64, 32], Some([800, 400])));
         // stored at the spec bucket (normal = 128), with the original dimensions
         let uri = thumbnailer::file_uri(&p);
@@ -1061,37 +1364,116 @@ mod tests {
         assert_eq!(thumbnailer::thumb_image_dims(&bytes), Some([800, 400]));
         // a second request is served from the cache: replace the cached pixels to prove it
         let marker = image::RgbaImage::from_pixel(128, 64, image::Rgba([255, 0, 0, 255]));
-        cache.store(&uri, stamp, None, ThumbSize::Normal, &marker, Some([800, 400])).unwrap();
-        let Loaded::Image(img, dims) = load(&q, &Key { bucket: 128, ..key.clone() }) else { panic!() };
-        assert_eq!((img.size, dims, img.pixels[0]), ([128, 64], Some([800, 400]), egui::Color32::RED));
+        cache
+            .store(
+                &uri,
+                stamp,
+                None,
+                ThumbSize::Normal,
+                &marker,
+                Some([800, 400]),
+            )
+            .unwrap();
+        let Loaded::Image(img, dims) = load(
+            &q,
+            &Key {
+                bucket: 128,
+                ..key.clone()
+            },
+        ) else {
+            panic!()
+        };
+        assert_eq!(
+            (img.size, dims, img.pixels[0]),
+            ([128, 64], Some([800, 400]), egui::Color32::RED)
+        );
         // small images are not cached (the image is its own thumbnail)
         let small = d.join("small.png");
         image::RgbaImage::new(50, 50).save(&small).unwrap();
-        assert!(matches!(load(&q, &Key { path: small.clone(), mtime: None, bucket: 128 }), Loaded::Image(..)));
-        assert!(!cache.thumb_path(&thumbnailer::file_uri(&small), ThumbSize::Normal).exists());
+        assert!(matches!(
+            load(
+                &q,
+                &Key {
+                    path: small.clone(),
+                    mtime: None,
+                    bucket: 128
+                }
+            ),
+            Loaded::Image(..)
+        ));
+        assert!(
+            !cache
+                .thumb_path(&thumbnailer::file_uri(&small), ThumbSize::Normal)
+                .exists()
+        );
         // files inside the cache are decoded but never cached
         let inside = cache.thumb_path(&uri, ThumbSize::Normal);
-        assert!(matches!(load(&q, &Key { path: inside.clone(), mtime: None, bucket: 64 }), Loaded::Image(..)));
-        assert!(!cache.thumb_path(&thumbnailer::file_uri(&inside), ThumbSize::Normal).exists());
+        assert!(matches!(
+            load(
+                &q,
+                &Key {
+                    path: inside.clone(),
+                    mtime: None,
+                    bucket: 64
+                }
+            ),
+            Loaded::Image(..)
+        ));
+        assert!(
+            !cache
+                .thumb_path(&thumbnailer::file_uri(&inside), ThumbSize::Normal)
+                .exists()
+        );
         // no thumbnailer for plain text
         let txt = d.join("notes.txt");
         std::fs::write(&txt, "hi").unwrap();
-        assert!(matches!(load(&q, &Key { path: txt, mtime: None, bucket: 128 }), Loaded::Failed(_)));
+        assert!(matches!(
+            load(
+                &q,
+                &Key {
+                    path: txt,
+                    mtime: None,
+                    bucket: 128
+                }
+            ),
+            Loaded::Failed(_)
+        ));
         let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn folder_listing_picks_images_first() {
         let d = tmp_dir("folder");
-        for n in ["b.png", "a.jpg", "z.txt", ".hidden.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png", "i.png"] {
+        for n in [
+            "b.png",
+            "a.jpg",
+            "z.txt",
+            ".hidden.png",
+            "c.gif",
+            "d.webp",
+            "e.png",
+            "f.png",
+            "g.png",
+            "h.png",
+            "i.png",
+        ] {
             std::fs::write(d.join(n), b"x").unwrap();
         }
         std::fs::write(d.join("empty.png"), b"").unwrap();
         std::fs::create_dir(d.join("sub.png")).unwrap();
         let l = list_folder(&d).unwrap();
         assert_eq!(l.count, 12); // everything but .hidden.png
-        let names: Vec<String> = l.items.iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(names, ["a.jpg", "b.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png"]);
+        let names: Vec<String> = l
+            .items
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "a.jpg", "b.png", "c.gif", "d.webp", "e.png", "f.png", "g.png", "h.png"
+            ]
+        );
         assert!(list_folder(&d.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1102,17 +1484,26 @@ mod tests {
     #[ignore]
     fn end_to_end_thumbnails_and_folder_preview() {
         let d = tmp_dir("e2e");
-        let media = std::env::var("COCKPIT_THUMB_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-            for i in 0..3 {
-                image::RgbaImage::from_pixel(640, 480, image::Rgba([60 * i, 120, 200, 255])).save(d.join(format!("img{i}.png"))).unwrap();
-            }
-            d.clone()
-        });
+        let media = std::env::var("COCKPIT_THUMB_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                for i in 0..3 {
+                    image::RgbaImage::from_pixel(640, 480, image::Rgba([60 * i, 120, 200, 255]))
+                        .save(d.join(format!("img{i}.png")))
+                        .unwrap();
+                }
+                d.clone()
+            });
         let ctx = egui::Context::default();
         let cache = ThumbCache::new(d.join("thumbnails"), d.join("scratch"));
         let mut assets = AssetCache::with_cache(ctx.clone(), 256, Some(cache));
         let mtime = std::fs::metadata(&media).unwrap().modified().ok();
-        let files: Vec<PathBuf> = std::fs::read_dir(&media).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        let files: Vec<PathBuf> = std::fs::read_dir(&media)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect();
         let t0 = Instant::now();
         let preview = loop {
             assets.poll();
@@ -1122,15 +1513,25 @@ mod tests {
             }
             let p = assets.folder_preview(&media, mtime);
             if let FolderPreview::Ready { .. } = p
-                && !assets.slots.values().any(|s| matches!(s, Slot::Loading { .. }))
+                && !assets
+                    .slots
+                    .values()
+                    .any(|s| matches!(s, Slot::Loading { .. }))
             {
                 break p;
             }
             assert!(t0.elapsed() < Duration::from_secs(60), "timed out");
             std::thread::sleep(Duration::from_millis(20));
         };
-        let FolderPreview::Ready { thumbs, count } = preview else { unreachable!() };
-        println!("folder {}: {count} items, {} preview thumbs in {:?}", media.display(), thumbs.len(), t0.elapsed());
+        let FolderPreview::Ready { thumbs, count } = preview else {
+            unreachable!()
+        };
+        println!(
+            "folder {}: {count} items, {} preview thumbs in {:?}",
+            media.display(),
+            thumbs.len(),
+            t0.elapsed()
+        );
         for f in &files {
             let m = std::fs::metadata(f).unwrap().modified().ok();
             let r = match assets.thumbnail(f, m, 256) {

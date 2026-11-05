@@ -157,7 +157,11 @@ fn fmt_date(t: Option<SystemTime>, fmt: &str) -> String {
 }
 
 fn pad_num(v: i64, pad: usize) -> String {
-    if v < 0 { format!("-{:0pad$}", -v, pad = pad) } else { format!("{:0pad$}", v, pad = pad) }
+    if v < 0 {
+        format!("-{:0pad$}", -v, pad = pad)
+    } else {
+        format!("{:0pad$}", v, pad = pad)
+    }
 }
 
 /// Expand `{n}`, `{date}`, `{name}`, `{id}` in `text`.
@@ -169,7 +173,10 @@ pub fn expand_tokens(text: &str, ctx: &TokenCtx) -> String {
     text.replace("{n}", &pad_num(ctx.index as i64 + 1, width))
         .replace("{date}", &fmt_date(ctx.modified, "%Y-%m-%d"))
         .replace("{name}", &ctx.stem)
-        .replace("{id}", &format!("{:08x}", ctx.id as u32 ^ (ctx.id >> 32) as u32))
+        .replace(
+            "{id}",
+            &format!("{:08x}", ctx.id as u32 ^ (ctx.id >> 32) as u32),
+        )
 }
 
 fn insert_at(s: &str, text: &str, at: InsertAt) -> String {
@@ -192,7 +199,9 @@ fn find_ci(hay: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
         let mut end = start;
         for nc in needle.chars() {
             match h.next() {
-                Some((j, hc)) if hc == nc || hc.to_lowercase().eq(nc.to_lowercase()) => end = start + j + hc.len_utf8(),
+                Some((j, hc)) if hc == nc || hc.to_lowercase().eq(nc.to_lowercase()) => {
+                    end = start + j + hc.len_utf8()
+                }
                 _ => {
                     ok = false;
                     break;
@@ -264,13 +273,19 @@ fn sentence_case(s: &str) -> String {
 /// Apply one step to `s`.
 pub fn apply_step(s: &str, step: &Step, ctx: &TokenCtx) -> String {
     match step {
-        Step::Replace { find, replace, case_sensitive } => {
-            replace_all(s, find, &expand_tokens(replace, ctx), *case_sensitive)
-        }
+        Step::Replace {
+            find,
+            replace,
+            case_sensitive,
+        } => replace_all(s, find, &expand_tokens(replace, ctx), *case_sensitive),
         Step::Remove { first, last } => {
             let n = s.chars().count();
             let keep_end = n.saturating_sub(*last);
-            s.chars().enumerate().filter(|(i, _)| *i >= *first && *i < keep_end).map(|(_, c)| c).collect()
+            s.chars()
+                .enumerate()
+                .filter(|(i, _)| *i >= *first && *i < keep_end)
+                .map(|(_, c)| c)
+                .collect()
         }
         Step::Insert { text, at } => insert_at(s, &expand_tokens(text, ctx), *at),
         Step::Case(CaseMode::Lower) => s.to_lowercase(),
@@ -279,14 +294,29 @@ pub fn apply_step(s: &str, step: &Step, ctx: &TokenCtx) -> String {
         Step::Case(CaseMode::Sentence) => sentence_case(s),
         Step::Trim { collapse } => {
             let t = s.trim();
-            if *collapse { t.split_whitespace().collect::<Vec<_>>().join(" ") } else { t.to_string() }
+            if *collapse {
+                t.split_whitespace().collect::<Vec<_>>().join(" ")
+            } else {
+                t.to_string()
+            }
         }
-        Step::Number { start, step, pad, at, template } => {
+        Step::Number {
+            start,
+            step,
+            pad,
+            at,
+            template,
+        } => {
             let v = start.saturating_add(step.saturating_mul(ctx.index as i64));
             let t = template.replace("{n}", &pad_num(v, *pad));
             insert_at(s, &expand_tokens(&t, ctx), *at)
         }
-        Step::Date { source, format, at, template } => {
+        Step::Date {
+            source,
+            format,
+            at,
+            template,
+        } => {
             let t = match source {
                 DateSource::Modified => ctx.modified,
                 DateSource::Created => ctx.created.or(ctx.modified),
@@ -301,8 +331,18 @@ pub fn apply_step(s: &str, step: &Step, ctx: &TokenCtx) -> String {
 
 /// Run the whole pipeline on an original name. With `protect_ext`, steps only see the stem
 /// of files (folders are never split).
-pub fn apply_pipeline(original: &str, is_dir: bool, steps: &[Step], protect_ext: bool, ctx: &TokenCtx) -> String {
-    let (stem, ext) = if protect_ext && !is_dir { split_ext(original) } else { (original, "") };
+pub fn apply_pipeline(
+    original: &str,
+    is_dir: bool,
+    steps: &[Step],
+    protect_ext: bool,
+    ctx: &TokenCtx,
+) -> String {
+    let (stem, ext) = if protect_ext && !is_dir {
+        split_ext(original)
+    } else {
+        (original, "")
+    };
     let mut s = stem.to_string();
     for st in steps {
         s = apply_step(&s, st, ctx);
@@ -356,7 +396,10 @@ impl BatchRenameState {
             .map(|p| {
                 let m = std::fs::metadata(p).ok();
                 ItemMeta {
-                    original: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    original: p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                     is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
                     modified: m.as_ref().and_then(|m| m.modified().ok()),
                     created: m.as_ref().and_then(|m| m.created().ok()),
@@ -364,8 +407,11 @@ impl BatchRenameState {
                 }
             })
             .collect();
-        let items: Vec<(PathBuf, String)> =
-            paths.into_iter().zip(meta.iter()).map(|(p, m)| (p, m.original.clone())).collect();
+        let items: Vec<(PathBuf, String)> = paths
+            .into_iter()
+            .zip(meta.iter())
+            .map(|(p, m)| (p, m.original.clone()))
+            .collect();
         let n = items.len();
         let mut s = BatchRenameState {
             items,
@@ -393,7 +439,11 @@ impl BatchRenameState {
             modified: m.modified,
             created: m.created,
             now: self.now,
-            stem: if m.is_dir { m.original.clone() } else { split_ext(&m.original).0.to_string() },
+            stem: if m.is_dir {
+                m.original.clone()
+            } else {
+                split_ext(&m.original).0.to_string()
+            },
             id: m.id,
         }
     }
@@ -405,7 +455,13 @@ impl BatchRenameState {
                 Some(m) => m.clone(),
                 None => {
                     let ctx = self.ctx_for(i);
-                    apply_pipeline(&self.meta[i].original, self.meta[i].is_dir, &self.steps, self.protect_ext, &ctx)
+                    apply_pipeline(
+                        &self.meta[i].original,
+                        self.meta[i].is_dir,
+                        &self.steps,
+                        self.protect_ext,
+                        &ctx,
+                    )
                 }
             };
             self.items[i].1 = name;
@@ -419,7 +475,11 @@ impl BatchRenameState {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { steps: self.steps.clone(), manual: self.manual.clone(), protect_ext: self.protect_ext }
+        Snapshot {
+            steps: self.steps.clone(),
+            manual: self.manual.clone(),
+            protect_ext: self.protect_ext,
+        }
     }
 
     fn restore(&mut self, s: Snapshot) {
@@ -486,33 +546,57 @@ impl BatchRenameState {
 // UI
 // =====================================================================================
 
-fn at_combo(ui: &mut egui::Ui, salt: &str, at: &mut InsertAt, edit: &mut Option<String>, key: String) {
+fn at_combo(
+    ui: &mut egui::Ui,
+    salt: &str,
+    at: &mut InsertAt,
+    edit: &mut Option<String>,
+    key: String,
+) {
     let label = |a: &InsertAt| match a {
         InsertAt::Start => "at start",
         InsertAt::End => "at end",
         InsertAt::Position(_) => "at position",
     };
     let mut v = *at;
-    egui::ComboBox::from_id_salt(salt).selected_text(label(at)).width(96.0).show_ui(ui, |ui| {
-        for o in [InsertAt::Start, InsertAt::End, InsertAt::Position(0)] {
-            let sel = std::mem::discriminant(&v) == std::mem::discriminant(&o);
-            if ui.selectable_label(sel, label(&o)).clicked() && !sel {
-                v = o;
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(label(at))
+        .width(96.0)
+        .show_ui(ui, |ui| {
+            for o in [InsertAt::Start, InsertAt::End, InsertAt::Position(0)] {
+                let sel = std::mem::discriminant(&v) == std::mem::discriminant(&o);
+                if ui.selectable_label(sel, label(&o)).clicked() && !sel {
+                    v = o;
+                }
             }
-        }
-    });
+        });
     if let InsertAt::Position(p) = &mut v
-        && ui.add(egui::DragValue::new(p).range(0..=255)).changed() {
-            *edit = Some(key.clone());
-        }
+        && ui.add(egui::DragValue::new(p).range(0..=255)).changed()
+    {
+        *edit = Some(key.clone());
+    }
     if v != *at {
         *at = v;
         *edit = Some(format!("{key}.combo"));
     }
 }
 
-fn text_field(ui: &mut egui::Ui, s: &mut String, width: f32, hint: &str, edit: &mut Option<String>, key: String) {
-    if ui.add(egui::TextEdit::singleline(s).desired_width(width).hint_text(hint)).changed() {
+fn text_field(
+    ui: &mut egui::Ui,
+    s: &mut String,
+    width: f32,
+    hint: &str,
+    edit: &mut Option<String>,
+    key: String,
+) {
+    if ui
+        .add(
+            egui::TextEdit::singleline(s)
+                .desired_width(width)
+                .hint_text(hint),
+        )
+        .changed()
+    {
         *edit = Some(key);
     }
 }
@@ -522,11 +606,19 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
     let k = |f: &str| format!("step{i}.{f}");
     ui.label(RichText::new(step.title()).strong().color(theme.text));
     match step {
-        Step::Replace { find, replace, case_sensitive } => {
+        Step::Replace {
+            find,
+            replace,
+            case_sensitive,
+        } => {
             text_field(ui, find, 140.0, "find", edit, k("find"));
             ui.label("→");
             text_field(ui, replace, 140.0, "replace with", edit, k("replace"));
-            if ui.toggle_value(case_sensitive, "Aa").on_hover_text("Case sensitive").changed() {
+            if ui
+                .toggle_value(case_sensitive, "Aa")
+                .on_hover_text("Case sensitive")
+                .changed()
+            {
                 *edit = Some(k("case"));
             }
         }
@@ -542,7 +634,14 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
             ui.label("characters");
         }
         Step::Insert { text, at } => {
-            text_field(ui, text, 160.0, "text, {n}, {date}, {name}, {id}", edit, k("text"));
+            text_field(
+                ui,
+                text,
+                160.0,
+                "text, {n}, {date}, {name}, {id}",
+                edit,
+                k("text"),
+            );
             at_combo(ui, &k("at"), at, edit, k("pos"));
         }
         Step::Case(mode) => {
@@ -566,7 +665,13 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
                 *edit = Some(k("collapse"));
             }
         }
-        Step::Number { start, step, pad, at, template } => {
+        Step::Number {
+            start,
+            step,
+            pad,
+            at,
+            template,
+        } => {
             text_field(ui, template, 70.0, "{n}", edit, k("tpl"));
             ui.label("start");
             if ui.add(egui::DragValue::new(start)).changed() {
@@ -582,7 +687,12 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
             }
             at_combo(ui, &k("at"), at, edit, k("pos"));
         }
-        Step::Date { source, format, at, template } => {
+        Step::Date {
+            source,
+            format,
+            at,
+            template,
+        } => {
             text_field(ui, template, 80.0, "{date}", edit, k("tpl"));
             let mut v = *source;
             egui::ComboBox::from_id_salt(k("src"))
@@ -617,7 +727,9 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
         state.undo();
         state.recompute();
     }
-    if palette::take_chord(ctx, true, true, false, Key::Z) || palette::take_chord(ctx, true, false, false, Key::Y) {
+    if palette::take_chord(ctx, true, true, false, Key::Z)
+        || palette::take_chord(ctx, true, false, false, Key::Y)
+    {
         state.redo();
         state.recompute();
     }
@@ -628,22 +740,39 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
     let mut cancel = false;
     let id = Id::new("cockpit_batch_rename");
     let screen = ctx.content_rect();
-    let size = vec2((screen.width() - 48.0).min(1000.0), (screen.height() - 80.0).clamp(260.0, 680.0));
+    let size = vec2(
+        (screen.width() - 48.0).min(1000.0),
+        (screen.height() - 80.0).clamp(260.0, 680.0),
+    );
     let (_, _outside) = palette::dialog_shell(ctx, id, &theme, size.x, |ui| {
         ui.set_height(size.y);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(ph::PENCIL_SIMPLE).size(18.0).color(theme.accent));
-            ui.label(RichText::new(format!("Batch Rename — {} items", state.items.len())).heading().color(theme.text));
+            ui.label(
+                RichText::new(ph::PENCIL_SIMPLE)
+                    .size(18.0)
+                    .color(theme.accent),
+            );
+            ui.label(
+                RichText::new(format!("Batch Rename — {} items", state.items.len()))
+                    .heading()
+                    .color(theme.text),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(!state.redo.is_empty(), egui::Button::new(ph::ARROW_CLOCKWISE))
+                    .add_enabled(
+                        !state.redo.is_empty(),
+                        egui::Button::new(ph::ARROW_CLOCKWISE),
+                    )
                     .on_hover_text("Redo (Ctrl+Shift+Z)")
                     .clicked()
                 {
                     state.redo();
                 }
                 if ui
-                    .add_enabled(!state.undo.is_empty(), egui::Button::new(ph::ARROW_COUNTER_CLOCKWISE))
+                    .add_enabled(
+                        !state.undo.is_empty(),
+                        egui::Button::new(ph::ARROW_COUNTER_CLOCKWISE),
+                    )
                     .on_hover_text("Undo (Ctrl+Z)")
                     .clicked()
                 {
@@ -665,17 +794,40 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                 ui,
                 ph::MAGNIFYING_GLASS,
                 "Find & Replace",
-                Step::Replace { find: String::new(), replace: String::new(), case_sensitive: false },
+                Step::Replace {
+                    find: String::new(),
+                    replace: String::new(),
+                    case_sensitive: false,
+                },
             );
             add(ui, ph::ERASER, "Remove", Step::Remove { first: 0, last: 0 });
-            add(ui, ph::TEXT_T, "Insert", Step::Insert { text: String::new(), at: InsertAt::Start });
+            add(
+                ui,
+                ph::TEXT_T,
+                "Insert",
+                Step::Insert {
+                    text: String::new(),
+                    at: InsertAt::Start,
+                },
+            );
             add(ui, ph::TEXT_AA, "Case", Step::Case(CaseMode::Lower));
-            add(ui, ph::ARROWS_LEFT_RIGHT, "Trim", Step::Trim { collapse: false });
+            add(
+                ui,
+                ph::ARROWS_LEFT_RIGHT,
+                "Trim",
+                Step::Trim { collapse: false },
+            );
             add(
                 ui,
                 ph::HASH,
                 "Number",
-                Step::Number { start: 1, step: 1, pad: 2, at: InsertAt::Start, template: "{n} - ".into() },
+                Step::Number {
+                    start: 1,
+                    step: 1,
+                    pad: 2,
+                    at: InsertAt::Start,
+                    template: "{n} - ".into(),
+                },
             );
             add(
                 ui,
@@ -711,18 +863,33 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("{}.", i + 1)).color(theme.text_dim));
                             step_ui(ui, i, step, &theme, &mut edit);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button(ph::X).on_hover_text("Remove step").clicked() {
-                                    remove = Some(i);
-                                }
-                                if ui.add_enabled(i + 1 < n_steps, egui::Button::new(ph::CARET_DOWN).small()).clicked()
-                                {
-                                    swap = Some((i, i + 1));
-                                }
-                                if ui.add_enabled(i > 0, egui::Button::new(ph::CARET_UP).small()).clicked() {
-                                    swap = Some((i - 1, i));
-                                }
-                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(ph::X)
+                                        .on_hover_text("Remove step")
+                                        .clicked()
+                                    {
+                                        remove = Some(i);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            i + 1 < n_steps,
+                                            egui::Button::new(ph::CARET_DOWN).small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        swap = Some((i, i + 1));
+                                    }
+                                    if ui
+                                        .add_enabled(i > 0, egui::Button::new(ph::CARET_UP).small())
+                                        .clicked()
+                                    {
+                                        swap = Some((i - 1, i));
+                                    }
+                                },
+                            );
                         });
                     });
             });
@@ -754,22 +921,37 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             ui.add_space(col_status);
             ui.add_sized(
                 [col_name, 16.0],
-                egui::Label::new(RichText::new("Original").small().strong().color(theme.text_dim)),
+                egui::Label::new(
+                    RichText::new("Original")
+                        .small()
+                        .strong()
+                        .color(theme.text_dim),
+                ),
             );
             ui.add_space(20.0);
             ui.add_sized(
                 [col_name, 16.0],
-                egui::Label::new(RichText::new("New name").small().strong().color(theme.text_dim)),
+                egui::Label::new(
+                    RichText::new("New name")
+                        .small()
+                        .strong()
+                        .color(theme.text_dim),
+                ),
             );
-            ui.label(RichText::new("Status").small().strong().color(theme.text_dim));
+            ui.label(
+                RichText::new("Status")
+                    .small()
+                    .strong()
+                    .color(theme.text_dim),
+            );
         });
         ui.separator();
         let n = state.items.len();
-        egui::ScrollArea::vertical().id_salt("br_rows").max_height(avail).auto_shrink([false, false]).show_rows(
-            ui,
-            row_h,
-            n,
-            |ui, range| {
+        egui::ScrollArea::vertical()
+            .id_salt("br_rows")
+            .max_height(avail)
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, n, |ui, range| {
                 for i in range {
                     let original = state.meta[i].original.clone();
                     let mut name = state.items[i].1.clone();
@@ -780,21 +962,39 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                             ui.set_height(row_h);
                             let (glyph, color, tip) = match (&err, unchanged) {
                                 (Some(e), _) => (ph::WARNING_CIRCLE, theme.error, e.clone()),
-                                (None, true) => (ph::MINUS, theme.text_dim, "Unchanged".to_string()),
-                                (None, false) => (ph::CHECK_CIRCLE, theme.success, "OK".to_string()),
+                                (None, true) => {
+                                    (ph::MINUS, theme.text_dim, "Unchanged".to_string())
+                                }
+                                (None, false) => {
+                                    (ph::CHECK_CIRCLE, theme.success, "OK".to_string())
+                                }
                             };
-                            ui.add_sized([col_status, row_h], egui::Label::new(RichText::new(glyph).color(color)))
-                                .on_hover_text(tip);
-                            let oc = if unchanged { theme.text_dim } else { theme.text };
+                            ui.add_sized(
+                                [col_status, row_h],
+                                egui::Label::new(RichText::new(glyph).color(color)),
+                            )
+                            .on_hover_text(tip);
+                            let oc = if unchanged {
+                                theme.text_dim
+                            } else {
+                                theme.text
+                            };
                             ui.add_sized(
                                 [col_name, row_h],
                                 egui::Label::new(RichText::new(&original).color(oc)).truncate(),
                             )
                             .on_hover_text(state.items[i].0.display().to_string());
                             ui.label(RichText::new(ph::ARROW_RIGHT).color(theme.text_dim));
-                            let tc = if unchanged { theme.text_dim } else { theme.text };
-                            let r =
-                                ui.add(egui::TextEdit::singleline(&mut name).desired_width(col_name).text_color(tc));
+                            let tc = if unchanged {
+                                theme.text_dim
+                            } else {
+                                theme.text
+                            };
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut name)
+                                    .desired_width(col_name)
+                                    .text_color(tc),
+                            );
                             if r.changed() {
                                 state.manual[i] = Some(name.clone());
                                 edit = Some(format!("row{i}"));
@@ -809,15 +1009,17 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                                 edit = Some(format!("rowreset{i}"));
                             }
                             if let Some(e) = &err {
-                                ui.add(egui::Label::new(RichText::new(e).small().color(theme.error)).truncate());
+                                ui.add(
+                                    egui::Label::new(RichText::new(e).small().color(theme.error))
+                                        .truncate(),
+                                );
                             } else if state.manual[i].is_some() {
                                 ui.label(RichText::new("edited").small().color(theme.text_dim));
                             }
                         });
                     });
                 }
-            },
-        );
+            });
         // ---- footer
         ui.separator();
         let changed = state.changed().len();
@@ -828,21 +1030,32 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             if errors > 0 {
                 ui.colored_label(
                     theme.error,
-                    format!("{} {errors} problem{}", ph::WARNING_CIRCLE, if errors == 1 { "" } else { "s" }),
+                    format!(
+                        "{} {errors} problem{}",
+                        ph::WARNING_CIRCLE,
+                        if errors == 1 { "" } else { "s" }
+                    ),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let ok = errors == 0 && changed > 0;
                 let b = egui::Button::new(
-                    RichText::new(format!("Rename {changed} item{}", if changed == 1 { "" } else { "s" }))
-                        .color(egui::Color32::WHITE),
+                    RichText::new(format!(
+                        "Rename {changed} item{}",
+                        if changed == 1 { "" } else { "s" }
+                    ))
+                    .color(egui::Color32::WHITE),
                 )
                 .fill(theme.accent)
                 .min_size(vec2(110.0, 26.0));
                 if ui.add_enabled(ok, b).on_hover_text("Ctrl+Enter").clicked() {
                     commit = true;
                 }
-                if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0)))
+                    .on_hover_text("Escape")
+                    .clicked()
+                {
                     cancel = true;
                 }
             });
@@ -892,12 +1105,30 @@ mod tests {
 
     #[test]
     fn replace_case_sensitivity() {
-        let s = [Step::Replace { find: "wall".into(), replace: "Pic".into(), case_sensitive: false }];
-        assert_eq!(run("01 - Wallpaper.jpg", &s, true, 0, 1), "01 - Picpaper.jpg");
-        let s = [Step::Replace { find: "wall".into(), replace: "Pic".into(), case_sensitive: true }];
-        assert_eq!(run("01 - Wallpaper.jpg", &s, true, 0, 1), "01 - Wallpaper.jpg");
+        let s = [Step::Replace {
+            find: "wall".into(),
+            replace: "Pic".into(),
+            case_sensitive: false,
+        }];
+        assert_eq!(
+            run("01 - Wallpaper.jpg", &s, true, 0, 1),
+            "01 - Picpaper.jpg"
+        );
+        let s = [Step::Replace {
+            find: "wall".into(),
+            replace: "Pic".into(),
+            case_sensitive: true,
+        }];
+        assert_eq!(
+            run("01 - Wallpaper.jpg", &s, true, 0, 1),
+            "01 - Wallpaper.jpg"
+        );
         // extension protected: ".jpg" is not touched
-        let s = [Step::Replace { find: "jpg".into(), replace: "png".into(), case_sensitive: true }];
+        let s = [Step::Replace {
+            find: "jpg".into(),
+            replace: "png".into(),
+            case_sensitive: true,
+        }];
         assert_eq!(run("a.jpg", &s, true, 0, 1), "a.jpg");
         assert_eq!(run("a.jpg", &s, false, 0, 1), "a.png");
     }
@@ -908,48 +1139,132 @@ mod tests {
         assert_eq!(run("01 - Wallpaper.jpg", &s, true, 0, 1), "Wallpaper.jpg");
         let s = [Step::Remove { first: 0, last: 3 }];
         assert_eq!(run("photo_001.png", &s, true, 0, 1), "photo_.png");
-        let s = [Step::Remove { first: 10, last: 10 }];
+        let s = [Step::Remove {
+            first: 10,
+            last: 10,
+        }];
         assert_eq!(run("short.txt", &s, true, 0, 1), ".txt");
-        let s = [Step::Insert { text: "X".into(), at: InsertAt::Position(2) }];
+        let s = [Step::Insert {
+            text: "X".into(),
+            at: InsertAt::Position(2),
+        }];
         assert_eq!(run("abcd.txt", &s, true, 0, 1), "abXcd.txt");
-        let s = [Step::Insert { text: "-end".into(), at: InsertAt::End }];
+        let s = [Step::Insert {
+            text: "-end".into(),
+            at: InsertAt::End,
+        }];
         assert_eq!(run("abcd.txt", &s, true, 0, 1), "abcd-end.txt");
-        let s = [Step::Insert { text: "é".into(), at: InsertAt::Position(99) }];
+        let s = [Step::Insert {
+            text: "é".into(),
+            at: InsertAt::Position(99),
+        }];
         assert_eq!(run("ü.txt", &s, true, 0, 1), "üé.txt");
     }
 
     #[test]
     fn case_and_trim() {
-        assert_eq!(run("hello wORLD.TXT", &[Step::Case(CaseMode::Title)], true, 0, 1), "Hello World.TXT");
-        assert_eq!(run("hello wORLD.TXT", &[Step::Case(CaseMode::Upper)], false, 0, 1), "HELLO WORLD.TXT");
-        assert_eq!(run("HeLLo.txt", &[Step::Case(CaseMode::Lower)], true, 0, 1), "hello.txt");
-        assert_eq!(run("hELLO world.txt", &[Step::Case(CaseMode::Sentence)], true, 0, 1), "Hello world.txt");
-        assert_eq!(run("  a   b  .txt", &[Step::Trim { collapse: false }], true, 0, 1), "a   b.txt");
-        assert_eq!(run("  a   b  .txt", &[Step::Trim { collapse: true }], true, 0, 1), "a b.txt");
+        assert_eq!(
+            run(
+                "hello wORLD.TXT",
+                &[Step::Case(CaseMode::Title)],
+                true,
+                0,
+                1
+            ),
+            "Hello World.TXT"
+        );
+        assert_eq!(
+            run(
+                "hello wORLD.TXT",
+                &[Step::Case(CaseMode::Upper)],
+                false,
+                0,
+                1
+            ),
+            "HELLO WORLD.TXT"
+        );
+        assert_eq!(
+            run("HeLLo.txt", &[Step::Case(CaseMode::Lower)], true, 0, 1),
+            "hello.txt"
+        );
+        assert_eq!(
+            run(
+                "hELLO world.txt",
+                &[Step::Case(CaseMode::Sentence)],
+                true,
+                0,
+                1
+            ),
+            "Hello world.txt"
+        );
+        assert_eq!(
+            run(
+                "  a   b  .txt",
+                &[Step::Trim { collapse: false }],
+                true,
+                0,
+                1
+            ),
+            "a   b.txt"
+        );
+        assert_eq!(
+            run(
+                "  a   b  .txt",
+                &[Step::Trim { collapse: true }],
+                true,
+                0,
+                1
+            ),
+            "a b.txt"
+        );
     }
 
     #[test]
     fn numbering() {
-        let s = [Step::Number { start: 1, step: 2, pad: 3, at: InsertAt::Start, template: "{n}_".into() }];
+        let s = [Step::Number {
+            start: 1,
+            step: 2,
+            pad: 3,
+            at: InsertAt::Start,
+            template: "{n}_".into(),
+        }];
         assert_eq!(run("a.jpg", &s, true, 0, 3), "001_a.jpg");
         assert_eq!(run("b.jpg", &s, true, 2, 3), "005_b.jpg");
-        let s = [Step::Insert { text: " ({n})".into(), at: InsertAt::End }];
+        let s = [Step::Insert {
+            text: " ({n})".into(),
+            at: InsertAt::End,
+        }];
         assert_eq!(run("x.txt", &s, true, 8, 12), "x (09).txt");
     }
 
     #[test]
     fn dates_and_tokens() {
         let t = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86400 * 365);
-        let ctx = TokenCtx { modified: Some(t), now: t, stem: "pic".into(), id: 0xdead_beef, ..TokenCtx::simple(0, 1) };
+        let ctx = TokenCtx {
+            modified: Some(t),
+            now: t,
+            stem: "pic".into(),
+            id: 0xdead_beef,
+            ..TokenCtx::simple(0, 1)
+        };
         let s = [Step::Date {
             source: DateSource::Today,
             format: "%Y".into(),
             at: InsertAt::Start,
             template: "{date}-".into(),
         }];
-        assert_eq!(apply_pipeline("pic.png", false, &s, true, &ctx), "1971-pic.png");
-        let s = [Step::Insert { text: "{name}_{id}".into(), at: InsertAt::End }];
-        assert_eq!(apply_pipeline("pic.png", false, &s, true, &ctx), "picpic_deadbeef.png");
+        assert_eq!(
+            apply_pipeline("pic.png", false, &s, true, &ctx),
+            "1971-pic.png"
+        );
+        let s = [Step::Insert {
+            text: "{name}_{id}".into(),
+            at: InsertAt::End,
+        }];
+        assert_eq!(
+            apply_pipeline("pic.png", false, &s, true, &ctx),
+            "picpic_deadbeef.png"
+        );
         // invalid date formats do not panic
         let s = [Step::Date {
             source: DateSource::Modified,
@@ -965,17 +1280,38 @@ mod tests {
         let steps = [
             Step::Remove { first: 5, last: 0 },
             Step::Case(CaseMode::Upper),
-            Step::Number { start: 1, step: 1, pad: 2, at: InsertAt::Start, template: "{n} ".into() },
+            Step::Number {
+                start: 1,
+                step: 1,
+                pad: 2,
+                at: InsertAt::Start,
+                template: "{n} ".into(),
+            },
         ];
-        assert_eq!(run("01 - wallpaper.jpg", &steps, true, 0, 20), "01 WALLPAPER.jpg");
+        assert_eq!(
+            run("01 - wallpaper.jpg", &steps, true, 0, 20),
+            "01 WALLPAPER.jpg"
+        );
         // folders are never split into stem/extension
         let ctx = TokenCtx::simple(0, 1);
-        assert_eq!(apply_pipeline("my.folder", true, &[Step::Case(CaseMode::Upper)], true, &ctx), "MY.FOLDER");
+        assert_eq!(
+            apply_pipeline(
+                "my.folder",
+                true,
+                &[Step::Case(CaseMode::Upper)],
+                true,
+                &ctx
+            ),
+            "MY.FOLDER"
+        );
     }
 
     #[test]
     fn session_undo_redo_and_manual() {
-        let mut s = BatchRenameState::new(vec!["/nonexistent/a.txt".into(), "/nonexistent/b.txt".into()]);
+        let mut s = BatchRenameState::new(vec![
+            "/nonexistent/a.txt".into(),
+            "/nonexistent/b.txt".into(),
+        ]);
         let before = s.snapshot();
         s.steps.push(Step::Case(CaseMode::Upper));
         s.undo.push(before);

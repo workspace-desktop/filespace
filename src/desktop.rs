@@ -112,11 +112,17 @@ pub fn parse_qt_font(s: &str) -> Option<(String, f32)> {
     if family.is_empty() {
         return None;
     }
-    let pt: f32 = parts.next().and_then(|p| p.trim().parse().ok()).unwrap_or(-1.0);
+    let pt: f32 = parts
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(-1.0);
     if pt > 0.0 {
         return Some((family, pt));
     }
-    let px: f32 = parts.next().and_then(|p| p.trim().parse().ok()).unwrap_or(-1.0);
+    let px: f32 = parts
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(-1.0);
     Some((family, if px > 0.0 { px * 72.0 / 96.0 } else { 10.0 }))
 }
 
@@ -126,7 +132,13 @@ const CMD_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Run a command with a timeout; stdout on success.
 pub(crate) fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(cmd).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut child = Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
     let mut stdout = child.stdout.take()?;
     // read on a helper thread so large output can't fill the pipe and stall the child
     let reader = std::thread::spawn(move || {
@@ -147,7 +159,9 @@ pub(crate) fn run(cmd: &str, args: &[&str]) -> Option<String> {
         }
     };
     let out = reader.join().ok()?;
-    status.filter(|s| s.success()).map(|_| String::from_utf8_lossy(&out).into_owned())
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&out).into_owned())
 }
 
 // ---------------------------------------------------------------------- desktop detection
@@ -165,7 +179,11 @@ pub enum Desktop {
 
 /// Classify `XDG_CURRENT_DESKTOP` + `DESKTOP_SESSION` (colon/space separated, any case).
 pub fn parse_desktop(s: &str) -> Desktop {
-    let tokens: Vec<String> = s.split([':', ';', ' ', '/']).filter(|t| !t.is_empty()).map(|t| t.to_ascii_lowercase()).collect();
+    let tokens: Vec<String> = s
+        .split([':', ';', ' ', '/'])
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
     let has = |names: &[&str]| tokens.iter().any(|t| names.contains(&t.as_str()));
     if has(&["kde", "plasma", "plasmawayland", "plasmax11"]) {
         Desktop::Kde
@@ -177,7 +195,18 @@ pub fn parse_desktop(s: &str) -> Desktop {
         Desktop::Mate
     } else if has(&["lxqt"]) {
         Desktop::Lxqt
-    } else if has(&["gnome", "gnome-classic", "gnome-flashback", "budgie", "budgie-desktop", "pantheon", "unity", "ubuntu", "pop", "cosmic"]) {
+    } else if has(&[
+        "gnome",
+        "gnome-classic",
+        "gnome-flashback",
+        "budgie",
+        "budgie-desktop",
+        "pantheon",
+        "unity",
+        "ubuntu",
+        "pop",
+        "cosmic",
+    ]) {
         Desktop::Gnome
     } else {
         Desktop::Other
@@ -186,7 +215,11 @@ pub fn parse_desktop(s: &str) -> Desktop {
 
 pub fn detect_desktop() -> Desktop {
     let env = |k: &str| std::env::var(k).unwrap_or_default();
-    parse_desktop(&format!("{}:{}", env("XDG_CURRENT_DESKTOP"), env("DESKTOP_SESSION")))
+    parse_desktop(&format!(
+        "{}:{}",
+        env("XDG_CURRENT_DESKTOP"),
+        env("DESKTOP_SESSION")
+    ))
 }
 
 // ---------------------------------------------------------------------- parsers
@@ -207,19 +240,32 @@ pub fn parse_ini(text: &str) -> BTreeMap<String, BTreeMap<String, String>> {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             let k = k.split_once("[$").map(|(a, _)| a).unwrap_or(k).trim();
-            out.entry(section.clone()).or_default().insert(k.to_string(), v.trim().to_string());
+            out.entry(section.clone())
+                .or_default()
+                .insert(k.to_string(), v.trim().to_string());
         }
     }
     out
 }
 
-fn ini_get<'a>(ini: &'a BTreeMap<String, BTreeMap<String, String>>, section: &str, key: &str) -> Option<&'a str> {
-    ini.get(section)?.get(key).map(String::as_str).filter(|v| !v.is_empty())
+fn ini_get<'a>(
+    ini: &'a BTreeMap<String, BTreeMap<String, String>>,
+    section: &str,
+    key: &str,
+) -> Option<&'a str> {
+    ini.get(section)?
+        .get(key)
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
 }
 
 /// Parse "r,g,b" (0–255).
 fn parse_rgb_triplet(s: &str) -> Option<[u8; 3]> {
-    let v: Vec<u8> = s.split(',').filter_map(|p| p.trim().parse::<u16>().ok()).map(|x| x.min(255) as u8).collect();
+    let v: Vec<u8> = s
+        .split(',')
+        .filter_map(|p| p.trim().parse::<u16>().ok())
+        .map(|x| x.min(255) as u8)
+        .collect();
     (v.len() >= 3).then(|| [v[0], v[1], v[2]])
 }
 
@@ -233,7 +279,9 @@ pub fn parse_gsettings_list(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
         let mut it = line.splitn(3, ' ');
-        let (Some(_schema), Some(key), Some(val)) = (it.next(), it.next(), it.next()) else { continue };
+        let (Some(_schema), Some(key), Some(val)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
         out.insert(key.to_string(), unquote_gvariant(val));
     }
     out
@@ -242,8 +290,13 @@ pub fn parse_gsettings_list(text: &str) -> BTreeMap<String, String> {
 /// "'Adwaita Sans 11'" → "Adwaita Sans 11"; "uint32 1" → "1"; others unchanged.
 fn unquote_gvariant(v: &str) -> String {
     let v = v.trim();
-    let v = v.strip_prefix("uint32 ").or_else(|| v.strip_prefix("int32 ")).unwrap_or(v);
-    if v.len() >= 2 && ((v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"'))) {
+    let v = v
+        .strip_prefix("uint32 ")
+        .or_else(|| v.strip_prefix("int32 "))
+        .unwrap_or(v);
+    if v.len() >= 2
+        && ((v.starts_with('\'') && v.ends_with('\'')) || (v.starts_with('"') && v.ends_with('"')))
+    {
         v[1..v.len() - 1].to_string()
     } else {
         v.to_string()
@@ -255,7 +308,11 @@ pub fn parse_gnome_layout(layout: &str) -> Option<(Vec<String>, Vec<String>)> {
     let layout = layout.trim().trim_matches('\'');
     let (l, r) = layout.split_once(':')?;
     let split = |x: &str| {
-        x.split(',').map(str::trim).filter(|b| matches!(*b, "minimize" | "maximize" | "close")).map(String::from).collect()
+        x.split(',')
+            .map(str::trim)
+            .filter(|b| matches!(*b, "minimize" | "maximize" | "close"))
+            .map(String::from)
+            .collect()
     };
     Some((split(l), split(r)))
 }
@@ -308,7 +365,10 @@ pub fn parse_xfconf_list(text: &str) -> BTreeMap<String, String> {
 pub fn parse_portal_accent(out: &str) -> Option<[u8; 3]> {
     let start = out.rfind('(')?;
     let end = start + out[start..].find(')')?;
-    let v: Vec<f32> = out[start + 1..end].split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+    let v: Vec<f32> = out[start + 1..end]
+        .split(',')
+        .filter_map(|p| p.trim().parse::<f32>().ok())
+        .collect();
     if v.len() != 3 || v.iter().any(|x| !(0.0..=1.0).contains(x)) {
         return None;
     }
@@ -319,7 +379,11 @@ pub fn parse_portal_accent(out: &str) -> Option<[u8; 3]> {
 /// Color scheme from a portal `ReadOne` reply: "(<uint32 1>,)" → 1 dark, 2 light, 0 none.
 pub fn parse_portal_scheme(out: &str) -> Option<bool> {
     let i = out.find("uint32")? + "uint32".len();
-    let n: String = out[i..].trim_start().chars().take_while(char::is_ascii_digit).collect();
+    let n: String = out[i..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
     match n.parse::<u32>().ok()? {
         1 => Some(true),
         2 => Some(false),
@@ -344,7 +408,10 @@ fn config_home() -> PathBuf {
 /// Settings files read for the current desktop (watched by mtime for live updates).
 fn watched_files(desktop: Desktop) -> Vec<PathBuf> {
     let c = config_home();
-    let mut v = vec![c.join("gtk-3.0/settings.ini"), c.join("gtk-4.0/settings.ini")];
+    let mut v = vec![
+        c.join("gtk-3.0/settings.ini"),
+        c.join("gtk-4.0/settings.ini"),
+    ];
     match desktop {
         Desktop::Kde => v.extend([c.join("kdeglobals"), c.join("kwinrc")]),
         Desktop::Lxqt => v.push(c.join("lxqt/lxqt.conf")),
@@ -367,9 +434,10 @@ fn apply_gtk_ini(s: &mut DesktopSettings, text: &str) {
         s.icon_theme = t.to_string();
     }
     if let Some(d) = get("gtk-application-prefer-dark-theme")
-        && matches!(d, "1" | "true" | "TRUE" | "True") {
-            s.prefer_dark = Some(true);
-        }
+        && matches!(d, "1" | "true" | "TRUE" | "True")
+    {
+        s.prefer_dark = Some(true);
+    }
     if s.prefer_dark.is_none() && get("gtk-theme-name").is_some_and(theme_name_is_dark) {
         s.prefer_dark = Some(true);
     }
@@ -379,14 +447,22 @@ fn apply_gtk_ini(s: &mut DesktopSettings, text: &str) {
 }
 
 /// Apply GNOME-style interface keys (shared by GNOME, Cinnamon and MATE schemas).
-fn apply_interface_keys(s: &mut DesktopSettings, m: &BTreeMap<String, String>, default_is_light: bool) {
+fn apply_interface_keys(
+    s: &mut DesktopSettings,
+    m: &BTreeMap<String, String>,
+    default_is_light: bool,
+) {
     if let Some(f) = m.get("font-name").filter(|v| !v.is_empty()) {
         (s.font_family, s.font_size_pt) = parse_font_desc(f);
     }
     if let Some(f) = m.get("monospace-font-name").filter(|v| !v.is_empty()) {
         (s.mono_family, s.mono_size_pt) = parse_font_desc(f);
     }
-    if let Some(t) = m.get("text-scaling-factor").and_then(|v| v.parse::<f32>().ok()).filter(|t| *t > 0.2 && *t < 5.0) {
+    if let Some(t) = m
+        .get("text-scaling-factor")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|t| *t > 0.2 && *t < 5.0)
+    {
         s.text_scaling = t;
     }
     if let Some(t) = m.get("icon-theme").filter(|v| !v.is_empty()) {
@@ -412,14 +488,23 @@ fn apply_interface_keys(s: &mut DesktopSettings, m: &BTreeMap<String, String>, d
 }
 
 fn gsettings_schema(schema: &str) -> Option<BTreeMap<String, String>> {
-    run("gsettings", &["list-recursively", schema]).map(|t| parse_gsettings_list(&t)).filter(|m| !m.is_empty())
+    run("gsettings", &["list-recursively", schema])
+        .map(|t| parse_gsettings_list(&t))
+        .filter(|m| !m.is_empty())
 }
 
 /// Returns false if gsettings isn't usable.
 fn apply_gnome(s: &mut DesktopSettings, default_is_light: bool) -> bool {
-    let Some(m) = gsettings_schema("org.gnome.desktop.interface") else { return false };
+    let Some(m) = gsettings_schema("org.gnome.desktop.interface") else {
+        return false;
+    };
     apply_interface_keys(s, &m, default_is_light);
-    if let Some((l, r)) = run("gsettings", &["get", "org.gnome.desktop.wm.preferences", "button-layout"]).and_then(|t| parse_gnome_layout(&t)) {
+    if let Some((l, r)) = run(
+        "gsettings",
+        &["get", "org.gnome.desktop.wm.preferences", "button-layout"],
+    )
+    .and_then(|t| parse_gnome_layout(&t))
+    {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
     true
@@ -430,8 +515,15 @@ fn apply_cinnamon(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.cinnamon.desktop.interface") {
         apply_interface_keys(s, &m, false);
     }
-    if let Some((l, r)) =
-        run("gsettings", &["get", "org.cinnamon.desktop.wm.preferences", "button-layout"]).and_then(|t| parse_gnome_layout(&t))
+    if let Some((l, r)) = run(
+        "gsettings",
+        &[
+            "get",
+            "org.cinnamon.desktop.wm.preferences",
+            "button-layout",
+        ],
+    )
+    .and_then(|t| parse_gnome_layout(&t))
     {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
@@ -442,7 +534,12 @@ fn apply_mate(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.mate.interface") {
         apply_interface_keys(s, &m, false);
     }
-    if let Some((l, r)) = run("gsettings", &["get", "org.mate.Marco.general", "button-layout"]).and_then(|t| parse_gnome_layout(&t)) {
+    if let Some((l, r)) = run(
+        "gsettings",
+        &["get", "org.mate.Marco.general", "button-layout"],
+    )
+    .and_then(|t| parse_gnome_layout(&t))
+    {
         (s.buttons_left, s.buttons_right) = (l, r);
     }
 }
@@ -465,7 +562,9 @@ fn apply_kde(s: &mut DesktopSettings, kdeglobals: Option<&str>, kwinrc: Option<&
     }
     if let Some(a) = ini_get(&ini, "General", "AccentColor").and_then(parse_rgb_triplet) {
         s.accent = a;
-    } else if let Some(a) = ini_get(&ini, "Colors:Selection", "BackgroundNormal").and_then(parse_rgb_triplet) {
+    } else if let Some(a) =
+        ini_get(&ini, "Colors:Selection", "BackgroundNormal").and_then(parse_rgb_triplet)
+    {
         s.accent = a;
     }
     let window_bg = ini_get(&ini, "Colors:Window", "BackgroundNormal").and_then(parse_rgb_triplet);
@@ -482,14 +581,21 @@ fn apply_kde(s: &mut DesktopSettings, kdeglobals: Option<&str>, kwinrc: Option<&
     let rc = parse_ini(kwinrc.unwrap_or(""));
     // an empty value means "no buttons on that side", so don't use `ini_get` (skips empties)
     let deco = rc.get("org.kde.kdecoration2");
-    let left = deco.and_then(|m| m.get("ButtonsOnLeft")).map(String::as_str).unwrap_or("MS");
-    let right = deco.and_then(|m| m.get("ButtonsOnRight")).map(String::as_str).unwrap_or("HIAX");
+    let left = deco
+        .and_then(|m| m.get("ButtonsOnLeft"))
+        .map(String::as_str)
+        .unwrap_or("MS");
+    let right = deco
+        .and_then(|m| m.get("ButtonsOnRight"))
+        .map(String::as_str)
+        .unwrap_or("HIAX");
     s.buttons_left = parse_kwin_buttons(left);
     s.buttons_right = parse_kwin_buttons(right);
 }
 
 fn apply_xfce(s: &mut DesktopSettings) {
-    if let Some(m) = run("xfconf-query", &["-c", "xsettings", "-lv"]).map(|t| parse_xfconf_list(&t)) {
+    if let Some(m) = run("xfconf-query", &["-c", "xsettings", "-lv"]).map(|t| parse_xfconf_list(&t))
+    {
         if let Some(f) = m.get("/Gtk/FontName").filter(|v| !v.is_empty()) {
             (s.font_family, s.font_size_pt) = parse_font_desc(f);
         }
@@ -503,7 +609,10 @@ fn apply_xfce(s: &mut DesktopSettings) {
             s.prefer_dark = Some(theme_name_is_dark(t));
         }
     }
-    if let Some(layout) = run("xfconf-query", &["-c", "xfwm4", "-p", "/general/button_layout"]) {
+    if let Some(layout) = run(
+        "xfconf-query",
+        &["-c", "xfwm4", "-p", "/general/button_layout"],
+    ) {
         (s.buttons_left, s.buttons_right) = parse_xfwm_layout(&layout);
     }
 }
@@ -513,13 +622,17 @@ fn apply_lxqt(s: &mut DesktopSettings, text: &str) {
     if let Some(t) = ini_get(&ini, "General", "icon_theme") {
         s.icon_theme = t.to_string();
     }
-    if let Some((f, pt)) = ini_get(&ini, "Qt", "font").or_else(|| ini_get(&ini, "General", "font")).and_then(parse_qt_font) {
+    if let Some((f, pt)) = ini_get(&ini, "Qt", "font")
+        .or_else(|| ini_get(&ini, "General", "font"))
+        .and_then(parse_qt_font)
+    {
         (s.font_family, s.font_size_pt) = (f, pt);
     }
     if let Some(t) = ini_get(&ini, "General", "theme")
-        && theme_name_is_dark(t) {
-            s.prefer_dark = Some(true);
-        }
+        && theme_name_is_dark(t)
+    {
+        s.prefer_dark = Some(true);
+    }
 }
 
 fn portal_read(key: &str) -> Option<String> {
@@ -571,7 +684,11 @@ pub fn read() -> DesktopSettings {
         }
         Desktop::Cinnamon => apply_cinnamon(&mut s),
         Desktop::Mate => apply_mate(&mut s),
-        Desktop::Kde => apply_kde(&mut s, read_file(&c.join("kdeglobals")).as_deref(), read_file(&c.join("kwinrc")).as_deref()),
+        Desktop::Kde => apply_kde(
+            &mut s,
+            read_file(&c.join("kdeglobals")).as_deref(),
+            read_file(&c.join("kwinrc")).as_deref(),
+        ),
         Desktop::Xfce => apply_xfce(&mut s),
         Desktop::Lxqt => {
             if let Some(t) = read_file(&c.join("lxqt/lxqt.conf")) {
@@ -605,7 +722,9 @@ impl DesktopWatcher {
         let (tx, rx) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         let stop2 = stop.clone();
-        let _ = std::thread::Builder::new().name("desktop-watcher".into()).spawn(move || watch_loop(ctx, tx, stop2));
+        let _ = std::thread::Builder::new()
+            .name("desktop-watcher".into())
+            .spawn(move || watch_loop(ctx, tx, stop2));
         DesktopWatcher { rx, stop }
     }
 
@@ -632,7 +751,11 @@ fn spawn_monitor(cmd: &str, args: &[&str], notify: crossbeam_channel::Sender<()>
     use std::io::BufRead as _;
     use std::os::unix::process::CommandExt as _;
     let mut command = Command::new(cmd);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     // SAFETY: prctl is async-signal-safe; the child dies with the watcher thread.
     unsafe {
         command.pre_exec(|| {
@@ -653,10 +776,17 @@ fn spawn_monitor(cmd: &str, args: &[&str], notify: crossbeam_channel::Sender<()>
 }
 
 fn mtimes(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
-    files.iter().map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok()).collect()
+    files
+        .iter()
+        .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
+        .collect()
 }
 
-fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>, stop: Arc<AtomicBool>) {
+fn watch_loop(
+    ctx: egui::Context,
+    tx: crossbeam_channel::Sender<DesktopSettings>,
+    stop: Arc<AtomicBool>,
+) {
     let desktop = detect_desktop();
     let mut last = read();
     if tx.send(last.clone()).is_err() {
@@ -667,24 +797,50 @@ fn watch_loop(ctx: egui::Context, tx: crossbeam_channel::Sender<DesktopSettings>
     let (ntx, nrx) = crossbeam_channel::unbounded::<()>();
     let mut children: Vec<Child> = Vec::new();
     let schemas: &[&str] = match desktop {
-        Desktop::Gnome | Desktop::Other => &["org.gnome.desktop.interface", "org.gnome.desktop.wm.preferences"],
-        Desktop::Cinnamon => &["org.gnome.desktop.interface", "org.cinnamon.desktop.interface", "org.cinnamon.desktop.wm.preferences"],
-        Desktop::Mate => &["org.gnome.desktop.interface", "org.mate.interface", "org.mate.Marco.general"],
+        Desktop::Gnome | Desktop::Other => &[
+            "org.gnome.desktop.interface",
+            "org.gnome.desktop.wm.preferences",
+        ],
+        Desktop::Cinnamon => &[
+            "org.gnome.desktop.interface",
+            "org.cinnamon.desktop.interface",
+            "org.cinnamon.desktop.wm.preferences",
+        ],
+        Desktop::Mate => &[
+            "org.gnome.desktop.interface",
+            "org.mate.interface",
+            "org.mate.Marco.general",
+        ],
         _ => &[],
     };
     for schema in schemas {
-        children.extend(spawn_monitor("gsettings", &["monitor", schema], ntx.clone()));
+        children.extend(spawn_monitor(
+            "gsettings",
+            &["monitor", schema],
+            ntx.clone(),
+        ));
     }
     let gsettings_ok = !children.is_empty();
     children.extend(spawn_monitor(
         "gdbus",
-        &["monitor", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/org/freedesktop/portal/desktop"],
+        &[
+            "monitor",
+            "--session",
+            "--dest",
+            "org.freedesktop.portal.Desktop",
+            "--object-path",
+            "/org/freedesktop/portal/desktop",
+        ],
         ntx.clone(),
     ));
     drop(ntx);
     // the file-based desktops are covered by mtime polling; gsettings ones need a monitor
     let monitored = gsettings_ok || schemas.is_empty();
-    let full_every = if monitored { Duration::from_secs(30) } else { Duration::from_secs(5) };
+    let full_every = if monitored {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(5)
+    };
 
     let files = watched_files(desktop);
     let mut stamps = mtimes(&files);
@@ -736,10 +892,19 @@ mod tests {
 
     #[test]
     fn font_desc() {
-        assert_eq!(parse_font_desc("'Adwaita Sans 11'"), ("Adwaita Sans".into(), 11.0));
-        assert_eq!(parse_font_desc("Noto Sans Bold 10.5"), ("Noto Sans Bold".into(), 10.5));
+        assert_eq!(
+            parse_font_desc("'Adwaita Sans 11'"),
+            ("Adwaita Sans".into(), 11.0)
+        );
+        assert_eq!(
+            parse_font_desc("Noto Sans Bold 10.5"),
+            ("Noto Sans Bold".into(), 10.5)
+        );
         assert_eq!(parse_font_desc("Cantarell"), ("Cantarell".into(), 11.0));
-        assert_eq!(parse_font_desc("Fira Sans,  10"), ("Fira Sans".into(), 10.0));
+        assert_eq!(
+            parse_font_desc("Fira Sans,  10"),
+            ("Fira Sans".into(), 10.0)
+        );
     }
 
     #[test]
@@ -750,7 +915,10 @@ mod tests {
 
     #[test]
     fn portal_replies() {
-        assert_eq!(parse_portal_accent("(<(0.92941176891326904, 0.35686275362968445, 0.0)>,)\n"), Some([237, 91, 0]));
+        assert_eq!(
+            parse_portal_accent("(<(0.92941176891326904, 0.35686275362968445, 0.0)>,)\n"),
+            Some([237, 91, 0])
+        );
         assert_eq!(parse_portal_accent("(<(-1.0, -1.0, -1.0)>,)"), None);
         assert_eq!(parse_portal_accent("garbage"), None);
         assert_eq!(parse_portal_scheme("(<uint32 1>,)\n"), Some(true));
@@ -774,22 +942,49 @@ mod tests {
 
     #[test]
     fn layouts() {
-        assert_eq!(parse_gnome_layout("'appmenu:close'"), Some((vec![], vec!["close".into()])));
+        assert_eq!(
+            parse_gnome_layout("'appmenu:close'"),
+            Some((vec![], vec!["close".into()]))
+        );
         assert_eq!(
             parse_gnome_layout("close,minimize:menu"),
             Some((vec!["close".into(), "minimize".into()], vec![]))
         );
-        assert_eq!(parse_kwin_buttons("HIAX"), vec!["minimize", "maximize", "close"]);
+        assert_eq!(
+            parse_kwin_buttons("HIAX"),
+            vec!["minimize", "maximize", "close"]
+        );
         assert_eq!(parse_kwin_buttons("MS"), Vec::<String>::new());
-        assert_eq!(parse_xfwm_layout("O|HMC"), (vec![], vec!["minimize".into(), "maximize".into(), "close".into()]));
-        assert_eq!(parse_xfwm_layout("CMH|O"), (vec!["close".into(), "maximize".into(), "minimize".into()], vec![]));
+        assert_eq!(
+            parse_xfwm_layout("O|HMC"),
+            (
+                vec![],
+                vec!["minimize".into(), "maximize".into(), "close".into()]
+            )
+        );
+        assert_eq!(
+            parse_xfwm_layout("CMH|O"),
+            (
+                vec!["close".into(), "maximize".into(), "minimize".into()],
+                vec![]
+            )
+        );
     }
 
     #[test]
     fn qt_fonts() {
-        assert_eq!(parse_qt_font("Noto Sans,10,-1,5,50,0,0,0,0,0"), Some(("Noto Sans".into(), 10.0)));
-        assert_eq!(parse_qt_font("Inter,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"), Some(("Inter".into(), 11.0)));
-        assert_eq!(parse_qt_font("Hack,-1,16,5,50,0,0,0,0,0"), Some(("Hack".into(), 12.0)));
+        assert_eq!(
+            parse_qt_font("Noto Sans,10,-1,5,50,0,0,0,0,0"),
+            Some(("Noto Sans".into(), 10.0))
+        );
+        assert_eq!(
+            parse_qt_font("Inter,11,-1,5,400,0,0,0,0,0,0,0,0,0,0,1"),
+            Some(("Inter".into(), 11.0))
+        );
+        assert_eq!(
+            parse_qt_font("Hack,-1,16,5,50,0,0,0,0,0"),
+            Some(("Hack".into(), 12.0))
+        );
         assert_eq!(parse_qt_font(""), None);
     }
 
@@ -808,7 +1003,13 @@ mod tests {
         assert!(s.buttons_right.is_empty());
 
         let mut s = DesktopSettings::default();
-        apply_kde(&mut s, Some("[Colors:Window]\nBackgroundNormal=239,240,241\n[Colors:Selection]\nBackgroundNormal=1,2,3\n"), None);
+        apply_kde(
+            &mut s,
+            Some(
+                "[Colors:Window]\nBackgroundNormal=239,240,241\n[Colors:Selection]\nBackgroundNormal=1,2,3\n",
+            ),
+            None,
+        );
         assert_eq!(s.prefer_dark, Some(false));
         assert_eq!(s.accent, [1, 2, 3]);
         assert_eq!(s.icon_theme, "breeze");
@@ -823,7 +1024,10 @@ mod tests {
             &mut s,
             "[Settings]\ngtk-font-name=Fira Sans,  10\ngtk-icon-theme-name=Papirus\ngtk-theme-name=Arc-Dark\ngtk-decoration-layout=close:\n",
         );
-        assert_eq!((s.font_family.as_str(), s.font_size_pt), ("Fira Sans", 10.0));
+        assert_eq!(
+            (s.font_family.as_str(), s.font_size_pt),
+            ("Fira Sans", 10.0)
+        );
         assert_eq!(s.icon_theme, "Papirus");
         assert_eq!(s.prefer_dark, Some(true));
         assert_eq!(s.buttons_left, vec!["close"]);
@@ -832,13 +1036,21 @@ mod tests {
 
     #[test]
     fn xfconf_and_lxqt() {
-        let m = parse_xfconf_list("/Gtk/FontName                  Sans 10\n/Net/IconThemeName             elementary-xfce-dark\n");
+        let m = parse_xfconf_list(
+            "/Gtk/FontName                  Sans 10\n/Net/IconThemeName             elementary-xfce-dark\n",
+        );
         assert_eq!(m["/Gtk/FontName"], "Sans 10");
         assert_eq!(m["/Net/IconThemeName"], "elementary-xfce-dark");
         let mut s = DesktopSettings::default();
-        apply_lxqt(&mut s, "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\n");
+        apply_lxqt(
+            &mut s,
+            "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\n",
+        );
         assert_eq!(s.icon_theme, "Papirus");
-        assert_eq!((s.font_family.as_str(), s.font_size_pt), ("Noto Sans", 11.0));
+        assert_eq!(
+            (s.font_family.as_str(), s.font_size_pt),
+            ("Noto Sans", 11.0)
+        );
         assert_eq!(s.prefer_dark, Some(true));
     }
 

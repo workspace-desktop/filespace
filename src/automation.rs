@@ -50,7 +50,9 @@ impl Automation {
         let mut steps = Vec::new();
         for part in command_steps() {
             let part = part.trim();
-            if part.is_empty() { continue; }
+            if part.is_empty() {
+                continue;
+            }
             if let Some(n) = part.strip_prefix("wait_ms:") {
                 steps.push(Step::WaitMs(n.parse().expect("wait_ms must be an integer")));
             } else if let Some(path) = part.strip_prefix("open_dir:") {
@@ -118,7 +120,8 @@ impl Automation {
                 Step::Do(a) => out.push(a),
                 Step::Input(batches) => self.raw.extend(batches),
                 Step::WaitMs(n) => {
-                    self.wall_wait = Some(std::time::Instant::now() + std::time::Duration::from_millis(n));
+                    self.wall_wait =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(n));
                     return out;
                 }
                 Step::Wait(n) => {
@@ -145,7 +148,9 @@ impl Automation {
     }
 
     fn check_screenshot(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.screenshot.clone() else { return };
+        let Some(path) = self.screenshot.clone() else {
+            return;
+        };
         let image = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -177,7 +182,11 @@ pub fn command_steps() -> Vec<String> {
     if let Ok(value) = std::env::var("COCKPIT_COMMANDS_JSON") {
         serde_json::from_str(&value).expect("COCKPIT_COMMANDS_JSON must be a string array")
     } else {
-        std::env::var("COCKPIT_COMMANDS").unwrap_or_default().split(',').map(str::to_owned).collect()
+        std::env::var("COCKPIT_COMMANDS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::to_owned)
+            .collect()
     }
 }
 
@@ -187,15 +196,26 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
         let (x, y) = r.split_once(':')?;
         Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
     };
-    let button =
-        |pos, button, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+    let button = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: Default::default(),
+    };
     match kind {
         "move" => Some(vec![vec![egui::Event::PointerMoved(point(rest)?)]]),
         "click" | "rclick" | "dclick" => {
             let pos = point(rest)?;
-            let b = if kind == "rclick" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary };
-            let mut v =
-                vec![vec![egui::Event::PointerMoved(pos)], vec![button(pos, b, true)], vec![button(pos, b, false)]];
+            let b = if kind == "rclick" {
+                egui::PointerButton::Secondary
+            } else {
+                egui::PointerButton::Primary
+            };
+            let mut v = vec![
+                vec![egui::Event::PointerMoved(pos)],
+                vec![button(pos, b, true)],
+                vec![button(pos, b, false)],
+            ];
             if kind == "dclick" {
                 v.push(vec![button(pos, b, true)]);
                 v.push(vec![button(pos, b, false)]);
@@ -204,12 +224,18 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
         }
         "drag" => {
             // drag:X1:Y1:X2:Y2 — press, move in steps, release
-            let v: Vec<f32> = rest.split(':').filter_map(|n| n.trim().parse().ok()).collect();
+            let v: Vec<f32> = rest
+                .split(':')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
             if v.len() != 4 {
                 return None;
             }
             let (a, b) = (egui::pos2(v[0], v[1]), egui::pos2(v[2], v[3]));
-            let mut out = vec![vec![egui::Event::PointerMoved(a)], vec![button(a, egui::PointerButton::Primary, true)]];
+            let mut out = vec![
+                vec![egui::Event::PointerMoved(a)],
+                vec![button(a, egui::PointerButton::Primary, true)],
+            ];
             for i in 1..=12 {
                 out.push(vec![egui::Event::PointerMoved(a.lerp(b, i as f32 / 12.0))]);
             }
@@ -219,16 +245,27 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
         }
         "scroll_at" => {
             let (xy, delta) = rest.rsplit_once(':')?;
-            Some(vec![vec![egui::Event::PointerMoved(point(xy)?), egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., delta.parse().ok()?),
-                modifiers: Default::default(), phase: egui::TouchPhase::Move,
-            }]])
+            Some(vec![vec![
+                egui::Event::PointerMoved(point(xy)?),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta.parse().ok()?),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ]])
         }
         "scroll" => {
             let delta = rest.parse::<f32>().ok()?;
-            Some(vec![vec![egui::Event::PointerMoved(egui::pos2(500., 350.)),
-                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., delta), modifiers: Default::default(), phase: egui::TouchPhase::Move }]])
+            Some(vec![vec![
+                egui::Event::PointerMoved(egui::pos2(500., 350.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., delta),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ]])
         }
         "text" => Some(vec![vec![egui::Event::Text(rest.to_string())]]),
         "key" => {
@@ -246,7 +283,13 @@ fn parse_input(step: &str) -> Option<Vec<Vec<egui::Event>>> {
                 }
             }
             let key = egui::Key::from_name(name)?;
-            let ev = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+            let ev = |pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: mods,
+            };
             Some(vec![vec![ev(true)], vec![ev(false)]])
         }
         _ => None,
@@ -265,7 +308,8 @@ mod idle_tests {
             screenshot: None,
             exit: false,
             frame: 0,
-            wait_until: 0, wall_wait: None,
+            wait_until: 0,
+            wall_wait: None,
             requested: false,
             done: true,
         };
