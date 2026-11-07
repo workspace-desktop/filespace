@@ -304,7 +304,11 @@ impl Cockpit {
                 self.retired_images.push(old);
             }
         }
-        if changed || self.wake.take_ready() || self.preview.actively_playing() || self.automation.pending() {
+        if changed
+            || self.wake.take_ready()
+            || self.preview.actively_playing()
+            || self.automation.pending()
+        {
             cx.notify();
         }
     }
@@ -753,7 +757,9 @@ impl Cockpit {
             .flex()
             .items_center()
             .justify_center();
-        let folder_image = texture.as_ref().and_then(|t| self.images.get(&t.id()).cloned());
+        let folder_image = texture
+            .as_ref()
+            .and_then(|t| self.images.get(&t.id()).cloned());
         if let Some(image) = folder_image.clone() {
             icon = icon.child(img(image).size(px(size)).object_fit(ObjectFit::Contain));
         } else {
@@ -761,7 +767,10 @@ impl Cockpit {
                 .text_color(color(self.core.theme.folder))
                 .child(if e.is_dir() { "▰" } else { "◇" });
         }
-        if e.is_dir() && size >= crate::ui::folder_preview::MIN_PREVIEW_ICON && self.core.cfg.show_thumbnails {
+        if e.is_dir()
+            && size >= crate::ui::folder_preview::MIN_PREVIEW_ICON
+            && self.core.cfg.show_thumbnails
+        {
             if let crate::ui::assets::FolderPreview::Ready { thumbs, .. } =
                 self.core.assets.folder_preview(&e.path, e.modified)
             {
@@ -784,8 +793,23 @@ impl Cockpit {
                 }
                 if has_thumbs {
                     if let Some(image) = folder_image {
-                        icon = icon.child(div().absolute().left_0().top(px(size * 0.60)).w(px(size)).h(px(size * 0.40)).overflow_hidden()
-                            .child(img(image).absolute().top(px(-size * 0.60)).left_0().size(px(size)).object_fit(ObjectFit::Contain)));
+                        icon = icon.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(size * 0.60))
+                                .w(px(size))
+                                .h(px(size * 0.40))
+                                .overflow_hidden()
+                                .child(
+                                    img(image)
+                                        .absolute()
+                                        .top(px(-size * 0.60))
+                                        .left_0()
+                                        .size(px(size))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        );
                     }
                 }
             }
@@ -859,7 +883,11 @@ impl Cockpit {
             .flex()
             .when(cut, |s| s.opacity(0.5))
             .bg(color(bg))
-            .rounded(px(if grid { 10. } else { self.core.theme.corner_radius as f32 }))
+            .rounded(px(if grid {
+                10.
+            } else {
+                self.core.theme.corner_radius as f32
+            }))
             .border_1()
             .border_color(if cursor {
                 color(self.core.theme.cursor)
@@ -912,43 +940,50 @@ impl Cockpit {
             );
             let label = name.replace(['\n', '\r', '\t'], " ");
             let fragments = [LineFragment::text(&label)];
-            let split = wrapper.wrap_line(&fragments, label_width).next()
+            let split = wrapper
+                .wrap_line(&fragments, label_width)
+                .next()
                 .map_or(label.len(), |boundary| boundary.ix);
             let lines = [&label[..split], &label[split..]].map(|line| {
-                wrapper.truncate_line(line.trim().to_owned().into(), label_width, "…", &mut Vec::new())
-            });
-            item = item
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .w(px(zoom + 58.))
-                .m(px(3.))
-                .flex_shrink_0()
-                .min_w_0()
-                .h(px(zoom + 62.))
-                .child(icon)
-                .child(
-                    div()
-                        .w(px(zoom + 46.))
-                        .h(px(32.))
-                        .flex_shrink_0()
-                        .line_height(px(16.))
-                        .text_center()
-                        .overflow_hidden()
-                        .children(lines.into_iter().map(|line| {
-                            div().w_full().h(px(16.)).whitespace_nowrap().child(line)
-                        })),
+                wrapper.truncate_line(
+                    line.trim().to_owned().into(),
+                    label_width,
+                    "…",
+                    &mut Vec::new(),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .line_height(px(14.))
-                        .h(px(14.))
-                        .flex_shrink_0()
-                        .text_color(color(self.core.theme.text_dim))
-                        .child(size.map(crate::ui::goto::fmt_size).unwrap_or_default()),
-                );
+            });
+            item =
+                item.flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .w(px(zoom + 58.))
+                    .m(px(3.))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .h(px(zoom + 62.))
+                    .child(icon)
+                    .child(
+                        div()
+                            .w(px(zoom + 46.))
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .line_height(px(16.))
+                            .text_center()
+                            .overflow_hidden()
+                            .children(lines.into_iter().map(|line| {
+                                div().w_full().h(px(16.)).whitespace_nowrap().child(line)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .h(px(14.))
+                            .flex_shrink_0()
+                            .text_color(color(self.core.theme.text_dim))
+                            .child(size.map(crate::ui::goto::fmt_size).unwrap_or_default()),
+                    );
         } else {
             item = item
                 .w_full()
@@ -1058,9 +1093,24 @@ impl Cockpit {
         let selected = tab.selection.len();
         let folders = tab.visible.n_dirs;
         let files = tab.visible.n_files;
-        let selected_bytes: u64 = tab.listing.entries.iter().filter(|e| tab.selection.contains(&e.path))
-            .filter_map(|e| if e.is_dir() { self.core.dirs.stats(&e.path).map(|s| s.bytes) } else { e.size }).sum();
-        let panel_width = self.panel_bounds.get(&id).map(|b| f32::from(b.size.width)).unwrap_or(320.);
+        let selected_bytes: u64 = tab
+            .listing
+            .entries
+            .iter()
+            .filter(|e| tab.selection.contains(&e.path))
+            .filter_map(|e| {
+                if e.is_dir() {
+                    self.core.dirs.stats(&e.path).map(|s| s.bytes)
+                } else {
+                    e.size
+                }
+            })
+            .sum();
+        let panel_width = self
+            .panel_bounds
+            .get(&id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or(320.);
         let compact_footer = panel_width < 560.;
         let toolbar = div()
             .h(px(46.))
@@ -1076,7 +1126,9 @@ impl Cockpit {
             .child(self.button("up", "↑", CommandId::GoUp, cx))
             .child(self.breadcrumbs(id, cx))
             .child(self.view_menu(cx))
-            .when(panel_width >= 420., |s| s.child(self.button("bookmark", "☆", CommandId::AddBookmark, cx)))
+            .when(panel_width >= 420., |s| {
+                s.child(self.button("bookmark", "☆", CommandId::AddBookmark, cx))
+            })
             .child(self.panel_menu(cx));
         let filter = if let Some(filter) = self.filters.get(&tab_id) {
             if filter.read(cx).value().as_ref() != filter_value {
@@ -1233,7 +1285,9 @@ impl Cockpit {
             .on_drop(cx.listener(move |this, files: &ExternalPaths, w, cx| {
                 this.drop_external(files, external_dir.clone(), w, cx);
             }))
-            .when(!chrome::on_top_edge(&self.core.ws.root, id), |s| s.child(self.panel_tabs(id, cx)))
+            .when(!chrome::on_top_edge(&self.core.ws.root, id), |s| {
+                s.child(self.panel_tabs(id, cx))
+            })
             .child(toolbar)
             .when(details, |s| s.child(self.sort_header(id, cx)))
             .child(
@@ -1264,7 +1318,15 @@ impl Cockpit {
                         menus::background_menu(menu, menu_view.clone())
                     }),
             )
-            .child(self.panel_footer(&filter, compact_footer, selected, selected_bytes, folders, files, cx))
+            .child(self.panel_footer(
+                &filter,
+                compact_footer,
+                selected,
+                selected_bytes,
+                folders,
+                files,
+                cx,
+            ))
             .into_any_element()
     }
     fn workspace(
@@ -1375,14 +1437,26 @@ impl Render for Cockpit {
         theme.colors.caret = color(self.core.theme.text).into();
         theme.colors.slider_bar = color(self.core.theme.accent).into();
 
-        let right = self.core.cfg.show_inspector && self.core.cfg.inspector_dock == crate::config::InspectorDock::Right;
+        let right = self.core.cfg.show_inspector
+            && self.core.cfg.inspector_dock == crate::config::InspectorDock::Right;
         let width = f32::from(window.viewport_size().width) - 26.;
-        self.core.cfg.sidebar_width = self.core.cfg.sidebar_width.clamp(140., 480.)
+        self.core.cfg.sidebar_width = self
+            .core
+            .cfg
+            .sidebar_width
+            .clamp(140., 480.)
             .min((width - 320. - if right { 261. } else { 0. }).max(0.));
-        let available = width - if self.core.cfg.show_sidebar { self.core.cfg.sidebar_width + 1. } else { 0. };
+        let available = width
+            - if self.core.cfg.show_sidebar {
+                self.core.cfg.sidebar_width + 1.
+            } else {
+                0.
+            };
         let maximum = if self.core.cfg.inspector_dock == crate::config::InspectorDock::Right {
             available - 321.
-        } else { f32::from(window.viewport_size().height) - 280. };
+        } else {
+            f32::from(window.viewport_size().height) - 280.
+        };
         self.core.cfg.inspector_size = self.core.cfg.inspector_size.max(180.).min(maximum.max(0.));
         // Keep the same rounded shell when snapped or maximized as the egui edition.
         let rounded = !window.is_fullscreen();

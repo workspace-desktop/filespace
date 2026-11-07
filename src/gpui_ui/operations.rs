@@ -21,7 +21,11 @@ pub(super) struct TabDrag {
 }
 impl Render for TabDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().p_2().bg(rgb(0x454548)).text_color(rgb(0xffffff)).child(self.title.clone())
+        div()
+            .p_2()
+            .bg(rgb(0x454548))
+            .text_color(rgb(0xffffff))
+            .child(self.title.clone())
     }
 }
 impl Cockpit {
@@ -46,23 +50,45 @@ impl Cockpit {
         };
         self.action(action, window, cx);
     }
-    pub(super) fn drop_files(&mut self, files: &FileDrag, dest: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn drop_files(
+        &mut self,
+        files: &FileDrag,
+        dest: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !crate::ui::views::can_drop(&files.0, &dest) {
             return;
         }
         let m = window.modifiers();
         let sources = files.0.clone();
         let action = if m.alt || (m.control && m.shift) {
-            Action::Link { sources, dest_dir: dest }
+            Action::Link {
+                sources,
+                dest_dir: dest,
+            }
         } else if m.control {
-            Action::Copy { sources, dest_dir: dest }
+            Action::Copy {
+                sources,
+                dest_dir: dest,
+            }
         } else {
-            Action::Move { sources, dest_dir: dest }
+            Action::Move {
+                sources,
+                dest_dir: dest,
+            }
         };
         self.action(action, window, cx);
     }
     pub(super) fn jobs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut cards = div().absolute().bottom_10().right_3().w(px(360.)).flex().flex_col().gap_2();
+        let mut cards = div()
+            .absolute()
+            .bottom_10()
+            .right_3()
+            .w(px(360.))
+            .flex()
+            .flex_col()
+            .gap_2();
         for job in self.core.ops.jobs().iter().rev().take(5) {
             let id = job.id;
             let mut card = div()
@@ -92,7 +118,9 @@ impl Cockpit {
                         ("Keep both", ConflictChoice::KeepBoth),
                         ("Merge", ConflictChoice::Merge),
                     ] {
-                        if choice == ConflictChoice::Merge && !(conflict.source_is_dir && conflict.dest_is_dir) {
+                        if choice == ConflictChoice::Merge
+                            && !(conflict.source_is_dir && conflict.dest_is_dir)
+                        {
                             continue;
                         }
                         choices = choices.child(
@@ -140,7 +168,9 @@ impl Cockpit {
         let tab = self.core.ws.tab_mut();
         if !tab.tree_expanded.remove(&path) {
             tab.tree_expanded.insert(path.clone());
-            self.core.dirs.load_children(tab.id, tab.generation, path, self.core.cfg.show_hidden);
+            self.core
+                .dirs
+                .load_children(tab.id, tab.generation, path, self.core.cfg.show_hidden);
         }
         tab.visible_dirty = true;
         self.tick(cx);

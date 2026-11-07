@@ -192,7 +192,13 @@ impl Default for Config {
             vcs_jj: false,
             vcs_breezy: false,
             vcs_mercurial: false,
-            search_ignore: vec![".git".into(), ".svn".into(), ".hg".into(), "node_modules".into(), "target".into()],
+            search_ignore: vec![
+                ".git".into(),
+                ".svn".into(),
+                ".hg".into(),
+                "node_modules".into(),
+                "target".into(),
+            ],
             keymap: Keymap::default(),
             favorite_commands: vec![],
             appearance_version: APPEARANCE_VERSION,
@@ -281,10 +287,10 @@ impl UserData {
         }
         let mut cur = dir.parent();
         while let Some(p) = cur {
-            if let Some(r) = self.folder_rules.get(p) {
-                if r.recursive {
-                    return Some(r.prefs.clone());
-                }
+            if let Some(r) = self.folder_rules.get(p)
+                && r.recursive
+            {
+                return Some(r.prefs.clone());
             }
             cur = p.parent();
         }
@@ -304,8 +310,12 @@ pub struct Session {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") { return PathBuf::from(path); }
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("cockpit")
+    if let Some(path) = std::env::var_os("COCKPIT_CONFIG_DIR") {
+        return PathBuf::from(path);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("cockpit")
 }
 
 pub fn config_path() -> PathBuf {
@@ -329,7 +339,11 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<Strin
                 let _ = std::fs::rename(path, &aside);
                 (
                     T::default(),
-                    Some(format!("{} could not be read ({e}); saved as {} and defaults loaded", path.display(), aside.display())),
+                    Some(format!(
+                        "{} could not be read ({e}); saved as {} and defaults loaded",
+                        path.display(),
+                        aside.display()
+                    )),
                 )
             }
         },
@@ -341,17 +355,19 @@ pub fn load_json<T: DeserializeOwned + Default>(path: &Path) -> (T, Option<Strin
 /// Load the config. If it fails to parse only because of key bindings / favorites (e.g. a
 /// command id from another version), drop those two fields instead of resetting everything.
 pub fn load_config(path: &Path) -> (Config, Option<String>) {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if serde_json::from_str::<Config>(&text).is_err() {
-            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.remove("keymap");
-                    obj.remove("favorite_commands");
-                }
-                if let Ok(c) = serde_json::from_value::<Config>(v) {
-                    return (c, Some("Some key bindings in config.json were not recognized and were reset".into()));
-                }
-            }
+    if let Ok(text) = std::fs::read_to_string(path)
+        && serde_json::from_str::<Config>(&text).is_err()
+        && let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("keymap");
+            obj.remove("favorite_commands");
+        }
+        if let Ok(c) = serde_json::from_value::<Config>(v) {
+            return (
+                c,
+                Some("Some key bindings in config.json were not recognized and were reset".into()),
+            );
         }
     }
     load_json(path)
@@ -377,10 +393,10 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
         let _ = std::fs::copy(path, path.with_extension("json.bak"));
     }
     std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
     }
     Ok(())
 }
@@ -399,11 +415,16 @@ mod tests {
 
     #[test]
     fn old_appearance_migrates_once() {
-        let mut c: Config =
-            serde_json::from_str(r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#).unwrap();
+        let mut c: Config = serde_json::from_str(
+            r#"{"dark_scheme":"Cockpit Dark","light_scheme":"Paper","ui_font_size":13.0}"#,
+        )
+        .unwrap();
         assert_eq!(c.appearance_version, 0);
         assert!(c.migrate_appearance());
-        assert_eq!((c.dark_scheme.as_str(), c.light_scheme.as_str()), ("System", "Paper"));
+        assert_eq!(
+            (c.dark_scheme.as_str(), c.light_scheme.as_str()),
+            ("System", "Paper")
+        );
         assert!(c.ui_font_follow_system);
         assert!(!c.migrate_appearance());
         let mut big: Config = serde_json::from_str(r#"{"ui_font_size":16.0}"#).unwrap();
@@ -415,12 +436,28 @@ mod tests {
     #[test]
     fn folder_rule_precedence() {
         let mut u = UserData::default();
-        let mut grid = ViewPrefs::default();
-        grid.mode = crate::model::ViewMode::Grid;
-        let mut list = ViewPrefs::default();
-        list.mode = crate::model::ViewMode::List;
-        u.folder_rules.insert("/a".into(), FolderRule { prefs: grid.clone(), recursive: true });
-        u.folder_rules.insert("/a/b".into(), FolderRule { prefs: list.clone(), recursive: false });
+        let grid = ViewPrefs {
+            mode: crate::model::ViewMode::Grid,
+            ..Default::default()
+        };
+        let list = ViewPrefs {
+            mode: crate::model::ViewMode::List,
+            ..Default::default()
+        };
+        u.folder_rules.insert(
+            "/a".into(),
+            FolderRule {
+                prefs: grid.clone(),
+                recursive: true,
+            },
+        );
+        u.folder_rules.insert(
+            "/a/b".into(),
+            FolderRule {
+                prefs: list.clone(),
+                recursive: false,
+            },
+        );
         let d = ViewPrefs::default();
         assert_eq!(u.prefs_for(Path::new("/a/b"), &d), list);
         assert_eq!(u.prefs_for(Path::new("/a/b/c"), &d), grid);
@@ -449,7 +486,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cockpit-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.json");
-        std::fs::write(&p, r#"{"show_hidden": true, "keymap": {"overrides": {"NoSuchCommand": ["Ctrl+K"]}}}"#).unwrap();
+        std::fs::write(
+            &p,
+            r#"{"show_hidden": true, "keymap": {"overrides": {"NoSuchCommand": ["Ctrl+K"]}}}"#,
+        )
+        .unwrap();
         let (c, warn) = load_config(&p);
         assert!(c.show_hidden);
         assert!(warn.is_some());

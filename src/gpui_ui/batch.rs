@@ -12,7 +12,9 @@ impl Cockpit {
         change: impl Fn(&mut Self, String) + 'static,
     ) -> AnyElement {
         let entity = if let Some(entity) = self.fields.get(&key) {
-            if entity.read(cx).value().as_ref() != value && !entity.read(cx).focus_handle(cx).is_focused(window) {
+            if entity.read(cx).value().as_ref() != value
+                && !entity.read(cx).focus_handle(cx).is_focused(window)
+            {
                 entity.update(cx, |s, cx| s.set_value(value, window, cx));
             }
             entity.clone()
@@ -42,7 +44,11 @@ impl Cockpit {
             .child(div().flex_1().child(Input::new(&entity)))
             .into_any_element()
     }
-    fn batch_edit(&mut self, key: String, change: impl FnOnce(&mut crate::ui::batch_rename::BatchRenameState)) {
+    fn batch_edit(
+        &mut self,
+        key: String,
+        change: impl FnOnce(&mut crate::ui::batch_rename::BatchRenameState),
+    ) {
         if let Some(Modal::Batch(state)) = &mut self.modal {
             state.edit(key, change);
         }
@@ -88,9 +94,17 @@ impl Cockpit {
                                 *pad = n.min(64);
                             }
                         }
-                        (Step::Number { template, .. } | Step::Date { template, .. }, "Template") => *template = value,
+                        (
+                            Step::Number { template, .. } | Step::Date { template, .. },
+                            "Template",
+                        ) => *template = value,
                         (Step::Date { format, .. }, "Format") => *format = value,
-                        (Step::Insert { at, .. } | Step::Number { at, .. } | Step::Date { at, .. }, "Position") => {
+                        (
+                            Step::Insert { at, .. }
+                            | Step::Number { at, .. }
+                            | Step::Date { at, .. },
+                            "Position",
+                        ) => {
                             *at = match value.as_str() {
                                 "start" => InsertAt::Start,
                                 "end" => InsertAt::End,
@@ -103,13 +117,25 @@ impl Cockpit {
             })
         })
     }
-    pub(super) fn batch_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(Modal::Batch(state)) = &self.modal else { unreachable!() };
+    pub(super) fn batch_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(Modal::Batch(state)) = &self.modal else {
+            unreachable!()
+        };
         let steps = state.steps.clone();
         let item_count = state.items.len();
         let errors = state.error_count();
         let protect = state.protect_ext;
-        let mut body = div().id("batch-body").max_h(px(480.)).overflow_y_scroll().flex().flex_col().gap_3();
+        let mut body = div()
+            .id("batch-body")
+            .max_h(px(480.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3();
         body = body.child(
             div()
                 .flex()
@@ -118,39 +144,67 @@ impl Cockpit {
                     div()
                         .id("protect")
                         .py_2()
-                        .child(format!("{} Protect extensions", if protect { "☑" } else { "☐" }))
+                        .child(format!(
+                            "{} Protect extensions",
+                            if protect { "☑" } else { "☐" }
+                        ))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.batch_edit("protect".into(), |s| s.protect_ext = !s.protect_ext);
                             cx.notify();
                         })),
                 )
-                .child(div().id("undo-rename").py_2().child("Undo").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(Modal::Batch(s)) = &mut this.modal {
-                        s.undo();
-                        s.recompute();
-                    }
-                    this.fields.clear();
-                    this.field_subscriptions.clear();
-                    cx.notify();
-                })))
-                .child(div().id("redo-rename").py_2().child("Redo").on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(Modal::Batch(s)) = &mut this.modal {
-                        s.redo();
-                        s.recompute();
-                    }
-                    this.fields.clear();
-                    this.field_subscriptions.clear();
-                    cx.notify();
-                }))),
+                .child(
+                    div()
+                        .id("undo-rename")
+                        .py_2()
+                        .child("Undo")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(Modal::Batch(s)) = &mut this.modal {
+                                s.undo();
+                                s.recompute();
+                            }
+                            this.fields.clear();
+                            this.field_subscriptions.clear();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("redo-rename")
+                        .py_2()
+                        .child("Redo")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(Modal::Batch(s)) = &mut this.modal {
+                                s.redo();
+                                s.recompute();
+                            }
+                            this.fields.clear();
+                            this.field_subscriptions.clear();
+                            cx.notify();
+                        })),
+                ),
         );
         let mut add = div().flex().flex_wrap().gap_2();
         let defaults = [
-            Step::Replace { find: String::new(), replace: String::new(), case_sensitive: true },
-            Step::Insert { text: String::new(), at: InsertAt::Start },
+            Step::Replace {
+                find: String::new(),
+                replace: String::new(),
+                case_sensitive: true,
+            },
+            Step::Insert {
+                text: String::new(),
+                at: InsertAt::Start,
+            },
             Step::Remove { first: 0, last: 0 },
             Step::Case(CaseMode::Lower),
             Step::Trim { collapse: false },
-            Step::Number { start: 1, step: 1, pad: 3, at: InsertAt::Start, template: "{n}_".into() },
+            Step::Number {
+                start: 1,
+                step: 1,
+                pad: 3,
+                at: InsertAt::Start,
+                template: "{n}_".into(),
+            },
             Step::Date {
                 source: DateSource::Modified,
                 format: "%Y-%m-%d".into(),
@@ -175,65 +229,86 @@ impl Cockpit {
         }
         body = body.child(add);
         for (index, step) in steps.into_iter().enumerate() {
-            let mut row = div().flex().flex_col().gap_2().p_3().rounded_md().bg(color(self.core.theme.surface)).child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .child(step.title())
-                    .child(div().id(("step-up", index)).px_2().child("↑").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.batch_edit(format!("up-{index}"), |s| {
-                                if index > 0 {
-                                    s.steps.swap(index, index - 1);
-                                }
-                            });
-                            this.fields.clear();
-                            this.field_subscriptions.clear();
-                            cx.notify();
-                        },
-                    )))
-                    .child(div().id(("step-down", index)).px_2().child("↓").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.batch_edit(format!("down-{index}"), |s| {
-                                if index + 1 < s.steps.len() {
-                                    s.steps.swap(index, index + 1);
-                                }
-                            });
-                            this.fields.clear();
-                            this.field_subscriptions.clear();
-                            cx.notify();
-                        },
-                    )))
-                    .child(div().id(("remove-step", index)).child("Remove").on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.batch_edit(format!("remove-{index}"), |s| {
-                                s.steps.remove(index);
-                            });
-                            this.fields.clear();
-                            this.field_subscriptions.clear();
-                            cx.notify();
-                        },
-                    ))),
-            );
+            let mut row = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_md()
+                .bg(color(self.core.theme.surface))
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .child(step.title())
+                        .child(div().id(("step-up", index)).px_2().child("↑").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.batch_edit(format!("up-{index}"), |s| {
+                                    if index > 0 {
+                                        s.steps.swap(index, index - 1);
+                                    }
+                                });
+                                this.fields.clear();
+                                this.field_subscriptions.clear();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().id(("step-down", index)).px_2().child("↓").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.batch_edit(format!("down-{index}"), |s| {
+                                    if index + 1 < s.steps.len() {
+                                        s.steps.swap(index, index + 1);
+                                    }
+                                });
+                                this.fields.clear();
+                                this.field_subscriptions.clear();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(div().id(("remove-step", index)).child("Remove").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.batch_edit(format!("remove-{index}"), |s| {
+                                    s.steps.remove(index);
+                                });
+                                this.fields.clear();
+                                this.field_subscriptions.clear();
+                                cx.notify();
+                            }),
+                        )),
+                );
             let position = match &step {
-                Step::Insert { at, .. } | Step::Number { at, .. } | Step::Date { at, .. } => Some(match at {
-                    InsertAt::Start => "start".into(),
-                    InsertAt::End => "end".into(),
-                    InsertAt::Position(n) => n.to_string(),
-                }),
+                Step::Insert { at, .. } | Step::Number { at, .. } | Step::Date { at, .. } => {
+                    Some(match at {
+                        InsertAt::Start => "start".into(),
+                        InsertAt::End => "end".into(),
+                        InsertAt::Position(n) => n.to_string(),
+                    })
+                }
                 _ => None,
             };
             let fields = match &step {
-                Step::Replace { find, replace, .. } => vec![("Find", find.clone()), ("Replace", replace.clone())],
-                Step::Remove { first, last } => vec![("First", first.to_string()), ("Last", last.to_string())],
+                Step::Replace { find, replace, .. } => {
+                    vec![("Find", find.clone()), ("Replace", replace.clone())]
+                }
+                Step::Remove { first, last } => {
+                    vec![("First", first.to_string()), ("Last", last.to_string())]
+                }
                 Step::Insert { text, .. } => vec![("Text", text.clone())],
-                Step::Number { start, step, pad, template, .. } => vec![
+                Step::Number {
+                    start,
+                    step,
+                    pad,
+                    template,
+                    ..
+                } => vec![
                     ("Start", start.to_string()),
                     ("Step", step.to_string()),
                     ("Padding", pad.to_string()),
                     ("Template", template.clone()),
                 ],
-                Step::Date { format, template, .. } => vec![("Format", format.clone()), ("Template", template.clone())],
+                Step::Date {
+                    format, template, ..
+                } => vec![("Format", format.clone()), ("Template", template.clone())],
                 _ => vec![],
             };
             for (field, value) in fields {
@@ -248,41 +323,55 @@ impl Cockpit {
             }
             let choice = match step {
                 Step::Case(mode) => Some(format!("Case: {mode:?}")),
-                Step::Replace { case_sensitive, .. } => Some(format!("Case sensitive: {case_sensitive}")),
+                Step::Replace { case_sensitive, .. } => {
+                    Some(format!("Case sensitive: {case_sensitive}"))
+                }
                 Step::Trim { collapse } => Some(format!("Collapse spaces: {collapse}")),
                 Step::Date { source, .. } => Some(format!("Date: {source:?}")),
                 _ => None,
             };
             if let Some(label) = choice {
-                row = row.child(div().id(("step-choice", index)).py_2().child(label).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.batch_edit(format!("choice-{index}"), |s| match &mut s.steps[index] {
-                            Step::Case(mode) => {
-                                *mode = match mode {
-                                    CaseMode::Lower => CaseMode::Upper,
-                                    CaseMode::Upper => CaseMode::Title,
-                                    CaseMode::Title => CaseMode::Sentence,
-                                    CaseMode::Sentence => CaseMode::Lower,
+                row = row.child(
+                    div()
+                        .id(("step-choice", index))
+                        .py_2()
+                        .child(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.batch_edit(format!("choice-{index}"), |s| {
+                                match &mut s.steps[index] {
+                                    Step::Case(mode) => {
+                                        *mode = match mode {
+                                            CaseMode::Lower => CaseMode::Upper,
+                                            CaseMode::Upper => CaseMode::Title,
+                                            CaseMode::Title => CaseMode::Sentence,
+                                            CaseMode::Sentence => CaseMode::Lower,
+                                        }
+                                    }
+                                    Step::Replace { case_sensitive, .. } => {
+                                        *case_sensitive = !*case_sensitive
+                                    }
+                                    Step::Trim { collapse } => *collapse = !*collapse,
+                                    Step::Date { source, .. } => {
+                                        *source = match source {
+                                            DateSource::Modified => DateSource::Created,
+                                            DateSource::Created => DateSource::Today,
+                                            DateSource::Today => DateSource::Modified,
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                            }
-                            Step::Replace { case_sensitive, .. } => *case_sensitive = !*case_sensitive,
-                            Step::Trim { collapse } => *collapse = !*collapse,
-                            Step::Date { source, .. } => {
-                                *source = match source {
-                                    DateSource::Modified => DateSource::Created,
-                                    DateSource::Created => DateSource::Today,
-                                    DateSource::Today => DateSource::Modified,
-                                }
-                            }
-                            _ => {}
-                        });
-                        cx.notify();
-                    },
-                )));
+                            });
+                            cx.notify();
+                        })),
+                );
             }
             body = body.child(row);
         }
-        body = body.child(div().mt_2().child(format!("Preview · {item_count} items · {errors} conflicts")));
+        body = body.child(
+            div()
+                .mt_2()
+                .child(format!("Preview · {item_count} items · {errors} conflicts")),
+        );
         let preview = uniform_list(
             "batch-preview",
             item_count,
@@ -295,7 +384,8 @@ impl Cockpit {
                         key.strip_prefix("manual-")
                             .and_then(|s| s.parse::<usize>().ok())
                             .filter(|index| {
-                                !keep.contains(index) && !entity.read(cx).focus_handle(cx).is_focused(window)
+                                !keep.contains(index)
+                                    && !entity.read(cx).focus_handle(cx).is_focused(window)
                             })
                             .map(|_| key.clone())
                     })
@@ -314,12 +404,24 @@ impl Cockpit {
                             (path, name, state.validation_errors()[index].clone())
                         };
                         let key = format!("manual-{index}");
-                        let field = this.field(key.clone(), "New name", name, window, cx, move |this, name| {
-                            this.batch_edit(key.clone(), |s| s.manual[index] = Some(name))
-                        });
+                        let field = this.field(
+                            key.clone(),
+                            "New name",
+                            name,
+                            window,
+                            cx,
+                            move |this, name| {
+                                this.batch_edit(key.clone(), |s| s.manual[index] = Some(name))
+                            },
+                        );
                         div()
                             .h(px(90.))
-                            .child(path.file_name().unwrap_or_default().to_string_lossy().into_owned())
+                            .child(
+                                path.file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            )
                             .child(field)
                             .child(
                                 div()
@@ -351,13 +453,18 @@ impl Cockpit {
                     .flex()
                     .justify_end()
                     .gap_3()
-                    .child(div().id("batch-cancel").px_3().py_2().child("Cancel").on_click(cx.listener(
-                        |this, _, w, cx| {
-                            this.modal = None;
-                            this.focus.focus(w);
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        div()
+                            .id("batch-cancel")
+                            .px_3()
+                            .py_2()
+                            .child("Cancel")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.modal = None;
+                                this.focus.focus(w);
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .id("batch-apply")

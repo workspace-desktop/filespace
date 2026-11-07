@@ -24,12 +24,17 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     let n = items.len();
     let n_cols = n.div_ceil(rows_per_col);
 
-    keyboard(ui, tab, &items, env.focused, &|p, nav| step_columns(p, n, rows_per_col, nav));
+    keyboard(ui, tab, &items, env.focused, &|p, nav| {
+        step_columns(p, n, rows_per_col, nav)
+    });
 
     let rect_of = |k: usize| {
         let c = (k / rows_per_col) as f32;
         let r = (k % rows_per_col) as f32;
-        Rect::from_min_size(egui::pos2(PAD + c * col_w, PAD + r * row_h), vec2(col_w - 8.0, row_h))
+        Rect::from_min_size(
+            egui::pos2(PAD + c * col_w, PAD + r * row_h),
+            vec2(col_w - 8.0, row_h),
+        )
     };
 
     ui.scope(|ui| {
@@ -54,15 +59,34 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     for k in c * rows_per_col..((c + 1) * rows_per_col).min(n) {
                         let e = items[k];
                         let rect = rect_of(k).translate(origin.to_vec2());
-                        let resp = ui.interact(rect, Id::new(("row", tab.id, &e.path)), Sense::click_and_drag());
-                        let icon_rect = Rect::from_center_size(egui::pos2(rect.left() + 8.0 + icon / 2.0, rect.center().y), vec2(icon, icon));
+                        let resp = ui.interact(
+                            rect,
+                            Id::new(("row", tab.id, &e.path)),
+                            Sense::click_and_drag(),
+                        );
+                        let icon_rect = Rect::from_center_size(
+                            egui::pos2(rect.left() + 8.0 + icon / 2.0, rect.center().y),
+                            vec2(icon, icon),
+                        );
                         let text_x = icon_rect.right() + 10.0;
                         let text_w = (rect.right() - text_x - 8.0).max(8.0);
                         let cut = env.is_cut(&e.path);
                         let name = env.display_name(e);
-                        let pre = painter.layout_job(env.name_job(name, theme.text, theme.accent, &env.font, text_w, 1, Align::LEFT));
-                        let drag_zone = Rect::from_x_y_ranges(rect.left()..=text_x + pre.size().x + 6.0, rect.y_range());
-                        let out = item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
+                        let pre = painter.layout_job(env.name_job(
+                            name,
+                            theme.text,
+                            theme.accent,
+                            &env.font,
+                            text_w,
+                            1,
+                            Align::LEFT,
+                        ));
+                        let drag_zone = Rect::from_x_y_ranges(
+                            rect.left()..=text_x + pre.size().x + 6.0,
+                            rect.y_range(),
+                        );
+                        let out =
+                            item_interact(ui, sh, tab, env, &items, k, &resp, drag_zone, origin);
                         if out.drop_ok {
                             hovered_dir = Some(e.path.clone());
                         }
@@ -81,13 +105,32 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         }
                         icons::paint_entry_icon(&ip, icon_rect, e, sh, icon);
                         if tab.rename.as_ref().is_some_and(|r| r.path == e.path) {
-                            let er = Rect::from_x_y_ranges(text_x - 4.0..=rect.right(), rect.y_range().shrink(1.0));
+                            let er = Rect::from_x_y_ranges(
+                                text_x - 4.0..=rect.right(),
+                                rect.y_range().shrink(1.0),
+                            );
                             rename_editor(ui, sh, tab, er, &env.font);
                         } else {
                             let color = item_text_color(theme, selected, cut);
-                            let accent = if selected { theme.selection_text } else { theme.accent };
-                            let g = painter.layout_job(env.name_job(name, color, accent, &env.font, text_w, 1, Align::LEFT));
-                            painter.galley(egui::pos2(text_x, rect.center().y - g.size().y / 2.0), g, color);
+                            let accent = if selected {
+                                theme.selection_text
+                            } else {
+                                theme.accent
+                            };
+                            let g = painter.layout_job(env.name_job(
+                                name,
+                                color,
+                                accent,
+                                &env.font,
+                                text_w,
+                                1,
+                                Align::LEFT,
+                            ));
+                            painter.galley(
+                                egui::pos2(text_x, rect.center().y - g.size().y / 2.0),
+                                g,
+                                color,
+                            );
                         }
                     }
                 }
@@ -100,7 +143,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         return Vec::new();
                     }
                     let ca = ((r.min.x - PAD) / col_w).floor().max(0.0) as usize;
-                    let cb = (((r.max.x - PAD) / col_w).floor().max(0.0) as usize).min(n_cols.saturating_sub(1));
+                    let cb = (((r.max.x - PAD) / col_w).floor().max(0.0) as usize)
+                        .min(n_cols.saturating_sub(1));
                     let mut v = Vec::new();
                     for c in ca..=cb {
                         for k in c * rows_per_col..((c + 1) * rows_per_col).min(n) {

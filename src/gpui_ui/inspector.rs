@@ -95,12 +95,18 @@ impl Preview {
         let pan = rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
         let next = (old * (delta * 0.004).exp()).clamp(0.01, 32.);
         let pointer = pointer - center;
-        self.image_pan = crate::ui::inspector::zoom_pan(pan,
-            egui::vec2(f32::from(pointer.x), f32::from(pointer.y)), old / scale, next / scale);
+        self.image_pan = crate::ui::inspector::zoom_pan(
+            pan,
+            egui::vec2(f32::from(pointer.x), f32::from(pointer.y)),
+            old / scale,
+            next / scale,
+        );
         self.zoom = next;
         self.fit = false;
     }
-    pub fn image_center(&self) -> Point<Pixels> { self.image_bounds.center() }
+    pub fn image_center(&self) -> Point<Pixels> {
+        self.image_bounds.center()
+    }
     pub fn content_bytes(&self) -> u64 {
         self.data
             .as_ref()
@@ -124,10 +130,11 @@ impl Preview {
         }
     }
     pub fn actively_playing(&self) -> bool {
-        self.playing && self.player.as_ref().is_some_and(|player| {
-            let status = player.status();
-            !status.eof && status.error.is_none()
-        })
+        self.playing
+            && self.player.as_ref().is_some_and(|player| {
+                let status = player.status();
+                !status.eof && status.error.is_none()
+            })
     }
     pub fn audio_report(&self) -> serde_json::Value {
         match self.audio.result() {
@@ -222,19 +229,14 @@ impl Preview {
                 );
             }
         }
-
     }
 }
 impl Cockpit {
     pub(super) fn inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bottom = self.core.cfg.inspector_dock == crate::config::InspectorDock::Bottom;
         let mut pane = div()
-            .when(bottom, |s| {
-                s.w_full().h(px(self.core.cfg.inspector_size))
-            })
-            .when(!bottom, |s| {
-                s.w(px(self.core.cfg.inspector_size)).h_full()
-            })
+            .when(bottom, |s| s.w_full().h(px(self.core.cfg.inspector_size)))
+            .when(!bottom, |s| s.w(px(self.core.cfg.inspector_size)).h_full())
             .flex_shrink_0()
             .flex()
             .flex_col();
@@ -245,51 +247,50 @@ impl Cockpit {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Inspector".into());
-        pane = pane
-            .child(
-                div()
-                    .h(px(46.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .bg(color(self.core.theme.surface))
-                    .border_b_1()
-                    .border_color(color(self.core.theme.separator))
-                    .child(self.button("close-inspector", "×", CommandId::ToggleInspector, cx))
-                    .child(
-                        div()
-                            .id("pin")
-                            .px_2()
-                            .cursor_pointer()
-                            .font_family("Phosphor")
-                            .text_size(px(18.))
-                            .child(if self.preview.pinned {
-                                egui_phosphor::regular::PUSH_PIN_SLASH
-                            } else {
-                                egui_phosphor::regular::PUSH_PIN
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.pinned = !this.preview.pinned;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1().truncate().child(title))
-                    .child(self.button("inspector-dock", "⇥", CommandId::ToggleInspectorDock, cx))
-                    .child(
-                        div()
-                            .id("properties-toggle")
-                            .px_2()
-                            .font_family("Phosphor")
-                            .text_size(px(18.))
-                            .child(egui_phosphor::regular::INFO)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.preview.show_properties = !this.preview.show_properties;
-                                cx.notify();
-                            })),
-                    ),
-            );
+        pane = pane.child(
+            div()
+                .h(px(46.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .bg(color(self.core.theme.surface))
+                .border_b_1()
+                .border_color(color(self.core.theme.separator))
+                .child(self.button("close-inspector", "×", CommandId::ToggleInspector, cx))
+                .child(
+                    div()
+                        .id("pin")
+                        .px_2()
+                        .cursor_pointer()
+                        .font_family("Phosphor")
+                        .text_size(px(18.))
+                        .child(if self.preview.pinned {
+                            egui_phosphor::regular::PUSH_PIN_SLASH
+                        } else {
+                            egui_phosphor::regular::PUSH_PIN
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.pinned = !this.preview.pinned;
+                            cx.notify();
+                        })),
+                )
+                .child(div().flex_1().truncate().child(title))
+                .child(self.button("inspector-dock", "⇥", CommandId::ToggleInspectorDock, cx))
+                .child(
+                    div()
+                        .id("properties-toggle")
+                        .px_2()
+                        .font_family("Phosphor")
+                        .text_size(px(18.))
+                        .child(egui_phosphor::regular::INFO)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preview.show_properties = !this.preview.show_properties;
+                            cx.notify();
+                        })),
+                ),
+        );
         let mut media_controls = None;
         let mut content = div()
             .id("preview")
@@ -311,7 +312,12 @@ impl Cockpit {
                 Content::Image => match self.core.assets.image(
                     self.preview.path.as_ref().unwrap(),
                     data.entry.as_ref().and_then(|e| e.modified),
-                    if self.preview.fit { 1600 } else { (self.preview.image_dims.max_elem() * self.preview.zoom).clamp(1600., 4096.) as u32 },
+                    if self.preview.fit {
+                        1600
+                    } else {
+                        (self.preview.image_dims.max_elem() * self.preview.zoom).clamp(1600., 4096.)
+                            as u32
+                    },
                 ) {
                     Asset::Ready { tex, .. } => Some(tex),
                     _ => None,
@@ -325,7 +331,10 @@ impl Cockpit {
             };
             if let Some(image) = texture.and_then(|t| self.images.get(&t.id()).cloned()) {
                 if matches!(data.content, Content::Image) {
-                    let dims = self.core.assets.image_dims(self.preview.path.as_ref().unwrap())
+                    let dims = self
+                        .core
+                        .assets
+                        .image_dims(self.preview.path.as_ref().unwrap())
                         .unwrap_or([image.size(0).width.0 as u32, image.size(0).height.0 as u32]);
                     self.preview.image_dims = egui::vec2(dims[0] as f32, dims[1] as f32);
                     content = image_canvas(&self.preview, image, window, cx);
@@ -368,7 +377,11 @@ impl Cockpit {
                                     .px_2()
                                     .child("−")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let (_, zoom) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
+                                        let (_, zoom) = image_geometry(
+                                            &this.preview,
+                                            this.preview.image_bounds,
+                                            window.scale_factor(),
+                                        );
                                         this.preview.fit = false;
                                         this.preview.zoom = (zoom / 1.25).max(0.01);
                                         cx.notify();
@@ -387,7 +400,11 @@ impl Cockpit {
                             )
                             .child(div().id("image-in").px_2().child("+").on_click(cx.listener(
                                 |this, _, window, cx| {
-                                    let (_, zoom) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
+                                    let (_, zoom) = image_geometry(
+                                        &this.preview,
+                                        this.preview.image_bounds,
+                                        window.scale_factor(),
+                                    );
                                     this.preview.fit = false;
                                     this.preview.zoom = (zoom * 1.25).min(32.);
                                     cx.notify();
@@ -536,8 +553,16 @@ impl Cockpit {
                         .min_h_0()
                         .child(list);
                 }
-                Content::Font(font) => { content = content.child(format!("{} · {} · Font specimens are available in the main egui edition.", font.family, font.style)); }
-                Content::Model(_) => { content = content.child("Interactive 3D preview is available in the main egui edition."); }
+                Content::Font(font) => {
+                    content = content.child(format!(
+                        "{} · {} · Font specimens are available in the main egui edition.",
+                        font.family, font.style
+                    ));
+                }
+                Content::Model(_) => {
+                    content = content
+                        .child("Interactive 3D preview is available in the main egui edition.");
+                }
                 Content::Unsupported { reason } => {
                     content = content.child(
                         reason
@@ -908,12 +933,27 @@ fn image_geometry(preview: &Preview, bounds: Bounds<Pixels>, scale: f32) -> (egu
     let fit = crate::ui::inspector::fit_zoom(preview.image_dims, view, scale);
     let zoom = if preview.fit { fit } else { preview.zoom };
     let display = preview.image_dims * (zoom / scale);
-    let pan = if preview.fit { egui::Vec2::ZERO } else { preview.image_pan };
+    let pan = if preview.fit {
+        egui::Vec2::ZERO
+    } else {
+        preview.image_pan
+    };
     let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
     let pan = pan.clamp(-limit, limit);
-    (egui::Rect::from_center_size(egui::pos2(f32::from(bounds.center().x), f32::from(bounds.center().y)) + pan, display), zoom)
+    (
+        egui::Rect::from_center_size(
+            egui::pos2(f32::from(bounds.center().x), f32::from(bounds.center().y)) + pan,
+            display,
+        ),
+        zoom,
+    )
 }
-fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx: &mut Context<Cockpit>) -> Stateful<Div> {
+fn image_canvas(
+    preview: &Preview,
+    image: Arc<RenderImage>,
+    window: &Window,
+    cx: &mut Context<Cockpit>,
+) -> Stateful<Div> {
     let dims = preview.image_dims;
     let fit = preview.fit;
     let zoom = preview.zoom;
@@ -921,67 +961,132 @@ fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx:
     let checker = preview.checker;
     let scale = window.scale_factor();
     let view = cx.entity().downgrade();
-    let paint = canvas(move |bounds, _, cx| {
-        let _ = view.update(cx, |this, _| this.preview.image_bounds = bounds);
-    }, move |bounds, _, window, _| {
-        let view = egui::vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
-        let zoom = if fit { crate::ui::inspector::fit_zoom(dims, view, scale) } else { zoom };
-        let display = dims * (zoom / scale);
-        let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
-        let pan = if fit { egui::Vec2::ZERO } else { pan.clamp(-limit, limit) };
-        let image_bounds = Bounds::new(bounds.center() + point(px(pan.x - display.x / 2.), px(pan.y - display.y / 2.)), size(px(display.x), px(display.y)));
-        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            if checker {
-                let shown = image_bounds.intersect(&bounds);
-                for y in 0..(f32::from(shown.size.height) / 12.).ceil() as usize {
-                    for x in 0..(f32::from(shown.size.width) / 12.).ceil() as usize {
-                        let cell = Bounds::new(shown.origin + point(px(x as f32 * 12.), px(y as f32 * 12.)), size(px(12.), px(12.))).intersect(&shown);
-                        window.paint_quad(fill(cell, if (x+y)%2 == 0 { rgb(0x454545) } else { rgb(0x666666) }));
+    let paint = canvas(
+        move |bounds, _, cx| {
+            let _ = view.update(cx, |this, _| this.preview.image_bounds = bounds);
+        },
+        move |bounds, _, window, _| {
+            let view = egui::vec2(f32::from(bounds.size.width), f32::from(bounds.size.height));
+            let zoom = if fit {
+                crate::ui::inspector::fit_zoom(dims, view, scale)
+            } else {
+                zoom
+            };
+            let display = dims * (zoom / scale);
+            let limit = ((display - view) * 0.5).max(egui::Vec2::ZERO);
+            let pan = if fit {
+                egui::Vec2::ZERO
+            } else {
+                pan.clamp(-limit, limit)
+            };
+            let image_bounds = Bounds::new(
+                bounds.center() + point(px(pan.x - display.x / 2.), px(pan.y - display.y / 2.)),
+                size(px(display.x), px(display.y)),
+            );
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if checker {
+                    let shown = image_bounds.intersect(&bounds);
+                    for y in 0..(f32::from(shown.size.height) / 12.).ceil() as usize {
+                        for x in 0..(f32::from(shown.size.width) / 12.).ceil() as usize {
+                            let cell = Bounds::new(
+                                shown.origin + point(px(x as f32 * 12.), px(y as f32 * 12.)),
+                                size(px(12.), px(12.)),
+                            )
+                            .intersect(&shown);
+                            window.paint_quad(fill(
+                                cell,
+                                if (x + y) % 2 == 0 {
+                                    rgb(0x454545)
+                                } else {
+                                    rgb(0x666666)
+                                },
+                            ));
+                        }
                     }
                 }
-            }
-            let _ = window.paint_image(image_bounds, Corners::default(), image.clone(), 0, false);
-            if display.x > view.x + 1. || display.y > view.y + 1. {
-                let factor = (100. / display.x).min(75. / display.y);
-                let mini = Bounds::new(bounds.bottom_right() - point(px(display.x * factor + 8.), px(display.y * factor + 8.)), size(px(display.x * factor), px(display.y * factor)));
-                window.paint_quad(fill(mini, rgb(0x222222)));
-                let _ = window.paint_image(mini, Corners::default(), image.clone(), 0, false);
-                let shown = image_bounds.intersect(&bounds);
-                let rect = Bounds::new(mini.origin + (shown.origin - image_bounds.origin) * factor, size(shown.size.width * factor, shown.size.height * factor));
-                window.paint_quad(outline(rect, rgb(0xffffff), BorderStyle::Solid));
-            }
-        });
-    }).size_full();
-    div().id("preview-image").relative().flex_1().min_h_0().overflow_hidden().child(paint)
+                let _ =
+                    window.paint_image(image_bounds, Corners::default(), image.clone(), 0, false);
+                if display.x > view.x + 1. || display.y > view.y + 1. {
+                    let factor = (100. / display.x).min(75. / display.y);
+                    let mini = Bounds::new(
+                        bounds.bottom_right()
+                            - point(px(display.x * factor + 8.), px(display.y * factor + 8.)),
+                        size(px(display.x * factor), px(display.y * factor)),
+                    );
+                    window.paint_quad(fill(mini, rgb(0x222222)));
+                    let _ = window.paint_image(mini, Corners::default(), image.clone(), 0, false);
+                    let shown = image_bounds.intersect(&bounds);
+                    let rect = Bounds::new(
+                        mini.origin + (shown.origin - image_bounds.origin) * factor,
+                        size(shown.size.width * factor, shown.size.height * factor),
+                    );
+                    window.paint_quad(outline(rect, rgb(0xffffff), BorderStyle::Solid));
+                }
+            });
+        },
+    )
+    .size_full();
+    div()
+        .id("preview-image")
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .child(paint)
         .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
             let delta = f32::from(event.delta.pixel_delta(px(20.)).y);
-            this.preview.zoom_image(delta, event.position, window.scale_factor());
-            cx.stop_propagation(); cx.notify();
+            this.preview
+                .zoom_image(delta, event.position, window.scale_factor());
+            cx.stop_propagation();
+            cx.notify();
         }))
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
-            let bounds = this.preview.image_bounds;
-            let (display, _) = image_geometry(&this.preview, bounds, window.scale_factor());
-            let factor = (100. / display.width()).min(75. / display.height());
-            let mini = Bounds::new(bounds.bottom_right() - point(px(display.width() * factor + 8.), px(display.height() * factor + 8.)), size(px(display.width() * factor), px(display.height() * factor)));
-            if (display.width() > f32::from(bounds.size.width) + 1. || display.height() > f32::from(bounds.size.height) + 1.) && mini.contains(&event.position) {
-                let local = event.position - mini.origin;
-                this.preview.image_pan = display.size() * 0.5 - egui::vec2(f32::from(local.x), f32::from(local.y)) / factor;
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                let bounds = this.preview.image_bounds;
+                let (display, _) = image_geometry(&this.preview, bounds, window.scale_factor());
+                let factor = (100. / display.width()).min(75. / display.height());
+                let mini = Bounds::new(
+                    bounds.bottom_right()
+                        - point(
+                            px(display.width() * factor + 8.),
+                            px(display.height() * factor + 8.),
+                        ),
+                    size(px(display.width() * factor), px(display.height() * factor)),
+                );
+                if (display.width() > f32::from(bounds.size.width) + 1.
+                    || display.height() > f32::from(bounds.size.height) + 1.)
+                    && mini.contains(&event.position)
+                {
+                    let local = event.position - mini.origin;
+                    this.preview.image_pan = display.size() * 0.5
+                        - egui::vec2(f32::from(local.x), f32::from(local.y)) / factor;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if event.click_count == 2 {
+                    this.preview.fit = !this.preview.fit;
+                    this.preview.zoom = 1.;
+                    this.preview.image_pan = egui::Vec2::ZERO;
+                } else {
+                    let (rect, _) = image_geometry(
+                        &this.preview,
+                        this.preview.image_bounds,
+                        window.scale_factor(),
+                    );
+                    let center = this.preview.image_bounds.center();
+                    this.preview.image_pan =
+                        rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
+                    this.preview.pan = Some((
+                        event.position,
+                        point(px(this.preview.image_pan.x), px(this.preview.image_pan.y)),
+                    ));
+                }
                 cx.stop_propagation();
                 cx.notify();
-                return;
-            }
-            if event.click_count == 2 {
-                this.preview.fit = !this.preview.fit;
-                this.preview.zoom = 1.;
-                this.preview.image_pan = egui::Vec2::ZERO;
-            } else {
-                let (rect, _) = image_geometry(&this.preview, this.preview.image_bounds, window.scale_factor());
-                let center = this.preview.image_bounds.center();
-                this.preview.image_pan = rect.center() - egui::pos2(f32::from(center.x), f32::from(center.y));
-                this.preview.pan = Some((event.position, point(px(this.preview.image_pan.x), px(this.preview.image_pan.y))));
-            }
-            cx.stop_propagation(); cx.notify();
-        }))
+            }),
+        )
         .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
             if event.pressed_button == Some(MouseButton::Left) {
                 if let Some((start, offset)) = this.preview.pan {
@@ -989,9 +1094,14 @@ fn image_canvas(preview: &Preview, image: Arc<RenderImage>, window: &Window, cx:
                     this.preview.image_pan = egui::vec2(f32::from(pan.x), f32::from(pan.y));
                     cx.notify();
                 }
-            } else { this.preview.pan = None; }
+            } else {
+                this.preview.pan = None;
+            }
         }))
-        .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.preview.pan = None))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.preview.pan = None),
+        )
 }
 
 #[cfg(test)]

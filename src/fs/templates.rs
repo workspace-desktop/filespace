@@ -29,7 +29,9 @@ fn scan_level(dir: &Path, depth: usize) -> Vec<TemplateNode> {
     if depth >= MAX_DEPTH {
         return Vec::new();
     }
-    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for ent in rd.flatten() {
         let name = ent.file_name().to_string_lossy().into_owned();
@@ -38,14 +40,26 @@ fn scan_level(dir: &Path, depth: usize) -> Vec<TemplateNode> {
         }
         let path = ent.path();
         // follow symlinks (to files and folders)
-        let Ok(meta) = fs::metadata(&path) else { continue };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
         if meta.is_dir() {
             let children = scan_level(&path, depth + 1);
             if !children.is_empty() {
-                out.push(TemplateNode { label: name, path, children, is_dir: true });
+                out.push(TemplateNode {
+                    label: name,
+                    path,
+                    children,
+                    is_dir: true,
+                });
             }
         } else if meta.is_file() {
-            out.push(TemplateNode { label: label_for(&name), path, children: Vec::new(), is_dir: false });
+            out.push(TemplateNode {
+                label: label_for(&name),
+                path,
+                children: Vec::new(),
+                is_dir: false,
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -70,10 +84,16 @@ fn label_for(name: &str) -> String {
 pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
     let meta = fs::metadata(template)?;
     if !meta.is_file() {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "template is not a regular file"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "template is not a regular file",
+        ));
     }
     if !fs::metadata(dest_dir)?.is_dir() {
-        return Err(io::Error::new(ErrorKind::NotADirectory, "destination is not a folder"));
+        return Err(io::Error::new(
+            ErrorKind::NotADirectory,
+            "destination is not a folder",
+        ));
     }
     let name = template
         .file_name()
@@ -88,7 +108,8 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let res = io::copy(&mut src, &mut out).and_then(|_| out.set_permissions(meta.permissions()));
+        let res =
+            io::copy(&mut src, &mut out).and_then(|_| out.set_permissions(meta.permissions()));
         if let Err(e) = res {
             drop(out);
             let _ = fs::remove_file(&dest);
@@ -96,11 +117,16 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
         }
         return Ok(dest);
     }
-    Err(io::Error::new(ErrorKind::AlreadyExists, "could not find a free name"))
+    Err(io::Error::new(
+        ErrorKind::AlreadyExists,
+        "could not find a free name",
+    ))
 }
 
 /// Double extensions that are kept together when making names unique.
-const DOUBLE_EXTS: &[&str] = &["tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.Z", "tar.lz4", "tar.br"];
+const DOUBLE_EXTS: &[&str] = &[
+    "tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz", "tar.lzma", "tar.Z", "tar.lz4", "tar.br",
+];
 
 /// Split a file name into (stem, extension-with-dot). Hidden names without a further dot
 /// (".bashrc") and names without a dot have an empty extension; `.tar.gz`-style double
@@ -146,13 +172,20 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cockpit-tpl-{tag}-{}-{}", std::process::id(), rand_suffix()));
+        let d = std::env::temp_dir().join(format!(
+            "cockpit-tpl-{tag}-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
         fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn rand_suffix() -> u128 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     }
 
     #[test]
@@ -200,7 +233,17 @@ mod tests {
 
         let nodes = scan(&d);
         let labels: Vec<_> = nodes.iter().map(|n| n.label.as_str()).collect();
-        assert_eq!(labels, vec!["b-folder", "Office", "alpha", "Makefile", "Text File", "zlink"]);
+        assert_eq!(
+            labels,
+            vec![
+                "b-folder",
+                "Office",
+                "alpha",
+                "Makefile",
+                "Text File",
+                "zlink"
+            ]
+        );
         let office = &nodes[1];
         assert!(office.is_dir);
         assert_eq!(office.children.len(), 1);
@@ -223,7 +266,10 @@ mod tests {
         let a = instantiate(&tpl, &dest).unwrap();
         assert_eq!(a, dest.join("Script.sh"));
         assert_eq!(fs::read_to_string(&a).unwrap(), "#!/bin/sh\necho hi\n");
-        assert_eq!(fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
         let b = instantiate(&tpl, &dest).unwrap();
         assert_eq!(b, dest.join("Script (2).sh"));
         assert!(instantiate(&tpl_dir, &dest).is_err());

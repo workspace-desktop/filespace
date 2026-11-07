@@ -41,7 +41,7 @@ a release requirement.
   toggles.
 - **Starred** files and folders: right-click → Add to Starred; open the Starred
   collection below Recent in the sidebar. Stars persist between launches and follow
-  renames/moves performed in Cockpit. External renames are path-based and require restarring.
+  renames/moves performed in Cockpit. External renames are path-based and require starring the item again.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
@@ -151,8 +151,34 @@ Its upstream licenses are included.
 
 ## Build and install
 
+### Requirements
+
+- Rust 1.95 or newer (`rustup update stable`) and a C/C++ compiler.
+- A Wayland or X11 desktop with OpenGL. The egui edition loads Wayland, X11,
+  xkbcommon and GL libraries at runtime and needs no development headers to build.
+- The experimental GPUI edition (`--features gpui-ui`) additionally needs `pkg-config`
+  and the xkbcommon, xkbcommon-x11, fontconfig and freetype development files:
+
 ```sh
-cargo run --release -- ~/Downloads        # run from the source tree
+# Arch
+sudo pacman -S --needed base-devel pkgconf libxkbcommon libxkbcommon-x11 fontconfig freetype2
+# Debian/Ubuntu
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+  libfontconfig-dev libfreetype-dev
+# Fedora
+sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
+  libxkbcommon-x11-devel fontconfig-devel freetype-devel
+```
+
+Optional tools, used only when present: `bsdtar` (libarchive), `tar`, `zip`, `unzip`,
+`7z` and `unrar` for archives; libmpv for embedded playback; `ffmpeg` for audio
+visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
+thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-control status.
+
+### Build
+
+```sh
+cargo run --locked --release -- ~/Downloads        # run from the source tree
 ./packaging/install.sh                    # install to ~/.local (binary + .desktop entry)
 ./packaging/install.sh --default          # also make it the default handler for folders
 ```
@@ -174,6 +200,8 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
 - Moving across filesystems syncs the copies to disk before removing anything. A source
   that changed during the copy is kept.
 - Overwritten items go to the trash, so Undo can bring them back.
+- Undo checks the identity, size and modification time captured when a file was
+  created and skips changed files.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
   devices) are never opened. Opt-in source control runs only the tools you installed and
   configured, never commands named by a repository's own config.
@@ -228,7 +256,7 @@ same name. Subfolders become submenus. Hidden files and `*~` backups are ignored
 | Trash / delete permanently | Delete / Shift+Delete |
 | Copy path | Ctrl+Shift+C |
 | Hidden files | Ctrl+H |
-| Views | Ctrl+1 … Ctrl+4 |
+| Views | Ctrl+1 … Ctrl+5 |
 | Terminal here | F4, Ctrl+Alt+T |
 
 You can rebind everything under Options → Key Bindings.
@@ -280,3 +308,9 @@ This does not delete folders or change bookmarks.
 
 Cockpit is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
 upstream MIT/Apache-2.0 licenses.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and pull-request
+guidelines, [SECURITY.md](SECURITY.md) for private vulnerability reporting, and
+[CHANGELOG.md](CHANGELOG.md) for changes toward the first release.

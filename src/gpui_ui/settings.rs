@@ -2,7 +2,12 @@ use super::dialogs::Modal;
 use super::*;
 use crate::ui::options::{Kind, SETTINGS};
 impl Cockpit {
-    pub(super) fn edit_setting(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn edit_setting(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cfg = &mut self.core.cfg;
         let value = match SETTINGS[index].kind {
             Kind::Bool(get, set) => {
@@ -21,8 +26,16 @@ impl Cockpit {
                 "Dark color scheme" | "Light color scheme" => {
                     let dark = SETTINGS[index].label.starts_with("Dark");
                     let names = crate::ui::theme::scheme_names_for(dark);
-                    let field = if dark { &mut cfg.dark_scheme } else { &mut cfg.light_scheme };
-                    let next = names.iter().position(|x| x == field).map(|i| (i + 1) % names.len()).unwrap_or(0);
+                    let field = if dark {
+                        &mut cfg.dark_scheme
+                    } else {
+                        &mut cfg.light_scheme
+                    };
+                    let next = names
+                        .iter()
+                        .position(|x| x == field)
+                        .map(|i| (i + 1) % names.len())
+                        .unwrap_or(0);
                     if let Some(name) = names.get(next) {
                         *field = name.clone();
                     }
@@ -51,7 +64,9 @@ impl Cockpit {
     pub(super) fn save_setting(&mut self, index: usize, text: &str) -> Result<(), String> {
         match SETTINGS[index].kind {
             Kind::Slider { set, min, max, .. } => {
-                let value = text.parse::<f32>().map_err(|_| "Enter a number".to_owned())?;
+                let value = text
+                    .parse::<f32>()
+                    .map_err(|_| "Enter a number".to_owned())?;
                 if !value.is_finite() || value < min || value > max {
                     return Err(format!("Enter a value between {min} and {max}"));
                 }
@@ -60,13 +75,19 @@ impl Cockpit {
             Kind::Text { field, .. } => *field(&mut self.core.cfg) = text.to_owned(),
             Kind::Custom(_) => {
                 if SETTINGS[index].label == "Date format" {
-                    if chrono::format::StrftimeItems::new(text).any(|x| matches!(x, chrono::format::Item::Error)) {
+                    if chrono::format::StrftimeItems::new(text)
+                        .any(|x| matches!(x, chrono::format::Item::Error))
+                    {
                         return Err("Invalid date format".into());
                     }
                     self.core.cfg.date_format = text.to_owned();
                 } else {
-                    self.core.cfg.search_ignore =
-                        text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+                    self.core.cfg.search_ignore = text
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
                 }
             }
             _ => {}

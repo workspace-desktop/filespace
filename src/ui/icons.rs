@@ -36,35 +36,50 @@ pub enum Category {
 pub fn category_of_ext(ext: &str) -> Category {
     use Category::*;
     match ext {
-        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff" | "tga" | "qoi" | "pbm" | "pgm"
-        | "ppm" | "pnm" | "pam" | "exr" | "hdr" | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
+        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif"
+        | "tiff" | "tga" | "qoi" | "pbm" | "pgm" | "ppm" | "pnm" | "pam" | "exr" | "hdr"
+        | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
         | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp" | "ogv" | "ts_video" => Video,
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff" | "aif" | "mid" | "midi" | "ape" => Audio,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst" | "7z" | "rar" | "lz" | "lzma" | "lz4"
-        | "cab" | "ar" | "cpio" | "z" => Archive,
-        "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar" | "war" => Package,
+        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
+        | "ogv" | "ts_video" => Video,
+        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
+        | "aif" | "mid" | "midi" | "ape" => Audio,
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst"
+        | "7z" | "rar" | "lz" | "lzma" | "lz4" | "cab" | "ar" | "cpio" | "z" => Archive,
+        "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar"
+        | "war" => Package,
         "pdf" | "xps" | "djvu" => Pdf,
-        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx"
-        | "go" | "java" | "kt" | "kts" | "scala" | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl" | "pm" | "lua"
-        | "r" | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj" | "el" | "lisp" | "scm" | "sql"
-        | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte"
-        | "cmake" | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed" | "patch" | "diff" => Code,
+        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc"
+        | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "kts" | "scala"
+        | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl" | "pm" | "lua" | "r"
+        | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj"
+        | "el" | "lisp" | "scm" | "sql" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
+        | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte" | "cmake"
+        | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed"
+        | "patch" | "diff" => Code,
         "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "wasm" => Web,
-        "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "sub" | "asc" | "rtf" => Text,
+        "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "sub" | "asc" | "rtf" => {
+            Text
+        }
         "md" | "markdown" | "mdx" | "org" | "adoc" => Markdown,
         "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "ods" | "fods" | "numbers" => Spreadsheet,
         "ppt" | "pptx" | "odp" | "fodp" | "key" => Presentation,
         "doc" | "docx" | "odt" | "fodt" | "pages" | "epub" | "mobi" | "azw3" | "wpd" => Document,
         "ttf" | "otf" | "woff" | "woff2" | "pcf" | "bdf" | "pfb" => Font,
-        "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd_disk" | "vhdx" | "squashfs" | "appimage" => DiskImage,
-        "exe" | "msi" | "bin" | "run" | "elf" | "so" | "dll" | "o" | "a" | "ko" | "out" => Executable,
-        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "config" | "env" | "properties" | "desktop"
-        | "service" | "rules" | "lock" | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore" | "plist" | "reg" => Config,
-        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather" | "h5" | "hdf5" | "npy" | "npz" => {
-            Database
+        "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd_disk" | "vhdx" | "squashfs"
+        | "appimage" => DiskImage,
+        "exe" | "msi" | "bin" | "run" | "elf" | "so" | "dll" | "o" | "a" | "ko" | "out" => {
+            Executable
         }
-        "pem" | "crt" | "cer" | "der" | "key_file" | "pub" | "gpg" | "pgp" | "sig" | "p12" | "pfx" | "kdbx" => Key,
+        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf"
+        | "config" | "env" | "properties" | "desktop" | "service" | "rules" | "lock"
+        | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore" | "plist" | "reg" => {
+            Config
+        }
+        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather"
+        | "h5" | "hdf5" | "npy" | "npz" => Database,
+        "pem" | "crt" | "cer" | "der" | "key_file" | "pub" | "gpg" | "pgp" | "sig" | "p12"
+        | "pfx" | "kdbx" => Key,
         _ => Other,
     }
 }
@@ -80,10 +95,12 @@ pub fn category(entry: &Entry) -> Category {
             if c == Category::Other {
                 let lower = entry.name.to_ascii_lowercase();
                 match lower.as_str() {
-                    "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt" | "pkgbuild" | "rakefile" => {
+                    "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt"
+                    | "pkgbuild" | "rakefile" => {
                         return Category::Code;
                     }
-                    "readme" | "license" | "licence" | "copying" | "authors" | "changelog" | "news" | "todo" => {
+                    "readme" | "license" | "licence" | "copying" | "authors" | "changelog"
+                    | "news" | "todo" => {
                         return Category::Text;
                     }
                     _ => {}
@@ -106,7 +123,11 @@ fn shade(c: Color32, theme: &Theme) -> Color32 {
     } else {
         // darken for light backgrounds
         let f = 0.78;
-        Color32::from_rgb((c.r() as f32 * f) as u8, (c.g() as f32 * f) as u8, (c.b() as f32 * f) as u8)
+        Color32::from_rgb(
+            (c.r() as f32 * f) as u8,
+            (c.g() as f32 * f) as u8,
+            (c.b() as f32 * f) as u8,
+        )
     }
 }
 
@@ -126,7 +147,9 @@ fn code_glyph(ext: &str) -> (&'static str, Color32) {
         "java" | "kt" | "kts" | "scala" => (ph::FILE_CODE, rgb(0xe0, 0x8a, 0x4c)),
         "sql" => (ph::FILE_SQL, rgb(0xe5, 0xc0, 0x7b)),
         "vue" => (ph::FILE_VUE, rgb(0x41, 0xb8, 0x83)),
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => (ph::TERMINAL_WINDOW, rgb(0x8c, 0xd0, 0x6a)),
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => {
+            (ph::TERMINAL_WINDOW, rgb(0x8c, 0xd0, 0x6a))
+        }
         "rb" => (ph::FILE_CODE, rgb(0xe0, 0x5a, 0x5a)),
         "php" => (ph::FILE_CODE, rgb(0x8f, 0x93, 0xd8)),
         "lua" => (ph::FILE_CODE, rgb(0x5d, 0x7b, 0xe0)),
@@ -174,7 +197,14 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
         ),
         Text => (ph::FILE_TXT, rgb(0xb4, 0xbc, 0xc6)),
         Markdown => (ph::FILE_MD, rgb(0x8a, 0xb4, 0xf0)),
-        Spreadsheet => (if ext == "csv" || ext == "tsv" { ph::FILE_CSV } else { ph::FILE_XLS }, rgb(0x4c, 0xc0, 0x6c)),
+        Spreadsheet => (
+            if ext == "csv" || ext == "tsv" {
+                ph::FILE_CSV
+            } else {
+                ph::FILE_XLS
+            },
+            rgb(0x4c, 0xc0, 0x6c),
+        ),
         Presentation => (ph::FILE_PPT, rgb(0xf0, 0x88, 0x3e)),
         Document => (ph::FILE_DOC, rgb(0x5a, 0x92, 0xe8)),
         Font => (ph::TEXT_AA, rgb(0xd0, 0xa8, 0xe0)),
@@ -223,7 +253,10 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut S
     let theme = sh.theme;
     let remote = entry.is_dir()
         && !entry.is_symlink
-        && sh.mounts.iter().any(|m| m.mount_point == entry.path && crate::ui::sysicons::is_network_fs(&m.fs_type));
+        && sh
+            .mounts
+            .iter()
+            .any(|m| m.mount_point == entry.path && crate::ui::sysicons::is_network_fs(&m.fs_type));
     sh.assets.icons.set_palette(theme.text, theme.accent);
     let icon = sh.assets.icons.entry_icon(entry, size, remote);
     let drawn = match icon {
@@ -240,7 +273,13 @@ pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut S
 
 /// Draw a theme icon fitted into a `size` square centered at `center`; symbolic icons are tinted
 /// with `tint`. Returns the painted rect.
-pub fn paint_sys_icon(painter: &Painter, icon: &crate::ui::sysicons::SysIcon, center: Pos2, size: f32, tint: Color32) -> Rect {
+pub fn paint_sys_icon(
+    painter: &Painter,
+    icon: &crate::ui::sysicons::SysIcon,
+    center: Pos2,
+    size: f32,
+    tint: Color32,
+) -> Rect {
     use egui::emath::GuiRounding;
     let [w, h] = icon.tex.size();
     let s = size / (w.max(h).max(1) as f32);
@@ -248,7 +287,12 @@ pub fn paint_sys_icon(painter: &Painter, icon: &crate::ui::sysicons::SysIcon, ce
     let r = Rect::from_center_size(center, vec2(w as f32 * s, h as f32 * s));
     let r = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size());
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.image(icon.tex.id(), r, uv, if icon.symbolic { tint } else { Color32::WHITE });
+    painter.image(
+        icon.tex.id(),
+        r,
+        uv,
+        if icon.symbolic { tint } else { Color32::WHITE },
+    );
     r
 }
 
@@ -271,7 +315,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, s
     paint_glyph(painter, rect, entry, theme, size);
     if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
         let c = rect.center();
-        paint_link_overlay(painter, Pos2::new(c.x - size * 0.5, c.y + size * 0.5), size, theme);
+        paint_link_overlay(
+            painter,
+            Pos2::new(c.x - size * 0.5, c.y + size * 0.5),
+            size,
+            theme,
+        );
     }
 }
 
@@ -280,22 +329,55 @@ fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size
     let (glyph, color) = icon_for(entry, theme);
     let c = rect.center();
     if entry.is_dir() {
-        painter.text(c, Align2::CENTER_CENTER, glyph, FontId::new(size, fill_family()), color);
+        painter.text(
+            c,
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::new(size, fill_family()),
+            color,
+        );
         if let Some(badge) = special_folder_badge(entry) {
             let dark = Color32::from_black_alpha(150);
-            painter.text(c + vec2(0.0, size * 0.08), Align2::CENTER_CENTER, badge, FontId::proportional(size * 0.42), dark);
+            painter.text(
+                c + vec2(0.0, size * 0.08),
+                Align2::CENTER_CENTER,
+                badge,
+                FontId::proportional(size * 0.42),
+                dark,
+            );
         }
     } else {
-        painter.text(c, Align2::CENTER_CENTER, glyph, FontId::proportional(size), color);
+        painter.text(
+            c,
+            Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(size),
+            color,
+        );
     }
 }
 
 /// Small arrow badge in the bottom-left corner (anchor = bottom-left of the icon).
 pub fn paint_link_overlay(painter: &Painter, bottom_left: Pos2, size: f32, theme: &Theme) {
     let s = (size * 0.48).max(8.0);
-    let r = Rect::from_min_size(Pos2::new(bottom_left.x - 1.0, bottom_left.y - s + 1.0), vec2(s, s));
-    painter.rect(r, 2.0, theme.bg, Stroke::new(1.0, theme.text_dim), egui::StrokeKind::Inside);
-    painter.text(r.center(), Align2::CENTER_CENTER, ph::ARROW_UP_RIGHT, FontId::proportional(s * 0.8), theme.text);
+    let r = Rect::from_min_size(
+        Pos2::new(bottom_left.x - 1.0, bottom_left.y - s + 1.0),
+        vec2(s, s),
+    );
+    painter.rect(
+        r,
+        2.0,
+        theme.bg,
+        Stroke::new(1.0, theme.text_dim),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        ph::ARROW_UP_RIGHT,
+        FontId::proportional(s * 0.8),
+        theme.text,
+    );
 }
 
 fn friendly_ext(ext: &str) -> Option<&'static str> {
@@ -399,7 +481,9 @@ pub fn type_label_ext(ext: &str) -> String {
     match ext {
         "/" => "Folder".into(),
         "" => "File".into(),
-        e => friendly_ext(e).map(str::to_string).unwrap_or_else(|| format!("{} file", e.to_uppercase())),
+        e => friendly_ext(e)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{} file", e.to_uppercase())),
     }
 }
 

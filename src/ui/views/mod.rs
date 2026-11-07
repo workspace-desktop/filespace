@@ -8,8 +8,8 @@
 //!   `origin` passed around converts content space to screen space.
 //! - The background is interacted first (lowest), rows after it, editors last (topmost).
 
-pub mod details;
 pub mod columns;
+pub mod details;
 pub mod grid;
 pub mod list;
 pub mod tree;
@@ -21,7 +21,10 @@ use crate::model::{Entry, ScanState};
 use crate::ui::{FileDrag, Shared, Theme};
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
-use egui::{Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
+use egui::{
+    Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
+    Ui, Vec2, vec2,
+};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -64,7 +67,13 @@ pub fn span(a: usize, b: usize) -> std::ops::RangeInclusive<usize> {
 }
 
 /// Apply a click on `paths[target]` (display order) to `sel`/`anchor`.
-pub fn click_select(sel: &mut HashSet<PathBuf>, anchor: &mut Option<PathBuf>, paths: &[&Path], target: usize, kind: ClickKind) {
+pub fn click_select(
+    sel: &mut HashSet<PathBuf>,
+    anchor: &mut Option<PathBuf>,
+    paths: &[&Path],
+    target: usize,
+    kind: ClickKind,
+) {
     let Some(&t) = paths.get(target) else { return };
     match kind {
         ClickKind::Replace => {
@@ -107,8 +116,16 @@ pub fn move_select(
 ) {
     let Some(&t) = paths.get(target) else { return };
     if shift {
-        let a = anchor.as_deref().and_then(|a| position_of(paths, a)).or(from).unwrap_or(target);
-        if anchor.as_deref().and_then(|a| position_of(paths, a)).is_none() {
+        let a = anchor
+            .as_deref()
+            .and_then(|a| position_of(paths, a))
+            .or(from)
+            .unwrap_or(target);
+        if anchor
+            .as_deref()
+            .and_then(|a| position_of(paths, a))
+            .is_none()
+        {
             *anchor = Some(paths[a].to_path_buf());
         }
         if !ctrl {
@@ -125,7 +142,12 @@ pub fn move_select(
 }
 
 /// Rubber-band selection: `base` (kept when additive, else empty) plus every hit position.
-pub fn band_select(sel: &mut HashSet<PathBuf>, base: &HashSet<PathBuf>, paths: &[&Path], hits: &[usize]) {
+pub fn band_select(
+    sel: &mut HashSet<PathBuf>,
+    base: &HashSet<PathBuf>,
+    paths: &[&Path],
+    hits: &[usize],
+) {
     sel.clone_from(base);
     for &i in hits {
         if let Some(p) = paths.get(i) {
@@ -290,7 +312,11 @@ impl ViewEnv {
             panel,
             focused,
             cut,
-            fuzzy: RefCell::new(if pattern.is_empty() { None } else { Some(Fuzzy::default()) }),
+            fuzzy: RefCell::new(if pattern.is_empty() {
+                None
+            } else {
+                Some(Fuzzy::default())
+            }),
             pattern,
             font,
             small,
@@ -320,19 +346,42 @@ impl ViewEnv {
     pub fn match_indices(&self, text: &str) -> Vec<usize> {
         let mut f = self.fuzzy.borrow_mut();
         match f.as_mut() {
-            Some(f) => f.indices(&self.pattern, text).map(|(_, v)| v).unwrap_or_default(),
+            Some(f) => f
+                .indices(&self.pattern, text)
+                .map(|(_, v)| v)
+                .unwrap_or_default(),
             None => Vec::new(),
         }
     }
 
     /// Layout job for an item name with fuzzy-match highlighting, elided to `max_rows` lines.
     #[allow(clippy::too_many_arguments)]
-    pub fn name_job(&self, text: &str, color: Color32, accent: Color32, font: &FontId, width: f32, max_rows: usize, halign: Align) -> LayoutJob {
+    pub fn name_job(
+        &self,
+        text: &str,
+        color: Color32,
+        accent: Color32,
+        font: &FontId,
+        width: f32,
+        max_rows: usize,
+        halign: Align,
+    ) -> LayoutJob {
         let idx = self.match_indices(text);
-        let mut job = LayoutJob::default();
-        job.wrap = TextWrapping { max_width: width.max(1.0), max_rows, break_anywhere: max_rows <= 1, overflow_character: Some('…') };
-        job.halign = halign;
-        let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
+        let mut job = LayoutJob {
+            wrap: TextWrapping {
+                max_width: width.max(1.0),
+                max_rows,
+                break_anywhere: max_rows <= 1,
+                overflow_character: Some('…'),
+            },
+            halign,
+            ..Default::default()
+        };
+        let plain = TextFormat {
+            font_id: font.clone(),
+            color,
+            ..Default::default()
+        };
         if idx.is_empty() {
             job.append(text, 0.0, plain);
             return job;
@@ -383,11 +432,22 @@ pub enum Row {
 
 /// Items in display order. With `with_groups`, also returns rows interleaving group headers
 /// (items of collapsed groups omitted); otherwise `rows` is empty (row i == item i).
-pub fn build_rows<'e>(tab: &Tab, entries: &'e [Entry], with_groups: bool) -> (Vec<&'e Entry>, Vec<Row>) {
+pub fn build_rows<'e>(
+    tab: &Tab,
+    entries: &'e [Entry],
+    with_groups: bool,
+) -> (Vec<&'e Entry>, Vec<Row>) {
     let order = &tab.visible.order;
     let valid = |i: &usize| *i < entries.len();
     if !with_groups || tab.visible.groups.is_empty() {
-        return (order.iter().filter(|i| valid(i)).map(|&i| &entries[i]).collect(), Vec::new());
+        return (
+            order
+                .iter()
+                .filter(|i| valid(i))
+                .map(|&i| &entries[i])
+                .collect(),
+            Vec::new(),
+        );
     }
     let mut items = Vec::with_capacity(order.len());
     let mut rows = Vec::with_capacity(order.len() + tab.visible.groups.len());
@@ -425,28 +485,58 @@ pub struct Look {
     pub alt: bool,
 }
 
-pub fn paint_item_bg(painter: &egui::Painter, rect: Rect, look: Look, focused: bool, theme: &Theme, radius: f32) {
+pub fn paint_item_bg(
+    painter: &egui::Painter,
+    rect: Rect,
+    look: Look,
+    focused: bool,
+    theme: &Theme,
+    radius: f32,
+) {
     if look.alt && !look.selected {
         painter.rect_filled(rect, radius, theme.alt_row);
     }
     if look.selected {
-        let c = if focused { theme.selection } else { theme.selection.gamma_multiply(0.7) };
+        let c = if focused {
+            theme.selection
+        } else {
+            theme.selection.gamma_multiply(0.7)
+        };
         painter.rect_filled(rect, radius, c);
     } else if look.hovered {
         painter.rect_filled(rect, radius, theme.hover);
     }
     if look.drop {
-        painter.rect(rect, radius, theme.accent.gamma_multiply(0.25), Stroke::new(1.5, theme.accent), StrokeKind::Inside);
+        painter.rect(
+            rect,
+            radius,
+            theme.accent.gamma_multiply(0.25),
+            Stroke::new(1.5, theme.accent),
+            StrokeKind::Inside,
+        );
     }
     if look.cursor {
-        let c = if focused { theme.cursor } else { theme.cursor.gamma_multiply(0.3) };
-        painter.rect_stroke(rect.shrink(0.5), radius, Stroke::new(1.0, c), StrokeKind::Inside);
+        let c = if focused {
+            theme.cursor
+        } else {
+            theme.cursor.gamma_multiply(0.3)
+        };
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            radius,
+            Stroke::new(1.0, c),
+            StrokeKind::Inside,
+        );
     }
 }
 
 /// Text color for an item.
 pub fn item_text_color(theme: &Theme, selected: bool, cut: bool) -> Color32 {
-    let c = if selected { theme.selection_text } else { theme.text };
+    let c = if selected {
+        theme.selection_text
+    } else {
+        theme.text
+    };
     if cut { c.gamma_multiply(0.45) } else { c }
 }
 
@@ -499,7 +589,13 @@ pub fn take_nav_keys(ui: &Ui) -> Vec<(Nav, Modifiers)> {
     ui.input_mut(|i| {
         let mut out = Vec::new();
         i.events.retain(|ev| {
-            if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
                 if modifiers.alt {
                     return true;
                 }
@@ -537,7 +633,13 @@ pub fn handle_escape(ui: &Ui, tab: &mut Tab) {
 }
 
 /// Move the cursor according to `nav` using the view's `step` function.
-pub fn nav_to(tab: &mut Tab, items: &[&Entry], nav: Nav, m: Modifiers, step: &dyn Fn(usize, Nav) -> Option<usize>) {
+pub fn nav_to(
+    tab: &mut Tab,
+    items: &[&Entry],
+    nav: Nav,
+    m: Modifiers,
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
     if items.is_empty() {
         return;
     }
@@ -549,13 +651,27 @@ pub fn nav_to(tab: &mut Tab, items: &[&Entry], nav: Nav, m: Modifiers, step: &dy
     };
     let Some(t) = target else { return };
     let ctrl = m.ctrl || m.command;
-    move_select(&mut tab.selection, &mut tab.anchor, &paths, from, t, m.shift, ctrl);
+    move_select(
+        &mut tab.selection,
+        &mut tab.anchor,
+        &paths,
+        from,
+        t,
+        m.shift,
+        ctrl,
+    );
     tab.cursor = Some(paths[t].to_path_buf());
     tab.scroll_to_cursor = true;
 }
 
 /// Standard keyboard handling for a view (Escape + navigation keys).
-pub fn keyboard(ui: &Ui, tab: &mut Tab, items: &[&Entry], focused: bool, step: &dyn Fn(usize, Nav) -> Option<usize>) {
+pub fn keyboard(
+    ui: &Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    focused: bool,
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
     if !keyboard_allowed(ui, tab, focused) {
         return;
     }
@@ -617,7 +733,10 @@ pub fn item_interact(
                 ClickMode::Double => false,
             };
             if single_open {
-                sh.act(Action::Open { path: e.path.clone(), dest: Destination::CurrentTab });
+                sh.act(Action::Open {
+                    path: e.path.clone(),
+                    dest: Destination::CurrentTab,
+                });
             }
         }
     }
@@ -628,11 +747,17 @@ pub fn item_interact(
             ClickMode::Single => false,
         };
         if open {
-            sh.act(Action::Open { path: e.path.clone(), dest: Destination::CurrentTab });
+            sh.act(Action::Open {
+                path: e.path.clone(),
+                dest: Destination::CurrentTab,
+            });
         }
     }
     if resp.middle_clicked() && e.is_dir() {
-        sh.act(Action::Open { path: e.path.clone(), dest: Destination::BackgroundTab });
+        sh.act(Action::Open {
+            path: e.path.clone(),
+            dest: Destination::BackgroundTab,
+        });
     }
     if resp.secondary_clicked() && !tab.selection.contains(&e.path) {
         tab.selection.clear();
@@ -642,7 +767,9 @@ pub fn item_interact(
     }
 
     if resp.drag_started_by(egui::PointerButton::Primary) {
-        let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(drag_zone.center());
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .unwrap_or(drag_zone.center());
         if drag_zone.contains(press) {
             if !tab.selection.contains(&e.path) {
                 tab.selection.clear();
@@ -651,16 +778,23 @@ pub fn item_interact(
             }
             tab.cursor = Some(e.path.clone());
             let paths = tab.targets();
-            egui::DragAndDrop::set_payload(ui.ctx(), FileDrag { paths, from_panel: env.panel });
+            egui::DragAndDrop::set_payload(
+                ui.ctx(),
+                FileDrag {
+                    paths,
+                    from_panel: env.panel,
+                },
+            );
         } else {
             band_begin(ui, tab, press - origin.to_vec2(), mods.ctrl || mods.command);
         }
     }
 
-    if e.is_dir() && resp.contains_pointer() {
-        if let Some(d) = &env.drag {
-            out.drop_ok = can_drop(&d.paths, &e.path);
-        }
+    if e.is_dir()
+        && resp.contains_pointer()
+        && let Some(d) = &env.drag
+    {
+        out.drop_ok = can_drop(&d.paths, &e.path);
     }
 
     {
@@ -672,7 +806,13 @@ pub fn item_interact(
 
 /// Interact with the view background (`rect`, screen space): clear selection on click,
 /// double-click → up, right-click → background menu, drag → rubber band.
-pub fn background_interact(ui: &Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, origin: Pos2) -> Response {
+pub fn background_interact(
+    ui: &Ui,
+    sh: &mut Shared,
+    tab: &mut Tab,
+    rect: Rect,
+    origin: Pos2,
+) -> Response {
     let resp = ui.interact(rect, Id::new(("view_bg", tab.id)), Sense::click_and_drag());
     let mods = ui.input(|i| i.modifiers);
     if resp.clicked() && !mods.ctrl && !mods.command && !mods.shift {
@@ -697,47 +837,80 @@ pub fn background_interact(ui: &Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, 
 
 /// File drops into the view: onto `hovered_dir` when it accepts, else into the current folder.
 /// Paints the background highlight. Call after the rows were interacted.
-pub fn drop_logic(ui: &Ui, sh: &mut Shared, tab: &Tab, env: &ViewEnv, clip: Rect, hovered_dir: Option<&Path>) {
+pub fn drop_logic(
+    ui: &Ui,
+    sh: &mut Shared,
+    tab: &Tab,
+    env: &ViewEnv,
+    clip: Rect,
+    hovered_dir: Option<&Path>,
+) {
     let Some(d) = &env.drag else { return };
-    let Some(p) = ui.ctx().pointer_latest_pos() else { return };
+    let Some(p) = ui.ctx().pointer_latest_pos() else {
+        return;
+    };
     if !clip.contains(p) || ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
         return;
     }
     let dest: &Path = hovered_dir.unwrap_or(&tab.location);
     let ok = can_drop(&d.paths, dest);
     if hovered_dir.is_none() && ok {
-        ui.painter().rect_stroke(clip.shrink(1.0), 4.0, Stroke::new(2.0, sh.theme.accent), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            clip.shrink(1.0),
+            4.0,
+            Stroke::new(2.0, sh.theme.accent),
+            StrokeKind::Inside,
+        );
     }
-    if ui.input(|i| i.pointer.any_released()) {
-        if let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx()) {
-            if ok {
-                let op = DropOp::from_modifiers(&env.modifiers);
-                sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
-            }
-        }
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+        && ok
+    {
+        let op = DropOp::from_modifiers(&env.modifiers);
+        sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
     }
 }
 
 /// Floating label next to the pointer while files are dragged from `panel`.
 pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
-    let Some(d) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
+    let Some(d) = egui::DragAndDrop::payload::<FileDrag>(ctx) else {
+        return;
+    };
     if d.from_panel != panel {
         return;
     }
-    let Some(p) = ctx.pointer_latest_pos() else { return };
+    let Some(p) = ctx.pointer_latest_pos() else {
+        return;
+    };
     let mods = ctx.input(|i| i.modifiers);
     let op = DropOp::from_modifiers(&mods);
     let what = if d.paths.len() == 1 {
-        d.paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        d.paths[0]
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
     } else {
         format!("{} items", d.paths.len())
     };
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("file_drag_preview")));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        Id::new("file_drag_preview"),
+    ));
     let font = FontId::proportional(12.0);
-    let text = format!("{}  {what}   ·  {}", egui_phosphor::regular::FILES, op.label());
+    let text = format!(
+        "{}  {what}   ·  {}",
+        egui_phosphor::regular::FILES,
+        op.label()
+    );
     let galley = painter.layout_no_wrap(text, font, theme.text);
     let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
-    painter.rect(r, 4.0, theme.popup, Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+    painter.rect(
+        r,
+        4.0,
+        theme.popup,
+        Stroke::new(1.0, theme.accent),
+        StrokeKind::Inside,
+    );
     painter.galley(r.min + vec2(8.0, 4.0), galley, theme.text);
 }
 
@@ -755,16 +928,33 @@ fn band_id(tab: &Tab) -> Id {
 }
 
 pub fn band_begin(ui: &Ui, tab: &Tab, start_content: Pos2, additive: bool) {
-    let base = if additive { tab.selection.clone() } else { HashSet::new() };
-    let band = Band { origin: start_content, base: Arc::new(base) };
+    let base = if additive {
+        tab.selection.clone()
+    } else {
+        HashSet::new()
+    };
+    let band = Band {
+        origin: start_content,
+        base: Arc::new(base),
+    };
     ui.ctx().data_mut(|d| d.insert_temp(band_id(tab), band));
 }
 
 /// Update an active rubber band: select hits, paint the rectangle and autoscroll near the
 /// edges of `clip`. `hit` maps a content-space rect to item positions.
-pub fn band_update(ui: &mut Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, clip: Rect, theme: &Theme, hit: &dyn Fn(Rect) -> Vec<usize>) {
+pub fn band_update(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    origin: Pos2,
+    clip: Rect,
+    theme: &Theme,
+    hit: &dyn Fn(Rect) -> Vec<usize>,
+) {
     let id = band_id(tab);
-    let Some(band) = ui.ctx().data(|d| d.get_temp::<Band>(id)) else { return };
+    let Some(band) = ui.ctx().data(|d| d.get_temp::<Band>(id)) else {
+        return;
+    };
     let (down, pos) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
     let Some(pos) = pos else { return };
     if !down {
@@ -776,13 +966,19 @@ pub fn band_update(ui: &mut Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, c
     let hits = hit(r);
     let paths = paths_of(items);
     band_select(&mut tab.selection, &band.base, &paths, &hits);
-    if let Some(&last) = hits.last() {
-        if tab.cursor.is_none() {
-            tab.cursor = Some(paths[last].to_path_buf());
-        }
+    if let Some(&last) = hits.last()
+        && tab.cursor.is_none()
+    {
+        tab.cursor = Some(paths[last].to_path_buf());
     }
     let screen = r.translate(origin.to_vec2()).intersect(clip);
-    ui.painter().rect(screen, 2.0, theme.accent.gamma_multiply(0.15), Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+    ui.painter().rect(
+        screen,
+        2.0,
+        theme.accent.gamma_multiply(0.15),
+        Stroke::new(1.0, theme.accent),
+        StrokeKind::Inside,
+    );
     autoscroll(ui, clip, pos);
 }
 
@@ -811,17 +1007,23 @@ pub fn drag_autoscroll(ui: &mut Ui, env: &ViewEnv, clip: Rect) {
     if env.drag.is_none() {
         return;
     }
-    if let Some(p) = ui.ctx().pointer_latest_pos() {
-        if clip.expand(8.0).contains(p) {
-            autoscroll(ui, clip.shrink(4.0), p);
-        }
+    if let Some(p) = ui.ctx().pointer_latest_pos()
+        && clip.expand(8.0).contains(p)
+    {
+        autoscroll(ui, clip.shrink(4.0), p);
     }
 }
 
 // ============================================================================ scrolling
 
 /// Scroll the cursor item into view when requested (`rect_of` gives content-space rects).
-pub fn scroll_to_cursor(ui: &Ui, tab: &mut Tab, items: &[&Entry], origin: Pos2, rect_of: &dyn Fn(usize) -> Rect) {
+pub fn scroll_to_cursor(
+    ui: &Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    origin: Pos2,
+    rect_of: &dyn Fn(usize) -> Rect,
+) {
     if !tab.scroll_to_cursor {
         return;
     }
@@ -859,25 +1061,38 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
             }
         };
         let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        st.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
+        st.cursor
+            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
         egui::TextEdit::store_state(ui.ctx(), id, st);
         ui.ctx().memory_mut(|m| m.request_focus(id));
         r.just_started = false;
     }
     let frame = ui.ctx().cumulative_frame_nr();
-    ui.ctx().data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab_id)), frame));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab_id)), frame));
     let theme = sh.theme;
-    ui.painter().rect(rect, 3.0, theme.popup, Stroke::new(1.0, theme.accent), StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        3.0,
+        theme.popup,
+        Stroke::new(1.0, theme.accent),
+        StrokeKind::Inside,
+    );
     let out = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(Align::Center)), |ui| {
-            egui::TextEdit::singleline(&mut r.text)
-                .id(id)
-                .font(font.clone())
-                .text_color(theme.text)
-                .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 1)))
-                .desired_width(rect.width() - 8.0)
-                .show(ui)
-        })
+        .scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+            |ui| {
+                egui::TextEdit::singleline(&mut r.text)
+                    .id(id)
+                    .font(font.clone())
+                    .text_color(theme.text)
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 1)))
+                    .desired_width(rect.width() - 8.0)
+                    .show(ui)
+            },
+        )
         .inner;
     let resp = out.response.response;
     if !first && resp.lost_focus() {
@@ -898,7 +1113,10 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
 pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&Entry]) {
     let Some(r) = &tab.rename else { return };
     let frame = ui.ctx().cumulative_frame_nr();
-    let drawn = ui.ctx().data(|d| d.get_temp::<u64>(Id::new(("inline_rename_drawn", tab.id)))) == Some(frame);
+    let drawn = ui
+        .ctx()
+        .data(|d| d.get_temp::<u64>(Id::new(("inline_rename_drawn", tab.id))))
+        == Some(frame);
     if drawn {
         return;
     }
@@ -930,7 +1148,10 @@ mod tests {
     }
 
     fn setup() -> Vec<PathBuf> {
-        ["/a", "/b", "/c", "/d", "/e"].iter().map(|s| p(s)).collect()
+        ["/a", "/b", "/c", "/d", "/e"]
+            .iter()
+            .map(|s| p(s))
+            .collect()
     }
 
     #[test]
@@ -1050,7 +1271,10 @@ mod tests {
         let src = vec![p("/x/a"), p("/x/b")];
         assert!(!can_drop(&src, Path::new("/x")), "same parent");
         assert!(!can_drop(&src, Path::new("/x/a")), "onto itself");
-        assert!(!can_drop(&src, Path::new("/x/a/sub")), "into own descendant");
+        assert!(
+            !can_drop(&src, Path::new("/x/a/sub")),
+            "into own descendant"
+        );
         assert!(can_drop(&src, Path::new("/y")));
         assert!(can_drop(&src, Path::new("/x/c")));
         assert!(!can_drop(&[], Path::new("/y")));
@@ -1058,10 +1282,20 @@ mod tests {
 
     #[test]
     fn drop_ops() {
-        let ctrl = Modifiers { ctrl: true, command: true, ..Default::default() };
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
         assert_eq!(DropOp::from_modifiers(&Modifiers::NONE), DropOp::Move);
         assert_eq!(DropOp::from_modifiers(&ctrl), DropOp::Copy);
-        assert_eq!(DropOp::from_modifiers(&Modifiers { shift: true, ..ctrl }), DropOp::Link);
+        assert_eq!(
+            DropOp::from_modifiers(&Modifiers {
+                shift: true,
+                ..ctrl
+            }),
+            DropOp::Link
+        );
         assert_eq!(DropOp::from_modifiers(&Modifiers::ALT), DropOp::Link);
     }
 }

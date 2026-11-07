@@ -50,10 +50,20 @@ pub struct LoadRequest {
 #[derive(Clone, Debug)]
 pub enum DirEvent {
     /// A (possibly partial) listing for a tab. `listing.state` is Partial while a flatten scan continues.
-    Listing { tab: TabId, generation: u64, path: PathBuf, listing: Listing },
+    Listing {
+        tab: TabId,
+        generation: u64,
+        path: PathBuf,
+        listing: Listing,
+    },
     /// Children of a folder expanded in Tree view.
     /// `generation` echoes the tab generation passed to `load_children`.
-    TreeChildren { tab: TabId, generation: u64, dir: PathBuf, listing: Listing },
+    TreeChildren {
+        tab: TabId,
+        generation: u64,
+        dir: PathBuf,
+        listing: Listing,
+    },
     /// A watched directory changed on disk (coalesced, ~150 ms debounce). Reload tabs showing it.
     Changed(PathBuf),
     /// Folder statistics updated (may be sent several times while counting; `done` at the end).
@@ -76,8 +86,15 @@ impl Out {
 }
 
 enum Job {
-    Load { req: LoadRequest, latest: Arc<AtomicU64> },
-    Children { tab: TabId, generation: u64, dir: PathBuf },
+    Load {
+        req: LoadRequest,
+        latest: Arc<AtomicU64>,
+    },
+    Children {
+        tab: TabId,
+        generation: u64,
+        dir: PathBuf,
+    },
 }
 
 #[derive(Default)]
@@ -118,11 +135,13 @@ impl DirService {
         for i in 0..LOAD_WORKERS {
             let job_rx = job_rx.clone();
             let out = out.clone();
-            let _ = std::thread::Builder::new().name(format!("cockpit-dirload-{i}")).spawn(move || {
-                for job in job_rx.iter() {
-                    run_job(job, &out);
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name(format!("cockpit-dirload-{i}"))
+                .spawn(move || {
+                    for job in job_rx.iter() {
+                        run_job(job, &out);
+                    }
+                });
         }
 
         let stats = Arc::new(StatsShared::default());
@@ -148,14 +167,24 @@ impl DirService {
                 .spawn(move || debounce_loop(&nrx, &watched, &out));
         }
 
-        DirService { out, rx, jobs: Some(jobs), latest: Mutex::new(HashMap::new()), watcher, watched, stats }
+        DirService {
+            out,
+            rx,
+            jobs: Some(jobs),
+            latest: Mutex::new(HashMap::new()),
+            watcher,
+            watched,
+            stats,
+        }
     }
 
     /// Start enumerating. A newer request for the same tab cancels the older scan.
     pub fn load(&self, req: LoadRequest) {
         let latest = {
             let mut map = self.latest.lock();
-            let slot = map.entry(req.tab).or_insert_with(|| Arc::new(AtomicU64::new(0)));
+            let slot = map
+                .entry(req.tab)
+                .or_insert_with(|| Arc::new(AtomicU64::new(0)));
             slot.store(req.generation, Ordering::SeqCst);
             slot.clone()
         };
@@ -174,7 +203,11 @@ impl DirService {
     /// `generation` is the tab's current generation; replies carry it so stale ones are dropped.
     pub fn load_children(&self, tab: TabId, generation: u64, dir: PathBuf, show_hidden: bool) {
         let _ = show_hidden;
-        self.submit(Job::Children { tab, generation, dir });
+        self.submit(Job::Children {
+            tab,
+            generation,
+            dir,
+        });
     }
 
     fn submit(&self, job: Job) {
@@ -185,7 +218,9 @@ impl DirService {
 
     /// Make the set of watched directories equal to `dirs` (non-recursive watches).
     pub fn set_watched(&mut self, dirs: &HashSet<PathBuf>) {
-        let Some(w) = self.watcher.as_mut() else { return };
+        let Some(w) = self.watcher.as_mut() else {
+            return;
+        };
         let mut cur = self.watched.lock();
         let removed: Vec<PathBuf> = cur.difference(dirs).cloned().collect();
         for p in removed {
@@ -283,24 +318,43 @@ fn run_job(job: Job, out: &Out) {
             }
             let send = |listing: Listing| {
                 if !cancelled() {
-                    out.send(DirEvent::Listing { tab: req.tab, generation, path: req.path.clone(), listing });
+                    out.send(DirEvent::Listing {
+                        tab: req.tab,
+                        generation,
+                        path: req.path.clone(),
+                        listing,
+                    });
                 }
             };
             if crate::fs::starred::is_starred(&req.path) {
-                let mut entries = Vec::new(); let mut errors = 0;
+                let mut entries = Vec::new();
+                let mut errors = 0;
                 for path in &req.starred {
-                    if cancelled() { return; }
+                    if cancelled() {
+                        return;
+                    }
                     match Entry::from_path(path) {
-                        Ok(mut e) => { e.rel_parent = path.parent().map(|p| p.display().to_string()); entries.push(e); }
+                        Ok(mut e) => {
+                            e.rel_parent = path.parent().map(|p| p.display().to_string());
+                            entries.push(e);
+                        }
                         Err(_) => errors += 1,
                     }
                 }
-                send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
+                send(Listing {
+                    entries: Arc::new(entries),
+                    state: ScanState::Done,
+                    error_count: errors,
+                });
             } else if crate::fs::recent::is_recent(&req.path) {
                 if let Some(home) = dirs::home_dir() {
                     crate::fs::recent::scan(&home, req.show_hidden, &req.ignore, &cancelled, &send);
                 } else {
-                    send(Listing { entries: Arc::default(), state: ScanState::Error("Home folder unavailable".into()), error_count: 0 });
+                    send(Listing {
+                        entries: Arc::default(),
+                        state: ScanState::Error("Home folder unavailable".into()),
+                        error_count: 0,
+                    });
                 }
             } else if req.flatten {
                 flatten_scan(&req, &cancelled, &send);
@@ -308,9 +362,18 @@ fn run_job(job: Job, out: &Out) {
                 send(listing);
             }
         }
-        Job::Children { tab, generation, dir } => {
+        Job::Children {
+            tab,
+            generation,
+            dir,
+        } => {
             if let Some(listing) = list_dir(&dir, &|| false) {
-                out.send(DirEvent::TreeChildren { tab, generation, dir, listing });
+                out.send(DirEvent::TreeChildren {
+                    tab,
+                    generation,
+                    dir,
+                    listing,
+                });
             }
         }
     }
@@ -331,7 +394,11 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         Err(e) => {
-            return Some(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 });
+            return Some(Listing {
+                entries: Arc::default(),
+                state: ScanState::Error(friendly_error(&e)),
+                error_count: 0,
+            });
         }
     };
     let mut entries = Vec::new();
@@ -345,7 +412,11 @@ fn list_dir(dir: &Path, cancelled: &dyn Fn() -> bool) -> Option<Listing> {
             None => errors += 1,
         }
     }
-    Some(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors })
+    Some(Listing {
+        entries: Arc::new(entries),
+        state: ScanState::Done,
+        error_count: errors,
+    })
 }
 
 /// Breadth-first recursive listing with periodic `Partial` publishes. Directory symlinks are
@@ -355,7 +426,11 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
     let root_rd = match std::fs::read_dir(&req.path) {
         Ok(rd) => rd,
         Err(e) => {
-            send(Listing { entries: Arc::default(), state: ScanState::Error(friendly_error(&e)), error_count: 0 });
+            send(Listing {
+                entries: Arc::default(),
+                state: ScanState::Error(friendly_error(&e)),
+                error_count: 0,
+            });
             return;
         }
     };
@@ -381,7 +456,11 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
         let snapshot = Arc::new(entries.clone());
         // keep snapshot copying well below the scan time for huge listings
         interval = PARTIAL_INTERVAL.max(t0.elapsed() * 8);
-        send(Listing { entries: snapshot, state: ScanState::Partial, error_count: errors });
+        send(Listing {
+            entries: snapshot,
+            state: ScanState::Partial,
+            error_count: errors,
+        });
         published = n;
         last_pub = Instant::now();
     };
@@ -420,8 +499,15 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
                 errors += 1;
                 continue;
             };
-            if e.kind == EntryKind::Dir && !e.is_symlink && !req.ignore.iter().any(|ig| *ig == *name) {
-                let child_rel = if rel.is_empty() { name.into_owned() } else { format!("{rel}/{name}") };
+            if e.kind == EntryKind::Dir
+                && !e.is_symlink
+                && !req.ignore.iter().any(|ig| *ig == *name)
+            {
+                let child_rel = if rel.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{rel}/{name}")
+                };
                 queue.push_back((e.path.clone(), child_rel));
             }
             entries.push(e);
@@ -429,7 +515,11 @@ fn flatten_scan(req: &LoadRequest, cancelled: &dyn Fn() -> bool, send: &dyn Fn(L
         maybe_publish(&entries, errors);
     }
     if !cancelled() {
-        send(Listing { entries: Arc::new(entries), state: ScanState::Done, error_count: errors });
+        send(Listing {
+            entries: Arc::new(entries),
+            state: ScanState::Done,
+            error_count: errors,
+        });
     }
 }
 
@@ -451,7 +541,11 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
     let path = de.path();
     let name = de.file_name().to_string_lossy().into_owned();
     let is_symlink = lmeta.file_type().is_symlink();
-    let target = if is_symlink { std::fs::metadata(&path).ok() } else { None };
+    let target = if is_symlink {
+        std::fs::metadata(&path).ok()
+    } else {
+        None
+    };
     let (meta, kind) = match (&target, is_symlink) {
         (Some(m), _) => (m, kind_of(m)),
         (None, true) => (&lmeta, EntryKind::BrokenLink),
@@ -460,7 +554,11 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
     Some(Entry {
         hidden: name.starts_with('.'),
         kind,
-        size: if kind == EntryKind::Dir { None } else { Some(meta.len()) },
+        size: if kind == EntryKind::Dir {
+            None
+        } else {
+            Some(meta.len())
+        },
         modified: meta.modified().ok(),
         created: meta.created().ok(),
         accessed: meta.accessed().ok(),
@@ -469,7 +567,11 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
         gid: meta.gid(),
         dev_ino: (meta.dev(), meta.ino()),
         is_symlink,
-        link_target: if is_symlink { std::fs::read_link(&path).ok() } else { None },
+        link_target: if is_symlink {
+            std::fs::read_link(&path).ok()
+        } else {
+            None
+        },
         rel_parent: rel_parent.map(str::to_string),
         name,
         path,
@@ -507,7 +609,11 @@ fn affected_dirs(ev: &notify::Event, watched: &HashSet<PathBuf>, out: &mut Vec<P
     }
 }
 
-fn debounce_loop(rx: &Receiver<notify::Result<notify::Event>>, watched: &Mutex<HashSet<PathBuf>>, out: &Out) {
+fn debounce_loop(
+    rx: &Receiver<notify::Result<notify::Event>>,
+    watched: &Mutex<HashSet<PathBuf>>,
+    out: &Out,
+) {
     // dir -> (first event, last event)
     let mut pending: HashMap<PathBuf, (Instant, Instant)> = HashMap::new();
     let mut dirs = Vec::new();
@@ -525,7 +631,10 @@ fn debounce_loop(rx: &Receiver<notify::Result<notify::Event>>, watched: &Mutex<H
                     affected_dirs(&ev, &watched.lock(), &mut dirs);
                     let now = Instant::now();
                     for d in dirs.drain(..) {
-                        pending.entry(d).and_modify(|e| e.1 = now).or_insert((now, now));
+                        pending
+                            .entry(d)
+                            .and_modify(|e| e.1 = now)
+                            .or_insert((now, now));
                     }
                 }
             }
@@ -535,7 +644,9 @@ fn debounce_loop(rx: &Receiver<notify::Result<notify::Event>>, watched: &Mutex<H
         let now = Instant::now();
         let due: Vec<PathBuf> = pending
             .iter()
-            .filter(|(_, (first, last))| now >= *last + DEBOUNCE_QUIET || now >= *first + DEBOUNCE_MAX)
+            .filter(|(_, (first, last))| {
+                now >= *last + DEBOUNCE_QUIET || now >= *first + DEBOUNCE_MAX
+            })
             .map(|(d, _)| d.clone())
             .collect();
         for d in due {
@@ -567,7 +678,9 @@ fn stats_worker(shared: &StatsShared, out: &Out) {
                 shared.cv.wait(&mut st);
             }
         };
-        compute_stats(&dir, &flag, &mut |s: DirStats| publish_stats(shared, out, &dir, &flag, s));
+        compute_stats(&dir, &flag, &mut |s: DirStats| {
+            publish_stats(shared, out, &dir, &flag, s)
+        });
     }
 }
 
@@ -584,7 +697,10 @@ fn publish_stats(shared: &StatsShared, out: &Out, dir: &Path, flag: &AtomicBool,
             st.inflight.remove(dir);
         }
     }
-    out.send(DirEvent::Stats { dir: dir.to_path_buf(), stats: s });
+    out.send(DirEvent::Stats {
+        dir: dir.to_path_buf(),
+        stats: s,
+    });
 }
 
 /// Recursive bytes/files/dirs of `dir` without following symlinks or leaving its device.
@@ -648,7 +764,11 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> TempDir {
-            let p = std::env::temp_dir().join(format!("cockpit-dirload-{tag}-{}-{}", std::process::id(), crate::workspace::next_id()));
+            let p = std::env::temp_dir().join(format!(
+                "cockpit-dirload-{tag}-{}-{}",
+                std::process::id(),
+                crate::workspace::next_id()
+            ));
             let _ = fs::remove_dir_all(&p);
             fs::create_dir_all(&p).unwrap();
             TempDir(p)
@@ -660,7 +780,11 @@ mod tests {
         }
     }
 
-    fn wait_for(svc: &mut DirService, timeout: Duration, mut f: impl FnMut(&DirEvent) -> bool) -> Vec<DirEvent> {
+    fn wait_for(
+        svc: &mut DirService,
+        timeout: Duration,
+        mut f: impl FnMut(&DirEvent) -> bool,
+    ) -> Vec<DirEvent> {
         let deadline = Instant::now() + timeout;
         let mut all = Vec::new();
         while Instant::now() < deadline {
@@ -689,7 +813,15 @@ mod tests {
     }
 
     fn req(tab: TabId, generation: u64, path: &Path, flatten: bool) -> LoadRequest {
-        LoadRequest { tab, generation, path: path.to_path_buf(), flatten, show_hidden: false, ignore: vec!["node_modules".into()], starred: vec![] }
+        LoadRequest {
+            tab,
+            generation,
+            path: path.to_path_buf(),
+            flatten,
+            show_hidden: false,
+            ignore: vec!["node_modules".into()],
+            starred: vec![],
+        }
     }
 
     #[test]
@@ -698,8 +830,17 @@ mod tests {
         tree(&t.0);
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Listing { .. }));
-        let DirEvent::Listing { listing, generation, .. } = evs.into_iter().find(|e| matches!(e, DirEvent::Listing { .. })).unwrap()
+        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { .. })
+        });
+        let DirEvent::Listing {
+            listing,
+            generation,
+            ..
+        } = evs
+            .into_iter()
+            .find(|e| matches!(e, DirEvent::Listing { .. }))
+            .unwrap()
         else {
             unreachable!()
         };
@@ -707,11 +848,22 @@ mod tests {
         assert_eq!(listing.state, ScanState::Done);
         let mut names: Vec<_> = listing.entries.iter().map(|e| e.name.clone()).collect();
         names.sort();
-        assert_eq!(names, vec![".hidden", "a", "dangling", "node_modules", "top.txt"]);
-        let dangling = listing.entries.iter().find(|e| e.name == "dangling").unwrap();
+        assert_eq!(
+            names,
+            vec![".hidden", "a", "dangling", "node_modules", "top.txt"]
+        );
+        let dangling = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "dangling")
+            .unwrap();
         assert_eq!(dangling.kind, EntryKind::BrokenLink);
         assert!(dangling.is_symlink);
-        let top = listing.entries.iter().find(|e| e.name == "top.txt").unwrap();
+        let top = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "top.txt")
+            .unwrap();
         assert_eq!(top.size, Some(5));
         assert!(top.rel_parent.is_none());
     }
@@ -721,7 +873,9 @@ mod tests {
         let t = TempDir::new("err");
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0.join("nope"), false));
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Listing { .. }));
+        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { .. })
+        });
         assert!(evs.iter().any(|e| matches!(e, DirEvent::Listing { listing, .. } if matches!(listing.state, ScanState::Error(_)))));
     }
 
@@ -731,18 +885,25 @@ mod tests {
         tree(&t.0);
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
-            matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done)
-        });
+        let evs = wait_for(
+            &mut svc,
+            Duration::from_secs(5),
+            |e| matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done),
+        );
         let listing = evs
             .into_iter()
             .find_map(|e| match e {
-                DirEvent::Listing { listing, .. } if listing.state == ScanState::Done => Some(listing),
+                DirEvent::Listing { listing, .. } if listing.state == ScanState::Done => {
+                    Some(listing)
+                }
                 _ => None,
             })
             .unwrap();
-        let mut got: Vec<(String, String)> =
-            listing.entries.iter().map(|e| (e.rel_parent.clone().unwrap(), e.name.clone())).collect();
+        let mut got: Vec<(String, String)> = listing
+            .entries
+            .iter()
+            .map(|e| (e.rel_parent.clone().unwrap(), e.name.clone()))
+            .collect();
         got.sort();
         let want: Vec<(String, String)> = [
             ("", "a"),
@@ -770,12 +931,18 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(3), 1, &t.0, true));
         svc.load(req(TabId(3), 2, &t.0.join("a"), false));
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Listing { generation: 2, .. }));
+        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { generation: 2, .. })
+        });
         std::thread::sleep(Duration::from_millis(100));
         let late = svc.poll();
         // generation 1 may only have been published before generation 2 was requested;
         // after that, nothing from it should arrive
-        assert!(!late.iter().any(|e| matches!(e, DirEvent::Listing { generation: 1, .. })));
+        assert!(
+            !late
+                .iter()
+                .any(|e| matches!(e, DirEvent::Listing { generation: 1, .. }))
+        );
         let _ = evs;
     }
 
@@ -785,8 +952,12 @@ mod tests {
         tree(&t.0);
         let mut svc = DirService::new(egui::Context::default());
         svc.load_children(TabId(4), 1, t.0.join("a"), false);
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::TreeChildren { .. }));
-        let DirEvent::TreeChildren { dir, listing, .. } = &evs[0] else { panic!() };
+        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::TreeChildren { .. })
+        });
+        let DirEvent::TreeChildren { dir, listing, .. } = &evs[0] else {
+            panic!()
+        };
         assert_eq!(dir, &t.0.join("a"));
         assert_eq!(listing.entries.len(), 3);
     }
@@ -798,7 +969,11 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         svc.request_stats(&t.0);
         svc.request_stats(&t.0); // dedup
-        wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done));
+        wait_for(
+            &mut svc,
+            Duration::from_secs(5),
+            |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done),
+        );
         let s = svc.stats(&t.0).unwrap();
         // files: top.txt(5) one.rs(1) deep.rs(2) secret(1) index.js(1) + 2 symlinks
         assert_eq!(s.files, 7);
@@ -809,7 +984,11 @@ mod tests {
         assert!(svc.stats(&t.0).is_none());
         // cached result is reused after recompute
         svc.request_stats(&t.0);
-        wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done));
+        wait_for(
+            &mut svc,
+            Duration::from_secs(5),
+            |e| matches!(e, DirEvent::Stats { stats, .. } if stats.done),
+        );
         assert_eq!(svc.stats(&t.0).unwrap().files, 7);
     }
 
@@ -825,15 +1004,29 @@ mod tests {
         // listing the directory (open/read) must not count as a change
         let _ = fs::read_dir(&t.0).unwrap().count();
         std::thread::sleep(Duration::from_millis(300));
-        assert!(svc.poll().iter().all(|e| !matches!(e, DirEvent::Changed(_))));
+        assert!(
+            svc.poll()
+                .iter()
+                .all(|e| !matches!(e, DirEvent::Changed(_)))
+        );
         fs::write(t.0.join("new.txt"), b"x").unwrap();
         fs::write(t.0.join("new2.txt"), b"x").unwrap();
-        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| matches!(e, DirEvent::Changed(_)));
-        assert!(evs.iter().any(|e| matches!(e, DirEvent::Changed(d) if *d == t.0)));
+        let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Changed(_))
+        });
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, DirEvent::Changed(d) if *d == t.0))
+        );
         std::thread::sleep(Duration::from_millis(300));
         let more = svc.poll();
         // coalesced: at most one more trailing event
-        assert!(more.iter().filter(|e| matches!(e, DirEvent::Changed(_))).count() <= 1);
+        assert!(
+            more.iter()
+                .filter(|e| matches!(e, DirEvent::Changed(_)))
+                .count()
+                <= 1
+        );
         svc.set_watched(&HashSet::new());
         assert!(svc.watched.lock().is_empty());
     }
@@ -850,13 +1043,17 @@ mod tests {
         }
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(5), 1, &t.0, true));
-        let evs = wait_for(&mut svc, Duration::from_secs(20), |e| {
-            matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done)
-        });
+        let evs = wait_for(
+            &mut svc,
+            Duration::from_secs(20),
+            |e| matches!(e, DirEvent::Listing { listing, .. } if listing.state == ScanState::Done),
+        );
         let done = evs
             .iter()
             .find_map(|e| match e {
-                DirEvent::Listing { listing, .. } if listing.state == ScanState::Done => Some(listing),
+                DirEvent::Listing { listing, .. } if listing.state == ScanState::Done => {
+                    Some(listing)
+                }
                 _ => None,
             })
             .unwrap();

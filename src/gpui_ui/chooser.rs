@@ -9,7 +9,12 @@ impl Cockpit {
                 return Some(
                     crate::ui::palette::native_commands(query, &self.core.cfg, &self.bridge)
                         .into_iter()
-                        .map(|id| (format!("{} · {}", id.category(), id.label()), Action::Run(id)))
+                        .map(|id| {
+                            (
+                                format!("{} · {}", id.category(), id.label()),
+                                Action::Run(id),
+                            )
+                        })
                         .collect(),
                 );
             }
@@ -20,18 +25,26 @@ impl Cockpit {
                         .map(|item| {
                             (
                                 item.label.clone(),
-                                Action::Open { path: item.path.clone(), dest: Destination::CurrentTab },
+                                Action::Open {
+                                    path: item.path.clone(),
+                                    dest: Destination::CurrentTab,
+                                },
                             )
                         })
                         .collect(),
                 );
             }
-            Modal::Dialog(Dialog::OpenWith { paths, show_all, .. }) => {
+            Modal::Dialog(Dialog::OpenWith {
+                paths, show_all, ..
+            }) => {
                 if let Some((recommended, all)) = &self.app_choices {
                     for app in if *show_all { all } else { recommended } {
                         rows.push((
                             app.name.clone(),
-                            Action::OpenWithApp { paths: paths.clone(), desktop_id: app.id.clone() },
+                            Action::OpenWithApp {
+                                paths: paths.clone(),
+                                desktop_id: app.id.clone(),
+                            },
                         ));
                     }
                 }
@@ -41,14 +54,21 @@ impl Cockpit {
                     for (index, tab) in panel.tabs.iter().enumerate() {
                         rows.push((
                             tab.location.to_string_lossy().into_owned(),
-                            Action::ActivateTab { panel: panel.id, index },
+                            Action::ActivateTab {
+                                panel: panel.id,
+                                index,
+                            },
                         ));
                     }
                 }
                 for tab in self.core.ws.closed_tabs.iter().rev() {
                     rows.push((
                         format!("{} (closed)", tab.location.display()),
-                        Action::Navigate { tab: None, path: tab.location.clone(), dest: Destination::NewTab },
+                        Action::Navigate {
+                            tab: None,
+                            path: tab.location.clone(),
+                            dest: Destination::NewTab,
+                        },
                     ));
                 }
             }
@@ -59,12 +79,22 @@ impl Cockpit {
             }
             Modal::Dialog(Dialog::NewDocument { dir }) => {
                 for (name, path) in crate::ui::dialogs::flatten_templates(&self.core.templates) {
-                    rows.push((name, Action::CreateFromTemplate { template: path, dir: dir.clone() }));
+                    rows.push((
+                        name,
+                        Action::CreateFromTemplate {
+                            template: path,
+                            dir: dir.clone(),
+                        },
+                    ));
                 }
             }
             _ => return None,
         }
         let mut fuzzy = crate::fs::search::Fuzzy::default();
-        Some(rows.into_iter().filter(|(label, _)| query.is_empty() || fuzzy.score(query, label).is_some()).collect())
+        Some(
+            rows.into_iter()
+                .filter(|(label, _)| query.is_empty() || fuzzy.score(query, label).is_some())
+                .collect(),
+        )
     }
 }

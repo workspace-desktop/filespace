@@ -44,11 +44,16 @@ const MAX_DEPTH: usize = 8;
 /// The script folders in priority order: `$XDG_DATA_HOME/cockpit/scripts`, then
 /// `$XDG_DATA_HOME/nautilus/scripts`. They are returned whether or not they exist (the first
 /// one is the place to create new scripts in).
-static CACHE: std::sync::Mutex<Option<std::sync::Arc<Vec<ScriptNode>>>> = std::sync::Mutex::new(None);
+static CACHE: std::sync::Mutex<Option<std::sync::Arc<Vec<ScriptNode>>>> =
+    std::sync::Mutex::new(None);
 
 /// Last scanned script tree (empty until the app's background scan publishes one).
 pub fn cached() -> std::sync::Arc<Vec<ScriptNode>> {
-    CACHE.lock().ok().and_then(|c| c.clone()).unwrap_or_default()
+    CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
+        .unwrap_or_default()
 }
 
 /// Publish a freshly scanned script tree for menus to read.
@@ -59,8 +64,15 @@ pub fn set_cached(nodes: Vec<ScriptNode>) {
 }
 
 pub fn scripts_dirs() -> Vec<PathBuf> {
-    let data = dirs::data_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join(".local/share"));
-    vec![data.join("cockpit").join("scripts"), data.join("nautilus").join("scripts")]
+    let data = dirs::data_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/"))
+            .join(".local/share")
+    });
+    vec![
+        data.join("cockpit").join("scripts"),
+        data.join("nautilus").join("scripts"),
+    ]
 }
 
 /// Scan all script folders (see [`scripts_dirs`]) into a merged menu tree.
@@ -93,7 +105,9 @@ fn scan_level(dirs: &[PathBuf], depth: usize) -> Vec<ScriptNode> {
             }
             let path = ent.path();
             // follow symlinks (to scripts and to folders)
-            let Ok(meta) = fs::metadata(&path) else { continue };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
             match slots.get_mut(&name) {
                 Some(Slot::Script(_)) => {} // shadowed by a higher-priority script
                 Some(Slot::Dirs(v)) => {
@@ -118,17 +132,31 @@ fn scan_level(dirs: &[PathBuf], depth: usize) -> Vec<ScriptNode> {
     let mut out = Vec::new();
     for name in order {
         match slots.remove(&name) {
-            Some(Slot::Script(path)) => out.push(ScriptNode { label: name, path, children: Vec::new(), is_dir: false }),
+            Some(Slot::Script(path)) => out.push(ScriptNode {
+                label: name,
+                path,
+                children: Vec::new(),
+                is_dir: false,
+            }),
             Some(Slot::Dirs(paths)) => {
                 let children = scan_level(&paths, depth + 1);
                 if !children.is_empty() {
-                    out.push(ScriptNode { label: name, path: paths[0].clone(), children, is_dir: true });
+                    out.push(ScriptNode {
+                        label: name,
+                        path: paths[0].clone(),
+                        children,
+                        is_dir: true,
+                    });
                 }
             }
             None => {}
         }
     }
-    out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| natural_cmp(&a.label, &b.label)));
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| natural_cmp(&a.label, &b.label))
+    });
     out
 }
 
@@ -140,7 +168,9 @@ pub fn run(script: &Path, selection: &[PathBuf], current_dir: &Path) -> Result<(
     let script = if script.is_absolute() {
         script.to_path_buf()
     } else {
-        std::env::current_dir().map_err(|e| e.to_string())?.join(script)
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(script)
     };
     if !launch::is_executable(&script) {
         return Err(format!("“{}” is not an executable file", script.display()));
@@ -157,11 +187,19 @@ pub fn run(script: &Path, selection: &[PathBuf], current_dir: &Path) -> Result<(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let name = script.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut child = cmd.spawn().map_err(|e| format!("Could not run “{name}”: {e}"))?;
-    let _ = std::thread::Builder::new().name("script-reaper".into()).stack_size(64 * 1024).spawn(move || {
-        let _ = child.wait();
-    });
+    let name = script
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not run “{name}”: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("script-reaper".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
 }
 
@@ -178,7 +216,11 @@ impl Invocation {
         let mut paths = Vec::new();
         let mut uris = Vec::new();
         for p in selection {
-            let abs = if p.is_absolute() { p.clone() } else { current_dir.join(p) };
+            let abs = if p.is_absolute() {
+                p.clone()
+            } else {
+                current_dir.join(p)
+            };
             let arg = match abs.strip_prefix(current_dir) {
                 Ok(rel) if !rel.as_os_str().is_empty() => rel.as_os_str().to_os_string(),
                 _ => abs.as_os_str().to_os_string(),
@@ -193,7 +235,10 @@ impl Invocation {
         let env = vec![
             ("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS", paths.clone()),
             ("NAUTILUS_SCRIPT_SELECTED_URIS", OsString::from_vec(uris)),
-            ("NAUTILUS_SCRIPT_CURRENT_URI", OsString::from(file_uri(current_dir))),
+            (
+                "NAUTILUS_SCRIPT_CURRENT_URI",
+                OsString::from(file_uri(current_dir)),
+            ),
             ("COCKPIT_SELECTED_FILES", paths),
         ];
         Invocation { args, env }
@@ -226,8 +271,12 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        let d = std::env::temp_dir().join(format!("cockpit-scripts-{tag}-{}-{n}", std::process::id()));
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d =
+            std::env::temp_dir().join(format!("cockpit-scripts-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
     }
@@ -265,7 +314,17 @@ mod tests {
         symlink(root.join("missing"), b.join("dangling")).unwrap();
 
         let tree = scan_dirs(&[a.clone(), b.clone(), root.join("does-not-exist")]);
-        assert_eq!(labels(&tree), ["Tools", "item2", "item10", "linked", "nautilus-only", "Shared"]);
+        assert_eq!(
+            labels(&tree),
+            [
+                "Tools",
+                "item2",
+                "item10",
+                "linked",
+                "nautilus-only",
+                "Shared"
+            ]
+        );
         let shared = tree.iter().find(|n| n.label == "Shared").unwrap();
         assert_eq!(shared.path, a.join("Shared"));
         let tools = &tree[0];
@@ -288,23 +347,39 @@ mod tests {
 
     #[test]
     fn uri_encoding() {
-        assert_eq!(file_uri(Path::new("/a b/ü#%.txt")), "file:///a%20b/%C3%BC%23%25.txt");
-        assert_eq!(file_uri(Path::new(OsStr::from_bytes(b"/x\xff"))), "file:///x%FF");
+        assert_eq!(
+            file_uri(Path::new("/a b/ü#%.txt")),
+            "file:///a%20b/%C3%BC%23%25.txt"
+        );
+        assert_eq!(
+            file_uri(Path::new(OsStr::from_bytes(b"/x\xff"))),
+            "file:///x%FF"
+        );
     }
 
     #[test]
     fn invocation_args_and_env() {
         let cwd = Path::new("/home/u/dir");
-        let sel = vec![PathBuf::from("/home/u/dir/a b.txt"), PathBuf::from("/home/u/dir/sub/c"), PathBuf::from("/etc/x"), PathBuf::from("rel")];
+        let sel = vec![
+            PathBuf::from("/home/u/dir/a b.txt"),
+            PathBuf::from("/home/u/dir/sub/c"),
+            PathBuf::from("/etc/x"),
+            PathBuf::from("rel"),
+        ];
         let inv = Invocation::new(&sel, cwd);
-        assert_eq!(inv.args, [os("a b.txt"), os("sub/c"), os("/etc/x"), os("rel")]);
+        assert_eq!(
+            inv.args,
+            [os("a b.txt"), os("sub/c"), os("/etc/x"), os("rel")]
+        );
         let get = |k: &str| inv.env.iter().find(|(n, _)| *n == k).unwrap().1.clone();
         let paths = "/home/u/dir/a b.txt\n/home/u/dir/sub/c\n/etc/x\n/home/u/dir/rel\n";
         assert_eq!(get("NAUTILUS_SCRIPT_SELECTED_FILE_PATHS"), os(paths));
         assert_eq!(get("COCKPIT_SELECTED_FILES"), os(paths));
         assert_eq!(
             get("NAUTILUS_SCRIPT_SELECTED_URIS"),
-            os("file:///home/u/dir/a%20b.txt\nfile:///home/u/dir/sub/c\nfile:///etc/x\nfile:///home/u/dir/rel\n")
+            os(
+                "file:///home/u/dir/a%20b.txt\nfile:///home/u/dir/sub/c\nfile:///etc/x\nfile:///home/u/dir/rel\n"
+            )
         );
         assert_eq!(get("NAUTILUS_SCRIPT_CURRENT_URI"), os("file:///home/u/dir"));
         let empty = Invocation::new(&[], cwd);

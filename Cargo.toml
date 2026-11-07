@@ -2,10 +2,15 @@
 name = "cockpit"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
+authors = ["Silas Vogt"]
 description = "A fast, keyboard- and mouse-friendly file manager for Linux"
 license = "Apache-2.0"
 repository = "https://github.com/Silas-Vogt-Softwaresystem/Cockpit"
 readme = "README.md"
+keywords = ["file-manager", "egui", "linux", "desktop", "files"]
+categories = ["filesystem", "gui"]
+publish = false
 default-run = "cockpit"
 
 [features]

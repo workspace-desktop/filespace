@@ -7,14 +7,20 @@ use gpui_component::{
 impl Cockpit {
     pub(super) fn panel_tabs(&self, id: PanelId, cx: &mut Context<Self>) -> AnyElement {
         let panel = self.core.ws.panel(id).unwrap();
-        let mut tabs = div().id(("pane-tabs", id.0 as usize))
+        let mut tabs = div()
+            .id(("pane-tabs", id.0 as usize))
             .h(px(38.))
             .flex()
             .items_center()
             .gap_1()
             .px_2()
             .bg(color(self.core.theme.surface))
-            .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, drag_window));
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, drag_window),
+            );
         for (index, tab) in panel.tabs.iter().enumerate() {
             let active = index == panel.active;
             let drag = TabDrag {
@@ -31,7 +37,8 @@ impl Cockpit {
                     .items_center()
                     .rounded(px(5.))
                     .when(active, |s| s.bg(color(self.core.theme.hover)))
-                    .max_w(px(220.)).min_w_0()
+                    .max_w(px(220.))
+                    .min_w_0()
                     .child(div().truncate().child(tab.title()))
                     .on_drag(drag, |drag: &TabDrag, _, _, cx| cx.new(|_| drag.clone()))
                     .on_drop(cx.listener(move |this, drag: &TabDrag, w, cx| {
@@ -57,20 +64,34 @@ impl Cockpit {
                     })),
             );
         }
-        tabs = tabs.child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, drag_window))
-            .child(gpui_component::button::Button::new("new-tab").ghost().label("+")
-                .tooltip("New tab")
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.core.ws.focused = id;
-                    this.command(CommandId::NewTab, w, cx);
-                })));
+        tabs = tabs
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(MouseButton::Left, drag_window),
+            )
+            .child(
+                gpui_component::button::Button::new("new-tab")
+                    .ghost()
+                    .label("+")
+                    .tooltip("New tab")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.core.ws.focused = id;
+                        this.command(CommandId::NewTab, w, cx);
+                    })),
+            );
         if self.core.ws.panels.len() > 1 {
-            tabs = tabs.child(gpui_component::button::Button::new("close-split").ghost().label("×")
-                .tooltip("Close pane")
-                .on_click(cx.listener(move |this, _, w, cx| {
-                    this.core.ws.focused = id;
-                    this.command(CommandId::ClosePanel, w, cx);
-                })));
+            tabs = tabs.child(
+                gpui_component::button::Button::new("close-split")
+                    .ghost()
+                    .label("×")
+                    .tooltip("Close pane")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.core.ws.focused = id;
+                        this.command(CommandId::ClosePanel, w, cx);
+                    })),
+            );
         }
         tabs.min_w_0().overflow_hidden().into_any_element()
     }
@@ -78,15 +99,41 @@ impl Cockpit {
     fn header_tabs(&self, node: &SplitNode, cx: &mut Context<Self>) -> AnyElement {
         match node {
             SplitNode::Leaf(id) => self.panel_tabs(*id, cx),
-            SplitNode::Split { axis: Axis::Vertical, a, .. } => self.header_tabs(a, cx),
-            SplitNode::Split { ratio, a, b, .. } => div().flex().size_full()
-                .child(div().min_w_0().flex_basis(px(0.)).map(|mut s| {
-                    s.style().flex_grow = Some(*ratio); s
-                }).child(self.header_tabs(a, cx)))
-                .child(div().w(px(1.)).h_full().flex_shrink_0().bg(color(self.core.theme.separator)))
-                .child(div().min_w_0().flex_basis(px(0.)).map(|mut s| {
-                    s.style().flex_grow = Some(1. - ratio); s
-                }).child(self.header_tabs(b, cx)))
+            SplitNode::Split {
+                axis: Axis::Vertical,
+                a,
+                ..
+            } => self.header_tabs(a, cx),
+            SplitNode::Split { ratio, a, b, .. } => div()
+                .flex()
+                .size_full()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_basis(px(0.))
+                        .map(|mut s| {
+                            s.style().flex_grow = Some(*ratio);
+                            s
+                        })
+                        .child(self.header_tabs(a, cx)),
+                )
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .bg(color(self.core.theme.separator)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_basis(px(0.))
+                        .map(|mut s| {
+                            s.style().flex_grow = Some(1. - ratio);
+                            s
+                        })
+                        .child(self.header_tabs(b, cx)),
+                )
                 .into_any_element(),
         }
     }
@@ -119,25 +166,102 @@ impl Cockpit {
                 }
                 menu
             });
-        let sidebar = Button::new("sidebar-toggle").ghost().label(ph::SIDEBAR_SIMPLE)
-            .font_family("Phosphor").text_size(px(18.))
-            .tooltip(if self.core.cfg.show_sidebar { "Hide sidebar (Ctrl+B)" } else { "Show sidebar (Ctrl+B)" })
+        let sidebar = Button::new("sidebar-toggle")
+            .ghost()
+            .label(ph::SIDEBAR_SIMPLE)
+            .font_family("Phosphor")
+            .text_size(px(18.))
+            .tooltip(if self.core.cfg.show_sidebar {
+                "Hide sidebar (Ctrl+B)"
+            } else {
+                "Show sidebar (Ctrl+B)"
+            })
             .on_click(cx.listener(|this, _, w, cx| this.command(CommandId::ToggleSidebar, w, cx)));
-        let right = self.core.cfg.show_inspector && self.core.cfg.inspector_dock == crate::config::InspectorDock::Right;
-        let controls = div().h_full().flex().items_center().justify_end().gap_1().px_2().flex_shrink_0()
+        let right = self.core.cfg.show_inspector
+            && self.core.cfg.inspector_dock == crate::config::InspectorDock::Right;
+        let controls = div()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap_1()
+            .px_2()
+            .flex_shrink_0()
             .when(right, |s| s.w(px(self.core.cfg.inspector_size + 1.)))
-            .when(right, |s| s.child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, drag_window)))
+            .when(right, |s| {
+                s.child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .on_mouse_down(MouseButton::Left, drag_window),
+                )
+            })
             .child(menu)
-            .child(div().id("window-minimize").px_2().font_family("Phosphor").child(ph::MINUS).on_click(|_, w, _| w.minimize_window()))
-            .child(div().id("window-maximize").px_2().font_family("Phosphor").child(ph::SQUARE).on_click(|_, w, _| w.zoom_window()))
-            .child(div().id("window-close").size(px(26.)).rounded_full().flex().items_center().justify_center()
-                .bg(color(self.core.theme.hover)).font_family("Phosphor").child(ph::X)
-                .on_click(cx.listener(|this, _, w, cx| this.command(CommandId::Quit, w, cx))));
-        div().when(self.window_rounded, |s| s.rounded_tl(px(12.)).rounded_tr(px(12.)))
-            .h(px(38.)).flex_shrink_0().flex().items_center().bg(color(self.core.theme.surface))
-            .child(div().w(px(if self.core.cfg.show_sidebar { self.core.cfg.sidebar_width + 1. } else { 40. })).flex_shrink_0().h_full().flex().items_center().px_2().child(sidebar)
-                .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, drag_window)))
-            .child(div().flex_1().min_w_0().h_full().child(self.header_tabs(&self.core.ws.root, cx)))
+            .child(
+                div()
+                    .id("window-minimize")
+                    .px_2()
+                    .font_family("Phosphor")
+                    .child(ph::MINUS)
+                    .on_click(|_, w, _| w.minimize_window()),
+            )
+            .child(
+                div()
+                    .id("window-maximize")
+                    .px_2()
+                    .font_family("Phosphor")
+                    .child(ph::SQUARE)
+                    .on_click(|_, w, _| w.zoom_window()),
+            )
+            .child(
+                div()
+                    .id("window-close")
+                    .size(px(26.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(color(self.core.theme.hover))
+                    .font_family("Phosphor")
+                    .child(ph::X)
+                    .on_click(cx.listener(|this, _, w, cx| this.command(CommandId::Quit, w, cx))),
+            );
+        div()
+            .when(self.window_rounded, |s| {
+                s.rounded_tl(px(12.)).rounded_tr(px(12.))
+            })
+            .h(px(38.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .bg(color(self.core.theme.surface))
+            .child(
+                div()
+                    .w(px(if self.core.cfg.show_sidebar {
+                        self.core.cfg.sidebar_width + 1.
+                    } else {
+                        40.
+                    }))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .px_2()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .on_mouse_down(MouseButton::Left, drag_window),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.header_tabs(&self.core.ws.root, cx)),
+            )
             .child(controls)
             .into_any_element()
     }
@@ -220,7 +344,11 @@ pub(super) fn resize_edges(window: &Window) -> Vec<AnyElement> {
 
 /// Empty header regions drag the window; controls keep their own click handlers.
 pub(super) fn drag_window(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
-    if event.click_count == 2 { window.zoom_window(); } else { window.start_window_move(); }
+    if event.click_count == 2 {
+        window.zoom_window();
+    } else {
+        window.start_window_move();
+    }
     cx.stop_propagation();
 }
 
@@ -228,7 +356,11 @@ pub(super) fn drag_window(event: &MouseDownEvent, window: &mut Window, cx: &mut 
 pub(super) fn on_top_edge(node: &SplitNode, id: PanelId) -> bool {
     match node {
         SplitNode::Leaf(leaf) => *leaf == id,
-        SplitNode::Split { axis: Axis::Vertical, a, .. } => on_top_edge(a, id),
+        SplitNode::Split {
+            axis: Axis::Vertical,
+            a,
+            ..
+        } => on_top_edge(a, id),
         SplitNode::Split { a, b, .. } => on_top_edge(a, id) || on_top_edge(b, id),
     }
 }
@@ -242,12 +374,19 @@ mod tests {
     fn nested_splits_only_put_topmost_panes_in_window_header() {
         let leaf = |id| Box::new(SplitNode::Leaf(PanelId(id)));
         let tree = SplitNode::Split {
-            axis: Axis::Horizontal, ratio: 0.5,
+            axis: Axis::Horizontal,
+            ratio: 0.5,
             a: Box::new(SplitNode::Split {
-                axis: Axis::Vertical, ratio: 0.5, a: leaf(1), b: leaf(2),
+                axis: Axis::Vertical,
+                ratio: 0.5,
+                a: leaf(1),
+                b: leaf(2),
             }),
             b: Box::new(SplitNode::Split {
-                axis: Axis::Vertical, ratio: 0.5, a: leaf(3), b: leaf(4),
+                axis: Axis::Vertical,
+                ratio: 0.5,
+                a: leaf(3),
+                b: leaf(4),
             }),
         };
         assert!(on_top_edge(&tree, PanelId(1)));

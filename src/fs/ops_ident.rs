@@ -28,7 +28,14 @@ pub struct Ident {
 
 impl Ident {
     pub fn of(m: &fs::Metadata) -> Ident {
-        Ident { dev: m.dev(), ino: m.ino(), is_dir: m.is_dir(), mtime: m.mtime(), mtime_nsec: m.mtime_nsec(), size: m.size() }
+        Ident {
+            dev: m.dev(),
+            ino: m.ino(),
+            is_dir: m.is_dir(),
+            mtime: m.mtime(),
+            mtime_nsec: m.mtime_nsec(),
+            size: m.size(),
+        }
     }
 
     /// `lstat` of `p` (symlinks are not followed).
@@ -41,7 +48,11 @@ impl Ident {
     }
 
     pub fn unchanged(&self, m: &fs::Metadata) -> bool {
-        self.same_object(m) && (self.is_dir || (self.mtime == m.mtime() && self.mtime_nsec == m.mtime_nsec() && self.size == m.size()))
+        self.same_object(m)
+            && (self.is_dir
+                || (self.mtime == m.mtime()
+                    && self.mtime_nsec == m.mtime_nsec()
+                    && self.size == m.size()))
     }
 }
 
@@ -67,7 +78,14 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
 /// file systems); there is nothing more we can do there, so that is not treated as a failure.
 pub fn sync_dir(p: &Path) -> io::Result<()> {
     match File::open(p)?.sync_all() {
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)) => Ok(()),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+            ) =>
+        {
+            Ok(())
+        }
         r => r,
     }
 }
@@ -79,13 +97,18 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
     const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
     const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
     const NTFS_SB_MAGIC: i64 = 0x5346_544e;
-    let Ok(c) = CString::new(p.as_os_str().as_bytes()) else { return false };
+    let Ok(c) = CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: valid C string and a properly sized, writable statfs struct.
     if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
         return false;
     }
-    matches!(st.f_type as i64, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | NTFS_SB_MAGIC)
+    matches!(
+        st.f_type as i64,
+        MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | NTFS_SB_MAGIC
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -148,10 +171,16 @@ fn set(end: XEnd, name: &CStr, val: &[u8]) -> io::Result<()> {
     let r = unsafe {
         match end {
             XEnd::Fd(fd) => libc::fsetxattr(fd, name.as_ptr(), val.as_ptr().cast(), val.len(), 0),
-            XEnd::Path(p) => libc::lsetxattr(p.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0),
+            XEnd::Path(p) => {
+                libc::lsetxattr(p.as_ptr(), name.as_ptr(), val.as_ptr().cast(), val.len(), 0)
+            }
         }
     };
-    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
@@ -168,13 +197,27 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     let names = match list(src) {
         Ok(n) => n,
         // the source file system has no xattrs at all: nothing to copy
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)) => return Vec::new(),
-        Err(e) => return vec![format!("Extended attributes could not be read: {}", super::ops::io_msg(&e))],
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+            ) =>
+        {
+            return Vec::new();
+        }
+        Err(e) => {
+            return vec![format!(
+                "Extended attributes could not be read: {}",
+                super::ops::io_msg(&e)
+            )];
+        }
     };
     let mut failed: Vec<String> = Vec::new();
     let mut reason = String::new();
     for raw in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
-        let Ok(name) = CString::new(raw) else { continue };
+        let Ok(name) = CString::new(raw) else {
+            continue;
+        };
         let val = match get(src, &name) {
             Ok(v) => v,
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) => continue, // removed meanwhile
@@ -200,13 +243,17 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     if failed.is_empty() {
         Vec::new()
     } else {
-        vec![format!("Extended attributes not copied ({}): {reason}", failed.join(", "))]
+        vec![format!(
+            "Extended attributes not copied ({}): {reason}",
+            failed.join(", ")
+        )]
     }
 }
 
 /// Path → C string for the `l*xattr` calls.
 pub fn cpath(p: &Path) -> io::Result<CString> {
-    CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))
+    CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains NUL"))
 }
 
 #[cfg(test)]

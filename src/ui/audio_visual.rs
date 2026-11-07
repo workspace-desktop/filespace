@@ -244,8 +244,14 @@ mod tests {
                 assert!(deadline.elapsed() < Duration::from_secs(3));
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(visual.result().is_none(), "Helper must still be delayed for this test");
-            eprintln!("{mode:?}: playback at {:.2}s while visualization is pending", player.status().position);
+            assert!(
+                visual.result().is_none(),
+                "Helper must still be delayed for this test"
+            );
+            eprintln!(
+                "{mode:?}: playback at {:.2}s while visualization is pending",
+                player.status().position
+            );
             while visual.result().is_none() {
                 assert!(deadline.elapsed() < Duration::from_secs(12));
                 std::thread::sleep(Duration::from_millis(20));

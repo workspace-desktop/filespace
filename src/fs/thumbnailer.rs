@@ -40,7 +40,12 @@ pub enum ThumbSize {
 }
 
 impl ThumbSize {
-    pub const ALL: [ThumbSize; 4] = [ThumbSize::Normal, ThumbSize::Large, ThumbSize::XLarge, ThumbSize::XXLarge];
+    pub const ALL: [ThumbSize; 4] = [
+        ThumbSize::Normal,
+        ThumbSize::Large,
+        ThumbSize::XLarge,
+        ThumbSize::XXLarge,
+    ];
 
     pub fn px(self) -> u32 {
         match self {
@@ -62,7 +67,10 @@ impl ThumbSize {
 
     /// Smallest bucket that is at least `px` (xx-large for anything bigger).
     pub fn for_px(px: u32) -> ThumbSize {
-        Self::ALL.into_iter().find(|s| s.px() >= px).unwrap_or(ThumbSize::XXLarge)
+        Self::ALL
+            .into_iter()
+            .find(|s| s.px() >= px)
+            .unwrap_or(ThumbSize::XXLarge)
     }
 }
 
@@ -76,7 +84,10 @@ pub struct FileStamp {
 impl FileStamp {
     pub fn of(meta: &std::fs::Metadata) -> FileStamp {
         use std::os::unix::fs::MetadataExt;
-        FileStamp { mtime: meta.mtime(), size: meta.len() }
+        FileStamp {
+            mtime: meta.mtime(),
+            size: meta.len(),
+        }
     }
 }
 
@@ -84,19 +95,20 @@ impl FileStamp {
 // MD5 (RFC 1321) — only used to name cache files.
 
 const MD5_S: [u32; 64] = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4,
-    11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
 const MD5_K: [u32; 64] = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501, 0x698098d8,
-    0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
-    0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87,
-    0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
-    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039,
-    0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
-    0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
-    0xeb86d391,
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
 ];
 
 pub fn md5(data: &[u8]) -> [u8; 16] {
@@ -108,7 +120,10 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
     }
     msg.extend(((data.len() as u64).wrapping_mul(8)).to_le_bytes());
     for chunk in msg.chunks_exact(64) {
-        let m: Vec<u32> = chunk.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let m: Vec<u32> = chunk
+            .chunks_exact(4)
+            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+            .collect();
         let [mut a, mut b, mut c, mut d] = st;
         for i in 0..64 {
             let (f, g) = match i / 16 {
@@ -238,9 +253,16 @@ fn text_value<'a>(texts: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// Does this cached PNG describe the file with `stamp`? `Thumb::MTime` is required (integer
 /// seconds; a fractional value is truncated), `Thumb::Size` is checked when present.
 pub fn thumb_matches(bytes: &[u8], stamp: FileStamp) -> bool {
-    let Some(texts) = png_text_chunks(bytes) else { return false };
-    let Some(mtime) = text_value(&texts, "Thumb::MTime") else { return false };
-    let mtime = mtime.parse::<i64>().ok().or_else(|| mtime.parse::<f64>().ok().map(|f| f as i64));
+    let Some(texts) = png_text_chunks(bytes) else {
+        return false;
+    };
+    let Some(mtime) = text_value(&texts, "Thumb::MTime") else {
+        return false;
+    };
+    let mtime = mtime
+        .parse::<i64>()
+        .ok()
+        .or_else(|| mtime.parse::<f64>().ok().map(|f| f as i64));
     if mtime != Some(stamp.mtime) {
         return false;
     }
@@ -276,7 +298,8 @@ pub fn encode_png(img: &image::RgbaImage, texts: &[(&str, String)]) -> Result<Ve
             r.map_err(|e| e.to_string())?;
         }
         let mut w = enc.write_header().map_err(|e| e.to_string())?;
-        w.write_image_data(img.as_raw()).map_err(|e| e.to_string())?;
+        w.write_image_data(img.as_raw())
+            .map_err(|e| e.to_string())?;
         w.finish().map_err(|e| e.to_string())?;
     }
     Ok(buf)
@@ -289,7 +312,10 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
 }
 
 fn temp_name(dir: &Path, ext: &str) -> PathBuf {
@@ -300,11 +326,17 @@ fn temp_name(dir: &Path, ext: &str) -> PathBuf {
 /// Write `data` to `dest` atomically (temp file 0600 in the same directory, then rename).
 fn write_atomic(dest: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    let dir = dest.parent().ok_or_else(|| std::io::Error::other("no parent"))?;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent"))?;
     create_private_dir(dir)?;
     let tmp = temp_name(dir, "png");
     let res = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(data)?;
         drop(f);
         std::fs::rename(&tmp, dest)
@@ -325,13 +357,18 @@ pub struct ThumbCache {
 
 impl ThumbCache {
     pub fn new(root: PathBuf, scratch: PathBuf) -> ThumbCache {
-        ThumbCache { root: absolute_path(&root), scratch }
+        ThumbCache {
+            root: absolute_path(&root),
+            scratch,
+        }
     }
 
     /// The user's shared cache (`$XDG_CACHE_HOME/thumbnails`).
     pub fn user() -> Option<ThumbCache> {
         let cache = dirs::cache_dir()?;
-        let scratch = dirs::runtime_dir().unwrap_or_else(|| cache.join(APP_NAME)).join("cockpit-thumbnailer");
+        let scratch = dirs::runtime_dir()
+            .unwrap_or_else(|| cache.join(APP_NAME))
+            .join("cockpit-thumbnailer");
         Some(ThumbCache::new(cache.join("thumbnails"), scratch))
     }
 
@@ -346,11 +383,16 @@ impl ThumbCache {
     }
 
     pub fn thumb_path(&self, uri: &str, size: ThumbSize) -> PathBuf {
-        self.root.join(size.dir_name()).join(format!("{}.png", md5_hex(uri.as_bytes())))
+        self.root
+            .join(size.dir_name())
+            .join(format!("{}.png", md5_hex(uri.as_bytes())))
     }
 
     pub fn fail_path(&self, uri: &str) -> PathBuf {
-        self.root.join("fail").join(APP_NAME).join(format!("{}.png", md5_hex(uri.as_bytes())))
+        self.root
+            .join("fail")
+            .join(APP_NAME)
+            .join(format!("{}.png", md5_hex(uri.as_bytes())))
     }
 
     fn read_small(path: &Path) -> Option<Vec<u8>> {
@@ -366,20 +408,29 @@ impl ThumbCache {
 
     /// PNG bytes of a valid cached thumbnail at `size` or larger (made by us or any other
     /// application), with the bucket it came from.
-    pub fn lookup(&self, uri: &str, stamp: FileStamp, size: ThumbSize) -> Option<(Vec<u8>, ThumbSize)> {
-        ThumbSize::ALL.into_iter().filter(|s| *s >= size).find_map(|s| {
-            let bytes = Self::read_small(&self.thumb_path(uri, s))?;
-            thumb_matches(&bytes, stamp).then_some((bytes, s))
-        })
+    pub fn lookup(
+        &self,
+        uri: &str,
+        stamp: FileStamp,
+        size: ThumbSize,
+    ) -> Option<(Vec<u8>, ThumbSize)> {
+        ThumbSize::ALL
+            .into_iter()
+            .filter(|s| *s >= size)
+            .find_map(|s| {
+                let bytes = Self::read_small(&self.thumb_path(uri, s))?;
+                thumb_matches(&bytes, stamp).then_some((bytes, s))
+            })
     }
 
     /// Did a previous attempt for this exact file version fail?
     pub fn has_failed(&self, uri: &str, stamp: FileStamp) -> bool {
         Self::read_small(&self.fail_path(uri)).is_some_and(|b| {
-            thumb_matches(&b, stamp) && png_text_chunks(&b).is_some_and(|texts| {
-                // Retry failures recorded before the FFmpeg fallback was introduced.
-                text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
-            })
+            thumb_matches(&b, stamp)
+                && png_text_chunks(&b).is_some_and(|texts| {
+                    // Retry failures recorded before the FFmpeg fallback was introduced.
+                    text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
+                })
         })
     }
 
@@ -397,7 +448,12 @@ impl ThumbCache {
     }
 
     /// Remember that thumbnailing this file version failed (1×1 PNG in `fail/cockpit/`).
-    pub fn record_failure(&self, uri: &str, stamp: FileStamp, mime: Option<&str>) -> std::io::Result<()> {
+    pub fn record_failure(
+        &self,
+        uri: &str,
+        stamp: FileStamp,
+        mime: Option<&str>,
+    ) -> std::io::Result<()> {
         let img = image::RgbaImage::new(1, 1);
         let mut texts = Self::stamp_texts(uri, stamp, mime);
         texts.push(("Cockpit::PreviewVersion", "2".into()));
@@ -452,7 +508,9 @@ impl ThumbCache {
             .and_then(|()| load_output(&out, size.px()));
         // Some desktop thumbnailers fail on short clips. Decode the first frame directly
         // with FFmpeg, within the original timeout, before recording a permanent failure.
-        if res.is_err() && mime.starts_with("video/") && !cancel.load(Ordering::Relaxed)
+        if res.is_err()
+            && mime.starts_with("video/")
+            && !cancel.load(Ordering::Relaxed)
             && let Some(fallback) = video_thumbnailer()
             && t.name != fallback.name
             && let Some(remaining) = THUMBNAILER_TIMEOUT.checked_sub(started.elapsed())
@@ -485,7 +543,10 @@ fn load_output(out: &Path, max_px: u32) -> Result<image::RgbaImage, String> {
     if meta.len() > MAX_OUTPUT_FILE {
         return Err("Thumbnailer output too large".into());
     }
-    let mut reader = image::ImageReader::open(out).map_err(|e| e.to_string())?.with_guessed_format().map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::open(out)
+        .map_err(|e| e.to_string())?
+        .with_guessed_format()
+        .map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_OUTPUT_SIDE);
     limits.max_image_height = Some(MAX_OUTPUT_SIDE);
@@ -614,7 +675,9 @@ pub fn parse_thumbnailer(name: &str, text: &str) -> Option<Thumbnailer> {
         if !in_group {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let v = unescape_value(v.trim());
         match k.trim() {
             "TryExec" => try_exec = Some(v),
@@ -627,18 +690,32 @@ pub fn parse_thumbnailer(name: &str, text: &str) -> Option<Thumbnailer> {
     if exec.is_empty() {
         return None;
     }
-    let mime_types: Vec<String> =
-        mimes?.split(';').map(|m| m.trim().to_ascii_lowercase()).filter(|m| !m.is_empty()).collect();
+    let mime_types: Vec<String> = mimes?
+        .split(';')
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty())
+        .collect();
     if mime_types.is_empty() {
         return None;
     }
-    Some(Thumbnailer { name: name.to_string(), try_exec: try_exec.filter(|s| !s.is_empty()), exec, mime_types })
+    Some(Thumbnailer {
+        name: name.to_string(),
+        try_exec: try_exec.filter(|s| !s.is_empty()),
+        exec,
+        mime_types,
+    })
 }
 
 /// Substitute field codes (`%i` path, `%u` URI, `%o` output, `%s` size, `%%`). Substitution
 /// happens inside already-split arguments, so a path with spaces or quotes stays a single argv
 /// element. Unknown field codes are removed.
-pub fn expand_exec(args: &[String], input: &Path, uri: &str, output: &Path, size: u32) -> Vec<OsString> {
+pub fn expand_exec(
+    args: &[String],
+    input: &Path,
+    uri: &str,
+    output: &Path,
+    size: u32,
+) -> Vec<OsString> {
     args.iter()
         .map(|a| {
             let mut out: Vec<u8> = Vec::with_capacity(a.len());
@@ -666,13 +743,17 @@ pub fn expand_exec(args: &[String], input: &Path, uri: &str, output: &Path, size
 /// Resolve a program name like the shell would (absolute/relative paths as-is, else `$PATH`).
 pub fn find_program(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let exe = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let exe = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     if name.contains('/') {
         let p = PathBuf::from(name);
         return exe(&p).then_some(p);
     }
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
-    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| exe(p))
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| exe(p))
 }
 
 /// Run a thumbnailer: no shell, stdin/stdout/stderr detached, nice 10, own process group
@@ -688,7 +769,8 @@ pub fn run_thumbnailer(
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     let argv = expand_exec(&t.exec, input, uri, output, size);
-    let prog = find_program(&argv[0].to_string_lossy()).ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
+    let prog = find_program(&argv[0].to_string_lossy())
+        .ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
     let mut cmd = std::process::Command::new(prog);
     cmd.arg0(&argv[0])
         .args(&argv[1..])
@@ -723,7 +805,11 @@ pub fn run_thumbnailer(
             }
             let _ = child.kill();
             let _ = child.wait();
-            return Err(if cancelled { "Cancelled".into() } else { format!("{} timed out", t.name) });
+            return Err(if cancelled {
+                "Cancelled".into()
+            } else {
+                format!("{} timed out", t.name)
+            });
         }
         std::thread::sleep(sleep);
         sleep = (sleep * 2).min(Duration::from_millis(50));
@@ -744,7 +830,10 @@ pub fn data_dirs() -> Vec<PathBuf> {
             }
         }
     }
-    let sys = std::env::var("XDG_DATA_DIRS").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let sys = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     for d in sys.split(':').filter(|d| !d.is_empty()) {
         let p = PathBuf::from(d);
         if !v.contains(&p) {
@@ -778,16 +867,32 @@ impl Registry {
             r.load_mime_dir(&d.join("mime"));
         }
         for d in dirs {
-            let Ok(rd) = std::fs::read_dir(d.join("thumbnailers")) else { continue };
-            let mut files: Vec<PathBuf> =
-                rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "thumbnailer")).collect();
+            let Ok(rd) = std::fs::read_dir(d.join("thumbnailers")) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "thumbnailer"))
+                .collect();
             files.sort();
             for f in files {
-                let Ok(text) = std::fs::read_to_string(&f) else { continue };
-                let name = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                let Some(t) = parse_thumbnailer(&name, &text) else { continue };
+                let Ok(text) = std::fs::read_to_string(&f) else {
+                    continue;
+                };
+                let name = f
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let Some(t) = parse_thumbnailer(&name, &text) else {
+                    continue;
+                };
                 if check_exec
-                    && (t.try_exec.as_deref().is_some_and(|te| find_program(te).is_none()) || find_program(&t.exec[0]).is_none())
+                    && (t
+                        .try_exec
+                        .as_deref()
+                        .is_some_and(|te| find_program(te).is_none())
+                        || find_program(&t.exec[0]).is_none())
                 {
                     continue;
                 }
@@ -801,7 +906,9 @@ impl Registry {
         if let Ok(text) = std::fs::read_to_string(dir.join("aliases")) {
             for line in text.lines() {
                 if let Some((a, c)) = line.trim().split_once(' ') {
-                    self.aliases.entry(a.to_ascii_lowercase()).or_insert_with(|| c.trim().to_ascii_lowercase());
+                    self.aliases
+                        .entry(a.to_ascii_lowercase())
+                        .or_insert_with(|| c.trim().to_ascii_lowercase());
                 }
             }
         }
@@ -812,12 +919,19 @@ impl Registry {
                     continue;
                 }
                 let mut parts = line.splitn(4, ':');
-                let (Some(_w), Some(mime), Some(pat)) = (parts.next(), parts.next(), parts.next()) else { continue };
-                let Some(suffix) = pat.strip_prefix("*.") else { continue };
+                let (Some(_w), Some(mime), Some(pat)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    continue;
+                };
+                let Some(suffix) = pat.strip_prefix("*.") else {
+                    continue;
+                };
                 if suffix.is_empty() || suffix.contains(['*', '?', '[']) {
                     continue;
                 }
-                self.globs.entry(suffix.to_ascii_lowercase()).or_insert_with(|| mime.to_ascii_lowercase());
+                self.globs
+                    .entry(suffix.to_ascii_lowercase())
+                    .or_insert_with(|| mime.to_ascii_lowercase());
             }
         }
     }
@@ -856,13 +970,17 @@ impl Registry {
 
     pub fn for_mime(&self, mime: &str) -> Option<&Thumbnailer> {
         let m = mime.to_ascii_lowercase();
-        self.by_mime.get(self.canonical(&m)).map(|&i| &self.thumbnailers[i])
+        self.by_mime
+            .get(self.canonical(&m))
+            .map(|&i| &self.thumbnailers[i])
     }
 
     /// The thumbnailer for this file name and its MIME type.
     pub fn for_path(&self, path: &Path) -> Option<(&Thumbnailer, String)> {
         let mime = self.mime_for(path)?;
-        self.for_mime(&mime).or_else(|| mime.starts_with("video/").then(video_thumbnailer).flatten()).map(|t| (t, mime))
+        self.for_mime(&mime)
+            .or_else(|| mime.starts_with("video/").then(video_thumbnailer).flatten())
+            .map(|t| (t, mime))
     }
 
     #[allow(dead_code)]
@@ -879,12 +997,29 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
         Some(Thumbnailer {
             name: "cockpit-ffmpeg".into(),
             try_exec: None,
-            exec: ["ffmpeg", "-v", "error", "-nostdin", "-y", "-i", "%i", "-frames:v", "1",
-                "-vf", "scale=%s:%s:force_original_aspect_ratio=decrease", "-threads", "1", "%o"]
-                .into_iter().map(String::from).collect(),
+            exec: [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-i",
+                "%i",
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=%s:%s:force_original_aspect_ratio=decrease",
+                "-threads",
+                "1",
+                "%o",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
             mime_types: Vec::new(),
         })
-    }).as_ref()
+    })
+    .as_ref()
 }
 
 /// The system registry, loaded once (call early from a background thread to warm it).
@@ -898,7 +1033,8 @@ mod tests {
     use super::*;
 
     fn tmp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cockpit-thumbnailer-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("cockpit-thumbnailer-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -911,15 +1047,27 @@ mod tests {
             ("a", "0cc175b9c0f1b6a831c399e269772661"),
             ("abc", "900150983cd24fb0d6963f7d28e17f72"),
             ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
-            ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
-            ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", "d174ab98d277d9f5a5611c2c9f419d9f"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
             (
                 "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
                 "57edf4a22be3c955ac49da2e2107b67a",
             ),
-            ("The quick brown fox jumps over the lazy dog", "9e107d9d372bb6826bd81d3542a419d6"),
+            (
+                "The quick brown fox jumps over the lazy dog",
+                "9e107d9d372bb6826bd81d3542a419d6",
+            ),
             // spec example
-            ("file:///home/jens/photos/me.png", "c6ee772d9e49320e97ec29a7eb5b1697"),
+            (
+                "file:///home/jens/photos/me.png",
+                "c6ee772d9e49320e97ec29a7eb5b1697",
+            ),
         ];
         for (s, h) in v {
             assert_eq!(md5_hex(s.as_bytes()), h, "{s:?}");
@@ -933,11 +1081,26 @@ mod tests {
 
     #[test]
     fn uri_encoding_matches_glib() {
-        assert_eq!(file_uri(Path::new("/home/jens/photos/me.png")), "file:///home/jens/photos/me.png");
-        assert_eq!(file_uri(Path::new("/tmp/a b/c#d%e.png")), "file:///tmp/a%20b/c%23d%25e.png");
-        assert_eq!(file_uri(Path::new("/x/!$&'()*+,-.:=@_~.png")), "file:///x/!$&'()*+,-.:=@_~.png");
-        assert_eq!(file_uri(Path::new("/x/a;b?c\"[]{}^`|<>.png")), "file:///x/a%3Bb%3Fc%22%5B%5D%7B%7D%5E%60%7C%3C%3E.png");
-        assert_eq!(file_uri(Path::new("/x/Ünï.jpg")), "file:///x/%C3%9Cn%C3%AF.jpg");
+        assert_eq!(
+            file_uri(Path::new("/home/jens/photos/me.png")),
+            "file:///home/jens/photos/me.png"
+        );
+        assert_eq!(
+            file_uri(Path::new("/tmp/a b/c#d%e.png")),
+            "file:///tmp/a%20b/c%23d%25e.png"
+        );
+        assert_eq!(
+            file_uri(Path::new("/x/!$&'()*+,-.:=@_~.png")),
+            "file:///x/!$&'()*+,-.:=@_~.png"
+        );
+        assert_eq!(
+            file_uri(Path::new("/x/a;b?c\"[]{}^`|<>.png")),
+            "file:///x/a%3Bb%3Fc%22%5B%5D%7B%7D%5E%60%7C%3C%3E.png"
+        );
+        assert_eq!(
+            file_uri(Path::new("/x/Ünï.jpg")),
+            "file:///x/%C3%9Cn%C3%AF.jpg"
+        );
         assert_eq!(file_uri(Path::new("/x/./y/../z.png")), "file:///x/z.png");
         let rel = file_uri(Path::new("rel.png"));
         assert!(rel.starts_with("file:///") && rel.ends_with("/rel.png"));
@@ -945,9 +1108,18 @@ mod tests {
 
     #[test]
     fn exec_splitting_and_substitution() {
-        assert_eq!(split_exec("evince-thumbnailer -s %s %u %o").unwrap(), ["evince-thumbnailer", "-s", "%s", "%u", "%o"]);
-        assert_eq!(split_exec(r#"a "b c" "d\"e" 'f g' h\ i"#).unwrap(), ["a", "b c", "d\"e", "f g", "h i"]);
-        assert_eq!(split_exec(r#""/opt/My Tool/bin" --size=%s"#).unwrap(), ["/opt/My Tool/bin", "--size=%s"]);
+        assert_eq!(
+            split_exec("evince-thumbnailer -s %s %u %o").unwrap(),
+            ["evince-thumbnailer", "-s", "%s", "%u", "%o"]
+        );
+        assert_eq!(
+            split_exec(r#"a "b c" "d\"e" 'f g' h\ i"#).unwrap(),
+            ["a", "b c", "d\"e", "f g", "h i"]
+        );
+        assert_eq!(
+            split_exec(r#""/opt/My Tool/bin" --size=%s"#).unwrap(),
+            ["/opt/My Tool/bin", "--size=%s"]
+        );
         assert!(split_exec(r#"a "unterminated"#).is_none());
         assert_eq!(split_exec("  ").unwrap(), Vec::<String>::new());
 
@@ -956,7 +1128,10 @@ mod tests {
         let out = Path::new("/run/user/1000/out file.png");
         let uri = file_uri(input);
         let argv = expand_exec(&args, input, &uri, out, 256);
-        let s: Vec<String> = argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let s: Vec<String> = argv
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(
             s,
             [
@@ -980,11 +1155,27 @@ mod tests {
         let text = "# comment\n[Desktop Entry]\nExec=wrong\n\n[Thumbnailer Entry]\nTryExec=ffmpegthumbnailer\nExec=ffmpegthumbnailer -i %i -o %o -s %s -f\nMimeType=video/mp4;Video/X-Matroska;;\n";
         let t = parse_thumbnailer("ffmpeg", text).unwrap();
         assert_eq!(t.try_exec.as_deref(), Some("ffmpegthumbnailer"));
-        assert_eq!(t.exec, ["ffmpegthumbnailer", "-i", "%i", "-o", "%o", "-s", "%s", "-f"]);
+        assert_eq!(
+            t.exec,
+            [
+                "ffmpegthumbnailer",
+                "-i",
+                "%i",
+                "-o",
+                "%o",
+                "-s",
+                "%s",
+                "-f"
+            ]
+        );
         assert_eq!(t.mime_types, ["video/mp4", "video/x-matroska"]);
         assert!(parse_thumbnailer("x", "[Thumbnailer Entry]\nMimeType=a/b;\n").is_none());
         assert!(parse_thumbnailer("x", "[Thumbnailer Entry]\nExec=foo\n").is_none());
-        let esc = parse_thumbnailer("x", "[Thumbnailer Entry]\nExec=\"/opt/a\\sb/t\" %i\nMimeType=a/b\n").unwrap();
+        let esc = parse_thumbnailer(
+            "x",
+            "[Thumbnailer Entry]\nExec=\"/opt/a\\sb/t\" %i\nMimeType=a/b\n",
+        )
+        .unwrap();
         assert_eq!(esc.exec, ["/opt/a b/t", "%i"]);
     }
 
@@ -993,18 +1184,33 @@ mod tests {
         let d = tmp_dir("registry");
         let user = d.join("user");
         let sys = d.join("sys");
-        for dir in [user.join("thumbnailers"), sys.join("thumbnailers"), sys.join("mime")] {
+        for dir in [
+            user.join("thumbnailers"),
+            sys.join("thumbnailers"),
+            sys.join("mime"),
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(user.join("thumbnailers/mine.thumbnailer"), "[Thumbnailer Entry]\nExec=mine %i %o\nMimeType=application/pdf;\n")
-            .unwrap();
+        std::fs::write(
+            user.join("thumbnailers/mine.thumbnailer"),
+            "[Thumbnailer Entry]\nExec=mine %i %o\nMimeType=application/pdf;\n",
+        )
+        .unwrap();
         std::fs::write(
             sys.join("thumbnailers/sys.thumbnailer"),
             "[Thumbnailer Entry]\nExec=sys %u %o\nMimeType=application/pdf;video/x-flv;\n",
         )
         .unwrap();
-        std::fs::write(sys.join("thumbnailers/ignored.txt"), "[Thumbnailer Entry]\nExec=x\nMimeType=a/b;\n").unwrap();
-        std::fs::write(sys.join("mime/aliases"), "application/x-pdf application/pdf\nvideo/flv video/x-flv\n").unwrap();
+        std::fs::write(
+            sys.join("thumbnailers/ignored.txt"),
+            "[Thumbnailer Entry]\nExec=x\nMimeType=a/b;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("mime/aliases"),
+            "application/x-pdf application/pdf\nvideo/flv video/x-flv\n",
+        )
+        .unwrap();
         std::fs::write(sys.join("mime/globs2"), "# hdr\n50:video/flv:*.flv\n50:application/x-gzip:*.gz\n55:application/x-compressed-tar:*.tar.gz\n")
             .unwrap();
         let r = Registry::load_from(&[user, sys], false);
@@ -1013,9 +1219,18 @@ mod tests {
         assert_eq!(r.for_mime("application/x-pdf").unwrap().name, "mine"); // alias
         let (t, mime) = r.for_path(Path::new("/v/Clip.FLV")).unwrap();
         assert_eq!((t.name.as_str(), mime.as_str()), ("sys", "video/x-flv"));
-        assert_eq!(r.mime_for(Path::new("a.tar.gz")).as_deref(), Some("application/x-compressed-tar"));
-        assert_eq!(r.mime_for(Path::new("a.gz")).as_deref(), Some("application/x-gzip"));
-        assert_eq!(r.mime_for(Path::new("doc.pdf")).as_deref(), Some("application/pdf")); // mime_guess fallback
+        assert_eq!(
+            r.mime_for(Path::new("a.tar.gz")).as_deref(),
+            Some("application/x-compressed-tar")
+        );
+        assert_eq!(
+            r.mime_for(Path::new("a.gz")).as_deref(),
+            Some("application/x-gzip")
+        );
+        assert_eq!(
+            r.mime_for(Path::new("doc.pdf")).as_deref(),
+            Some("application/pdf")
+        ); // mime_guess fallback
         assert!(r.for_path(Path::new("notes.txt")).is_none());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -1032,44 +1247,122 @@ mod tests {
         assert!(cache.lookup(&uri, stamp, ThumbSize::Normal).is_none());
 
         let img = image::RgbaImage::from_pixel(200, 100, image::Rgba([1, 2, 3, 255]));
-        let p = cache.store(&uri, stamp, Some("image/png"), ThumbSize::Large, &img, Some([4000, 2000])).unwrap();
-        assert_eq!(p, d.join("thumbnails/large").join(format!("{}.png", md5_hex(uri.as_bytes()))));
+        let p = cache
+            .store(
+                &uri,
+                stamp,
+                Some("image/png"),
+                ThumbSize::Large,
+                &img,
+                Some([4000, 2000]),
+            )
+            .unwrap();
+        assert_eq!(
+            p,
+            d.join("thumbnails/large")
+                .join(format!("{}.png", md5_hex(uri.as_bytes())))
+        );
         let bytes = std::fs::read(&p).unwrap();
         let texts = png_text_chunks(&bytes).unwrap();
         assert_eq!(text_value(&texts, "Thumb::URI"), Some(uri.as_str()));
-        assert_eq!(text_value(&texts, "Thumb::MTime"), Some(stamp.mtime.to_string().as_str()));
+        assert_eq!(
+            text_value(&texts, "Thumb::MTime"),
+            Some(stamp.mtime.to_string().as_str())
+        );
         assert_eq!(text_value(&texts, "Software"), Some("Cockpit"));
         assert_eq!(thumb_image_dims(&bytes), Some([4000, 2000]));
         // pixels round-trip through a regular decoder
         let back = image::load_from_memory(&bytes).unwrap().to_rgba8();
-        assert_eq!((back.width(), back.height(), back.get_pixel(5, 5).0), (200, 100, [1, 2, 3, 255]));
+        assert_eq!(
+            (back.width(), back.height(), back.get_pixel(5, 5).0),
+            (200, 100, [1, 2, 3, 255])
+        );
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(p.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(p.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
 
         // a large thumbnail also satisfies a normal-size request; not an x-large one
-        assert_eq!(cache.lookup(&uri, stamp, ThumbSize::Normal).unwrap().1, ThumbSize::Large);
+        assert_eq!(
+            cache.lookup(&uri, stamp, ThumbSize::Normal).unwrap().1,
+            ThumbSize::Large
+        );
         assert!(cache.lookup(&uri, stamp, ThumbSize::XLarge).is_none());
         // mtime or size change invalidates
-        assert!(cache.lookup(&uri, FileStamp { mtime: stamp.mtime + 1, ..stamp }, ThumbSize::Normal).is_none());
-        assert!(cache.lookup(&uri, FileStamp { size: stamp.size + 1, ..stamp }, ThumbSize::Normal).is_none());
+        assert!(
+            cache
+                .lookup(
+                    &uri,
+                    FileStamp {
+                        mtime: stamp.mtime + 1,
+                        ..stamp
+                    },
+                    ThumbSize::Normal
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .lookup(
+                    &uri,
+                    FileStamp {
+                        size: stamp.size + 1,
+                        ..stamp
+                    },
+                    ThumbSize::Normal
+                )
+                .is_none()
+        );
         // Thumb::Size is optional
-        let no_size = encode_png(&img, &[("Thumb::URI", uri.clone()), ("Thumb::MTime", stamp.mtime.to_string())]).unwrap();
+        let no_size = encode_png(
+            &img,
+            &[
+                ("Thumb::URI", uri.clone()),
+                ("Thumb::MTime", stamp.mtime.to_string()),
+            ],
+        )
+        .unwrap();
         assert!(thumb_matches(&no_size, FileStamp { size: 999, ..stamp }));
         assert!(!thumb_matches(&encode_png(&img, &[]).unwrap(), stamp));
         assert!(!thumb_matches(b"garbage", stamp));
 
         // failure cache
         assert!(!cache.has_failed(&uri, stamp));
-        let legacy = encode_png(&image::RgbaImage::new(1, 1), &ThumbCache::stamp_texts(&uri, stamp, None)).unwrap();
+        let legacy = encode_png(
+            &image::RgbaImage::new(1, 1),
+            &ThumbCache::stamp_texts(&uri, stamp, None),
+        )
+        .unwrap();
         write_atomic(&cache.fail_path(&uri), &legacy).unwrap();
-        assert!(!cache.has_failed(&uri, stamp), "old failures must retry the new reader");
+        assert!(
+            !cache.has_failed(&uri, stamp),
+            "old failures must retry the new reader"
+        );
         cache.record_failure(&uri, stamp, None).unwrap();
-        assert!(d.join("thumbnails/fail/cockpit").join(format!("{}.png", md5_hex(uri.as_bytes()))).is_file());
+        assert!(
+            d.join("thumbnails/fail/cockpit")
+                .join(format!("{}.png", md5_hex(uri.as_bytes())))
+                .is_file()
+        );
         assert!(cache.has_failed(&uri, stamp));
-        assert!(!cache.has_failed(&uri, FileStamp { mtime: stamp.mtime + 5, ..stamp }));
+        assert!(!cache.has_failed(
+            &uri,
+            FileStamp {
+                mtime: stamp.mtime + 5,
+                ..stamp
+            }
+        ));
 
         assert!(cache.contains(&d.join("thumbnails/large/x.png")));
         assert!(!cache.contains(&src));
@@ -1082,17 +1375,29 @@ mod tests {
         let cache = ThumbCache::new(d.join("thumbnails"), d.join("scratch"));
         // a fake thumbnailer that copies a PNG to %o; the input path has spaces and quotes
         let png = d.join("fixture.png");
-        image::RgbaImage::from_pixel(600, 300, image::Rgba([200, 10, 10, 255])).save(&png).unwrap();
+        image::RgbaImage::from_pixel(600, 300, image::Rgba([200, 10, 10, 255]))
+            .save(&png)
+            .unwrap();
         let src = d.join("my \"clip\" 's.mp4");
         std::fs::write(&src, b"video").unwrap();
         let ok = Thumbnailer {
             name: "fake".into(),
             try_exec: None,
-            exec: vec!["sh".into(), "-c".into(), "test -f \"$1\" && cp \"$2\" \"$3\"".into(), "sh".into(), "%i".into(), png.to_string_lossy().into(), "%o".into()],
+            exec: vec![
+                "sh".into(),
+                "-c".into(),
+                "test -f \"$1\" && cp \"$2\" \"$3\"".into(),
+                "sh".into(),
+                "%i".into(),
+                png.to_string_lossy().into(),
+                "%o".into(),
+            ],
             mime_types: vec!["video/mp4".into()],
         };
         let cancel = AtomicBool::new(false);
-        let img = cache.generate(&ok, &src, "video/mp4", ThumbSize::Large, &cancel).unwrap();
+        let img = cache
+            .generate(&ok, &src, "video/mp4", ThumbSize::Large, &cancel)
+            .unwrap();
         assert_eq!((img.width(), img.height()), (256, 128));
         let stamp = FileStamp::of(&std::fs::metadata(&src).unwrap());
         let uri = file_uri(&src);
@@ -1106,22 +1411,44 @@ mod tests {
         // failing thumbnailer → fail cache entry
         let src2 = d.join("broken.mp4");
         std::fs::write(&src2, b"x").unwrap();
-        let bad = Thumbnailer { exec: vec!["false".into()], ..ok.clone() };
-        assert!(cache.generate(&bad, &src2, "video/mp4", ThumbSize::Normal, &cancel).is_err());
+        let bad = Thumbnailer {
+            exec: vec!["false".into()],
+            ..ok.clone()
+        };
+        assert!(
+            cache
+                .generate(&bad, &src2, "video/mp4", ThumbSize::Normal, &cancel)
+                .is_err()
+        );
         let stamp2 = FileStamp::of(&std::fs::metadata(&src2).unwrap());
         assert!(cache.has_failed(&file_uri(&src2), stamp2));
 
         // timeout kills the process group
-        let slow = Thumbnailer { exec: vec!["sh".into(), "-c".into(), "sleep 30".into()], ..ok.clone() };
+        let slow = Thumbnailer {
+            exec: vec!["sh".into(), "-c".into(), "sleep 30".into()],
+            ..ok.clone()
+        };
         let t = Instant::now();
-        let r = run_thumbnailer(&slow, &src, "u", &d.join("o.png"), 128, Duration::from_millis(200), &cancel);
+        let r = run_thumbnailer(
+            &slow,
+            &src,
+            "u",
+            &d.join("o.png"),
+            128,
+            Duration::from_millis(200),
+            &cancel,
+        );
         assert!(r.unwrap_err().contains("timed out"));
         assert!(t.elapsed() < Duration::from_secs(3));
 
         // never thumbnail inside the cache
         let inside = d.join("thumbnails/large/x.mp4");
         std::fs::write(&inside, b"x").unwrap();
-        assert!(cache.generate(&ok, &inside, "video/mp4", ThumbSize::Normal, &cancel).is_err());
+        assert!(
+            cache
+                .generate(&ok, &inside, "video/mp4", ThumbSize::Normal, &cancel)
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1143,10 +1470,23 @@ mod tests {
         for f in files {
             let (t, mime) = reg.for_path(&f).expect("no thumbnailer");
             let t0 = Instant::now();
-            let img = cache.generate(t, &f, &mime, ThumbSize::Large, &cancel).unwrap();
-            println!("{} [{mime}] via {}: {}x{} in {:?}", f.display(), t.name, img.width(), img.height(), t0.elapsed());
+            let img = cache
+                .generate(t, &f, &mime, ThumbSize::Large, &cancel)
+                .unwrap();
+            println!(
+                "{} [{mime}] via {}: {}x{} in {:?}",
+                f.display(),
+                t.name,
+                img.width(),
+                img.height(),
+                t0.elapsed()
+            );
             let stamp = FileStamp::of(&std::fs::metadata(&f).unwrap());
-            assert!(cache.lookup(&file_uri(&f), stamp, ThumbSize::Large).is_some());
+            assert!(
+                cache
+                    .lookup(&file_uri(&f), stamp, ThumbSize::Large)
+                    .is_some()
+            );
         }
         println!("cache: {}", d.display());
     }
@@ -1159,22 +1499,42 @@ mod tests {
         let mut checked = 0;
         let mut valid = 0;
         for size in ThumbSize::ALL {
-            let Ok(rd) = std::fs::read_dir(cache.root().join(size.dir_name())) else { continue };
+            let Ok(rd) = std::fs::read_dir(cache.root().join(size.dir_name())) else {
+                continue;
+            };
             for e in rd.flatten().take(200) {
-                let Ok(bytes) = std::fs::read(e.path()) else { continue };
-                let Some(texts) = png_text_chunks(&bytes) else { continue };
-                let Some(uri) = text_value(&texts, "Thumb::URI") else { continue };
+                let Ok(bytes) = std::fs::read(e.path()) else {
+                    continue;
+                };
+                let Some(texts) = png_text_chunks(&bytes) else {
+                    continue;
+                };
+                let Some(uri) = text_value(&texts, "Thumb::URI") else {
+                    continue;
+                };
                 // the file name is the MD5 of the URI
-                assert_eq!(e.file_name().to_string_lossy(), format!("{}.png", md5_hex(uri.as_bytes())), "{uri}");
+                assert_eq!(
+                    e.file_name().to_string_lossy(),
+                    format!("{}.png", md5_hex(uri.as_bytes())),
+                    "{uri}"
+                );
                 checked += 1;
-                let Some(path) = uri.strip_prefix("file://") else { continue };
+                let Some(path) = uri.strip_prefix("file://") else {
+                    continue;
+                };
                 let raw: Vec<u8> = {
                     let b = path.as_bytes();
                     let mut v = Vec::new();
                     let mut i = 0;
                     while i < b.len() {
                         if b[i] == b'%' && i + 2 < b.len() {
-                            v.push(u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap(), 16).unwrap());
+                            v.push(
+                                u8::from_str_radix(
+                                    std::str::from_utf8(&b[i + 1..i + 3]).unwrap(),
+                                    16,
+                                )
+                                .unwrap(),
+                            );
                             i += 3;
                         } else {
                             v.push(b[i]);
