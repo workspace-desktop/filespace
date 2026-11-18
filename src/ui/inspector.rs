@@ -453,7 +453,17 @@ pub(crate) fn inspect(
             if is_model && !source {
                 match crate::fs::mesh::load(path, cancel) {
                     Ok(m) => model = Some(Content::Model(m)),
-                    Err(reason) => out.notice = Some(format!("3D preview unavailable: {reason}")),
+                    Err(reason) => {
+                        // a reason comes from file contents; keep the notice to one short line
+                        let reason: String = reason
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(300)
+                            .collect();
+                        out.notice = Some(format!("3D preview unavailable: {reason}"))
+                    }
                 }
             }
             // the source view always shows the file itself, never a thumbnailer's rendering

@@ -12,6 +12,9 @@ const MAX_BUFFERS: u64 = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 /// Vertices transformed across all mesh instances (nodes can reuse one mesh many times).
 const MAX_INSTANCED_VERTICES: usize = 4 * super::MAX_VERTICES;
+/// JSON objects and arrays accepted. Parsing expands each empty `{}` into a full glTF struct
+/// (about 70 times its size), so a 32 MiB file of them could need gigabytes.
+const MAX_JSON_VALUES: usize = 200_000;
 /// Buffers declared; real models use a handful.
 const MAX_BUFFER_COUNT: usize = 1024;
 /// Node visits; a malformed node graph can reference children many times at every level.
@@ -29,7 +32,18 @@ pub(super) fn parse(
     path: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<Model, String> {
-    let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| format!("Invalid glTF: {e}"))?;
+    if json_values(json_chunk(data)) > MAX_JSON_VALUES {
+        return Err("glTF structure exceeds the preview limit".into());
+    }
+    let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| {
+        // validation lists every invalid object; the first one says enough
+        let text = e.to_string();
+        let first = text.lines().next().unwrap_or_default();
+        format!(
+            "Invalid glTF: {}",
+            first.chars().take(200).collect::<String>()
+        )
+    })?;
     if gltf.document.buffers().len() > MAX_BUFFER_COUNT {
         return Err("glTF declares too many buffers".into());
     }
@@ -208,6 +222,12 @@ fn add_mesh(
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
+        // primitives count as visits: a mesh with many skipped primitives, instanced by
+        // many nodes, would otherwise cost time without using any other budget
+        budget.visits = budget
+            .visits
+            .checked_sub(1)
+            .ok_or("glTF node hierarchy exceeds the preview limit")?;
         let mode = primitive.mode();
         if !matches!(
             mode,
@@ -270,6 +290,37 @@ fn add_mesh(
         }
     }
     Ok(())
+}
+
+/// The JSON part of a `.gltf` file or GLB container (the whole input if it is not a GLB).
+fn json_chunk(data: &[u8]) -> &[u8] {
+    if data.len() >= 20 && data.starts_with(b"glTF") && &data[16..20] == b"JSON" {
+        let len = u32::from_le_bytes(data[12..16].try_into().unwrap()) as usize;
+        return &data[20..data.len().min(20usize.saturating_add(len))];
+    }
+    data
+}
+
+/// Number of JSON objects and arrays, counting `{` and `[` outside strings.
+fn json_values(json: &[u8]) -> usize {
+    let (mut count, mut in_string, mut escaped) = (0, false, false);
+    for &b in json {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
 }
 
 /// A percent-decoded relative path with only normal components, or `None`.
@@ -543,6 +594,32 @@ mod tests {
         );
         assert!(sparse.contains("1099511627776"));
         assert!(parse(&glb(&sparse, &quad_buffer()), None, &cancel).is_err());
+        // structure that would expand to gigabytes is refused before parsing, and the
+        // validation error shown to the user stays short
+        let nodes = format!(
+            r#"{{"asset":{{"version":"2.0"}},"nodes":[{}]}}"#,
+            vec!["{}"; MAX_JSON_VALUES].join(",")
+        );
+        assert_eq!(
+            parse(nodes.as_bytes(), None, &cancel).unwrap_err(),
+            "glTF structure exceeds the preview limit"
+        );
+        assert_eq!(json_values(br#"{"a":["{[",{"b":"\"{"}]}"#), 3);
+        assert_eq!(
+            json_values(json_chunk(&glb(&json(None, false), b"{{{{[[[["))),
+            json_values(json(None, false).as_bytes())
+        );
+        let invalid = format!(
+            r#"{{"asset":{{"version":"2.0"}},"accessors":[{}]}}"#,
+            vec![r#"{"componentType":5126,"count":1,"type":"VEC3","bufferView":99}"#; 2000]
+                .join(",")
+        );
+        let err = parse(invalid.as_bytes(), None, &cancel).unwrap_err();
+        assert!(
+            err.len() < 300 && err.starts_with("Invalid glTF"),
+            "{} bytes",
+            err.len()
+        );
         assert_eq!(base64("aGk=").unwrap(), b"hi");
         assert!(base64("a*").is_none());
     }
