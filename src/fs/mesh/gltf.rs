@@ -14,7 +14,10 @@ const MAX_DEPTH: usize = 64;
 const MAX_INSTANCED_VERTICES: usize = 4 * super::MAX_VERTICES;
 /// JSON objects and arrays accepted. Parsing expands each empty `{}` into a full glTF struct
 /// (about 70 times its size), so a 32 MiB file of them could need gigabytes.
-const MAX_JSON_VALUES: usize = 200_000;
+const MAX_JSON_CONTAINERS: usize = 200_000;
+/// JSON values accepted in all. Every invalid index (`"nodes":[0,0,…]` with no nodes) becomes
+/// a validation error with its own path, so millions of small scalars could need gigabytes.
+const MAX_JSON_VALUES: usize = 1_000_000;
 /// Buffers declared; real models use a handful.
 const MAX_BUFFER_COUNT: usize = 1024;
 /// Node visits; a malformed node graph can reference children many times at every level.
@@ -32,16 +35,28 @@ pub(super) fn parse(
     path: Option<&Path>,
     cancel: &AtomicBool,
 ) -> Result<Model, String> {
-    if json_values(json_chunk(data)) > MAX_JSON_VALUES {
+    let (containers, values) = json_shape(json_chunk(data));
+    if containers > MAX_JSON_CONTAINERS || values > MAX_JSON_VALUES {
         return Err("glTF structure exceeds the preview limit".into());
     }
     let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| {
-        // validation lists every invalid object; the first one says enough
-        let text = e.to_string();
-        let first = text.lines().next().unwrap_or_default();
+        // validation lists every invalid object; format only the first
+        let first = match &e {
+            ::gltf::Error::Validation(errors) => errors
+                .first()
+                .map(|(path, error)| format!("{path}: {error}"))
+                .unwrap_or_default(),
+            other => other.to_string(),
+        };
         format!(
             "Invalid glTF: {}",
-            first.chars().take(200).collect::<String>()
+            first
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(200)
+                .collect::<String>()
         )
     })?;
     if gltf.document.buffers().len() > MAX_BUFFER_COUNT {
@@ -301,9 +316,11 @@ fn json_chunk(data: &[u8]) -> &[u8] {
     data
 }
 
-/// Number of JSON objects and arrays, counting `{` and `[` outside strings.
-fn json_values(json: &[u8]) -> usize {
-    let (mut count, mut in_string, mut escaped) = (0, false, false);
+/// Objects and arrays, and all values, in JSON text: `{`/`[` outside strings, plus the
+/// separating commas (each value after the first in a container follows one).
+fn json_shape(json: &[u8]) -> (usize, usize) {
+    let (mut containers, mut commas) = (0, 0);
+    let (mut in_string, mut escaped) = (false, false);
     for &b in json {
         if in_string {
             match b {
@@ -315,12 +332,13 @@ fn json_values(json: &[u8]) -> usize {
         } else {
             match b {
                 b'"' => in_string = true,
-                b'{' | b'[' => count += 1,
+                b'{' | b'[' => containers += 1,
+                b',' => commas += 1,
                 _ => {}
             }
         }
     }
-    count
+    (containers, containers + commas)
 }
 
 /// A percent-decoded relative path with only normal components, or `None`.
@@ -598,16 +616,25 @@ mod tests {
         // validation error shown to the user stays short
         let nodes = format!(
             r#"{{"asset":{{"version":"2.0"}},"nodes":[{}]}}"#,
-            vec!["{}"; MAX_JSON_VALUES].join(",")
+            vec!["{}"; MAX_JSON_CONTAINERS].join(",")
         );
         assert_eq!(
             parse(nodes.as_bytes(), None, &cancel).unwrap_err(),
             "glTF structure exceeds the preview limit"
         );
-        assert_eq!(json_values(br#"{"a":["{[",{"b":"\"{"}]}"#), 3);
+        // so are millions of scalar references, which validation would turn into errors
+        let refs = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scenes":[{{"nodes":[{}]}}]}}"#,
+            vec!["0"; MAX_JSON_VALUES].join(",")
+        );
         assert_eq!(
-            json_values(json_chunk(&glb(&json(None, false), b"{{{{[[[["))),
-            json_values(json(None, false).as_bytes())
+            parse(refs.as_bytes(), None, &cancel).unwrap_err(),
+            "glTF structure exceeds the preview limit"
+        );
+        assert_eq!(json_shape(br#"{"a":["{[,",{"b":"\"{,"},1]}"#), (3, 5));
+        assert_eq!(
+            json_shape(json_chunk(&glb(&json(None, false), b"{{{{[[[[,,,,"))),
+            json_shape(json(None, false).as_bytes())
         );
         let invalid = format!(
             r#"{{"asset":{{"version":"2.0"}},"accessors":[{}]}}"#,
