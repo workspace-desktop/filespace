@@ -1029,7 +1029,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     // that one of them changed, even though the model file itself did not. Checked once per
     // listing snapshot, through an index, so a model with many buffers cannot slow frames.
     let snapshot = Arc::as_ptr(&tab.listing.entries) as usize;
-    if state.rt.dependency_snapshot != snapshot {
+    // Wait for running loads: a model still loading has not recorded its buffers yet, and a
+    // change the listing shows meanwhile must be checked once it has.
+    let settled = [&state.rt.load, &state.rt.alt_load]
+        .into_iter()
+        .flatten()
+        .all(Load::is_finished);
+    if state.rt.dependency_snapshot != snapshot && settled {
         state.rt.dependency_snapshot = snapshot;
         if state.rt.has_model_dependencies() {
             let listed: HashMap<&Path, (Option<SystemTime>, Option<u64>)> = tab
