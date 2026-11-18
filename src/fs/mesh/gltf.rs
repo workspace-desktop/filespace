@@ -29,6 +29,7 @@ pub(super) fn parse(
 ) -> Result<Model, String> {
     let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| format!("Invalid glTF: {e}"))?;
     let mut loaded = 0u64;
+    let mut dependencies = Vec::new();
     // `None` stands for the GLB binary chunk, which buffers share instead of copying.
     let mut owned: Vec<Option<Vec<u8>>> = Vec::new();
     for buffer in gltf.document.buffers() {
@@ -54,14 +55,16 @@ pub(super) fn parse(
                     let rel =
                         relative_uri(uri).ok_or("glTF buffer is outside the model's folder")?;
                     // resolve symlinks too: the buffer must really live inside the folder
-                    let file = dir
-                        .join(rel)
+                    let listed = dir.join(rel);
+                    let file = listed
                         .canonicalize()
                         .map_err(|e| format!("glTF buffer: {e}"))?;
                     let root = dir.canonicalize().map_err(|e| e.to_string())?;
                     if !file.starts_with(&root) {
                         return Err("glTF buffer is outside the model's folder".into());
                     }
+                    // recorded as the folder listing names it, so edits refresh the preview
+                    dependencies.extend(super::Dependency::of(&listed));
                     read_bounded(&file, MAX_FILE)?
                 }
             }
@@ -114,7 +117,9 @@ pub(super) fn parse(
             cancel,
         )?;
     }
-    finish(triangles.0)
+    let mut model = finish(triangles.0)?;
+    model.dependencies = dependencies;
+    Ok(model)
 }
 
 type Mat4 = [[f32; 4]; 4];
@@ -394,6 +399,18 @@ mod tests {
         let text = json(Some("bin/quad%20data.bin"), false);
         let external = parse(text.as_bytes(), Some(&file), &cancel).unwrap();
         assert_eq!(embedded.triangles, external.triangles);
+        // the buffer is recorded so the Inspector can refresh when it changes
+        assert_eq!(external.dependencies.len(), 1);
+        let dep = &external.dependencies[0];
+        assert_eq!(dep.path, d.join("bin/quad data.bin"));
+        assert_eq!(dep.size, Some(60));
+        assert!(!external.dependency_changed(|_| Some((dep.modified, dep.size))));
+        assert!(external.dependency_changed(|_| Some((dep.modified, Some(61)))));
+        assert!(
+            !external.dependency_changed(|_| None),
+            "unlisted files are not judged"
+        );
+        assert!(embedded.dependencies.is_empty());
         // nothing outside the folder, and GLB files never read external files
         for uri in [
             "../m.bin",

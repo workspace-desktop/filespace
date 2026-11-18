@@ -24,6 +24,42 @@ pub struct Model {
     pub triangles: Vec<[[f32; 3]; 3]>,
     /// Caveat shown with the preview, e.g. faces that could not be meshed.
     pub note: Option<String>,
+    /// Other files the geometry was read from (a `.gltf` file's buffers), so the preview can
+    /// be refreshed when they change.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A file a model was read from, with its size and modification time at that point (as a
+/// folder listing reports them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub path: std::path::PathBuf,
+    pub modified: Option<std::time::SystemTime>,
+    pub size: Option<u64>,
+}
+
+impl Dependency {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let entry = crate::model::Entry::from_path(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            modified: entry.modified,
+            size: entry.size,
+        })
+    }
+}
+
+impl Model {
+    /// Whether a dependency changed, judged by `listed` (the current listing's size and
+    /// modification time for a path, if it lists the path). Unlisted files are not judged.
+    pub fn dependency_changed(
+        &self,
+        listed: impl Fn(&Path) -> Option<(Option<std::time::SystemTime>, Option<u64>)>,
+    ) -> bool {
+        self.dependencies.iter().any(|d| {
+            listed(&d.path).is_some_and(|(modified, size)| modified != d.modified || size != d.size)
+        })
+    }
 }
 impl Model {
     pub fn estimated_bytes(&self) -> u64 {
@@ -250,6 +286,7 @@ pub(crate) fn finish(mut triangles: Vec<[[f32; 3]; 3]>) -> Result<Model, String>
     Ok(Model {
         triangles,
         note: None,
+        dependencies: Vec::new(),
     })
 }
 

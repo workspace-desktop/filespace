@@ -327,6 +327,23 @@ enum Selected {
 }
 
 impl InspectorRuntime {
+    /// Drop both model views if a file the loaded model was read from has changed.
+    fn forget_stale_models(
+        &mut self,
+        listed: impl Fn(&Path) -> Option<(Option<SystemTime>, Option<u64>)>,
+    ) {
+        let stale = [&self.load, &self.alt_load].into_iter().flatten().any(|l| {
+            l.slot.lock().is_ok_and(|s| {
+                matches!(s.as_ref().map(|i| &i.content),
+                    Some(Content::Model(m)) if m.dependency_changed(&listed))
+            })
+        });
+        if stale {
+            self.load = None;
+            self.alt_load = None;
+        }
+    }
+
     /// Make `key` the current load, reusing the other model view's finished result.
     fn select(&mut self, ctx: &egui::Context, key: LoadKey, is_image: bool) -> Selected {
         if self.load.as_ref().map(|l| &l.key) == Some(&key) {
@@ -987,6 +1004,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         version,
         source: model_file && state.model_source,
     };
+    // a model read from other files (a .gltf file's buffers) reloads when the listing shows
+    // that one of them changed, even though the model file itself did not
+    state
+        .rt
+        .forget_stale_models(|p| tab.entry(p).map(|e| (e.modified, e.size)));
     if state.rt.select(&ctx, key, is_image) == Selected::OtherFile {
         state.playback.switch_file(sh.cfg.inspector_keep_playing);
     }
@@ -2805,6 +2827,32 @@ mod tests {
         rt.select(&ctx, key(false), false);
         assert!(cancel.load(Ordering::Relaxed));
         assert!(rt.alt_load.is_none());
+        // a changed buffer of the loaded model forgets both views
+        let model = |dependencies| Inspection {
+            entry: None,
+            error: None,
+            notice: None,
+            owner: String::new(),
+            group: String::new(),
+            mime: String::new(),
+            content: Content::Model(crate::fs::mesh::Model {
+                triangles: vec![[[0.; 3]; 3]],
+                note: None,
+                dependencies,
+            }),
+        };
+        let dep = crate::fs::mesh::Dependency {
+            path: d.join("quad.bin"),
+            modified: None,
+            size: Some(60),
+        };
+        wait(rt.load.as_ref().unwrap()); // the worker must not overwrite the injected result
+        *rt.load.as_ref().unwrap().slot.lock().unwrap() = Some(model(vec![dep.clone()]));
+        rt.forget_stale_models(|_| Some((None, Some(60))));
+        assert!(rt.load.is_some(), "unchanged buffer keeps the preview");
+        rt.forget_stale_models(|_| Some((None, Some(61))));
+        assert!(rt.load.is_none() && rt.alt_load.is_none());
+        assert_eq!(rt.select(&ctx, key(false), false), Selected::OtherFile);
         // another file drops both
         let other = LoadKey {
             path: d.join("other.obj"),
