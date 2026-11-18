@@ -409,18 +409,33 @@ fn run_helper(
     // SAFETY: only async-signal-safe syscalls between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
+            // Niceness is best effort; the kill-with-parent and memory limits are not: if one
+            // cannot be set, the helper does not start.
             libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            let memory = libc::rlimit {
-                rlim_cur: MEMORY_LIMIT as libc::rlim_t,
-                rlim_max: MEMORY_LIMIT as libc::rlim_t,
+            let fail = || Err(std::io::Error::last_os_error());
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return fail();
+            }
+            // never raise a lower limit the user already has (that would fail with EPERM)
+            let mut memory = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
             };
-            libc::setrlimit(libc::RLIMIT_AS, &memory);
+            if libc::getrlimit(libc::RLIMIT_AS, &mut memory) != 0 {
+                return fail();
+            }
+            let cap = (MEMORY_LIMIT as libc::rlim_t).min(memory.rlim_max);
+            memory.rlim_cur = cap;
+            memory.rlim_max = cap;
             let no_core = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            libc::setrlimit(libc::RLIMIT_CORE, &no_core);
+            if libc::setrlimit(libc::RLIMIT_AS, &memory) != 0
+                || libc::setrlimit(libc::RLIMIT_CORE, &no_core) != 0
+            {
+                return fail();
+            }
             Ok(())
         });
     }
