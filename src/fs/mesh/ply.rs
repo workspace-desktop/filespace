@@ -187,7 +187,7 @@ pub(super) fn parse(data: &[u8], cancel: &AtomicBool) -> Result<Model, String> {
     for element in &elements {
         let is_vertex = element.name == "vertex";
         let is_face = element.name == "face";
-        if is_vertex && element.count > MAX_VERTICES {
+        if is_vertex && vertices.len().saturating_add(element.count) > MAX_VERTICES {
             return Err(format!(
                 "Model exceeds the {MAX_VERTICES} vertex preview limit"
             ));
@@ -221,6 +221,9 @@ pub(super) fn parse(data: &[u8], cancel: &AtomicBool) -> Result<Model, String> {
                 .filter(|&n| n <= data.len())
                 .ok_or("Unexpected end of PLY data")?;
             continue;
+        }
+        if element.props.is_empty() {
+            continue; // rows without properties occupy no data
         }
         for row in 0..element.count {
             if row % 4096 == 0 && cancel.load(Ordering::Relaxed) {
@@ -349,6 +352,14 @@ mod tests {
         let huge = ASCII.replace("element vertex 4", "element vertex 4000000000");
         assert!(parse(huge.as_bytes(), &cancel).is_err());
         assert!(parse(b"not a ply", &cancel).is_err());
+        // a huge element without properties is skipped, not iterated
+        let empty = ASCII.replace(
+            "element face 1",
+            "element nothing 4000000000\nelement face 1",
+        );
+        let t = std::time::Instant::now();
+        assert_eq!(parse(empty.as_bytes(), &cancel).unwrap().triangles.len(), 2);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert!(parse(ASCII.as_bytes(), &AtomicBool::new(true)).is_err());
     }
 }

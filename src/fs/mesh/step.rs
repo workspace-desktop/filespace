@@ -25,8 +25,9 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MEMORY_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const MAGIC_OK: &[u8; 8] = b"CKSTEP1\0";
 const MAGIC_ERR: &[u8; 8] = b"CKSTEPE\0";
-/// Reply header: magic, triangle count, missing faces, total faces.
-const HEADER: usize = 8 + 12;
+/// Reply header: magic, then triangles, missing faces, faces, missing bodies, bodies and
+/// flags (bit 0: assembly).
+const HEADER: usize = 8 + 6 * 4;
 /// Largest helper reply: the header and the maximum number of triangles.
 const MAX_REPLY: usize = HEADER + MAX_TRIANGLES * 36;
 /// Chordal tolerance as a fraction of the model's diagonal (0.2% keeps simple parts smooth).
@@ -42,13 +43,9 @@ pub(super) fn load(data: &[u8], cancel: &AtomicBool) -> Result<Model, String> {
         cancel,
     )?;
     let t = decode(&reply)?;
+    let note = t.note();
     let mut model = super::finish(t.triangles)?;
-    if t.missing_faces > 0 {
-        model.note = Some(format!(
-            "{} of {} faces could not be meshed and are not shown",
-            t.missing_faces, t.faces
-        ));
-    }
+    model.note = note;
     Ok(model)
 }
 
@@ -81,9 +78,45 @@ pub struct Tessellation {
     /// Faces left out because they could not be meshed reliably.
     pub missing_faces: u32,
     pub faces: u32,
+    /// Bodies (shells) left out because their geometry could not be read.
+    pub missing_bodies: u32,
+    pub bodies: u32,
+    /// The file places parts in an assembly; placements are not applied.
+    pub assembly: bool,
 }
 
-/// Share of faces that may be left out before the whole preview is refused.
+impl Tessellation {
+    /// What is missing from the preview, if anything.
+    fn note(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.missing_bodies > 0 {
+            parts.push(format!("{} of {} bodies", self.missing_bodies, self.bodies));
+        }
+        if self.missing_faces > 0 {
+            parts.push(format!("{} of {} faces", self.missing_faces, self.faces));
+        }
+        let missing = (!parts.is_empty()).then(|| {
+            format!(
+                "{} could not be meshed and {} not shown",
+                parts.join(" and "),
+                if parts.len() == 1 && self.missing_faces + self.missing_bodies == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
+            )
+        });
+        let assembly = self.assembly.then(|| {
+            "Assembly: parts are shown at their own origins, not where they are placed".to_string()
+        });
+        match (missing, assembly) {
+            (Some(m), Some(a)) => Some(format!("{m} · {a}")),
+            (m, a) => m.or(a),
+        }
+    }
+}
+
+/// Share of faces (or bodies) that may be left out before the whole preview is refused.
 const MAX_MISSING_SHARE: f64 = 0.25;
 
 /// Parse and mesh a STEP file into world-space triangles, coarsening the tolerance until the
@@ -102,18 +135,28 @@ pub fn tessellate(text: &str) -> Result<Tessellation, String> {
         .first()
         .ok_or("STEP file has no data section")?;
     let table = Table::from_data_section(section);
+    // truck reads each part's shape but not the transforms that place parts in an assembly
+    let places = |r: &ruststep::ast::Record| {
+        r.name
+            .eq_ignore_ascii_case("NEXT_ASSEMBLY_USAGE_OCCURRENCE")
+            || r.name.eq_ignore_ascii_case("ITEM_DEFINED_TRANSFORMATION")
+    };
+    let assembly = section.entities.iter().any(|e| match e {
+        ruststep::ast::EntityInstance::Simple { record, .. } => places(record),
+        ruststep::ast::EntityInstance::Complex { subsuper, .. } => subsuper.0.iter().any(places),
+    });
     let mut ids: Vec<_> = table.shell.keys().copied().collect();
     ids.sort_unstable();
     let shells: Vec<_> = ids
         .iter()
         .filter_map(|id| table.to_compressed_shell(&table.shell[id]).ok())
         .collect();
-    if shells.is_empty() {
-        return Err(if ids.is_empty() {
-            "No solid or surface geometry found in this STEP file".into()
-        } else {
-            "This STEP file uses geometry the 3D preview does not support".into()
-        });
+    if ids.is_empty() {
+        return Err("No solid or surface geometry found in this STEP file".into());
+    }
+    let missing_bodies = ids.len() - shells.len();
+    if shells.is_empty() || missing_bodies as f64 > ids.len() as f64 * MAX_MISSING_SHARE {
+        return Err("This STEP file uses geometry the 3D preview does not support".into());
     }
     // Size the tolerance from the model: topological vertices first, else a coarse mesh
     // (a sphere or torus can have no vertices at all).
@@ -178,6 +221,9 @@ pub fn tessellate(text: &str) -> Result<Tessellation, String> {
                 triangles,
                 missing_faces: missing as u32,
                 faces: faces as u32,
+                missing_bodies: missing_bodies as u32,
+                bodies: ids.len() as u32,
+                assembly,
             });
         }
         // triangle count falls roughly with 1/tolerance
@@ -278,7 +324,15 @@ fn encode(result: &Result<Tessellation, String>) -> Vec<u8> {
         Ok(t) => {
             let mut out = Vec::with_capacity(HEADER + t.triangles.len() * 36);
             out.extend_from_slice(MAGIC_OK);
-            for n in [t.triangles.len() as u32, t.missing_faces, t.faces] {
+            let counts = [
+                t.triangles.len() as u32,
+                t.missing_faces,
+                t.faces,
+                t.missing_bodies,
+                t.bodies,
+                u32::from(t.assembly),
+            ];
+            for n in counts {
                 out.extend(n.to_le_bytes());
             }
             for v in t.triangles.iter().flatten().flatten() {
@@ -304,9 +358,16 @@ fn decode(reply: &[u8]) -> Result<Tessellation, String> {
         .filter(|b| b.len() >= HEADER - MAGIC_OK.len())
         .ok_or_else(invalid)?;
     let word = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
-    let (count, missing_faces, faces) = (word(0) as usize, word(1), word(2));
-    let data = &body[12..];
-    if count > MAX_TRIANGLES || data.len() != count * 36 || missing_faces > faces {
+    let count = word(0) as usize;
+    let (missing_faces, faces, missing_bodies, bodies) = (word(1), word(2), word(3), word(4));
+    let flags = word(5);
+    let data = &body[HEADER - MAGIC_OK.len()..];
+    if count > MAX_TRIANGLES
+        || data.len() != count * 36
+        || missing_faces > faces
+        || missing_bodies > bodies
+        || flags > 1
+    {
         return Err(invalid());
     }
     let floats: Vec<f32> = data
@@ -320,6 +381,9 @@ fn decode(reply: &[u8]) -> Result<Tessellation, String> {
             .collect(),
         missing_faces,
         faces,
+        missing_bodies,
+        bodies,
+        assembly: flags & 1 != 0,
     })
 }
 
@@ -463,7 +527,18 @@ mod tests {
             "fixture must keep the empty list"
         );
         let t = tessellate(CYLINDER).unwrap();
-        assert_eq!((t.missing_faces, t.faces), (0, 5));
+        assert_eq!(
+            (t.missing_faces, t.faces, t.missing_bodies, t.bodies),
+            (0, 5, 0, 1)
+        );
+        assert_eq!(t.note(), None);
+        // an assembly usage marks the model, since its placements are not applied
+        let assembly = CYLINDER.replace(
+            "ENDSEC;\nEND-ISO",
+            "#9998 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#5,#5,$);\nENDSEC;\nEND-ISO",
+        );
+        assert!(assembly.contains("#9998"));
+        assert!(tessellate(&assembly).unwrap().assembly);
         let tris = t.triangles;
         assert!(
             tris.len() > 50 && tris.len() <= MAX_TRIANGLES,
@@ -522,10 +597,27 @@ mod tests {
             triangles: vec![[[0., 1., 2.], [3., 4., 5.], [6., 7., 8.]]],
             missing_faces: 1,
             faces: 7,
+            missing_bodies: 2,
+            bodies: 9,
+            assembly: true,
         };
+        assert_eq!(
+            t.note().unwrap(),
+            "2 of 9 bodies and 1 of 7 faces could not be meshed and are not shown · \
+             Assembly: parts are shown at their own origins, not where they are placed"
+        );
         let encoded = encode(&Ok(t));
         let decoded = decode(&encoded).unwrap();
-        assert_eq!((decoded.missing_faces, decoded.faces), (1, 7));
+        assert_eq!(
+            (
+                decoded.missing_faces,
+                decoded.faces,
+                decoded.missing_bodies,
+                decoded.bodies
+            ),
+            (1, 7, 2, 9)
+        );
+        assert!(decoded.assembly);
         assert_eq!(decoded.triangles[0][2], [6., 7., 8.]);
         assert_eq!(decode(&encode(&Err("nope".into()))).unwrap_err(), "nope");
         let mut bad = encoded.clone();
@@ -533,7 +625,7 @@ mod tests {
         assert!(decode(&bad).is_err());
         assert!(decode(b"garbage").is_err());
         let mut lying = MAGIC_OK.to_vec();
-        for n in [u32::MAX, 0, 0] {
+        for n in [u32::MAX, 0, 0, 0, 0, 0] {
             lying.extend(n.to_le_bytes());
         }
         assert!(decode(&lying).is_err());

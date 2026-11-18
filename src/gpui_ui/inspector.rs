@@ -47,7 +47,8 @@ impl Default for Preview {
                 let data = crate::ui::inspector::inspect(
                     &path,
                     AssetCache::is_image(&path),
-                    false,
+                    // this edition has no 3D view: show model files as text, never mesh them
+                    true,
                     &cancel,
                 );
                 if !cancel.load(Ordering::Relaxed) && results.send((path, data)).is_err() {

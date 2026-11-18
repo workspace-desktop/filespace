@@ -23,9 +23,12 @@ fn meshes_a_step_file_without_a_display() {
     let count = u32::from_le_bytes(reply[8..12].try_into().unwrap()) as usize;
     assert!(count > 50, "{count} triangles");
     let word = |i: usize| u32::from_le_bytes(reply[8 + i * 4..12 + i * 4].try_into().unwrap());
-    // no faces left out of the 5-face cylinder
-    assert_eq!((word(1), word(2)), (0, 5));
-    assert_eq!(reply.len(), 20 + count * 36);
+    // nothing left out of the one-body, five-face cylinder
+    assert_eq!(
+        (word(1), word(2), word(3), word(4), word(5)),
+        (0, 5, 0, 1, 0)
+    );
+    assert_eq!(reply.len(), 32 + count * 36);
 }
 
 #[test]

@@ -6,10 +6,20 @@ use super::{MAX_FILE, Model, Triangles, finish, read_bounded};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Total bytes of external buffers read for one model.
+/// Total bytes of external and `data:` URI buffers loaded for one model.
 const MAX_BUFFERS: u64 = 64 * 1024 * 1024;
 /// Deepest node hierarchy followed.
 const MAX_DEPTH: usize = 64;
+/// Vertices transformed across all mesh instances (nodes can reuse one mesh many times).
+const MAX_INSTANCED_VERTICES: usize = 4 * super::MAX_VERTICES;
+/// Node visits; a malformed node graph can reference children many times at every level.
+const MAX_VISITS: usize = 100_000;
+
+/// Work left for one model.
+struct Budget {
+    vertices: usize,
+    visits: usize,
+}
 
 /// `path` is the `.gltf` file's location (for relative buffers); `None` for `.glb`.
 pub(super) fn parse(
@@ -18,12 +28,18 @@ pub(super) fn parse(
     cancel: &AtomicBool,
 ) -> Result<Model, String> {
     let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| format!("Invalid glTF: {e}"))?;
-    let mut read_external = 0u64;
-    let mut buffers = Vec::new();
+    let mut loaded = 0u64;
+    // `None` stands for the GLB binary chunk, which buffers share instead of copying.
+    let mut owned: Vec<Option<Vec<u8>>> = Vec::new();
     for buffer in gltf.document.buffers() {
         let bytes = match buffer.source() {
             ::gltf::buffer::Source::Bin => {
-                gltf.blob.clone().ok_or("glTF binary chunk is missing")?
+                let blob = gltf.blob.as_deref().ok_or("glTF binary chunk is missing")?;
+                if blob.len() < buffer.length() {
+                    return Err("glTF buffer is shorter than declared".into());
+                }
+                owned.push(None);
+                continue;
             }
             ::gltf::buffer::Source::Uri(uri) => {
                 if let Some(rest) = uri.strip_prefix("data:") {
@@ -37,21 +53,35 @@ pub(super) fn parse(
                         .ok_or("GLB files cannot reference external buffers")?;
                     let rel =
                         relative_uri(uri).ok_or("glTF buffer is outside the model's folder")?;
-                    let bytes = read_bounded(&dir.join(rel), MAX_FILE)?;
-                    read_external += bytes.len() as u64;
-                    if read_external > MAX_BUFFERS {
-                        return Err("glTF buffers exceed the preview limit".into());
+                    // resolve symlinks too: the buffer must really live inside the folder
+                    let file = dir
+                        .join(rel)
+                        .canonicalize()
+                        .map_err(|e| format!("glTF buffer: {e}"))?;
+                    let root = dir.canonicalize().map_err(|e| e.to_string())?;
+                    if !file.starts_with(&root) {
+                        return Err("glTF buffer is outside the model's folder".into());
                     }
-                    bytes
+                    read_bounded(&file, MAX_FILE)?
                 }
             }
         };
+        loaded += bytes.len() as u64;
+        if loaded > MAX_BUFFERS {
+            return Err("glTF buffers exceed the preview limit".into());
+        }
         if bytes.len() < buffer.length() {
             return Err("glTF buffer is shorter than declared".into());
         }
-        buffers.push(bytes);
+        owned.push(Some(bytes));
     }
+    let blob = gltf.blob.as_deref().unwrap_or_default();
+    let buffers: Vec<&[u8]> = owned.iter().map(|b| b.as_deref().unwrap_or(blob)).collect();
     let mut triangles = Triangles::new();
+    let mut budget = Budget {
+        vertices: MAX_INSTANCED_VERTICES,
+        visits: MAX_VISITS,
+    };
     let roots: Vec<_> = match gltf
         .document
         .default_scene()
@@ -61,13 +91,28 @@ pub(super) fn parse(
         // no scenes: draw every mesh once, untransformed
         None => {
             for mesh in gltf.document.meshes() {
-                add_mesh(&mesh, IDENTITY, &buffers, &mut triangles, cancel)?;
+                add_mesh(
+                    &mesh,
+                    IDENTITY,
+                    &buffers,
+                    &mut triangles,
+                    &mut budget,
+                    cancel,
+                )?;
             }
             Vec::new()
         }
     };
     for node in roots {
-        visit(&node, IDENTITY, 0, &buffers, &mut triangles, cancel)?;
+        visit(
+            &node,
+            IDENTITY,
+            0,
+            &buffers,
+            &mut triangles,
+            &mut budget,
+            cancel,
+        )?;
     }
     finish(triangles.0)
 }
@@ -99,19 +144,27 @@ fn visit(
     node: &::gltf::Node,
     parent: Mat4,
     depth: usize,
-    buffers: &[Vec<u8>],
+    buffers: &[&[u8]],
     out: &mut Triangles,
+    budget: &mut Budget,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("glTF node hierarchy is too deep".into());
     }
+    budget.visits = budget
+        .visits
+        .checked_sub(1)
+        .ok_or("glTF node hierarchy exceeds the preview limit")?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let world = mul(&parent, &node.transform().matrix());
     if let Some(mesh) = node.mesh() {
-        add_mesh(&mesh, world, buffers, out, cancel)?;
+        add_mesh(&mesh, world, buffers, out, budget, cancel)?;
     }
     for child in node.children() {
-        visit(&child, world, depth + 1, buffers, out, cancel)?;
+        visit(&child, world, depth + 1, buffers, out, budget, cancel)?;
     }
     Ok(())
 }
@@ -119,8 +172,9 @@ fn visit(
 fn add_mesh(
     mesh: &::gltf::Mesh,
     world: Mat4,
-    buffers: &[Vec<u8>],
+    buffers: &[&[u8]],
     out: &mut Triangles,
+    budget: &mut Budget,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     use ::gltf::mesh::Mode;
@@ -135,7 +189,7 @@ fn add_mesh(
         ) {
             continue; // points and lines have no surface to shade
         }
-        let reader = primitive.reader(|b| buffers.get(b.index()).map(Vec::as_slice));
+        let reader = primitive.reader(|b| buffers.get(b.index()).copied());
         let Some(positions) = reader.read_positions() else {
             continue;
         };
@@ -145,11 +199,21 @@ fn add_mesh(
                 super::MAX_VERTICES
             ));
         }
+        budget.vertices = budget
+            .vertices
+            .checked_sub(positions.len())
+            .ok_or("glTF instances exceed the preview limit")?;
         let points: Vec<[f32; 3]> = positions.map(|p| apply(&world, p)).collect();
+        // Accessor counts are declared, not backed by data (sparse accessors need none), so
+        // bound them before reading: a strip or fan needs at most two more indices than triangles.
+        let max_indices = 3 * super::MAX_TRIANGLES + 2;
         let indices: Vec<u32> = match reader.read_indices() {
-            Some(indices) => indices.into_u32().collect(),
-            None => (0..points.len() as u32).collect(),
+            Some(indices) => indices.into_u32().take(max_indices + 1).collect(),
+            None => (0..points.len() as u32).take(max_indices + 1).collect(),
         };
+        if indices.len() > max_indices {
+            return Err(super::too_many_triangles());
+        }
         let get = |i: u32| {
             points
                 .get(i as usize)
@@ -343,6 +407,21 @@ mod tests {
             );
         }
         assert!(parse(text.as_bytes(), None, &cancel).is_err());
+        // a symlink inside the folder that points out of it is refused
+        let outside =
+            std::env::temp_dir().join(format!("cockpit-gltf-out-{}.bin", std::process::id()));
+        std::fs::write(&outside, quad_buffer()).unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("link.bin")).unwrap();
+        let linked = parse(
+            json(Some("link.bin"), false).as_bytes(),
+            Some(&file),
+            &cancel,
+        );
+        assert_eq!(
+            linked.unwrap_err(),
+            "glTF buffer is outside the model's folder"
+        );
+        let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -371,6 +450,41 @@ mod tests {
             .is_err()
         );
         assert!(parse(b"{}", None, &cancel).is_err());
+        // many buffers sharing the binary chunk are not copied, and node fan-out is bounded
+        let shared = json(None, false).replace(
+            r#""buffers":[{"byteLength":60}]"#,
+            &format!(
+                r#""buffers":[{}]"#,
+                vec![r#"{"byteLength":60}"#; 5000].join(",")
+            ),
+        );
+        assert!(parse(&glb(&shared, &quad_buffer()), None, &cancel).is_ok());
+        let mut nodes = vec![r#"{"mesh":0}"#.to_string()];
+        for i in 1..=40 {
+            nodes.push(format!(r#"{{"children":[{},{}]}}"#, i - 1, i - 1));
+        }
+        let fan = json(None, false)
+            .replace(
+                r#""nodes":[{"mesh":0}]"#,
+                &format!(r#""nodes":[{}]"#, nodes.join(",")),
+            )
+            .replace(
+                r#""scenes":[{"nodes":[0]}]"#,
+                r#""scenes":[{"nodes":[40]}]"#,
+            );
+        let t = std::time::Instant::now();
+        let err = parse(&glb(&fan, &quad_buffer()), None, &cancel).unwrap_err();
+        assert!(err.contains("exceed"), "{err}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        // a sparse index accessor declares a huge count without data: refused, not allocated
+        let sparse = json(None, false).replace(
+            r#"{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}"#,
+            r#"{"componentType":5123,"count":1099511627776,"type":"SCALAR",
+               "sparse":{"count":1,"indices":{"bufferView":1,"componentType":5123},
+                         "values":{"bufferView":1,"componentType":5123}}}"#,
+        );
+        assert!(sparse.contains("1099511627776"));
+        assert!(parse(&glb(&sparse, &quad_buffer()), None, &cancel).is_err());
         assert_eq!(base64("aGk=").unwrap(), b"hi");
         assert!(base64("a*").is_none());
     }

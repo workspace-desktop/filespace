@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const MAX_UNPACKED: u64 = 128 * 1024 * 1024;
 /// Deepest component nesting followed (also stops reference cycles).
 const MAX_DEPTH: usize = 16;
+/// Object instances visited (components can reuse objects many times at every level).
+const MAX_INSTANCES: usize = 100_000;
 const ROOT_FALLBACK: &str = "3D/3dmodel.model";
 
 /// Affine transform `p' = a·p + t`.
@@ -71,7 +73,15 @@ struct Archive {
     zip: zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
     unpacked: u64,
     parts: HashMap<String, Part>,
+    counts: Counts,
+    instances: usize,
+}
+
+/// Entries stored across all parts of one package.
+#[derive(Default)]
+struct Counts {
     vertices: usize,
+    references: usize,
 }
 
 impl Archive {
@@ -107,7 +117,7 @@ impl Archive {
         let key = name.trim_start_matches('/').to_string();
         if !self.parts.contains_key(&key) {
             let data = self.read(&key)?;
-            let part = parse_part(&data, &key, &mut self.vertices, cancel)?;
+            let part = parse_part(&data, &key, &mut self.counts, cancel)?;
             self.parts.insert(key.clone(), part);
         }
         Ok(&self.parts[&key])
@@ -125,11 +135,16 @@ impl Archive {
         if depth > MAX_DEPTH {
             return Err("3MF components are nested too deeply".into());
         }
+        self.instances += 1;
+        if self.instances > MAX_INSTANCES {
+            return Err("3MF components exceed the preview limit".into());
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
+        let key = part.trim_start_matches('/').to_string();
         let object = self
-            .part(part, cancel)?
+            .part(&key, cancel)?
             .objects
             .get(&id)
             .ok_or("3MF build references a missing object")?;
@@ -137,8 +152,10 @@ impl Archive {
             let p = t.map(|i| transform.apply(object.vertices[i as usize]));
             out.push(p)?;
         }
-        let components = object.components.clone();
-        for (part, child, local) in components {
+        // Copy one component at a time: holding a copy of the whole list at every nesting
+        // level would multiply its memory by the depth.
+        for i in 0..object.components.len() {
+            let (part, child, local) = self.parts[&key].objects[&id].components[i].clone();
             self.emit(
                 &part,
                 child,
@@ -159,7 +176,8 @@ pub(super) fn parse(data: &[u8], cancel: &AtomicBool) -> Result<Model, String> {
         zip,
         unpacked: 0,
         parts: HashMap::new(),
-        vertices: 0,
+        counts: Counts::default(),
+        instances: 0,
     };
     let root = archive
         .read("_rels/.rels")
@@ -220,7 +238,7 @@ fn transform(e: &BytesStart) -> Result<Affine, String> {
 fn parse_part(
     data: &[u8],
     name: &str,
-    vertex_total: &mut usize,
+    counts: &mut Counts,
     cancel: &AtomicBool,
 ) -> Result<Part, String> {
     let mut reader = quick_xml::Reader::from_reader(data);
@@ -242,8 +260,8 @@ fn parse_part(
                 }
                 "vertex" => {
                     let (_, object) = current.as_mut().ok_or("3MF vertex outside an object")?;
-                    *vertex_total += 1;
-                    if *vertex_total > MAX_VERTICES {
+                    counts.vertices += 1;
+                    if counts.vertices > MAX_VERTICES {
                         return Err(format!(
                             "Model exceeds the {MAX_VERTICES} vertex preview limit"
                         ));
@@ -265,12 +283,20 @@ fn parse_part(
                 }
                 "component" => {
                     let (_, object) = current.as_mut().ok_or("3MF component outside an object")?;
+                    counts.references += 1;
+                    if counts.references > MAX_INSTANCES {
+                        return Err("3MF components exceed the preview limit".into());
+                    }
                     let target = attr(&e, "path").unwrap_or_else(|| name.to_string());
                     object
                         .components
                         .push((target, number(&e, "objectid")?, transform(&e)?));
                 }
                 "item" => {
+                    counts.references += 1;
+                    if counts.references > MAX_INSTANCES {
+                        return Err("3MF components exceed the preview limit".into());
+                    }
                     let target = attr(&e, "path").unwrap_or_else(|| name.to_string());
                     part.build
                         .push((target, number(&e, "objectid")?, transform(&e)?));
@@ -365,5 +391,29 @@ mod tests {
         let bad = CUBE_ISH.replace(r#"v3="3""#, r#"v3="9""#);
         assert!(parse(&package(&[("3D/3dmodel.model", &bad)]), &cancel).is_err());
         assert!(parse(b"not a zip", &cancel).is_err());
+        // ten levels of ten empty components each: 10^10 visits unless bounded
+        let mut levels =
+            String::from(r#"<object id="0"><mesh><vertices/><triangles/></mesh></object>"#);
+        for level in 1..=10 {
+            let child = format!(r#"<component objectid="{}"/>"#, level - 1).repeat(10);
+            levels.push_str(&format!(
+                r#"<object id="{level}"><components>{child}</components></object>"#
+            ));
+        }
+        let fan = format!(
+            r#"<model><resources>{levels}</resources><build><item objectid="10"/></build></model>"#
+        );
+        let t = std::time::Instant::now();
+        let err = parse(&package(&[("3D/3dmodel.model", &fan)]), &cancel).unwrap_err();
+        assert!(err.contains("exceed"), "{err}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        // a flat list of self-references is refused while parsing
+        let many = format!(
+            r#"<model><resources><object id="1"><components>{}</components></object></resources>
+            <build><item objectid="1"/></build></model>"#,
+            r#"<component objectid="1"/>"#.repeat(MAX_INSTANCES + 1)
+        );
+        let err = parse(&package(&[("3D/3dmodel.model", &many)]), &cancel).unwrap_err();
+        assert!(err.contains("exceed"), "{err}");
     }
 }
