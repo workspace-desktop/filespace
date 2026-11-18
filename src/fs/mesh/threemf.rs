@@ -4,6 +4,7 @@ use super::{MAX_VERTICES, Model, Triangles, finish};
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashMap;
 use std::io::Read;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Total decompressed bytes read from one archive (guards against zip bombs).
@@ -60,13 +61,13 @@ struct Object {
     vertices: Vec<[f32; 3]>,
     triangles: Vec<[u32; 3]>,
     /// (model part, object id, transform)
-    components: Vec<(String, u32, Affine)>,
+    components: Vec<(Rc<str>, u32, Affine)>,
 }
 
 #[derive(Default)]
 struct Part {
     objects: HashMap<u32, Object>,
-    build: Vec<(String, u32, Affine)>,
+    build: Vec<(Rc<str>, u32, Affine)>,
 }
 
 struct Archive {
@@ -82,6 +83,21 @@ struct Archive {
 struct Counts {
     vertices: usize,
     references: usize,
+    /// Part names, shared by every reference to the part: copying a long name per component
+    /// or build item would let a small package allocate gigabytes.
+    names: HashMap<String, Rc<str>>,
+}
+
+impl Counts {
+    fn name(&mut self, part: &str) -> Rc<str> {
+        let part = part.trim_start_matches('/');
+        if let Some(name) = self.names.get(part) {
+            return name.clone();
+        }
+        let name: Rc<str> = part.into();
+        self.names.insert(part.to_string(), name.clone());
+        name
+    }
 }
 
 impl Archive {
@@ -287,7 +303,7 @@ fn parse_part(
                     if counts.references > MAX_INSTANCES {
                         return Err("3MF components exceed the preview limit".into());
                     }
-                    let target = attr(&e, "path").unwrap_or_else(|| name.to_string());
+                    let target = counts.name(attr(&e, "path").as_deref().unwrap_or(name));
                     object
                         .components
                         .push((target, number(&e, "objectid")?, transform(&e)?));
@@ -297,7 +313,7 @@ fn parse_part(
                     if counts.references > MAX_INSTANCES {
                         return Err("3MF components exceed the preview limit".into());
                     }
-                    let target = attr(&e, "path").unwrap_or_else(|| name.to_string());
+                    let target = counts.name(attr(&e, "path").as_deref().unwrap_or(name));
                     part.build
                         .push((target, number(&e, "objectid")?, transform(&e)?));
                 }
@@ -367,6 +383,33 @@ mod tests {
         assert_eq!(model.triangles.len(), 4);
         // copies at x = 0..2 and 10..12: 12 wide, centered at x = 6
         assert_eq!(model.triangles[2][0][0], (10. - 6.) / 12.);
+    }
+
+    #[test]
+    fn references_share_part_names() {
+        let long = format!("3D/{}.model", "n".repeat(60_000));
+        let xml = format!(
+            r#"<model><resources><object id="1"><components>
+                <component objectid="2"/><component p:path="/{long}" objectid="2"/>
+            </components></object></resources>
+            <build><item objectid="1"/><item objectid="1"/><item p:path="{long}" objectid="1"/></build></model>"#
+        );
+        let mut counts = Counts::default();
+        let part = parse_part(xml.as_bytes(), &long, &mut counts, &AtomicBool::new(false)).unwrap();
+        let first = &part.build[0].0;
+        assert_eq!(&**first, long.as_str());
+        // implicit and explicit references to the part all point at one allocation
+        assert!(
+            part.build
+                .iter()
+                .all(|(name, _, _)| Rc::ptr_eq(name, first))
+        );
+        let components = &part.objects[&1].components;
+        assert!(
+            components
+                .iter()
+                .all(|(name, _, _)| Rc::ptr_eq(name, first))
+        );
     }
 
     #[test]

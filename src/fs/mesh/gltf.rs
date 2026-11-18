@@ -12,6 +12,8 @@ const MAX_BUFFERS: u64 = 64 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 /// Vertices transformed across all mesh instances (nodes can reuse one mesh many times).
 const MAX_INSTANCED_VERTICES: usize = 4 * super::MAX_VERTICES;
+/// Buffers declared; real models use a handful.
+const MAX_BUFFER_COUNT: usize = 1024;
 /// Node visits; a malformed node graph can reference children many times at every level.
 const MAX_VISITS: usize = 100_000;
 
@@ -28,10 +30,17 @@ pub(super) fn parse(
     cancel: &AtomicBool,
 ) -> Result<Model, String> {
     let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| format!("Invalid glTF: {e}"))?;
+    if gltf.document.buffers().len() > MAX_BUFFER_COUNT {
+        return Err("glTF declares too many buffers".into());
+    }
     let mut loaded = 0u64;
     let mut dependencies = Vec::new();
-    // `None` stands for the GLB binary chunk, which buffers share instead of copying.
-    let mut owned: Vec<Option<Vec<u8>>> = Vec::new();
+    // Buffer data is stored once and referenced by index: buffers may name the same file, and
+    // the GLB binary chunk (`None`) is shared rather than copied.
+    let mut store: Vec<Vec<u8>> = Vec::new();
+    let mut slots: Vec<Option<usize>> = Vec::new();
+    // external files already read, by resolved path, with their index in `store`
+    let mut files: Vec<(std::path::PathBuf, usize)> = Vec::new();
     for buffer in gltf.document.buffers() {
         let bytes = match buffer.source() {
             ::gltf::buffer::Source::Bin => {
@@ -39,7 +48,7 @@ pub(super) fn parse(
                 if blob.len() < buffer.length() {
                     return Err("glTF buffer is shorter than declared".into());
                 }
-                owned.push(None);
+                slots.push(None);
                 continue;
             }
             ::gltf::buffer::Source::Uri(uri) => {
@@ -63,6 +72,14 @@ pub(super) fn parse(
                     if !file.starts_with(&root) {
                         return Err("glTF buffer is outside the model's folder".into());
                     }
+                    if let Some(&(_, index)) = files.iter().find(|(f, _)| *f == file) {
+                        if store[index].len() < buffer.length() {
+                            return Err("glTF buffer is shorter than declared".into());
+                        }
+                        slots.push(Some(index));
+                        continue;
+                    }
+                    files.push((file.clone(), store.len()));
                     // recorded as the folder listing names it, so edits refresh the preview
                     dependencies.extend(super::Dependency::of(&listed));
                     read_bounded(&file, MAX_FILE)?
@@ -76,10 +93,14 @@ pub(super) fn parse(
         if bytes.len() < buffer.length() {
             return Err("glTF buffer is shorter than declared".into());
         }
-        owned.push(Some(bytes));
+        slots.push(Some(store.len()));
+        store.push(bytes);
     }
     let blob = gltf.blob.as_deref().unwrap_or_default();
-    let buffers: Vec<&[u8]> = owned.iter().map(|b| b.as_deref().unwrap_or(blob)).collect();
+    let buffers: Vec<&[u8]> = slots
+        .iter()
+        .map(|slot| slot.map_or(blob, |i| store[i].as_slice()))
+        .collect();
     let mut triangles = Triangles::new();
     let mut budget = Budget {
         vertices: MAX_INSTANCED_VERTICES,
@@ -411,6 +432,26 @@ mod tests {
             "unlisted files are not judged"
         );
         assert!(embedded.dependencies.is_empty());
+        // buffers naming the same file share one read and one dependency
+        let shared = text.replace(
+            r#""buffers":[{"byteLength":60,"uri":"bin/quad%20data.bin"}]"#,
+            &format!(
+                r#""buffers":[{}]"#,
+                vec![r#"{"byteLength":60,"uri":"bin/quad%20data.bin"}"#; 1000].join(",")
+            ),
+        );
+        assert!(shared.contains("[{\"byteLength\":60,\"uri\":\"bin/quad%20data.bin\"},"));
+        let model = parse(shared.as_bytes(), Some(&file), &cancel).unwrap();
+        assert_eq!(model.dependencies.len(), 1);
+        let too_many = text.replace(
+            r#""buffers":[{"byteLength":60,"uri":"bin/quad%20data.bin"}]"#,
+            &format!(
+                r#""buffers":[{}]"#,
+                vec![r#"{"byteLength":60,"uri":"bin/quad%20data.bin"}"#; MAX_BUFFER_COUNT + 1]
+                    .join(",")
+            ),
+        );
+        assert!(parse(too_many.as_bytes(), Some(&file), &cancel).is_err());
         // nothing outside the folder, and GLB files never read external files
         for uri in [
             "../m.bin",
@@ -472,7 +513,7 @@ mod tests {
             r#""buffers":[{"byteLength":60}]"#,
             &format!(
                 r#""buffers":[{}]"#,
-                vec![r#"{"byteLength":60}"#; 5000].join(",")
+                vec![r#"{"byteLength":60}"#; 1000].join(",")
             ),
         );
         assert!(parse(&glb(&shared, &quad_buffer()), None, &cancel).is_ok());

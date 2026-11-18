@@ -130,6 +130,8 @@ pub struct InspectorRuntime {
     /// The finished load for the same file in the other model view (3D preview or source),
     /// so toggling back does not mesh the model again.
     alt_load: Option<Load>,
+    /// Listing snapshot (its entries' address) last checked for changed model dependencies.
+    dependency_snapshot: usize,
     /// The background worker (spawned on first use; exits when this runtime is dropped).
     worker: Option<Worker>,
     /// Last decoded preview, shown while a different resolution is loading.
@@ -327,6 +329,15 @@ enum Selected {
 }
 
 impl InspectorRuntime {
+    fn has_model_dependencies(&self) -> bool {
+        [&self.load, &self.alt_load].into_iter().flatten().any(|l| {
+            l.slot.lock().is_ok_and(|s| {
+                matches!(s.as_ref().map(|i| &i.content),
+                    Some(Content::Model(m)) if !m.dependencies.is_empty())
+            })
+        })
+    }
+
     /// Drop both model views if a file the loaded model was read from has changed.
     fn forget_stale_models(
         &mut self,
@@ -1004,11 +1015,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         version,
         source: model_file && state.model_source,
     };
-    // a model read from other files (a .gltf file's buffers) reloads when the listing shows
-    // that one of them changed, even though the model file itself did not
-    state
-        .rt
-        .forget_stale_models(|p| tab.entry(p).map(|e| (e.modified, e.size)));
+    // A model read from other files (a .gltf file's buffers) reloads when the listing shows
+    // that one of them changed, even though the model file itself did not. Checked once per
+    // listing snapshot, through an index, so a model with many buffers cannot slow frames.
+    let snapshot = Arc::as_ptr(&tab.listing.entries) as usize;
+    if state.rt.dependency_snapshot != snapshot {
+        state.rt.dependency_snapshot = snapshot;
+        if state.rt.has_model_dependencies() {
+            let listed: HashMap<&Path, (Option<SystemTime>, Option<u64>)> = tab
+                .listing
+                .entries
+                .iter()
+                .map(|e| (e.path.as_path(), (e.modified, e.size)))
+                .collect();
+            state.rt.forget_stale_models(|p| listed.get(p).copied());
+        }
+    }
     if state.rt.select(&ctx, key, is_image) == Selected::OtherFile {
         state.playback.switch_file(sh.cfg.inspector_keep_playing);
     }
@@ -2848,6 +2870,7 @@ mod tests {
         };
         wait(rt.load.as_ref().unwrap()); // the worker must not overwrite the injected result
         *rt.load.as_ref().unwrap().slot.lock().unwrap() = Some(model(vec![dep.clone()]));
+        assert!(rt.has_model_dependencies());
         rt.forget_stale_models(|_| Some((None, Some(60))));
         assert!(rt.load.is_some(), "unchanged buffer keeps the preview");
         rt.forget_stale_models(|_| Some((None, Some(61))));
