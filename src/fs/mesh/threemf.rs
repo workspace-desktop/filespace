@@ -32,6 +32,7 @@ impl Affine {
     fn parse(text: &str) -> Result<Self, String> {
         let m: Vec<f32> = text
             .split_whitespace()
+            .take(13) // one more than needed shows the value is too long
             .map(|v| v.parse().map_err(|_| "Invalid 3MF transform".to_string()))
             .collect::<Result<_, _>>()?;
         if m.len() != 12 {
@@ -272,6 +273,10 @@ fn parse_part(
         match event {
             Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
                 "object" => {
+                    counts.references += 1;
+                    if counts.references > MAX_INSTANCES {
+                        return Err("3MF components exceed the preview limit".into());
+                    }
                     current = Some((number(&e, "id")?, Object::default()));
                 }
                 "vertex" => {
@@ -420,6 +425,7 @@ mod tests {
         // shift first, then rotate
         assert_eq!(rot.then_inner(&shift).apply([0., 0., 0.]), [0., 5., 0.]);
         assert!(Affine::parse("1 2 3").is_err());
+        assert!(Affine::parse(&"1 ".repeat(1_000_000)).is_err());
     }
 
     #[test]

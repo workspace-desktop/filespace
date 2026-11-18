@@ -1217,7 +1217,6 @@ dependencies = [
  "trash",
  "truck-meshalgo",
  "truck-stepio",
- "truck-topology",
  "ttf-parser 0.25.1",
  "walkdir",
  "zip",
