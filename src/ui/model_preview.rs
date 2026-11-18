@@ -49,6 +49,9 @@ fn show_inner(
         .small()
         .color(theme.text_dim),
     );
+    if let Some(note) = &model.note {
+        ui.label(egui::RichText::new(note).small().color(theme.warning));
+    }
     ui.label(
         egui::RichText::new("Drag to rotate · Scroll to zoom · Shift-drag to pan")
             .small()

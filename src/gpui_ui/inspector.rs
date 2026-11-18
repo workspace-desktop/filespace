@@ -44,8 +44,12 @@ impl Default for Preview {
                     request = next;
                 }
                 let (path, cancel) = request;
-                let data =
-                    crate::ui::inspector::inspect(&path, AssetCache::is_image(&path), &cancel);
+                let data = crate::ui::inspector::inspect(
+                    &path,
+                    AssetCache::is_image(&path),
+                    false,
+                    &cancel,
+                );
                 if !cancel.load(Ordering::Relaxed) && results.send((path, data)).is_err() {
                     break;
                 }
