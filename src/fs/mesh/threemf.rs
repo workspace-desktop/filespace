@@ -73,6 +73,10 @@ struct Part {
 
 struct Archive {
     zip: zip::ZipArchive<std::io::Cursor<Vec<u8>>>,
+    /// Entry index by exact and by ASCII-lowercased name, built once: looking a missing or
+    /// differently cased name up in the archive scans every entry.
+    exact: HashMap<String, usize>,
+    folded: HashMap<String, usize>,
     unpacked: u64,
     parts: HashMap<String, Part>,
     counts: Counts,
@@ -104,17 +108,12 @@ impl Counts {
 impl Archive {
     fn read(&mut self, name: &str) -> Result<Vec<u8>, String> {
         let name = name.trim_start_matches('/');
+        // part names are case-insensitive in OPC packages
         let index = self
-            .zip
-            .index_for_name(name)
-            .or_else(|| {
-                // part names are case-insensitive in OPC packages
-                (0..self.zip.len()).find(|&i| {
-                    self.zip
-                        .name_for_index(i)
-                        .is_some_and(|n| n.is_ok_and(|n| n.eq_ignore_ascii_case(name)))
-                })
-            })
+            .exact
+            .get(name)
+            .or_else(|| self.folded.get(&name.to_ascii_lowercase()))
+            .copied()
             .ok_or_else(|| format!("3MF part {name} is missing"))?;
         let entry = self.zip.by_index(index).map_err(|e| e.to_string())?;
         let budget = MAX_UNPACKED - self.unpacked;
@@ -189,8 +188,17 @@ impl Archive {
 pub(super) fn parse(data: &[u8], cancel: &AtomicBool) -> Result<Model, String> {
     let zip = zip::ZipArchive::new(std::io::Cursor::new(data.to_vec()))
         .map_err(|e| format!("Not a 3MF package: {e}"))?;
+    let (mut exact, mut folded) = (HashMap::new(), HashMap::new());
+    for i in 0..zip.len() {
+        if let Some(Ok(name)) = zip.name_for_index(i) {
+            folded.entry(name.to_ascii_lowercase()).or_insert(i);
+            exact.entry(name.into_owned()).or_insert(i);
+        }
+    }
     let mut archive = Archive {
         zip,
+        exact,
+        folded,
         unpacked: 0,
         parts: HashMap::new(),
         counts: Counts::default(),
@@ -385,6 +393,19 @@ mod tests {
             ("3D/Objects/part.model", CUBE_ISH),
         ]);
         let model = parse(&slicer, &cancel).unwrap();
+        // part names match regardless of case
+        let shouting = package(&[
+            (
+                "_rels/.rels",
+                &rels.replace("/3D/main.model", "/3d/MAIN.model"),
+            ),
+            ("3D/main.model", root),
+            ("3D/Objects/part.model", CUBE_ISH),
+        ]);
+        assert_eq!(
+            parse(&shouting, &cancel).unwrap().triangles,
+            model.triangles
+        );
         assert_eq!(model.triangles.len(), 4);
         // copies at x = 0..2 and 10..12: 12 wide, centered at x = 6
         assert_eq!(model.triangles[2][0][0], (10. - 6.) / 12.);

@@ -39,26 +39,32 @@ pub(super) fn parse(
     if containers > MAX_JSON_CONTAINERS || values > MAX_JSON_VALUES {
         return Err("glTF structure exceeds the preview limit".into());
     }
-    let gltf = ::gltf::Gltf::from_slice(data).map_err(|e| {
-        // validation lists every invalid object; format only the first
-        let first = match &e {
-            ::gltf::Error::Validation(errors) => errors
-                .first()
-                .map(|(path, error)| format!("{path}: {error}"))
-                .unwrap_or_default(),
-            other => other.to_string(),
-        };
-        format!(
-            "Invalid glTF: {}",
-            first
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(200)
-                .collect::<String>()
-        )
-    })?;
+    // Validation does work proportional to the data it checks, without a way to cancel it:
+    // for every primitive it copies the POSITION accessor's min/max arrays. Parse first,
+    // refuse shapes no valid model has, then validate.
+    let unchecked = ::gltf::Gltf::from_slice_without_validation(data).map_err(gltf_error)?;
+    let json = unchecked.document.as_json();
+    // a bound holds one number per component; MAT4, the largest type, has 16
+    let short = |v: &Option<::gltf::json::Value>| {
+        v.as_ref()
+            .is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= 16))
+    };
+    if !json
+        .accessors
+        .iter()
+        .all(|a| short(&a.min) && short(&a.max))
+    {
+        return Err("Invalid glTF: accessor bounds are not a short list of numbers".into());
+    }
+    let primitives: usize = json.meshes.iter().map(|m| m.primitives.len()).sum();
+    if primitives > MAX_VISITS {
+        return Err("glTF declares too many primitives".into());
+    }
+    let gltf = ::gltf::Gltf {
+        document: ::gltf::Document::from_json(unchecked.document.into_json())
+            .map_err(gltf_error)?,
+        blob: unchecked.blob,
+    };
     if gltf.document.buffers().len() > MAX_BUFFER_COUNT {
         return Err("glTF declares too many buffers".into());
     }
@@ -307,6 +313,29 @@ fn add_mesh(
     Ok(())
 }
 
+/// A one-line message for a glTF error. Validation lists every invalid object; only the
+/// first is formatted.
+fn gltf_error(e: ::gltf::Error) -> String {
+    // validation lists every invalid object; format only the first
+    let first = match &e {
+        ::gltf::Error::Validation(errors) => errors
+            .first()
+            .map(|(path, error)| format!("{path}: {error}"))
+            .unwrap_or_default(),
+        other => other.to_string(),
+    };
+    format!(
+        "Invalid glTF: {}",
+        first
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(200)
+            .collect::<String>()
+    )
+}
+
 /// The JSON part of a `.gltf` file or GLB container (the whole input if it is not a GLB).
 fn json_chunk(data: &[u8]) -> &[u8] {
     if data.len() >= 20 && data.starts_with(b"glTF") && &data[16..20] == b"JSON" {
@@ -358,6 +387,11 @@ fn relative_uri(uri: &str) -> Option<std::path::PathBuf> {
         return None; // URL schemes, Windows paths
     }
     let path = Path::new(&decoded);
+    // `./scene.bin` is as local as `scene.bin`; `..`, roots and prefixes are not
+    let path: std::path::PathBuf = path
+        .components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect();
     path.components()
         .all(|c| matches!(c, Component::Normal(_)))
         .then(|| path.to_path_buf())
@@ -522,7 +556,15 @@ mod tests {
         );
         assert!(parse(too_many.as_bytes(), Some(&file), &cancel).is_err());
         // nothing outside the folder, and GLB files never read external files
+        let dotted = json(Some("./bin/quad%20data.bin"), false);
+        assert_eq!(
+            parse(dotted.as_bytes(), Some(&file), &cancel)
+                .unwrap()
+                .triangles,
+            embedded.triangles
+        );
         for uri in [
+            "./",
             "../m.bin",
             "/etc/passwd",
             "file:///etc/passwd",
@@ -647,6 +689,25 @@ mod tests {
             "{} bytes",
             err.len()
         );
+        // long accessor bounds shared by many primitives would make validation slow
+        let long_bounds = json(None, false)
+            .replace(
+                r#""min":[0,0,0],"max":[2,2,0]"#,
+                &format!(r#""min":[{0}],"max":[{0}]"#, vec!["0"; 100_000].join(",")),
+            )
+            .replace(
+                r#""meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]"#,
+                &format!(
+                    r#""meshes":[{{"primitives":[{}]}}]"#,
+                    vec![r#"{"attributes":{"POSITION":0},"indices":1}"#; 300].join(",")
+                ),
+            );
+        assert!(long_bounds.contains(&"0,".repeat(1000)));
+        assert_eq!(long_bounds.matches("POSITION").count(), 300);
+        let t = std::time::Instant::now();
+        let err = parse(&glb(&long_bounds, &quad_buffer()), None, &cancel).unwrap_err();
+        assert!(err.contains("accessor bounds"), "{err}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!(base64("aGk=").unwrap(), b"hi");
         assert!(base64("a*").is_none());
     }
