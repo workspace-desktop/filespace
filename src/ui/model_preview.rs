@@ -19,23 +19,27 @@ impl Default for ViewState {
         }
     }
 }
+/// `show_model` is the "Show 3D model" checkbox; unticking it switches to the file's text.
 pub fn show(
     ui: &mut egui::Ui,
     model: &crate::fs::mesh::Model,
     state: &mut ViewState,
+    show_model: &mut bool,
     theme: &super::Theme,
 ) {
     egui::Frame::NONE
         .inner_margin(8.)
-        .show(ui, |ui| show_inner(ui, model, state, theme));
+        .show(ui, |ui| show_inner(ui, model, state, show_model, theme));
 }
 fn show_inner(
     ui: &mut egui::Ui,
     model: &crate::fs::mesh::Model,
     state: &mut ViewState,
+    show_model: &mut bool,
     theme: &super::Theme,
 ) {
     ui.horizontal_wrapped(|ui| {
+        ui.checkbox(show_model, "Show 3D model");
         if ui.button("Reset view").clicked() {
             *state = ViewState::default();
         }
@@ -49,6 +53,9 @@ fn show_inner(
         .small()
         .color(theme.text_dim),
     );
+    if let Some(note) = &model.note {
+        ui.label(egui::RichText::new(note).small().color(theme.warning));
+    }
     ui.label(
         egui::RichText::new("Drag to rotate · Scroll to zoom · Shift-drag to pan")
             .small()

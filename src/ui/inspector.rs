@@ -53,6 +53,8 @@ pub struct InspectorState {
     pub rt: InspectorRuntime,
     pub playback: Playback,
     pub model_view: super::model_preview::ViewState,
+    /// Show 3D model files as text instead of the 3D preview (kept while browsing).
+    pub model_source: bool,
 }
 
 #[derive(Default)]
@@ -91,12 +93,12 @@ impl InspectorState {
         })
     }
     pub fn content_bytes(&self) -> u64 {
-        self.rt
-            .load
-            .as_ref()
-            .and_then(|load| load.slot.lock().ok())
-            .and_then(|data| data.as_ref().map(|data| data.content.estimated_bytes()))
-            .unwrap_or(0)
+        [&self.rt.load, &self.rt.alt_load]
+            .into_iter()
+            .flatten()
+            .filter_map(|load| load.slot.lock().ok())
+            .filter_map(|data| data.as_ref().map(|data| data.content.estimated_bytes()))
+            .sum()
     }
     pub fn automation_play(&mut self, playing: bool) {
         self.playback.playing = playing;
@@ -125,6 +127,11 @@ pub struct InspectorRuntime {
     /// Path the current zoom/pan belong to; switching files resets to fit.
     view_path: Option<PathBuf>,
     load: Option<Load>,
+    /// The finished load for the same file in the other model view (3D preview or source),
+    /// so toggling back does not mesh the model again.
+    alt_load: Option<Load>,
+    /// Listing snapshot (its entries' address) last checked for changed model dependencies.
+    dependency_snapshot: usize,
     /// The background worker (spawned on first use; exits when this runtime is dropped).
     worker: Option<Worker>,
     /// Last decoded preview, shown while a different resolution is loading.
@@ -139,12 +146,20 @@ pub struct InspectorRuntime {
 struct LoadKey {
     path: PathBuf,
     version: u64,
+    /// Load a 3D model file as text instead of meshing it.
+    source: bool,
 }
 
 struct Load {
     key: LoadKey,
     slot: Arc<Mutex<Option<Inspection>>>,
     cancel: Arc<AtomicBool>,
+}
+
+impl Load {
+    fn is_finished(&self) -> bool {
+        self.slot.lock().map(|s| s.is_some()).unwrap_or(false)
+    }
 }
 
 impl Drop for Load {
@@ -157,6 +172,8 @@ impl Drop for Load {
 pub(crate) struct Inspection {
     pub(crate) entry: Option<Entry>,
     pub(crate) error: Option<String>,
+    /// Shown above the content, e.g. why a 3D preview fell back to the file's text.
+    pub(crate) notice: Option<String>,
     pub(crate) owner: String,
     pub(crate) group: String,
     pub(crate) mime: String,
@@ -250,6 +267,7 @@ struct Request {
     generation: u64,
     path: PathBuf,
     is_image: bool,
+    source: bool,
     slot: Arc<Mutex<Option<Inspection>>>,
     cancel: Arc<AtomicBool>,
 }
@@ -293,12 +311,70 @@ fn worker_loop(
         if stale(&req) {
             continue;
         }
-        let result = inspect(&req.path, req.is_image, &req.cancel);
+        let result = inspect(&req.path, req.is_image, req.source, &req.cancel);
         if stale(&req) {
             continue;
         }
         *req.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         crate::ui::wake::request(&ctx);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Selected {
+    Unchanged,
+    /// The same file in the other model view (3D preview or source).
+    OtherView,
+    OtherFile,
+}
+
+impl InspectorRuntime {
+    fn has_model_dependencies(&self) -> bool {
+        [&self.load, &self.alt_load].into_iter().flatten().any(|l| {
+            l.slot.lock().is_ok_and(|s| {
+                matches!(s.as_ref().map(|i| &i.content),
+                    Some(Content::Model(m)) if !m.dependencies.is_empty())
+            })
+        })
+    }
+
+    /// Drop both model views if a file the loaded model was read from has changed.
+    fn forget_stale_models(
+        &mut self,
+        listed: impl Fn(&Path) -> Option<(Option<SystemTime>, Option<u64>)>,
+    ) {
+        let stale = [&self.load, &self.alt_load].into_iter().flatten().any(|l| {
+            l.slot.lock().is_ok_and(|s| {
+                matches!(s.as_ref().map(|i| &i.content),
+                    Some(Content::Model(m)) if m.dependency_changed(&listed))
+            })
+        });
+        if stale {
+            self.load = None;
+            self.alt_load = None;
+        }
+    }
+
+    /// Make `key` the current load, reusing the other model view's finished result.
+    fn select(&mut self, ctx: &egui::Context, key: LoadKey, is_image: bool) -> Selected {
+        if self.load.as_ref().map(|l| &l.key) == Some(&key) {
+            return Selected::Unchanged;
+        }
+        let previous = self.load.take();
+        let cached = self.alt_load.take().filter(|l| l.key == key);
+        let same_file = previous
+            .as_ref()
+            .is_some_and(|l| l.key.path == key.path && l.key.version == key.version);
+        // Keep the view being left only once it has finished: dropping an unfinished load
+        // cancels it (and kills a STEP helper) so the requested view is not queued behind it.
+        self.alt_load = previous.filter(|l| same_file && l.is_finished());
+        self.load = Some(cached.unwrap_or_else(|| start_load(self, ctx, key, is_image)));
+        self.font_texture = None;
+        if same_file {
+            Selected::OtherView
+        } else {
+            Selected::OtherFile
+        }
     }
 }
 
@@ -316,6 +392,7 @@ fn start_load(
         generation,
         path: key.path.clone(),
         is_image,
+        source: key.source,
         slot: slot.clone(),
         cancel: cancel.clone(),
     };
@@ -326,8 +403,15 @@ fn start_load(
     Load { key, slot, cancel }
 }
 
-/// Worker body. Reads bounded data, optionally using installed preview helpers.
-pub(crate) fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspection {
+/// Worker body. Reads bounded data, optionally using installed preview helpers. 3D model files
+/// are shown as text when `source` is set; a model that cannot be previewed falls back to its
+/// text with a notice saying why.
+pub(crate) fn inspect(
+    path: &Path,
+    is_image: bool,
+    source: bool,
+    cancel: &AtomicBool,
+) -> Inspection {
     let entry = Entry::from_path(path);
     let (entry, error) = match entry {
         Ok(e) => (Some(e), None),
@@ -345,6 +429,7 @@ pub(crate) fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspe
     let mut out = Inspection {
         entry,
         error,
+        notice: None,
         owner,
         group,
         mime,
@@ -363,7 +448,30 @@ pub(crate) fn inspect(path: &Path, is_image: bool, cancel: &AtomicBool) -> Inspe
         EntryKind::File if is_image => Content::Image,
         EntryKind::File => {
             let size = e.size.unwrap_or(0);
-            if let Some(content) = extended_preview(path, &out.mime, cancel) {
+            let is_model = crate::fs::mesh::is_model_path(path);
+            let mut model = None;
+            if is_model && !source {
+                match crate::fs::mesh::load(path, cancel) {
+                    Ok(m) => model = Some(Content::Model(m)),
+                    Err(reason) => {
+                        // a reason comes from file contents; keep the notice to one short line
+                        let reason: String = reason
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(300)
+                            .collect();
+                        out.notice = Some(format!("3D preview unavailable: {reason}"))
+                    }
+                }
+            }
+            // the source view always shows the file itself, never a thumbnailer's rendering
+            let extended =
+                || (!(is_model && source)).then(|| extended_preview(path, &out.mime, cancel));
+            if let Some(model) = model {
+                model
+            } else if let Some(content) = extended().flatten() {
                 content
             } else if known_binary_ext(&e.ext()) || known_binary_mime(&out.mime) {
                 Content::Unsupported { reason: None }
@@ -390,14 +498,6 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if matches!(ext.as_str(), "obj" | "stl") {
-        return Some(match crate::fs::mesh::load(path, cancel) {
-            Ok(model) => Content::Model(model),
-            Err(reason) => Content::Unsupported {
-                reason: Some(reason),
-            },
-        });
-    }
     if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
         return Some(match crate::fs::font::load(path, cancel) {
             Ok(font) => Content::Font(font),
@@ -894,9 +994,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     if crate::fs::starred::is_virtual(&path) {
         state.playback.switch_file(sh.cfg.inspector_keep_playing);
         state.rt.load = None;
+        state.rt.alt_load = None;
         state.rt.last_image = None;
         state.rt.font_texture = None;
-        toolbar(ui, state, sh, &path, false);
+        toolbar(ui, state, sh, &path, false, false);
         let rect = ui.available_rect_before_wrap();
         message(
             ui,
@@ -917,15 +1018,37 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     // only regular files are decoded (never a FIFO / device that happens to be named *.png)
     let is_image =
         AssetCache::is_image(&path) && hint.as_ref().is_none_or(|e| e.kind == EntryKind::File);
+    let model_file = crate::fs::mesh::is_model_path(&path)
+        && hint.as_ref().is_none_or(|e| e.kind == EntryKind::File);
     let key = LoadKey {
         path: path.clone(),
         version,
+        source: model_file && state.model_source,
     };
-    if state.rt.load.as_ref().map(|l| &l.key) != Some(&key) {
+    // A model read from other files (a .gltf file's buffers) reloads when the listing shows
+    // that one of them changed, even though the model file itself did not. Checked once per
+    // listing snapshot, through an index, so a model with many buffers cannot slow frames.
+    let snapshot = Arc::as_ptr(&tab.listing.entries) as usize;
+    // Wait for running loads: a model still loading has not recorded its buffers yet, and a
+    // change the listing shows meanwhile must be checked once it has.
+    let settled = [&state.rt.load, &state.rt.alt_load]
+        .into_iter()
+        .flatten()
+        .all(Load::is_finished);
+    if state.rt.dependency_snapshot != snapshot && settled {
+        state.rt.dependency_snapshot = snapshot;
+        if state.rt.has_model_dependencies() {
+            let listed: HashMap<&Path, (Option<SystemTime>, Option<u64>)> = tab
+                .listing
+                .entries
+                .iter()
+                .map(|e| (e.path.as_path(), (e.modified, e.size)))
+                .collect();
+            state.rt.forget_stale_models(|p| listed.get(p).copied());
+        }
+    }
+    if state.rt.select(&ctx, key, is_image) == Selected::OtherFile {
         state.playback.switch_file(sh.cfg.inspector_keep_playing);
-        let load = start_load(&mut state.rt, &ctx, key, is_image);
-        state.rt.load = Some(load);
-        state.rt.font_texture = None;
     }
     if state.rt.view_path.as_ref() != Some(&path) {
         state.rt.view_path = Some(path.clone());
@@ -947,7 +1070,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let showing_image = is_image || matches!(insp.map(|i| &i.content), Some(Content::Image));
 
     // ---- toolbar
-    toolbar(ui, state, sh, &path, showing_image);
+    toolbar(ui, state, sh, &path, showing_image, model_file);
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties {
@@ -993,6 +1116,27 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     );
     content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui2 = &mut content_ui;
+    // A model file shown as text (by choice or because it cannot be previewed) offers the
+    // same "Show 3D model" checkbox as the 3D view, to switch back.
+    if model_file
+        && !showing_image
+        && insp.is_some_and(|i| i.entry.is_some() && !matches!(i.content, Content::Model(_)))
+    {
+        let mut show_model = !state.model_source;
+        egui::Frame::new()
+            .fill(sh.theme.surface)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui2, |ui| {
+                ui.set_width(ui.available_width());
+                ui.checkbox(&mut show_model, "Show 3D model");
+            });
+        state.model_source = !show_model;
+    }
+    if let Some(notice) = insp.and_then(|i| i.notice.as_deref())
+        && !showing_image
+    {
+        note(ui2, sh.theme, &[notice.to_string()]);
+    }
     if showing_image {
         let mtime = entry.as_ref().and_then(|e| e.modified);
         drop(guard);
@@ -1079,7 +1223,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     });
                 }
                 Content::Model(model) => {
-                    super::model_preview::show(ui2, model, &mut state.model_view, sh.theme)
+                    let mut show_model = !state.model_source;
+                    super::model_preview::show(
+                        ui2,
+                        model,
+                        &mut state.model_view,
+                        &mut show_model,
+                        sh.theme,
+                    );
+                    state.model_source = !show_model;
                 }
                 Content::Image => {}
             },
@@ -1135,6 +1287,7 @@ fn toolbar(
     sh: &mut Shared,
     path: &Path,
     image: bool,
+    model: bool,
 ) {
     let t = sh.theme;
     let h = chrome::TOOLBAR_H;
@@ -1262,6 +1415,15 @@ fn toolbar(
         .clicked()
         {
             state.hide_checkerboard = !state.hide_checkerboard;
+        }
+        separator(ui, t);
+    }
+    if model {
+        if tool_button(ui, t, ph::CUBE, !state.model_source, "3D preview").clicked() {
+            state.model_source = false;
+        }
+        if tool_button(ui, t, ph::FILE_TEXT, state.model_source, "File contents").clicked() {
+            state.model_source = true;
         }
         separator(ui, t);
     }
@@ -2585,7 +2747,7 @@ mod tests {
             // SAFETY: valid NUL-terminated path.
             assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
             let t = std::time::Instant::now();
-            let i = inspect(&p, name.ends_with(".png"), &AtomicBool::new(false));
+            let i = inspect(&p, name.ends_with(".png"), false, &AtomicBool::new(false));
             assert!(t.elapsed() < Duration::from_millis(500), "{name} blocked");
             assert_eq!(i.entry.as_ref().map(|e| e.kind), Some(EntryKind::Special));
             assert_eq!(i.mime, "inode/fifo");
@@ -2615,6 +2777,7 @@ mod tests {
                     LoadKey {
                         path: d.join(format!("f{i}.txt")),
                         version: 0,
+                        source: false,
                     },
                     false,
                 )
@@ -2641,6 +2804,126 @@ mod tests {
         assert!(served < 5, "{served} requests served");
         // one worker for all of them
         assert!(rt.worker.is_some());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn wait(load: &Load) {
+        let t = std::time::Instant::now();
+        while !load.is_finished() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "worker never answered"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn model_files_preview_fall_back_and_show_source() {
+        let d = std::env::temp_dir().join(format!("cockpit-insp-model-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let cancel = AtomicBool::new(false);
+        let obj = d.join("quad.obj");
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n").unwrap();
+        let preview = inspect(&obj, false, false, &cancel);
+        assert!(matches!(preview.content, Content::Model(_)));
+        assert!(preview.notice.is_none());
+        let source = inspect(&obj, false, true, &cancel);
+        assert!(matches!(&source.content, Content::Text(doc) if doc.text.starts_with("v 0 0 0")));
+        assert!(source.notice.is_none());
+        // a model that cannot be meshed shows its text with the reason
+        let broken = d.join("broken.ply");
+        std::fs::write(&broken, "ply\nformat ascii 1.0\nend_header\n").unwrap();
+        let fallback = inspect(&broken, false, false, &cancel);
+        assert!(matches!(&fallback.content, Content::Text(doc) if doc.text.starts_with("ply")));
+        let notice = fallback.notice.unwrap();
+        assert!(notice.starts_with("3D preview unavailable: "), "{notice}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn toggling_model_views_reuses_finished_loads() {
+        let d = std::env::temp_dir().join(format!("cockpit-insp-toggle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let obj = d.join("quad.obj");
+        std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nf 1 2 3\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut rt = InspectorRuntime::default();
+        let key = |source| LoadKey {
+            path: obj.clone(),
+            version: 1,
+            source,
+        };
+        assert_eq!(rt.select(&ctx, key(false), false), Selected::OtherFile);
+        assert_eq!(rt.select(&ctx, key(false), false), Selected::Unchanged);
+        wait(rt.load.as_ref().unwrap());
+        let preview_slot = rt.load.as_ref().unwrap().slot.clone();
+        assert_eq!(rt.select(&ctx, key(true), false), Selected::OtherView);
+        wait(rt.load.as_ref().unwrap());
+        assert!(matches!(
+            rt.load
+                .as_ref()
+                .unwrap()
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .content,
+            Content::Text(_)
+        ));
+        // back to the preview: the finished model is reused, not loaded again
+        assert_eq!(rt.select(&ctx, key(false), false), Selected::OtherView);
+        assert!(Arc::ptr_eq(&rt.load.as_ref().unwrap().slot, &preview_slot));
+        assert!(rt.alt_load.is_some());
+        // an unfinished view is cancelled rather than kept
+        let unfinished = Load {
+            key: key(true),
+            slot: Arc::new(Mutex::new(None)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let cancel = unfinished.cancel.clone();
+        rt.load = Some(unfinished);
+        rt.select(&ctx, key(false), false);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(rt.alt_load.is_none());
+        // a changed buffer of the loaded model forgets both views
+        let model = |dependencies| Inspection {
+            entry: None,
+            error: None,
+            notice: None,
+            owner: String::new(),
+            group: String::new(),
+            mime: String::new(),
+            content: Content::Model(crate::fs::mesh::Model {
+                triangles: vec![[[0.; 3]; 3]],
+                note: None,
+                dependencies,
+            }),
+        };
+        let dep = crate::fs::mesh::Dependency {
+            path: d.join("quad.bin"),
+            modified: None,
+            size: Some(60),
+        };
+        wait(rt.load.as_ref().unwrap()); // the worker must not overwrite the injected result
+        *rt.load.as_ref().unwrap().slot.lock().unwrap() = Some(model(vec![dep.clone()]));
+        assert!(rt.has_model_dependencies());
+        rt.forget_stale_models(|_| Some((None, Some(60))));
+        assert!(rt.load.is_some(), "unchanged buffer keeps the preview");
+        rt.forget_stale_models(|_| Some((None, Some(61))));
+        assert!(rt.load.is_none() && rt.alt_load.is_none());
+        assert_eq!(rt.select(&ctx, key(false), false), Selected::OtherFile);
+        // another file drops both
+        let other = LoadKey {
+            path: d.join("other.obj"),
+            version: 1,
+            source: false,
+        };
+        assert_eq!(rt.select(&ctx, other, false), Selected::OtherFile);
+        assert!(rt.alt_load.is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 

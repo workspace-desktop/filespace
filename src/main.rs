@@ -15,6 +15,10 @@ mod workspace;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
+    // The Inspector meshes STEP files in a child process running this binary.
+    if std::env::args_os().nth(1).as_deref() == Some(fs::mesh::step::HELPER_ARG.as_ref()) {
+        std::process::exit(fs::mesh::step::helper_main());
+    }
     let start: Option<PathBuf> = std::env::args_os()
         .nth(1)
         .map(launch_args::arg_to_path)

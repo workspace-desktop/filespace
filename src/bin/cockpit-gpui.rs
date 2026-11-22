@@ -23,6 +23,10 @@ mod ui;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {
+    // The shared Inspector loader meshes STEP files in a child process running this binary.
+    if std::env::args_os().nth(1).as_deref() == Some(fs::mesh::step::HELPER_ARG.as_ref()) {
+        std::process::exit(fs::mesh::step::helper_main());
+    }
     gpui_ui::run();
 }
 

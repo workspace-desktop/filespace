@@ -44,8 +44,13 @@ impl Default for Preview {
                     request = next;
                 }
                 let (path, cancel) = request;
-                let data =
-                    crate::ui::inspector::inspect(&path, AssetCache::is_image(&path), &cancel);
+                let data = crate::ui::inspector::inspect(
+                    &path,
+                    AssetCache::is_image(&path),
+                    // this edition has no 3D view: show model files as text, never mesh them
+                    true,
+                    &cancel,
+                );
                 if !cancel.load(Ordering::Relaxed) && results.send((path, data)).is_err() {
                     break;
                 }
