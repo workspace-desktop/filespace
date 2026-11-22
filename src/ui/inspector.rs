@@ -1116,6 +1116,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     );
     content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui2 = &mut content_ui;
+    // A model file shown as text (by choice or because it cannot be previewed) offers the
+    // same "Show 3D model" checkbox as the 3D view, to switch back.
+    if model_file
+        && !showing_image
+        && insp.is_some_and(|i| i.entry.is_some() && !matches!(i.content, Content::Model(_)))
+    {
+        let mut show_model = !state.model_source;
+        egui::Frame::new()
+            .fill(sh.theme.surface)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui2, |ui| {
+                ui.set_width(ui.available_width());
+                ui.checkbox(&mut show_model, "Show 3D model");
+            });
+        state.model_source = !show_model;
+    }
     if let Some(notice) = insp.and_then(|i| i.notice.as_deref())
         && !showing_image
     {
@@ -1207,7 +1223,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     });
                 }
                 Content::Model(model) => {
-                    super::model_preview::show(ui2, model, &mut state.model_view, sh.theme)
+                    let mut show_model = !state.model_source;
+                    super::model_preview::show(
+                        ui2,
+                        model,
+                        &mut state.model_view,
+                        &mut show_model,
+                        sh.theme,
+                    );
+                    state.model_source = !show_model;
                 }
                 Content::Image => {}
             },
