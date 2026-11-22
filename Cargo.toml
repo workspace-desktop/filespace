@@ -32,7 +32,7 @@ chrono = "0.4.45"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
-egui = "0.36"
+egui = "0.37"
 egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
 flate2 = "1"
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
