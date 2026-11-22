@@ -44,10 +44,13 @@ pub(super) fn parse(
     // refuse shapes no valid model has, then validate.
     let unchecked = ::gltf::Gltf::from_slice_without_validation(data).map_err(gltf_error)?;
     let json = unchecked.document.as_json();
-    // a bound holds one number per component; MAT4, the largest type, has 16
+    // a bound holds one number per component; MAT4, the largest type, has 16. Nested arrays
+    // or strings would be cloned in full for every primitive, so only plain numbers pass.
     let short = |v: &Option<::gltf::json::Value>| {
-        v.as_ref()
-            .is_none_or(|v| v.as_array().is_some_and(|a| a.len() <= 16))
+        v.as_ref().is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|a| a.len() <= 16 && a.iter().all(|n| n.is_number()))
+        })
     };
     if !json
         .accessors
@@ -708,6 +711,21 @@ mod tests {
         let err = parse(&glb(&long_bounds, &quad_buffer()), None, &cancel).unwrap_err();
         assert!(err.contains("accessor bounds"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        // so are short bounds that nest a long array or a long string inside
+        for inner in [
+            format!("[{}]", vec!["0"; 100_000].join(",")),
+            format!("\"{}\"", "x".repeat(1_000_000)),
+        ] {
+            let nested = long_bounds.replace(
+                &format!(r#""min":[{0}],"max":[{0}]"#, vec!["0"; 100_000].join(",")),
+                &format!(r#""min":[{inner},0,0],"max":[2,2,0]"#),
+            );
+            assert!(nested.contains(&inner));
+            let t = std::time::Instant::now();
+            let err = parse(&glb(&nested, &quad_buffer()), None, &cancel).unwrap_err();
+            assert!(err.contains("accessor bounds"), "{err}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        }
         assert_eq!(base64("aGk=").unwrap(), b"hi");
         assert!(base64("a*").is_none());
     }
