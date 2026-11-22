@@ -48,8 +48,9 @@ a release requirement.
   are supported; external linked assets are not loaded. 3D models (OBJ, ASCII/binary STL,
   PLY, glTF/GLB, 3MF and STEP) support drag-to-rotate, wheel zoom, Shift-drag pan, reset
   and wireframe. A "Show 3D model" checkbox (on by default, also in the toolbar) switches
-  between the 3D preview and the file's contents. Previews show geometry without materials/textures (32 MiB, 100,000 vertices,
-  20,000 triangles maximum; polygons use fan triangulation, best suited to convex faces).
+  between the 3D preview and the file's contents. Previews show geometry without
+  materials/textures (32 MiB, 100,000 vertices, 20,000 triangles maximum; polygons use
+  fan triangulation, best suited to convex faces).
   glTF buffers are read only from the GLB itself, `data:` URIs or the model's own folder.
   STEP files (up to 64 MiB) are meshed in a separate, memory- and time-limited helper
   process; faces the mesher cannot follow are left out with a note, the file's text is
