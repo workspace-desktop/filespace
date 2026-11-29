@@ -185,7 +185,8 @@ struct Api {
     sample_name: unsafe extern "C" fn(Raw, i32) -> *const c_char,
     order_pattern: unsafe extern "C" fn(Raw, i32) -> i32,
     pattern_rows: unsafe extern "C" fn(Raw, i32) -> i32,
-    rows_per_beat: unsafe extern "C" fn(Raw, i32) -> i32,
+    /// Since libopenmpt 0.8; without it every fourth row counts as a beat.
+    rows_per_beat: Option<unsafe extern "C" fn(Raw, i32) -> i32>,
     command: unsafe extern "C" fn(Raw, i32, i32, i32, c_int) -> u8,
     format: unsafe extern "C" fn(Raw, i32, i32, i32, usize, c_int) -> *const c_char,
     highlight: unsafe extern "C" fn(Raw, i32, i32, i32, usize, c_int) -> *const c_char,
@@ -234,7 +235,8 @@ impl Api {
             Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&ptr) })
         }
         macro_rules! symbol {
-            // The field types match libopenmpt's stable C ABI (0.3 and later).
+            // The field types match libopenmpt's C ABI. Everything required here exists
+            // since 0.3; newer functions are looked up as optional.
             ($name:literal) => {
                 unsafe { function(library, concat!($name, "\0"))? }
             };
@@ -268,7 +270,10 @@ impl Api {
             sample_name: symbol!("openmpt_module_get_sample_name"),
             order_pattern: symbol!("openmpt_module_get_order_pattern"),
             pattern_rows: symbol!("openmpt_module_get_pattern_num_rows"),
-            rows_per_beat: symbol!("openmpt_module_get_pattern_rows_per_beat"),
+            rows_per_beat: unsafe {
+                function(library, "openmpt_module_get_pattern_rows_per_beat\0")
+            }
+            .ok(),
             command: symbol!("openmpt_module_get_pattern_row_channel_command"),
             format: symbol!("openmpt_module_format_pattern_row_channel"),
             highlight: symbol!("openmpt_module_highlight_pattern_row_channel"),
@@ -558,7 +563,10 @@ impl Module {
         let api = self.api;
         let rows = unsafe { (api.pattern_rows)(self.raw, index as i32) }.max(0) as usize;
         let channels = unsafe { (api.channels)(self.raw) }.max(0) as usize;
-        let beat = unsafe { (api.rows_per_beat)(self.raw, index as i32) };
+        let beat = match api.rows_per_beat {
+            Some(rows_per_beat) => unsafe { rows_per_beat(self.raw, index as i32) },
+            None => 0,
+        };
         (rows, channels, if beat > 0 { beat as usize } else { 4 })
     }
 
