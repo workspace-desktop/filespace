@@ -506,7 +506,14 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             },
         });
     }
-    let thumbnail = crate::fs::thumbnailer::registry().for_path(path).is_some();
+    // Before the MIME checks: the shared MIME database calls `.mod` a video.
+    if crate::fs::tracker::is_module_file(path) {
+        return Some(Content::Media { video: false });
+    }
+    // `go.mod` shares its extension with tracker modules and MPEG video, so desktop
+    // thumbnailers claim it; it is text.
+    let thumbnail = !(ext == "mod" && mime == "text/plain")
+        && crate::fs::thumbnailer::registry().for_path(path).is_some();
     let video = mime.starts_with("video/")
         || matches!(
             ext.as_str(),
@@ -1839,9 +1846,15 @@ fn player_view(
     let status = player.status();
     let t = sh.theme;
     if !video {
-        playback
-            .audio
-            .sync(path, sh.cfg.inspector_audio_view, status.duration, ui.ctx());
+        use crate::ui::audio_visual::{AudioView, ModuleView};
+        // A module showing its pattern or samples needs no waveform analysis.
+        let mode = if status.tracker.is_some() && sh.cfg.inspector_module_view != ModuleView::Audio
+        {
+            AudioView::None
+        } else {
+            sh.cfg.inspector_audio_view
+        };
+        playback.audio.sync(path, mode, status.duration, ui.ctx());
     }
     egui::Panel::bottom("inspector-player-controls")
         .frame(egui::Frame::new().fill(t.surface).inner_margin(8.0))
@@ -1908,21 +1921,80 @@ fn player_view(
             loading(ui, t, rect);
         }
     } else if status.loaded {
-        use crate::ui::audio_visual::AudioView;
+        use crate::ui::audio_visual::{AudioView, ModuleView};
+        let module = status.tracker.as_ref();
+        // Tracker modules add their pattern and sample views in front of the audio pictures.
+        let module_view = match (module, sh.cfg.inspector_module_view) {
+            (None, _) => ModuleView::Audio,
+            (Some(_), ModuleView::Audio) if sh.cfg.inspector_audio_view == AudioView::None => {
+                ModuleView::Pattern
+            }
+            (Some(_), view) => view,
+        };
         ui.horizontal_wrapped(|ui| {
+            if let Some(module) = module {
+                // Four tabs: keep them on one line in a narrow Inspector.
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.spacing_mut().button_padding.x = 6.0;
+                for (view, label, command) in [
+                    (ModuleView::Pattern, "Pattern", CommandId::ModuleViewPattern),
+                    (
+                        ModuleView::Samples,
+                        module.info.voices().0,
+                        CommandId::ModuleViewSamples,
+                    ),
+                ] {
+                    let response = ui.selectable_label(module_view == view, label);
+                    if response.clicked() {
+                        response.surrender_focus();
+                        sh.run(command);
+                    }
+                }
+            }
             for (mode, command) in [
                 (AudioView::None, CommandId::AudioViewNone),
                 (AudioView::Waveform, CommandId::AudioViewWaveform),
                 (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
             ] {
-                let response =
-                    ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
+                if module.is_some() && mode == AudioView::None {
+                    continue;
+                }
+                let selected =
+                    module_view == ModuleView::Audio && sh.cfg.inspector_audio_view == mode;
+                let response = ui.selectable_label(selected, mode.label());
                 if response.clicked() {
                     response.surrender_focus();
                     sh.run(command);
+                    if module.is_some() {
+                        sh.run(CommandId::ModuleViewAudio);
+                    }
                 }
             }
         });
+        if let Some(module) = module
+            && module_view != ModuleView::Audio
+        {
+            let size = sh.cfg.inspector_font_size;
+            let actions = if module_view == ModuleView::Samples {
+                crate::ui::tracker_view::samples(ui, t, module, size)
+            } else {
+                let compact = sh.cfg.inspector_module_compact;
+                crate::ui::tracker_view::pattern(ui, t, module, compact, size)
+            };
+            if let Some(seconds) = actions.seek {
+                player.seek(seconds);
+            }
+            if let Some((channel, muted)) = actions.mute {
+                player.mute(channel, muted);
+            }
+            if actions.toggle_compact {
+                sh.run(CommandId::ToggleModuleCompact);
+            }
+            return;
+        }
+        if let Some(note) = &status.tracker_note {
+            ui.label(RichText::new(note).small().color(t.text_dim));
+        }
         let area = ui.available_rect_before_wrap().shrink2(vec2(16., 28.));
         if sh.cfg.inspector_audio_view == AudioView::None {
             message(ui, t, area, ph::MUSIC_NOTES, "Audio");

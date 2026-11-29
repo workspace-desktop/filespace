@@ -839,6 +839,18 @@ impl CockpitApp {
                 };
                 self.cfg_dirty = true;
             }
+            ModuleViewPattern | ModuleViewSamples | ModuleViewAudio => {
+                self.cfg.inspector_module_view = match id {
+                    ModuleViewSamples => ui::audio_visual::ModuleView::Samples,
+                    ModuleViewAudio => ui::audio_visual::ModuleView::Audio,
+                    _ => ui::audio_visual::ModuleView::Pattern,
+                };
+                self.cfg_dirty = true;
+            }
+            ToggleModuleCompact => {
+                self.cfg.inspector_module_compact = !self.cfg.inspector_module_compact;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorKeepPlaying => {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;

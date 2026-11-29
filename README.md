@@ -59,6 +59,10 @@ a release requirement.
   their saved thumbnail, including gzip/zstd-compressed files and old/new headers;
   this is not an interactive Blender scene, and files saved without a preview cannot
   display one. Blender itself is not needed.
+  Tracker modules (MOD, XM, S3M, IT and related formats) play with a scrolling pattern
+  view: the playing row stays in the middle, each channel has a level meter and can be
+  muted by clicking its header, and clicking a position in the order list jumps there.
+  A Samples (or Instruments) tab lists the names, which often carry the author's message.
   OTF, TTF and WOFF (version 1) fonts show a specimen with family/style information,
   letters, numbers and sample sentences without installing the font. Symbol fonts
   show their available characters. Font previews run in the background with a 32 MiB limit.
@@ -178,8 +182,8 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
 ```
 
 Optional tools, used only when present: `bsdtar` (libarchive), `tar`, `zip`, `unzip`,
-`7z` and `unrar` for archives; libmpv for embedded playback; `ffmpeg` for audio
-visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
+`7z` and `unrar` for archives; libmpv for embedded playback; libopenmpt for tracker
+modules; `ffmpeg` for audio visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
 thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-control status.
 
 ### Build
@@ -220,6 +224,8 @@ unknown binary files (hex), and these additional formats:
 
 - **Video and audio**: an embedded player with Play/Pause, seeking, elapsed time and volume.
   Files load paused by default.
+- **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
+  pattern, sample and instrument views (see below).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
 - **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
   APK and EPUB where supported by `bsdtar`.
@@ -236,6 +242,17 @@ media file then starts from the beginning. Press Pause to keep subsequent files 
 Selecting a non-media file stops the previous sound but remembers the play state;
 closing the inspector stops playback and resets it. The setting persists across app
 restarts, but playback always starts paused in a new session.
+
+Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
+runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows
+exactly the row you hear, through tempo changes and pattern jumps. The **Pattern** tab
+shows note, instrument, volume and effect for every channel; the volume column is hidden
+for songs that never use it, and **Compact** keeps only notes and instruments so that more
+channels fit. Row, order, pattern and instrument numbers are decimal, as in OpenMPT.
+Waveform and Spectrogram remain available as tabs. Modules are recognized by their file
+header, so `go.mod` opens as text and a camcorder `.mod` stays a video. Files up to 64 MiB
+are loaded; without libopenmpt, mpv plays the formats its FFmpeg build supports and the
+pattern view is unavailable.
 
 PDF text requires `pdftotext` (Poppler); archive listings require `bsdtar` (libarchive).
 Document thumbnails use installed desktop thumbnailers. Missing helpers and unreadable

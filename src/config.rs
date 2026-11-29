@@ -85,6 +85,10 @@ pub struct Config {
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
+    /// View for tracker modules (MOD, XM, S3M, IT, …).
+    pub inspector_module_view: crate::ui::audio_visual::ModuleView,
+    /// Show only notes and instruments in the pattern view.
+    pub inspector_module_compact: bool,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
     pub rounded_corners: bool,
@@ -157,6 +161,8 @@ impl Default for Config {
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
             inspector_audio_view: Default::default(),
+            inspector_module_view: Default::default(),
+            inspector_module_compact: false,
             density: 1,
             rounded_corners: true,
             animations: true,

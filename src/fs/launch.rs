@@ -29,7 +29,8 @@ pub struct DesktopApp {
 /// MIME type for a path: "inode/directory" for folders, `inode/fifo` / `inode/socket` /
 /// `inode/chardevice` / `inode/blockdevice` for special files (which are never opened),
 /// otherwise by extension (mime_guess), falling back to "application/octet-stream" (or
-/// "text/plain" if the first [`SNIFF_BYTES`] bytes are valid UTF-8).
+/// "text/plain" if the first [`SNIFF_BYTES`] bytes are valid UTF-8). Tracker modules are
+/// recognized by their header and reported as "audio/x-mod".
 pub fn mime_of(path: &Path) -> String {
     let meta = std::fs::metadata(path).ok();
     if let Some(m) = &meta {
@@ -40,7 +41,21 @@ pub fn mime_of(path: &Path) -> String {
             return special.into();
         }
     }
-    if let Some(m) = mime_guess::from_path(path).first_raw() {
+    let guess = mime_guess::from_path(path).first_raw();
+    if meta.is_some() && (guess.is_none() || guess == Some("video/mpeg")) {
+        // The MIME table calls every `.mod` an MPEG video and has no entry for most other
+        // tracker formats. `go.mod` is text.
+        let named_mod = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mod"));
+        if (guess.is_none() || named_mod) && crate::fs::tracker::is_module_file(path) {
+            return "audio/x-mod".into();
+        }
+        if named_mod && sniff_text(path) {
+            return "text/plain".into();
+        }
+    }
+    if let Some(m) = guess {
         return m.to_string();
     }
     if meta.is_some() && sniff_text(path) {

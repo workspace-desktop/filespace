@@ -495,6 +495,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Compact tracker patterns",
+            "Show only notes and instruments in the pattern view of tracker modules (MOD, XM, S3M, IT), so that more channels fit.",
+            Kind::Bool(
+                |c| c.inspector_module_compact,
+                |c, v| c.inspector_module_compact = v,
+            ),
+        ),
+        s(
+            Layout,
             "Keep playing when switching files",
             "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
             Kind::Bool(

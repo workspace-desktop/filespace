@@ -5,7 +5,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::fs::tracker;
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -15,12 +17,28 @@ pub struct Status {
     pub loaded: bool,
     pub eof: bool,
     pub error: Option<String>,
+    /// Present while a tracker module plays through libopenmpt.
+    pub tracker: Option<TrackerStatus>,
+    /// Why a file named like a tracker module has no pattern view.
+    pub tracker_note: Option<String>,
+}
+
+/// The audible position of a tracker module and the patterns around it.
+#[derive(Clone)]
+pub struct TrackerStatus {
+    pub info: Arc<tracker::Info>,
+    pub mark: tracker::Mark,
+    /// Patterns of the previous, current and next position in the order list.
+    pub patterns: [Option<Arc<tracker::Pattern>>; 3],
+    pub muted: Vec<bool>,
+    pub can_mute: bool,
 }
 
 enum Command {
     Pause(bool),
     Seek(f64),
     Volume(f64),
+    Mute(usize, bool),
 }
 
 pub struct Player {
@@ -93,6 +111,10 @@ impl Player {
     pub fn volume(&self, volume: f64) {
         let _ = self.tx.send(Command::Volume(volume));
     }
+    /// Silence or restore one channel of a tracker module.
+    pub fn mute(&self, channel: usize, muted: bool) {
+        let _ = self.tx.send(Command::Mute(channel, muted));
+    }
 }
 impl Drop for Player {
     fn drop(&mut self) {
@@ -125,6 +147,61 @@ struct EndFile {
     reason: c_int,
     error: c_int,
 }
+/// `mpv_stream_cb_info` from mpv/stream_cb.h.
+#[repr(C)]
+struct StreamInfo {
+    cookie: *mut c_void,
+    read: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    seek: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    size: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    close: Option<unsafe extern "C" fn(*mut c_void)>,
+    cancel: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+type StreamOpen = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut StreamInfo) -> c_int;
+
+// libmpv reads a tracker module as raw PCM through these callbacks. `user` and every cookie
+// point at the `tracker::Stream` that `run` keeps alive until after the engine is destroyed;
+// each open stream also holds its own reference.
+unsafe extern "C" fn stream_open(
+    user: *mut c_void,
+    _uri: *mut c_char,
+    info: *mut StreamInfo,
+) -> c_int {
+    let stream = user.cast_const().cast::<tracker::Stream>();
+    if std::panic::catch_unwind(|| unsafe { (*stream).seek(0) }).is_err() {
+        return -13; // MPV_ERROR_LOADING_FAILED
+    }
+    unsafe {
+        // Released by `stream_close`.
+        Arc::increment_strong_count(stream);
+        (*info).cookie = user;
+        (*info).read = Some(stream_read);
+        (*info).seek = Some(stream_seek);
+        (*info).size = Some(stream_size);
+        (*info).close = Some(stream_close);
+    }
+    0
+}
+unsafe extern "C" fn stream_read(cookie: *mut c_void, buffer: *mut c_char, bytes: u64) -> i64 {
+    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    let len = bytes.min(1 << 20) as usize;
+    std::panic::catch_unwind(|| unsafe {
+        (*stream).read(std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)) as i64
+    })
+    .unwrap_or(-1)
+}
+unsafe extern "C" fn stream_seek(cookie: *mut c_void, offset: i64) -> i64 {
+    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    std::panic::catch_unwind(|| unsafe { (*stream).seek(offset.max(0) as u64) as i64 })
+        .unwrap_or(-1)
+}
+unsafe extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
+    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    unsafe { (*stream).size() as i64 }
+}
+unsafe extern "C" fn stream_close(cookie: *mut c_void) {
+    unsafe { Arc::decrement_strong_count(cookie.cast_const().cast::<tracker::Stream>()) };
+}
 
 type Handle = *mut c_void;
 struct Api {
@@ -140,6 +217,7 @@ struct Api {
     render_update: unsafe extern "C" fn(Handle) -> u64,
     render: unsafe extern "C" fn(Handle, *mut Param) -> c_int,
     render_free: unsafe extern "C" fn(Handle),
+    stream_add: unsafe extern "C" fn(Handle, *const c_char, *mut c_void, StreamOpen) -> c_int,
 }
 impl Api {
     fn load() -> Result<Self, String> {
@@ -200,6 +278,10 @@ impl Api {
                 unsafe extern "C" fn(Handle, *mut Param) -> c_int
             ),
             render_free: symbol!("mpv_render_context_free", unsafe extern "C" fn(Handle)),
+            stream_add: symbol!(
+                "mpv_stream_cb_add_ro",
+                unsafe extern "C" fn(Handle, *const c_char, *mut c_void, StreamOpen) -> c_int
+            ),
         })
     }
 }
@@ -228,7 +310,13 @@ impl Drop for Engine {
     }
 }
 impl Engine {
-    fn new(paused: bool, volume: f64, decoder_threads: usize) -> Result<Self, String> {
+    /// `raw_pcm` configures the engine for the PCM that a tracker module is rendered to.
+    fn new(
+        paused: bool,
+        volume: f64,
+        decoder_threads: usize,
+        raw_pcm: bool,
+    ) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -239,7 +327,22 @@ impl Engine {
             handle,
             renderer: std::ptr::null_mut(),
         };
-        for (name, value) in [
+        let rate = tracker::SAMPLE_RATE.to_string();
+        let pcm: &[(&str, &str)] = if raw_pcm {
+            &[
+                ("demuxer", "rawaudio"),
+                ("demuxer-rawaudio-rate", &rate),
+                ("demuxer-rawaudio-channels", "stereo"),
+                ("demuxer-rawaudio-format", "floatle"),
+                // Little look-ahead, so muting a channel is heard promptly.
+                ("cache", "no"),
+                ("demuxer-readahead-secs", "0.1"),
+                ("stream-buffer-size", "8192"),
+            ]
+        } else {
+            &[]
+        };
+        let base = [
             ("config", "no"),
             ("terminal", "no"),
             ("vo", "libmpv"),
@@ -254,7 +357,8 @@ impl Engine {
             ("input-default-bindings", "no"),
             ("pause", if paused { "yes" } else { "no" }),
             ("volume", &volume.to_string()),
-        ] {
+        ];
+        for (name, value) in base.iter().chain(pcm).copied() {
             let (name, value) = (CString::new(name).unwrap(), CString::new(value).unwrap());
             let result = unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
             if result < 0 {
@@ -325,20 +429,69 @@ fn run(
     // file replacement races and prevents opening a FIFO disguised as a media file.
     let file = crate::fs::launch::open_regular_file(&path)
         .map_err(|e| format!("Cannot open media: {e}"))?;
-    let engine = Engine::new(!options.playing, options.volume, options.decoder_threads)?;
-    let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
-    engine.command(&[c"loadfile", &input])?;
     let mut status = Status::default();
+    // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
+    let mut module: Option<Arc<tracker::Stream>> = None;
+    // The header decides, as in the inspector: a camcorder `.mod` stays with libmpv.
+    if tracker::is_module_file(&path) {
+        match tracker::Stream::open(&file) {
+            Ok(stream) => module = Some(Arc::new(stream)),
+            // Without libopenmpt, or for a file it cannot read, mpv may still play it.
+            Err(_) => status.tracker_note = tracker::unavailable(),
+        }
+    }
+    let engine = Engine::new(
+        !options.playing,
+        options.volume,
+        options.decoder_threads,
+        module.is_some(),
+    )?;
+    if let Some(stream) = &module {
+        let added = unsafe {
+            (engine.api.stream_add)(
+                engine.handle,
+                c"cockpit-module".as_ptr(),
+                Arc::as_ptr(stream).cast_mut().cast(),
+                stream_open,
+            )
+        };
+        if added < 0 {
+            return Err("Could not connect the module player".into());
+        }
+        engine.command(&[c"loadfile", c"cockpit-module://song"])?;
+    } else {
+        let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
+        engine.command(&[c"loadfile", &input])?;
+    }
+    let mut follow = module
+        .as_ref()
+        .map(|stream| Follow::new(stream, !options.playing));
     let mut aspect = 16.0 / 9.0;
     let mut texture: Option<egui::TextureHandle> = None;
     while !stop.load(Ordering::Acquire) {
         for command in rx.try_iter() {
             match command {
                 Command::Pause(paused) => {
-                    engine.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])?
+                    engine.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])?;
+                    if let Some(follow) = &mut follow {
+                        // Keep the row that was showing until libmpv reports again.
+                        let seconds = follow.seconds(status.loaded && !status.eof);
+                        follow.heard(seconds);
+                        follow.paused = paused;
+                    }
+                }
+                Command::Mute(channel, muted) => {
+                    if let Some(stream) = &module {
+                        stream.set_muted(channel, muted);
+                        follow.iter_mut().for_each(|follow| follow.shown = None);
+                    }
                 }
                 Command::Seek(seconds) => {
-                    let seconds = CString::new(seconds.max(0.0).to_string()).unwrap();
+                    let seconds = seconds.max(0.0);
+                    if let Some(follow) = &mut follow {
+                        follow.heard(seconds);
+                    }
+                    let seconds = CString::new(seconds.to_string()).unwrap();
                     engine.command(&[c"seek", &seconds, c"absolute+exact"])?;
                 }
                 Command::Volume(volume) => {
@@ -374,7 +527,12 @@ fn run(
                         let value = unsafe { *p.data.cast::<f64>() };
                         if value.is_finite() {
                             match event.userdata {
-                                1 => status.position = value.max(0.0),
+                                1 => {
+                                    status.position = value.max(0.0);
+                                    if let Some(follow) = &mut follow {
+                                        follow.heard(status.position);
+                                    }
+                                }
                                 2 => status.duration = value.max(0.0),
                                 4 if value > 0.0 => aspect = value.clamp(0.1, 10.0),
                                 _ => {}
@@ -440,6 +598,12 @@ fn run(
             status.texture = texture.clone();
             changed = true;
         }
+        if let Some(follow) = &mut follow
+            && let Some(tracker) = follow.update(status.loaded && !status.eof)
+        {
+            status.tracker = Some(tracker);
+            changed = true;
+        }
         if changed {
             *output.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
             crate::ui::wake::request(ctx);
@@ -449,10 +613,81 @@ fn run(
     Ok(())
 }
 
+/// Keeps a tracker module's displayed position in step with what libmpv is playing.
+struct Follow {
+    stream: Arc<tracker::Stream>,
+    paused: bool,
+    /// Last position libmpv reported, and when.
+    position: f64,
+    reported: Instant,
+    /// Stream offset and time of the mark last published.
+    shown: Option<(u64, Instant)>,
+    row: Option<(usize, usize)>,
+}
+
+impl Follow {
+    fn new(stream: &Arc<tracker::Stream>, paused: bool) -> Self {
+        Self {
+            stream: stream.clone(),
+            paused,
+            position: 0.0,
+            reported: Instant::now(),
+            shown: None,
+            row: None,
+        }
+    }
+
+    fn heard(&mut self, position: f64) {
+        self.position = position;
+        self.reported = Instant::now();
+    }
+
+    /// The playback position now. libmpv reports it less often than rows change in a fast
+    /// song, so time since the last report is added while playing.
+    fn seconds(&self, running: bool) -> f64 {
+        if running && !self.paused {
+            self.position + self.reported.elapsed().as_secs_f64().min(0.25)
+        } else {
+            self.position
+        }
+    }
+
+    /// The status to publish, when the audible position moved on.
+    fn update(&mut self, running: bool) -> Option<TrackerStatus> {
+        let offset = (self.seconds(running) * tracker::BYTES_PER_SECOND as f64) as u64;
+        let mark = self.stream.at(offset)?;
+        let row = (mark.order, mark.row);
+        if let Some((shown, at)) = self.shown {
+            // Levels alone refresh at most about sixty times a second.
+            let fresh = at.elapsed() < Duration::from_millis(16);
+            if shown == mark.offset || (fresh && self.row == Some(row)) {
+                return None;
+            }
+        }
+        self.shown = Some((mark.offset, Instant::now()));
+        self.row = Some(row);
+        let info = self.stream.info().clone();
+        let at = |order: Option<usize>| {
+            let pattern = (*info.orders.get(order?)?)?;
+            self.stream.pattern(pattern)
+        };
+        Some(TrackerStatus {
+            patterns: [
+                at(mark.order.checked_sub(1)),
+                self.stream.pattern(mark.pattern),
+                at(mark.order.checked_add(1)),
+            ],
+            muted: self.stream.muted(),
+            can_mute: self.stream.can_mute(),
+            info,
+            mark,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     fn wait(player: &Player, condition: impl Fn(&Status) -> bool) -> Status {
         let start = Instant::now();
@@ -550,6 +785,48 @@ mod tests {
             fps >= minimum,
             "Preview frames fell below the requested rate"
         );
+    }
+    /// Plays a generated module through libmpv and libopenmpt with the volume at zero.
+    /// Needs both libraries and an audio device: cargo test real_module_player -- --ignored
+    #[test]
+    #[ignore]
+    fn real_module_player() {
+        let dir = std::env::temp_dir().join(format!("cockpit-module-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.mod");
+        std::fs::write(&path, tracker::test_module("player test", 4)).unwrap();
+        let player = Player::new(&egui::Context::default(), path, false, 0.0);
+        let loaded = wait(&player, |s| {
+            s.loaded && s.duration > 0.0 && s.tracker.is_some()
+        });
+        assert!((loaded.duration - 38.4).abs() < 0.3, "{}", loaded.duration);
+        let tracker = loaded.tracker.unwrap();
+        assert_eq!(tracker.info.title, "player test");
+        assert_eq!((tracker.mark.order, tracker.mark.row), (0, 0));
+        assert!(tracker.patterns[0].is_none() && tracker.patterns[1].is_some());
+        // Rows last 120 ms: the displayed row follows the playback clock.
+        player.pause(false);
+        let playing = wait(&player, |s| s.position > 1.0);
+        let mark = playing.tracker.unwrap().mark;
+        let expected = playing.position / 0.12;
+        assert!(
+            (mark.row as f64 - expected).abs() < 2.0,
+            "row {} at {:.2}s",
+            mark.row,
+            playing.position
+        );
+        // Seeking to the third position in the order list shows its pattern at row 0.
+        player.pause(true);
+        player.seek(tracker.info.order_seek(2).unwrap());
+        let sought = wait(&player, |s| {
+            s.tracker.as_ref().is_some_and(|t| t.mark.order == 2)
+        });
+        let mark = sought.tracker.unwrap().mark;
+        assert_eq!((mark.pattern, mark.row), (2, 0));
+        player.mute(0, true);
+        let muted = wait(&player, |s| s.tracker.as_ref().is_some_and(|t| t.muted[0]));
+        assert!(muted.tracker.unwrap().can_mute);
+        let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
     #[ignore]

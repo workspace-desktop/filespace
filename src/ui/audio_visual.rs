@@ -27,6 +27,15 @@ impl AudioView {
         }
     }
 }
+/// What the Inspector shows for a tracker module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModuleView {
+    #[default]
+    Pattern,
+    Samples,
+    /// The waveform or spectrogram chosen as [`AudioView`].
+    Audio,
+}
 const W: usize = 1200;
 const H: usize = 320;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;

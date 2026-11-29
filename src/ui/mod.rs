@@ -615,5 +615,6 @@ mod font_tests {
 }
 
 pub mod audio_visual;
+pub mod tracker_view;
 
 pub mod model_preview;

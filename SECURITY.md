@@ -28,5 +28,5 @@ Cockpit runs with the user's own permissions. Issues of particular interest:
 - **Launching**: opening files, `.desktop` entries, scripts and terminals in a way that
   runs something the user did not choose.
 
-Vulnerabilities in external tools themselves (bsdtar, 7z, ffmpeg, libmpv, thumbnailers)
+Vulnerabilities in external tools themselves (bsdtar, 7z, ffmpeg, libmpv, libopenmpt, thumbnailers)
 should go to those projects, but tell us if Cockpit invokes them unsafely.
