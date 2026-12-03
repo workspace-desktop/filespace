@@ -159,9 +159,51 @@ pub fn band_select(
 /// Whether `sources` may be dropped into folder `dest` (not onto itself, not into its own
 /// descendant, and not into the folder that already contains all of them).
 pub fn can_drop(sources: &[PathBuf], dest: &Path) -> bool {
-    !sources.is_empty()
+    !crate::fs::starred::is_virtual(dest)
+        && !sources.is_empty()
         && !sources.iter().any(|s| dest.starts_with(s))
         && !sources.iter().all(|s| s.parent() == Some(dest))
+}
+
+/// Resolve an internal drop consistently across tabs, views, breadcrumbs and the sidebar.
+pub(crate) fn internal_drop_action(
+    mut sources: Vec<PathBuf>,
+    dest_dir: PathBuf,
+    mods: &Modifiers,
+    cfg: &crate::config::Config,
+) -> Option<Action> {
+    if !can_drop(&sources, &dest_dir) {
+        return None;
+    }
+    if crate::fs::trash::is_trash_dir(&dest_dir) {
+        sources.retain(|p| !p.starts_with(&dest_dir));
+        let n = sources.len();
+        if n == 0 {
+            return None;
+        }
+        let trash = Action::TrashPaths(crate::fs::ops::SelectedSources::capture(sources));
+        return Some(if cfg.confirm_trash {
+            Action::Confirm {
+                title: "Move to Trash".into(),
+                message: format!(
+                    "Move {n} item{} to the trash?",
+                    if n == 1 { "" } else { "s" }
+                ),
+                then: Box::new(trash),
+            }
+        } else {
+            trash
+        });
+    }
+    sources.retain(|p| p.parent() != Some(&dest_dir));
+    Some(match DropOp::chosen(mods, cfg.drop_action) {
+        Some(op) => op.action(sources, dest_dir),
+        None => Action::AskDrop {
+            sources,
+            dest_dir,
+            offer: None,
+        },
+    })
 }
 
 /// Drop operation: Ctrl → copy, Ctrl+Shift or Alt → link, Shift → move, otherwise the
@@ -1268,6 +1310,27 @@ mod tests {
             .iter()
             .map(|s| p(s))
             .collect()
+    }
+
+    #[test]
+    fn internal_trash_drops_are_restorable_for_every_target() {
+        let cfg = crate::config::Config {
+            confirm_trash: true,
+            drop_action: DropChoice::Move,
+            ..Default::default()
+        };
+        let trash = dirs::data_dir().unwrap().join("Trash/files");
+        let sources = vec![PathBuf::from("/source"), trash.join("already-trashed")];
+        let Some(Action::Confirm { then, .. }) =
+            internal_drop_action(sources, trash, &Modifiers::ALT, &cfg)
+        else {
+            panic!("expected Trash confirmation");
+        };
+        assert!(matches!(*then, Action::TrashPaths(s) if s.paths() == [PathBuf::from("/source")]));
+        assert!(!can_drop(
+            &["/source".into()],
+            &crate::fs::starred::location()
+        ));
     }
 
     #[test]

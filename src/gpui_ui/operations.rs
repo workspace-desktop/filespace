@@ -41,14 +41,16 @@ impl Cockpit {
             return;
         }
         let m = window.modifiers();
-        let action = if m.alt || (m.control && m.shift) {
-            Action::Link { sources, dest_dir }
-        } else if m.shift {
-            Action::Move { sources, dest_dir }
-        } else {
-            Action::Copy { sources, dest_dir }
-        };
-        self.action(action, window, cx);
+        self.core.external_drop(
+            sources,
+            Some(dest_dir),
+            m.shift,
+            m.alt || (m.control && m.shift),
+            None,
+        );
+        self.tick(cx);
+        self.show_drop_prompt(window, cx);
+        cx.notify();
     }
     pub(super) fn drop_files(
         &mut self,
@@ -57,29 +59,62 @@ impl Cockpit {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !crate::ui::views::can_drop(&files.0, &dest) {
+        let m = window.modifiers();
+        let mods = egui::Modifiers {
+            alt: m.alt,
+            ctrl: m.control,
+            shift: m.shift,
+            ..Default::default()
+        };
+        if let Some(action) =
+            crate::ui::views::internal_drop_action(files.0.clone(), dest, &mods, &self.core.cfg)
+        {
+            self.action(action, window, cx);
+            self.show_drop_prompt(window, cx);
+        }
+    }
+
+    fn show_drop_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::ui::views::DropOp;
+        if self.drop_prompt_open {
             return;
         }
-        let m = window.modifiers();
-        let sources = files.0.clone();
-        let action = if m.alt || (m.control && m.shift) {
-            Action::Link {
-                sources,
-                dest_dir: dest,
-            }
-        } else if m.control {
-            Action::Copy {
-                sources,
-                dest_dir: dest,
-            }
-        } else {
-            Action::Move {
-                sources,
-                dest_dir: dest,
-            }
+        let Some((sources, dest)) = self.core.drop_menu_paths() else {
+            return;
         };
-        self.action(action, window, cx);
+        let mut detail = sources
+            .iter()
+            .take(12)
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>();
+        if sources.len() > detail.len() {
+            detail.push(format!("and {} more", sources.len() - detail.len()));
+        }
+        let answer = window.prompt(
+            PromptLevel::Info,
+            &format!("Drop into {}", dest.display()),
+            Some(&detail.join("\n")),
+            &["Cancel", "Copy Here", "Move Here", "Link Here"],
+            cx,
+        );
+        self.drop_prompt_open = true;
+        cx.spawn_in(window, async move |this, cx| {
+            let op = match answer.await {
+                Ok(1) => Some(DropOp::Copy),
+                Ok(2) => Some(DropOp::Move),
+                Ok(3) => Some(DropOp::Link),
+                _ => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.drop_prompt_open = false;
+                this.core.close_drop_menu(op);
+                this.show_drop_prompt(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
+
     pub(super) fn jobs(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut cards = div()
             .absolute()

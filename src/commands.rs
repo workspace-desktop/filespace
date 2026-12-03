@@ -217,8 +217,8 @@ pub enum Action {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
     },
-    TrashPaths(Vec<PathBuf>),
-    DeletePaths(Vec<PathBuf>),
+    TrashPaths(crate::fs::ops::SelectedSources),
+    DeletePaths(crate::fs::ops::SelectedSources),
     /// Commit an inline/batch rename: (old path, new file name).
     RenameMany(Vec<(PathBuf, String)>),
     CreateFolder {
@@ -239,6 +239,7 @@ pub enum Action {
         dest_dir: PathBuf,
     },
     ConvertMedia {
+        selected: crate::fs::ops::SelectedSources,
         jobs: Vec<crate::fs::media_edit::Job>,
         /// Set only when saving preferences from the Convert / Compress dialog.
         settings: Option<crate::ui::convert::Settings>,

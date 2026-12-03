@@ -501,13 +501,8 @@ impl Shared<'_> {
         dest_dir: std::path::PathBuf,
         mods: &egui::Modifiers,
     ) {
-        match views::DropOp::chosen(mods, self.cfg.drop_action) {
-            Some(op) => self.act(op.action(sources, dest_dir)),
-            None => self.act(Action::AskDrop {
-                sources,
-                dest_dir,
-                offer: None,
-            }),
+        if let Some(action) = views::internal_drop_action(sources, dest_dir, mods, self.cfg) {
+            self.act(action);
         }
     }
     /// Display text of the first key binding of a command ("" if unbound).

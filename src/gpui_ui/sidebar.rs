@@ -60,6 +60,11 @@ impl Cockpit {
                     .collect(),
             ),
         ] {
+            if heading == "RECENT"
+                && !(self.core.cfg.track_recents && self.core.cfg.show_recent_locations)
+            {
+                continue;
+            }
             side = side.child(
                 div()
                     .id(heading)
@@ -95,7 +100,7 @@ impl Cockpit {
             for (index, (label, path)) in items.into_iter().enumerate() {
                 let selected = self.core.ws.tab().location == path;
                 let hover = color(self.core.theme.hover);
-                let trash = label == "Trash";
+                let trash = crate::fs::trash::is_trash_dir(&path);
                 let drop_path = path.clone();
                 let menu_path = path.clone();
                 use egui_phosphor::regular as ph;
@@ -189,11 +194,7 @@ impl Cockpit {
                     }))
                     .on_drop(cx.listener(move |this, files: &FileDrag, w, cx| {
                         cx.stop_propagation();
-                        if trash {
-                            this.action(Action::TrashPaths(files.0.clone()), w, cx);
-                        } else {
-                            this.drop_files(files, drop_path.clone(), w, cx);
-                        }
+                        this.drop_files(files, drop_path.clone(), w, cx);
                     }));
                 if heading == "DRIVES" {
                     if let Some(mount) = self

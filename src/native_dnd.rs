@@ -16,6 +16,7 @@
 //! smithay-clipboard's device and are refused.
 
 use crate::ui::FileDrag;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
@@ -41,12 +42,14 @@ use wayland_client::{
 
 const URI_LIST: &str = "text/uri-list";
 /// Marks drags that Cockpit itself started; when one comes back over the window it turns
-/// into the internal drag again (folder, tab and sidebar targets, Move by default).
+/// into the internal drag again (folder, tab and sidebar targets).
 const OWN_MIME: &str = "application/x-cockpit-drag";
 const BTN_LEFT: u32 = 0x110;
 /// Outgoing data transfers running at once (see `wl_data_source::Event::Send`).
 static SENDS: AtomicUsize = AtomicUsize::new(0);
 const MAX_SENDS: usize = 8;
+/// Concurrent readers of incoming URI lists, each of which can buffer MAX_OFFER_BYTES.
+const MAX_READERS: usize = 4;
 /// Most files taken from one incoming drop.
 const MAX_DROP_PATHS: usize = 10_000;
 /// Upper bound for an incoming uri list; larger offers keep only their complete lines.
@@ -109,9 +112,14 @@ struct Inner {
     drops: Vec<NativeDrop>,
     next_drop: u64,
     /// Copy offers read but not finished yet: the user may still cancel the drop menu.
-    held_offers: Vec<(u64, WlDataOffer)>,
-    next_offer: u64,
+    held_offers: HashMap<DropOffer, WlDataOffer>,
     incoming: Vec<Incoming>,
+}
+
+impl Inner {
+    fn take_live_offer(&mut self, offer: DropOffer) -> Option<WlDataOffer> {
+        self.held_offers.remove(&offer).filter(Proxy::is_alive)
+    }
 }
 
 enum Incoming {
@@ -120,7 +128,7 @@ enum Incoming {
     Leave,
     /// Drop `id` released at (x, y); the app fixes its target now, before the list is read.
     DropBegin(f64, f64, u64),
-    Drop(f64, f64, NativeDrop),
+    Drop(NativeDrop),
     /// Our own drag entered (with its files, which may be gone from `Inner` by the time
     /// this is injected), left or was dropped onto the window.
     OwnEnter(f64, f64, Option<FileDrag>),
@@ -129,15 +137,21 @@ enum Incoming {
 }
 
 impl Shared {
+    fn reject_read(&self, id: u64, offer: &WlDataOffer, conn: &Connection, message: &'static str) {
+        offer.destroy();
+        let _ = conn.flush();
+        self.push(Incoming::Drop(NativeDrop {
+            id,
+            files: Err(message),
+        }));
+    }
+
     fn push(&self, e: Incoming) {
         if let Ok(mut i) = self.inner.lock() {
             match e {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
-                Incoming::Leave | Incoming::Drop(..) => i.hovering = false,
-                Incoming::DropBegin(x, y, id) => {
-                    i.hovering = false;
-                    i.drops_begun.push((id, x, y));
-                }
+                Incoming::Leave | Incoming::DropBegin(..) => i.hovering = false,
+                Incoming::Drop(_) => {}
                 Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
@@ -264,15 +278,20 @@ impl NativeDnd {
             .unwrap_or_default()
     }
 
-    /// Finish (`done`: an operation was started) or abandon a held copy offer. Finishing
-    /// tells the source the drop succeeded; abandoning shows it as cancelled.
-    pub fn settle_drop(&self, offer: DropOffer, done: bool) {
-        let held = self.shared.inner.lock().ok().and_then(|mut i| {
-            let at = i.held_offers.iter().position(|(id, _)| *id == offer.0)?;
-            Some(i.held_offers.remove(at).1)
-        });
+    /// Acknowledge a submitted drop or abandon a rejected one. The accepted URI list has
+    /// already been transferred, and finishing a negotiated Copy cannot remove source files.
+    pub fn settle_drop(&self, offer: DropOffer, submitted: bool) {
+        let held = self
+            .shared
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut i| i.take_live_offer(offer));
         if let Some(o) = held {
-            if done {
+            if submitted
+                && o.data::<OfferData>()
+                    .is_some_and(|d| d.action.load(Ordering::Acquire) == DndAction::Copy.bits())
+            {
                 o.finish();
             }
             o.destroy();
@@ -305,7 +324,7 @@ impl NativeDnd {
             source.offer(mime.into());
         }
         source.offer(OWN_MIME.into());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        source.set_actions(DndAction::Copy);
         // recorded before the drag starts: a compositor that cancels at once clears it again
         if let Ok(mut i) = self.shared.inner.lock() {
             i.release_pending = true;
@@ -348,12 +367,12 @@ impl NativeDnd {
             match e {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
-                Incoming::DropBegin(x, y, _) => {
+                Incoming::DropBegin(x, y, id) => {
+                    inner.drops_begun.push((id, x, y));
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)))
                 }
-                Incoming::Drop(x, y, drop) => {
-                    raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
-                    raw.hovered_files.clear();
+                Incoming::Drop(drop) => {
+                    // A late read must not move the pointer or end a newer drag.
                     // not egui's `dropped_files`: that would merge overlapping drops
                     inner.drops.push(drop);
                 }
@@ -393,17 +412,6 @@ impl Drop for NativeDnd {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.shared.closing.store(true, Ordering::Release);
-        // drops still waiting for the user end as cancelled
-        let held = self
-            .shared
-            .inner
-            .lock()
-            .map(|mut i| std::mem::take(&mut i.held_offers))
-            .unwrap_or_default();
-        for (_, o) in held {
-            o.destroy();
-        }
-        let _ = self.conn.flush();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -417,21 +425,36 @@ impl Drop for NativeDnd {
         for w in workers {
             let _ = w.join();
         }
+        // drops still waiting for the user end as cancelled
+        let held = self
+            .shared
+            .inner
+            .lock()
+            .map(|mut i| std::mem::take(&mut i.held_offers))
+            .unwrap_or_default();
+        for (_, o) in held {
+            o.destroy();
+        }
+        let _ = self.conn.flush();
     }
 }
 
-/// Files dropped from another app: `id` matches [`NativeDnd::take_drops_begun`], `moved`
-/// is the action the source negotiated, `offer` a held copy offer to settle.
+/// Result of reading the URI list for a release from [`NativeDnd::take_drops_begun`].
 #[derive(Debug)]
 pub struct NativeDrop {
     pub id: u64,
+    pub files: Result<DroppedFiles, &'static str>,
+}
+
+#[derive(Debug)]
+pub struct DroppedFiles {
     pub paths: Vec<PathBuf>,
     pub moved: bool,
     pub offer: Option<DropOffer>,
 }
 
 /// A dropped copy offer held open until the app decides (see [`NativeDnd::settle_drop`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DropOffer(u64);
 
 // ------------------------------------------------------------------------- outgoing data
@@ -519,7 +542,7 @@ fn write_pipe(fd: OwnedFd, data: &[u8]) {
         return;
     }
     let (mut rest, deadline) = (data, Instant::now() + Duration::from_secs(10));
-    while !rest.is_empty() {
+    while !rest.is_empty() && Instant::now() < deadline {
         match f.write(rest) {
             Ok(0) => break,
             Ok(n) => rest = &rest[n..],
@@ -545,6 +568,9 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
         Instant::now() + Duration::from_secs(10),
     );
     loop {
+        if closing.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return None;
+        }
         match r.read(&mut chunk) {
             Ok(0) => return Some(buf),
             Ok(n) => {
@@ -556,7 +582,7 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if closing.load(Ordering::Acquire) || !wait_fd(r, libc::POLLIN, deadline) {
+                if !wait_fd(r, libc::POLLIN, deadline) {
                     return None;
                 }
             }
@@ -675,8 +701,14 @@ fn run(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State, stop
         // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
         if n > 0 {
-            if guard.read().is_err() {
-                return;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return,
             }
         } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
         {
@@ -907,7 +939,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     };
                     if let Some(drag) = own_drag {
                         offer.accept(serial, Some(OWN_MIME.into()));
-                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                        offer.set_actions(DndAction::Copy, DndAction::Copy);
                         state.offer = Some((offer, true));
                         state.own = true;
                         state.shared.push(Incoming::OwnEnter(x, y, Some(drag)));
@@ -979,7 +1011,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                 state
                     .shared
                     .push(Incoming::DropBegin(state.pos.0, state.pos.1, id));
-                receive_drop(conn.clone(), offer, state.pos, id, state.shared.clone());
+                receive_drop(conn.clone(), offer, id, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
             _ => {}
@@ -989,72 +1021,71 @@ impl Dispatch<WlDataDevice, ()> for State {
     event_created_child!(State, WlDataDevice, [wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferData::default())]);
 }
 
-/// Read the uri list of a dropped offer on a helper thread, then finish it.
-fn receive_drop(
-    conn: Connection,
-    offer: WlDataOffer,
-    (x, y): (f64, f64),
-    id: u64,
-    shared: Arc<Shared>,
-) {
+/// Read a dropped URI list and hand its negotiated Copy offer to the app for settlement.
+fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Shared>) {
+    let mut workers = shared.workers.lock().unwrap();
+    workers.retain(|t| !t.is_finished());
+    if workers.len() >= MAX_READERS {
+        shared.reject_read(id, &offer, &conn, "Too many drops in progress");
+        return;
+    }
     let Ok((mut reader, writer)) = std::io::pipe() else {
-        offer.destroy();
+        shared.reject_read(id, &offer, &conn, "Could not read the dropped files");
         return;
     };
     offer.receive(URI_LIST.into(), writer.as_fd());
     let _ = conn.flush();
     drop(writer);
     let sh = shared.clone();
-    let worker = std::thread::spawn(move || {
-        let read = read_pipe(&mut reader, MAX_OFFER_BYTES, &shared.closing);
-        let ok = read.is_some();
-        let buf = read.unwrap_or_default();
-        let action = offer
-            .data::<OfferData>()
-            .map_or(0, |d| d.action.load(Ordering::Acquire));
-        let moved = action == DndAction::Move.bits();
-        // no negotiated action is a cancelled drop: nothing to copy
-        let paths = if action == 0 || !ok {
-            Vec::new()
-        } else {
-            parse_uri_list(&buf)
-        };
-        // A copy is finished only once the app starts an operation (the drop menu may still be
-        // cancelled), so it is held. Finishing is a protocol error without an action, and a
-        // finished move lets the source delete its data before Cockpit's own move has run:
-        // moves are never finished (the source sees a cancel and keeps its files).
-        let held = if !paths.is_empty()
-            && action == DndAction::Copy.bits()
-            && !shared.closing.load(Ordering::Acquire)
-        {
-            shared.inner.lock().ok().map(|mut i| {
-                i.next_offer += 1;
-                let id = i.next_offer;
-                i.held_offers.push((id, offer.clone()));
-                DropOffer(id)
-            })
-        } else {
-            None
-        };
-        if held.is_none() {
-            offer.destroy();
-            let _ = conn.flush();
-        }
-        // an empty drop still ends the hover state
-        shared.push(Incoming::Drop(
-            x,
-            y,
-            NativeDrop {
+    let worker_offer = offer.clone();
+    let worker_conn = conn.clone();
+    let worker = std::thread::Builder::new()
+        .name("cockpit-dnd-read".into())
+        .spawn(move || {
+            let offer = worker_offer;
+            let Some(buf) = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing) else {
+                sh.reject_read(id, &offer, &worker_conn, "Could not read the dropped files");
+                return;
+            };
+            let action = offer
+                .data::<OfferData>()
+                .map_or(0, |d| d.action.load(Ordering::Acquire));
+            let moved = action == DndAction::Move.bits();
+            // no negotiated action is a cancelled drop: nothing to copy
+            let paths = if action == 0 {
+                Vec::new()
+            } else {
+                parse_uri_list(&buf)
+            };
+            // Only a negotiated Copy can be acknowledged at submission. Finishing a Move
+            // would let the source delete its files while Cockpit still needs them.
+            let held = if !paths.is_empty()
+                && action == DndAction::Copy.bits()
+                && !sh.closing.load(Ordering::Acquire)
+            {
+                sh.inner.lock().ok().map(|mut i| {
+                    i.held_offers.insert(DropOffer(id), offer.clone());
+                    DropOffer(id)
+                })
+            } else {
+                None
+            };
+            if held.is_none() {
+                offer.destroy();
+                let _ = worker_conn.flush();
+            }
+            sh.push(Incoming::Drop(NativeDrop {
                 id,
-                paths,
-                moved,
-                offer: held,
-            },
-        ));
-    });
-    if let Ok(mut w) = sh.workers.lock() {
-        w.retain(|t| !t.is_finished());
-        w.push(worker);
+                files: Ok(DroppedFiles {
+                    paths,
+                    moved,
+                    offer: held,
+                }),
+            }));
+        });
+    match worker {
+        Ok(worker) => workers.push(worker),
+        Err(_) => shared.reject_read(id, &offer, &conn, "Could not read the dropped files"),
     }
 }
 
@@ -1093,35 +1124,19 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
         None if rest.starts_with('/') => rest,
         None => return None,
     };
-    let b = path.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        match (
-            b[i],
-            b.get(i + 1).copied().and_then(hex),
-            b.get(i + 2).copied().and_then(hex),
-        ) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (c, ..) => {
-                out.push(c);
-                i += 1;
-            }
-        }
+    let bytes = crate::fs::clipboard::percent_decode(path);
+    if bytes.contains(&0) {
+        return None;
     }
-    Some(PathBuf::from(OsString::from_vec(out)))
+    Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 /// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
 pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
     // a source could pack millions of tiny lines into the size limit: dedupe and cap
     let mut seen = std::collections::HashSet::new();
-    String::from_utf8_lossy(data)
-        .lines()
+    data.split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(uri_to_path)
@@ -1133,6 +1148,58 @@ pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_settlement_leaves_a_later_offer_alone() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let dead = WlDataOffer::inert(conn.backend().downgrade());
+        let mut inner = Inner::default();
+        inner.held_offers.insert(DropOffer(2), dead);
+
+        assert!(inner.take_live_offer(DropOffer(1)).is_none());
+        assert!(inner.held_offers.contains_key(&DropOffer(2)));
+        assert!(inner.take_live_offer(DropOffer(2)).is_none());
+        assert!(inner.held_offers.is_empty());
+    }
+
+    #[test]
+    fn reader_limit_reports_the_rejected_drop() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let conn = Connection::from_socket(socket).unwrap();
+        let offer = WlDataOffer::inert(conn.backend().downgrade());
+        // Hold the readers until receive_drop has checked the limit.
+        let (release, wait) = crossbeam_channel::bounded::<()>(0);
+        let workers = (0..MAX_READERS)
+            .map(|_| {
+                let wait = wait.clone();
+                std::thread::spawn(move || {
+                    let _ = wait.recv();
+                })
+            })
+            .collect();
+        let shared = Arc::new(Shared {
+            ctx: egui::Context::default(),
+            inner: Mutex::default(),
+            closing: AtomicBool::new(false),
+            workers: Mutex::new(workers),
+        });
+
+        receive_drop(conn, offer, 5, shared.clone());
+        drop(release);
+        for worker in shared.workers.lock().unwrap().drain(..) {
+            worker.join().unwrap();
+        }
+        let inner = shared.inner.lock().unwrap();
+        assert!(matches!(
+            inner.incoming.as_slice(),
+            [Incoming::Drop(NativeDrop {
+                id: 5,
+                files: Err("Too many drops in progress")
+            })]
+        ));
+        assert!(inner.held_offers.is_empty());
+    }
 
     #[test]
     fn uri_lists_are_deduplicated_and_capped() {
@@ -1208,6 +1275,8 @@ mod tests {
             vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]
         );
         assert!(parse_uri_list(b"").is_empty());
+        // Malformed input must not be rewritten into another local filename.
+        assert!(parse_uri_list(b"file:///bad\xffname\nfile:///bad%00name").is_empty());
     }
 
     #[test]

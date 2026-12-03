@@ -1057,6 +1057,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         (tab.location.clone(), None)
     };
     if crate::fs::starred::is_virtual(&path) {
+        state.playback.audio.cancel_unfinished();
         state.playback.switch_file(sh.cfg.inspector_keep_playing);
         state.rt.load = None;
         state.rt.alt_load = None;
@@ -1324,7 +1325,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         // pictures switched off: cancel running and queued renders (finished ones stay cached)
         state.playback.audio.prefetch(&[], &ctx);
         state.playback.detail.cancel();
-    } else if !audio_shown && state.pinned.is_none() {
+    } else if !audio_shown && state.pinned.is_some() {
+        state.playback.audio.cancel_unfinished();
+    } else if !audio_shown {
         let wanted = audio_prefetch(&ctx, tab, mode);
         state.playback.audio.prefetch(&wanted, &ctx);
     }

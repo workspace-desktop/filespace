@@ -348,7 +348,7 @@ fn tab_drop_target(
             && ui.input(|i| i.pointer.any_released())
         {
             egui::DragAndDrop::clear_payload(ui.ctx());
-            crate::ui::sidebar::drop_files_into(sh, d, &t.location, mods);
+            sh.drop_paths(d.paths.clone(), t.location.clone(), mods);
         }
     }
     true

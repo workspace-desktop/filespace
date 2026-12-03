@@ -412,7 +412,11 @@ fn handle_path_row(
         }
     }
     if let Some(drag) = r.dnd_release_payload::<FileDrag>().filter(|_| !offline) {
-        drop_files_into(sh, &drag, path, &ui.input(|i| i.modifiers));
+        sh.drop_paths(
+            drag.paths.clone(),
+            path.to_path_buf(),
+            &ui.input(|i| i.modifiers),
+        );
     }
     r.context_menu(|ui| {
         let nav = |sh: &mut Shared, dest| {
@@ -522,52 +526,6 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
         sh.act(Action::HidePlace(path.to_path_buf()));
         ui.close();
     }
-}
-
-/// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
-/// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
-/// (with .trashinfo, restorable) instead of moving into Trash/files.
-pub(crate) fn drop_files_into(
-    sh: &mut Shared,
-    drag: &FileDrag,
-    dest: &Path,
-    mods: &egui::Modifiers,
-) {
-    if dest == trash_dir() || crate::fs::trash::is_trash_dir(dest) {
-        let paths: Vec<PathBuf> = drag
-            .paths
-            .iter()
-            .filter(|p| !p.starts_with(dest))
-            .cloned()
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        if sh.cfg.confirm_trash {
-            let n = paths.len();
-            sh.act(Action::Confirm {
-                title: "Move to Trash".into(),
-                message: format!(
-                    "Move {n} item{} to the trash?",
-                    if n == 1 { "" } else { "s" }
-                ),
-                then: Box::new(Action::TrashPaths(paths)),
-            });
-        } else {
-            sh.act(Action::TrashPaths(paths));
-        }
-        return;
-    }
-    let sources: Vec<PathBuf> = drag
-        .paths
-        .iter()
-        .filter(|p| p.as_path() != dest && p.parent() != Some(dest))
-        .cloned()
-        .collect();
-    if sources.is_empty() {
-        return;
-    }
-    sh.drop_paths(sources, dest.to_path_buf(), mods);
 }
 
 /// Dropping folders on the Bookmarks section (but not on a row) bookmarks them.
@@ -764,7 +722,11 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         });
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
-        drop_files_into(sh, &drag, &m.mount_point, &ui.input(|i| i.modifiers));
+        sh.drop_paths(
+            drag.paths.clone(),
+            m.mount_point.clone(),
+            &ui.input(|i| i.modifiers),
+        );
     }
     let mp = m.mount_point.clone();
     let removable = m.removable;

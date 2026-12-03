@@ -233,6 +233,33 @@ enum Task {
 /// `None` = the item did not exist (or could not be examined) at that moment.
 type Selection = HashMap<PathBuf, Option<Ident>>;
 
+fn snapshot_sources<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Selection {
+    paths
+        .into_iter()
+        .map(|p| (p.clone(), Ident::lstat(p).ok()))
+        .collect()
+}
+
+/// Files offered for a later user decision, with their identities at the time of the offer.
+#[derive(Clone, Debug)]
+pub(crate) struct SelectedSources {
+    paths: Vec<PathBuf>,
+    identities: Selection,
+}
+
+impl SelectedSources {
+    pub(crate) fn capture(paths: Vec<PathBuf>) -> Self {
+        Self {
+            identities: snapshot_sources(&paths),
+            paths,
+        }
+    }
+
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+}
+
 fn capture_selection(task: &Task) -> Selection {
     let paths: Vec<&PathBuf> = match task {
         Task::Req(r) => match r {
@@ -257,10 +284,7 @@ fn capture_selection(task: &Task) -> Selection {
             .collect(),
         Task::RestoreExact(_) => Vec::new(),
     };
-    paths
-        .into_iter()
-        .map(|p| (p.clone(), Ident::lstat(p).ok()))
-        .collect()
+    snapshot_sources(paths)
 }
 
 struct Job {
@@ -339,23 +363,10 @@ impl OpService {
         }
     }
 
-    fn enqueue(
-        &mut self,
-        task: Task,
-        record_undo: bool,
-        title: String,
-        pinned: Vec<(PathBuf, Ident)>,
-    ) -> JobId {
+    fn enqueue(&mut self, task: Task, record_undo: bool, selected: Selection) -> JobId {
+        let title = title_for(&task, !record_undo);
         let id = self.next_id;
         self.next_id += 1;
-        // identities are captured now, while the user's view of the items is current
-        let mut selected = capture_selection(&task);
-        // Undo must use the identities recorded by the original operation.
-        selected.extend(
-            pinned
-                .into_iter()
-                .map(|(path, identity)| (path, Some(identity))),
-        );
         let cancel = Arc::new(AtomicBool::new(false));
         let (dtx, drx) = unbounded();
         let status = JobStatus {
@@ -395,8 +406,21 @@ impl OpService {
     /// every source is recorded now; items that change before the job reaches them are skipped.
     pub fn submit(&mut self, req: OpRequest) -> JobId {
         let task = Task::Req(req);
-        let title = title_for(&task, false);
-        self.enqueue(task, true, title, Vec::new())
+        let selected = capture_selection(&task);
+        self.enqueue(task, true, selected)
+    }
+
+    /// Keep the original selection across a menu or confirmation dialog.
+    pub(crate) fn submit_selected(
+        &mut self,
+        selected: SelectedSources,
+        request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
+    ) -> JobId {
+        self.enqueue(
+            Task::Req(request(selected.paths)),
+            true,
+            selected.identities,
+        )
     }
 
     /// Queue the reversal of a finished operation.
@@ -447,8 +471,14 @@ impl OpService {
                 }
             }
         };
-        let title = title_for(&task, true);
-        self.enqueue(task, false, title, pinned)
+        let mut selected = capture_selection(&task);
+        // Undo must use the identities recorded by the original operation.
+        selected.extend(
+            pinned
+                .into_iter()
+                .map(|(path, identity)| (path, Some(identity))),
+        );
+        self.enqueue(task, false, selected)
     }
 
     /// Snapshot of active and recently finished jobs (finished ones linger until dismissed;
@@ -3781,6 +3811,43 @@ mod tests {
     }
 
     // ----- 1. source identity ------------------------------------------------------------------
+
+    #[test]
+    fn move_from_drop_menu_skips_a_replaced_source() {
+        let t = TempDir::new("drop-menu");
+        let src = t.p("item");
+        write(&src, "dragged file");
+        let dest_dir = t.p("out");
+        fs::create_dir(&dest_dir).unwrap();
+        let sources = vec![src.clone()];
+        let selected = SelectedSources::capture(sources);
+        fs::rename(&src, t.p("original")).unwrap();
+        write(&src, "replacement");
+        let mut ops = OpService::new(egui::Context::default());
+        let job = ops.submit_selected(selected, |sources| OpRequest::Move { sources, dest_dir });
+        assert!(matches!(
+            wait_with(&mut ops, job, &[]).state,
+            JobState::Failed(_)
+        ));
+        assert_eq!(read(&src), "replacement");
+        assert!(!t.p("out/item").exists());
+    }
+
+    #[test]
+    fn permanent_delete_confirmation_skips_a_replaced_file() {
+        let t = TempDir::new("delete-confirmation");
+        let path = t.p("item");
+        write(&path, "selected");
+        let selected = SelectedSources::capture(vec![path.clone()]);
+        fs::rename(&path, t.p("original")).unwrap();
+        write(&path, "replacement");
+
+        let mut ops = svc();
+        let job = ops.submit_selected(selected, |paths| OpRequest::Delete { paths });
+        let result = wait_with(&mut ops, job, &[]);
+        assert!(matches!(result.state, JobState::Failed(msg) if msg.contains(CHANGED_MSG)));
+        assert_eq!(read(&path), "replacement");
+    }
 
     #[test]
     fn items_changed_after_selection_are_skipped() {

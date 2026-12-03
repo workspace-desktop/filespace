@@ -181,7 +181,7 @@ impl Settings {
 }
 
 pub struct Dialog {
-    paths: Vec<PathBuf>,
+    selected: crate::fs::ops::SelectedSources,
     settings: Settings,
     probes: Receiver<Result<Vec<MediaInfo>, String>>,
     result: Option<Result<Vec<MediaInfo>, String>>,
@@ -205,6 +205,7 @@ impl Dialog {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let sources = paths.clone();
+        let selected = crate::fs::ops::SelectedSources::capture(paths);
         std::thread::spawn(move || {
             let info = (|| {
                 if let Some(error) = &media::encoders().error {
@@ -234,7 +235,7 @@ impl Dialog {
             }
         });
         Self {
-            paths,
+            selected,
             settings,
             probes,
             result: None,
@@ -295,7 +296,7 @@ impl Dialog {
                             }
                         };
                         all_video = infos.iter().all(|i| i.video().is_some());
-                        header(ui, theme, &self.paths, infos);
+                        header(ui, theme, self.selected.paths(), infos);
                         controls(
                             ui,
                             theme,
@@ -309,23 +310,28 @@ impl Dialog {
                             .as_ref()
                             .is_none_or(|(settings, _)| *settings != self.settings)
                         {
-                            let error = self.paths.iter().zip(infos).find_map(|(path, info)| {
-                                let job = self.settings.job(path.clone(), all_video);
-                                media::arguments(
-                                    &job,
-                                    info,
-                                    media::encoders(),
-                                    Path::new("preview"),
-                                )
-                                .err()
-                                .map(|e| {
-                                    if infos.len() > 1 {
-                                        format!("{} · {e}", file_name(path))
-                                    } else {
-                                        e
-                                    }
-                                })
-                            });
+                            let error =
+                                self.selected
+                                    .paths()
+                                    .iter()
+                                    .zip(infos)
+                                    .find_map(|(path, info)| {
+                                        let job = self.settings.job(path.clone(), all_video);
+                                        media::arguments(
+                                            &job,
+                                            info,
+                                            media::encoders(),
+                                            Path::new("preview"),
+                                        )
+                                        .err()
+                                        .map(|e| {
+                                            if infos.len() > 1 {
+                                                format!("{} · {e}", file_name(path))
+                                            } else {
+                                                e
+                                            }
+                                        })
+                                    });
                             self.validation = Some((self.settings, error));
                         }
                         section(ui, theme, "Save as");
@@ -335,7 +341,9 @@ impl Dialog {
                             false,
                             "New copy next to the file",
                         );
-                        let first = self.settings.job(self.paths[0].clone(), all_video);
+                        let first = self
+                            .settings
+                            .job(self.selected.paths()[0].clone(), all_video);
                         if self.requested.as_ref() != Some(&first) {
                             self.requested = Some(first.clone());
                             self.name = None;
@@ -391,8 +399,10 @@ impl Dialog {
         }
         if valid && submit {
             sh.act(Action::ConvertMedia {
+                selected: self.selected.clone(),
                 jobs: self
-                    .paths
+                    .selected
+                    .paths()
                     .iter()
                     .map(|p| self.settings.job(p.clone(), all_video))
                     .collect(),
