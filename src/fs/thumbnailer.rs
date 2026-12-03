@@ -1022,6 +1022,45 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
     .as_ref()
 }
 
+/// Extract only an embedded cover when no desktop audio thumbnailer handles a song.
+pub fn cover_thumbnailer() -> Option<&'static Thumbnailer> {
+    static T: OnceLock<Option<Thumbnailer>> = OnceLock::new();
+    T.get_or_init(|| {
+        find_program("ffmpeg")?;
+        Some(Thumbnailer {
+            name: "cockpit-embedded-cover".into(),
+            try_exec: None,
+            exec: [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-nostdin",
+                "-y",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-threads",
+                "1",
+                "-i",
+                "%i",
+                "-map",
+                "0:disp:attached_pic",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "copy",
+                "-f",
+                "image2",
+                "%o",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            mime_types: Vec::new(),
+        })
+    })
+    .as_ref()
+}
+
 /// The system registry, loaded once (call early from a background thread to warm it).
 pub fn registry() -> &'static Registry {
     static R: OnceLock<Registry> = OnceLock::new();
