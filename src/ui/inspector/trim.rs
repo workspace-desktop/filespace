@@ -1001,6 +1001,9 @@ impl Trim {
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("trim-body")
+                .ui_stack_info(
+                    egui::UiStackInfo::default().with_tag(crate::ui::panel::TRIM_OPTIONS),
+                )
                 .max_rect(body_inner)
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
@@ -1392,7 +1395,7 @@ fn draw_zoom_cluster(
         edit.zoom.zoom_at(0.5, 0.5, min_len, anchor);
     }
     for r in [fit, zin, zout] {
-        if r.clicked() && r.contains_pointer() {
+        if r.clicked_by(egui::PointerButton::Primary) {
             r.surrender_focus();
         }
     }
@@ -2765,7 +2768,7 @@ pub(super) fn pause(player: &Player) {
 
 fn clicked(response: egui::Response) -> bool {
     if response.clicked() {
-        if response.contains_pointer() {
+        if response.clicked_by(egui::PointerButton::Primary) {
             response.surrender_focus();
         }
         true

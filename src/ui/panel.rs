@@ -1423,6 +1423,14 @@ fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
     ui.add_space(2.0);
 }
 
+pub(super) const TRIM_OPTIONS: &str = "trim-editor-options";
+
+pub(super) fn compact_media_controls(ui: &Ui) -> bool {
+    ui.stack()
+        .iter()
+        .any(|parent| parent.tags().contains(TRIM_OPTIONS))
+}
+
 /// Segmented control (libadwaita "linked" toggle group). Returns the clicked index.
 pub(crate) fn segmented(
     ui: &mut Ui,
@@ -1433,10 +1441,18 @@ pub(crate) fn segmented(
     tall: bool,
     disabled: &[Option<String>],
 ) -> Option<usize> {
-    let h = if tall { 56.0 } else { 30.0 };
+    let compact = compact_media_controls(ui);
+    let h = if tall {
+        56.
+    } else if compact {
+        30.
+    } else {
+        34.
+    };
+    let radius = if compact { 6. } else { 7. };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, 8.0, theme.text.gamma_multiply(0.07));
+    p.rect_filled(rect, radius + 2., theme.text.gamma_multiply(0.07));
     let n = items.len().max(1) as f32;
     let w = ((rect.width() - 6.0) / n).max(1.0);
     let font = body_font(ui);
@@ -1467,9 +1483,9 @@ pub(crate) fn segmented(
             resp
         };
         if sel && enabled {
-            p.rect_filled(r, 6.0, theme.accent);
+            p.rect_filled(r, radius, theme.accent);
         } else if enabled && resp.hovered() {
-            p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.08));
+            p.rect_filled(r, radius, theme.text.gamma_multiply(0.08));
         }
         if enabled && resp.has_focus() {
             p.rect_stroke(
@@ -1480,9 +1496,15 @@ pub(crate) fn segmented(
             );
         }
         let fg = if !enabled {
-            theme.text_dim.gamma_multiply(0.55)
+            theme
+                .text_dim
+                .gamma_multiply(if compact { 0.55 } else { 0.7 })
         } else if sel {
-            theme.selection_text
+            if compact {
+                theme.selection_text
+            } else {
+                Color32::WHITE
+            }
         } else {
             theme.text
         };
@@ -1510,13 +1532,13 @@ pub(crate) fn segmented(
             let g = p.layout_job(views::details::plain_job(
                 &text,
                 fg,
-                &FontId::proportional((font.size * 0.90).round()),
-                (r.width() - 6.0).max(1.0),
+                &FontId::proportional((font.size * if compact { 0.90 } else { 0.93 }).round()),
+                (r.width() - if compact { 6. } else { 8. }).max(1.0),
             ));
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
         if enabled && resp.clicked() {
-            if resp.contains_pointer() {
+            if resp.clicked_by(egui::PointerButton::Primary) {
                 resp.surrender_focus();
             }
             clicked = Some(i);

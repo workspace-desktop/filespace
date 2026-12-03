@@ -569,7 +569,11 @@ fn hint(ui: &mut Ui, t: &Theme, label: &str) {
     });
 }
 pub(super) fn section(ui: &mut Ui, t: &Theme, label: &str) {
-    ui.add_space(4.);
+    ui.add_space(if super::panel::compact_media_controls(ui) {
+        4.
+    } else {
+        6.
+    });
     ui.label(RichText::new(label).small().strong().color(t.text_dim));
 }
 
@@ -582,7 +586,13 @@ pub(super) fn segmented_row(
     disabled: &[Option<String>],
 ) -> Option<usize> {
     section(ui, t, label);
-    if ui.available_width() >= 200. {
+    if ui.available_width()
+        >= if super::panel::compact_media_controls(ui) {
+            200.
+        } else {
+            400.
+        }
+    {
         return super::panel::segmented(
             ui,
             t,
@@ -605,7 +615,7 @@ pub(super) fn segmented_row(
             if let Some(reason) = reason {
                 response.on_disabled_hover_text(reason);
             } else if response.clicked() {
-                if response.contains_pointer() {
+                if response.clicked_by(egui::PointerButton::Primary) {
                     response.surrender_focus();
                 }
                 clicked = Some(i);
