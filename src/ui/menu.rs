@@ -1,0 +1,289 @@
+//! Shared surfaces and command rows for egui menus.
+use super::{Shared, theme};
+use crate::commands::CommandId;
+use egui::containers::menu::{MenuState, SubMenu};
+use egui::{
+    Align2, Atom, AtomExt, Button, Color32, FontId, Frame, Id, Margin, Popup, Response, ScrollArea,
+    Stroke, Style, TextStyle, Ui, Widget, WidgetText, vec2,
+};
+use egui_phosphor::regular as ph;
+
+const MARGIN: i8 = 6;
+const PADDING: f32 = 10.0;
+const ROW_HEIGHT: f32 = 32.0;
+
+pub fn style(style: &mut Style) {
+    egui::containers::menu::menu_style(style);
+    style.spacing.menu_margin = Margin::same(MARGIN);
+    style.spacing.item_spacing.y = 1.0;
+    style.spacing.button_padding = vec2(PADDING, 3.0);
+    style.spacing.interact_size.y = ROW_HEIGHT;
+    let v = &mut style.visuals;
+    v.disabled_alpha = 1.0; // rows use the theme's muted foreground directly
+    v.window_stroke = Stroke::new(1.0, theme::mix(v.window_stroke.color, v.text_color(), 0.09));
+    v.widgets.noninteractive.bg_stroke = v.window_stroke;
+    v.popup_shadow.blur = 18;
+    v.popup_shadow.offset = [0, 5];
+}
+
+/// A popup can be wider than its trigger (especially a compact combo box).
+/// Measure the rows against the viewport before egui fixes the popup's position.
+fn measure_width<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if !ui.is_sizing_pass() {
+        return add(ui);
+    }
+    let frame = Frame::menu(ui.style());
+    let limit = (ui.ctx().content_rect().width() - frame.total_margin().sum().x).max(0.0);
+    ui.set_max_width(limit);
+    let result = add(ui);
+    // The area and its scroll viewport round to device pixels independently.
+    // Leave one pixel for that rounding so the widest label keeps its last glyph.
+    ui.set_min_width((ui.min_rect().width().ceil() + 1.0 / ui.pixels_per_point()).min(limit));
+    result
+}
+
+fn contents<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let frame = Frame::menu(ui.style());
+    let height = (ui.ctx().content_rect().height() - frame.total_margin().sum().y).max(0.0);
+    ui.set_max_height(height);
+    measure_width(ui, |ui| {
+        ScrollArea::vertical()
+            .max_height(height)
+            .show(ui, add)
+            .inner
+    })
+}
+
+pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
+    popup.style(style).show(|ui| contents(ui, add));
+}
+
+pub fn context(response: &Response, add: impl FnOnce(&mut Ui)) {
+    popup(Popup::context_menu(response), add);
+}
+
+pub fn separator(ui: &mut Ui) {
+    ui.add(egui::Separator::default().horizontal().spacing(9.0));
+}
+
+pub struct Row<'a> {
+    icon: &'a str,
+    label: WidgetText,
+    trailing: Option<WidgetText>,
+    icon_color: Option<Color32>,
+    danger: bool,
+    selected: Option<bool>,
+}
+
+impl<'a> Row<'a> {
+    pub fn new(icon: &'a str, label: impl Into<WidgetText>) -> Self {
+        Self {
+            icon,
+            label: label.into(),
+            trailing: None,
+            icon_color: None,
+            danger: false,
+            selected: None,
+        }
+    }
+
+    pub fn choice(checked: bool, label: impl Into<WidgetText>) -> Self {
+        Self::new(if checked { ph::CHECK } else { "" }, label).selected(checked)
+    }
+
+    pub fn trailing(mut self, text: impl Into<WidgetText>) -> Self {
+        let text = text.into();
+        self.trailing = (!text.text().is_empty()).then_some(text);
+        self
+    }
+
+    pub fn icon_color(mut self, color: Color32) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    pub fn destructive(mut self) -> Self {
+        self.danger = true;
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = Some(selected);
+        self
+    }
+
+    pub fn submenu(self, ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+        let id = SubMenu::id_from_widget_id(ui.next_auto_id());
+        let open = MenuState::from_ui(ui, |state, _| state.open_item == Some(id));
+        let response = self.trailing(ph::CARET_RIGHT).show(ui, open);
+        SubMenu::new().show(ui, &response, |ui| contents(ui, add));
+    }
+
+    fn show(self, ui: &mut Ui, open: bool) -> Response {
+        let v = ui.visuals();
+        let muted = v.weak_text_color();
+        let color = if !ui.is_enabled() {
+            muted
+        } else if self.danger {
+            v.error_fg_color
+        } else {
+            v.text_color()
+        };
+        let icon_color = if self.danger || !ui.is_enabled() {
+            color
+        } else {
+            self.icon_color.unwrap_or(muted)
+        };
+        let font = TextStyle::Button.resolve(ui.style());
+        let icon_size = font.size.max(16.0);
+        let slot = Id::new("menu-icon");
+        let icon = Atom::custom(slot, vec2(icon_size, icon_size));
+        let width = if ui.is_sizing_pass() {
+            0.0
+        } else {
+            ui.available_width()
+        };
+        let mut button = Button::new((icon, self.label.color(color).atom_shrink(true)))
+            .min_size(vec2(width, ROW_HEIGHT))
+            .gap(PADDING)
+            .corner_radius(v.menu_corner_radius - MARGIN as u8)
+            .truncate();
+        if let Some(text) = self.trailing {
+            // Reserve room for the label even if a history path or user shortcut is very long.
+            button = button.right_text(
+                text.color(muted)
+                    .atom_max_width(ui.available_width() * 0.45),
+            );
+        }
+        if let Some(selected) = self.selected {
+            button = button.selected(selected);
+        }
+        if self.danger
+            && ui.is_enabled()
+            && ui
+                .ctx()
+                .read_response(ui.next_auto_id())
+                .is_some_and(|r| r.hovered() || r.has_focus() || r.is_pointer_button_down_on())
+        {
+            button = button.fill(v.error_fg_color.gamma_multiply(0.16));
+        } else if open {
+            button = button.fill(v.widgets.open.weak_bg_fill);
+        }
+        let row = button.atom_ui(ui);
+        if !self.icon.is_empty()
+            && let Some(rect) = row.rect(slot)
+        {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                self.icon,
+                FontId::proportional(icon_size),
+                icon_color,
+            );
+        }
+        if row.gained_focus() {
+            row.scroll_to_me(None);
+        }
+        row.response
+    }
+}
+
+impl Widget for Row<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        self.show(ui, false)
+    }
+}
+
+pub fn command(ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId) {
+    let row = if let Some(on) = checked {
+        Row::choice(on, label).icon_color(sh.theme.accent)
+    } else {
+        Row::new("", label)
+    };
+    if ui.add(row.trailing(sh.shortcut(cmd))).clicked() {
+        sh.run(cmd);
+        ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Key, Layout, Pos2, RawInput, Rect, Shape};
+
+    #[test]
+    fn menu_measures_full_labels_and_keeps_keyboard_activation() {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(1.25);
+        ctx.enable_accesskit();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 200.0));
+        let id = Id::new("test menu");
+        let label = "Delete Permanently";
+        let mut clicked = false;
+        for frame in 0..5 {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                events: if frame == 4 {
+                    vec![Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let menu = Popup::new(id, ctx.clone(), screen.left_top(), ui.layer_id())
+                    .layout(Layout::top_down_justified(egui::Align::Min))
+                    .open(true);
+                popup(menu, |ui| {
+                    let row = ui.add(
+                        Row::new(ph::X_CIRCLE, label)
+                            .destructive()
+                            .trailing("Shift+Delete"),
+                    );
+                    if frame == 3 {
+                        row.request_focus();
+                    }
+                    clicked |= row.clicked();
+                    for i in 0..12 {
+                        ui.add(Row::new("", format!("Item {i}")));
+                    }
+                    if frame >= 2 {
+                        assert_eq!(row.rect.height(), ROW_HEIGHT);
+                        assert!(ui.min_rect().height() > screen.height());
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            if frame >= 2 {
+                let row_text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(text) if text.galley.text() == label => Some(text),
+                        _ => None,
+                    })
+                    .expect("visible row");
+                assert!(!row_text.galley.elided);
+                let tree = output.platform_output.accesskit_update.as_ref().unwrap();
+                assert!(
+                    tree.nodes
+                        .iter()
+                        .any(|(_, node)| node.label().is_some_and(|s| s.contains(label)))
+                );
+                let menu = ctx.read_response(id).unwrap();
+                assert!(
+                    screen.expand(1.0).contains_rect(menu.rect),
+                    "{:?}",
+                    menu.rect
+                );
+            }
+        }
+        assert!(clicked);
+    }
+}

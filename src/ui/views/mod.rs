@@ -897,7 +897,9 @@ pub fn item_interact(
 
     {
         let tab_ref: &Tab = tab;
-        resp.context_menu(|ui| crate::ui::context_menu::item_menu(ui, sh, tab_ref));
+        crate::ui::menu::context(resp, |ui| {
+            crate::ui::context_menu::item_menu(ui, sh, tab_ref)
+        });
     }
     out
 }
@@ -928,7 +930,9 @@ pub fn background_interact(
     }
     {
         let tab_ref: &Tab = tab;
-        resp.context_menu(|ui| crate::ui::context_menu::background_menu(ui, sh, tab_ref));
+        crate::ui::menu::context(&resp, |ui| {
+            crate::ui::context_menu::background_menu(ui, sh, tab_ref)
+        });
     }
     resp
 }

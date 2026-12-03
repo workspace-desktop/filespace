@@ -13,7 +13,7 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, menu};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
@@ -417,47 +417,30 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         sh.theme,
     );
     let b = b.on_hover_text("Main menu");
-    egui::Popup::menu(&b).show(|ui| {
+    menu::popup(egui::Popup::menu(&b), |ui| {
         ui.set_min_width(240.0);
-        let item =
-            |ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId| {
-                let mark = match checked {
-                    Some(true) => format!("{}  ", ph::CHECK),
-                    Some(false) => "\u{2003}  ".to_string(),
-                    None => String::new(),
-                };
-                let sc = sh.shortcut(cmd);
-                let mut btn = egui::Button::new(format!("{mark}{label}"));
-                if !sc.is_empty() {
-                    btn = btn.shortcut_text(egui::RichText::new(sc).weak());
-                }
-                if ui.add(btn).clicked() {
-                    sh.run(cmd);
-                    ui.close();
-                }
-            };
-        item(ui, sh, None, "New Window", CommandId::OpenInNewWindow);
-        item(ui, sh, None, "New Tab", CommandId::NewTab);
-        ui.separator();
-        item(ui, sh, None, "Split Right", CommandId::SplitRight);
-        item(ui, sh, None, "Split Bottom", CommandId::SplitBottom);
-        ui.separator();
+        menu::command(ui, sh, None, "New Window", CommandId::OpenInNewWindow);
+        menu::command(ui, sh, None, "New Tab", CommandId::NewTab);
+        menu::separator(ui);
+        menu::command(ui, sh, None, "Split Right", CommandId::SplitRight);
+        menu::command(ui, sh, None, "Split Bottom", CommandId::SplitBottom);
+        menu::separator(ui);
         let (side, insp) = (sh.cfg.show_sidebar, sh.cfg.show_inspector);
-        item(ui, sh, Some(side), "Sidebar", CommandId::ToggleSidebar);
-        item(ui, sh, Some(insp), "Inspector", CommandId::ToggleInspector);
-        ui.separator();
-        item(
+        menu::command(ui, sh, Some(side), "Sidebar", CommandId::ToggleSidebar);
+        menu::command(ui, sh, Some(insp), "Inspector", CommandId::ToggleInspector);
+        menu::separator(ui);
+        menu::command(
             ui,
             sh,
             Some(sh.cfg.show_diagnostics),
             "Performance overlay",
             CommandId::ToggleDiagnostics,
         );
-        item(ui, sh, None, "Command Palette", CommandId::CommandPalette);
-        item(ui, sh, None, "Preferences", CommandId::Options);
-        item(ui, sh, None, "About Cockpit", CommandId::About);
-        ui.separator();
-        item(ui, sh, None, "Quit", CommandId::Quit);
+        menu::command(ui, sh, None, "Command Palette", CommandId::CommandPalette);
+        menu::command(ui, sh, None, "Preferences", CommandId::Options);
+        menu::command(ui, sh, None, "About Cockpit", CommandId::About);
+        menu::separator(ui);
+        menu::command(ui, sh, None, "Quit", CommandId::Quit);
     });
 }
 

@@ -15,6 +15,7 @@ pub mod icons;
 pub mod inspector;
 pub mod jobs;
 pub mod media;
+pub mod menu;
 pub mod options;
 pub mod palette;
 pub mod panel;
