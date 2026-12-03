@@ -5,6 +5,7 @@ use crate::commands::{Action, Chord, CommandId};
 use crate::config::{self, Config, FolderRule, Session, UserData};
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::arrangements::{self, Arrangements};
+use crate::fs::canvas::Canvas;
 use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
 use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, SelectedSources, UndoRecord};
@@ -65,6 +66,7 @@ pub struct Toast {
 
 pub struct CockpitApp {
     arrangements: Arrangements,
+    arrangement_writer: arrangements::Writer,
     pub ws: Workspace,
     pub cfg: Config,
     pub user: UserData,
@@ -83,6 +85,7 @@ pub struct CockpitApp {
     queued_menus: std::collections::VecDeque<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
     pending_drops: Vec<PendingDrop>,
+    landing_jobs: std::collections::HashMap<JobId, DropPlacement>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -163,6 +166,7 @@ impl CockpitApp {
 
         let bg_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
+            arrangement_writer: Default::default(),
             arrangements: arrangements::path()
                 .map(|p| Arrangements::load(&p))
                 .unwrap_or_default(),
@@ -186,6 +190,7 @@ impl CockpitApp {
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
+            landing_jobs: Default::default(),
             actions: Vec::new(),
             toasts: Vec::new(),
             templates: Vec::new(),
@@ -506,10 +511,9 @@ impl CockpitApp {
         if crate::fs::recent::is_recent(path) {
             let mut prefs = self.cfg.default_view.clone();
             prefs.mode = ViewMode::Grid;
-            let manual = from
-                .and_then(|id| self.ws.all_tabs().find(|t| t.id == id))
-                .map_or(prefs.sort.key, |t| t.prefs.sort.key)
-                == SortKey::Manual;
+            let source = from.and_then(|id| self.ws.all_tabs().find(|t| t.id == id));
+            prefs.free_placement = source.map_or(prefs.free_placement, Tab::free_requested);
+            let manual = source.map_or(prefs.sort.key, |t| t.prefs.sort.key) == SortKey::Manual;
             prefs.sort = crate::model::SortSpec {
                 key: if manual {
                     SortKey::Manual
@@ -593,9 +597,10 @@ impl CockpitApp {
         &mut self,
         selected: SelectedSources,
         request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
-    ) {
+    ) -> JobId {
         let job = self.ops.submit_selected(selected, request);
         self.job_tabs.insert(job, (self.ws.tab().id, false));
+        job
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -612,11 +617,12 @@ impl CockpitApp {
         let before = t.prefs.mode;
         let group = t.prefs.group;
         f(&mut t.prefs);
-        if t.prefs.sort.key == SortKey::Manual
+        if (t.prefs.sort.key == SortKey::Manual || t.free_requested())
             && t.prefs.group != GroupBy::None
             && t.prefs.group != group
         {
             t.prefs.sort = Default::default();
+            t.prefs.free_placement = false;
         }
         t.prefs_dirty = true;
         t.visible_dirty = true;
@@ -632,7 +638,10 @@ impl CockpitApp {
         let Some(t) = self.ws.find_tab_mut(id) else {
             return;
         };
-        if t.prefs.sort.key != SortKey::Manual || arrangements::unavailable(t).is_some() {
+        if t.free_requested()
+            || t.prefs.sort.key != SortKey::Manual
+            || arrangements::unavailable(t).is_some()
+        {
             return;
         }
         if self
@@ -648,7 +657,7 @@ impl CockpitApp {
 
     fn move_selection(&mut self, earlier: bool) {
         let t = self.ws.tab();
-        if t.prefs.sort.key != SortKey::Manual {
+        if t.free_requested() || t.prefs.sort.key != SortKey::Manual {
             self.toast("Choose Manual order first.");
             return;
         }
@@ -688,8 +697,49 @@ impl CockpitApp {
         }
     }
 
+    fn clean_canvas(&mut self, cmd: CommandId) {
+        let t = self.ws.tab_mut();
+        if !t.free_active() {
+            self.toast("Choose Free placement in an unfiltered icon grid.");
+            return;
+        }
+        let Some(current) = t.canvas.as_ref() else {
+            return;
+        };
+        let mut canvas = (**current).clone();
+        match cmd {
+            CommandId::SnapIcons => {
+                canvas.snap = !canvas.snap;
+                if canvas.snap {
+                    canvas.clean();
+                }
+                // A preference change alone needn't materialize a new folder layout.
+                if self.arrangements.canvas(&t.location).is_none() {
+                    t.canvas = Some(Arc::new(canvas));
+                    t.visible_dirty = true;
+                    return;
+                }
+            }
+            CommandId::CleanIconsByName => {
+                canvas.points.clear();
+                if let Some(geometry) = &t.canvas_geometry {
+                    canvas.columns = geometry.columns;
+                }
+                canvas.reconcile(&t.listing.entries, self.cfg.show_hidden);
+            }
+            _ => canvas.clean(),
+        }
+        if *current.as_ref() != canvas {
+            self.arrangements.set_canvas(&t.location, canvas);
+            for t in self.ws.all_tabs_mut() {
+                t.visible_dirty = true;
+            }
+        }
+    }
+
     fn toggle_sort(&mut self, key: SortKey) {
         self.set_view(|p| {
+            p.free_placement = false;
             if p.sort.key == key {
                 p.sort.ascending = !p.sort.ascending;
             } else {
@@ -899,9 +949,16 @@ impl CockpitApp {
                 let z = self.cfg.default_view.zoom;
                 self.set_view(|p| p.zoom = z)
             }
+            FreePlacement => {
+                let t = self.ws.tab();
+                if t.prefs.mode != ViewMode::Grid { self.toast("Choose Icons to use free placement."); }
+                else if let Some(reason) = arrangements::unavailable(t) { self.toast(reason); }
+                else { self.set_view(|p| {p.free_placement = !p.free_placement; if p.free_placement {p.group = GroupBy::None} }); }
+            }
+            SnapIcons | CleanIcons | CleanIconsByName => self.clean_canvas(id),
             SortManual => {
                 if let Some(reason) = arrangements::unavailable(self.ws.tab()) { self.toast(reason); }
-                else { self.set_view(|p| { p.group = GroupBy::None; p.sort = crate::model::SortSpec { key: SortKey::Manual, ascending: true }; }); }
+                else { self.set_view(|p| { p.free_placement=false; p.group = GroupBy::None; p.sort = crate::model::SortSpec { key: SortKey::Manual, ascending: true }; }); }
             }
             MoveEarlier | MoveLater => self.move_selection(id == MoveEarlier),
             SortByName => self.toggle_sort(SortKey::Name),
@@ -979,7 +1036,11 @@ impl CockpitApp {
                 self.user_dirty = true;
                 let prefs = self.user.prefs_for(&loc, &self.cfg.default_view);
                 let t = self.ws.tab_mut();
-                t.prefs = prefs;
+                t.type_prefix = None;
+    t.canvas = None;
+    t.canvas_index = None;
+    t.canvas_geometry = None;
+    t.prefs = prefs;
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
@@ -1364,6 +1425,19 @@ impl CockpitApp {
             return;
         }
         match action {
+            Action::SetCanvas { tab, dir, canvas } => {
+                if self
+                    .ws
+                    .find_tab_mut(tab)
+                    .is_some_and(|t| t.location == dir && t.free_active())
+                {
+                    self.arrangements
+                        .set_canvas(&dir, Arc::unwrap_or_clone(canvas));
+                    for t in self.ws.all_tabs_mut() {
+                        t.visible_dirty = true;
+                    }
+                }
+            }
             Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::Navigate { tab, path, dest } => {
@@ -1581,6 +1655,7 @@ impl CockpitApp {
                 }
             }
             Action::AskDrop {
+                placement,
                 sources,
                 dest_dir,
                 offer,
@@ -1590,6 +1665,7 @@ impl CockpitApp {
                     .or_else(|| ctx.pointer_latest_pos())
                     .unwrap_or_else(|| ctx.content_rect().center());
                 let menu = DropMenu {
+                    placement,
                     sources: SelectedSources::capture(sources),
                     dest_dir,
                     pos,
@@ -1701,9 +1777,7 @@ impl CockpitApp {
                             .position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
                     });
                     t.listing = listing;
-                    if self.job_tabs.is_empty() && arrangements::unavailable(t).is_none() {
-                        self.arrangements.reconcile(&t.location, &t.listing.entries);
-                    }
+                    t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
                         continue;
@@ -1766,13 +1840,7 @@ impl CockpitApp {
                             && t.tree_expanded.contains(&dir)
                             && dir.starts_with(&t.location)
                         {
-                            if self.job_tabs.is_empty()
-                                && arrangements::unavailable(t).is_none()
-                                && listing.state == ScanState::Done
-                                && listing.error_count == 0
-                            {
-                                self.arrangements.reconcile(&dir, &listing.entries);
-                            }
+                            t.arrangement_scan = true;
                             t.tree_children.insert(dir, listing);
                             t.visible_dirty = true;
                         }
@@ -1822,6 +1890,17 @@ impl CockpitApp {
                 undo,
             } = ev;
             self.arrangements.remap(&remapped);
+            if let Some(p) = self.landing_jobs.remove(&id)
+                && created.iter().any(|o| o.parent() == Some(&p.dir))
+            {
+                let mut canvas = self
+                    .arrangements
+                    .canvas(&p.dir)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::unwrap_or_clone(p.seed));
+                canvas.land(&p.dir, &created, p.point);
+                self.arrangements.set_canvas(&p.dir, canvas);
+            }
             if let Some(u) = undo {
                 let moves = match &u {
                     UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
@@ -1859,7 +1938,9 @@ impl CockpitApp {
                 .filter(|t| {
                     crate::fs::starred::is_virtual(&t.location)
                         || touched_dirs.iter().any(|d| {
-                            *d == t.location || (t.query.flatten && d.starts_with(&t.location))
+                            *d == t.location
+                                || t.tree_expanded.contains(d)
+                                || (t.query.flatten && d.starts_with(&t.location))
                         })
                         || origin.is_some_and(|(o, _)| o == t.id && !t.pending_select.is_empty())
                 })
@@ -1990,8 +2071,29 @@ impl CockpitApp {
         let dirs = &self.dirs;
         let stats = |p: &Path| dirs.stats(p);
         for t in self.ws.all_tabs_mut() {
+            if t.arrangement_scan
+                && self.job_tabs.is_empty()
+                && arrangements::unavailable(t).is_none()
+            {
+                self.arrangements.reconcile(&t.location, &t.listing.entries);
+                for (dir, l) in &t.tree_children {
+                    if l.state == ScanState::Done && l.error_count == 0 {
+                        self.arrangements.reconcile(dir, &l.entries);
+                    }
+                }
+                t.arrangement_scan = false;
+                t.visible_dirty = true;
+            }
             let changed = t.visible_dirty;
             if t.visible_dirty {
+                if t.free_active() {
+                    if let Some(canvas) = self.arrangements.canvas(&t.location) {
+                        t.canvas = Some(Arc::new(canvas.clone()));
+                    }
+                    if let Some(canvas) = &mut t.canvas {
+                        Arc::make_mut(canvas).reconcile(&t.listing.entries, cfg.show_hidden);
+                    }
+                }
                 t.visible = crate::query::compute_visible(t, cfg, &stats, &self.arrangements);
                 t.visible_gen += 1;
                 t.tree_rows = if t.tree_active() {
@@ -2098,6 +2200,10 @@ impl CockpitApp {
         }
         if !typed.is_empty() {
             let t = self.ws.tab_mut();
+            if t.free_active() {
+                t.select_prefix(&typed, Instant::now());
+                return;
+            }
             t.query.text.push_str(&typed);
             t.focus_filter = true;
             t.visible_dirty = true;
@@ -2155,7 +2261,7 @@ impl CockpitApp {
 
     fn save_state(&mut self, force: bool) {
         if !force && self.last_save.elapsed() < Duration::from_secs(5) {
-            if self.arrangements.dirty {
+            if self.arrangements.dirty || self.arrangement_writer.busy() {
                 self.egui_ctx.request_repaint_after(
                     Duration::from_secs(5).saturating_sub(self.last_save.elapsed()),
                 );
@@ -2163,11 +2269,16 @@ impl CockpitApp {
             return;
         }
         self.last_save = Instant::now();
-        if self.arrangements.dirty
+        if (self.arrangements.dirty || self.arrangement_writer.busy())
             && let Some(path) = arrangements::path()
-            && let Err(e) = self.arrangements.save(&path)
+            && let Err(e) = self
+                .arrangement_writer
+                .flush(&mut self.arrangements, &path, force)
         {
             self.toast_err(format!("Could not save arrangements: {e}"));
+        }
+        if self.arrangement_writer.busy() {
+            self.egui_ctx.request_repaint_after(Duration::from_secs(5));
         }
         // dirty flags are only cleared after a successful write, so failures are retried
         if self.cfg_dirty {
@@ -2378,12 +2489,12 @@ impl CockpitApp {
         ctx: &egui::Context,
         chips: &[ui::DropTab],
         at: Option<egui::Pos2>,
-    ) -> Option<PathBuf> {
+    ) -> Option<ExternalTarget> {
         let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) else {
-            return Some(self.current_dir());
+            return Some(self.current_dir().into());
         };
         if let Some(chip) = chips.iter().find(|chip| chip.rect.contains(pos)) {
-            return chip.destination(&self.ws);
+            return chip.destination(&self.ws).map(Into::into);
         }
         self.ws
             .panels
@@ -2392,7 +2503,27 @@ impl CockpitApp {
                 ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id)))
                     .is_some_and(|rect| rect.contains(pos))
             })
-            .map(|p| p.tab().location.clone())
+            .map(|p| {
+                let t = p.tab();
+                if t.free_active()
+                    && let Some(canvas) = &t.canvas
+                    && let Some((point, folder)) =
+                        t.canvas_geometry.as_ref().and_then(|g| g.external(pos))
+                {
+                    if let Some(dir) = folder {
+                        return dir.into();
+                    }
+                    return ExternalTarget {
+                        dir: t.location.clone(),
+                        placement: Some(DropPlacement {
+                            dir: t.location.clone(),
+                            seed: canvas.clone(),
+                            point,
+                        }),
+                    };
+                }
+                t.location.clone().into()
+            })
     }
 
     fn settle_drop(&self, offer: Option<crate::native_dnd::DropOffer>, submitted: bool) {
@@ -2409,12 +2540,15 @@ impl CockpitApp {
     pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
-        target: Option<PathBuf>,
+        target: Option<ExternalTarget>,
         move_: bool,
         alt: bool,
         pos: Option<egui::Pos2>,
         offer: Option<crate::native_dnd::DropOffer>,
     ) {
+        let (target, placement) = target
+            .map(|t| (Some(t.dir), t.placement))
+            .unwrap_or_default();
         match target {
             None => {
                 self.settle_drop(offer, false);
@@ -2428,14 +2562,21 @@ impl CockpitApp {
                 self.toast("Drop files from other apps onto a regular folder");
             }
             Some(dest_dir) if alt => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                let job = self.submit(OpRequest::Link { sources, dest_dir });
+                if let Some(p) = placement {
+                    self.landing_jobs.insert(job, p);
+                }
                 self.settle_drop(offer, false);
             }
             Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                let job = self.submit(OpRequest::Copy { sources, dest_dir });
+                if let Some(p) = placement {
+                    self.landing_jobs.insert(job, p);
+                }
                 self.settle_drop(offer, true);
             }
             Some(dest_dir) => self.actions.push(Action::AskDrop {
+                placement,
                 sources,
                 dest_dir,
                 offer,
@@ -2565,11 +2706,14 @@ impl CockpitApp {
         self.drop_menu = self.queued_menus.pop_front();
         if let Some(op) = op {
             let dest_dir = m.dest_dir;
-            self.submit_selected(m.sources, |sources| match op {
+            let job = self.submit_selected(m.sources, |sources| match op {
                 DropOp::Copy => OpRequest::Copy { sources, dest_dir },
                 DropOp::Move => OpRequest::Move { sources, dest_dir },
                 DropOp::Link => OpRequest::Link { sources, dest_dir },
             });
+            if let Some(p) = m.placement {
+                self.landing_jobs.insert(job, p);
+            }
         }
         self.settle_drop(m.offer, op == Some(DropOp::Copy));
     }
@@ -2880,16 +3024,37 @@ fn tilde(path: &Path) -> String {
 }
 
 /// A drop from another app released but not read yet: its target and modifiers at release.
+#[derive(Clone, Debug)]
+pub(crate) struct DropPlacement {
+    dir: PathBuf,
+    seed: Arc<Canvas>,
+    point: crate::fs::canvas::Point,
+}
+
+pub(crate) struct ExternalTarget {
+    dir: PathBuf,
+    placement: Option<DropPlacement>,
+}
+impl From<PathBuf> for ExternalTarget {
+    fn from(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            placement: None,
+        }
+    }
+}
+
 struct PendingDrop {
     pos: egui::Pos2,
     id: u64,
-    target: Option<PathBuf>,
+    target: Option<ExternalTarget>,
     shift: bool,
     alt: bool,
 }
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
 struct DropMenu {
+    placement: Option<DropPlacement>,
     sources: SelectedSources,
     dest_dir: PathBuf,
     pos: egui::Pos2,
@@ -2914,6 +3079,9 @@ fn plural(n: usize) -> &'static str {
 }
 
 fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
+    t.canvas = None;
+    t.canvas_index = None;
+    t.canvas_geometry = None;
     t.prefs = prefs;
     t.prefs_dirty = false;
     t.query.text.clear();

@@ -2,6 +2,7 @@
 
 pub mod archive;
 pub mod arrangements;
+pub mod canvas;
 pub mod clipboard;
 pub mod dirload;
 pub mod launch;

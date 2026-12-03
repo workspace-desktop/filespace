@@ -2777,6 +2777,7 @@ mod tests {
         status: JobStatus,
         touched: Vec<PathBuf>,
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     }
 
@@ -2811,7 +2812,7 @@ mod tests {
                         touched_dirs,
                         created,
                         undo,
-                        ..
+                        remapped,
                     } = ev;
                     if eid == id {
                         return Done {
@@ -2819,6 +2820,7 @@ mod tests {
                             status,
                             touched: touched_dirs,
                             created,
+                            remapped,
                             undo,
                         };
                     }
@@ -3081,6 +3083,13 @@ mod tests {
         assert!(!t.p("a/one.txt").exists() && !t.p("a/dir").exists());
         assert_eq!(read(&t.p("b/dir/two.txt")), "2");
         assert_eq!(d.created, vec![t.p("b/one.txt"), t.p("b/dir")]);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("b/one.txt"), t.p("a/one.txt")),
+                (t.p("b/dir"), t.p("a/dir"))
+            ]
+        );
         let undo = d.undo.expect("undo");
         assert_eq!(
             undo,
@@ -3092,6 +3101,13 @@ mod tests {
         let id = s.undo(undo);
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.state, JobState::Completed);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("a/dir"), t.p("b/dir")),
+                (t.p("a/one.txt"), t.p("b/one.txt"))
+            ]
+        );
         assert!(d.undo.is_none());
         assert_eq!(read(&t.p("a/one.txt")), "1");
         assert_eq!(read(&t.p("a/dir/two.txt")), "2");

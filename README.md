@@ -42,6 +42,17 @@ a release requirement.
   Manual turns grouping off and ignores Folders first. Choosing a group restores Name sort.
   Filtered and virtual listings use name order. A folder starts in natural name order and
   gets a saved arrangement after its first reorder. New names appear at the end.
+  The view choice follows the existing new-folder preference and saved folder view rules.
+- **Free placement** in Icons → View & Sort keeps icons where you drop them. Drag a
+  selection together. The outlined tiles show the landing positions. Drop on a
+  folder’s icon or label to put files inside it. Snap to grid starts on and chooses
+  a nearby free cell. Turn it off for fractional positions and overlapping icons.
+  **Clean up** resolves overlaps around their current positions. **Clean up by name**
+  lays out fresh rows. Shift-click follows reading order, arrows move spatially, and
+  typing selects a name by prefix. Icon coordinates are stored in 1/256-cell units
+  using the initial tile proportions, so zoom scales the layout and resizing preserves it.
+  Newly arrived files take free cells after the existing rows. A drop from another app
+  onto the canvas uses the release position once the copy, move or link completes.
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
@@ -215,10 +226,10 @@ Configuration lives in `~/.config/cockpit/`:
 
 Saves are atomic, and a `.bak` copy of the previous version is kept.
 
-Manual arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
+Folder arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
 `~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with
 up to 20,000 items each. The oldest arrangements expire first under the overall budget
-of 200,000 names and 12 MiB of encoded names and folder paths.
+of 200,000 name records and 24 MiB of encoded names and folder paths.
 
 ## Safety
 

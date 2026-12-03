@@ -131,7 +131,10 @@ pub fn show(
         );
         cui.set_clip_rect(content.intersect(ui.clip_rect()));
         let env = ViewEnv::new(&cui, sh, tab, focused, pid);
-        if tab.columns_active() || !empty_state(&mut cui, tab, sh, &env, content) {
+        if tab.free_active()
+            || tab.columns_active()
+            || !empty_state(&mut cui, tab, sh, &env, content)
+        {
             if tab.query.flatten {
                 views::details::show_with(&mut cui, tab, sh, &env);
             } else {
@@ -1617,66 +1620,110 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         sh.run(modes[i].2);
     }
 
-    // ---- sort
-    section_label(ui, theme, "Sort by");
-    let sort = tab.prefs.sort;
-    let keys = [
-        (SortKey::Name, "Name"),
-        (SortKey::Modified, "Modified"),
-        (SortKey::Size, "Size"),
-        (SortKey::Created, "Created"),
-        (SortKey::Activity, "Recent activity"),
-        (SortKey::Type, "Type"),
-        (SortKey::Manual, "Manual"),
-    ];
-    let mut picked: Option<SortKey> = None;
-    ui.columns(2, |cols| {
-        for (i, (k, label)) in keys.iter().enumerate() {
-            let reason = (*k == SortKey::Manual)
-                .then(|| crate::fs::arrangements::unavailable(tab))
-                .flatten();
-            let response = cols[i % 2].add_enabled_ui(reason.is_none(), |ui| {
-                radio_row(
-                    ui,
-                    theme,
-                    Id::new(("vp_sort", tid, *k as u8)),
-                    sort.key == *k,
-                    label,
-                )
-            });
-            if let Some(reason) = reason {
-                response.response.on_disabled_hover_text(reason);
-            }
-            if response.inner && sort.key != *k {
-                picked = Some(*k);
-            }
-        }
-    });
-    if let Some(k) = picked {
-        tab.prefs.sort.key = k;
-        // sizes and dates are most useful largest/newest first
-        tab.prefs.sort.ascending = matches!(k, SortKey::Name | SortKey::Type | SortKey::Manual);
-        if k == SortKey::Manual {
-            tab.prefs.group = GroupBy::None;
-        }
-        view_changed(tab);
-    }
-    if tab.prefs.sort.key != SortKey::Manual {
-        let (asc_label, desc_label) = match tab.prefs.sort.key {
-            SortKey::Manual | SortKey::Name | SortKey::Type => ("A → Z", "Z → A"),
-            SortKey::Size => ("Smallest", "Largest"),
-            SortKey::Modified | SortKey::Created | SortKey::Activity => ("Oldest", "Newest"),
-        };
-        let dir = [
-            (ph::SORT_ASCENDING, asc_label),
-            (ph::SORT_DESCENDING, desc_label),
-        ];
-        let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
-        if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false)
-            && i != cur
+    if tab.prefs.mode == ViewMode::Grid {
+        section_label(ui, theme, "Icon layout");
+        let reason = crate::fs::arrangements::unavailable(tab);
+        let r = ui.add_enabled_ui(reason.is_none(), |ui| {
+            segmented(
+                ui,
+                theme,
+                Id::new(("icon_layout", tid)),
+                &[("", "Flowing"), ("", "Free placement")],
+                Some(usize::from(tab.prefs.free_placement)),
+                false,
+            )
+        });
+        if r.inner
+            .is_some_and(|i| (i == 1) != tab.prefs.free_placement)
         {
-            tab.prefs.sort.ascending = i == 0;
+            sh.run(CommandId::FreePlacement);
+        }
+        if let Some(msg) = reason {
+            r.response.on_disabled_hover_text(msg);
+        }
+        if tab.free_active() {
+            if switch_row(
+                ui,
+                theme,
+                Id::new(("icon_snap", tid)),
+                tab.canvas.as_ref().is_none_or(|c| c.snap),
+                "Snap to grid",
+            ) {
+                sh.run(CommandId::SnapIcons);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Clean up").clicked() {
+                    sh.run(CommandId::CleanIcons);
+                }
+                if ui.button("Clean up by name").clicked() {
+                    sh.run(CommandId::CleanIconsByName);
+                }
+            });
+        }
+    }
+    // ---- sort
+    if !tab.free_active() {
+        section_label(ui, theme, "Sort by");
+        let sort = tab.prefs.sort;
+        let keys = [
+            (SortKey::Name, "Name"),
+            (SortKey::Modified, "Modified"),
+            (SortKey::Size, "Size"),
+            (SortKey::Created, "Created"),
+            (SortKey::Activity, "Recent activity"),
+            (SortKey::Type, "Type"),
+            (SortKey::Manual, "Manual"),
+        ];
+        let mut picked: Option<SortKey> = None;
+        ui.columns(2, |cols| {
+            for (i, (k, label)) in keys.iter().enumerate() {
+                let reason = (*k == SortKey::Manual)
+                    .then(|| crate::fs::arrangements::unavailable(tab))
+                    .flatten();
+                let response = cols[i % 2].add_enabled_ui(reason.is_none(), |ui| {
+                    radio_row(
+                        ui,
+                        theme,
+                        Id::new(("vp_sort", tid, *k as u8)),
+                        sort.key == *k,
+                        label,
+                    )
+                });
+                if let Some(reason) = reason {
+                    response.response.on_disabled_hover_text(reason);
+                }
+                if response.inner && sort.key != *k {
+                    picked = Some(*k);
+                }
+            }
+        });
+        if let Some(k) = picked {
+            tab.prefs.free_placement = false;
+            tab.prefs.sort.key = k;
+            // sizes and dates are most useful largest/newest first
+            tab.prefs.sort.ascending = matches!(k, SortKey::Name | SortKey::Type | SortKey::Manual);
+            if k == SortKey::Manual {
+                tab.prefs.group = GroupBy::None;
+            }
             view_changed(tab);
+        }
+        if tab.prefs.sort.key != SortKey::Manual {
+            let (asc_label, desc_label) = match tab.prefs.sort.key {
+                SortKey::Manual | SortKey::Name | SortKey::Type => ("A → Z", "Z → A"),
+                SortKey::Size => ("Smallest", "Largest"),
+                SortKey::Modified | SortKey::Created | SortKey::Activity => ("Oldest", "Newest"),
+            };
+            let dir = [
+                (ph::SORT_ASCENDING, asc_label),
+                (ph::SORT_DESCENDING, desc_label),
+            ];
+            let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
+            if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false)
+                && i != cur
+            {
+                tab.prefs.sort.ascending = i == 0;
+                view_changed(tab);
+            }
         }
     }
     // ---- grouping

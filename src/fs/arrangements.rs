@@ -1,8 +1,9 @@
 //! Folder-local item order. The vector of folders runs from least to most recently used.
+use super::canvas::Canvas;
 use crate::model::{Entry, ScanState};
 use crate::workspace::Tab;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -10,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 const MAX_FOLDERS: usize = 2_000;
 pub const MAX_ITEMS: usize = 20_000;
-const MAX_BYTES: u64 = 96 << 20;
+const MAX_BYTES: u64 = 192 << 20;
 
 pub fn path() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("cockpit/arrangements.json"))
@@ -18,7 +19,7 @@ pub fn path() -> Option<PathBuf> {
 
 // Common UTF-8 paths stay human readable. Hex-escape the entire name if it
 // starts with our sentinel or contains bytes that JSON strings cannot represent.
-fn key(p: &OsStr) -> String {
+pub(super) fn key(p: &OsStr) -> String {
     if let Some(s) = p.to_str()
         && !s.starts_with('#')
     {
@@ -50,6 +51,10 @@ fn decode(s: &str) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_vec(bytes).into())
 }
 
+pub(super) fn valid_name(s: &str) -> bool {
+    decode(s).is_some_and(|p| p.file_name() == Some(p.as_os_str()))
+}
+
 pub fn unavailable(tab: &Tab) -> Option<&'static str> {
     if super::starred::is_virtual(&tab.location) || super::trash::is_trash_dir(&tab.location) {
         Some("Choose a regular folder to arrange items.")
@@ -73,6 +78,11 @@ pub fn unavailable(tab: &Tab) -> Option<&'static str> {
 struct Folder {
     path: String,
     order: Vec<String>,
+    /// Source slots carried into a folder before its first complete listing.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slots: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canvas: Option<Canvas>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -89,10 +99,90 @@ pub struct Arrangements {
     accessed: HashSet<String>,
 }
 
+/// Keep fsync, backup and cross-window locking off the rendering thread.
+#[derive(Default)]
+pub struct Writer {
+    pending: Option<PendingWrite>,
+}
+
+struct PendingWrite {
+    worker: std::thread::JoinHandle<io::Result<()>>,
+    edited: HashSet<String>,
+    accessed: HashSet<String>,
+}
+
+impl Writer {
+    pub fn flush(&mut self, store: &mut Arrangements, path: &Path, wait: bool) -> io::Result<()> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| wait || p.worker.is_finished())
+        {
+            let p = self.pending.take().unwrap();
+            let result = p
+                .worker
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("arrangement writer stopped")));
+            if let Err(e) = result {
+                store.edited.extend(p.edited);
+                store.accessed.extend(p.accessed);
+                store.dirty = true;
+                if !wait {
+                    return Err(e);
+                }
+            }
+        }
+        if !store.dirty || self.pending.is_some() {
+            return Ok(());
+        }
+        if wait {
+            return store.save(path);
+        }
+        let folders = store
+            .folders
+            .iter()
+            .filter_map(|f| {
+                if store.edited.contains(&f.path) {
+                    Some(f.clone())
+                } else if store.accessed.contains(&f.path) {
+                    Some(Folder {
+                        path: f.path.clone(),
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut batch = Arrangements {
+            folders,
+            edited: store.edited.clone(),
+            accessed: store.accessed.clone(),
+            newer: store.newer,
+            ..Default::default()
+        };
+        let path = path.to_owned();
+        let worker = std::thread::Builder::new()
+            .name("cockpit-arrangements".into())
+            .spawn(move || batch.save(&path))?;
+        self.pending = Some(PendingWrite {
+            worker,
+            edited: std::mem::take(&mut store.edited),
+            accessed: std::mem::take(&mut store.accessed),
+        });
+        store.dirty = false;
+        Ok(())
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 impl Default for Arrangements {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             folders: vec![],
             dirty: false,
             newer: false,
@@ -105,10 +195,11 @@ impl Default for Arrangements {
 impl Arrangements {
     pub fn load(path: &Path) -> Self {
         let read = || -> Option<Self> {
-            let f = std::fs::File::open(path).ok()?;
-            if f.metadata().ok()?.len() > MAX_BYTES {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_BYTES {
                 return None;
             }
+            let f = std::fs::File::open(path).ok()?;
             let mut s = Vec::new();
             f.take(MAX_BYTES + 1).read_to_end(&mut s).ok()?;
             if s.len() as u64 > MAX_BYTES {
@@ -118,21 +209,22 @@ impl Arrangements {
             struct Version {
                 version: u32,
             }
-            if serde_json::from_slice::<Version>(&s).ok()?.version != 1 {
+            if !matches!(serde_json::from_slice::<Version>(&s).ok()?.version, 1 | 2) {
                 return Some(Self {
                     newer: true,
                     ..Default::default()
                 });
             }
             let mut store: Self = serde_json::from_slice(&s).ok()?;
+            store.version = 2;
             let mut seen = HashSet::new();
             store.folders.retain(|f| {
-                f.order.len() <= MAX_ITEMS
+                f.order.len() + f.slots.len() <= MAX_ITEMS
+                    && f.slots.iter().all(|(n, i)| valid_name(n) && *i < MAX_ITEMS)
                     && decode(&f.path).is_some_and(|p| p.is_absolute())
                     && seen.insert(f.path.clone())
-                    && f.order
-                        .iter()
-                        .all(|n| decode(n).is_some_and(|p| p.file_name() == Some(p.as_os_str())))
+                    && f.order.iter().all(|n| valid_name(n))
+                    && f.canvas.as_ref().is_none_or(Canvas::valid)
             });
             store.trim();
             Some(store)
@@ -152,6 +244,11 @@ impl Arrangements {
             .write(true)
             .open(path.with_extension("lock"))?;
         lock.lock()?;
+        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file() || m.len() > MAX_BYTES) {
+            return Err(io::Error::other(
+                "existing arrangements file exceeds limits or is not a regular file",
+            ));
+        }
         let mut disk = Self::load(path);
         if self.newer || disk.newer {
             return Err(io::Error::other(
@@ -185,8 +282,13 @@ impl Arrangements {
             .take(MAX_FOLDERS)
             .take_while(|f| {
                 bytes += f.path.len() + f.order.iter().map(String::len).sum::<usize>();
-                count += f.order.len();
-                bytes <= 12 << 20 && count <= 200_000
+                count += f.order.len() + f.slots.len();
+                bytes += f.slots.keys().map(String::len).sum::<usize>();
+                if let Some(canvas) = &f.canvas {
+                    count += canvas.points.len();
+                    bytes += canvas.points.keys().map(String::len).sum::<usize>();
+                }
+                bytes <= 24 << 20 && count <= 200_000
             })
             .count();
         self.folders.drain(..self.folders.len() - keep);
@@ -211,7 +313,35 @@ impl Arrangements {
             return;
         }
         let mut f = self.folders.remove(i);
-        let next = reconcile(&f.order, entries);
+        let mut next = if f.order.is_empty() && f.slots.is_empty() {
+            vec![]
+        } else {
+            reconcile(&f.order, entries)
+        };
+        if !f.slots.is_empty() {
+            let mut placed = Vec::new();
+            next.retain(|n| {
+                if let Some(&slot) = f.slots.get(n) {
+                    placed.push((slot, n.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+            placed.sort_unstable();
+            for (slot, n) in placed {
+                next.insert(slot.min(next.len()), n);
+            }
+            f.slots.clear();
+            self.dirty = true;
+            self.edited.insert(f.path.clone());
+        }
+        if let Some(canvas) = &mut f.canvas
+            && canvas.reconcile(entries, true)
+        {
+            self.edited.insert(f.path.clone());
+            self.dirty = true;
+        }
         if next != f.order {
             self.edited.insert(f.path.clone());
             self.dirty = true;
@@ -254,17 +384,39 @@ impl Arrangements {
         if next == order {
             return false;
         }
-        if let Some(i) = idx {
-            self.folders.remove(i);
-        }
+        let canvas = idx.and_then(|i| self.folders.remove(i).canvas);
         self.edited.insert(key(dir.as_os_str()));
         self.folders.push(Folder {
             path: key(dir.as_os_str()),
             order: next,
+            slots: Default::default(),
+            canvas,
         });
         self.trim();
         self.dirty = true;
         true
+    }
+
+    pub fn canvas(&self, dir: &Path) -> Option<&Canvas> {
+        self.folders.get(self.index(dir)?)?.canvas.as_ref()
+    }
+
+    pub fn set_canvas(&mut self, dir: &Path, canvas: Canvas) {
+        if self.canvas(dir) == Some(&canvas) || !canvas.valid() {
+            return;
+        }
+        let mut f = self
+            .index(dir)
+            .map(|i| self.folders.remove(i))
+            .unwrap_or_else(|| Folder {
+                path: key(dir.as_os_str()),
+                ..Default::default()
+            });
+        f.canvas = Some(canvas);
+        self.edited.insert(f.path.clone());
+        self.folders.push(f);
+        self.trim();
+        self.dirty = true;
     }
 
     /// Apply a batch simultaneously, including swaps and arrangements in descendants.
@@ -299,6 +451,7 @@ impl Arrangements {
             !replaced
         });
         let mut incoming = Vec::new();
+        let mut incoming_points = BTreeMap::<PathBuf, (Canvas, Vec<_>)>::new();
         for f in &mut self.folders {
             let dir = decode(&f.path).unwrap();
             let dest = mapped(&dir).unwrap_or_else(|| dir.clone());
@@ -311,6 +464,52 @@ impl Arrangements {
             if !parents.contains(dir.as_path()) {
                 continue;
             }
+            if let Some(canvas) = &mut f.canvas {
+                let mut renamed = Vec::new();
+                canvas.points.retain(|n, point| {
+                    let from = dir.join(decode(n).unwrap());
+                    let Some(to) = map.get(from.as_path()) else {
+                        return true;
+                    };
+                    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+                        return true;
+                    };
+                    self.dirty = true;
+                    self.edited.insert(f.path.clone());
+                    if parent == dest {
+                        renamed.push((key(name), *point));
+                    } else {
+                        let (_, points) =
+                            incoming_points.entry(parent.to_owned()).or_insert_with(|| {
+                                let mut base = Canvas::empty(canvas.columns, canvas.stretch);
+                                base.snap = canvas.snap;
+                                (base, Vec::new())
+                            });
+                        points.push((key(name), *point));
+                    }
+                    false
+                });
+                canvas.points.extend(renamed);
+            }
+            let mut renamed = BTreeMap::new();
+            f.slots.retain(|n, slot| {
+                let from = dir.join(decode(n).unwrap());
+                let Some(to) = map.get(from.as_path()) else {
+                    return true;
+                };
+                let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
+                    return true;
+                };
+                if parent == dest {
+                    renamed.insert(key(name), *slot);
+                } else {
+                    incoming.push((parent.to_owned(), *slot, key(name)));
+                }
+                self.edited.insert(f.path.clone());
+                self.dirty = true;
+                false
+            });
+            f.slots.extend(renamed);
             let mut slot = 0;
             f.order.retain_mut(|n| {
                 let from = dir.join(decode(n).unwrap());
@@ -333,17 +532,36 @@ impl Arrangements {
                 }
             });
         }
+        for (dir, (base, points)) in incoming_points {
+            let f = self.folder_for_move(&dir);
+            f.canvas.get_or_insert(base).receive(points);
+        }
         incoming.sort_by_key(|(_, slot, _)| *slot);
         for (dir, slot, name) in incoming {
-            if let Some(i) = self.index(&dir) {
-                self.edited.insert(self.folders[i].path.clone());
-                let order = &mut self.folders[i].order;
-                order.retain(|n| n != &name);
-                if order.len() < MAX_ITEMS {
-                    order.insert(slot.min(order.len()), name);
+            let f = self.folder_for_move(&dir);
+            if f.order.is_empty() {
+                if f.slots.len() < MAX_ITEMS {
+                    f.slots.insert(name, slot);
                 }
+            } else if f.order.len() < MAX_ITEMS {
+                f.order.retain(|n| n != &name);
+                f.order.insert(slot.min(f.order.len()), name);
             }
         }
+        self.trim();
+    }
+
+    fn folder_for_move(&mut self, dir: &Path) -> &mut Folder {
+        let path = key(dir.as_os_str());
+        self.edited.insert(path.clone());
+        let i = self.index(dir).unwrap_or_else(|| {
+            self.folders.push(Folder {
+                path,
+                ..Default::default()
+            });
+            self.folders.len() - 1
+        });
+        &mut self.folders[i]
     }
 }
 
@@ -461,6 +679,8 @@ mod tests {
                 .map(|i| Folder {
                     path: format!("/{i}"),
                     order: vec![],
+                    slots: Default::default(),
+                    canvas: None,
                 })
                 .collect(),
             ..Default::default()
@@ -471,6 +691,89 @@ mod tests {
         store.folders[0].order = vec!["x".into(); MAX_ITEMS + 1];
         fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
         assert!(Arrangements::load(&path).index(Path::new("/1")).is_none());
+    }
+
+    #[test]
+    fn closing_flushes_changes_made_while_a_background_save_was_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("store.json");
+        let dir = Path::new("/album");
+        let mut s = Arrangements::default();
+        let mut writer = Writer::default();
+        let mut c = Canvas::empty(3, 1.);
+        c.points
+            .insert("a".into(), super::super::canvas::Point(0, 0));
+        s.set_canvas(dir, c.clone());
+        writer.flush(&mut s, &file, false).unwrap();
+        c.points
+            .insert("a".into(), super::super::canvas::Point(256, 0));
+        s.set_canvas(dir, c.clone());
+        writer.flush(&mut s, &file, true).unwrap();
+        assert_eq!(Arrangements::load(&file).canvas(dir), Some(&c));
+        assert!(!writer.busy());
+    }
+
+    #[test]
+    fn move_to_unvisited_folder_and_back_preserves_source_slot_and_coordinates() {
+        use super::super::canvas::Point;
+        let temp = tempfile::tempdir().unwrap();
+        let other = temp.path().join("elsewhere");
+        std::fs::create_dir(&other).unwrap();
+        let origin = temp.path().join("origin");
+        std::fs::create_dir(&origin).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(origin.join(n), "").unwrap();
+        }
+        let mut s = Arrangements::default();
+        s.reorder(
+            &origin,
+            &listing(&origin),
+            &[origin.join("c")],
+            Some(&origin.join("b")),
+        );
+        let mut canvas = Canvas::empty(4, 1.);
+        canvas.points.insert("c".into(), Point(512, 256));
+        s.set_canvas(&origin, canvas);
+        s.remap(&[(other.join("c"), origin.join("c"))]);
+        assert_eq!(s.canvas(&other).unwrap().points["c"], Point(512, 256));
+        s.remap(&[(origin.join("c"), other.join("c"))]);
+        assert_eq!(names(&s, &origin), ["a", "c", "b"]);
+        assert_eq!(s.canvas(&origin).unwrap().points["c"], Point(512, 256));
+        std::fs::rename(origin.join("c"), other.join("c")).unwrap();
+        s.remap(&[(other.join("c"), origin.join("c"))]);
+        for n in ["x", "z"] {
+            std::fs::write(other.join(n), "").unwrap();
+        }
+        s.reconcile(&other, &listing(&other));
+        assert_eq!(names(&s, &other), ["x", "c", "z"]);
+    }
+
+    #[test]
+    fn version_one_migrates_on_edit_and_folder_positions_follow_a_rename() {
+        use super::super::canvas::Point;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("arrangements.json");
+        std::fs::write(
+            &file,
+            br#"{"version":1,"folders":[{"path":"/r","order":["b","a"]}]}"#,
+        )
+        .unwrap();
+        let mut store = Arrangements::load(&file);
+        let mut c = Canvas::empty(4, 1.);
+        c.snap = false;
+        c.points.insert("a".into(), Point(100, 300));
+        store.set_canvas(Path::new("/r"), c);
+        store.remap(&[("/r/c".into(), "/r/a".into())]);
+        store.remap(&[("/moved".into(), "/r".into())]);
+        store.save(&file).unwrap();
+        let store = Arrangements::load(&file);
+        assert_eq!(store.version, 2);
+        assert_eq!(names(&store, Path::new("/moved")), ["b", "c"]);
+        assert_eq!(
+            store.canvas(Path::new("/moved")).unwrap().points["c"],
+            Point(100, 300)
+        );
+        assert!(store.canvas(Path::new("/r")).is_none());
     }
 
     #[test]
@@ -485,6 +788,8 @@ mod tests {
             s.folders.push(Folder {
                 path: p.into(),
                 order: names.into_iter().map(String::from).collect(),
+                slots: Default::default(),
+                canvas: None,
             });
         }
         s.remap(&[

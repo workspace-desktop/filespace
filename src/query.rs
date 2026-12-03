@@ -104,7 +104,7 @@ pub fn compute_visible(
     let n_files = matched.len() - n_dirs;
 
     // 4. group assignment
-    let manual = tab.prefs.sort.key == SortKey::Manual;
+    let manual = tab.prefs.sort.key == SortKey::Manual || tab.free_requested();
     let grouper = Grouper::new(if manual {
         GroupBy::None
     } else {
@@ -217,12 +217,37 @@ pub fn compute_visible(
 }
 
 fn manual_sort(items: &mut [Item], entries: &[Entry], dir: &Path, tab: &Tab, store: &Arrangements) {
-    let ranks =
-        if arrangements::unavailable(tab).is_none() && entries.len() <= arrangements::MAX_ITEMS {
-            store.ranks(dir)
-        } else {
-            HashMap::new()
-        };
+    if tab.free_requested()
+        && tab.free_active()
+        && let Some(canvas) = &tab.canvas
+    {
+        items.sort_by_cached_key(|i| {
+            let p = canvas.point(&entries[i.idx].path).unwrap_or_default();
+            (p.1, p.0)
+        });
+        // Stable reading order for overlapping icons, independent of read_dir order.
+        items
+            .chunk_by_mut(|a, b| {
+                canvas.point(&entries[a.idx].path) == canvas.point(&entries[b.idx].path)
+            })
+            .for_each(|group| {
+                if group.len() > 1 {
+                    group.sort_by(|a, b| {
+                        natural_cmp(&entries[a.idx].name, &entries[b.idx].name)
+                            .then_with(|| entries[a.idx].path.cmp(&entries[b.idx].path))
+                    });
+                }
+            });
+        return;
+    }
+    let ranks = if !tab.free_requested()
+        && arrangements::unavailable(tab).is_none()
+        && entries.len() <= arrangements::MAX_ITEMS
+    {
+        store.ranks(dir)
+    } else {
+        HashMap::new()
+    };
     for item in items.iter_mut() {
         item.score = entries[item.idx]
             .path
@@ -777,6 +802,35 @@ mod tests {
         tab.location = crate::fs::starred::location();
         assert!(arrangements::unavailable(&tab).is_some());
         assert_eq!(visible(&tab, &store), ["zebra", "zinc", "zoom"]);
+    }
+
+    #[test]
+    fn free_grid_ranges_and_type_selection_follow_reading_order_after_filtering() {
+        use crate::fs::canvas::{Canvas, Point};
+        let mut tab = tab_with(vec![file("alpha", 2), file("alpine", 3), dir("zulu")]);
+        tab.prefs.mode = ViewMode::Grid;
+        tab.prefs.sort.key = SortKey::Size;
+        tab.prefs.free_placement = true;
+        let mut canvas = Canvas::empty(5, 1.0);
+        canvas.points.extend([
+            ("zulu".into(), Point(0, 0)),
+            ("alpine".into(), Point(256, 0)),
+            ("alpha".into(), Point(0, 256)),
+        ]);
+        tab.canvas = Some(Arc::new(canvas));
+        let visible =
+            |t: &Tab| compute_visible(t, &Config::default(), &no_stats, &Arrangements::default());
+        tab.visible = visible(&tab);
+        assert_eq!(names(&tab, &tab.visible), ["zulu", "alpine", "alpha"]);
+        let t = std::time::Instant::now();
+        tab.select_prefix("a", t);
+        assert_eq!(tab.cursor, Some("/r/alpine".into()));
+        tab.select_prefix("a", t + Duration::from_millis(100));
+        assert_eq!(tab.cursor, Some("/r/alpha".into()));
+        tab.query.text = "al".into();
+        assert_eq!(names(&tab, &visible(&tab)), ["alpha", "alpine"]);
+        tab.query.text.clear();
+        assert_eq!(names(&tab, &visible(&tab)), ["zulu", "alpine", "alpha"]);
     }
 
     #[test]

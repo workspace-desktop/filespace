@@ -199,6 +199,7 @@ pub(crate) fn internal_drop_action(
     Some(match DropOp::chosen(mods, cfg.drop_action) {
         Some(op) => op.action(sources, dest_dir),
         None => Action::AskDrop {
+            placement: None,
             pos: None,
             sources,
             dest_dir,
@@ -360,7 +361,8 @@ impl ViewEnv {
         let small = FontId::proportional((font.size * 0.9).round());
         let pattern = tab.query.text.trim().to_string();
         let drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
-        let manual_drag = tab.prefs.sort.key == crate::model::SortKey::Manual
+        let manual_drag = !tab.free_requested()
+            && tab.prefs.sort.key == crate::model::SortKey::Manual
             && matches!(
                 tab.prefs.mode,
                 crate::model::ViewMode::Details
@@ -738,13 +740,23 @@ pub fn keyboard(
     focused: bool,
     step: &dyn Fn(usize, Nav) -> Option<usize>,
 ) {
+    keyboard_keys(ui, tab, items, focused, step);
+    update_neighbors(tab, items, step);
+}
+
+fn keyboard_keys(
+    ui: &Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    focused: bool,
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
     if keyboard_allowed(ui, tab, focused) {
         handle_escape(ui, tab);
         for (nav, m) in take_nav_keys(ui) {
             nav_to(tab, items, nav, m, step);
         }
     }
-    update_neighbors(tab, items, step);
 }
 
 /// Record the items that Up/Down/Left/Right would move the cursor to. The cursor is only
@@ -753,6 +765,20 @@ pub fn update_neighbors(
     tab: &mut Tab,
     items: &[&Entry],
     step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
+    update_neighbors_layout(
+        tab,
+        items,
+        step,
+        [Nav::Down, Nav::Right].map(|nav| step(0, nav)),
+    );
+}
+
+fn update_neighbors_layout(
+    tab: &mut Tab,
+    items: &[&Entry],
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+    layout: impl std::hash::Hash,
 ) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -763,8 +789,7 @@ pub fn update_neighbors(
         items.last().map(|e| *e as *const Entry as usize),
     )
         .hash(&mut h);
-    // layout signature: where the steps go from the first item
-    [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);
+    layout.hash(&mut h);
     let key = h.finish();
     if tab.nav_neighbors.key == key {
         return;
@@ -898,6 +923,11 @@ pub fn item_interact(
                     paths,
                     from_panel: env.panel,
                     from_tab: tab.id,
+                    anchor_path: e.path.clone(),
+                    grab_fraction: egui::vec2(
+                        (press.x - resp.rect.left()) / resp.rect.width(),
+                        (press.y - resp.rect.top()) / resp.rect.height(),
+                    ),
                 },
             );
         } else {
@@ -1442,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_drag_through_flowing_views_distinguishes_gap_from_folder() {
+    fn arrangement_drags_through_each_view_distinguish_placement_from_folder_drops() {
         use crate::config::{Config, UserData};
         use crate::model::{ScanState, SortKey, ViewMode};
         use egui::{Event, PointerButton, RawInput};
@@ -1463,9 +1493,15 @@ mod tests {
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
         let panel = PanelId(1);
-        for mode in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
+        for (mode, free) in [
+            (ViewMode::Details, false),
+            (ViewMode::List, false),
+            (ViewMode::Grid, false),
+            (ViewMode::Grid, true),
+        ] {
             let mut tab = Tab::new(dir.into(), Default::default());
             tab.prefs.mode = mode;
+            tab.prefs.free_placement = free;
             tab.prefs.sort.key = SortKey::Manual;
             tab.listing.entries = Arc::new(vec![
                 Entry::from_path(&folder).unwrap(),
@@ -1512,7 +1548,9 @@ mod tests {
             let source = row(&file);
             let start = egui::pos2(source.left() + 16., source.center().y);
             let rect = row(&folder);
-            let gap = if mode == ViewMode::Grid {
+            let gap = if free {
+                rect.center() + vec2(420., 220.)
+            } else if mode == ViewMode::Grid {
                 egui::pos2(rect.left() + 1., rect.center().y)
             } else {
                 egui::pos2(rect.left() + 16., rect.top() + 1.)
@@ -1535,7 +1573,9 @@ mod tests {
                 ] {
                     frame(events, &mut actions);
                 }
-                if reorder {
+                if reorder && free {
+                    assert!(actions.iter().any(|a| matches!(a,Action::SetCanvas {tab,canvas,..} if *tab == id && canvas.point(&file).unwrap().1 > 0 && canvas.valid())),"{actions:?}");
+                } else if reorder {
                     assert!(actions.iter().any(|a| matches!(a,Action::Reorder {tab,paths,before:Some(next)} if *tab == id && paths == std::slice::from_ref(&file) && next == &folder)),"{mode:?}: {actions:?}");
                 } else {
                     assert!(actions.iter().any(|a| matches!(a,Action::Move {sources,dest_dir} if sources == std::slice::from_ref(&file) && dest_dir == &folder)),"{mode:?}: {actions:?}");

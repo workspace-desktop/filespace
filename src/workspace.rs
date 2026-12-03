@@ -91,7 +91,14 @@ pub struct Tab {
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
     pub visible: VisibleItems,
+    /// Includes hidden names. Initialized from the viewport only for a new free layout.
+    pub canvas: Option<std::sync::Arc<crate::fs::canvas::Canvas>>,
+    pub type_prefix: Option<(String, std::time::Instant)>,
+    pub canvas_geometry: Option<crate::ui::views::grid::Geometry>,
+    pub canvas_index: Option<(u64, std::sync::Arc<crate::fs::canvas::SpatialIndex>)>,
     pub visible_dirty: bool,
+    /// A complete directory snapshot still needs to be reconciled after filters or file jobs.
+    pub arrangement_scan: bool,
     /// Bumped whenever `visible` is recomputed (sorting or grouping may reorder in place).
     pub visible_gen: u64,
     /// Group labels collapsed by the user.
@@ -161,7 +168,12 @@ impl Tab {
             listing: Listing::default(),
             generation: 0,
             visible: VisibleItems::default(),
+            canvas: None,
+            canvas_index: None,
+            canvas_geometry: None,
+            type_prefix: None,
             visible_dirty: true,
+            arrangement_scan: true,
             visible_gen: 0,
             collapsed_groups: HashSet::new(),
             cursor: None,
@@ -180,6 +192,42 @@ impl Tab {
             tree_rows: Default::default(),
             nav_neighbors: Default::default(),
         }
+    }
+
+    pub fn select_prefix(&mut self, typed: &str, now: std::time::Instant) {
+        let typed = typed.to_lowercase();
+        let prefix = self
+            .type_prefix
+            .take()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < std::time::Duration::from_secs(1))
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let extend = !prefix.is_empty() && prefix != typed;
+        let needle = if extend { prefix + &typed } else { typed };
+        let order = &self.visible.order;
+        let start = order
+            .iter()
+            .position(|&i| self.cursor.as_ref() == Some(&self.listing.entries[i].path))
+            .map_or(0, |p| p + usize::from(!extend));
+        for &idx in order.iter().cycle().skip(start).take(order.len()) {
+            let item = &self.listing.entries[idx];
+            if item.name.to_lowercase().starts_with(&needle) {
+                self.cursor = Some(item.path.clone());
+                self.anchor = self.cursor.clone();
+                self.selection = [item.path.clone()].into_iter().collect();
+                self.scroll_to_cursor = true;
+                break;
+            }
+        }
+        self.type_prefix = Some((needle, now));
+    }
+
+    pub fn free_requested(&self) -> bool {
+        self.prefs.mode == crate::model::ViewMode::Grid && self.prefs.free_placement
+    }
+
+    pub fn free_active(&self) -> bool {
+        self.free_requested() && crate::fs::arrangements::unavailable(self).is_none()
     }
 
     pub fn columns_active(&self) -> bool {
