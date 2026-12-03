@@ -1433,12 +1433,12 @@ pub(crate) fn segmented(
     tall: bool,
     disabled: &[Option<String>],
 ) -> Option<usize> {
-    let h = if tall { 56.0 } else { 34.0 };
+    let h = if tall { 56.0 } else { 30.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, 9.0, theme.text.gamma_multiply(0.07));
+    p.rect_filled(rect, 8.0, theme.text.gamma_multiply(0.07));
     let n = items.len().max(1) as f32;
-    let w = (rect.width() - 6.0) / n;
+    let w = ((rect.width() - 6.0) / n).max(1.0);
     let font = body_font(ui);
     let mut clicked = None;
     for (i, (icon, label)) in items.iter().enumerate() {
@@ -1447,30 +1447,42 @@ pub(crate) fn segmented(
             vec2(w, h - 6.0),
         );
         let reason = disabled.get(i).and_then(Option::as_ref);
+        let enabled = reason.is_none();
         let resp = ui.interact(
             r,
             id.with(i),
-            if reason.is_some() {
-                Sense::hover()
-            } else {
+            if enabled {
                 Sense::click()
+            } else {
+                Sense::hover()
             },
         );
+        let sel = selected == Some(i);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, sel, *label)
+        });
         let resp = if let Some(reason) = reason {
             resp.on_hover_text(reason)
         } else {
             resp
         };
-        let sel = selected == Some(i);
-        if sel && reason.is_none() {
-            p.rect_filled(r, 7.0, theme.accent);
-        } else if reason.is_none() && resp.hovered() {
-            p.rect_filled(r, 7.0, theme.text.gamma_multiply(0.08));
+        if sel && enabled {
+            p.rect_filled(r, 6.0, theme.accent);
+        } else if enabled && resp.hovered() {
+            p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.08));
         }
-        let fg = if reason.is_some() {
-            theme.text_dim.gamma_multiply(0.7)
+        if enabled && resp.has_focus() {
+            p.rect_stroke(
+                r,
+                6.0,
+                Stroke::new(1.5, theme.cursor),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let fg = if !enabled {
+            theme.text_dim.gamma_multiply(0.55)
         } else if sel {
-            Color32::WHITE
+            theme.selection_text
         } else {
             theme.text
         };
@@ -1498,13 +1510,15 @@ pub(crate) fn segmented(
             let g = p.layout_job(views::details::plain_job(
                 &text,
                 fg,
-                &FontId::proportional((font.size * 0.93).round()),
-                r.width() - 8.0,
+                &FontId::proportional((font.size * 0.90).round()),
+                (r.width() - 6.0).max(1.0),
             ));
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
-        if reason.is_none() && resp.clicked() {
-            resp.surrender_focus();
+        if enabled && resp.clicked() {
+            if resp.contains_pointer() {
+                resp.surrender_focus();
+            }
             clicked = Some(i);
         }
     }
