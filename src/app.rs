@@ -110,6 +110,8 @@ pub struct CockpitApp {
     last_layout: Option<crate::workspace::Layout>,
     /// Job -> (tab that requested it, start inline rename on the created item).
     job_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
+    /// A pinned Inspector follows its conversion even if the output extension changes.
+    pinned_conversions: std::collections::HashMap<JobId, (PathBuf, PathBuf)>,
     /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
     /// that clipboard content is cleared only if the move completes.
     cut_jobs: std::collections::HashMap<JobId, u64>,
@@ -205,6 +207,7 @@ impl CockpitApp {
             last_save: Instant::now(),
             last_layout: None,
             job_tabs: Default::default(),
+            pinned_conversions: Default::default(),
             cut_jobs: Default::default(),
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
@@ -578,9 +581,10 @@ impl CockpitApp {
         &mut self,
         selected: SelectedSources,
         request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
-    ) {
+    ) -> JobId {
         let job = self.ops.submit_selected(selected, request);
         self.job_tabs.insert(job, (self.ws.tab().id, false));
+        job
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -882,6 +886,7 @@ impl CockpitApp {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;
             }
+            ToggleInspectorTrim => { if self.cfg.show_inspector {self.inspector.toggle_trim(ctx);} }
             ToggleInspectorDock => {
                 self.cfg.inspector_dock = match self.cfg.inspector_dock {
                     config::InspectorDock::Right => config::InspectorDock::Bottom,
@@ -1460,7 +1465,17 @@ impl CockpitApp {
                     self.cfg.media_convert = settings;
                     self.cfg_dirty = true;
                 }
-                self.submit_selected(selected, |_| OpRequest::Convert { jobs });
+                let pinned = jobs
+                    .iter()
+                    .find(|job| {
+                        job.save == crate::fs::media_edit::Save::ReplaceOriginal
+                            && self.inspector.pinned.as_ref() == Some(&job.source)
+                    })
+                    .map(|job| (job.source.clone(), job.replace_path()));
+                let id = self.submit_selected(selected, |_| OpRequest::Convert { jobs });
+                if let Some(paths) = pinned {
+                    self.pinned_conversions.insert(id, paths);
+                }
             }
             Action::Compress {
                 sources,
@@ -1747,6 +1762,20 @@ impl CockpitApp {
                 created,
                 undo,
             } = ev;
+            if let Some((source, dest)) = self.pinned_conversions.remove(&id)
+                && self.inspector.pinned.as_ref() == Some(&source)
+                && created.contains(&dest)
+            {
+                self.inspector.pinned = Some(dest);
+            }
+            if self
+                .inspector
+                .pinned
+                .as_ref()
+                .is_some_and(|p| created.contains(p))
+            {
+                self.inspector.refresh_pin();
+            }
             if let Some(u) = undo {
                 let moves = match &u {
                     UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
@@ -1942,6 +1971,11 @@ impl CockpitApp {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if self.popup.is_some() || self.drop_menu.is_some() || egui::Popup::is_any_open(ctx) {
             return;
+        }
+        if self.inspector.trimming()
+            && ui::palette::take_chord(ctx, false, false, false, egui::Key::Escape)
+        {
+            self.inspector.cancel_trim();
         }
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
@@ -2578,6 +2612,9 @@ impl eframe::App for CockpitApp {
                             dest: Destination::CurrentTab,
                         })
                     }
+                    crate::automation::AutoAction::Trim(step) => {
+                        self.inspector.automation_trim(step)
+                    }
                     crate::automation::AutoAction::Play(playing) => {
                         self.inspector.automation_play(playing)
                     }
@@ -2585,7 +2622,7 @@ impl eframe::App for CockpitApp {
                         let report = serde_json::json!({"location": self.ws.tab().location,
                             "cursor": self.ws.tab().cursor, "filter": self.ws.tab().query.text, "visible": self.ws.tab().visible.order.len(),
                             "inspector": self.cfg.show_inspector,
-                            "preview": self.inspector.preview_kind(), "image_zoom": self.inspector.zoom, "image_fit": self.inspector.fit,
+                            "preview": self.inspector.preview_kind(), "playhead": self.inspector.playhead(), "trim": self.inspector.trimming(), "image_zoom": self.inspector.zoom, "image_fit": self.inspector.fit,
                             "image_dimensions": self.ws.tab().cursor.as_ref().and_then(|p| self.assets.image_dims(p)),
                             "location_edit": self.ws.tab().location_edit.as_ref().map(|(text, _)| text),
                             "goto_popup": matches!(self.popup, Some(Popup::GoTo(_))),

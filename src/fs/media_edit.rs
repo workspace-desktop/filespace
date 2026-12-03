@@ -239,13 +239,11 @@ pub enum Container {
     Mp4,
     Mov,
     Webm,
-    #[allow(dead_code)] // Stream-copy target for Inspector trims.
     Matroska,
     Mp3,
     Opus,
     Flac,
     Wav,
-    #[allow(dead_code)] // AAC audio-only remux target.
     M4a,
 }
 impl Container {
@@ -262,6 +260,64 @@ impl Container {
             Self::M4a => "m4a",
         }
     }
+    /// The demuxer identifies the family. For families with several muxers, the
+    /// suffix distinguishes MOV from MP4 and WebM from general Matroska.
+    pub fn for_fast_trim(path: &Path, info: &MediaInfo) -> Result<Self, String> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let formats: Vec<_> = info.format.split(',').collect();
+        let container = match ext.as_str() {
+            "mp4" | "m4v" if formats.contains(&"mov") => Self::Mp4,
+            "mov" if formats.contains(&"mov") => Self::Mov,
+            "m4a" | "m4b" if formats.contains(&"mov") => Self::M4a,
+            "mkv" | "mka" if formats.contains(&"matroska") => Self::Matroska,
+            "webm" if formats.contains(&"webm") => Self::Webm,
+            "opus" | "ogg" | "oga" if formats.contains(&"ogg") => Self::Opus,
+            "mp3" if formats.contains(&"mp3") => Self::Mp3,
+            "flac" if formats.contains(&"flac") => Self::Flac,
+            "wav" | "wave" if formats.contains(&"wav") => Self::Wav,
+            _ => {
+                return Err(format!(
+                    "Fast cut is unavailable for this container ({}).",
+                    info.format
+                ));
+            }
+        };
+        // The stream-copy planner maps a single movie and all audio tracks.
+        // Offer Fast only if those maps also retain every auxiliary stream.
+        if info
+            .streams
+            .iter()
+            .filter(|s| s.kind == Kind::Video)
+            .count()
+            > 1
+        {
+            return Err("Fast cut cannot retain multiple video streams.".into());
+        }
+        for stream in &info.streams {
+            let supported = match stream.kind {
+                Kind::Picture => {
+                    info.video().is_none()
+                        && (container.supports(Kind::Picture, &stream.codec)
+                            || container == Self::Opus
+                                && matches!(stream.codec.as_str(), "png" | "mjpeg"))
+                }
+                kind => container.supports(kind, &stream.codec),
+            };
+            if !supported {
+                return Err(format!(
+                    "Cannot stream-copy {} into {}.",
+                    stream.codec,
+                    container.ext()
+                ));
+            }
+        }
+        Ok(container)
+    }
+
     fn muxer(self) -> &'static str {
         match self {
             Self::Matroska => "matroska",
@@ -373,8 +429,9 @@ pub enum Audio {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Mode {
-    #[allow(dead_code)] // Reserved for the Inspector trimmer.
-    Copy { container: Container },
+    Copy {
+        container: Container,
+    },
     Encode {
         video: Option<Video>,
         audio: Audio,
@@ -400,6 +457,29 @@ impl Job {
             Mode::Copy { container } | Mode::Encode { container, .. } => container,
         }
     }
+    fn output_extension(&self) -> &std::ffi::OsStr {
+        let container = self.container();
+        if matches!(self.mode, Mode::Copy { .. })
+            && let Some(ext) = self.source.extension()
+            && (ext.eq_ignore_ascii_case(container.ext())
+                || matches!(
+                    (container, ext.to_ascii_lowercase().to_str()),
+                    (Container::Mp4, Some("m4v"))
+                        | (Container::M4a, Some("m4b"))
+                        | (Container::Opus, Some("ogg" | "oga"))
+                        | (Container::Matroska, Some("mka"))
+                        | (Container::Wav, Some("wave"))
+                ))
+        {
+            return ext;
+        }
+        container.ext().as_ref()
+    }
+
+    pub fn replace_path(&self) -> PathBuf {
+        self.source.with_extension(self.output_extension())
+    }
+
     fn label(&self) -> &str {
         if self.trim.is_some() {
             "trimmed"
@@ -424,13 +504,13 @@ impl Job {
             }
         }
     }
-    fn candidate(&self, n: u64) -> PathBuf {
+    pub(crate) fn candidate(&self, n: u64) -> PathBuf {
         let mut suffix = format!(" ({})", self.label());
         if n > 1 {
             suffix.push_str(&format!(" {n}"));
         }
         suffix.push('.');
-        suffix.push_str(self.container().ext());
+        suffix.push_str(&self.output_extension().to_string_lossy());
         let stem = self.source.file_stem().unwrap_or_default();
         let mut len = stem.len().min(255 - suffix.len());
         if let Some(text) = stem.to_str() {

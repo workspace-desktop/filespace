@@ -219,3 +219,21 @@ fn suffixes_fit_a_full_length_unicode_filename() {
     assert!(candidate.as_os_str().len() <= 255);
     assert!(candidate.to_str().unwrap().ends_with(" (converted) 12.mp4"));
 }
+
+#[test]
+fn fast_trim_requires_a_matching_container_and_retains_all_streams() {
+    let (mut info, _, mut job) = fixture();
+    job.source = "clip.M4V".into();
+    let container = Container::for_fast_trim(&job.source, &info).unwrap();
+    assert_eq!(container, Container::Mp4);
+    job.mode = Mode::Copy { container };
+    job.trim = Some((1., 2.));
+    assert_eq!(job.replace_path(), job.source);
+    assert_eq!(job.candidate(1), Path::new("clip (trimmed).M4V"));
+    assert!(Container::for_fast_trim(Path::new("clip.webm"), &info).is_err());
+    info.streams.push(info.streams[0].clone());
+    assert!(Container::for_fast_trim(&job.source, &info).is_err());
+    info.streams.pop();
+    info.streams[1].codec = "unsupported".into();
+    assert!(Container::for_fast_trim(&job.source, &info).is_err());
+}

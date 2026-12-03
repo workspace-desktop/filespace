@@ -90,6 +90,7 @@ commands! {
     ToggleModuleCompact => ("View", "Module: Compact pattern columns", "Show only notes and instruments, to fit more channels", []),
     ToggleModuleFit => ("View", "Module: Fit all channels", "Squeeze every channel of a tracker pattern into the Inspector, dropping detail when they do not fit", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
+    ToggleInspectorTrim => ("View", "Inspector: Trim or convert", "Edit the previewed audio or video file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),
     SaveFolderView => ("View", "Save View For Folder", "Remember the current view settings for this folder", []),

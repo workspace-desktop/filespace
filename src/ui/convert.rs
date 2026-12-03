@@ -1,6 +1,6 @@
 //! Convert / Compress dialog. The probe worker also resolves name collisions for the
 //! live preview, so even a slow source directory never stalls dialog rendering.
-use super::{Shared, Theme, dialogs, palette, panel};
+use super::{Shared, Theme, dialogs, palette};
 use crate::commands::Action;
 use crate::fs::media_edit::{
     self as media, Audio, AudioCodec, Container, Encoders, Job, MediaInfo, Mode, Save, Video,
@@ -134,7 +134,7 @@ impl Settings {
             AudioCodec::Aac
         }
     }
-    fn job(self, source: PathBuf, all_video: bool) -> Job {
+    pub(super) fn job(self, source: PathBuf, all_video: bool) -> Job {
         let video = self.video(all_video);
         let (container, audio) = if video.is_some() {
             let codec = self.soundtrack_codec();
@@ -180,25 +180,51 @@ impl Settings {
     }
 }
 
-pub struct Dialog {
-    selected: crate::fs::ops::SelectedSources,
-    settings: Settings,
+pub(super) struct MediaInputs {
+    pub selected: crate::fs::ops::SelectedSources,
     probes: Receiver<Result<Vec<MediaInfo>, String>>,
-    result: Option<Result<Vec<MediaInfo>, String>>,
-    names: Sender<Job>,
-    preview: Receiver<(Job, PathBuf)>,
-    requested: Option<Job>,
-    validation: Option<(Settings, Option<String>)>,
-    name: Option<PathBuf>,
+    pub names: OutputName,
     cancel: Arc<AtomicBool>,
 }
-impl Drop for Dialog {
+
+pub(super) struct OutputName {
+    requests: Sender<Job>,
+    replies: Receiver<(PathBuf, PathBuf)>,
+    requested: Option<PathBuf>,
+    name: Option<PathBuf>,
+}
+
+impl OutputName {
+    pub fn preview(&mut self, job: &Job) -> String {
+        let candidate = job.candidate(1);
+        if self.requested.as_ref() != Some(&candidate) {
+            self.requested = Some(candidate.clone());
+            self.name = None;
+            let _ = self.requests.send(job.clone());
+        }
+        for (request, path) in self.replies.try_iter() {
+            if request == candidate {
+                self.name = Some(path);
+            }
+        }
+        self.name
+            .as_deref()
+            .map(file_name)
+            .unwrap_or_else(|| "Checking name…".into())
+    }
+}
+
+impl Drop for MediaInputs {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
-impl Dialog {
-    pub fn new(paths: Vec<PathBuf>, settings: Settings, ctx: egui::Context) -> Self {
+impl MediaInputs {
+    pub fn poll(&self) -> Option<Result<Vec<MediaInfo>, String>> {
+        self.probes.try_recv().ok()
+    }
+
+    pub fn new(paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
         let (tx, probes) = unbounded();
         let (names, requests) = unbounded::<Job>();
         let (reply, preview) = unbounded();
@@ -228,7 +254,7 @@ impl Dialog {
             while let Ok(job) = requests.recv() {
                 let job = requests.try_iter().last().unwrap_or(job);
                 let name = job.preview_name();
-                if reply.send((job, name)).is_err() {
+                if reply.send((job.candidate(1), name)).is_err() {
                     break;
                 }
                 super::wake::request(&ctx);
@@ -236,15 +262,32 @@ impl Dialog {
         });
         Self {
             selected,
-            settings,
             probes,
-            result: None,
-            names,
-            preview,
-            requested: None,
-            validation: None,
-            name: None,
+            names: OutputName {
+                requests: names,
+                replies: preview,
+                requested: None,
+                name: None,
+            },
             cancel,
+        }
+    }
+}
+
+pub struct Dialog {
+    inputs: MediaInputs,
+    settings: Settings,
+    result: Option<Result<Vec<MediaInfo>, String>>,
+    validation: Option<(Settings, Option<String>)>,
+}
+
+impl Dialog {
+    pub fn new(paths: Vec<PathBuf>, settings: Settings, ctx: egui::Context) -> Self {
+        Self {
+            inputs: MediaInputs::new(paths, ctx),
+            settings,
+            result: None,
+            validation: None,
         }
     }
 
@@ -254,7 +297,7 @@ impl Dialog {
         }
         let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
         let mut cancel = false;
-        if let Ok(result) = self.probes.try_recv() {
+        if let Some(result) = self.inputs.poll() {
             if let Ok(infos) = &result {
                 self.settings.quality = self.settings.quality.min(100);
                 if ![480, 720, 1080].contains(&self.settings.height.unwrap_or(0))
@@ -296,7 +339,7 @@ impl Dialog {
                             }
                         };
                         all_video = infos.iter().all(|i| i.video().is_some());
-                        header(ui, theme, self.selected.paths(), infos);
+                        header(ui, theme, self.inputs.selected.paths(), infos);
                         controls(
                             ui,
                             theme,
@@ -310,28 +353,25 @@ impl Dialog {
                             .as_ref()
                             .is_none_or(|(settings, _)| *settings != self.settings)
                         {
-                            let error =
-                                self.selected
-                                    .paths()
-                                    .iter()
-                                    .zip(infos)
-                                    .find_map(|(path, info)| {
-                                        let job = self.settings.job(path.clone(), all_video);
-                                        media::arguments(
-                                            &job,
-                                            info,
-                                            media::encoders(),
-                                            Path::new("preview"),
-                                        )
-                                        .err()
-                                        .map(|e| {
-                                            if infos.len() > 1 {
-                                                format!("{} · {e}", file_name(path))
-                                            } else {
-                                                e
-                                            }
-                                        })
-                                    });
+                            let error = self.inputs.selected.paths().iter().zip(infos).find_map(
+                                |(path, info)| {
+                                    let job = self.settings.job(path.clone(), all_video);
+                                    media::arguments(
+                                        &job,
+                                        info,
+                                        media::encoders(),
+                                        Path::new("preview"),
+                                    )
+                                    .err()
+                                    .map(|e| {
+                                        if infos.len() > 1 {
+                                            format!("{} · {e}", file_name(path))
+                                        } else {
+                                            e
+                                        }
+                                    })
+                                },
+                            );
                             self.validation = Some((self.settings, error));
                         }
                         section(ui, theme, "Save as");
@@ -343,22 +383,8 @@ impl Dialog {
                         );
                         let first = self
                             .settings
-                            .job(self.selected.paths()[0].clone(), all_video);
-                        if self.requested.as_ref() != Some(&first) {
-                            self.requested = Some(first.clone());
-                            self.name = None;
-                            let _ = self.names.send(first.clone());
-                        }
-                        for (j, p) in self.preview.try_iter() {
-                            if j == first {
-                                self.name = Some(p);
-                            }
-                        }
-                        let example = self
-                            .name
-                            .as_deref()
-                            .map(file_name)
-                            .unwrap_or_else(|| "Checking name…".into());
+                            .job(self.inputs.selected.paths()[0].clone(), all_video);
+                        let example = self.inputs.names.preview(&first);
                         let preview = if infos.len() > 1 {
                             format!("First file: {example}")
                         } else {
@@ -399,8 +425,9 @@ impl Dialog {
         }
         if valid && submit {
             sh.act(Action::ConvertMedia {
-                selected: self.selected.clone(),
+                selected: self.inputs.selected.clone(),
                 jobs: self
+                    .inputs
                     .selected
                     .paths()
                     .iter()
@@ -479,7 +506,7 @@ fn hint(ui: &mut Ui, t: &Theme, label: &str) {
             .on_hover_text(label);
     });
 }
-fn section(ui: &mut Ui, t: &Theme, label: &str) {
+pub(super) fn section(ui: &mut Ui, t: &Theme, label: &str) {
     ui.add_space(6.);
     ui.label(RichText::new(label).small().strong().color(t.text_dim));
 }
@@ -492,17 +519,38 @@ fn row(
     disabled: &[Option<String>],
 ) -> Option<usize> {
     section(ui, t, label);
-    panel::segmented(
-        ui,
-        t,
-        ui.id().with(label),
-        items,
-        Some(selected),
-        false,
-        disabled,
-    )
+    if ui.available_width() >= 400. {
+        return super::panel::segmented(
+            ui,
+            t,
+            ui.id().with(label),
+            items,
+            Some(selected),
+            false,
+            disabled,
+        );
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(5., 4.);
+        let mut clicked = None;
+        for (i, (_, text)) in items.iter().enumerate() {
+            let reason = disabled.get(i).and_then(Option::as_ref);
+            let response = ui.add_enabled(
+                reason.is_none(),
+                egui::Button::selectable(selected == i, *text),
+            );
+            if let Some(reason) = reason {
+                response.on_disabled_hover_text(reason);
+            } else if response.clicked() {
+                response.surrender_focus();
+                clicked = Some(i);
+            }
+        }
+        clicked
+    })
+    .inner
 }
-fn controls(
+pub(super) fn controls(
     ui: &mut Ui,
     t: &Theme,
     s: &mut Settings,
@@ -551,7 +599,10 @@ fn controls(
         });
     } else {
         ui.spacing_mut().slider_width = ui.available_width() - 4.;
-        ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
+        let slider = ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
+        if slider.clicked() || slider.drag_stopped() {
+            slider.surrender_focus();
+        }
         let quality = match s.quality {
             0..=33 => "Compact",
             34..=75 => "Good",

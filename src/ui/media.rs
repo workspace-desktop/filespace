@@ -16,6 +16,7 @@ pub struct Status {
     pub duration: f64,
     pub loaded: bool,
     pub eof: bool,
+    pub paused: bool,
     pub error: Option<String>,
     /// Present while a tracker module plays through libopenmpt.
     pub tracker: Option<TrackerStatus>,
@@ -37,6 +38,7 @@ pub struct TrackerStatus {
 enum Command {
     Pause(bool),
     Seek(f64),
+    End(Option<f64>),
     Volume(f64),
     Mute(usize, bool),
 }
@@ -107,6 +109,9 @@ impl Player {
     }
     pub fn seek(&self, seconds: f64) {
         let _ = self.tx.send(Command::Seek(seconds));
+    }
+    pub fn end(&self, seconds: Option<f64>) {
+        let _ = self.tx.send(Command::End(seconds));
     }
     pub fn volume(&self, volume: f64) {
         let _ = self.tx.send(Command::Volume(volume));
@@ -399,6 +404,7 @@ impl Engine {
             (2, c"duration", 5),
             (3, c"eof-reached", 3),
             (4, c"video-params/aspect", 5),
+            (5, c"pause", 3),
         ] {
             unsafe {
                 (engine.api.observe)(handle, id, name.as_ptr(), format);
@@ -502,6 +508,12 @@ fn run(
                     let seconds = CString::new(seconds.to_string()).unwrap();
                     engine.command(&[c"seek", &seconds, c"absolute+exact"])?;
                 }
+                Command::End(seconds) => {
+                    let end =
+                        CString::new(seconds.map_or_else(|| "none".into(), |s| s.to_string()))
+                            .unwrap();
+                    engine.command(&[c"set", c"end", &end])?;
+                }
                 Command::Volume(volume) => {
                     let volume = CString::new(volume.clamp(0.0, 100.0).to_string()).unwrap();
                     engine.command(&[c"set", c"volume", &volume])?;
@@ -548,6 +560,8 @@ fn run(
                         }
                     } else if p.format == 3 && event.userdata == 3 {
                         status.eof = unsafe { *p.data.cast::<c_int>() != 0 };
+                    } else if p.format == 3 && event.userdata == 5 {
+                        status.paused = unsafe { *p.data.cast::<c_int>() != 0 };
                     }
                 }
                 _ if event.error < 0 => {

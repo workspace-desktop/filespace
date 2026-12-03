@@ -2360,7 +2360,7 @@ impl<'a> Runner<'a> {
         }
         let output_id = stage.output_identity().map_err(|e| io_msg(&e))?;
         if job.save == media_edit::Save::ReplaceOriginal {
-            let dest = job.source.with_extension(job.container().ext());
+            let dest = job.replace_path();
             let replacement = if dest != job.source && exists_nofollow(&dest) {
                 Err("The destination name is occupied".into())
             } else {

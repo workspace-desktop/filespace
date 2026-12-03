@@ -9,6 +9,8 @@
 //! request is keyed by (path, version); a newer key cancels the older one. Special files
 //! (FIFOs, sockets, devices) are never opened: they get metadata only.
 
+mod trim;
+
 use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
 use crate::model::{Entry, EntryKind};
@@ -60,6 +62,7 @@ pub struct InspectorState {
 
 #[derive(Default)]
 pub struct Playback {
+    trim: Option<trim::Trim>,
     /// Survives file switches: recently shown and neighboring audio pictures.
     audio: crate::ui::audio_visual::AudioCache,
     zoom: crate::ui::audio_visual::TimeZoom,
@@ -76,6 +79,9 @@ pub struct Playback {
 
 impl Playback {
     fn switch_file(&mut self, keep_playing: bool) {
+        if self.trim.take().is_some() {
+            self.playing = false;
+        }
         self.zoom = Default::default();
         self.detail = Default::default();
         self.player = None;
@@ -109,12 +115,85 @@ impl InspectorState {
             .filter_map(|data| data.as_ref().map(|data| data.content.estimated_bytes()))
             .sum()
     }
+    pub fn cancel_trim(&mut self) {
+        if self.playback.trim.take().is_some() {
+            self.playback.playing = false;
+            if let Some(player) = &self.playback.player {
+                trim::pause(player);
+            }
+        }
+    }
+
+    /// A pinned item can live outside the current listing, which then cannot
+    /// supply a version. Re-read its metadata when its path is republished.
+    pub fn refresh_pin(&mut self) {
+        self.rt.load = None;
+        self.rt.alt_load = None;
+    }
+
+    pub fn trimming(&self) -> bool {
+        self.playback.trim.is_some()
+    }
+
+    pub fn toggle_trim(&mut self, ctx: &egui::Context) {
+        if self.trimming() {
+            self.cancel_trim();
+            return;
+        }
+        let Some(load) = &self.rt.load else {
+            return;
+        };
+        let Ok(inspection) = load.slot.lock() else {
+            return;
+        };
+        if inspection.as_ref().is_some_and(Inspection::editable_media)
+            && crate::fs::media_edit::tools_missing().is_none()
+        {
+            self.playback.playing = false;
+            self.playback.seek = None;
+            self.playback.detail.cancel();
+            if let Some(player) = &self.playback.player {
+                player.pause(true);
+            }
+            self.playback.trim = Some(trim::Trim::new(&load.key.path, ctx));
+        }
+    }
+
+    pub fn automation_trim(&mut self, step: crate::automation::TrimStep) {
+        use crate::automation::TrimStep;
+        if let Some(trim) = &mut self.playback.trim {
+            match step {
+                TrimStep::Range(a, b) => {
+                    if let Some(player) = &self.playback.player {
+                        trim.set_range(a, b, player);
+                    }
+                }
+                TrimStep::Exact => trim.set_exact(),
+                TrimStep::Replace => trim.replace(),
+                TrimStep::Save => trim.save(),
+            }
+        }
+    }
+
+    pub fn playhead(&self) -> Option<(f64, f64, bool)> {
+        let status = self.playback.player.as_ref()?.status();
+        Some((
+            status.position,
+            status.duration,
+            status.paused || status.eof,
+        ))
+    }
+
     pub fn automation_play(&mut self, playing: bool) {
         self.playback.playing = playing;
         self.playback.volume = Some(0.);
         if let Some(player) = &self.playback.player {
             player.volume(0.);
-            player.pause(!playing);
+            if playing && let Some(trim) = &self.playback.trim {
+                trim.play(player);
+            } else {
+                player.pause(!playing);
+            }
         }
     }
     /// The inspector closed: stop playback and any audio analysis still running.
@@ -196,6 +275,18 @@ pub(crate) enum MediaKind {
     Audio,
     Module,
     Video,
+}
+
+impl Inspection {
+    fn editable_media(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Media(MediaKind::Audio | MediaKind::Video)
+        ) && self
+            .entry
+            .as_ref()
+            .is_some_and(|e| !e.is_symlink && e.kind == EntryKind::File)
+    }
 }
 
 impl MediaKind {
@@ -1042,6 +1133,13 @@ fn time_version(t: Option<SystemTime>) -> u64 {
         .unwrap_or(0)
 }
 
+fn entry_version(e: &Entry) -> u64 {
+    time_version(e.modified)
+        ^ e.size.unwrap_or(0).rotate_left(17)
+        ^ e.dev_ino.0.rotate_left(31)
+        ^ e.dev_ino.1.rotate_left(47)
+}
+
 pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: &Workspace) {
     let ctx = ui.ctx().clone();
     let tab = ws.tab();
@@ -1063,7 +1161,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         state.rt.alt_load = None;
         state.rt.last_image = None;
         state.rt.font_texture = None;
-        toolbar(ui, state, sh, &path, false, false);
+        toolbar(ui, state, sh, &path, false, false, false);
         let rect = ui.available_rect_before_wrap();
         message(
             ui,
@@ -1076,7 +1174,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         return;
     }
     let version = match &hint {
-        Some(e) => time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17),
+        Some(e) => entry_version(e),
         // folder fallback: the listing Arc changes whenever the folder reloads
         None if path == tab.location => Arc::as_ptr(&tab.listing.entries) as usize as u64,
         None => 0,
@@ -1136,10 +1234,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let showing_image = is_image || matches!(insp.map(|i| &i.content), Some(Content::Image));
 
     // ---- toolbar
-    toolbar(ui, state, sh, &path, showing_image, model_file);
+    toolbar(
+        ui,
+        state,
+        sh,
+        &path,
+        showing_image,
+        model_file,
+        insp.is_some_and(Inspection::editable_media),
+    );
 
     // ---- properties (docked opposite to the inspector's own dock direction)
-    if state.show_properties {
+    if state.show_properties && !state.trimming() {
         let frame = egui::Frame::new()
             .fill(sh.theme.surface)
             .inner_margin(egui::Margin::symmetric(8, 6))
@@ -1243,7 +1349,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                         &mut state.playback,
                         sh,
                         &path,
-                        version,
+                        entry.as_ref().map_or(version, entry_version),
                         entry.as_ref().and_then(|e| e.modified),
                         &neighbors,
                         *kind,
@@ -1321,7 +1427,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     }
     // no audio picture on screen: still warm up the hovered and adjacent audio files
     let mode = sh.cfg.inspector_audio_view;
-    if mode == AudioView::None {
+    if mode == AudioView::None && !(audio_shown && state.trimming()) {
         // pictures switched off: cancel running and queued renders (finished ones stay cached)
         state.playback.audio.prefetch(&[], &ctx);
         state.playback.detail.cancel();
@@ -1354,7 +1460,7 @@ fn audio_prefetch(
         {
             out.push(VisualKey {
                 path: e.path.clone(),
-                version: time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17),
+                version: entry_version(e),
                 mode,
             });
         }
@@ -1410,6 +1516,7 @@ fn toolbar(
     path: &Path,
     image: bool,
     model: bool,
+    editable: bool,
 ) {
     let t = sh.theme;
     let h = chrome::TOOLBAR_H;
@@ -1423,12 +1530,12 @@ fn toolbar(
     );
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(8.0, 6.0)))
+            .max_rect(rect.shrink2(vec2(10.0, 6.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     bar.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut bar;
-    ui.spacing_mut().item_spacing.x = 2.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
 
     if tool_button(
         ui,
@@ -1549,8 +1656,33 @@ fn toolbar(
         }
         separator(ui, t);
     }
-    if !collection && tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked() {
+    if !collection
+        && !state.trimming()
+        && tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked()
+    {
         state.show_properties = !state.show_properties;
+    }
+    if editable {
+        let missing = crate::fs::media_edit::tools_missing();
+        let size = vec2(chrome::BUTTON, chrome::BUTTON);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let edit = chrome::header_button(
+            ui,
+            rect,
+            ui.id().with("trim"),
+            ph::SCISSORS,
+            missing.is_none(),
+            state.trimming(),
+            t,
+        )
+        .on_hover_text(missing.map_or_else(
+            || "Trim or convert".into(),
+            |tool| format!("Install {tool} to trim or convert"),
+        ));
+        if edit.clicked() {
+            edit.surrender_focus();
+            sh.run(CommandId::ToggleInspectorTrim);
+        }
     }
     if !collection
         && tool_button(
@@ -1973,6 +2105,24 @@ fn player_view(
     });
     let status = player.status();
     let t = sh.theme;
+    if let Some(trim) = &mut playback.trim {
+        let wave = if kind == MediaKind::Audio {
+            let key = VisualKey {
+                path: path.into(),
+                version,
+                mode: AudioView::Waveform,
+            };
+            playback.audio.sync(&key, neighbors, ui.ctx())
+        } else {
+            None
+        };
+        if !trim.show(ui, sh, player, &status, kind, wave) {
+            trim::pause(player);
+            playback.playing = false;
+            playback.trim = None;
+        }
+        return;
+    }
     let module = status.tracker.as_ref();
     let mode = sh.cfg.inspector_audio_view;
     let key = VisualKey {
