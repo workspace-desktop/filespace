@@ -68,7 +68,51 @@ pub struct VisibleItems {
 pub struct BrowserColumn {
     pub path: PathBuf,
     pub entries: std::sync::Arc<Vec<crate::model::Entry>>,
-    pub state: crate::model::ScanState,
+    pub source: std::sync::Arc<ColumnSource>,
+}
+
+/// Retain the projection used by an ancestor column when its directory is rescanned.
+#[derive(Debug)]
+pub struct ColumnSource {
+    pub listing: Listing,
+    prefs: ViewPrefs,
+    query: Query,
+    collapsed: HashSet<String>,
+}
+
+impl BrowserColumn {
+    pub fn from_tab(tab: &Tab, visible: &VisibleItems) -> Self {
+        Self {
+            path: tab.location.clone(),
+            entries: std::sync::Arc::new(
+                visible
+                    .order
+                    .iter()
+                    .map(|&i| tab.listing.entries[i].clone())
+                    .collect(),
+            ),
+            source: std::sync::Arc::new(ColumnSource {
+                listing: tab.listing.clone(),
+                prefs: tab.prefs.clone(),
+                query: tab.query.clone(),
+                collapsed: tab.collapsed_groups.clone(),
+            }),
+        }
+    }
+
+    pub fn refresh(
+        &mut self,
+        listing: Listing,
+        cfg: &crate::config::Config,
+        stats: &dyn Fn(&Path) -> Option<crate::model::DirStats>,
+    ) {
+        let mut tab = Tab::new(self.path.clone(), self.source.prefs.clone());
+        tab.query = self.source.query.clone();
+        tab.collapsed_groups = self.source.collapsed.clone();
+        tab.listing = listing;
+        let visible = crate::query::compute_visible(&tab, cfg, stats);
+        *self = Self::from_tab(&tab, &visible);
+    }
 }
 
 #[derive(Debug)]
@@ -87,6 +131,7 @@ pub struct Tab {
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
     pub location_edit: Option<(String, bool)>,
+    pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
@@ -110,7 +155,7 @@ pub struct Tab {
     /// Listings of expanded tree folders (keyed by folder path).
     pub tree_children: std::collections::HashMap<PathBuf, Listing>,
     pub locked: bool,
-    /// Paths to select once the next completed listing arrives (after create/paste/rename).
+    /// Paths explicitly targeted by column navigation or a new-from-template editor.
     pub pending_select: Vec<PathBuf>,
     /// Start an inline rename on the single `pending_select` item (new from template).
     pub pending_rename: bool,
@@ -156,6 +201,7 @@ impl Tab {
             query: Query::default(),
             focus_filter: false,
             location_edit: None,
+            new_files: Default::default(),
             listing: Listing::default(),
             generation: 0,
             visible: VisibleItems::default(),
@@ -182,6 +228,21 @@ impl Tab {
 
     pub fn columns_active(&self) -> bool {
         self.prefs.mode == crate::model::ViewMode::Columns && !self.query.flatten
+    }
+
+    pub fn watched_children(&self) -> impl Iterator<Item = &PathBuf> {
+        self.tree_expanded.iter().chain(
+            self.column_ancestors
+                .iter()
+                .filter(|_| self.columns_active())
+                .map(|c| &c.path),
+        )
+    }
+
+    pub fn affected_by(&self, dir: &Path) -> bool {
+        self.location == dir
+            || self.watched_children().any(|d| d == dir)
+            || (self.query.flatten && dir.starts_with(&self.location))
     }
 
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.

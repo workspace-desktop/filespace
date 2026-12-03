@@ -649,13 +649,14 @@ impl AssetCache {
         self.folders.remove(path);
     }
 
-    pub fn clear(&mut self) {
+    /// F5 retries failed and pending previews. Ready entries already include their mtime.
+    pub fn retry_unfinished(&mut self) {
         self.cancel_covers();
-        self.slots.clear();
-        self.dims.clear();
-        self.folders.clear();
+        self.slots
+            .retain(|_, slot| matches!(slot, Slot::Ready { .. }));
+        self.folders
+            .retain(|_, slot| matches!(slot, FolderSlot::Listed { .. }));
         self.ext_support.clear();
-        self.used = 0;
         self.failed = 0;
         self.epoch += 1;
         self.queue.jobs.lock().clear();
@@ -1568,6 +1569,30 @@ mod tests {
         );
         assert!(list_folder(&d.join("missing")).is_err());
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn refresh_retains_the_ready_thumbnail_texture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        image::RgbaImage::new(8, 8).save(&path).unwrap();
+        let mtime = path.metadata().unwrap().modified().ok();
+        let ctx = egui::Context::default();
+        let mut assets = AssetCache::with_cache(ctx, 16, None);
+        let start = Instant::now();
+        let original = loop {
+            assets.poll();
+            if let Asset::Ready { tex, .. } = assets.thumbnail(&path, mtime, 64) {
+                break tex.id();
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assets.retry_unfinished();
+        let Asset::Ready { tex, .. } = assets.thumbnail(&path, mtime, 64) else {
+            panic!("refresh dropped the thumbnail")
+        };
+        assert_eq!(tex.id(), original);
     }
 
     /// End-to-end through the worker threads with a temporary cache:

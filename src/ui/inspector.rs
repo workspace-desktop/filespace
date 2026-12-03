@@ -569,8 +569,19 @@ impl InspectorRuntime {
             .is_some_and(|l| l.key.path == key.path && l.key.version == key.version);
         // Keep the view being left only once it has finished: dropping an unfinished load
         // cancels it (and kills a STEP helper) so the requested view is not queued behind it.
+        // Keep the displayed children while a same-folder refresh is in flight.
+        let previous_folder = previous.as_ref().and_then(|load| {
+            if load.key.path != key.path {
+                return None;
+            }
+            load.slot
+                .lock()
+                .ok()?
+                .take_if(|i| matches!(i.content, Content::Folder { .. }))
+        });
         self.alt_load = previous.filter(|l| same_file && l.is_finished());
-        self.load = Some(cached.unwrap_or_else(|| start_load(self, ctx, key, is_image)));
+        self.load =
+            Some(cached.unwrap_or_else(|| start_load(self, ctx, key, is_image, previous_folder)));
         self.font_texture = None;
         if same_file {
             Selected::OtherView
@@ -585,8 +596,9 @@ fn start_load(
     ctx: &egui::Context,
     key: LoadKey,
     is_image: bool,
+    previous_folder: Option<Inspection>,
 ) -> Load {
-    let slot = Arc::new(Mutex::new(None));
+    let slot = Arc::new(Mutex::new(previous_folder));
     let cancel = Arc::new(AtomicBool::new(false));
     let worker = rt.worker.get_or_insert_with(|| Worker::spawn(ctx));
     let generation = worker.latest.fetch_add(1, Ordering::AcqRel) + 1;
@@ -4071,6 +4083,7 @@ mod tests {
                         source: false,
                     },
                     false,
+                    None,
                 )
             })
             .collect();
@@ -4105,6 +4118,37 @@ mod tests {
                 t.elapsed() < Duration::from_secs(10),
                 "worker never answered"
             );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn refreshing_a_folder_keeps_its_children_visible_until_the_worker_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first"), "").unwrap();
+        let ctx = egui::Context::default();
+        let mut rt = InspectorRuntime::default();
+        let key = |version| LoadKey {
+            path: dir.path().to_owned(),
+            version,
+            source: false,
+        };
+        rt.select(&ctx, key(1), false);
+        wait(rt.load.as_ref().unwrap());
+        std::fs::write(dir.path().join("second"), "").unwrap();
+        rt.select(&ctx, key(2), false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let slot = rt.load.as_ref().unwrap().slot.lock().unwrap();
+            let Some(Content::Folder { children, .. }) = slot.as_ref().map(|i| &i.content) else {
+                panic!("folder preview disappeared during refresh")
+            };
+            assert_eq!(children[0].name, "first");
+            if children.len() == 2 {
+                break;
+            }
+            drop(slot);
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
     }

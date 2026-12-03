@@ -98,7 +98,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             drop: out.drop_ok,
                             alt: false,
                         };
-                        paint_item_bg(&painter, rect, look, env.focused, theme, 6.0);
+                        let painter = paint_item(ui, tab, e, (rect, 6.0), look, env.focused, theme);
                         let mut ip = painter.clone();
                         if cut {
                             ip.multiply_opacity(0.45);

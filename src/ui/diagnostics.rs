@@ -92,7 +92,7 @@ pub fn content_bytes(ws: &crate::workspace::Workspace, ctx: &egui::Context) -> u
                     .iter()
                     .chain(tab.column_current.iter())
                     .chain(tab.column_preview.iter())
-                    .map(|c| &c.entries),
+                    .flat_map(|c| [&c.entries, &c.source.listing.entries]),
             )
         {
             if seen.insert(std::sync::Arc::as_ptr(entries)) {

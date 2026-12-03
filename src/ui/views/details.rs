@@ -371,13 +371,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     drop: out.drop_ok,
                     alt: alternating && r % 2 == 1,
                 };
-                paint_item_bg(
-                    &painter,
-                    rect.shrink2(vec2(4.0, 1.0)),
+                let painter = paint_item(
+                    ui,
+                    tab,
+                    e,
+                    (rect.shrink2(vec2(4.0, 1.0)), 6.0),
                     look,
                     env.focused,
                     theme,
-                    6.0,
                 );
 
                 let faded = |c: Color32| if cut { c.gamma_multiply(0.45) } else { c };

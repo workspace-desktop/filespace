@@ -1818,7 +1818,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
 
 /// Draws an explanatory empty state when there is nothing to list. Returns true if drawn.
 fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect: Rect) -> bool {
-    if !tab.visible.order.is_empty() {
+    if !tab.visible.order.is_empty() || (tab.tree_active() && !tab.tree_rows.is_empty()) {
         return false;
     }
     // no view runs its keyboard handling: forget the previous listing's neighbors
