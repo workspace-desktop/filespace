@@ -74,6 +74,7 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
+    appimage_prompts: std::collections::VecDeque<Dialog>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
@@ -176,6 +177,7 @@ impl CockpitApp {
                 ..Default::default()
             },
             popup: None,
+            appimage_prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
@@ -1240,15 +1242,22 @@ impl CockpitApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            self.actions.push(Action::Confirm {
+            self.egui_ctx.request_repaint();
+            self.appimage_prompts.push_back(Dialog::Confirm {
                 title: "Run AppImage".into(),
                 message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Box::new(Action::RunAppImage(p.to_path_buf(), id)),
+                then: Action::RunAppImage(p.to_path_buf(), id),
             });
             return;
         }
         if let Err(e) = launch::open_default(p) {
             self.toast_err(format!("Could not open {}: {e}", p.display()));
+        }
+    }
+
+    pub(crate) fn next_appimage_prompt(&mut self) {
+        if self.popup.is_none() {
+            self.popup = self.appimage_prompts.pop_front().map(Popup::Dialog);
         }
     }
 
@@ -2080,6 +2089,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        self.next_appimage_prompt();
         let ctx = ui.ctx().clone();
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
