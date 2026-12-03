@@ -12,7 +12,11 @@ impl Cockpit {
     fn content_offset(&self, id: PanelId) -> Point<Pixels> {
         let tab = self.core.ws.panel(id).unwrap().tab();
         if tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty() {
-            return self.column_scrolls.get(&id).map(|s| point(-s.offset().x, -s.offset().y)).unwrap_or_default();
+            return self
+                .column_scrolls
+                .get(&id)
+                .map(|s| point(-s.offset().x, -s.offset().y))
+                .unwrap_or_default();
         }
         let Some(state) = self.scrolls.get(&id) else {
             return Point::default();
@@ -29,7 +33,13 @@ impl Cockpit {
             .map(|rows| {
                 rows.iter()
                     .take(top.item_ix)
-                    .map(|row| if matches!(row, views::Row::Group(..)) { 32. } else { item_h })
+                    .map(|row| {
+                        if matches!(row, views::Row::Group(..)) {
+                            32.
+                        } else {
+                            item_h
+                        }
+                    })
                     .sum::<f32>()
             })
             .unwrap_or(0.)
@@ -64,7 +74,13 @@ impl Cockpit {
         };
         let start = event.position - bounds.origin + self.content_offset(id);
         self.core.ws.tab_mut().selection = base.clone();
-        self.band = Some(Band { panel: id, start, screen_start: event.position, screen_end: event.position, base });
+        self.band = Some(Band {
+            panel: id,
+            start,
+            screen_start: event.position,
+            screen_end: event.position,
+            base,
+        });
         cx.notify();
     }
     pub(super) fn move_band(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -94,17 +110,27 @@ impl Cockpit {
         let right = band.start.x.max(end.x);
         let top = band.start.y.min(end.y);
         let bottom = band.start.y.max(end.y);
-        let hit =
-            |x: f32, y: f32, w: f32, h: f32| px(x) < right && px(x + w) > left && px(y) < bottom && px(y + h) > top;
+        let hit = |x: f32, y: f32, w: f32, h: f32| {
+            px(x) < right && px(x + w) > left && px(y) < bottom && px(y + h) > top
+        };
         let tab = self.core.ws.panel(band.panel).unwrap().tab();
         let paths: Vec<_> = tab.visible_paths().cloned().collect();
         let mut selected = band.base.clone();
         let grid = tab.prefs.mode == ViewMode::Grid && !tab.query.flatten;
-        let item_h = if grid { tab.prefs.zoom + 68. } else { self.core.theme.row_height.max(30.) };
+        let item_h = if grid {
+            tab.prefs.zoom + 68.
+        } else {
+            self.core.theme.row_height.max(30.)
+        };
         if tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty() {
             let rows = (f32::from(bounds.size.height) / item_h).floor().max(1.) as usize;
             for (index, path) in paths.iter().enumerate() {
-                if hit((index / rows) as f32 * 260., (index % rows) as f32 * item_h, 260., item_h) {
+                if hit(
+                    (index / rows) as f32 * 260.,
+                    (index % rows) as f32 * item_h,
+                    260.,
+                    item_h,
+                ) {
                     selected.insert(path.clone());
                 }
             }
@@ -115,7 +141,11 @@ impl Cockpit {
                     views::Row::Group(..) => y += 32.,
                     views::Row::Items(range) => {
                         for (column, index) in range.clone().enumerate() {
-                            let width = if grid { tab.prefs.zoom + 64. } else { f32::from(bounds.size.width) };
+                            let width = if grid {
+                                tab.prefs.zoom + 64.
+                            } else {
+                                f32::from(bounds.size.width)
+                            };
                             if hit(column as f32 * width, y, width, item_h) {
                                 if let Some(path) = paths.get(index) {
                                     selected.insert(path.clone());
@@ -127,7 +157,12 @@ impl Cockpit {
                 }
             }
         }
-        self.core.ws.panel_mut(band.panel).unwrap().tab_mut().selection = selected;
+        self.core
+            .ws
+            .panel_mut(band.panel)
+            .unwrap()
+            .tab_mut()
+            .selection = selected;
         self.band = Some(band);
         cx.notify();
     }

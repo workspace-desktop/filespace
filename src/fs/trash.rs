@@ -47,7 +47,9 @@ pub struct TrashInfo {
 pub fn list() -> Result<Vec<TrashItem>, String> {
     let mut out = Vec::new();
     for folder in trash_folders()? {
-        let Ok(rd) = fs::read_dir(folder.join("info")) else { continue };
+        let Ok(rd) = fs::read_dir(folder.join("info")) else {
+            continue;
+        };
         for ent in rd.flatten() {
             let info = ent.path();
             if info.extension().is_some_and(|e| e == "trashinfo")
@@ -57,7 +59,11 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
             }
         }
     }
-    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.name.cmp(&b.name)));
+    out.sort_by(|a, b| {
+        b.deleted_at
+            .cmp(&a.deleted_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(out)
 }
 
@@ -73,18 +79,30 @@ pub fn restore(items: &[TrashItem]) -> Result<(), String> {
             continue;
         }
         let Some(parent) = it.original_path.parent() else {
-            errors.push(format!("Cannot restore “{}”: invalid original location", it.name));
+            errors.push(format!(
+                "Cannot restore “{}”: invalid original location",
+                it.name
+            ));
             continue;
         };
         let crate_item = trash::TrashItem {
             id: it.info_path.clone().into_os_string(),
-            name: it.original_path.file_name().map(|n| n.to_os_string()).unwrap_or_default(),
+            name: it
+                .original_path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default(),
             original_parent: parent.to_path_buf(),
-            time_deleted: it.deleted_at.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(-1, |d| d.as_secs() as i64),
+            time_deleted: it
+                .deleted_at
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(-1, |d| d.as_secs() as i64),
         };
         match trash::os_limited::restore_all([crate_item]) {
             Ok(()) => {}
-            Err(trash::Error::RestoreCollision { path, .. }) => errors.push(conflict_msg(it, &path)),
+            Err(trash::Error::RestoreCollision { path, .. }) => {
+                errors.push(conflict_msg(it, &path))
+            }
             Err(e) => errors.push(format!("Cannot restore “{}”: {}", it.name, trash_err(&e))),
         }
     }
@@ -158,7 +176,9 @@ pub fn parse_trashinfo(text: &str, topdir: Option<&Path>) -> Option<TrashInfo> {
         if !in_group {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         match k.trim() {
             "Path" if path.is_none() => path = Some(v.trim().to_string()),
             "DeletionDate" if date.is_none() => date = Some(v.trim().to_string()),
@@ -166,12 +186,22 @@ pub fn parse_trashinfo(text: &str, topdir: Option<&Path>) -> Option<TrashInfo> {
         }
     }
     let raw = PathBuf::from(OsString::from_vec(percent_decode(&path?)));
-    let original_path = if raw.is_absolute() { raw } else { topdir?.join(raw) };
+    let original_path = if raw.is_absolute() {
+        raw
+    } else {
+        topdir?.join(raw)
+    };
     // must name an item (not "/" or "..")
-    if !matches!(original_path.components().next_back(), Some(Component::Normal(_))) {
+    if !matches!(
+        original_path.components().next_back(),
+        Some(Component::Normal(_))
+    ) {
         return None;
     }
-    Some(TrashInfo { original_path, deleted_at: date.as_deref().and_then(parse_deletion_date) })
+    Some(TrashInfo {
+        original_path,
+        deleted_at: date.as_deref().and_then(parse_deletion_date),
+    })
 }
 
 /// Decode `%XX` escapes; malformed escapes are kept literally.
@@ -210,7 +240,9 @@ fn parse_deletion_date(s: &str) -> Option<SystemTime> {
     if secs >= 0 {
         Some(UNIX_EPOCH + Duration::new(secs as u64, nanos))
     } else {
-        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs())).map(|t| t + Duration::from_nanos(nanos as u64))
+        UNIX_EPOCH
+            .checked_sub(Duration::from_secs(secs.unsigned_abs()))
+            .map(|t| t + Duration::from_nanos(nanos as u64))
     }
 }
 
@@ -228,15 +260,23 @@ fn is_trash_dir_with(path: &Path, home_trash: Option<&Path>, uid: u32) -> bool {
     if path.file_name().is_none_or(|n| n != "files") {
         return false;
     }
-    let Some(root) = path.parent() else { return false };
+    let Some(root) = path.parent() else {
+        return false;
+    };
     if home_trash.is_some_and(|h| h.components().eq(root.components())) {
         return true;
     }
-    let Some(name) = root.file_name() else { return false };
+    let Some(name) = root.file_name() else {
+        return false;
+    };
     if name.as_bytes() == format!(".Trash-{uid}").as_bytes() {
         return true;
     }
-    name.as_bytes() == uid.to_string().as_bytes() && root.parent().and_then(|p| p.file_name()).is_some_and(|n| n == ".Trash")
+    name.as_bytes() == uid.to_string().as_bytes()
+        && root
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == ".Trash")
 }
 
 /// The volume top directory for a trash folder (for relative `Path=` values).
@@ -260,7 +300,11 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
     let meta = fs::symlink_metadata(&trashed_path).ok();
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
     let size = meta.as_ref().filter(|m| !m.is_dir()).map(|m| m.len());
-    let name = info.original_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = info
+        .original_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     Some(TrashItem {
         info_path: info_path.to_path_buf(),
         trashed_path,
@@ -294,7 +338,11 @@ fn trash_err(e: &trash::Error) -> String {
 }
 
 fn conflict_msg(it: &TrashItem, blocking: &Path) -> String {
-    format!("Cannot restore “{}”: “{}” already exists", it.name, blocking.display())
+    format!(
+        "Cannot restore “{}”: “{}” already exists",
+        it.name,
+        blocking.display()
+    )
 }
 
 fn summarize(errors: Vec<String>) -> Result<(), String> {
@@ -323,11 +371,16 @@ fn remove_tree_force(p: &Path) -> io::Result<()> {
 }
 
 fn make_dirs_writable(p: &Path) {
-    let Ok(m) = fs::symlink_metadata(p) else { return };
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return;
+    };
     if !m.is_dir() {
         return;
     }
-    let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.permissions().mode() | 0o700));
+    let _ = fs::set_permissions(
+        p,
+        fs::Permissions::from_mode(m.permissions().mode() | 0o700),
+    );
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
             make_dirs_writable(&e.path());
@@ -341,14 +394,20 @@ mod tests {
     use chrono::{DateTime, Datelike};
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let d = std::env::temp_dir().join(format!("cockpit-trash-{tag}-{}-{n}", std::process::id()));
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d =
+            std::env::temp_dir().join(format!("cockpit-trash-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn local_string(t: SystemTime) -> String {
-        DateTime::<Local>::from(t).format("%Y-%m-%dT%H:%M:%S").to_string()
+        DateTime::<Local>::from(t)
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string()
     }
 
     #[test]
@@ -378,9 +437,17 @@ mod tests {
         // relative paths need a topdir
         let text = "[Trash Info]\nPath=photos/a.jpg\n";
         assert_eq!(parse_trashinfo(text, None), None);
-        assert_eq!(parse_trashinfo(text, Some(Path::new("/media/usb"))).unwrap().original_path, Path::new("/media/usb/photos/a.jpg"));
+        assert_eq!(
+            parse_trashinfo(text, Some(Path::new("/media/usb")))
+                .unwrap()
+                .original_path,
+            Path::new("/media/usb/photos/a.jpg")
+        );
 
-        assert_eq!(parse_trashinfo("[Trash Info]\nDeletionDate=2024-01-01T00:00:00\n", None), None);
+        assert_eq!(
+            parse_trashinfo("[Trash Info]\nDeletionDate=2024-01-01T00:00:00\n", None),
+            None
+        );
         assert_eq!(parse_trashinfo("Path=/a\n", None), None);
         assert_eq!(parse_trashinfo("[Trash Info]\nPath=/\n", None), None);
         assert_eq!(parse_trashinfo("[Trash Info]\nPath=/a/..\n", None), None);
@@ -409,8 +476,14 @@ mod tests {
 
     #[test]
     fn topdirs() {
-        assert_eq!(topdir_of(Path::new("/m/.Trash-1000")), Some(Path::new("/m")));
-        assert_eq!(topdir_of(Path::new("/m/.Trash/1000")), Some(Path::new("/m")));
+        assert_eq!(
+            topdir_of(Path::new("/m/.Trash-1000")),
+            Some(Path::new("/m"))
+        );
+        assert_eq!(
+            topdir_of(Path::new("/m/.Trash/1000")),
+            Some(Path::new("/m"))
+        );
         assert_eq!(topdir_of(Path::new("/home/u/.local/share/Trash")), None);
     }
 
@@ -423,10 +496,22 @@ mod tests {
         fs::create_dir_all(root.join("files")).unwrap();
         fs::create_dir_all(root.join("info")).unwrap();
         fs::write(root.join("files/a b.txt"), "hello").unwrap();
-        fs::write(root.join("info/a b.txt.trashinfo"), "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n").unwrap();
+        fs::write(
+            root.join("info/a b.txt.trashinfo"),
+            "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n",
+        )
+        .unwrap();
         fs::create_dir_all(root.join("files/dir/inner")).unwrap();
-        fs::set_permissions(root.join("files/dir/inner"), fs::Permissions::from_mode(0o500)).unwrap();
-        fs::write(root.join("info/dir.trashinfo"), format!("[Trash Info]\nPath={}\n", vol.join("taken").display())).unwrap();
+        fs::set_permissions(
+            root.join("files/dir/inner"),
+            fs::Permissions::from_mode(0o500),
+        )
+        .unwrap();
+        fs::write(
+            root.join("info/dir.trashinfo"),
+            format!("[Trash Info]\nPath={}\n", vol.join("taken").display()),
+        )
+        .unwrap();
         fs::create_dir_all(vol.join("taken")).unwrap();
         fs::write(root.join("files/orphan"), "").unwrap();
 
@@ -451,12 +536,18 @@ mod tests {
 
         // restore refuses to overwrite and names the blocking path; nothing moves
         let err = restore(std::slice::from_ref(&d)).unwrap_err();
-        assert!(err.contains(&vol.join("taken").display().to_string()), "{err}");
+        assert!(
+            err.contains(&vol.join("taken").display().to_string()),
+            "{err}"
+        );
         assert!(d.trashed_path.exists());
 
         // restore of a free location (through the trash crate, on this fake volume trash)
         restore(std::slice::from_ref(&a)).unwrap();
-        assert_eq!(fs::read_to_string(vol.join("docs/a b.txt")).unwrap(), "hello");
+        assert_eq!(
+            fs::read_to_string(vol.join("docs/a b.txt")).unwrap(),
+            "hello"
+        );
         assert!(!a.info_path.exists() && !a.trashed_path.exists());
 
         assert_eq!(purge(std::slice::from_ref(&d)).unwrap(), 1);

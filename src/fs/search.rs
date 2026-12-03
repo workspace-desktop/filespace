@@ -36,7 +36,11 @@ impl Fuzzy {
             self.pattern_src.push_str(pattern);
         }
         // Path-aware bonuses ('/' boundaries) when the haystack looks like a path.
-        let want = if haystack.contains('/') { Config::DEFAULT.match_paths() } else { Config::DEFAULT };
+        let want = if haystack.contains('/') {
+            Config::DEFAULT.match_paths()
+        } else {
+            Config::DEFAULT
+        };
         if self.matcher.config != want {
             self.matcher.config = want;
         }
@@ -61,7 +65,9 @@ impl Fuzzy {
         self.prepare(pattern, haystack);
         self.idx.clear();
         let hay = Utf32Str::new(haystack, &mut self.buf);
-        let score = self.pattern.indices(hay, &mut self.matcher, &mut self.idx)?;
+        let score = self
+            .pattern
+            .indices(hay, &mut self.matcher, &mut self.idx)?;
         self.idx.sort_unstable();
         self.idx.dedup();
         Some((score, self.idx.iter().map(|&i| i as usize).collect()))

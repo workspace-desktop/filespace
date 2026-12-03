@@ -71,17 +71,17 @@ pub fn get(ctx: &egui::Context, cfg: &Config, path: &Path) -> Option<Arc<Reposit
         checked: Instant::now() - Duration::from_secs(10),
         pending: false,
     });
-    if !entry.pending && entry.checked.elapsed() >= Duration::from_secs(5) {
-        if service
+    if !entry.pending
+        && entry.checked.elapsed() >= Duration::from_secs(5)
+        && service
             .tx
             .try_send(Job {
                 key,
                 ctx: ctx.clone(),
             })
             .is_ok()
-        {
-            entry.pending = true;
-        }
+    {
+        entry.pending = true;
     }
     ctx.request_repaint_after(Duration::from_secs(5));
     entry.value.clone()

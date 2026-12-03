@@ -40,15 +40,28 @@ fn rows(
     rows
 }
 impl Cockpit {
-    pub(super) fn files(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn files(
+        &mut self,
+        id: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tab = self.core.ws.panel(id).unwrap().tab();
         let grid = tab.prefs.mode == ViewMode::Grid && !tab.query.flatten;
         let zoom = tab.prefs.zoom;
         if tab.prefs.mode == ViewMode::List && !tab.query.flatten && tab.visible.groups.is_empty() {
             return self.columns(id, window, cx);
         }
-        let count = if tab.tree_active() { tab.tree_rows.len() } else { tab.visible.order.len() };
-        let columns = if grid { self.columns_for(id, window) } else { 1 };
+        let count = if tab.tree_active() {
+            tab.tree_rows.len()
+        } else {
+            tab.visible.order.len()
+        };
+        let columns = if grid {
+            self.columns_for(id, window)
+        } else {
+            1
+        };
         let key = LayoutKey {
             tab: tab.id,
             generation: tab.generation,
@@ -62,9 +75,16 @@ impl Cockpit {
         };
         if self.layout_keys.get(&id) != Some(&key) {
             self.wheel_motions.remove(&id);
-            let display = Arc::new(rows(count, columns, &tab.visible.groups, &tab.collapsed_groups));
-            let state =
-                self.scrolls.entry(id).or_insert_with(|| ListState::new(display.len(), ListAlignment::Top, px(100.)));
+            let display = Arc::new(rows(
+                count,
+                columns,
+                &tab.visible.groups,
+                &tab.collapsed_groups,
+            ));
+            let state = self
+                .scrolls
+                .entry(id)
+                .or_insert_with(|| ListState::new(display.len(), ListAlignment::Top, px(100.)));
             state.reset(display.len());
             self.display_rows.insert(id, display);
             self.layout_keys.insert(id, key);
@@ -76,7 +96,14 @@ impl Cockpit {
             cx.processor(move |this, row: usize, _, cx| match &display[row] {
                 Row::Group(label, count) => {
                     let label = label.clone();
-                    let collapsed = this.core.ws.panel(id).unwrap().tab().collapsed_groups.contains(&label);
+                    let collapsed = this
+                        .core
+                        .ws
+                        .panel(id)
+                        .unwrap()
+                        .tab()
+                        .collapsed_groups
+                        .contains(&label);
                     div()
                         .id(("group", row))
                         .h(px(32.))
@@ -84,9 +111,18 @@ impl Cockpit {
                         .flex()
                         .items_center()
                         .bg(color(this.core.theme.surface))
-                        .child(format!("{} {label}  ·  {count}", if collapsed { "▸" } else { "▾" }))
+                        .child(format!(
+                            "{} {label}  ·  {count}",
+                            if collapsed { "▸" } else { "▾" }
+                        ))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let groups = &mut this.core.ws.panel_mut(id).unwrap().tab_mut().collapsed_groups;
+                            let groups = &mut this
+                                .core
+                                .ws
+                                .panel_mut(id)
+                                .unwrap()
+                                .tab_mut()
+                                .collapsed_groups;
                             if !groups.remove(&label) {
                                 groups.insert(label.clone());
                             }
@@ -113,19 +149,26 @@ impl Cockpit {
         .into_any_element()
     }
     pub(super) fn columns_for(&self, id: PanelId, window: &Window) -> usize {
-        let width = self.panel_bounds.get(&id).map(|b| f32::from(b.size.width)).unwrap_or_else(|| {
-            f32::from(window.viewport_size().width)
-                - self.core.cfg.sidebar_width
-                - if self.core.cfg.show_inspector { self.core.cfg.inspector_size } else { 0. }
-        });
+        let width = self
+            .panel_bounds
+            .get(&id)
+            .map(|b| f32::from(b.size.width))
+            .unwrap_or_else(|| {
+                f32::from(window.viewport_size().width)
+                    - self.core.cfg.sidebar_width
+                    - if self.core.cfg.show_inspector {
+                        self.core.cfg.inspector_size
+                    } else {
+                        0.
+                    }
+            });
         ((width / (self.core.ws.panel(id).unwrap().tab().prefs.zoom + 64.)).floor() as usize).max(1)
     }
     fn columns(&mut self, id: PanelId, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let bounds = self
-            .panel_bounds
-            .get(&id)
-            .copied()
-            .unwrap_or(Bounds { origin: point(px(0.), px(0.)), size: window.viewport_size() });
+        let bounds = self.panel_bounds.get(&id).copied().unwrap_or(Bounds {
+            origin: point(px(0.), px(0.)),
+            size: window.viewport_size(),
+        });
         let row_h = self.core.theme.row_height.max(30.);
         let height = f32::from(bounds.size.height).max(row_h);
         let per_column = (height / row_h).floor().max(1.) as usize;
@@ -137,7 +180,13 @@ impl Cockpit {
         let last = (first + (f32::from(bounds.size.width) / width).ceil() as usize + 1).min(cols);
         let mut content = div().relative().w(px(cols as f32 * width)).h(px(height));
         for column in first..last {
-            let mut col = div().absolute().left(px(column as f32 * width)).top_0().w(px(width)).flex().flex_col();
+            let mut col = div()
+                .absolute()
+                .left(px(column as f32 * width))
+                .top_0()
+                .w(px(width))
+                .flex()
+                .flex_col();
             for index in column * per_column..((column + 1) * per_column).min(count) {
                 let entry = {
                     let tab = self.core.ws.panel(id).unwrap().tab();
@@ -167,7 +216,11 @@ mod tests {
         collapsed.insert("A".into());
         assert_eq!(
             rows(5, 2, &groups, &collapsed),
-            vec![Row::Group("A".into(), 3), Row::Group("B".into(), 2), Row::Items(3..5)]
+            vec![
+                Row::Group("A".into(), 3),
+                Row::Group("B".into(), 2),
+                Row::Items(3..5)
+            ]
         );
     }
 }

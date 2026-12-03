@@ -23,8 +23,13 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 5] =
-        [Category::Appearance, Category::Files, Category::Layout, Category::Integration, Category::KeyBindings];
+    pub const ALL: [Category; 5] = [
+        Category::Appearance,
+        Category::Files,
+        Category::Layout,
+        Category::Integration,
+        Category::KeyBindings,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Category::Appearance => "Appearance",
@@ -48,7 +53,11 @@ impl Category {
 /// How a setting is edited.
 pub enum Kind {
     Bool(fn(&Config) -> bool, fn(&mut Config, bool)),
-    Choice(fn(&Config) -> usize, fn(&mut Config, usize), &'static [&'static str]),
+    Choice(
+        fn(&Config) -> usize,
+        fn(&mut Config, usize),
+        &'static [&'static str],
+    ),
     Slider {
         get: fn(&Config) -> f32,
         set: fn(&mut Config, f32),
@@ -73,7 +82,12 @@ pub struct SettingDef {
 }
 
 fn s(category: Category, label: &'static str, description: &'static str, kind: Kind) -> SettingDef {
-    SettingDef { category, label, description, kind }
+    SettingDef {
+        category,
+        label,
+        description,
+        kind,
+    }
 }
 
 /// The table of every user-facing `Config` field (`schema_version` is internal; `keymap` is
@@ -92,7 +106,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     ThemeChoice::Dark => 1,
                     ThemeChoice::Light => 2,
                 },
-                |c, v| c.theme = [ThemeChoice::FollowSystem, ThemeChoice::Dark, ThemeChoice::Light][v],
+                |c, v| {
+                    c.theme = [
+                        ThemeChoice::FollowSystem,
+                        ThemeChoice::Dark,
+                        ThemeChoice::Light,
+                    ][v]
+                },
                 &["Follow system", "Dark", "Light"],
             ),
         ),
@@ -112,7 +132,10 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Appearance,
             "Use system font size",
             "Follow the interface font size set in the desktop's settings",
-            Kind::Bool(|c| c.ui_font_follow_system, |c, v| c.ui_font_follow_system = v),
+            Kind::Bool(
+                |c| c.ui_font_follow_system,
+                |c, v| c.ui_font_follow_system = v,
+            ),
         ),
         s(
             Appearance,
@@ -160,7 +183,11 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Appearance,
             "Density",
             "Spacing between rows and controls",
-            Kind::Choice(|c| c.density.min(2) as usize, |c, v| c.density = v as u8, &["Compact", "Normal", "Comfortable"]),
+            Kind::Choice(
+                |c| c.density.min(2) as usize,
+                |c, v| c.density = v as u8,
+                &["Compact", "Normal", "Comfortable"],
+            ),
         ),
         s(
             Appearance,
@@ -218,7 +245,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Show extensions in file names",
             Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
         ),
-        s(Files, "Folders first", "Sort folders before files", Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v)),
+        s(
+            Files,
+            "Folders first",
+            "Sort folders before files",
+            Kind::Bool(|c| c.folders_first, |c, v| c.folders_first = v),
+        ),
         s(
             Files,
             "Path bar opens GoTo popup",
@@ -247,15 +279,28 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     ClickMode::SingleFolders => 1,
                     ClickMode::Single => 2,
                 },
-                |c, v| c.click_mode = [ClickMode::Double, ClickMode::SingleFolders, ClickMode::Single][v],
-                &["Double-click opens", "Single-click opens folders", "Single-click opens everything"],
+                |c, v| {
+                    c.click_mode = [
+                        ClickMode::Double,
+                        ClickMode::SingleFolders,
+                        ClickMode::Single,
+                    ][v]
+                },
+                &[
+                    "Double-click opens",
+                    "Single-click opens folders",
+                    "Single-click opens everything",
+                ],
             ),
         ),
         s(
             Files,
             "Double-click background goes up",
             "Double-clicking empty space opens the parent folder",
-            Kind::Bool(|c| c.background_double_click_up, |c, v| c.background_double_click_up = v),
+            Kind::Bool(
+                |c| c.background_double_click_up,
+                |c, v| c.background_double_click_up = v,
+            ),
         ),
         s(
             Files,
@@ -273,7 +318,10 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Files,
             "Calculate folder sizes",
             "Compute folder sizes in the background (size column, properties)",
-            Kind::Bool(|c| c.calculate_folder_sizes, |c, v| c.calculate_folder_sizes = v),
+            Kind::Bool(
+                |c| c.calculate_folder_sizes,
+                |c, v| c.calculate_folder_sizes = v,
+            ),
         ),
         s(
             Files,
@@ -281,7 +329,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Format dates using your locale instead of the custom format",
             Kind::Bool(|c| c.locale_dates, |c, v| c.locale_dates = v),
         ),
-        s(Files, "Date format", "strftime-style format for dates, e.g. %Y-%m-%d %H:%M", Kind::Custom(date_format_control)),
+        s(
+            Files,
+            "Date format",
+            "strftime-style format for dates, e.g. %Y-%m-%d %H:%M",
+            Kind::Custom(date_format_control),
+        ),
         s(
             Files,
             "When dropping files",
@@ -306,7 +359,10 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Files,
             "Show recent locations in sidebar",
             "List recently visited folders below Drives",
-            Kind::Bool(|c| c.show_recent_locations, |c, v| c.show_recent_locations = v),
+            Kind::Bool(
+                |c| c.show_recent_locations,
+                |c, v| c.show_recent_locations = v,
+            ),
         ),
         s(
             Files,
@@ -347,7 +403,14 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         c.default_view.mode = m;
                     }
                 },
-                &["Keep current view", "Details", "List", "Icons", "Tree", "Columns"],
+                &[
+                    "Keep current view",
+                    "Details",
+                    "List",
+                    "Icons",
+                    "Tree",
+                    "Columns",
+                ],
             ),
         ),
         s(
@@ -364,17 +427,33 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     SortKey::Activity => 5,
                 },
                 |c, v| {
-                    c.default_view.sort.key =
-                        [SortKey::Name, SortKey::Size, SortKey::Modified, SortKey::Created, SortKey::Type, SortKey::Activity][v]
+                    c.default_view.sort.key = [
+                        SortKey::Name,
+                        SortKey::Size,
+                        SortKey::Modified,
+                        SortKey::Created,
+                        SortKey::Type,
+                        SortKey::Activity,
+                    ][v]
                 },
-                &["Name", "Size", "Date modified", "Date created", "Type", "Recent activity"],
+                &[
+                    "Name",
+                    "Size",
+                    "Date modified",
+                    "Date created",
+                    "Type",
+                    "Recent activity",
+                ],
             ),
         ),
         s(
             Files,
             "Default sort ascending",
             "Sort ascending (A→Z, small→large, old→new)",
-            Kind::Bool(|c| c.default_view.sort.ascending, |c, v| c.default_view.sort.ascending = v),
+            Kind::Bool(
+                |c| c.default_view.sort.ascending,
+                |c, v| c.default_view.sort.ascending = v,
+            ),
         ),
         s(
             Files,
@@ -387,7 +466,14 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     GroupBy::Modified => 2,
                     GroupBy::Size => 3,
                 },
-                |c, v| c.default_view.group = [GroupBy::None, GroupBy::Type, GroupBy::Modified, GroupBy::Size][v],
+                |c, v| {
+                    c.default_view.group = [
+                        GroupBy::None,
+                        GroupBy::Type,
+                        GroupBy::Modified,
+                        GroupBy::Size,
+                    ][v]
+                },
                 &["None", "Type", "Date modified", "Size"],
             ),
         ),
@@ -405,7 +491,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- layout
-        s(Layout, "Places", "Restore removed Places shortcuts, including Applications when that folder exists. Your folders and bookmarks are unchanged.", Kind::Custom(places_control)),
+        s(
+            Layout,
+            "Places",
+            "Restore removed Places shortcuts, including Applications when that folder exists. Your folders and bookmarks are unchanged.",
+            Kind::Custom(places_control),
+        ),
         s(
             Layout,
             "Quick Access sidebar",
@@ -425,8 +516,21 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 suffix: " px",
             },
         ),
-        s(Layout, "Keep playing when switching files", "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.", Kind::Bool(|c| c.inspector_keep_playing, |c, v| c.inspector_keep_playing = v)),
-        s(Layout, "Inspector", "Show the Inspector preview panel", Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v)),
+        s(
+            Layout,
+            "Keep playing when switching files",
+            "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
+            Kind::Bool(
+                |c| c.inspector_keep_playing,
+                |c, v| c.inspector_keep_playing = v,
+            ),
+        ),
+        s(
+            Layout,
+            "Inspector",
+            "Show the Inspector preview panel",
+            Kind::Bool(|c| c.show_inspector, |c, v| c.show_inspector = v),
+        ),
         s(
             Layout,
             "Inspector position",
@@ -454,15 +558,38 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             },
         ),
         // ---------------- integration
-        s(Integration, "Git integration", "Show local branch, tracking and working-tree status (requires git)", Kind::Bool(|c| c.vcs_git, |c, v| c.vcs_git = v)),
-        s(Integration, "Jujutsu integration", "Show jj bookmarks and last snapshot status without updating the working copy (requires jj)", Kind::Bool(|c| c.vcs_jj, |c, v| c.vcs_jj = v)),
-        s(Integration, "Breezy integration", "Show branch nickname and working-tree status (requires brz)", Kind::Bool(|c| c.vcs_breezy, |c, v| c.vcs_breezy = v)),
-        s(Integration, "Mercurial integration", "Show branch, bookmarks, revision and working-tree status (requires hg)", Kind::Bool(|c| c.vcs_mercurial, |c, v| c.vcs_mercurial = v)),
+        s(
+            Integration,
+            "Git integration",
+            "Show local branch, tracking and working-tree status (requires git)",
+            Kind::Bool(|c| c.vcs_git, |c, v| c.vcs_git = v),
+        ),
+        s(
+            Integration,
+            "Jujutsu integration",
+            "Show jj bookmarks and last snapshot status without updating the working copy (requires jj)",
+            Kind::Bool(|c| c.vcs_jj, |c, v| c.vcs_jj = v),
+        ),
+        s(
+            Integration,
+            "Breezy integration",
+            "Show branch nickname and working-tree status (requires brz)",
+            Kind::Bool(|c| c.vcs_breezy, |c, v| c.vcs_breezy = v),
+        ),
+        s(
+            Integration,
+            "Mercurial integration",
+            "Show branch, bookmarks, revision and working-tree status (requires hg)",
+            Kind::Bool(|c| c.vcs_mercurial, |c, v| c.vcs_mercurial = v),
+        ),
         s(
             Integration,
             "Terminal command",
             "Command used by Open Terminal Here; {dir} is replaced by the folder. Empty = auto-detect",
-            Kind::Text { field: terminal_field, hint: "auto-detect (e.g. kitty --directory {dir})" },
+            Kind::Text {
+                field: terminal_field,
+                hint: "auto-detect (e.g. kitty --directory {dir})",
+            },
         ),
         s(
             Integration,
@@ -489,11 +616,14 @@ pub fn scheme_names() -> Vec<String> {
 }
 
 fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
-    egui::ComboBox::from_id_salt(salt).selected_text(value.as_str()).width(200.0).show_ui(ui, |ui| {
-        for n in scheme_names() {
-            ui.selectable_value(value, n.clone(), n);
-        }
-    });
+    egui::ComboBox::from_id_salt(salt)
+        .selected_text(value.as_str())
+        .width(200.0)
+        .show_ui(ui, |ui| {
+            for n in scheme_names() {
+                ui.selectable_value(value, n.clone(), n);
+            }
+        });
 }
 
 /// Render `fmt` with chrono without panicking on invalid specifiers.
@@ -505,16 +635,30 @@ pub fn date_example(fmt: &str) -> Result<String, ()> {
 }
 
 fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
-    if ui.add_enabled(!c.hidden_places.is_empty(), egui::Button::new("Restore default Places")).clicked() {
+    if ui
+        .add_enabled(
+            !c.hidden_places.is_empty(),
+            egui::Button::new("Restore default Places"),
+        )
+        .clicked()
+    {
         c.hidden_places.clear();
     }
 }
 
 fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
     ui.vertical(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut c.date_format).desired_width(200.0).id_salt("opt_date_format"));
+        ui.add(
+            egui::TextEdit::singleline(&mut c.date_format)
+                .desired_width(200.0)
+                .id_salt("opt_date_format"),
+        );
         match date_example(&c.date_format) {
-            Ok(ex) => ui.label(RichText::new(format!("e.g. {ex}")).small().color(theme.text_dim)),
+            Ok(ex) => ui.label(
+                RichText::new(format!("e.g. {ex}"))
+                    .small()
+                    .color(theme.text_dim),
+            ),
             Err(()) => ui.label(RichText::new("Invalid format").small().color(theme.error)),
         };
     });
@@ -522,8 +666,14 @@ fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
 
 fn search_ignore_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
     let id = Id::new("opt_search_ignore_buf");
-    let mut buf = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| c.search_ignore.join(", "));
-    let r = ui.add(egui::TextEdit::singleline(&mut buf).desired_width(200.0).id_salt("opt_search_ignore"));
+    let mut buf = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| c.search_ignore.join(", "));
+    let r = ui.add(
+        egui::TextEdit::singleline(&mut buf)
+            .desired_width(200.0)
+            .id_salt("opt_search_ignore"),
+    );
     if r.changed() {
         c.search_ignore = parse_list(&buf);
     }
@@ -536,7 +686,11 @@ fn search_ignore_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
 
 /// "a, b ,,c" -> ["a", "b", "c"]
 pub fn parse_list(s: &str) -> Vec<String> {
-    s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
+    s.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 fn favorites_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
@@ -549,7 +703,11 @@ fn favorites_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ph::STAR).color(theme.warning));
                 ui.label(id.label());
-                if ui.small_button(ph::X).on_hover_text("Remove from favorites").clicked() {
+                if ui
+                    .small_button(ph::X)
+                    .on_hover_text("Remove from favorites")
+                    .clicked()
+                {
                     remove = Some(i);
                 }
             });
@@ -609,7 +767,17 @@ fn setting_matches(fz: &mut Fuzzy, q: &str, d: &SettingDef) -> bool {
 
 fn command_matches(fz: &mut Fuzzy, q: &str, id: CommandId, keys: &[String]) -> bool {
     let k = keys.join(" ");
-    matches_text(fz, q, id.label(), &[id.category(), id.description(), &k, "key binding shortcut hotkey"])
+    matches_text(
+        fz,
+        q,
+        id.label(),
+        &[
+            id.category(),
+            id.description(),
+            &k,
+            "key binding shortcut hotkey",
+        ],
+    )
 }
 
 /// Egui key -> chord key name understood by the app's key matcher.
@@ -639,7 +807,12 @@ fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
     ctx.input_mut(|i| {
         let mut out = None;
         i.events.retain(|e| match e {
-            egui::Event::Key { key, pressed, modifiers, .. } => {
+            egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } => {
                 if *pressed && out.is_none() {
                     if *key == Key::Escape && !modifiers.any() {
                         out = Some(Captured::Cancel);
@@ -655,8 +828,15 @@ fn capture_chord(ctx: &egui::Context) -> Option<Captured> {
                 }
                 false
             }
-            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
-            egui::Event::PointerButton { button, pressed: true, modifiers, .. } if out.is_none() => {
+            egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
+                false
+            }
+            egui::Event::PointerButton {
+                button,
+                pressed: true,
+                modifiers,
+                ..
+            } if out.is_none() => {
                 let name = match button {
                     egui::PointerButton::Extra1 => "Mouse4",
                     egui::PointerButton::Extra2 => "Mouse5",
@@ -702,14 +882,22 @@ pub fn chord_conflicts(cfg: &Config, id: CommandId, chord: &str) -> Vec<CommandI
     keys.push(chord.to_string());
     tmp.overrides.insert(id, keys);
     let want = Chord::parse(chord).map(|c| c.display());
-    let mut out: Vec<CommandId> =
-        tmp.conflicts(id).into_iter().filter(|(c, _)| Some(c) == want.as_ref()).map(|(_, o)| o).collect();
+    let mut out: Vec<CommandId> = tmp
+        .conflicts(id)
+        .into_iter()
+        .filter(|(c, _)| Some(c) == want.as_ref())
+        .map(|(_, o)| o)
+        .collect();
     out.dedup();
     out
 }
 
 /// Returns (keep_open, Some(new_config) when the draft changed this frame).
-pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (bool, Option<Config>) {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut OptionsState,
+    sh: &mut Shared,
+) -> (bool, Option<Config>) {
     let theme = sh.theme.clone();
     let before = state.draft.clone();
 
@@ -728,17 +916,19 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
             }
             None => {}
         }
-    } else if !palette::take_key(ctx, Key::Escape).is_empty() {
-        if state.pending_bind.take().is_none() {
-            return (false, None);
-        }
+    } else if !palette::take_key(ctx, Key::Escape).is_empty() && state.pending_bind.take().is_none()
+    {
+        return (false, None);
     }
 
     let id = Id::new("cockpit_options");
     let just_opened = std::mem::replace(&mut state.just_opened, false);
     let mut close = false;
     let screen = ctx.content_rect();
-    let size = vec2((screen.width() - 48.0).min(880.0), (screen.height() - 80.0).clamp(240.0, 620.0));
+    let size = vec2(
+        (screen.width() - 48.0).min(880.0),
+        (screen.height() - 80.0).clamp(240.0, 620.0),
+    );
     let (_, outside) = palette::dialog_shell(ctx, id, &theme, size.x, |ui| {
         ui.set_height(size.y);
         ui.horizontal(|ui| {
@@ -747,53 +937,86 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
         });
         ui.add_space(4.0);
         let focus_search = just_opened && state.capturing.is_none();
-        palette::search_field(ui, &theme, id.with("search"), &mut state.search, "Search options and key bindings…", focus_search);
+        palette::search_field(
+            ui,
+            &theme,
+            id.with("search"),
+            &mut state.search,
+            "Search options and key bindings…",
+            focus_search,
+        );
         let q = state.search.trim().to_string();
         let footer_h = 36.0;
         let body_h = (ui.available_height() - footer_h).max(80.0);
         ui.horizontal_top(|ui| {
             // ---- category list
-            ui.allocate_ui_with_layout(vec2(170.0, body_h), egui::Layout::top_down_justified(egui::Align::Min), |ui| {
-                ui.set_width(170.0);
-                for cat in Category::ALL {
-                    let count = if q.is_empty() {
-                        None
-                    } else if cat == Category::KeyBindings {
-                        let fz = &mut state.fuzzy;
-                        Some(
-                            CommandId::ALL
-                                .iter()
-                                .filter(|c| command_matches(fz, &q, **c, &state.draft.keymap.keys_for(**c)))
-                                .count(),
-                        )
-                    } else {
-                        let fz = &mut state.fuzzy;
-                        Some(SETTINGS.iter().filter(|d| d.category == cat && setting_matches(fz, &q, d)).count())
-                    };
-                    let mut text = format!("{}  {}", cat.icon(), cat.label());
-                    if let Some(n) = count {
-                        text.push_str(&format!("  ({n})"));
+            ui.allocate_ui_with_layout(
+                vec2(170.0, body_h),
+                egui::Layout::top_down_justified(egui::Align::Min),
+                |ui| {
+                    ui.set_width(170.0);
+                    for cat in Category::ALL {
+                        let count = if q.is_empty() {
+                            None
+                        } else if cat == Category::KeyBindings {
+                            let fz = &mut state.fuzzy;
+                            Some(
+                                CommandId::ALL
+                                    .iter()
+                                    .filter(|c| {
+                                        command_matches(
+                                            fz,
+                                            &q,
+                                            **c,
+                                            &state.draft.keymap.keys_for(**c),
+                                        )
+                                    })
+                                    .count(),
+                            )
+                        } else {
+                            let fz = &mut state.fuzzy;
+                            Some(
+                                SETTINGS
+                                    .iter()
+                                    .filter(|d| d.category == cat && setting_matches(fz, &q, d))
+                                    .count(),
+                            )
+                        };
+                        let mut text = format!("{}  {}", cat.icon(), cat.label());
+                        if let Some(n) = count {
+                            text.push_str(&format!("  ({n})"));
+                        }
+                        let selected = q.is_empty() && state.category == cat;
+                        let dim = count == Some(0);
+                        let rt = RichText::new(text).color(if dim {
+                            theme.text_dim
+                        } else {
+                            theme.text
+                        });
+                        if ui.add(egui::Button::selectable(selected, rt)).clicked() {
+                            state.category = cat;
+                            state.search.clear();
+                        }
                     }
-                    let selected = q.is_empty() && state.category == cat;
-                    let dim = count == Some(0);
-                    let rt = RichText::new(text).color(if dim { theme.text_dim } else { theme.text });
-                    if ui.add(egui::Button::selectable(selected, rt)).clicked() {
-                        state.category = cat;
-                        state.search.clear();
-                    }
-                }
-            });
+                },
+            );
             ui.separator();
             // ---- settings
             ui.vertical(|ui| {
-                egui::ScrollArea::vertical().id_salt("options_scroll").max_height(body_h).auto_shrink([false, false]).show(
-                    ui,
-                    |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("options_scroll")
+                    .max_height(body_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                         if q.is_empty() {
                             if state.category == Category::KeyBindings {
                                 key_bindings(ui, state, &theme, "");
                             } else {
-                                ui.label(RichText::new(state.category.label()).heading().color(theme.text));
+                                ui.label(
+                                    RichText::new(state.category.label())
+                                        .heading()
+                                        .color(theme.text),
+                                );
                                 ui.add_space(4.0);
                                 for d in SETTINGS.iter().filter(|d| d.category == state.category) {
                                     setting_row(ui, d, &mut state.draft, &theme);
@@ -806,7 +1029,14 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                                     let fz = &mut state.fuzzy;
                                     let n = CommandId::ALL
                                         .iter()
-                                        .filter(|c| command_matches(fz, &q, **c, &state.draft.keymap.keys_for(**c)))
+                                        .filter(|c| {
+                                            command_matches(
+                                                fz,
+                                                &q,
+                                                **c,
+                                                &state.draft.keymap.keys_for(**c),
+                                            )
+                                        })
                                         .count();
                                     if n > 0 {
                                         any = true;
@@ -815,8 +1045,10 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                                     continue;
                                 }
                                 let fz = &mut state.fuzzy;
-                                let defs: Vec<&SettingDef> =
-                                    SETTINGS.iter().filter(|d| d.category == cat && setting_matches(fz, &q, d)).collect();
+                                let defs: Vec<&SettingDef> = SETTINGS
+                                    .iter()
+                                    .filter(|d| d.category == cat && setting_matches(fz, &q, d))
+                                    .collect();
                                 if defs.is_empty() {
                                     continue;
                                 }
@@ -828,26 +1060,42 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                                 ui.add_space(8.0);
                             }
                             if !any {
-                                ui.label(RichText::new("No matching options").color(theme.text_dim));
+                                ui.label(
+                                    RichText::new("No matching options").color(theme.text_dim),
+                                );
                             }
                         }
-                    },
-                );
+                    });
             });
         });
         // ---- footer
         ui.separator();
         ui.horizontal(|ui| {
-            if ui.button(format!("{} Reset all to defaults", ph::ARROW_COUNTER_CLOCKWISE)).clicked() {
+            if ui
+                .button(format!(
+                    "{} Reset all to defaults",
+                    ph::ARROW_COUNTER_CLOCKWISE
+                ))
+                .clicked()
+            {
                 let favs = std::mem::take(&mut state.draft.favorite_commands);
                 state.draft = Config::default();
                 state.draft.favorite_commands = favs;
             }
-            if ui.button(format!("{} Open config folder", ph::FOLDER_OPEN)).clicked() {
+            if ui
+                .button(format!("{} Open config folder", ph::FOLDER_OPEN))
+                .clicked()
+            {
                 let dir = crate::config::config_dir();
-                let r = std::fs::create_dir_all(&dir)
-                    .and_then(|_| std::process::Command::new("xdg-open").arg(&dir).spawn().map(|_| ()));
-                state.error = r.err().map(|e| format!("Could not open {}: {e}", dir.display()));
+                let r = std::fs::create_dir_all(&dir).and_then(|_| {
+                    std::process::Command::new("xdg-open")
+                        .arg(&dir)
+                        .spawn()
+                        .map(|_| ())
+                });
+                state.error = r
+                    .err()
+                    .map(|e| format!("Could not open {}: {e}", dir.display()));
             }
             if let Some(e) = &state.error {
                 ui.colored_label(theme.error, e);
@@ -859,7 +1107,11 @@ pub fn show(ctx: &egui::Context, state: &mut OptionsState, sh: &mut Shared) -> (
                 if ui.add(b).clicked() {
                     close = true;
                 }
-                ui.label(RichText::new("Changes apply immediately").small().color(theme.text_dim));
+                ui.label(
+                    RichText::new("Changes apply immediately")
+                        .small()
+                        .color(theme.text_dim),
+                );
             });
         });
     });
@@ -873,44 +1125,71 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
         let w = ui.available_width();
         let control_w = 240.0f32.min(w * 0.45);
         ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(vec2(w - control_w - 12.0, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(w - control_w - 12.0);
-                ui.label(RichText::new(d.label).color(theme.text));
-                ui.label(RichText::new(d.description).small().color(theme.text_dim));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &d.kind {
-                Kind::Bool(get, set) => {
-                    let mut v = get(cfg);
-                    if toggle(ui, theme, &mut v).changed() {
-                        set(cfg, v);
-                    }
-                }
-                Kind::Choice(get, set, options) => {
-                    let cur = get(cfg).min(options.len() - 1);
-                    let mut v = cur;
-                    egui::ComboBox::from_id_salt("choice").selected_text(options[cur]).width(200.0).show_ui(ui, |ui| {
-                        for (i, o) in options.iter().enumerate() {
-                            ui.selectable_value(&mut v, i, *o);
+            ui.allocate_ui_with_layout(
+                vec2(w - control_w - 12.0, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(w - control_w - 12.0);
+                    ui.label(RichText::new(d.label).color(theme.text));
+                    ui.label(RichText::new(d.description).small().color(theme.text_dim));
+                },
+            );
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| match &d.kind {
+                    Kind::Bool(get, set) => {
+                        let mut v = get(cfg);
+                        if toggle(ui, theme, &mut v).changed() {
+                            set(cfg, v);
                         }
-                    });
-                    if v != cur {
-                        set(cfg, v);
                     }
-                }
-                Kind::Slider { get, set, min, max, step, suffix } => {
-                    let mut v = get(cfg);
-                    let r = ui.add(egui::Slider::new(&mut v, *min..=*max).step_by(*step).suffix(*suffix));
-                    if r.changed() {
-                        set(cfg, v);
+                    Kind::Choice(get, set, options) => {
+                        let cur = get(cfg).min(options.len() - 1);
+                        let mut v = cur;
+                        egui::ComboBox::from_id_salt("choice")
+                            .selected_text(options[cur])
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for (i, o) in options.iter().enumerate() {
+                                    ui.selectable_value(&mut v, i, *o);
+                                }
+                            });
+                        if v != cur {
+                            set(cfg, v);
+                        }
                     }
-                }
-                Kind::Text { field, hint } => {
-                    ui.add(egui::TextEdit::singleline(field(cfg)).hint_text(*hint).desired_width(control_w));
-                }
-                Kind::Custom(f) => {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| f(ui, cfg, theme));
-                }
-            });
+                    Kind::Slider {
+                        get,
+                        set,
+                        min,
+                        max,
+                        step,
+                        suffix,
+                    } => {
+                        let mut v = get(cfg);
+                        let r = ui.add(
+                            egui::Slider::new(&mut v, *min..=*max)
+                                .step_by(*step)
+                                .suffix(*suffix),
+                        );
+                        if r.changed() {
+                            set(cfg, v);
+                        }
+                    }
+                    Kind::Text { field, hint } => {
+                        ui.add(
+                            egui::TextEdit::singleline(field(cfg))
+                                .hint_text(*hint)
+                                .desired_width(control_w),
+                        );
+                    }
+                    Kind::Custom(f) => {
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                            f(ui, cfg, theme)
+                        });
+                    }
+                },
+            );
         });
         ui.add_space(6.0);
     });
@@ -928,7 +1207,8 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool) -> egui::Response {
     let bg = if *on { theme.accent } else { theme.separator };
     ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
     let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
-    ui.painter().circle_filled(egui::pos2(x, rect.center().y), 7.0, egui::Color32::WHITE);
+    ui.painter()
+        .circle_filled(egui::pos2(x, rect.center().y), 7.0, egui::Color32::WHITE);
     resp
 }
 
@@ -942,37 +1222,50 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
     ui.add_space(4.0);
     // pending conflicting binding
     if let Some((id, chord, others)) = state.pending_bind.clone() {
-        egui::Frame::new().stroke(egui::Stroke::new(1.0, theme.warning)).corner_radius(4).inner_margin(8).show(ui, |ui| {
-            let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
-            ui.colored_label(
-                theme.warning,
-                format!("{} {chord} is already used by {}. Assign it to {} too?", ph::WARNING, names.join(", "), id.label()),
-            );
-            ui.horizontal(|ui| {
-                if ui.button("Assign anyway").clicked() {
-                    add_binding(&mut state.draft, id, &chord);
-                    state.pending_bind = None;
-                }
-                if ui.button(format!("Move to {}", id.label())).on_hover_text("Remove it from the other commands").clicked() {
-                    let want = Chord::parse(&chord).map(|c| c.display());
-                    for o in &others {
-                        let keys: Vec<String> = state
-                            .draft
-                            .keymap
-                            .keys_for(*o)
-                            .into_iter()
-                            .filter(|k| Chord::parse(k).map(|c| c.display()) != want)
-                            .collect();
-                        set_keys(&mut state.draft, *o, keys);
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, theme.warning))
+            .corner_radius(4)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
+                ui.colored_label(
+                    theme.warning,
+                    format!(
+                        "{} {chord} is already used by {}. Assign it to {} too?",
+                        ph::WARNING,
+                        names.join(", "),
+                        id.label()
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Assign anyway").clicked() {
+                        add_binding(&mut state.draft, id, &chord);
+                        state.pending_bind = None;
                     }
-                    add_binding(&mut state.draft, id, &chord);
-                    state.pending_bind = None;
-                }
-                if ui.button("Cancel").clicked() {
-                    state.pending_bind = None;
-                }
+                    if ui
+                        .button(format!("Move to {}", id.label()))
+                        .on_hover_text("Remove it from the other commands")
+                        .clicked()
+                    {
+                        let want = Chord::parse(&chord).map(|c| c.display());
+                        for o in &others {
+                            let keys: Vec<String> = state
+                                .draft
+                                .keymap
+                                .keys_for(*o)
+                                .into_iter()
+                                .filter(|k| Chord::parse(k).map(|c| c.display()) != want)
+                                .collect();
+                            set_keys(&mut state.draft, *o, keys);
+                        }
+                        add_binding(&mut state.draft, id, &chord);
+                        state.pending_bind = None;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.pending_bind = None;
+                    }
+                });
             });
-        });
         ui.add_space(6.0);
     }
     // chord -> commands, for conflict display
@@ -989,25 +1282,54 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
         if id.category() != last_cat {
             last_cat = id.category();
             ui.add_space(4.0);
-            ui.label(RichText::new(last_cat).small().strong().color(theme.text_dim));
+            ui.label(
+                RichText::new(last_cat)
+                    .small()
+                    .strong()
+                    .color(theme.text_dim),
+            );
         }
         ui.push_id(id, |ui| {
             ui.horizontal(|ui| {
                 let w = ui.available_width();
-                ui.allocate_ui_with_layout(vec2(w * 0.45, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                    ui.set_width(w * 0.45);
-                    ui.label(RichText::new(id.label()).color(theme.text)).on_hover_text(id.description());
-                    ui.label(RichText::new(id.description()).small().color(theme.text_dim));
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(w * 0.45, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(w * 0.45);
+                        ui.label(RichText::new(id.label()).color(theme.text))
+                            .on_hover_text(id.description());
+                        ui.label(
+                            RichText::new(id.description())
+                                .small()
+                                .color(theme.text_dim),
+                        );
+                    },
+                );
                 ui.horizontal_wrapped(|ui| {
                     let mut remove: Option<usize> = None;
                     for (i, k) in keys.iter().enumerate() {
-                        let disp = Chord::parse(k).map(|c| c.display()).unwrap_or_else(|| k.clone());
-                        let others: Vec<CommandId> =
-                            by_chord.get(&disp).map(|v| v.iter().copied().filter(|o| *o != id).collect()).unwrap_or_default();
-                        let color = if others.is_empty() { theme.text } else { theme.warning };
+                        let disp = Chord::parse(k)
+                            .map(|c| c.display())
+                            .unwrap_or_else(|| k.clone());
+                        let others: Vec<CommandId> = by_chord
+                            .get(&disp)
+                            .map(|v| v.iter().copied().filter(|o| *o != id).collect())
+                            .unwrap_or_default();
+                        let color = if others.is_empty() {
+                            theme.text
+                        } else {
+                            theme.warning
+                        };
                         let r = egui::Frame::new()
-                            .stroke(egui::Stroke::new(1.0, if others.is_empty() { theme.separator } else { theme.warning }))
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if others.is_empty() {
+                                    theme.separator
+                                } else {
+                                    theme.warning
+                                },
+                            ))
                             .fill(theme.surface)
                             .corner_radius(3)
                             .inner_margin(egui::Margin::symmetric(5, 1))
@@ -1015,7 +1337,12 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(k).small().color(color));
                                 if ui
-                                    .add(egui::Button::new(RichText::new(ph::X).small().color(theme.text_dim)).frame(false))
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(ph::X).small().color(theme.text_dim),
+                                        )
+                                        .frame(false),
+                                    )
                                     .on_hover_text("Remove binding")
                                     .clicked()
                                 {
@@ -1034,13 +1361,25 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                         set_keys(&mut state.draft, id, k);
                     }
                     if state.capturing == Some(id) {
-                        ui.label(RichText::new("Press keys… (Escape cancels)").small().italics().color(theme.accent));
-                    } else if ui.small_button(ph::PLUS).on_hover_text("Add a key binding").clicked() {
+                        ui.label(
+                            RichText::new("Press keys… (Escape cancels)")
+                                .small()
+                                .italics()
+                                .color(theme.accent),
+                        );
+                    } else if ui
+                        .small_button(ph::PLUS)
+                        .on_hover_text("Add a key binding")
+                        .clicked()
+                    {
                         state.capturing = Some(id);
                         state.pending_bind = None;
                     }
                     if state.draft.keymap.overrides.contains_key(&id)
-                        && ui.small_button(ph::ARROW_COUNTER_CLOCKWISE).on_hover_text("Reset to default bindings").clicked()
+                        && ui
+                            .small_button(ph::ARROW_COUNTER_CLOCKWISE)
+                            .on_hover_text("Reset to default bindings")
+                            .clicked()
                     {
                         state.draft.keymap.overrides.remove(&id);
                     }
@@ -1056,20 +1395,35 @@ mod tests {
 
     #[test]
     fn list_parsing() {
-        assert_eq!(parse_list(" .git, node_modules ,, target"), vec![".git", "node_modules", "target"]);
+        assert_eq!(
+            parse_list(" .git, node_modules ,, target"),
+            vec![".git", "node_modules", "target"]
+        );
     }
 
     #[test]
     fn bindings_roundtrip() {
         let mut c = Config::default();
         add_binding(&mut c, CommandId::NewTab, "Ctrl+Alt+Y");
-        assert!(c.keymap.keys_for(CommandId::NewTab).contains(&"Ctrl+Alt+Y".to_string()));
+        assert!(
+            c.keymap
+                .keys_for(CommandId::NewTab)
+                .contains(&"Ctrl+Alt+Y".to_string())
+        );
         // removing the extra binding returns to defaults (no override stored)
-        let k: Vec<String> = c.keymap.keys_for(CommandId::NewTab).into_iter().filter(|k| k != "Ctrl+Alt+Y").collect();
+        let k: Vec<String> = c
+            .keymap
+            .keys_for(CommandId::NewTab)
+            .into_iter()
+            .filter(|k| k != "Ctrl+Alt+Y")
+            .collect();
         set_keys(&mut c, CommandId::NewTab, k);
         assert!(!c.keymap.overrides.contains_key(&CommandId::NewTab));
         // Ctrl+T conflicts with New Tab
-        assert_eq!(chord_conflicts(&c, CommandId::Quit, "Ctrl+T"), vec![CommandId::NewTab]);
+        assert_eq!(
+            chord_conflicts(&c, CommandId::Quit, "Ctrl+T"),
+            vec![CommandId::NewTab]
+        );
         assert!(chord_conflicts(&c, CommandId::Quit, "Ctrl+Alt+F12").is_empty());
     }
 

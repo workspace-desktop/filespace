@@ -21,9 +21,23 @@ const EDGE_FRAC: f32 = 0.25;
 pub fn show(ui: &mut egui::Ui, ws: &mut Workspace, sh: &mut Shared) {
     let rect = ui.available_rect_before_wrap();
     let multi = ws.panels.len() > 1;
-    let Workspace { root, panels, focused, .. } = ws;
-    let insp_right = sh.cfg.show_inspector && sh.cfg.inspector_dock == crate::config::InspectorDock::Right;
-    let mut ctx = Ctx { panels, focused: *focused, multi, drop: None, area: rect, sidebar: sh.cfg.show_sidebar, insp_right };
+    let Workspace {
+        root,
+        panels,
+        focused,
+        ..
+    } = ws;
+    let insp_right =
+        sh.cfg.show_inspector && sh.cfg.inspector_dock == crate::config::InspectorDock::Right;
+    let mut ctx = Ctx {
+        panels,
+        focused: *focused,
+        multi,
+        drop: None,
+        area: rect,
+        sidebar: sh.cfg.show_sidebar,
+        insp_right,
+    };
     show_node(ui, root, rect, &mut ctx, sh);
     if let Some(drop) = ctx.drop {
         sh.act(drop);
@@ -49,7 +63,13 @@ fn header_role(rect: Rect, cx: &Ctx) -> HeaderRole {
     let window = near(rect.top(), cx.area.top());
     let left = window && near(rect.left(), cx.area.left()) && !cx.sidebar;
     let right = window && near(rect.right(), cx.area.right()) && !cx.insp_right;
-    HeaderRole { window, left_controls: left, right_controls: right, app_buttons: left, close_panel: cx.multi }
+    HeaderRole {
+        window,
+        left_controls: left,
+        right_controls: right,
+        app_buttons: left,
+        close_panel: cx.multi,
+    }
 }
 
 fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
@@ -64,7 +84,9 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             show_node(ui, b, rb, cx, sh);
 
             // divider (after children so it wins hit-testing over panel content at the seam)
-            let id = Id::new("cockpit-divider").with(first_leaf(a).0).with(first_leaf(b).0);
+            let id = Id::new("cockpit-divider")
+                .with(first_leaf(a).0)
+                .with(first_leaf(b).0);
             let grab = match axis {
                 Axis::Horizontal => div.expand2(egui::vec2(GRAB_MARGIN, 0.0)),
                 Axis::Vertical => div.expand2(egui::vec2(0.0, GRAB_MARGIN)),
@@ -86,13 +108,31 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             let t = sh.theme;
             let painter = ui.painter();
             painter.rect_filled(div, 0.0, t.surface);
-            let line_color = if resp.dragged() || resp.hovered() { t.accent } else { t.separator };
-            let w = if resp.dragged() || resp.hovered() { 2.0 } else { 1.0 };
+            let line_color = if resp.dragged() || resp.hovered() {
+                t.accent
+            } else {
+                t.separator
+            };
+            let w = if resp.dragged() || resp.hovered() {
+                2.0
+            } else {
+                1.0
+            };
             // the window header reads as one bar: the line starts below it
-            let top = if (div.top() - cx.area.top()).abs() < 1.0 { div.top() + TAB_STRIP_H } else { div.top() };
+            let top = if (div.top() - cx.area.top()).abs() < 1.0 {
+                div.top() + TAB_STRIP_H
+            } else {
+                div.top()
+            };
             let (p0, p1) = match axis {
-                Axis::Horizontal => (pos2(div.center().x, top), pos2(div.center().x, div.bottom())),
-                Axis::Vertical => (pos2(div.left(), div.center().y), pos2(div.right(), div.center().y)),
+                Axis::Horizontal => (
+                    pos2(div.center().x, top),
+                    pos2(div.center().x, div.bottom()),
+                ),
+                Axis::Vertical => (
+                    pos2(div.left(), div.center().y),
+                    pos2(div.right(), div.center().y),
+                ),
             };
             painter.line_segment([p0, p1], Stroke::new(w, line_color));
         }
@@ -101,7 +141,11 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
 
 fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut Shared) {
     let Some(idx) = cx.panels.iter().position(|p| p.id == id) else {
-        ui.painter().rect_filled(rect, crate::ui::chrome::corners(ui.ctx(), rect), sh.theme.bg);
+        ui.painter().rect_filled(
+            rect,
+            crate::ui::chrome::corners(ui.ctx(), rect),
+            sh.theme.bg,
+        );
         return;
     };
     let is_focused = id == cx.focused;
@@ -134,31 +178,58 @@ fn show_leaf(ui: &mut egui::Ui, id: PanelId, rect: Rect, cx: &mut Ctx, sh: &mut 
     let panel = &mut cx.panels[idx];
     let tab_count = panel.tabs.len();
     // remembered so drops from other applications can land in the panel under the pointer
-    ui.ctx().data_mut(|d| d.insert_temp(crate::ui::panel_rect_id(panel.id), rect));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(crate::ui::panel_rect_id(panel.id), rect));
     crate::ui::panel::show(&mut child, panel, sh, is_focused, role);
 
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     if cx.multi && is_focused {
         // 1 px accent line along the top + faint outline marks the active panel
         let radius = crate::ui::chrome::corners(ui.ctx(), rect);
-        let (x0, x1) = (rect.left() + radius.nw as f32, rect.right() - radius.ne as f32);
-        painter.line_segment([pos2(x0, rect.top()), pos2(x1, rect.top())], Stroke::new(1.0, sh.theme.accent));
-        painter.rect_stroke(rect, radius, Stroke::new(1.0, sh.theme.accent.gamma_multiply(0.35)), StrokeKind::Inside);
+        let (x0, x1) = (
+            rect.left() + radius.nw as f32,
+            rect.right() - radius.ne as f32,
+        );
+        painter.line_segment(
+            [pos2(x0, rect.top()), pos2(x1, rect.top())],
+            Stroke::new(1.0, sh.theme.accent),
+        );
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, sh.theme.accent.gamma_multiply(0.35)),
+            StrokeKind::Inside,
+        );
     }
 
     tab_drop_zones(ui, id, rect, tab_count, cx, sh);
 }
 
-fn tab_drop_zones(ui: &mut egui::Ui, target: PanelId, rect: Rect, tab_count: usize, cx: &mut Ctx, sh: &mut Shared) {
+fn tab_drop_zones(
+    ui: &mut egui::Ui,
+    target: PanelId,
+    rect: Rect,
+    tab_count: usize,
+    cx: &mut Ctx,
+    sh: &mut Shared,
+) {
     let ctx = ui.ctx().clone();
-    let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else { return };
-    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+    let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else {
+        return;
+    };
+    let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else {
+        return;
+    };
     let zone_rect = Rect::from_min_max(pos2(rect.left(), rect.top() + TAB_STRIP_H), rect.max);
     if !zone_rect.contains(pos) || zone_rect.height() < 40.0 {
         return;
     }
     // a panel's only tab cannot be split off or moved onto itself
-    let source_single = cx.panels.iter().find(|p| p.id == drag.panel).is_some_and(|p| p.tabs.len() <= 1);
+    let source_single = cx
+        .panels
+        .iter()
+        .find(|p| p.id == drag.panel)
+        .is_some_and(|p| p.tabs.len() <= 1);
     if drag.panel == target && source_single {
         return;
     }
@@ -168,9 +239,17 @@ fn tab_drop_zones(ui: &mut egui::Ui, target: PanelId, rect: Rect, tab_count: usi
     }
     let preview = zone_preview(zone_rect, zone);
     let t = sh.theme;
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("cockpit-tab-drop")));
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("cockpit-tab-drop"),
+    ));
     painter.rect_filled(preview, t.corner_radius, t.accent.gamma_multiply(0.22));
-    painter.rect_stroke(preview.shrink(1.0), t.corner_radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    painter.rect_stroke(
+        preview.shrink(1.0),
+        t.corner_radius,
+        Stroke::new(1.5, t.accent),
+        StrokeKind::Inside,
+    );
     let label = match zone {
         DropZone::Center => "Move tab here",
         DropZone::Left => "Split left",
@@ -187,14 +266,46 @@ fn tab_drop_zones(ui: &mut egui::Ui, target: PanelId, rect: Rect, tab_count: usi
     );
 
     let released = ctx.input(|i| i.pointer.any_released());
-    if let Some(drag) = released.then(|| egui::DragAndDrop::take_payload::<TabDrag>(&ctx)).flatten() {
+    if let Some(drag) = released
+        .then(|| egui::DragAndDrop::take_payload::<TabDrag>(&ctx))
+        .flatten()
+    {
         let (from, index) = (drag.panel, drag.index);
         cx.drop = Some(match zone {
-            DropZone::Center => Action::MoveTab { from, index, to: target, to_index: tab_count },
-            DropZone::Left => Action::SplitWithTab { from, index, target, axis: Axis::Horizontal, new_first: true },
-            DropZone::Right => Action::SplitWithTab { from, index, target, axis: Axis::Horizontal, new_first: false },
-            DropZone::Top => Action::SplitWithTab { from, index, target, axis: Axis::Vertical, new_first: true },
-            DropZone::Bottom => Action::SplitWithTab { from, index, target, axis: Axis::Vertical, new_first: false },
+            DropZone::Center => Action::MoveTab {
+                from,
+                index,
+                to: target,
+                to_index: tab_count,
+            },
+            DropZone::Left => Action::SplitWithTab {
+                from,
+                index,
+                target,
+                axis: Axis::Horizontal,
+                new_first: true,
+            },
+            DropZone::Right => Action::SplitWithTab {
+                from,
+                index,
+                target,
+                axis: Axis::Horizontal,
+                new_first: false,
+            },
+            DropZone::Top => Action::SplitWithTab {
+                from,
+                index,
+                target,
+                axis: Axis::Vertical,
+                new_first: true,
+            },
+            DropZone::Bottom => Action::SplitWithTab {
+                from,
+                index,
+                target,
+                axis: Axis::Vertical,
+                new_first: false,
+            },
         });
     }
 }
@@ -227,7 +338,11 @@ pub fn clamp_ratio(ratio: f32, total: f32, divider: f32, min: f32) -> f32 {
     }
     let lo = min / avail;
     let hi = 1.0 - lo;
-    if ratio.is_finite() { ratio.clamp(lo, hi) } else { 0.5 }
+    if ratio.is_finite() {
+        ratio.clamp(lo, hi)
+    } else {
+        0.5
+    }
 }
 
 /// Split `rect` into (first, divider, second) along `axis`.
@@ -285,7 +400,11 @@ pub fn drop_zone(r: Rect, p: Pos2, frac: f32) -> DropZone {
         (fy, DropZone::Top),
         (1.0 - fy, DropZone::Bottom),
     ];
-    let (d, z) = candidates.into_iter().fold((f32::INFINITY, DropZone::Center), |acc, c| if c.0 < acc.0 { c } else { acc });
+    let (d, z) = candidates
+        .into_iter()
+        .fold((f32::INFINITY, DropZone::Center), |acc, c| {
+            if c.0 < acc.0 { c } else { acc }
+        });
     if d < frac { z } else { DropZone::Center }
 }
 
@@ -357,9 +476,25 @@ mod tests {
 
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let cfg = Config { show_inspector: true, ..Config::default() };
-        let theme = crate::ui::theme::apply(&ctx, &cfg, &crate::desktop::DesktopSettings { prefer_dark: Some(true), ..Default::default() });
-        let user = UserData { bookmarks: vec![crate::config::Bookmark { path: "/nonexistent/x".into(), label: None }], ..Default::default() };
+        let cfg = Config {
+            show_inspector: true,
+            ..Config::default()
+        };
+        let theme = crate::ui::theme::apply(
+            &ctx,
+            &cfg,
+            &crate::desktop::DesktopSettings {
+                prefer_dark: Some(true),
+                ..Default::default()
+            },
+        );
+        let user = UserData {
+            bookmarks: vec![crate::config::Bookmark {
+                path: "/nonexistent/x".into(),
+                label: None,
+            }],
+            ..Default::default()
+        };
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let clipboard = crate::fs::clipboard::FileClipboard::default();
         let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 64);
@@ -376,14 +511,33 @@ mod tests {
         let places = vec![("Home".to_string(), dir.clone())];
         let mut ws = Workspace::new(dir.clone(), Default::default());
         let first = ws.focused;
-        ws.split(first, Tab::new(dir.clone(), Default::default()), Axis::Horizontal, false);
+        ws.split(
+            first,
+            Tab::new(dir.clone(), Default::default()),
+            Axis::Horizontal,
+            false,
+        );
         ws.tab_mut().cursor = Some(file.clone());
-        let mut insp = crate::ui::inspector::InspectorState { fit: true, zoom: 1.0, show_properties: true, ..Default::default() };
+        let mut insp = crate::ui::inspector::InspectorState {
+            fit: true,
+            zoom: 1.0,
+            show_properties: true,
+            ..Default::default()
+        };
         let mut actions: Vec<Action> = Vec::new();
 
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0));
-        let mut frame = |events: Vec<Event>, t: f64, ws: &mut Workspace, insp: &mut crate::ui::inspector::InspectorState, actions: &mut Vec<Action>| {
-            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+        let mut frame = |events: Vec<Event>,
+                         t: f64,
+                         ws: &mut Workspace,
+                         insp: &mut crate::ui::inspector::InspectorState,
+                         actions: &mut Vec<Action>| {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 let mut popup = None;
                 let mut sh = Shared {
@@ -400,8 +554,12 @@ mod tests {
                     open_popup: &mut popup,
                     focused_panel: ws.focused,
                 };
-                egui::Panel::left("sidebar").default_size(200.0).show(ui, |ui| crate::ui::sidebar::show(ui, &mut sh, ws));
-                egui::Panel::right("inspector").default_size(340.0).show(ui, |ui| crate::ui::inspector::show(ui, insp, &mut sh, ws));
+                egui::Panel::left("sidebar")
+                    .default_size(200.0)
+                    .show(ui, |ui| crate::ui::sidebar::show(ui, &mut sh, ws));
+                egui::Panel::right("inspector")
+                    .default_size(340.0)
+                    .show(ui, |ui| crate::ui::inspector::show(ui, insp, &mut sh, ws));
                 egui::CentralPanel::default().show(ui, |ui| show(ui, ws, &mut sh));
                 crate::ui::jobs::show(ui.ctx(), &mut ops, &theme);
             });
@@ -413,14 +571,29 @@ mod tests {
             t += 0.016;
             frame(vec![], t, &mut ws, &mut insp, &mut actions);
         }
-        let SplitNode::Split { ratio: r0, a, b, .. } = ws.root.clone() else { panic!("expected a split") };
+        let SplitNode::Split {
+            ratio: r0, a, b, ..
+        } = ws.root.clone()
+        else {
+            panic!("expected a split")
+        };
         assert!((r0 - 0.5).abs() < 1e-6);
         // drag the divider 120 px to the right
-        let div_id = Id::new("cockpit-divider").with(first_leaf(&a).0).with(first_leaf(&b).0);
-        let div_rect = ctx.read_response(div_id).map(|r| r.rect).expect("divider response");
+        let div_id = Id::new("cockpit-divider")
+            .with(first_leaf(&a).0)
+            .with(first_leaf(&b).0);
+        let div_rect = ctx
+            .read_response(div_id)
+            .map(|r| r.rect)
+            .expect("divider response");
         let start = div_rect.center();
         let end = start + egui::vec2(120.0, 0.0);
-        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
         let steps = vec![
             vec![Event::PointerMoved(start)],
             vec![press(start, true)],
@@ -432,8 +605,13 @@ mod tests {
             t += 0.05;
             frame(ev, t, &mut ws, &mut insp, &mut actions);
         }
-        let SplitNode::Split { ratio: r1, .. } = ws.root.clone() else { panic!() };
-        assert!(r1 > r0 + 0.05, "divider drag should grow the left panel ({r0} -> {r1})");
+        let SplitNode::Split { ratio: r1, .. } = ws.root.clone() else {
+            panic!()
+        };
+        assert!(
+            r1 > r0 + 0.05,
+            "divider drag should grow the left panel ({r0} -> {r1})"
+        );
 
         // let the inspector's background read finish
         for _ in 0..50 {
@@ -441,25 +619,61 @@ mod tests {
             t += 0.02;
             frame(vec![], t, &mut ws, &mut insp, &mut actions);
         }
-        assert!(insp.is_loaded(), "inspector text preview should have loaded");
+        assert!(
+            insp.is_loaded(),
+            "inspector text preview should have loaded"
+        );
 
         // drag the left panel's only tab onto the right panel: center = move, right edge = split
         let left = first_leaf(&a);
         let right = first_leaf(&b);
         let div_rect = ctx.read_response(div_id).map(|r| r.rect).unwrap();
-        for (pos, expect_split) in [(pos2(div_rect.right() + 120.0, 420.0), false), (pos2(div_rect.right() + 8.0, 420.0), true)] {
+        for (pos, expect_split) in [
+            (pos2(div_rect.right() + 120.0, 420.0), false),
+            (pos2(div_rect.right() + 8.0, 420.0), true),
+        ] {
             actions.clear();
             t += 0.05;
-            frame(vec![Event::PointerMoved(pos), press(pos, true)], t, &mut ws, &mut insp, &mut actions);
-            egui::DragAndDrop::set_payload(&ctx, TabDrag { panel: left, index: 0 });
+            frame(
+                vec![Event::PointerMoved(pos), press(pos, true)],
+                t,
+                &mut ws,
+                &mut insp,
+                &mut actions,
+            );
+            egui::DragAndDrop::set_payload(
+                &ctx,
+                TabDrag {
+                    panel: left,
+                    index: 0,
+                },
+            );
             t += 0.05;
-            frame(vec![Event::PointerMoved(pos + egui::vec2(1.0, 0.0))], t, &mut ws, &mut insp, &mut actions);
+            frame(
+                vec![Event::PointerMoved(pos + egui::vec2(1.0, 0.0))],
+                t,
+                &mut ws,
+                &mut insp,
+                &mut actions,
+            );
             t += 0.05;
             frame(vec![press(pos, false)], t, &mut ws, &mut insp, &mut actions);
-            let got = actions.iter().find(|a| matches!(a, Action::MoveTab { .. } | Action::SplitWithTab { .. }));
+            let got = actions
+                .iter()
+                .find(|a| matches!(a, Action::MoveTab { .. } | Action::SplitWithTab { .. }));
             match (got, expect_split) {
-                (Some(Action::MoveTab { from, to, .. }), false) => assert!(*from == left && *to == right),
-                (Some(Action::SplitWithTab { target, axis: Axis::Horizontal, new_first: true, .. }), true) => {
+                (Some(Action::MoveTab { from, to, .. }), false) => {
+                    assert!(*from == left && *to == right)
+                }
+                (
+                    Some(Action::SplitWithTab {
+                        target,
+                        axis: Axis::Horizontal,
+                        new_first: true,
+                        ..
+                    }),
+                    true,
+                ) => {
                     assert_eq!(*target, right)
                 }
                 other => panic!("unexpected drop result {:?}", other.0),
@@ -470,24 +684,66 @@ mod tests {
         t += 0.05;
         frame(vec![], t, &mut ws, &mut insp, &mut actions);
         let tid = ws.tab().id;
-        let bar = ctx.read_response(Id::new(("crumbs_bg", tid))).expect("path bar").rect;
+        let bar = ctx
+            .read_response(Id::new(("crumbs_bg", tid)))
+            .expect("path bar")
+            .rect;
         let point = pos2(bar.right() - 2., bar.center().y);
         actions.clear();
-        for events in [vec![Event::PointerMoved(point)], vec![press(point, true)], vec![press(point, false)]] {
-            t += 0.05; frame(events, t, &mut ws, &mut insp, &mut actions);
+        for events in [
+            vec![Event::PointerMoved(point)],
+            vec![press(point, true)],
+            vec![press(point, false)],
+        ] {
+            t += 0.05;
+            frame(events, t, &mut ws, &mut insp, &mut actions);
         }
-        assert!(ws.tab().location_edit.is_some(), "background click opens inline path editor");
-        assert!(!actions.iter().any(|a| matches!(a, Action::Run(crate::commands::CommandId::GoTo))));
-        t += 0.05; frame(vec![], t, &mut ws, &mut insp, &mut actions);
-        let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
-        t += 0.05; frame(vec![key(egui::Key::Escape)], t, &mut ws, &mut insp, &mut actions);
-        assert!(ws.tab().location_edit.is_none(), "Escape restores breadcrumbs");
+        assert!(
+            ws.tab().location_edit.is_some(),
+            "background click opens inline path editor"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Run(crate::commands::CommandId::GoTo)))
+        );
+        t += 0.05;
+        frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        t += 0.05;
+        frame(
+            vec![key(egui::Key::Escape)],
+            t,
+            &mut ws,
+            &mut insp,
+            &mut actions,
+        );
+        assert!(
+            ws.tab().location_edit.is_none(),
+            "Escape restores breadcrumbs"
+        );
         assert_eq!(ws.tab().location, std::path::Path::new("/"));
         ws.tab_mut().location_edit = Some(("/tmp".into(), true));
-        t += 0.05; frame(vec![], t, &mut ws, &mut insp, &mut actions);
+        t += 0.05;
+        frame(vec![], t, &mut ws, &mut insp, &mut actions);
         actions.clear();
-        t += 0.05; frame(vec![key(egui::Key::Enter)], t, &mut ws, &mut insp, &mut actions);
-        assert!(actions.iter().any(|a| matches!(a, Action::Navigate { path, .. } if path == std::path::Path::new("/tmp"))));
+        t += 0.05;
+        frame(
+            vec![key(egui::Key::Enter)],
+            t,
+            &mut ws,
+            &mut insp,
+            &mut actions,
+        );
+        assert!(actions.iter().any(
+            |a| matches!(a, Action::Navigate { path, .. } if path == std::path::Path::new("/tmp"))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -503,8 +759,13 @@ mod tests {
         let dir = std::env::temp_dir();
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let cfg = Config { show_sidebar: false, show_inspector: false, ..Config::default() };
-        let mut theme = crate::ui::theme::apply(&ctx, &cfg, &crate::desktop::DesktopSettings::default());
+        let cfg = Config {
+            show_sidebar: false,
+            show_inspector: false,
+            ..Config::default()
+        };
+        let mut theme =
+            crate::ui::theme::apply(&ctx, &cfg, &crate::desktop::DesktopSettings::default());
         theme.window_buttons_left = vec![];
         theme.window_buttons_right = vec!["minimize".into(), "maximize".into(), "close".into()];
         let user = UserData::default();
@@ -513,13 +774,26 @@ mod tests {
         let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 16);
         let mut ws = Workspace::new(dir.clone(), Default::default());
         let first = ws.focused;
-        ws.split(first, Tab::new(dir.clone(), Default::default()), Axis::Vertical, false);
+        ws.split(
+            first,
+            Tab::new(dir.clone(), Default::default()),
+            Axis::Vertical,
+            false,
+        );
         let mut actions: Vec<Action> = Vec::new();
         let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 700.0));
         let mut t = 0.0;
-        let mut frame = |events: Vec<Event>, ws: &mut Workspace, actions: &mut Vec<Action>| -> Vec<ViewportCommand> {
+        let mut frame = |events: Vec<Event>,
+                         ws: &mut Workspace,
+                         actions: &mut Vec<Action>|
+         -> Vec<ViewportCommand> {
             t += 0.05;
-            let input = RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let input = RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
             let mut out = ctx.run_ui(input, |ui| {
                 let mut popup = None;
                 let mut sh = Shared {
@@ -536,12 +810,22 @@ mod tests {
                     open_popup: &mut popup,
                     focused_panel: ws.focused,
                 };
-                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| show(ui, ws, &mut sh));
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| show(ui, ws, &mut sh));
             });
             out.textures_delta.clear();
-            out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default()
+            out.viewport_output
+                .remove(&ViewportId::ROOT)
+                .map(|v| v.commands)
+                .unwrap_or_default()
         };
-        let press = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
         for _ in 0..3 {
             frame(vec![], &mut ws, &mut actions);
         }
@@ -552,35 +836,72 @@ mod tests {
         // drag on empty header space (left of the centered title) → StartDrag
         let p = pos2(200.0, 20.0); // right of the sidebar toggle + main menu
         let mut cmds = Vec::new();
-        for ev in [vec![Event::PointerMoved(p)], vec![press(p, true)], vec![Event::PointerMoved(p + egui::vec2(30.0, 4.0))], vec![Event::PointerMoved(p + egui::vec2(60.0, 8.0))], vec![press(p + egui::vec2(60.0, 8.0), false)]] {
+        for ev in [
+            vec![Event::PointerMoved(p)],
+            vec![press(p, true)],
+            vec![Event::PointerMoved(p + egui::vec2(30.0, 4.0))],
+            vec![Event::PointerMoved(p + egui::vec2(60.0, 8.0))],
+            vec![press(p + egui::vec2(60.0, 8.0), false)],
+        ] {
             cmds.extend(frame(ev, &mut ws, &mut actions));
         }
-        assert!(cmds.contains(&ViewportCommand::StartDrag), "header drag should move the window: {cmds:?}");
+        assert!(
+            cmds.contains(&ViewportCommand::StartDrag),
+            "header drag should move the window: {cmds:?}"
+        );
 
         // double-click → maximize
         let mut cmds = Vec::new();
-        for ev in [vec![Event::PointerMoved(p)], vec![press(p, true)], vec![press(p, false)], vec![press(p, true)], vec![press(p, false)]] {
+        for ev in [
+            vec![Event::PointerMoved(p)],
+            vec![press(p, true)],
+            vec![press(p, false)],
+            vec![press(p, true)],
+            vec![press(p, false)],
+        ] {
             cmds.extend(frame(ev, &mut ws, &mut actions));
         }
-        assert!(cmds.contains(&ViewportCommand::Maximized(true)), "double-click should maximize: {cmds:?}");
+        assert!(
+            cmds.contains(&ViewportCommand::Maximized(true)),
+            "double-click should maximize: {cmds:?}"
+        );
 
         // close button: the right-most control of the top panel
         let close = pos2(1000.0 - 8.0 - 15.0, crate::ui::chrome::HEADER_H / 2.0);
         let mut cmds = Vec::new();
-        for ev in [vec![Event::PointerMoved(close)], vec![press(close, true)], vec![press(close, false)]] {
+        for ev in [
+            vec![Event::PointerMoved(close)],
+            vec![press(close, true)],
+            vec![press(close, false)],
+        ] {
             cmds.extend(frame(ev, &mut ws, &mut actions));
         }
-        assert!(cmds.contains(&ViewportCommand::Close), "close button: {cmds:?}");
+        assert!(
+            cmds.contains(&ViewportCommand::Close),
+            "close button: {cmds:?}"
+        );
 
         // the bottom panel's strip is not a window header: dragging there does not move the window
-        let SplitNode::Split { a, .. } = ws.root.clone() else { panic!("expected a split") };
-        let top_rect = ctx.data(|d| d.get_temp::<Rect>(crate::ui::panel_rect_id(first_leaf(&a)))).unwrap();
+        let SplitNode::Split { a, .. } = ws.root.clone() else {
+            panic!("expected a split")
+        };
+        let top_rect = ctx
+            .data(|d| d.get_temp::<Rect>(crate::ui::panel_rect_id(first_leaf(&a))))
+            .unwrap();
         let q = pos2(200.0, top_rect.bottom() + DIVIDER + 20.0);
         let mut cmds = Vec::new();
-        for ev in [vec![Event::PointerMoved(q)], vec![press(q, true)], vec![Event::PointerMoved(q + egui::vec2(40.0, 0.0))], vec![press(q + egui::vec2(40.0, 0.0), false)]] {
+        for ev in [
+            vec![Event::PointerMoved(q)],
+            vec![press(q, true)],
+            vec![Event::PointerMoved(q + egui::vec2(40.0, 0.0))],
+            vec![press(q + egui::vec2(40.0, 0.0), false)],
+        ] {
             cmds.extend(frame(ev, &mut ws, &mut actions));
         }
-        assert!(!cmds.contains(&ViewportCommand::StartDrag), "bottom strip must not drag the window: {cmds:?}");
+        assert!(
+            !cmds.contains(&ViewportCommand::StartDrag),
+            "bottom strip must not drag the window: {cmds:?}"
+        );
     }
 
     #[test]

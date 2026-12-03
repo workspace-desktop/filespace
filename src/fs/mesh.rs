@@ -1,32 +1,168 @@
-//! Bounded geometry-only OBJ and STL readers. No material files or external assets are opened.
+//! Bounded geometry-only 3D model readers for the Inspector preview.
+//!
+//! OBJ, STL, PLY, glTF/GLB and 3MF are parsed in-process with explicit size, vertex and
+//! triangle limits. STEP files describe exact (B-rep) geometry that must be tessellated, which
+//! is done in a short-lived helper process (see [`step`]). No material files, textures or
+//! other external assets are opened, except the same-folder buffers of a `.gltf` file.
 use std::{
     io::Read,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
+mod gltf;
+mod ply;
+pub mod step;
+mod threemf;
+
 pub const MAX_TRIANGLES: usize = 20_000;
 const MAX_VERTICES: usize = 100_000;
+/// Largest model file read for a preview.
+const MAX_FILE: u64 = 32 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct Model {
     pub triangles: Vec<[[f32; 3]; 3]>,
+    /// Caveat shown with the preview, e.g. faces that could not be meshed.
+    pub note: Option<String>,
+    /// Other files the geometry was read from (a `.gltf` file's buffers), so the preview can
+    /// be refreshed when they change.
+    pub dependencies: Vec<Dependency>,
+}
+
+/// A file a model was read from, with its size and modification time at that point (as a
+/// folder listing reports them).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub path: std::path::PathBuf,
+    pub modified: Option<std::time::SystemTime>,
+    pub size: Option<u64>,
+}
+
+impl Dependency {
+    pub(crate) fn of(path: &Path) -> Option<Self> {
+        let entry = crate::model::Entry::from_path(path).ok()?;
+        Some(Self {
+            path: path.to_path_buf(),
+            modified: entry.modified,
+            size: entry.size,
+        })
+    }
+}
+
+impl Model {
+    /// Whether a dependency changed, judged by `listed` (the current listing's size and
+    /// modification time for a path, if it lists the path). Unlisted files are not judged.
+    pub fn dependency_changed(
+        &self,
+        listed: impl Fn(&Path) -> Option<(Option<std::time::SystemTime>, Option<u64>)>,
+    ) -> bool {
+        self.dependencies.iter().any(|d| {
+            listed(&d.path).is_some_and(|(modified, size)| modified != d.modified || size != d.size)
+        })
+    }
 }
 impl Model {
     pub fn estimated_bytes(&self) -> u64 {
         (self.triangles.capacity() * std::mem::size_of::<[[f32; 3]; 3]>()) as u64
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Obj,
+    Stl,
+    Ply,
+    Gltf,
+    Glb,
+    ThreeMf,
+    Step,
+}
+
+fn format_of(path: &Path) -> Option<Format> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "obj" => Format::Obj,
+        "stl" => Format::Stl,
+        "ply" => Format::Ply,
+        "gltf" => Format::Gltf,
+        "glb" => Format::Glb,
+        "3mf" => Format::ThreeMf,
+        "step" | "stp" => Format::Step,
+        _ => return None,
+    })
+}
+
+/// Files the Inspector can show as a 3D model (by extension).
+pub fn is_model_path(path: &Path) -> bool {
+    format_of(path).is_some()
+}
+
 pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Model, String> {
+    let format = format_of(path).ok_or("Not a supported 3D model")?;
+    if format == Format::Step {
+        let data = read_bounded(path, step::MAX_FILE)?;
+        return step::load(&data, cancel);
+    }
+    let data = read_bounded(path, MAX_FILE)?;
+    // The parsers index into untrusted data; a bug there must not take down the Inspector
+    // worker, so a panic becomes an ordinary "cannot preview" result.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match format {
+        Format::Obj => parse(&data, false, cancel),
+        Format::Stl => parse(&data, true, cancel),
+        Format::Ply => ply::parse(&data, cancel),
+        Format::Gltf => gltf::parse(&data, Some(path), cancel),
+        Format::Glb => gltf::parse(&data, None, cancel),
+        Format::ThreeMf => threemf::parse(&data, cancel),
+        Format::Step => unreachable!(),
+    }))
+    .unwrap_or_else(|_| Err("This model could not be read".into()))
+}
+
+/// Read a regular file, refusing anything larger than `limit` bytes.
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = super::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     let mut data = Vec::new();
-    file.take(32 * 1024 * 1024 + 1)
+    file.take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    if data.len() > 32 * 1024 * 1024 {
-        return Err("Model exceeds the 32 MiB preview limit".into());
+    if data.len() as u64 > limit {
+        return Err(format!(
+            "Model exceeds the {} preview limit",
+            crate::query::format_size(limit)
+        ));
     }
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    parse(&data, ext.eq_ignore_ascii_case("stl"), cancel)
+    Ok(data)
 }
+
+/// Collects triangles while enforcing [`MAX_TRIANGLES`].
+pub(crate) struct Triangles(Vec<[[f32; 3]; 3]>);
+impl Triangles {
+    pub(crate) fn new() -> Self {
+        Self(Vec::new())
+    }
+    pub(crate) fn push(&mut self, tri: [[f32; 3]; 3]) -> Result<(), String> {
+        if self.0.len() >= MAX_TRIANGLES {
+            return Err(too_many_triangles());
+        }
+        self.0.push(tri);
+        Ok(())
+    }
+    /// Fan-triangulate a convex polygon.
+    pub(crate) fn polygon(&mut self, points: &[[f32; 3]]) -> Result<(), String> {
+        if points.len() < 3 {
+            return Err("Face has fewer than three vertices".into());
+        }
+        for i in 1..points.len() - 1 {
+            self.push([points[0], points[i], points[i + 1]])?;
+        }
+        Ok(())
+    }
+}
+
+fn too_many_triangles() -> String {
+    format!("Model exceeds the {MAX_TRIANGLES} triangle preview limit")
+}
+
 fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
     let mut triangles = Vec::new();
     if stl
@@ -36,7 +172,7 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
     {
         let n = (data.len() - 84) / 50;
         if n > MAX_TRIANGLES {
-            return Err("Model exceeds the 20,000 triangle preview limit".into());
+            return Err(too_many_triangles());
         }
         for facet in data[84..].chunks_exact(50) {
             if cancel.load(Ordering::Relaxed) {
@@ -109,15 +245,23 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
                 _ => {}
             }
             if triangles.len() > MAX_TRIANGLES {
-                return Err("Model exceeds the 20,000 triangle preview limit".into());
+                return Err(too_many_triangles());
             }
         }
         if !facet.is_empty() {
             return Err("Incomplete STL triangle".into());
         }
     }
+    finish(triangles)
+}
+
+/// Validate coordinates and center the model in a unit cube.
+pub(crate) fn finish(mut triangles: Vec<[[f32; 3]; 3]>) -> Result<Model, String> {
     if triangles.is_empty() {
         return Err("No polygon geometry found in this model".into());
+    }
+    if triangles.len() > MAX_TRIANGLES {
+        return Err(too_many_triangles());
     }
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -139,8 +283,13 @@ fn parse(data: &[u8], stl: bool, cancel: &AtomicBool) -> Result<Model, String> {
             p[i] = (p[i] - (max[i] + min[i]) * 0.5) / side;
         }
     }
-    Ok(Model { triangles })
+    Ok(Model {
+        triangles,
+        note: None,
+        dependencies: Vec::new(),
+    })
 }
+
 fn vertex<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<[f32; 3], String> {
     let mut p = [0.; 3];
     for v in &mut p {

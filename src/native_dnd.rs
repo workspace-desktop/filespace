@@ -35,7 +35,9 @@ use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::WlSurface;
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
+};
 
 const URI_LIST: &str = "text/uri-list";
 /// Marks drags that Cockpit itself started; when one comes back over the window it turns
@@ -57,7 +59,10 @@ static DETACHED: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new()
 /// `App::on_exit`. Their roundtrip returns once the compositor answers or the connection
 /// fails; only a compositor that is alive but stuck can delay this (and the whole session).
 pub fn join_detached() {
-    let threads = DETACHED.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+    let threads = DETACHED
+        .lock()
+        .map(|mut d| std::mem::take(&mut *d))
+        .unwrap_or_default();
     for t in threads {
         let _ = t.join();
     }
@@ -146,7 +151,9 @@ impl NativeDnd {
     /// Connect to the window's Wayland display; `None` on X11, without a seat or data
     /// device manager v3, or if setup fails.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Option<NativeDnd> {
-        use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+        use raw_window_handle::{
+            HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+        };
         let display = match cc.display_handle().ok()?.as_raw() {
             RawDisplayHandle::Wayland(h) => h.display,
             _ => return None,
@@ -157,10 +164,13 @@ impl NativeDnd {
         };
         // SAFETY: `display` is winit's live `wl_display`; it outlives the app because eframe
         // drops the app (and with it our thread, see Drop) before the event loop.
-        let conn = Connection::from_backend(unsafe { Backend::from_foreign_display(display.as_ptr().cast()) });
+        let conn = Connection::from_backend(unsafe {
+            Backend::from_foreign_display(display.as_ptr().cast())
+        });
         // SAFETY: `surface` is the window's live `wl_surface` proxy; it is used only for
         // `start_drag`, called from the UI thread while the window exists.
-        let id = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.as_ptr().cast()) }.ok()?;
+        let id =
+            unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.as_ptr().cast()) }.ok()?;
         let surface = WlSurface::from_id(&conn, id).ok()?;
         match Self::connect(conn, surface, cc.egui_ctx.clone()) {
             Ok(dnd) => Some(dnd),
@@ -171,8 +181,17 @@ impl NativeDnd {
         }
     }
 
-    fn connect(conn: Connection, surface: WlSurface, ctx: egui::Context) -> Result<NativeDnd, String> {
-        let shared = Arc::new(Shared { ctx, inner: Mutex::default(), closing: AtomicBool::new(false), workers: Mutex::default() });
+    fn connect(
+        conn: Connection,
+        surface: WlSurface,
+        ctx: egui::Context,
+    ) -> Result<NativeDnd, String> {
+        let shared = Arc::new(Shared {
+            ctx,
+            inner: Mutex::default(),
+            closing: AtomicBool::new(false),
+            workers: Mutex::default(),
+        });
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = crossbeam_channel::bounded(1);
         let (c, sh, st) = (conn.clone(), shared.clone(), stop.clone());
@@ -192,7 +211,15 @@ impl NativeDnd {
             })
             .map_err(|e| e.to_string())?;
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(Ok((qh, manager))) => Ok(NativeDnd { conn, qh, manager, surface, shared, stop, thread: Some(thread) }),
+            Ok(Ok((qh, manager))) => Ok(NativeDnd {
+                conn,
+                qh,
+                manager,
+                surface,
+                shared,
+                stop,
+                thread: Some(thread),
+            }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -215,14 +242,26 @@ impl NativeDnd {
     /// release.
     pub fn take_drops_begun(&self, ctx: &egui::Context) -> Vec<(u64, egui::Pos2)> {
         let zoom = ctx.zoom_factor().max(0.01);
-        let begun = self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops_begun)).unwrap_or_default();
+        let begun = self
+            .shared
+            .inner
+            .lock()
+            .map(|mut i| std::mem::take(&mut i.drops_begun))
+            .unwrap_or_default();
         // each drop keeps the position it was released at (surface-local → egui points)
-        begun.into_iter().map(|(id, x, y)| (id, egui::pos2(x as f32 / zoom, y as f32 / zoom))).collect()
+        begun
+            .into_iter()
+            .map(|(id, x, y)| (id, egui::pos2(x as f32 / zoom, y as f32 / zoom)))
+            .collect()
     }
 
     /// Incoming drops whose files were read (each keeps its id, paths and held offer together).
     pub fn take_drops(&self) -> Vec<NativeDrop> {
-        self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.drops)).unwrap_or_default()
+        self.shared
+            .inner
+            .lock()
+            .map(|mut i| std::mem::take(&mut i.drops))
+            .unwrap_or_default()
     }
 
     /// Finish (`done`: an operation was started) or abandon a held copy offer. Finishing
@@ -244,12 +283,22 @@ impl NativeDnd {
     /// Call once per frame: when a file drag leaves the window with the button held, hand
     /// it to the compositor so other applications can receive it.
     pub fn update(&self, ctx: &egui::Context) {
-        let Some(drag) = egui::DragAndDrop::payload::<FileDrag>(ctx) else { return };
+        let Some(drag) = egui::DragAndDrop::payload::<FileDrag>(ctx) else {
+            return;
+        };
         let (down, pos) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
         if !down || pos.is_none_or(|p| ctx.content_rect().contains(p)) || drag.paths.is_empty() {
             return;
         }
-        let Some((serial, device)) = self.shared.inner.lock().ok().and_then(|i| Some((i.press?, i.device.clone()?))) else { return };
+        let Some((serial, device)) = self
+            .shared
+            .inner
+            .lock()
+            .ok()
+            .and_then(|i| Some((i.press?, i.device.clone()?)))
+        else {
+            return;
+        };
         let payload = Arc::new(Payload::new(&drag.paths));
         let source = self.manager.create_data_source(&self.qh, payload);
         for mime in Payload::MIMES {
@@ -273,13 +322,20 @@ impl NativeDnd {
     /// the compositor grabbed for an outgoing drag and turns incoming drags into pointer
     /// motion and `hovered_files` (their files come from [`Self::take_drops`]).
     pub fn inject(&self, ctx: &egui::Context, raw: &mut egui::RawInput) {
-        let Ok(mut inner) = self.shared.inner.lock() else { return };
+        let Ok(mut inner) = self.shared.inner.lock() else {
+            return;
+        };
         let zoom = ctx.zoom_factor().max(0.01);
         let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
         let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
         if std::mem::take(&mut inner.release_pending) {
             let pos = latest.unwrap_or_default();
-            raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
+            raw.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            });
             raw.events.push(egui::Event::PointerGone);
             // the queued events wait a pass: a drag that already came back must not have its
             // restored payload seen together with this synthetic release (it'd drop at once)
@@ -292,7 +348,9 @@ impl NativeDnd {
             match e {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
-                Incoming::DropBegin(x, y, _) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
+                Incoming::DropBegin(x, y, _) => {
+                    raw.events.push(egui::Event::PointerMoved(to_pos(x, y)))
+                }
                 Incoming::Drop(x, y, drop) => {
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
                     raw.hovered_files.clear();
@@ -313,12 +371,20 @@ impl NativeDnd {
                     // the restored payload is dropped by the usual targets on this release
                     let pos = to_pos(x, y);
                     raw.events.push(egui::Event::PointerMoved(pos));
-                    raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers });
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers,
+                    });
                 }
             }
         }
         if inner.hovering {
-            raw.hovered_files = vec![egui::HoveredFile { path: None, mime: URI_LIST.into() }];
+            raw.hovered_files = vec![egui::HoveredFile {
+                path: None,
+                mime: URI_LIST.into(),
+            }];
         }
     }
 }
@@ -328,7 +394,12 @@ impl Drop for NativeDnd {
         self.stop.store(true, Ordering::Release);
         self.shared.closing.store(true, Ordering::Release);
         // drops still waiting for the user end as cancelled
-        let held = self.shared.inner.lock().map(|mut i| std::mem::take(&mut i.held_offers)).unwrap_or_default();
+        let held = self
+            .shared
+            .inner
+            .lock()
+            .map(|mut i| std::mem::take(&mut i.held_offers))
+            .unwrap_or_default();
         for (_, o) in held {
             o.destroy();
         }
@@ -337,7 +408,12 @@ impl Drop for NativeDnd {
             let _ = t.join();
         }
         // after the event thread: it can't start new workers any more
-        let workers = self.shared.workers.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default();
+        let workers = self
+            .shared
+            .workers
+            .lock()
+            .map(|mut w| std::mem::take(&mut *w))
+            .unwrap_or_default();
         for w in workers {
             let _ = w.join();
         }
@@ -368,13 +444,25 @@ struct Payload {
 }
 
 impl Payload {
-    const MIMES: [&str; 4] = [URI_LIST, "x-special/gnome-copied-files", "text/plain;charset=utf-8", "text/plain"];
+    const MIMES: [&str; 4] = [
+        URI_LIST,
+        "x-special/gnome-copied-files",
+        "text/plain;charset=utf-8",
+        "text/plain",
+    ];
 
     fn new(paths: &[PathBuf]) -> Payload {
         let uris: Vec<String> = paths.iter().map(|p| file_uri(p)).collect();
-        let plain: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let plain: Vec<String> = paths
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         Payload {
-            uri_list: uris.iter().map(|u| format!("{u}\r\n")).collect::<String>().into_bytes(),
+            uri_list: uris
+                .iter()
+                .map(|u| format!("{u}\r\n"))
+                .collect::<String>()
+                .into_bytes(),
             gnome: format!("copy\n{}", uris.join("\n")).into_bytes(),
             plain: plain.join("\n").into_bytes(),
         }
@@ -406,10 +494,20 @@ fn wait_fd(fd: &impl AsRawFd, events: libc::c_short, deadline: Instant) -> bool 
     if left.is_zero() {
         return false;
     }
-    let mut fds = [libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 }];
+    let mut fds = [libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events,
+        revents: 0,
+    }];
     // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
     // short slices: callers re-check their shutdown flag between waits
-    let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, left.as_millis().clamp(1, 100) as libc::c_int) };
+    let n = unsafe {
+        libc::poll(
+            fds.as_mut_ptr(),
+            1,
+            left.as_millis().clamp(1, 100) as libc::c_int,
+        )
+    };
     n >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
 }
 
@@ -441,7 +539,11 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
     if !set_nonblocking(r) {
         return None;
     }
-    let (mut buf, mut chunk, deadline) = (Vec::new(), [0u8; 16384], Instant::now() + Duration::from_secs(10));
+    let (mut buf, mut chunk, deadline) = (
+        Vec::new(),
+        [0u8; 16384],
+        Instant::now() + Duration::from_secs(10),
+    );
     loop {
         match r.read(&mut chunk) {
             Ok(0) => return Some(buf),
@@ -521,15 +623,33 @@ struct OfferData {
 
 type Handles = (QueueHandle<State>, WlDataDeviceManager);
 
-fn setup(conn: &Connection, shared: Arc<Shared>) -> Result<(EventQueue<State>, State, Handles), String> {
+fn setup(
+    conn: &Connection,
+    shared: Arc<Shared>,
+) -> Result<(EventQueue<State>, State, Handles), String> {
     let (globals, mut queue) = registry_queue_init::<State>(conn).map_err(|e| e.to_string())?;
     let qh = queue.handle();
-    let manager: WlDataDeviceManager = globals.bind(&qh, 3..=3, ()).map_err(|e| format!("wl_data_device_manager v3: {e}"))?;
-    let seat: WlSeat = globals.bind(&qh, 1..=5, ()).map_err(|e| format!("wl_seat: {e}"))?;
-    let mutter = globals.contents().with_list(|l| l.iter().any(|g| g.interface == "gtk_shell1"));
+    let manager: WlDataDeviceManager = globals
+        .bind(&qh, 3..=3, ())
+        .map_err(|e| format!("wl_data_device_manager v3: {e}"))?;
+    let seat: WlSeat = globals
+        .bind(&qh, 1..=5, ())
+        .map_err(|e| format!("wl_seat: {e}"))?;
+    let mutter = globals
+        .contents()
+        .with_list(|l| l.iter().any(|g| g.interface == "gtk_shell1"));
     let mut state = State {
-        shared, seat, manager: manager.clone(), pointer: None, keyboard: None, devices: Vec::new(),
-        max_devices: if mutter { 2 } else { 1 }, offer: None, pos: (0.0, 0.0), dropped: false, own: false,
+        shared,
+        seat,
+        manager: manager.clone(),
+        pointer: None,
+        keyboard: None,
+        devices: Vec::new(),
+        max_devices: if mutter { 2 } else { 1 },
+        offer: None,
+        pos: (0.0, 0.0),
+        dropped: false,
+        own: false,
     };
     // delivers the seat capabilities; pointer and keyboard are created once the seat has them
     queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
@@ -544,31 +664,64 @@ fn run(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State, stop
             return;
         }
         let _ = conn.flush();
-        let Some(guard) = queue.prepare_read() else { continue };
-        let mut fds = [libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        let mut fds = [libc::pollfd {
+            fd: guard.connection_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        }];
         // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
         if n > 0 {
             if guard.read().is_err() {
                 return;
             }
-        } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+        } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+        {
             return;
         }
     }
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for State {
-    fn event(_: &mut Self, _: &WlRegistry, _: <WlRegistry as Proxy>::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WlRegistry,
+        _: <WlRegistry as Proxy>::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<WlDataDeviceManager, ()> for State {
-    fn event(_: &mut Self, _: &WlDataDeviceManager, _: <WlDataDeviceManager as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    fn event(
+        _: &mut Self,
+        _: &WlDataDeviceManager,
+        _: <WlDataDeviceManager as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
 }
 
 impl Dispatch<WlSeat, ()> for State {
-    fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
-        if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
             // a capability that goes away takes its object with it; get a new one when it returns
             if !caps.contains(wl_seat::Capability::Pointer) {
                 if let Some(p) = state.pointer.take()
@@ -596,10 +749,24 @@ impl Dispatch<WlSeat, ()> for State {
 }
 
 impl Dispatch<WlPointer, ()> for State {
-    fn event(state: &mut Self, _: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        let Ok(mut i) = state.shared.inner.lock() else { return };
+    fn event(
+        state: &mut Self,
+        _: &WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Ok(mut i) = state.shared.inner.lock() else {
+            return;
+        };
         match event {
-            wl_pointer::Event::Button { serial, button: BTN_LEFT, state: WEnum::Value(s), .. } => {
+            wl_pointer::Event::Button {
+                serial,
+                button: BTN_LEFT,
+                state: WEnum::Value(s),
+                ..
+            } => {
                 i.press = (s == wl_pointer::ButtonState::Pressed).then_some(serial);
             }
             wl_pointer::Event::Leave { .. } => i.press = None,
@@ -609,9 +776,18 @@ impl Dispatch<WlPointer, ()> for State {
 }
 
 impl Dispatch<WlKeyboard, ()> for State {
-    fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
         // focused: creating a device cannot unlink another one (see the module docs)
-        if matches!(event, wl_keyboard::Event::Enter { .. }) && state.devices.len() < state.max_devices {
+        if matches!(event, wl_keyboard::Event::Enter { .. })
+            && state.devices.len() < state.max_devices
+        {
             let device = state.manager.get_data_device(&state.seat, qh, ());
             if let Ok(mut i) = state.shared.inner.lock() {
                 i.device.get_or_insert_with(|| device.clone());
@@ -622,7 +798,14 @@ impl Dispatch<WlKeyboard, ()> for State {
 }
 
 impl Dispatch<WlDataSource, Arc<Payload>> for State {
-    fn event(state: &mut Self, source: &WlDataSource, event: wl_data_source::Event, payload: &Arc<Payload>, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        source: &WlDataSource,
+        event: wl_data_source::Event,
+        payload: &Arc<Payload>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 // a destination may ask again and again during one drag: share the payload and
@@ -632,10 +815,12 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
                     return;
                 }
                 let payload = payload.clone();
-                let spawned = std::thread::Builder::new().name("cockpit-dnd-send".into()).spawn(move || {
-                    write_pipe(fd, payload.for_mime(&mime_type).unwrap_or_default());
-                    SENDS.fetch_sub(1, Ordering::AcqRel);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("cockpit-dnd-send".into())
+                    .spawn(move || {
+                        write_pipe(fd, payload.for_mime(&mime_type).unwrap_or_default());
+                        SENDS.fetch_sub(1, Ordering::AcqRel);
+                    });
                 if spawned.is_err() {
                     SENDS.fetch_sub(1, Ordering::AcqRel);
                 }
@@ -658,7 +843,14 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
 }
 
 impl Dispatch<WlDataOffer, OfferData> for State {
-    fn event(_: &mut Self, _: &WlDataOffer, event: wl_data_offer::Event, data: &OfferData, _: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        _: &mut Self,
+        _: &WlDataOffer,
+        event: wl_data_offer::Event,
+        data: &OfferData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
             wl_data_offer::Event::Offer { mime_type } => {
                 // only the types Cockpit reads are kept (a source may advertise any number)
@@ -669,16 +861,27 @@ impl Dispatch<WlDataOffer, OfferData> for State {
                     m.push(mime_type);
                 }
             }
-            wl_data_offer::Event::Action { dnd_action: WEnum::Value(a) } => data.action.store(a.bits(), Ordering::Release),
+            wl_data_offer::Event::Action {
+                dnd_action: WEnum::Value(a),
+            } => data.action.store(a.bits(), Ordering::Release),
             _ => {}
         }
     }
 }
 
 impl Dispatch<WlDataDevice, ()> for State {
-    fn event(state: &mut Self, _: &WlDataDevice, event: wl_data_device::Event, _: &(), conn: &Connection, _: &QueueHandle<Self>) {
+    fn event(
+        state: &mut Self,
+        _: &WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
         match event {
-            wl_data_device::Event::Enter { serial, x, y, id, .. } => {
+            wl_data_device::Event::Enter {
+                serial, x, y, id, ..
+            } => {
                 if let Some((old, _)) = state.offer.take() {
                     old.destroy();
                 }
@@ -686,9 +889,22 @@ impl Dispatch<WlDataDevice, ()> for State {
                 state.own = false;
                 state.pos = (x, y);
                 if let Some(offer) = id {
-                    let has = |mime: &str| offer.data::<OfferData>().is_some_and(|d| d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == mime)));
+                    let has = |mime: &str| {
+                        offer.data::<OfferData>().is_some_and(|d| {
+                            d.mimes.lock().is_ok_and(|m| m.iter().any(|m| m == mime))
+                        })
+                    };
                     let files = has(URI_LIST);
-                    let own_drag = if has(OWN_MIME) { state.shared.inner.lock().ok().and_then(|i| i.own_drag.clone()) } else { None };
+                    let own_drag = if has(OWN_MIME) {
+                        state
+                            .shared
+                            .inner
+                            .lock()
+                            .ok()
+                            .and_then(|i| i.own_drag.clone())
+                    } else {
+                        None
+                    };
                     if let Some(drag) = own_drag {
                         offer.accept(serial, Some(OWN_MIME.into()));
                         offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
@@ -721,13 +937,19 @@ impl Dispatch<WlDataDevice, ()> for State {
                     offer.destroy();
                 }
                 if accepted && !std::mem::take(&mut state.dropped) {
-                    state.shared.push(if state.own { Incoming::OwnLeave } else { Incoming::Leave });
+                    state.shared.push(if state.own {
+                        Incoming::OwnLeave
+                    } else {
+                        Incoming::Leave
+                    });
                 }
                 state.dropped = false;
                 state.own = false;
             }
             wl_data_device::Event::Drop => {
-                let Some((offer, accepted)) = state.offer.take() else { return };
+                let Some((offer, accepted)) = state.offer.take() else {
+                    return;
+                };
                 if !accepted {
                     offer.destroy();
                     return;
@@ -736,12 +958,17 @@ impl Dispatch<WlDataDevice, ()> for State {
                 if state.own {
                     // the files are already ours: finish (when an action was negotiated) and let
                     // the internal drop targets handle it
-                    if offer.data::<OfferData>().is_some_and(|d| d.action.load(Ordering::Acquire) != 0) {
+                    if offer
+                        .data::<OfferData>()
+                        .is_some_and(|d| d.action.load(Ordering::Acquire) != 0)
+                    {
                         offer.finish();
                     }
                     offer.destroy();
                     let _ = conn.flush();
-                    state.shared.push(Incoming::OwnDrop(state.pos.0, state.pos.1));
+                    state
+                        .shared
+                        .push(Incoming::OwnDrop(state.pos.0, state.pos.1));
                     return;
                 }
                 let id = state.shared.inner.lock().map(|mut i| {
@@ -749,7 +976,9 @@ impl Dispatch<WlDataDevice, ()> for State {
                     i.next_drop
                 });
                 let id = id.unwrap_or_default();
-                state.shared.push(Incoming::DropBegin(state.pos.0, state.pos.1, id));
+                state
+                    .shared
+                    .push(Incoming::DropBegin(state.pos.0, state.pos.1, id));
                 receive_drop(conn.clone(), offer, state.pos, id, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
@@ -761,7 +990,13 @@ impl Dispatch<WlDataDevice, ()> for State {
 }
 
 /// Read the uri list of a dropped offer on a helper thread, then finish it.
-fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), id: u64, shared: Arc<Shared>) {
+fn receive_drop(
+    conn: Connection,
+    offer: WlDataOffer,
+    (x, y): (f64, f64),
+    id: u64,
+    shared: Arc<Shared>,
+) {
     let Ok((mut reader, writer)) = std::io::pipe() else {
         offer.destroy();
         return;
@@ -774,15 +1009,24 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), id: u6
         let read = read_pipe(&mut reader, MAX_OFFER_BYTES, &shared.closing);
         let ok = read.is_some();
         let buf = read.unwrap_or_default();
-        let action = offer.data::<OfferData>().map_or(0, |d| d.action.load(Ordering::Acquire));
+        let action = offer
+            .data::<OfferData>()
+            .map_or(0, |d| d.action.load(Ordering::Acquire));
         let moved = action == DndAction::Move.bits();
         // no negotiated action is a cancelled drop: nothing to copy
-        let paths = if action == 0 || !ok { Vec::new() } else { parse_uri_list(&buf) };
+        let paths = if action == 0 || !ok {
+            Vec::new()
+        } else {
+            parse_uri_list(&buf)
+        };
         // A copy is finished only once the app starts an operation (the drop menu may still be
         // cancelled), so it is held. Finishing is a protocol error without an action, and a
         // finished move lets the source delete its data before Cockpit's own move has run:
         // moves are never finished (the source sees a cancel and keeps its files).
-        let held = if !paths.is_empty() && action == DndAction::Copy.bits() && !shared.closing.load(Ordering::Acquire) {
+        let held = if !paths.is_empty()
+            && action == DndAction::Copy.bits()
+            && !shared.closing.load(Ordering::Acquire)
+        {
             shared.inner.lock().ok().map(|mut i| {
                 i.next_offer += 1;
                 let id = i.next_offer;
@@ -797,7 +1041,16 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, (x, y): (f64, f64), id: u6
             let _ = conn.flush();
         }
         // an empty drop still ends the hover state
-        shared.push(Incoming::Drop(x, y, NativeDrop { id, paths, moved, offer: held }));
+        shared.push(Incoming::Drop(
+            x,
+            y,
+            NativeDrop {
+                id,
+                paths,
+                moved,
+                offer: held,
+            },
+        ));
     });
     if let Ok(mut w) = sh.workers.lock() {
         w.retain(|t| !t.is_finished());
@@ -845,7 +1098,11 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let mut i = 0;
     while i < b.len() {
         let hex = |c: u8| (c as char).to_digit(16);
-        match (b[i], b.get(i + 1).copied().and_then(hex), b.get(i + 2).copied().and_then(hex)) {
+        match (
+            b[i],
+            b.get(i + 1).copied().and_then(hex),
+            b.get(i + 2).copied().and_then(hex),
+        ) {
             (b'%', Some(h), Some(l)) => {
                 out.push((h * 16 + l) as u8);
                 i += 3;
@@ -879,21 +1136,33 @@ mod tests {
 
     #[test]
     fn uri_lists_are_deduplicated_and_capped() {
-        assert_eq!(parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n"), vec![PathBuf::from("/a"), PathBuf::from("/b")]);
-        let many: String = (0..MAX_DROP_PATHS + 50).map(|i| format!("file:///f{i}\n")).collect();
+        assert_eq!(
+            parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n"),
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        let many: String = (0..MAX_DROP_PATHS + 50)
+            .map(|i| format!("file:///f{i}\n"))
+            .collect();
         assert_eq!(parse_uri_list(many.as_bytes()).len(), MAX_DROP_PATHS);
     }
 
     #[test]
     fn truncated_offers_keep_complete_lines() {
         let (mut r, mut w) = std::io::pipe().unwrap();
-        w.write_all(b"file:///a\nfile:///home/u/report.pdf\n").unwrap();
+        w.write_all(b"file:///a\nfile:///home/u/report.pdf\n")
+            .unwrap();
         drop(w);
-        assert_eq!(read_pipe(&mut r, 20, &AtomicBool::new(false)).unwrap(), b"file:///a\n");
+        assert_eq!(
+            read_pipe(&mut r, 20, &AtomicBool::new(false)).unwrap(),
+            b"file:///a\n"
+        );
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\n").unwrap();
         drop(w);
-        assert_eq!(read_pipe(&mut r, 1 << 20, &AtomicBool::new(false)).unwrap(), b"file:///a\n");
+        assert_eq!(
+            read_pipe(&mut r, 1 << 20, &AtomicBool::new(false)).unwrap(),
+            b"file:///a\n"
+        );
     }
 
     #[test]
@@ -907,7 +1176,10 @@ mod tests {
             odd,
         ] {
             let uri = file_uri(&p);
-            assert!(uri.is_ascii() && !uri.contains(' ') && !uri[7..].contains(['#', '?']), "{uri}");
+            assert!(
+                uri.is_ascii() && !uri.contains(' ') && !uri[7..].contains(['#', '?']),
+                "{uri}"
+            );
             assert_eq!(uri_to_path(&uri).as_deref(), Some(p.as_path()));
         }
         assert_eq!(file_uri(Path::new("/a b/%")), "file:///a%20b/%25");
@@ -931,17 +1203,29 @@ mod tests {
     #[test]
     fn uri_list_parsing() {
         let body = b"# a comment\r\nfile:///a%20b\r\n\r\nhttps://example.com/\r\nfile:///c\nfile:///d%23e\r\n";
-        assert_eq!(parse_uri_list(body), vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]);
+        assert_eq!(
+            parse_uri_list(body),
+            vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]
+        );
         assert!(parse_uri_list(b"").is_empty());
     }
 
     #[test]
     fn payload_formats() {
         let p = Payload::new(&[PathBuf::from("/a b"), PathBuf::from("/c")]);
-        assert_eq!(p.for_mime(URI_LIST), Some(&b"file:///a%20b\r\nfile:///c\r\n"[..]));
-        assert_eq!(p.for_mime("x-special/gnome-copied-files"), Some(&b"copy\nfile:///a%20b\nfile:///c"[..]));
+        assert_eq!(
+            p.for_mime(URI_LIST),
+            Some(&b"file:///a%20b\r\nfile:///c\r\n"[..])
+        );
+        assert_eq!(
+            p.for_mime("x-special/gnome-copied-files"),
+            Some(&b"copy\nfile:///a%20b\nfile:///c"[..])
+        );
         assert_eq!(p.for_mime("text/plain"), Some(&b"/a b\n/c"[..]));
         assert_eq!(p.for_mime("image/png"), None);
-        assert_eq!(parse_uri_list(&p.uri_list), vec![PathBuf::from("/a b"), "/c".into()]);
+        assert_eq!(
+            parse_uri_list(&p.uri_list),
+            vec![PathBuf::from("/a b"), "/c".into()]
+        );
     }
 }

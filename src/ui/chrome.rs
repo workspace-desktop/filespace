@@ -16,8 +16,8 @@ use crate::commands::CommandId;
 use crate::ui::{Shared, Theme};
 use egui::viewport::ResizeDirection;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-    ViewportCommand, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
+    StrokeKind, Ui, ViewportCommand, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::sync::OnceLock;
@@ -56,14 +56,17 @@ pub fn rounded_supported() -> bool {
     *V.get_or_init(|| {
         csd()
             && env_flag("COCKPIT_ROUNDED").unwrap_or_else(|| {
-                std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("WAYLAND_SOCKET").is_some()
+                std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_SOCKET").is_some()
             })
     })
 }
 
 /// Viewport options for the main window (used by `main.rs`).
 pub fn viewport(builder: egui::ViewportBuilder) -> egui::ViewportBuilder {
-    builder.with_decorations(!csd()).with_transparent(rounded_supported())
+    builder
+        .with_decorations(!csd())
+        .with_transparent(rounded_supported())
 }
 
 /// Clear color of the window: fully transparent so the rounded corners show the desktop.
@@ -73,12 +76,18 @@ pub fn clear_color() -> [f32; 4] {
 }
 
 fn maximized(ctx: &egui::Context) -> bool {
-    ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false))
+    ctx.input(|i| {
+        i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)
+    })
 }
 
 /// Current window corner radius (0 when maximized/fullscreen or unsupported).
 pub fn window_radius(ctx: &egui::Context) -> f32 {
-    if rounded_supported() && !maximized(ctx) { WINDOW_RADIUS } else { 0.0 }
+    if rounded_supported() && !maximized(ctx) {
+        WINDOW_RADIUS
+    } else {
+        0.0
+    }
 }
 
 /// Corner radius for `rect`: the window radius on each corner of `rect` that coincides with a
@@ -109,7 +118,12 @@ pub fn corners(ctx: &egui::Context, rect: Rect) -> CornerRadius {
 pub fn corners_at(ctx: &egui::Context, nw: bool, ne: bool, sw: bool, se: bool) -> CornerRadius {
     let v = window_radius(ctx) as u8;
     let f = |b: bool| if b { v } else { 0 };
-    CornerRadius { nw: f(nw), ne: f(ne), sw: f(sw), se: f(se) }
+    CornerRadius {
+        nw: f(nw),
+        ne: f(ne),
+        sw: f(sw),
+        se: f(se),
+    }
 }
 
 /// Header bar background.
@@ -167,7 +181,10 @@ fn compositor_grab(ctx: &egui::Context) {
 
 /// Call from `App::raw_input_hook`: releases the primary button after a move/resize handoff.
 pub fn release_after_grab(ctx: &egui::Context, raw: &mut egui::RawInput) {
-    if !ctx.data_mut(|d| d.remove_temp::<bool>(grab_id())).unwrap_or(false) {
+    if !ctx
+        .data_mut(|d| d.remove_temp::<bool>(grab_id()))
+        .unwrap_or(false)
+    {
         return;
     }
     let (pos, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
@@ -219,7 +236,8 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let mut x = x;
     for c in controls(names) {
-        let hit = Rect::from_center_size(pos2(x + CONTROL_STEP / 2.0, cy), vec2(CONTROL_STEP, BUTTON));
+        let hit =
+            Rect::from_center_size(pos2(x + CONTROL_STEP / 2.0, cy), vec2(CONTROL_STEP, BUTTON));
         x += CONTROL_STEP;
         let id = Id::new(("cockpit-window-control", c as u8));
         let resp = ui.interact(hit, id, Sense::click());
@@ -233,7 +251,11 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
             0.10
         };
         let p = ui.painter();
-        p.circle_filled(circle.center(), CONTROL_D / 2.0, theme.text.gamma_multiply(k));
+        p.circle_filled(
+            circle.center(),
+            CONTROL_D / 2.0,
+            theme.text.gamma_multiply(k),
+        );
         let fg = theme.text;
         let stroke = Stroke::new(1.3, fg);
         let o = circle.center();
@@ -248,14 +270,27 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
             }
             Control::Maximize if is_max => {
                 // restore: two overlapping squares
-                let back = Rect::from_min_size(o + vec2(-s + 2.0, -s - 0.5), vec2(2.0 * s - 2.0, 2.0 * s - 2.0));
-                let front = Rect::from_min_size(o + vec2(-s, -s + 1.5), vec2(2.0 * s - 2.0, 2.0 * s - 2.0));
+                let back = Rect::from_min_size(
+                    o + vec2(-s + 2.0, -s - 0.5),
+                    vec2(2.0 * s - 2.0, 2.0 * s - 2.0),
+                );
+                let front =
+                    Rect::from_min_size(o + vec2(-s, -s + 1.5), vec2(2.0 * s - 2.0, 2.0 * s - 2.0));
                 p.rect_stroke(back, 1.0, stroke, StrokeKind::Middle);
-                p.rect_filled(front.expand(1.0), 1.0, theme.text.gamma_multiply(k).blend_over(header_bg(theme)));
+                p.rect_filled(
+                    front.expand(1.0),
+                    1.0,
+                    theme.text.gamma_multiply(k).blend_over(header_bg(theme)),
+                );
                 p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
             }
             Control::Maximize => {
-                p.rect_stroke(Rect::from_center_size(o, vec2(2.0 * s, 2.0 * s)), 1.5, stroke, StrokeKind::Middle);
+                p.rect_stroke(
+                    Rect::from_center_size(o, vec2(2.0 * s, 2.0 * s)),
+                    1.5,
+                    stroke,
+                    StrokeKind::Middle,
+                );
             }
         }
         if resp.clicked() {
@@ -285,15 +320,35 @@ impl BlendOver for Color32 {
     fn blend_over(self, bg: Color32) -> Color32 {
         let a = self.a() as f32 / 255.0;
         let c = |s: u8, d: u8| (s as f32 + d as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-        Color32::from_rgb(c(self.r(), bg.r()), c(self.g(), bg.g()), c(self.b(), bg.b()))
+        Color32::from_rgb(
+            c(self.r(), bg.r()),
+            c(self.g(), bg.g()),
+            c(self.b(), bg.b()),
+        )
     }
 }
 
 // ================================================================================== header buttons
 
 /// Flat rounded header button with a Phosphor glyph.
-pub fn header_button(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, active: bool, theme: &Theme) -> Response {
-    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+pub fn header_button(
+    ui: &Ui,
+    rect: Rect,
+    id: Id,
+    glyph: &str,
+    enabled: bool,
+    active: bool,
+    theme: &Theme,
+) -> Response {
+    let resp = ui.interact(
+        rect,
+        id,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
@@ -301,8 +356,18 @@ pub fn header_button(ui: &Ui, rect: Rect, id: Id, glyph: &str, enabled: bool, ac
     } else if let Some(c) = button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
         p.rect_filled(rect, 8.0, c);
     }
-    let color = if !enabled { theme.text_dim.gamma_multiply(0.45) } else { theme.text };
-    p.text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(17.0), color);
+    let color = if !enabled {
+        theme.text_dim.gamma_multiply(0.45)
+    } else {
+        theme.text
+    };
+    p.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(17.0),
+        color,
+    );
     resp
 }
 
@@ -313,10 +378,26 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
     if with_toggle {
         let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
         x += BUTTON + 4.0;
-        let b = header_button(ui, r, Id::new("cockpit-sidebar-toggle"), ph::SIDEBAR_SIMPLE, true, false, theme);
+        let b = header_button(
+            ui,
+            r,
+            Id::new("cockpit-sidebar-toggle"),
+            ph::SIDEBAR_SIMPLE,
+            true,
+            false,
+            theme,
+        );
         let sc = sh.shortcut(CommandId::ToggleSidebar);
-        let tip = if sh.cfg.show_sidebar { "Hide sidebar" } else { "Show sidebar" };
-        let b = if sc.is_empty() { b.on_hover_text(tip) } else { b.on_hover_text(format!("{tip}  ({sc})")) };
+        let tip = if sh.cfg.show_sidebar {
+            "Hide sidebar"
+        } else {
+            "Show sidebar"
+        };
+        let b = if sc.is_empty() {
+            b.on_hover_text(tip)
+        } else {
+            b.on_hover_text(format!("{tip}  ({sc})"))
+        };
         if b.clicked() {
             sh.run(CommandId::ToggleSidebar);
         }
@@ -326,26 +407,35 @@ pub fn app_buttons(ui: &Ui, sh: &mut Shared, x: f32, cy: f32, with_toggle: bool)
 
 /// The application ("hamburger") menu.
 pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
-    let b = header_button(ui, rect, Id::new(("cockpit-main-menu", rect.min.x as i32)), ph::LIST, true, false, sh.theme);
+    let b = header_button(
+        ui,
+        rect,
+        Id::new(("cockpit-main-menu", rect.min.x as i32)),
+        ph::LIST,
+        true,
+        false,
+        sh.theme,
+    );
     let b = b.on_hover_text("Main menu");
     egui::Popup::menu(&b).show(|ui| {
         ui.set_min_width(240.0);
-        let item = |ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId| {
-            let mark = match checked {
-                Some(true) => format!("{}  ", ph::CHECK),
-                Some(false) => "\u{2003}  ".to_string(),
-                None => String::new(),
+        let item =
+            |ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId| {
+                let mark = match checked {
+                    Some(true) => format!("{}  ", ph::CHECK),
+                    Some(false) => "\u{2003}  ".to_string(),
+                    None => String::new(),
+                };
+                let sc = sh.shortcut(cmd);
+                let mut btn = egui::Button::new(format!("{mark}{label}"));
+                if !sc.is_empty() {
+                    btn = btn.shortcut_text(egui::RichText::new(sc).weak());
+                }
+                if ui.add(btn).clicked() {
+                    sh.run(cmd);
+                    ui.close();
+                }
             };
-            let sc = sh.shortcut(cmd);
-            let mut btn = egui::Button::new(format!("{mark}{label}"));
-            if !sc.is_empty() {
-                btn = btn.shortcut_text(egui::RichText::new(sc).weak());
-            }
-            if ui.add(btn).clicked() {
-                sh.run(cmd);
-                ui.close();
-            }
-        };
         item(ui, sh, None, "New Window", CommandId::OpenInNewWindow);
         item(ui, sh, None, "New Tab", CommandId::NewTab);
         ui.separator();
@@ -356,7 +446,13 @@ pub fn main_menu_button(ui: &Ui, sh: &mut Shared, rect: Rect) {
         item(ui, sh, Some(side), "Sidebar", CommandId::ToggleSidebar);
         item(ui, sh, Some(insp), "Inspector", CommandId::ToggleInspector);
         ui.separator();
-        item(ui, sh, Some(sh.cfg.show_diagnostics), "Performance overlay", CommandId::ToggleDiagnostics);
+        item(
+            ui,
+            sh,
+            Some(sh.cfg.show_diagnostics),
+            "Performance overlay",
+            CommandId::ToggleDiagnostics,
+        );
         item(ui, sh, None, "Command Palette", CommandId::CommandPalette);
         item(ui, sh, None, "Preferences", CommandId::Options);
         item(ui, sh, None, "About Cockpit", CommandId::About);
@@ -383,7 +479,11 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
     painter.rect_filled(rect, corners(&ctx, rect), header_bg(theme));
-    let drag = drag_region(ui, rect, Id::new(("cockpit-side-header", side == Side::Sidebar)));
+    let drag = drag_region(
+        ui,
+        rect,
+        Id::new(("cockpit-side-header", side == Side::Sidebar)),
+    );
     drop(drag);
     let cy = rect.center().y;
     match side {
@@ -392,7 +492,15 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
             let x = if x > rect.left() + 8.0 { x + 6.0 } else { x };
             // toggle on the left, main menu on the right edge
             let r = Rect::from_center_size(pos2(x + BUTTON / 2.0, cy), vec2(BUTTON, BUTTON));
-            let b = header_button(ui, r, Id::new("cockpit-sidebar-toggle"), ph::SIDEBAR_SIMPLE, true, false, theme);
+            let b = header_button(
+                ui,
+                r,
+                Id::new("cockpit-sidebar-toggle"),
+                ph::SIDEBAR_SIMPLE,
+                true,
+                false,
+                theme,
+            );
             let sc = sh.shortcut(CommandId::ToggleSidebar);
             let b = if sc.is_empty() {
                 b.on_hover_text("Hide sidebar")
@@ -405,11 +513,20 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
         }
         Side::Inspector => {
             let w = controls_width(&theme.window_buttons_right);
-            window_controls(ui, theme, &theme.window_buttons_right, rect.right() - 8.0 - w, cy);
+            window_controls(
+                ui,
+                theme,
+                &theme.window_buttons_right,
+                rect.right() - 8.0 - w,
+                cy,
+            );
             main_menu_button(
                 ui,
                 sh,
-                Rect::from_center_size(pos2(rect.right() - 12.0 - w - BUTTON / 2.0, cy), vec2(BUTTON, BUTTON)),
+                Rect::from_center_size(
+                    pos2(rect.right() - 12.0 - w - BUTTON / 2.0, cy),
+                    vec2(BUTTON, BUTTON),
+                ),
             );
         }
     }
@@ -429,8 +546,13 @@ pub fn window_frame(ui: &mut Ui, theme: &Theme) {
     let win = ctx.content_rect();
     let radius = window_radius(&ctx);
     if !maximized(&ctx) {
-        let c = if theme.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(46) };
-        ui.painter().rect_stroke(win, radius, Stroke::new(1.0, c), StrokeKind::Inside);
+        let c = if theme.dark {
+            Color32::from_white_alpha(22)
+        } else {
+            Color32::from_black_alpha(46)
+        };
+        ui.painter()
+            .rect_stroke(win, radius, Stroke::new(1.0, c), StrokeKind::Inside);
         resize_borders(ui, win);
     }
 }
@@ -441,26 +563,46 @@ fn resize_borders(ui: &Ui, win: Rect) {
     let zones: [(D, Rect, CursorIcon); 8] = [
         (
             D::North,
-            Rect::from_min_max(pos2(win.left() + c, win.top()), pos2(win.right() - c, win.top() + e)),
+            Rect::from_min_max(
+                pos2(win.left() + c, win.top()),
+                pos2(win.right() - c, win.top() + e),
+            ),
             CursorIcon::ResizeNorth,
         ),
         (
             D::South,
-            Rect::from_min_max(pos2(win.left() + c, win.bottom() - e), pos2(win.right() - c, win.bottom())),
+            Rect::from_min_max(
+                pos2(win.left() + c, win.bottom() - e),
+                pos2(win.right() - c, win.bottom()),
+            ),
             CursorIcon::ResizeSouth,
         ),
         (
             D::West,
-            Rect::from_min_max(pos2(win.left(), win.top() + c), pos2(win.left() + e, win.bottom() - c)),
+            Rect::from_min_max(
+                pos2(win.left(), win.top() + c),
+                pos2(win.left() + e, win.bottom() - c),
+            ),
             CursorIcon::ResizeWest,
         ),
         (
             D::East,
-            Rect::from_min_max(pos2(win.right() - e, win.top() + c), pos2(win.right(), win.bottom() - c)),
+            Rect::from_min_max(
+                pos2(win.right() - e, win.top() + c),
+                pos2(win.right(), win.bottom() - c),
+            ),
             CursorIcon::ResizeEast,
         ),
-        (D::NorthWest, Rect::from_min_size(win.min, vec2(c, c)), CursorIcon::ResizeNorthWest),
-        (D::NorthEast, Rect::from_min_size(pos2(win.right() - c, win.top()), vec2(c, c)), CursorIcon::ResizeNorthEast),
+        (
+            D::NorthWest,
+            Rect::from_min_size(win.min, vec2(c, c)),
+            CursorIcon::ResizeNorthWest,
+        ),
+        (
+            D::NorthEast,
+            Rect::from_min_size(pos2(win.right() - c, win.top()), vec2(c, c)),
+            CursorIcon::ResizeNorthEast,
+        ),
         (
             D::SouthWest,
             Rect::from_min_size(pos2(win.left(), win.bottom() - c), vec2(c, c)),
@@ -478,7 +620,8 @@ fn resize_borders(ui: &Ui, win: Rect) {
             ui.ctx().set_cursor_icon(cursor);
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(dir));
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(dir));
             compositor_grab(ui.ctx());
         }
     }

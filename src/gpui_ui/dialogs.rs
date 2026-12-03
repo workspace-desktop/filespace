@@ -20,7 +20,10 @@ impl Cockpit {
     pub(super) fn consume_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(popup) = self.core.popup.take() {
             let (modal, text) = match popup {
-                Popup::GoTo(_) => (Modal::GoTo, self.core.ws.tab().location.to_string_lossy().into_owned()),
+                Popup::GoTo(_) => (
+                    Modal::GoTo,
+                    self.core.ws.tab().location.to_string_lossy().into_owned(),
+                ),
                 Popup::Palette(_) => (Modal::Palette, String::new()),
                 Popup::Options(_) => (Modal::Settings, String::new()),
                 Popup::Dialog(dialog) => {
@@ -36,7 +39,8 @@ impl Cockpit {
             self.fields.clear();
             self.field_subscriptions.clear();
             if let Modal::Dialog(Dialog::Properties { paths }) = &modal {
-                self.properties = super::properties::Properties::load(paths.clone(), self.bridge.clone());
+                self.properties =
+                    super::properties::Properties::load(paths.clone(), self.bridge.clone());
             }
             if let Modal::Dialog(Dialog::OpenWith { paths, .. }) = &modal {
                 self.app_choices = None;
@@ -45,8 +49,14 @@ impl Cockpit {
                 let paths = paths.clone();
                 let bridge = self.bridge.clone();
                 std::thread::spawn(move || {
-                    let mime = paths.first().map(|p| crate::fs::launch::mime_of(p)).unwrap_or_default();
-                    let choices = (crate::fs::launch::apps_for_mime(&mime), crate::fs::launch::all_apps());
+                    let mime = paths
+                        .first()
+                        .map(|p| crate::fs::launch::mime_of(p))
+                        .unwrap_or_default();
+                    let choices = (
+                        crate::fs::launch::apps_for_mime(&mime),
+                        crate::fs::launch::all_apps(),
+                    );
                     *slot.lock().unwrap() = Some(choices);
                     crate::ui::wake::request(&bridge);
                 });
@@ -89,19 +99,23 @@ impl Cockpit {
                     .go_items
                     .get(self.modal_index)
                     .map(|i| i.path.clone())
-                    .unwrap_or_else(|| crate::ui::goto::resolve_input(&text, &self.core.ws.tab().location)),
+                    .unwrap_or_else(|| {
+                        crate::ui::goto::resolve_input(&text, &self.core.ws.tab().location)
+                    }),
                 dest: Destination::CurrentTab,
             }),
-            Modal::Palette => crate::ui::palette::native_commands(&text, &self.core.cfg, &self.bridge)
-                .into_iter()
-                .nth(self.modal_index)
-                .map(Action::Run),
+            Modal::Palette => {
+                crate::ui::palette::native_commands(&text, &self.core.cfg, &self.bridge)
+                    .into_iter()
+                    .nth(self.modal_index)
+                    .map(Action::Run)
+            }
             Modal::Batch(state) => {
                 if state.error_count() > 0 {
                     self.modal = Some(Modal::Batch(state));
-                    self.core
-                        .actions
-                        .push(Action::Toast("Resolve invalid or conflicting names before renaming".into()));
+                    self.core.actions.push(Action::Toast(
+                        "Resolve invalid or conflicting names before renaming".into(),
+                    ));
                     self.tick(cx);
                     return;
                 }
@@ -119,11 +133,20 @@ impl Cockpit {
                 None
             }
             Modal::KeyBinding(command) => {
-                let keys: Vec<_> =
-                    text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-                if keys.iter().any(|s| crate::commands::Chord::parse(s).is_none()) {
+                let keys: Vec<_> = text
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if keys
+                    .iter()
+                    .any(|s| crate::commands::Chord::parse(s).is_none())
+                {
                     self.modal = Some(Modal::KeyBinding(command));
-                    self.core.actions.push(Action::Toast("Invalid shortcut".into()));
+                    self.core
+                        .actions
+                        .push(Action::Toast("Invalid shortcut".into()));
                     self.tick(cx);
                     return;
                 }
@@ -139,7 +162,12 @@ impl Cockpit {
                 let text = text.trim().to_owned();
                 let layouts = self.core.user.layouts.keys().cloned().collect::<Vec<_>>();
                 if let Err(error) = crate::ui::dialogs::validate_prompt(&kind, &text, &layouts) {
-                    self.modal = Some(Modal::Dialog(Dialog::Prompt { title, text, kind, just_opened: false }));
+                    self.modal = Some(Modal::Dialog(Dialog::Prompt {
+                        title,
+                        text,
+                        kind,
+                        just_opened: false,
+                    }));
                     self.core.actions.push(Action::Toast(error));
                     self.tick(cx);
                     return;
@@ -150,12 +178,19 @@ impl Cockpit {
                     PromptKind::SaveLayout => Action::SaveLayout(text),
                 })
             }
-            Modal::Dialog(Dialog::Compress { sources, dir, format, .. }) => {
-                match crate::ui::dialogs::validate_compress(&dir, &text, format) {
-                    Ok(dest) => Some(Action::Compress { sources, dest, format }),
-                    Err(error) => Some(Action::Toast(error)),
-                }
-            }
+            Modal::Dialog(Dialog::Compress {
+                sources,
+                dir,
+                format,
+                ..
+            }) => match crate::ui::dialogs::validate_compress(&dir, &text, format) {
+                Ok(dest) => Some(Action::Compress {
+                    sources,
+                    dest,
+                    format,
+                }),
+                Err(error) => Some(Action::Toast(error)),
+            },
             _ => picked,
         };
         self.focus.focus(window);
@@ -190,9 +225,9 @@ impl Cockpit {
             Modal::Batch(_) => "Batch rename",
             Modal::Types => "File types",
             Modal::Dialog(dialog) => match dialog {
-                Dialog::Confirm { title, .. } | Dialog::Prompt { title, .. } | Dialog::Message { title, .. } => {
-                    title.as_str()
-                }
+                Dialog::Confirm { title, .. }
+                | Dialog::Prompt { title, .. }
+                | Dialog::Message { title, .. } => title.as_str(),
                 Dialog::Properties { .. } => "Properties",
                 Dialog::OpenWith { .. } => "Open with",
                 Dialog::SearchTabs { .. } => "Search tabs",
@@ -218,11 +253,13 @@ impl Cockpit {
                     .justify_between()
                     .items_center()
                     .child(div().text_size(px(18.)).child(title.to_owned()))
-                    .child(div().id("dismiss").px_2().child("×").on_click(cx.listener(|this, _, w, cx| {
-                        this.modal = None;
-                        this.focus.focus(w);
-                        cx.notify();
-                    }))),
+                    .child(div().id("dismiss").px_2().child("×").on_click(cx.listener(
+                        |this, _, w, cx| {
+                            this.modal = None;
+                            this.focus.focus(w);
+                            cx.notify();
+                        },
+                    ))),
             );
         if matches!(
             modal,
@@ -243,7 +280,14 @@ impl Cockpit {
             content = content.child(Input::new(&self.input));
         }
         let query = self.input.read(cx).value().to_lowercase();
-        let mut rows = div().id("modal-scroll").overflow_y_scroll().min_h_0().flex_1().flex().flex_col().gap_1();
+        let mut rows = div()
+            .id("modal-scroll")
+            .overflow_y_scroll()
+            .min_h_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1();
         match modal {
             Modal::GoTo => {
                 for (index, item) in self.go_items.iter().enumerate() {
@@ -253,7 +297,9 @@ impl Cockpit {
                             .id(index)
                             .px_2()
                             .py_2()
-                            .when(index == self.modal_index, |s| s.bg(color(self.core.theme.selection)))
+                            .when(index == self.modal_index, |s| {
+                                s.bg(color(self.core.theme.selection))
+                            })
                             .child(item.label.clone())
                             .child(
                                 div()
@@ -263,50 +309,73 @@ impl Cockpit {
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.modal = None;
-                                this.action(Action::Open { path: path.clone(), dest: Destination::CurrentTab }, w, cx);
+                                this.action(
+                                    Action::Open {
+                                        path: path.clone(),
+                                        dest: Destination::CurrentTab,
+                                    },
+                                    w,
+                                    cx,
+                                );
                             })),
                     );
                 }
             }
             Modal::Palette => {
                 for (index, command) in
-                    crate::ui::palette::native_commands(&query, &self.core.cfg, &self.bridge).into_iter().enumerate()
+                    crate::ui::palette::native_commands(&query, &self.core.cfg, &self.bridge)
+                        .into_iter()
+                        .enumerate()
                 {
                     rows = rows.child(
                         div()
                             .id(index)
                             .px_2()
                             .py_2()
-                            .when(index == self.modal_index, |s| s.bg(color(self.core.theme.selection)))
+                            .when(index == self.modal_index, |s| {
+                                s.bg(color(self.core.theme.selection))
+                            })
                             .hover(|s| s.bg(rgb(0x454548)))
                             .flex()
                             .justify_between()
                             .child(format!("{}  ·  {}", command.category(), command.label()))
                             .child(
-                                div().flex().gap_3().child(self.core.cfg.keymap.keys_for(command).join(", ")).child(
-                                    div()
-                                        .id(("favorite-command", index))
-                                        .px_2()
-                                        .child(if self.core.cfg.favorite_commands.contains(&command) {
-                                            "★"
-                                        } else {
-                                            "☆"
-                                        })
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                let favorites = &mut this.core.cfg.favorite_commands;
-                                                if favorites.contains(&command) {
-                                                    favorites.retain(|c| *c != command);
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(self.core.cfg.keymap.keys_for(command).join(", "))
+                                    .child(
+                                        div()
+                                            .id(("favorite-command", index))
+                                            .px_2()
+                                            .child(
+                                                if self
+                                                    .core
+                                                    .cfg
+                                                    .favorite_commands
+                                                    .contains(&command)
+                                                {
+                                                    "★"
                                                 } else {
-                                                    favorites.push(command);
-                                                }
-                                                this.core.native_config_changed();
-                                                cx.notify();
-                                            }),
-                                        ),
-                                ),
+                                                    "☆"
+                                                },
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let favorites =
+                                                        &mut this.core.cfg.favorite_commands;
+                                                    if favorites.contains(&command) {
+                                                        favorites.retain(|c| *c != command);
+                                                    } else {
+                                                        favorites.push(command);
+                                                    }
+                                                    this.core.native_config_changed();
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                    ),
                             )
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.modal = None;
@@ -317,7 +386,8 @@ impl Cockpit {
             }
             Modal::Settings => {
                 for (index, setting) in SETTINGS.iter().enumerate().filter(|(_, s)| {
-                    s.label.to_lowercase().contains(&query) || s.description.to_lowercase().contains(&query)
+                    s.label.to_lowercase().contains(&query)
+                        || s.description.to_lowercase().contains(&query)
                 }) {
                     let value = self.setting_value(index);
                     rows = rows.child(
@@ -336,7 +406,9 @@ impl Cockpit {
                                 ),
                             )
                             .child(value)
-                            .on_click(cx.listener(move |this, _, w, cx| this.edit_setting(index, w, cx))),
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.edit_setting(index, w, cx)),
+                            ),
                     );
                 }
             }
@@ -348,9 +420,15 @@ impl Cockpit {
                     div()
                         .id("all-apps")
                         .py_2()
-                        .child(if *show_all { "Show recommended apps" } else { "Show all apps" })
+                        .child(if *show_all {
+                            "Show recommended apps"
+                        } else {
+                            "Show all apps"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(Modal::Dialog(Dialog::OpenWith { show_all, .. })) = &mut this.modal {
+                            if let Some(Modal::Dialog(Dialog::OpenWith { show_all, .. })) =
+                                &mut this.modal
+                            {
                                 *show_all = !*show_all;
                             }
                             cx.notify();
@@ -361,14 +439,23 @@ impl Cockpit {
                 }
             }
             Modal::Dialog(Dialog::Compress { format, .. }) => {
-                for (index, f) in crate::fs::archive::ArchiveFormat::ALL.into_iter().enumerate() {
+                for (index, f) in crate::fs::archive::ArchiveFormat::ALL
+                    .into_iter()
+                    .enumerate()
+                {
                     rows = rows.child(
                         div()
                             .id(index)
                             .py_2()
-                            .child(format!("{} {}", if f == *format { "●" } else { "○" }, f.label()))
+                            .child(format!(
+                                "{} {}",
+                                if f == *format { "●" } else { "○" },
+                                f.label()
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(Modal::Dialog(Dialog::Compress { format, .. })) = &mut this.modal {
+                                if let Some(Modal::Dialog(Dialog::Compress { format, .. })) =
+                                    &mut this.modal
+                                {
                                     *format = f;
                                 }
                                 cx.notify();
@@ -392,8 +479,17 @@ impl Cockpit {
                     | Dialog::NewDocument { .. }
             )
         ) {
-            for (index, (label, action)) in self.chooser(modal, &query).unwrap_or_default().into_iter().enumerate() {
-                let layout = if let Action::LoadLayout(name) = &action { Some(name.clone()) } else { None };
+            for (index, (label, action)) in self
+                .chooser(modal, &query)
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+            {
+                let layout = if let Action::LoadLayout(name) = &action {
+                    Some(name.clone())
+                } else {
+                    None
+                };
                 rows = rows.child(
                     div()
                         .id(("choice", index))
@@ -401,16 +497,24 @@ impl Cockpit {
                         .py_2()
                         .flex()
                         .justify_between()
-                        .when(index == self.modal_index, |s| s.bg(color(self.core.theme.selection)))
+                        .when(index == self.modal_index, |s| {
+                            s.bg(color(self.core.theme.selection))
+                        })
                         .child(label)
                         .when_some(layout, |s, name| {
-                            s.child(div().id(("delete-layout", index)).px_2().child("Delete").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    this.action(Action::DeleteLayout(name.clone()), w, cx);
-                                }),
-                            ))
+                            s.child(
+                                div()
+                                    .id(("delete-layout", index))
+                                    .px_2()
+                                    .child("Delete")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, w, cx| {
+                                            cx.stop_propagation();
+                                            this.action(Action::DeleteLayout(name.clone()), w, cx);
+                                        }),
+                                    ),
+                            )
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.modal = None;
@@ -425,37 +529,66 @@ impl Cockpit {
                     .flex()
                     .gap_3()
                     .py_2()
-                    .child(div().id("reset-settings").child("Reset to defaults").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            let favorites = std::mem::take(&mut this.core.cfg.favorite_commands);
-                            this.core.cfg = crate::config::Config::default();
-                            this.core.cfg.favorite_commands = favorites;
-                            this.core.native_config_changed();
-                            this.tick(cx);
-                            cx.notify();
-                        },
-                    )))
-                    .child(div().id("open-config").child("Open config folder").on_click(cx.listener(
-                        |this, _, w, cx| {
-                            let path = crate::config::config_dir();
-                            if let Err(error) = std::fs::create_dir_all(&path) {
-                                this.action(Action::Toast(error.to_string()), w, cx);
-                            } else {
-                                this.action(Action::Open { path, dest: Destination::CurrentTab }, w, cx);
-                                this.modal = None;
-                            }
-                        },
-                    ))),
+                    .child(
+                        div()
+                            .id("reset-settings")
+                            .child("Reset to defaults")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let favorites =
+                                    std::mem::take(&mut this.core.cfg.favorite_commands);
+                                this.core.cfg = crate::config::Config::default();
+                                this.core.cfg.favorite_commands = favorites;
+                                this.core.native_config_changed();
+                                this.tick(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("open-config")
+                            .child("Open config folder")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                let path = crate::config::config_dir();
+                                if let Err(error) = std::fs::create_dir_all(&path) {
+                                    this.action(Action::Toast(error.to_string()), w, cx);
+                                } else {
+                                    this.action(
+                                        Action::Open {
+                                            path,
+                                            dest: Destination::CurrentTab,
+                                        },
+                                        w,
+                                        cx,
+                                    );
+                                    this.modal = None;
+                                }
+                            })),
+                    ),
             );
             rows =
-                rows.child(div().mt_4().child("Keyboard shortcuts · click to edit; separate alternatives with commas"));
-            for (index, command) in
-                CommandId::ALL.iter().copied().enumerate().filter(|(_, c)| c.label().to_lowercase().contains(&query))
+                rows.child(div().mt_4().child(
+                    "Keyboard shortcuts · click to edit; separate alternatives with commas",
+                ));
+            for (index, command) in CommandId::ALL
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, c)| c.label().to_lowercase().contains(&query))
             {
                 let keys = self.core.cfg.keymap.keys_for(command).join(", ");
-                let conflicts: Vec<_> =
-                    self.core.cfg.keymap.conflicts(command).into_iter().map(|(_, other)| other.label()).collect();
-                let keys = if conflicts.is_empty() { keys } else { format!("{keys} · also {}", conflicts.join(", ")) };
+                let conflicts: Vec<_> = self
+                    .core
+                    .cfg
+                    .keymap
+                    .conflicts(command)
+                    .into_iter()
+                    .map(|(_, other)| other.label())
+                    .collect();
+                let keys = if conflicts.is_empty() {
+                    keys
+                } else {
+                    format!("{keys} · also {}", conflicts.join(", "))
+                };
                 rows = rows.child(
                     div()
                         .id(("binding", index))
@@ -465,16 +598,22 @@ impl Cockpit {
                         .child(command.label())
                         .child(keys)
                         .when(self.core.cfg.keymap.overrides.contains_key(&command), |s| {
-                            s.child(div().id(("reset-binding", index)).px_2().child("Reset").on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.core.cfg.keymap.overrides.remove(&command);
-                                    this.core.native_config_changed();
-                                    this.tick(cx);
-                                    cx.notify();
-                                }),
-                            ))
+                            s.child(
+                                div()
+                                    .id(("reset-binding", index))
+                                    .px_2()
+                                    .child("Reset")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.core.cfg.keymap.overrides.remove(&command);
+                                            this.core.native_config_changed();
+                                            this.tick(cx);
+                                            cx.notify();
+                                        }),
+                                    ),
+                            )
                         })
                         .on_click(cx.listener(move |this, _, w, cx| {
                             let keys = this.core.cfg.keymap.keys_for(command).join(", ");
@@ -489,8 +628,11 @@ impl Cockpit {
             }
         }
         if matches!(modal, Modal::Favorites) {
-            for (index, command) in
-                CommandId::ALL.iter().copied().enumerate().filter(|(_, c)| c.label().to_lowercase().contains(&query))
+            for (index, command) in CommandId::ALL
+                .iter()
+                .copied()
+                .enumerate()
+                .filter(|(_, c)| c.label().to_lowercase().contains(&query))
             {
                 rows = rows.child(
                     div()
@@ -498,7 +640,11 @@ impl Cockpit {
                         .py_2()
                         .child(format!(
                             "{} {}",
-                            if self.core.cfg.favorite_commands.contains(&command) { "☑" } else { "☐" },
+                            if self.core.cfg.favorite_commands.contains(&command) {
+                                "☑"
+                            } else {
+                                "☐"
+                            },
                             command.label()
                         ))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -522,7 +668,11 @@ impl Cockpit {
                     .py_2()
                     .rounded_md()
                     .bg(color(self.core.theme.selection))
-                    .child(if matches!(modal, Modal::Settings) { "Done" } else { "Continue" })
+                    .child(if matches!(modal, Modal::Settings) {
+                        "Done"
+                    } else {
+                        "Continue"
+                    })
                     .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
             ),
         );

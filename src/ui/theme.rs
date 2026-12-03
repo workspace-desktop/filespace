@@ -197,7 +197,9 @@ impl Theme {
     /// Selection is the accent at ~30% over the background with the text unchanged, as in
     /// GTK 4 list views; the focus cursor and accent controls use the accent itself.
     pub fn system(dark: bool, accent: Color32) -> Theme {
-        let a = |c: Color32, alpha: f32| Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8);
+        let a = |c: Color32, alpha: f32| {
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round() as u8)
+        };
         let rgb = Color32::from_rgb;
         if dark {
             let bg = rgb(0x1d, 0x1d, 0x20); // view
@@ -313,11 +315,20 @@ pub fn parse_hex(s: &str) -> Option<Color32> {
     let byte = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok();
     match h.len() {
         3 => {
-            let n = |i: usize| u8::from_str_radix(h.get(i..i + 1)?, 16).ok().map(|v| v * 17);
+            let n = |i: usize| {
+                u8::from_str_radix(h.get(i..i + 1)?, 16)
+                    .ok()
+                    .map(|v| v * 17)
+            };
             Some(Color32::from_rgb(n(0)?, n(1)?, n(2)?))
         }
         6 => Some(Color32::from_rgb(byte(0)?, byte(2)?, byte(4)?)),
-        8 => Some(Color32::from_rgba_unmultiplied(byte(0)?, byte(2)?, byte(4)?, byte(6)?)),
+        8 => Some(Color32::from_rgba_unmultiplied(
+            byte(0)?,
+            byte(2)?,
+            byte(4)?,
+            byte(6)?,
+        )),
         _ => None,
     }
 }
@@ -356,7 +367,11 @@ impl ThemeFile {
             ("text_dim", &self.text_dim, &mut t.text_dim),
             ("accent", &self.accent, &mut t.accent),
             ("selection", &self.selection, &mut t.selection),
-            ("selection_text", &self.selection_text, &mut t.selection_text),
+            (
+                "selection_text",
+                &self.selection_text,
+                &mut t.selection_text,
+            ),
             ("cursor", &self.cursor, &mut t.cursor),
             ("hover", &self.hover, &mut t.hover),
             ("alt_row", &self.alt_row, &mut t.alt_row),
@@ -382,9 +397,17 @@ pub fn themes_dir() -> PathBuf {
 
 /// Load every `*.json` in the themes dir; invalid files are reported on stderr and skipped.
 pub fn load_user_schemes() -> Vec<Theme> {
-    let Ok(rd) = std::fs::read_dir(themes_dir()) else { return Vec::new() };
-    let mut files: Vec<PathBuf> =
-        rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))).collect();
+    let Ok(rd) = std::fs::read_dir(themes_dir()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        })
+        .collect();
     files.sort();
     let mut out = Vec::new();
     for p in files {
@@ -439,7 +462,11 @@ pub fn scheme_names() -> Vec<String> {
 /// Names of schemes of one brightness (for the separate dark / light scheme options).
 #[allow(dead_code)]
 pub fn scheme_names_for(dark: bool) -> Vec<String> {
-    all_schemes().into_iter().filter(|t| t.dark == dark).map(|t| t.name).collect()
+    all_schemes()
+        .into_iter()
+        .filter(|t| t.dark == dark)
+        .map(|t| t.name)
+        .collect()
 }
 
 /// Find a scheme by name (case-insensitive; the variant of the requested brightness wins),
@@ -473,7 +500,11 @@ pub fn row_height_for(density: u8, font_size: f32) -> f32 {
 
 /// The UI font size in effect: the desktop's when following the system, else the config's.
 pub fn effective_font_size(cfg: &Config, desktop: &DesktopSettings) -> f32 {
-    let fs = if cfg.ui_font_follow_system { desktop.ui_font_px() } else { cfg.ui_font_size };
+    let fs = if cfg.ui_font_follow_system {
+        desktop.ui_font_px()
+    } else {
+        cfg.ui_font_size
+    };
     // half-point steps match the Options slider (step 0.5), so opening it never snaps the
     // value and silently turns "Use system font size" off; 14.67 → 14.5 is imperceptible
     ((fs * 2.0).round() / 2.0).clamp(8.0, 32.0)
@@ -486,24 +517,58 @@ pub fn wheel_step(row_height: f32, speed: f32) -> f32 {
 
 /// Linear blend of two colors (alpha included), `t` in 0..=1.
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round().clamp(0.0, 255.0) as u8;
-    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+    let l = |x: u8, y: u8| {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_premultiplied(
+        l(a.r(), b.r()),
+        l(a.g(), b.g()),
+        l(a.b(), b.b()),
+        l(a.a(), b.a()),
+    )
 }
 
 /// `c` with opacity `alpha` (0..1), unmultiplied.
 fn tint(c: Color32, alpha: f32) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (alpha * 255.0).round().clamp(0.0, 255.0) as u8)
+    Color32::from_rgba_unmultiplied(
+        c.r(),
+        c.g(),
+        c.b(),
+        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
 }
 
 fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
-    let mut v = if t.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut v = if t.dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
     let rounded = cfg.rounded_corners;
-    let r = if rounded { CornerRadius::same(t.corner_radius.max(3)) } else { CornerRadius::ZERO };
+    let r = if rounded {
+        CornerRadius::same(t.corner_radius.max(3))
+    } else {
+        CornerRadius::ZERO
+    };
     // libadwaita: popovers and windows 12, buttons 6
-    let big_r = if rounded { CornerRadius::same(12) } else { CornerRadius::ZERO };
-    let shade = if t.dark { Color32::BLACK } else { Color32::WHITE };
+    let big_r = if rounded {
+        CornerRadius::same(12)
+    } else {
+        CornerRadius::ZERO
+    };
+    let shade = if t.dark {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
     // libadwaita draws controls as translucent currentColor over whatever is behind them
-    let fg = if t.dark { Color32::WHITE } else { Color32::from_rgb(0, 0, 6) };
+    let fg = if t.dark {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(0, 0, 6)
+    };
 
     v.dark_mode = t.dark;
     v.override_text_color = None;
@@ -513,8 +578,18 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.window_stroke = Stroke::new(1.0, t.separator);
     v.window_corner_radius = big_r;
     v.menu_corner_radius = big_r;
-    v.window_shadow = Shadow { offset: [0, 6], blur: 24, spread: 0, color: Color32::from_black_alpha(if t.dark { 110 } else { 40 }) };
-    v.popup_shadow = Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(if t.dark { 90 } else { 30 }) };
+    v.window_shadow = Shadow {
+        offset: [0, 6],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if t.dark { 110 } else { 40 }),
+    };
+    v.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: Color32::from_black_alpha(if t.dark { 90 } else { 30 }),
+    };
     v.window_highlight_topmost = false;
     v.extreme_bg_color = mix(t.bg, shade, if t.dark { 0.28 } else { 0.7 });
     v.text_edit_bg_color = Some(mix(t.bg, fg, if t.dark { 0.08 } else { 0.06 }));
@@ -576,7 +651,10 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
         (TextStyle::Body, FontId::proportional(fs)),
         (TextStyle::Button, FontId::proportional(fs)),
         (TextStyle::Monospace, FontId::monospace(mono)),
-        (TextStyle::Heading, FontId::proportional((fs * 1.36).round())),
+        (
+            TextStyle::Heading,
+            FontId::proportional((fs * 1.36).round()),
+        ),
     ]
     .into();
 
@@ -602,12 +680,19 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
     s.slider_width = (160.0 * scale).round();
     s.combo_width = (160.0 * scale).round();
     s.text_edit_width = (240.0 * scale).round();
-    s.scroll = egui::style::ScrollStyle { bar_width: 8.0, floating_width: 3.0, ..egui::style::ScrollStyle::floating() };
+    s.scroll = egui::style::ScrollStyle {
+        bar_width: 8.0,
+        floating_width: 3.0,
+        ..egui::style::ScrollStyle::floating()
+    };
 
     let animate = cfg.animations;
     style.animation_time = if animate { 1.0 / 10.0 } else { 0.0 };
-    style.scroll_animation =
-        if animate { egui::style::ScrollAnimation::new(2400.0, egui::Rangef::new(0.08, 0.2)) } else { egui::style::ScrollAnimation::none() };
+    style.scroll_animation = if animate {
+        egui::style::ScrollAnimation::new(2400.0, egui::Rangef::new(0.08, 0.2))
+    } else {
+        egui::style::ScrollAnimation::none()
+    };
 
     if cfg.show_tooltips {
         style.interaction.tooltip_delay = 0.5;
@@ -630,7 +715,11 @@ fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) 
         let [r, g, b] = desktop.accent;
         t = Theme::system(t.dark, Color32::from_rgb(r, g, b));
     }
-    t.corner_radius = if cfg.rounded_corners { t.corner_radius.max(3) } else { 0 };
+    t.corner_radius = if cfg.rounded_corners {
+        t.corner_radius.max(3)
+    } else {
+        0
+    };
     t.row_height = row_height_for(cfg.density, fs);
     t.window_buttons_left = desktop.buttons_left.clone();
     t.window_buttons_right = desktop.buttons_right.clone();
@@ -642,9 +731,11 @@ pub fn resolve_dark(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings
     match cfg.theme {
         ThemeChoice::Dark => true,
         ThemeChoice::Light => false,
-        ThemeChoice::FollowSystem => {
-            desktop.prefer_dark.unwrap_or_else(|| ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true))
-        }
+        ThemeChoice::FollowSystem => desktop.prefer_dark.unwrap_or_else(|| {
+            ctx.system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or(true)
+        }),
     }
 }
 
@@ -666,9 +757,17 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
     .clamp(8.0, 40.0);
     let dark_t = with_metrics(find_scheme(&cfg.dark_scheme, true), cfg, desktop, fs);
     let light_t = with_metrics(find_scheme(&cfg.light_scheme, false), cfg, desktop, fs);
-    ctx.style_mut_of(egui::Theme::Dark, |s| configure_style(s, cfg, &dark_t, fs, mono));
-    ctx.style_mut_of(egui::Theme::Light, |s| configure_style(s, cfg, &light_t, fs, mono));
-    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+    ctx.style_mut_of(egui::Theme::Dark, |s| {
+        configure_style(s, cfg, &dark_t, fs, mono)
+    });
+    ctx.style_mut_of(egui::Theme::Light, |s| {
+        configure_style(s, cfg, &light_t, fs, mono)
+    });
+    ctx.set_theme(if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    });
     let t = if dark { dark_t } else { light_t };
     let step = wheel_step(t.row_height, cfg.scroll_speed);
     ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
@@ -684,14 +783,18 @@ mod tests {
         assert_eq!(parse_hex("#ff8000"), Some(Color32::from_rgb(255, 128, 0)));
         assert_eq!(parse_hex("0a0b0c"), Some(Color32::from_rgb(10, 11, 12)));
         assert_eq!(parse_hex("#fff"), Some(Color32::WHITE));
-        assert_eq!(parse_hex("#00000080"), Some(Color32::from_rgba_unmultiplied(0, 0, 0, 128)));
+        assert_eq!(
+            parse_hex("#00000080"),
+            Some(Color32::from_rgba_unmultiplied(0, 0, 0, 128))
+        );
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("#zzzzzz"), None);
     }
 
     #[test]
     fn theme_file_falls_back_to_base() {
-        let f: ThemeFile = serde_json::from_str(r##"{"name":"Mine","dark":false,"accent":"#112233"}"##).unwrap();
+        let f: ThemeFile =
+            serde_json::from_str(r##"{"name":"Mine","dark":false,"accent":"#112233"}"##).unwrap();
         let t = f.to_theme().unwrap();
         assert_eq!(t.name, "Mine");
         assert!(!t.dark);
@@ -706,12 +809,21 @@ mod tests {
     #[test]
     fn builtin_names_unique() {
         // unique per brightness ("System" has a dark and a light variant)
-        let names: Vec<(String, bool)> = Theme::builtin().into_iter().map(|t| (t.name, t.dark)).collect();
+        let names: Vec<(String, bool)> = Theme::builtin()
+            .into_iter()
+            .map(|t| (t.name, t.dark))
+            .collect();
         let mut d = names.clone();
         d.sort();
         d.dedup();
         assert_eq!(d.len(), names.len());
-        assert_eq!(scheme_names().iter().filter(|n| *n == SYSTEM_SCHEME).count(), 1);
+        assert_eq!(
+            scheme_names()
+                .iter()
+                .filter(|n| *n == SYSTEM_SCHEME)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -720,8 +832,12 @@ mod tests {
         assert!(!find_scheme("system", false).dark);
         assert_eq!(find_scheme("Paper", true).name, "Paper");
         assert!(!find_scheme("no such scheme", false).dark);
-        let f: ThemeFile = serde_json::from_str(r#"{"name":"Mine","dark":false,"base":"System"}"#).unwrap();
-        assert_eq!(f.to_theme().unwrap().bg, Theme::system(false, Color32::WHITE).bg);
+        let f: ThemeFile =
+            serde_json::from_str(r#"{"name":"Mine","dark":false,"base":"System"}"#).unwrap();
+        assert_eq!(
+            f.to_theme().unwrap().bg,
+            Theme::system(false, Color32::WHITE).bg
+        );
     }
 
     #[test]
@@ -751,7 +867,11 @@ mod tests {
         assert_eq!(t.window_buttons_right, vec!["close".to_string()]);
         assert_eq!(t.row_height, 36.0);
         assert!(ctx.options(|o| o.input_options.line_scroll_speed) > 100.0);
-        let cfg = Config { ui_font_follow_system: false, ui_font_size: 20.0, ..Config::default() };
+        let cfg = Config {
+            ui_font_follow_system: false,
+            ui_font_size: 20.0,
+            ..Config::default()
+        };
         assert_eq!(effective_font_size(&cfg, &desktop), 20.0);
     }
 }

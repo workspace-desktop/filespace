@@ -37,29 +37,52 @@ impl Player {
     /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
     /// Measure both active and retained RAM: a smaller decode queue does not guarantee
     /// lower idle memory with every renderer/allocator combination.
-    pub fn with_decoder_threads(ctx: &egui::Context, path: PathBuf, playing: bool, volume: f64, decoder_threads: usize) -> Self {
+    pub fn with_decoder_threads(
+        ctx: &egui::Context,
+        path: PathBuf,
+        playing: bool,
+        volume: f64,
+        decoder_threads: usize,
+    ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (out, cancelled, ctx) = (status.clone(), stop.clone(), ctx.clone());
         let failed = status.clone();
-        if let Err(e) = std::thread::Builder::new().name("inspector-player".into()).spawn(move || {
-            // Selection can change several times while an arrow key is held.
-            std::thread::sleep(Duration::from_millis(35));
-            if cancelled.load(Ordering::Acquire) {
-                return;
-            }
-            if let Err(error) = run(&ctx, path, playing, volume, rx, &out, &cancelled, decoder_threads) {
-                out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
-                crate::ui::wake::request(&ctx);
-            }
-        }) {
+        if let Err(e) = std::thread::Builder::new()
+            .name("inspector-player".into())
+            .spawn(move || {
+                // Selection can change several times while an arrow key is held.
+                std::thread::sleep(Duration::from_millis(35));
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                if let Err(error) = run(
+                    &ctx,
+                    path,
+                    StartOptions {
+                        playing,
+                        volume,
+                        decoder_threads,
+                    },
+                    rx,
+                    &out,
+                    &cancelled,
+                ) {
+                    out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
+                    crate::ui::wake::request(&ctx);
+                }
+            })
+        {
             failed.lock().unwrap().error = Some(format!("Could not start player: {e}"));
         }
         Self { tx, status, stop }
     }
     pub fn status(&self) -> Status {
-        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn pause(&self, paused: bool) {
         let _ = self.tx.send(Command::Pause(paused));
@@ -121,7 +144,8 @@ struct Api {
 impl Api {
     fn load() -> Result<Self, String> {
         // RTLD_LOCAL keeps mpv's symbols private to this library.
-        let library = unsafe { libc::dlopen(c"libmpv.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        let library =
+            unsafe { libc::dlopen(c"libmpv.so.2".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if library.is_null() {
             return Err("Install libmpv (mpv) to play audio and video in the inspector".into());
         }
@@ -133,7 +157,10 @@ impl Api {
                     unsafe {
                         libc::dlclose(library);
                     }
-                    return Err(format!("libmpv is missing {}. Update mpv to enable playback", $name));
+                    return Err(format!(
+                        "libmpv is missing {}. Update mpv to enable playback",
+                        $name
+                    ));
                 }
                 // The declared signatures match libmpv's stable C ABI.
                 unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
@@ -155,14 +182,23 @@ impl Api {
                 "mpv_observe_property",
                 unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int
             ),
-            wait: symbol!("mpv_wait_event", unsafe extern "C" fn(Handle, f64) -> *const Event),
+            wait: symbol!(
+                "mpv_wait_event",
+                unsafe extern "C" fn(Handle, f64) -> *const Event
+            ),
             destroy: symbol!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
             render_create: symbol!(
                 "mpv_render_context_create",
                 unsafe extern "C" fn(*mut Handle, Handle, *mut Param) -> c_int
             ),
-            render_update: symbol!("mpv_render_context_update", unsafe extern "C" fn(Handle) -> u64),
-            render: symbol!("mpv_render_context_render", unsafe extern "C" fn(Handle, *mut Param) -> c_int),
+            render_update: symbol!(
+                "mpv_render_context_update",
+                unsafe extern "C" fn(Handle) -> u64
+            ),
+            render: symbol!(
+                "mpv_render_context_render",
+                unsafe extern "C" fn(Handle, *mut Param) -> c_int
+            ),
             render_free: symbol!("mpv_render_context_free", unsafe extern "C" fn(Handle)),
         })
     }
@@ -222,11 +258,16 @@ impl Engine {
             let (name, value) = (CString::new(name).unwrap(), CString::new(value).unwrap());
             let result = unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
             if result < 0 {
-                return Err(format!("Could not configure player ({})", name.to_string_lossy()));
+                return Err(format!(
+                    "Could not configure player ({})",
+                    name.to_string_lossy()
+                ));
             }
         }
         // headless tests and automation: COCKPIT_MPV_AO=null plays silently on a running clock
-        if let Some(ao) = std::env::var("COCKPIT_MPV_AO").ok().filter(|v| !v.is_empty())
+        if let Some(ao) = std::env::var("COCKPIT_MPV_AO")
+            .ok()
+            .filter(|v| !v.is_empty())
             && let Ok(ao) = CString::new(ao)
         {
             unsafe { (engine.api.option)(handle, c"ao".as_ptr(), ao.as_ptr()) };
@@ -244,7 +285,9 @@ impl Engine {
                 data: std::ptr::null_mut(),
             },
         ];
-        if unsafe { (engine.api.render_create)(&mut engine.renderer, handle, params.as_mut_ptr()) } < 0 {
+        if unsafe { (engine.api.render_create)(&mut engine.renderer, handle, params.as_mut_ptr()) }
+            < 0
+        {
             return Err("This libmpv build cannot render embedded video".into());
         }
         for (id, name, format) in [
@@ -263,25 +306,34 @@ impl Engine {
         let mut pointers: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
         pointers.push(std::ptr::null());
         let result = unsafe { (self.api.command)(self.handle, 0, pointers.as_ptr()) };
-        if result < 0 { Err("Player command failed".into()) } else { Ok(()) }
+        if result < 0 {
+            Err("Player command failed".into())
+        } else {
+            Ok(())
+        }
     }
+}
+
+struct StartOptions {
+    playing: bool,
+    volume: f64,
+    decoder_threads: usize,
 }
 
 fn run(
     ctx: &egui::Context,
     path: PathBuf,
-    playing: bool,
-    volume: f64,
+    options: StartOptions,
     rx: crossbeam_channel::Receiver<Command>,
     output: &Mutex<Status>,
     stop: &AtomicBool,
-    decoder_threads: usize,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
     // file replacement races and prevents opening a FIFO disguised as a media file.
-    let file = crate::fs::launch::open_regular_file(&path).map_err(|e| format!("Cannot open media: {e}"))?;
-    let engine = Engine::new(!playing, volume, decoder_threads)?;
+    let file = crate::fs::launch::open_regular_file(&path)
+        .map_err(|e| format!("Cannot open media: {e}"))?;
+    let engine = Engine::new(!options.playing, options.volume, options.decoder_threads)?;
     let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
     engine.command(&[c"loadfile", &input])?;
     let mut status = Status::default();
@@ -290,7 +342,9 @@ fn run(
     while !stop.load(Ordering::Acquire) {
         for command in rx.try_iter() {
             match command {
-                Command::Pause(paused) => engine.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])?,
+                Command::Pause(paused) => {
+                    engine.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])?
+                }
                 Command::Seek(seconds) => {
                     let seconds = CString::new(seconds.max(0.0).to_string()).unwrap();
                     engine.command(&[c"seek", &seconds, c"absolute+exact"])?;
@@ -314,7 +368,8 @@ fn run(
                 7 if !event.data.is_null() => {
                     let end = unsafe { &*event.data.cast::<EndFile>() };
                     if end.reason == 4 {
-                        status.error = Some("Cannot play this file (unsupported or damaged media)".into());
+                        status.error =
+                            Some("Cannot play this file (unsupported or damaged media)".into());
                     }
                 }
                 22 if !event.data.is_null() => {
@@ -337,7 +392,9 @@ fn run(
                         status.eof = unsafe { *p.data.cast::<c_int>() != 0 };
                     }
                 }
-                _ if event.error < 0 => status.error = Some("The player could not complete that action".into()),
+                _ if event.error < 0 => {
+                    status.error = Some("The player could not complete that action".into())
+                }
                 _ => {}
             }
         }
@@ -385,14 +442,15 @@ fn run(
             if let Some(t) = &mut texture {
                 t.set(image, egui::TextureOptions::LINEAR);
             } else {
-                texture = Some(ctx.load_texture("inspector-player", image, egui::TextureOptions::LINEAR));
+                texture =
+                    Some(ctx.load_texture("inspector-player", image, egui::TextureOptions::LINEAR));
             }
             status.texture = texture.clone();
             changed = true;
         }
         if changed {
             *output.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-            crate::ui::wake::request(&ctx);
+            crate::ui::wake::request(ctx);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -432,14 +490,20 @@ mod tests {
         let player = Player::new(&ctx, path.clone(), false, 0.0);
         wait(&player, |s| s.loaded && s.texture.is_some());
         std::thread::sleep(Duration::from_millis(200));
-        assert!(player.status().position < 0.1, "initial load should be paused");
+        assert!(
+            player.status().position < 0.1,
+            "initial load should be paused"
+        );
         player.pause(false);
         wait(&player, |s| s.position > 0.2);
         player.pause(true);
         std::thread::sleep(Duration::from_millis(200));
         let paused = player.status().position;
         std::thread::sleep(Duration::from_millis(200));
-        assert!((player.status().position - paused).abs() < 0.05, "pause should freeze playback");
+        assert!(
+            (player.status().position - paused).abs() < 0.05,
+            "pause should freeze playback"
+        );
         player.seek(1.0);
         wait(&player, |s| (s.position - 1.0).abs() < 0.15);
         let old_stop = player.stop.clone();
@@ -447,7 +511,10 @@ mod tests {
         assert!(old_stop.load(Ordering::Acquire));
         let deadline = Instant::now();
         while Arc::strong_count(&old_stop) > 1 {
-            assert!(deadline.elapsed() < Duration::from_secs(3), "old player did not shut down");
+            assert!(
+                deadline.elapsed() < Duration::from_secs(3),
+                "old player did not shut down"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let next = Player::new(&ctx, path, true, 0.0);
@@ -460,10 +527,15 @@ mod tests {
     #[ignore]
     fn real_video_frame_cadence() {
         let path = PathBuf::from(std::env::var("COCKPIT_PLAYER_TEST").unwrap());
-        let minimum: f64 = std::env::var("COCKPIT_MIN_VIDEO_FPS").unwrap().parse().unwrap();
+        let minimum: f64 = std::env::var("COCKPIT_MIN_VIDEO_FPS")
+            .unwrap()
+            .parse()
+            .unwrap();
         let ctx = egui::Context::default();
         let player = Player::with_decoder_threads(&ctx, path, true, 0., 4);
-        wait(&player, |status| status.position > 0.3 && status.texture.is_some());
+        wait(&player, |status| {
+            status.position > 0.3 && status.texture.is_some()
+        });
         ctx.tex_manager().write().take_delta().clear();
         let initial = player.status().position;
         let start = Instant::now();
@@ -478,8 +550,14 @@ mod tests {
         let fps = frames as f64 / elapsed;
         eprintln!("Decoded preview output: {fps:.1} fps ({frames} frames / {elapsed:.2}s)");
         assert!(player.status().error.is_none());
-        assert!(player.status().position - initial >= elapsed - 0.3, "Playback clock fell behind");
-        assert!(fps >= minimum, "Preview frames fell below the requested rate");
+        assert!(
+            player.status().position - initial >= elapsed - 0.3,
+            "Playback clock fell behind"
+        );
+        assert!(
+            fps >= minimum,
+            "Preview frames fell below the requested rate"
+        );
     }
     #[test]
     #[ignore]

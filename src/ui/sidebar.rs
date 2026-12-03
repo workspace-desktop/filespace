@@ -188,9 +188,17 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
 // ---------------------------------------------------------------------- sections & rows
 
 /// Collapsible section with a small-caps header. Returns whether it is open.
-fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: impl FnOnce(&mut egui::Ui, &mut Shared)) -> bool {
+fn section(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    key: &str,
+    title: &str,
+    body: impl FnOnce(&mut egui::Ui, &mut Shared),
+) -> bool {
     let id = Id::new(("qa-section", key));
-    let collapsed = ui.ctx().data_mut(|d| *d.get_persisted_mut_or_default::<bool>(id));
+    let collapsed = ui
+        .ctx()
+        .data_mut(|d| *d.get_persisted_mut_or_default::<bool>(id));
     let t = sh.theme;
     // section header: a little air above, label sitting close to its rows (like Nautilus)
     ui.add_space(4.0);
@@ -198,16 +206,28 @@ fn section(ui: &mut egui::Ui, sh: &mut Shared, key: &str, title: &str, body: imp
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let hovered = resp.hovered();
     let color = if hovered { t.text } else { t.text_dim };
-    let caret = if collapsed { ph::CARET_RIGHT } else { ph::CARET_DOWN };
+    let caret = if collapsed {
+        ph::CARET_RIGHT
+    } else {
+        ph::CARET_DOWN
+    };
     let small = FontId::proportional((ui_fs(ui) * 0.78).round());
     let mut job = egui::text::LayoutJob::default();
     job.append(
         &title.to_uppercase(),
         0.0,
-        egui::TextFormat { font_id: small.clone(), color, extra_letter_spacing: 0.8, ..Default::default() },
+        egui::TextFormat {
+            font_id: small.clone(),
+            color,
+            extra_letter_spacing: 0.8,
+            ..Default::default()
+        },
     );
     let galley = ui.painter().layout_job(job);
-    let text_pos = pos2(rect.left() + 16.0, rect.center().y + 2.0 - galley.size().y / 2.0);
+    let text_pos = pos2(
+        rect.left() + 16.0,
+        rect.center().y + 2.0 - galley.size().y / 2.0,
+    );
     ui.painter().galley(text_pos, galley.clone(), color);
     if hovered || collapsed {
         ui.painter().text(
@@ -248,30 +268,73 @@ fn row(ui: &mut egui::Ui, sh: &mut Shared, spec: &RowSpec, id: Id) -> egui::Resp
     let resp = ui.interact(rect, id, Sense::click());
     let drag_over = resp.dnd_hover_payload::<FileDrag>().is_some();
     paint_row_bg(ui, t, rect, resp.hovered(), spec.active, drag_over);
-    let fg = if spec.active { t.selection_text } else if spec.dim { t.text_dim } else { t.text };
-    let icon_color = if spec.active && !spec.warn { t.selection_text } else { spec.icon_color };
+    let fg = if spec.active {
+        t.selection_text
+    } else if spec.dim {
+        t.text_dim
+    } else {
+        t.text
+    };
+    let icon_color = if spec.active && !spec.warn {
+        t.selection_text
+    } else {
+        spec.icon_color
+    };
     let fs = ui_fs(ui);
     let icon_x = rect.left() + 16.0;
     let icon_center = pos2(icon_x + fs * 0.55, rect.center().y);
-    let sys = if spec.sys.is_empty() { None } else { sh.assets.icons.named_icon(spec.sys, sidebar_icon_px(fs)) };
+    let sys = if spec.sys.is_empty() {
+        None
+    } else {
+        sh.assets.icons.named_icon(spec.sys, sidebar_icon_px(fs))
+    };
     match sys {
         Some(ic) => {
-            crate::ui::icons::paint_sys_icon(ui.painter(), &ic, icon_center, sidebar_icon_px(fs), fg);
+            crate::ui::icons::paint_sys_icon(
+                ui.painter(),
+                &ic,
+                icon_center,
+                sidebar_icon_px(fs),
+                fg,
+            );
         }
         None => {
-            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, spec.icon, FontId::proportional(fs + 2.0), icon_color);
+            ui.painter().text(
+                icon_center,
+                egui::Align2::CENTER_CENTER,
+                spec.icon,
+                FontId::proportional(fs + 2.0),
+                icon_color,
+            );
         }
     }
     if spec.link {
         link_overlay(ui.painter(), icon_center, fs, t, spec.active);
     }
     let text_x = icon_x + fs * 1.1 + 12.0;
-    let galley = elided(ui, &spec.label, FontId::proportional(fs), fg, rect.right() - 8.0 - text_x);
-    ui.painter().galley(pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, fg);
+    let galley = elided(
+        ui,
+        &spec.label,
+        FontId::proportional(fs),
+        fg,
+        rect.right() - 8.0 - text_x,
+    );
+    ui.painter().galley(
+        pos2(text_x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
     resp
 }
 
-fn paint_row_bg(ui: &egui::Ui, t: &Theme, rect: Rect, hovered: bool, active: bool, drag_over: bool) {
+fn paint_row_bg(
+    ui: &egui::Ui,
+    t: &Theme,
+    rect: Rect,
+    hovered: bool,
+    active: bool,
+    drag_over: bool,
+) {
     let r = rect.shrink2(vec2(6.0, 1.0));
     let radius = t.corner_radius.max(6);
     if active {
@@ -280,7 +343,8 @@ fn paint_row_bg(ui: &egui::Ui, t: &Theme, rect: Rect, hovered: bool, active: boo
         ui.painter().rect_filled(r, radius, t.hover);
     }
     if drag_over {
-        ui.painter().rect_stroke(r, radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(r, radius, Stroke::new(1.5, t.accent), StrokeKind::Inside);
     }
 }
 
@@ -289,11 +353,23 @@ fn link_overlay(p: &egui::Painter, icon_center: egui::Pos2, fs: f32, t: &Theme, 
     let c = icon_center + vec2(-fs * 0.42, fs * 0.38);
     let bg = if active { t.selection } else { t.surface };
     p.circle_filled(c, fs * 0.36, bg);
-    p.text(c, egui::Align2::CENTER_CENTER, ph::ARROW_BEND_UP_RIGHT, FontId::proportional(fs * 0.62), if active { t.selection_text } else { t.text });
+    p.text(
+        c,
+        egui::Align2::CENTER_CENTER,
+        ph::ARROW_BEND_UP_RIGHT,
+        FontId::proportional(fs * 0.62),
+        if active { t.selection_text } else { t.text },
+    );
 }
 
 /// Single-line galley truncated with "…" to `width`.
-fn elided(ui: &egui::Ui, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+fn elided(
+    ui: &egui::Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(10.0));
     ui.painter().layout_job(job)
@@ -307,40 +383,81 @@ enum PathRowKind {
 }
 
 /// Click / middle-click / context menu / file drop handling shared by every path row.
-fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path: &Path, kind: PathRowKind) {
+fn handle_path_row(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    r: &egui::Response,
+    path: &Path,
+    kind: PathRowKind,
+) {
     let offline = matches!(kind, PathRowKind::Bookmark { offline: true });
     let ctrl = ui.input(|i| i.modifiers.command);
     if r.clicked() || r.middle_clicked() {
         if offline {
-            sh.act(Action::Toast(format!("{} is not available", path.display())));
+            sh.act(Action::Toast(format!(
+                "{} is not available",
+                path.display()
+            )));
         } else {
-            let dest = if r.middle_clicked() || ctrl { Destination::NewTab } else { Destination::CurrentTab };
-            sh.act(Action::Navigate { tab: None, path: path.to_path_buf(), dest });
+            let dest = if r.middle_clicked() || ctrl {
+                Destination::NewTab
+            } else {
+                Destination::CurrentTab
+            };
+            sh.act(Action::Navigate {
+                tab: None,
+                path: path.to_path_buf(),
+                dest,
+            });
         }
     }
     if let Some(drag) = r.dnd_release_payload::<FileDrag>().filter(|_| !offline) {
         drop_files_into(sh, &drag, path, &ui.input(|i| i.modifiers));
     }
     r.context_menu(|ui| {
-        let nav = |sh: &mut Shared, dest| sh.act(Action::Navigate { tab: None, path: path.to_path_buf(), dest });
+        let nav = |sh: &mut Shared, dest| {
+            sh.act(Action::Navigate {
+                tab: None,
+                path: path.to_path_buf(),
+                dest,
+            })
+        };
         ui.add_enabled_ui(!offline, |ui| {
             if ui.button(format!("{}  Open", ph::FOLDER_OPEN)).clicked() {
                 nav(sh, Destination::CurrentTab);
                 ui.close();
             }
-            if ui.button(format!("{}  Open in New Tab", ph::PLUS)).clicked() {
+            if ui
+                .button(format!("{}  Open in New Tab", ph::PLUS))
+                .clicked()
+            {
                 nav(sh, Destination::NewTab);
                 ui.close();
             }
-            if ui.button(format!("{}  Open in Right Split", ph::SQUARE_SPLIT_HORIZONTAL)).clicked() {
+            if ui
+                .button(format!(
+                    "{}  Open in Right Split",
+                    ph::SQUARE_SPLIT_HORIZONTAL
+                ))
+                .clicked()
+            {
                 nav(sh, Destination::SplitRight);
                 ui.close();
             }
-            if ui.button(format!("{}  Open in Bottom Split", ph::SQUARE_SPLIT_VERTICAL)).clicked() {
+            if ui
+                .button(format!(
+                    "{}  Open in Bottom Split",
+                    ph::SQUARE_SPLIT_VERTICAL
+                ))
+                .clicked()
+            {
                 nav(sh, Destination::SplitBottom);
                 ui.close();
             }
-            if ui.button(format!("{}  Open in New Window", ph::ARROW_SQUARE_OUT)).clicked() {
+            if ui
+                .button(format!("{}  Open in New Window", ph::ARROW_SQUARE_OUT))
+                .clicked()
+            {
                 nav(sh, Destination::NewWindow);
                 ui.close();
             }
@@ -360,21 +477,35 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
             PathRowKind::Place => {
                 if path == trash_dir() {
                     let t = sh.theme;
-                    let b = egui::Button::new(egui::RichText::new(format!("{}  Empty Trash…", ph::TRASH)).color(t.error));
+                    let b = egui::Button::new(
+                        egui::RichText::new(format!("{}  Empty Trash…", ph::TRASH)).color(t.error),
+                    );
                     if ui.add(b).clicked() {
                         sh.run(crate::commands::CommandId::EmptyTrash);
                         ui.close();
                     }
                 }
-                let label = sh.places.iter().find(|(_, p)| p == path).map(|(label, _)| label.clone()).unwrap_or_else(|| "Trash".into());
+                let label = sh
+                    .places
+                    .iter()
+                    .find(|(_, p)| p == path)
+                    .map(|(label, _)| label.clone())
+                    .unwrap_or_else(|| "Trash".into());
                 remove_place_menu(ui, sh, path, &label);
             }
             PathRowKind::Recent => {
-                if !sh.user.is_bookmarked(path) && ui.button(format!("{}  Bookmark", ph::BOOKMARK_SIMPLE)).clicked() {
+                if !sh.user.is_bookmarked(path)
+                    && ui
+                        .button(format!("{}  Bookmark", ph::BOOKMARK_SIMPLE))
+                        .clicked()
+                {
                     sh.act(Action::AddBookmark(path.to_path_buf()));
                     ui.close();
                 }
-                if ui.button(format!("{}  Hide Recent Locations", ph::EYE_SLASH)).clicked() {
+                if ui
+                    .button(format!("{}  Hide Recent Locations", ph::EYE_SLASH))
+                    .clicked()
+                {
                     sh.act(Action::SetShowRecentLocations(false));
                     ui.close();
                 }
@@ -384,7 +515,10 @@ fn handle_path_row(ui: &mut egui::Ui, sh: &mut Shared, r: &egui::Response, path:
 }
 
 fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &str) {
-    if ui.button(format!("{}  Remove {} from Places", ph::X, label)).clicked() {
+    if ui
+        .button(format!("{}  Remove {} from Places", ph::X, label))
+        .clicked()
+    {
         sh.act(Action::HidePlace(path.to_path_buf()));
         ui.close();
     }
@@ -393,9 +527,19 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
 /// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
 /// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
 /// (with .trashinfo, restorable) instead of moving into Trash/files.
-pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mods: &egui::Modifiers) {
+pub(crate) fn drop_files_into(
+    sh: &mut Shared,
+    drag: &FileDrag,
+    dest: &Path,
+    mods: &egui::Modifiers,
+) {
     if dest == trash_dir() || crate::fs::trash::is_trash_dir(dest) {
-        let paths: Vec<PathBuf> = drag.paths.iter().filter(|p| !p.starts_with(dest)).cloned().collect();
+        let paths: Vec<PathBuf> = drag
+            .paths
+            .iter()
+            .filter(|p| !p.starts_with(dest))
+            .cloned()
+            .collect();
         if paths.is_empty() {
             return;
         }
@@ -403,7 +547,10 @@ pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mod
             let n = paths.len();
             sh.act(Action::Confirm {
                 title: "Move to Trash".into(),
-                message: format!("Move {n} item{} to the trash?", if n == 1 { "" } else { "s" }),
+                message: format!(
+                    "Move {n} item{} to the trash?",
+                    if n == 1 { "" } else { "s" }
+                ),
                 then: Box::new(Action::TrashPaths(paths)),
             });
         } else {
@@ -411,8 +558,12 @@ pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mod
         }
         return;
     }
-    let sources: Vec<PathBuf> =
-        drag.paths.iter().filter(|p| p.as_path() != dest && p.parent() != Some(dest)).cloned().collect();
+    let sources: Vec<PathBuf> = drag
+        .paths
+        .iter()
+        .filter(|p| p.as_path() != dest && p.parent() != Some(dest))
+        .cloned()
+        .collect();
     if sources.is_empty() {
         return;
     }
@@ -420,7 +571,13 @@ pub(crate) fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, mod
 }
 
 /// Dropping folders on the Bookmarks section (but not on a row) bookmarks them.
-fn bookmark_drop_target(ui: &mut egui::Ui, sh: &mut Shared, rect: Rect, over_row: bool, open: bool) {
+fn bookmark_drop_target(
+    ui: &mut egui::Ui,
+    sh: &mut Shared,
+    rect: Rect,
+    over_row: bool,
+    open: bool,
+) {
     let resp = ui.interact(rect, Id::new("qa-bookmark-drop"), Sense::hover());
     if over_row {
         return;
@@ -428,8 +585,14 @@ fn bookmark_drop_target(ui: &mut egui::Ui, sh: &mut Shared, rect: Rect, over_row
     if resp.dnd_hover_payload::<FileDrag>().is_some() {
         let t = sh.theme;
         let r = rect.shrink2(vec2(4.0, 1.0));
-        ui.painter().rect_filled(r, t.corner_radius, t.accent.gamma_multiply(0.12));
-        ui.painter().rect_stroke(r, t.corner_radius, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+        ui.painter()
+            .rect_filled(r, t.corner_radius, t.accent.gamma_multiply(0.12));
+        ui.painter().rect_stroke(
+            r,
+            t.corner_radius,
+            Stroke::new(1.0, t.accent),
+            StrokeKind::Inside,
+        );
         if !open {
             ui.painter().text(
                 pos2(r.right() - 8.0, r.center().y),
@@ -463,10 +626,20 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     paint_row_bg(ui, t, rect, resp.hovered(), active, drag_over);
 
     let fg = if active { t.selection_text } else { t.text };
-    let dim = if active { t.selection_text.gamma_multiply(0.8) } else { t.text_dim };
+    let dim = if active {
+        t.selection_text.gamma_multiply(0.8)
+    } else {
+        t.text_dim
+    };
     let icon_x = rect.left() + 16.0;
     let first_y = rect.top() + line_h / 2.0 + 1.0;
-    let icon = if m.removable { ph::USB } else if m.mount_point == Path::new("/") { ph::HARD_DRIVES } else { ph::HARD_DRIVE };
+    let icon = if m.removable {
+        ph::USB
+    } else if m.mount_point == Path::new("/") {
+        ph::HARD_DRIVES
+    } else {
+        ph::HARD_DRIVE
+    };
     let sys: &[&str] = if m.removable {
         &["drive-removable-media-symbolic"]
     } else if crate::ui::sysicons::is_network_fs(&m.fs_type) {
@@ -477,11 +650,23 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let icon_center = pos2(icon_x + fs * 0.55, first_y);
     match sh.assets.icons.named_icon(sys, sidebar_icon_px(fs)) {
         Some(ic) => {
-            crate::ui::icons::paint_sys_icon(ui.painter(), &ic, icon_center, sidebar_icon_px(fs), fg);
+            crate::ui::icons::paint_sys_icon(
+                ui.painter(),
+                &ic,
+                icon_center,
+                sidebar_icon_px(fs),
+                fg,
+            );
         }
         None => {
             let c = if active { fg } else { t.text_dim };
-            ui.painter().text(icon_center, egui::Align2::CENTER_CENTER, icon, FontId::proportional(fs + 2.0), c);
+            ui.painter().text(
+                icon_center,
+                egui::Align2::CENTER_CENTER,
+                icon,
+                FontId::proportional(fs + 2.0),
+                c,
+            );
         }
     }
     let text_x = icon_x + fs * 1.1 + 12.0;
@@ -490,39 +675,73 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let mut right = rect.right() - 10.0;
     let ejecting = is_ejecting(&m.mount_point);
     if m.removable {
-        let b = Rect::from_center_size(pos2(rect.right() - 18.0, first_y), vec2(fs + 6.0, fs + 6.0));
+        let b =
+            Rect::from_center_size(pos2(rect.right() - 18.0, first_y), vec2(fs + 6.0, fs + 6.0));
         let br = ui.interact(b, id.with("eject"), Sense::click());
         if br.hovered() {
             ui.painter().rect_filled(b, t.corner_radius, t.hover);
         }
-        let glyph = if ejecting { ph::CIRCLE_NOTCH } else { ph::EJECT };
-        ui.painter().text(b.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(fs), if br.hovered() { t.text } else { dim });
+        let glyph = if ejecting {
+            ph::CIRCLE_NOTCH
+        } else {
+            ph::EJECT
+        };
+        ui.painter().text(
+            b.center(),
+            egui::Align2::CENTER_CENTER,
+            glyph,
+            FontId::proportional(fs),
+            if br.hovered() { t.text } else { dim },
+        );
         let br = br.on_hover_text("Eject");
         if br.clicked() && !ejecting {
             start_eject(ui.ctx().clone(), m.clone());
         }
         right = b.left() - 4.0;
     }
-    let label = if m.label.is_empty() { display_name(&m.mount_point) } else { m.label.clone() };
+    let label = if m.label.is_empty() {
+        display_name(&m.mount_point)
+    } else {
+        m.label.clone()
+    };
     let g = elided(ui, &label, FontId::proportional(fs), fg, right - text_x);
-    ui.painter().galley(pos2(text_x, first_y - g.size().y / 2.0), g, fg);
+    ui.painter()
+        .galley(pos2(text_x, first_y - g.size().y / 2.0), g, fg);
 
     // usage bar
     let frac = m.used_fraction().clamp(0.0, 1.0);
-    let bar = Rect::from_min_max(pos2(text_x, rect.top() + line_h + 1.0), pos2(rect.right() - 12.0, rect.top() + line_h + 4.0));
-    let track = if t.dark { Color32::from_white_alpha(22) } else { Color32::from_black_alpha(22) };
+    let bar = Rect::from_min_max(
+        pos2(text_x, rect.top() + line_h + 1.0),
+        pos2(rect.right() - 12.0, rect.top() + line_h + 4.0),
+    );
+    let track = if t.dark {
+        Color32::from_white_alpha(22)
+    } else {
+        Color32::from_black_alpha(22)
+    };
     ui.painter().rect_filled(bar, 2.0, track);
-    let fill_color = if frac > 0.9 { t.warning } else if active { t.selection_text } else { t.usage };
+    let fill_color = if frac > 0.9 {
+        t.warning
+    } else if active {
+        t.selection_text
+    } else {
+        t.usage
+    };
     let mut filled = bar;
     filled.set_right(bar.left() + bar.width() * frac);
     ui.painter().rect_filled(filled, 2.0, fill_color);
     let usage = if m.total > 0 {
-        format!("{} free of {}", crate::query::format_size(m.free), crate::query::format_size(m.total))
+        format!(
+            "{} free of {}",
+            crate::query::format_size(m.free),
+            crate::query::format_size(m.total)
+        )
     } else {
         m.fs_type.clone()
     };
     let g = elided(ui, &usage, small, dim, rect.right() - 12.0 - text_x);
-    ui.painter().galley(pos2(text_x, bar.bottom() + 2.0), g, dim);
+    ui.painter()
+        .galley(pos2(text_x, bar.bottom() + 2.0), g, dim);
 
     let ctrl = ui.input(|i| i.modifiers.command);
     let resp = resp.on_hover_ui(|ui| {
@@ -533,8 +752,16 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         }
     });
     if resp.clicked() || resp.middle_clicked() {
-        let dest = if resp.middle_clicked() || ctrl { Destination::NewTab } else { Destination::CurrentTab };
-        sh.act(Action::Navigate { tab: None, path: m.mount_point.clone(), dest });
+        let dest = if resp.middle_clicked() || ctrl {
+            Destination::NewTab
+        } else {
+            Destination::CurrentTab
+        };
+        sh.act(Action::Navigate {
+            tab: None,
+            path: m.mount_point.clone(),
+            dest,
+        });
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
         drop_files_into(sh, &drag, &m.mount_point, &ui.input(|i| i.modifiers));
@@ -543,12 +770,29 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let removable = m.removable;
     let m2 = m.clone();
     resp.context_menu(|ui| {
-        if ui.button(format!("{}  Open in New Tab", ph::PLUS)).clicked() {
-            sh.act(Action::Navigate { tab: None, path: mp.clone(), dest: Destination::NewTab });
+        if ui
+            .button(format!("{}  Open in New Tab", ph::PLUS))
+            .clicked()
+        {
+            sh.act(Action::Navigate {
+                tab: None,
+                path: mp.clone(),
+                dest: Destination::NewTab,
+            });
             ui.close();
         }
-        if ui.button(format!("{}  Open in Right Split", ph::SQUARE_SPLIT_HORIZONTAL)).clicked() {
-            sh.act(Action::Navigate { tab: None, path: mp.clone(), dest: Destination::SplitRight });
+        if ui
+            .button(format!(
+                "{}  Open in Right Split",
+                ph::SQUARE_SPLIT_HORIZONTAL
+            ))
+            .clicked()
+        {
+            sh.act(Action::Navigate {
+                tab: None,
+                path: mp.clone(),
+                dest: Destination::SplitRight,
+            });
             ui.close();
         }
         if ui.button(format!("{}  Copy Path", ph::COPY)).clicked() {
@@ -557,7 +801,13 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         }
         if removable {
             ui.separator();
-            if ui.add_enabled(!ejecting, egui::Button::new(format!("{}  Eject", ph::EJECT))).clicked() {
+            if ui
+                .add_enabled(
+                    !ejecting,
+                    egui::Button::new(format!("{}  Eject", ph::EJECT)),
+                )
+                .clicked()
+            {
                 start_eject(ui.ctx().clone(), m2.clone());
                 ui.close();
             }
@@ -568,7 +818,9 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
 // ---------------------------------------------------------------------- helpers
 
 fn display_name(p: &Path) -> String {
-    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string())
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
 }
 
 pub(crate) fn place_icon(label: &str, path: &Path) -> &'static str {
@@ -576,7 +828,10 @@ pub(crate) fn place_icon(label: &str, path: &Path) -> &'static str {
     if home.as_deref() == Some(path) {
         return ph::HOUSE;
     }
-    let key = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let key = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     let label = label.to_lowercase();
     let is = |name: &str| key == name || label == name;
     if is("desktop") {
@@ -619,7 +874,9 @@ fn sidebar_row_h(t: &Theme) -> f32 {
 
 /// Nautilus-style symbolic icon names for a place row.
 pub(crate) fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str] {
-    if label == "Applications" { return &["applications-other-symbolic", "folder-symbolic"]; }
+    if label == "Applications" {
+        return &["applications-other-symbolic", "folder-symbolic"];
+    }
     match place_icon(label, path) {
         g if g == ph::HOUSE => &["user-home-symbolic"],
         g if g == ph::DESKTOP => &["user-desktop-symbolic"],
@@ -636,7 +893,10 @@ pub(crate) fn place_sys_icon(label: &str, path: &Path) -> &'static [&'static str
 }
 
 /// Bookmarks of XDG places keep the place icon; other bookmarks show a folder.
-pub(crate) fn bookmark_sys_icon(places: &[(String, PathBuf)], path: &Path) -> &'static [&'static str] {
+pub(crate) fn bookmark_sys_icon(
+    places: &[(String, PathBuf)],
+    path: &Path,
+) -> &'static [&'static str] {
     match places.iter().find(|(_, p)| p == path) {
         Some((label, p)) => place_sys_icon(label, p),
         None => &["folder-symbolic"],
@@ -644,7 +904,10 @@ pub(crate) fn bookmark_sys_icon(places: &[(String, PathBuf)], path: &Path) -> &'
 }
 
 fn trash_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from("~/.local/share")).join("Trash").join("files")
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("~/.local/share"))
+        .join("Trash")
+        .join("files")
 }
 
 // ---- background existence / symlink probe
@@ -667,7 +930,9 @@ const PROBE_TTL: Duration = Duration::from_secs(4);
 /// background thread (unknown paths are absent from the result until then).
 fn probe(ctx: &egui::Context, paths: &[PathBuf]) -> HashMap<PathBuf, PathInfo> {
     let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-    let cache = guard.get_or_insert_with(|| ProbeCache { map: HashMap::new() });
+    let cache = guard.get_or_insert_with(|| ProbeCache {
+        map: HashMap::new(),
+    });
     let now = Instant::now();
     let mut out = HashMap::with_capacity(paths.len());
     let mut stale = Vec::new();
@@ -685,28 +950,36 @@ fn probe(ctx: &egui::Context, paths: &[PathBuf]) -> HashMap<PathBuf, PathInfo> {
     drop(guard);
     if !stale.is_empty() && !PROBE_BUSY.swap(true, Ordering::AcqRel) {
         let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("qa-probe".into()).spawn(move || {
-            let results: Vec<(PathBuf, PathInfo)> = stale
-                .into_iter()
-                .map(|p| {
-                    let link = std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false);
-                    let exists = p.exists();
-                    (p, PathInfo { exists, link })
-                })
-                .collect();
-            let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-            let cache = guard.get_or_insert_with(|| ProbeCache { map: HashMap::new() });
-            let now = Instant::now();
-            for (p, i) in results {
-                cache.map.insert(p, (i, now));
-            }
-            if cache.map.len() > 512 {
-                cache.map.retain(|_, (_, at)| now.duration_since(*at) < PROBE_TTL * 4);
-            }
-            drop(guard);
-            PROBE_BUSY.store(false, Ordering::Release);
-            ctx.request_repaint();
-        });
+        let spawned = std::thread::Builder::new()
+            .name("qa-probe".into())
+            .spawn(move || {
+                let results: Vec<(PathBuf, PathInfo)> = stale
+                    .into_iter()
+                    .map(|p| {
+                        let link = std::fs::symlink_metadata(&p)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        let exists = p.exists();
+                        (p, PathInfo { exists, link })
+                    })
+                    .collect();
+                let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+                let cache = guard.get_or_insert_with(|| ProbeCache {
+                    map: HashMap::new(),
+                });
+                let now = Instant::now();
+                for (p, i) in results {
+                    cache.map.insert(p, (i, now));
+                }
+                if cache.map.len() > 512 {
+                    cache
+                        .map
+                        .retain(|_, (_, at)| now.duration_since(*at) < PROBE_TTL * 4);
+                }
+                drop(guard);
+                PROBE_BUSY.store(false, Ordering::Release);
+                ctx.request_repaint();
+            });
         if spawned.is_err() {
             PROBE_BUSY.store(false, Ordering::Release);
         }
@@ -743,18 +1016,24 @@ fn start_eject(ctx: egui::Context, m: Mount) {
     if !with_eject(|s| s.busy.insert(m.mount_point.clone())) {
         return;
     }
-    let _ = std::thread::Builder::new().name("eject".into()).spawn(move || {
-        let name = if m.label.is_empty() { m.mount_point.display().to_string() } else { m.label.clone() };
-        let msg = match crate::fs::mounts::eject(&m) {
-            Ok(()) => format!("{name} can be safely removed"),
-            Err(e) => format!("Could not eject {name}: {e}"),
-        };
-        with_eject(|s| {
-            s.busy.remove(&m.mount_point);
-            s.messages.push(msg);
+    let _ = std::thread::Builder::new()
+        .name("eject".into())
+        .spawn(move || {
+            let name = if m.label.is_empty() {
+                m.mount_point.display().to_string()
+            } else {
+                m.label.clone()
+            };
+            let msg = match crate::fs::mounts::eject(&m) {
+                Ok(()) => format!("{name} can be safely removed"),
+                Err(e) => format!("Could not eject {name}: {e}"),
+            };
+            with_eject(|s| {
+                s.busy.remove(&m.mount_point);
+                s.messages.push(msg);
+            });
+            ctx.request_repaint();
         });
-        ctx.request_repaint();
-    });
 }
 
 #[cfg(test)]
@@ -763,8 +1042,14 @@ mod tests {
 
     #[test]
     fn place_icons() {
-        assert_eq!(place_icon("Downloads", Path::new("/home/x/Downloads")), ph::DOWNLOAD_SIMPLE);
-        assert_eq!(place_icon("Bilder", Path::new("/home/x/Pictures")), ph::IMAGE);
+        assert_eq!(
+            place_icon("Downloads", Path::new("/home/x/Downloads")),
+            ph::DOWNLOAD_SIMPLE
+        );
+        assert_eq!(
+            place_icon("Bilder", Path::new("/home/x/Pictures")),
+            ph::IMAGE
+        );
         assert_eq!(place_icon("Stuff", Path::new("/srv/stuff")), ph::FOLDER);
     }
 

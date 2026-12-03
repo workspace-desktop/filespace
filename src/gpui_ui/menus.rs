@@ -12,15 +12,37 @@ pub(super) fn file_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     use CommandId::*;
-    for command in [OpenItem, OpenWith, OpenInNewTab, OpenInSplitRight, ToggleInspector] {
+    for command in [
+        OpenItem,
+        OpenWith,
+        OpenInNewTab,
+        OpenInSplitRight,
+        ToggleInspector,
+    ] {
         menu = menu.item(command_item(view.clone(), command));
     }
     menu = menu.separator();
-    for command in [Copy, Cut, Paste, Rename, BatchRename, Duplicate, CreateSymlink, CopyPath] {
+    for command in [
+        Copy,
+        Cut,
+        Paste,
+        Rename,
+        BatchRename,
+        Duplicate,
+        CreateSymlink,
+        CopyPath,
+    ] {
         menu = menu.item(command_item(view.clone(), command));
     }
     menu = menu.separator();
-    for command in [Compress, ExtractHere, RestoreFromTrash, Trash, DeletePermanently, Properties] {
+    for command in [
+        Compress,
+        ExtractHere,
+        RestoreFromTrash,
+        Trash,
+        DeletePermanently,
+        Properties,
+    ] {
         menu = menu.item(command_item(view.clone(), command));
     }
     let scripts = crate::fs::scripts::cached();
@@ -47,16 +69,29 @@ fn script_menu(
                 script_menu(menu, view.clone(), &children, w, cx)
             });
         } else {
-            menu = menu.item(PopupMenuItem::new(script.label.clone()).on_click(move |_, w, cx| {
-                let _ = view.update(cx, |this, cx| this.action(Action::RunScript(path.clone()), w, cx));
-            }));
+            menu = menu.item(
+                PopupMenuItem::new(script.label.clone()).on_click(move |_, w, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.action(Action::RunScript(path.clone()), w, cx)
+                    });
+                }),
+            );
         }
     }
     menu
 }
 pub(super) fn background_menu(mut menu: PopupMenu, view: WeakEntity<Cockpit>) -> PopupMenu {
     use CommandId::*;
-    for command in [NewFolder, NewFile, NewFromTemplate, Paste, OpenTerminal, Refresh, AddBookmark, Properties] {
+    for command in [
+        NewFolder,
+        NewFile,
+        NewFromTemplate,
+        Paste,
+        OpenTerminal,
+        Refresh,
+        AddBookmark,
+        Properties,
+    ] {
         menu = menu.item(command_item(view.clone(), command));
     }
     menu = menu.separator();

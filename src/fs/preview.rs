@@ -30,9 +30,16 @@ pub fn pdf(path: &Path, cancel: &AtomicBool) -> Result<PreviewText, String> {
     )
 }
 
-fn run(program: &str, args: &[&str], path: &Path, cancel: &AtomicBool) -> Result<PreviewText, String> {
-    let tool = crate::fs::launch::find_in_path(program).ok_or_else(|| format!("Install {program} to enable this preview"))?;
-    let file = crate::fs::launch::open_regular_file(path).map_err(|e| format!("Could not read: {e}"))?;
+fn run(
+    program: &str,
+    args: &[&str],
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<PreviewText, String> {
+    let tool = crate::fs::launch::find_in_path(program)
+        .ok_or_else(|| format!("Install {program} to enable this preview"))?;
+    let file =
+        crate::fs::launch::open_regular_file(path).map_err(|e| format!("Could not read: {e}"))?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
@@ -46,8 +53,14 @@ fn run(program: &str, args: &[&str], path: &Path, cancel: &AtomicBool) -> Result
     capture(command, cancel, TIMEOUT)
 }
 
-fn capture(mut command: Command, cancel: &AtomicBool, timeout: Duration) -> Result<PreviewText, String> {
-    let mut child = command.spawn().map_err(|e| format!("Could not start preview helper: {e}"))?;
+fn capture(
+    mut command: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<PreviewText, String> {
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not start preview helper: {e}"))?;
     let mut stdout = child.stdout.take().unwrap();
     // Only our pipe's read end is nonblocking, so cancellation never waits for helper output.
     let fd = stdout.as_raw_fd();
@@ -70,7 +83,10 @@ fn capture(mut command: Command, cancel: &AtomicBool, timeout: Duration) -> Resu
                 Ok(0) => {
                     if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
                         if !status.success() {
-                            return Err("Could not preview this file (unsupported, damaged, or encrypted)".into());
+                            return Err(
+                                "Could not preview this file (unsupported, damaged, or encrypted)"
+                                    .into(),
+                            );
                         }
                         break;
                     }
@@ -82,7 +98,9 @@ fn capture(mut command: Command, cancel: &AtomicBool, timeout: Duration) -> Resu
                         break;
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.to_string()),
             }
@@ -110,7 +128,9 @@ mod tests {
     #[test]
     #[ignore]
     fn real_preview_helpers() {
-        let dir = std::path::PathBuf::from(std::env::var("COCKPIT_PREVIEW_TEST").expect("fixture directory"));
+        let dir = std::path::PathBuf::from(
+            std::env::var("COCKPIT_PREVIEW_TEST").expect("fixture directory"),
+        );
         let cancel = AtomicBool::new(false);
         assert!(
             pdf(&dir.join("document.pdf"), &cancel)
@@ -130,12 +150,18 @@ mod tests {
     fn bounds_output_and_stops_slow_helpers() {
         let cancel = AtomicBool::new(false);
         let mut command = Command::new("sh");
-        command.args(["-c", "yes preview"]).stdout(Stdio::piped()).process_group(0);
+        command
+            .args(["-c", "yes preview"])
+            .stdout(Stdio::piped())
+            .process_group(0);
         let result = capture(command, &cancel, Duration::from_secs(2)).unwrap();
         assert!(result.truncated);
         assert_eq!(result.text.len(), LIMIT);
         let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30"]).stdout(Stdio::piped()).process_group(0);
+        command
+            .args(["-c", "sleep 30"])
+            .stdout(Stdio::piped())
+            .process_group(0);
         let start = Instant::now();
         assert!(
             capture(command, &cancel, Duration::from_millis(100))

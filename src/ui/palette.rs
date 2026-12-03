@@ -12,7 +12,9 @@ use crate::fs::search::Fuzzy;
 use crate::ui::{Shared, Theme};
 use crate::workspace::Workspace;
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
-use egui::{Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, vec2};
+use egui::{
+    Align2, Color32, Event, FontId, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, vec2,
+};
 use egui_phosphor::regular as ph;
 
 // =====================================================================================
@@ -94,7 +96,12 @@ pub fn take_key(ctx: &egui::Context, key: Key) -> Vec<Modifiers> {
     ctx.input_mut(|i| {
         let mut out = Vec::new();
         i.events.retain(|e| match e {
-            Event::Key { key: k, pressed, modifiers, .. } if *k == key => {
+            Event::Key {
+                key: k,
+                pressed,
+                modifiers,
+                ..
+            } if *k == key => {
                 if *pressed {
                     out.push(*modifiers);
                 }
@@ -111,11 +118,15 @@ pub fn take_chord(ctx: &egui::Context, ctrl: bool, shift: bool, alt: bool, key: 
     ctx.input_mut(|i| {
         let mut hit = false;
         i.events.retain(|e| match e {
-            Event::Key { key: k, pressed, modifiers, .. }
-                if *k == key
-                    && (modifiers.ctrl || modifiers.command) == ctrl
-                    && modifiers.shift == shift
-                    && modifiers.alt == alt =>
+            Event::Key {
+                key: k,
+                pressed,
+                modifiers,
+                ..
+            } if *k == key
+                && (modifiers.ctrl || modifiers.command) == ctrl
+                && modifiers.shift == shift
+                && modifiers.alt == alt =>
             {
                 hit |= *pressed;
                 false
@@ -145,12 +156,20 @@ pub fn list_keys(ctx: &egui::Context, selected: &mut usize, len: usize) -> ListK
     let before = *selected;
     for _ in take_key(ctx, Key::ArrowUp) {
         if len > 0 {
-            *selected = if *selected == 0 || *selected >= len { len - 1 } else { *selected - 1 };
+            *selected = if *selected == 0 || *selected >= len {
+                len - 1
+            } else {
+                *selected - 1
+            };
         }
     }
     for _ in take_key(ctx, Key::ArrowDown) {
         if len > 0 {
-            *selected = if *selected + 1 >= len { 0 } else { *selected + 1 };
+            *selected = if *selected + 1 >= len {
+                0
+            } else {
+                *selected + 1
+            };
         }
     }
     for _ in take_key(ctx, Key::PageUp) {
@@ -185,13 +204,23 @@ pub fn set_text_cursor(ctx: &egui::Context, id: Id, text: &str, select_all: bool
     let end = text.chars().count();
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     let start = if select_all { 0 } else { end };
-    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(start), CCursor::new(end))));
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(start),
+        CCursor::new(end),
+    )));
     egui::TextEdit::store_state(ctx, id, state);
 }
 
 /// The search box at the top of a popup: magnifier icon + frameless single-line edit that
 /// keeps keyboard focus (Tab/arrows/Escape are handled by the popup, not by egui focus).
-pub fn search_field(ui: &mut Ui, theme: &Theme, id: Id, text: &mut String, hint: &str, focus: bool) -> Response {
+pub fn search_field(
+    ui: &mut Ui,
+    theme: &Theme,
+    id: Id,
+    text: &mut String,
+    hint: &str,
+    focus: bool,
+) -> Response {
     search_field_with_icon(ui, theme, id, text, hint, focus, ph::MAGNIFYING_GLASS)
 }
 
@@ -234,7 +263,8 @@ pub fn search_field_with_icon(
     }
     ui.add_space(2.0);
     let r = ui.available_rect_before_wrap();
-    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
     ui.add_space(4.0);
     resp
 }
@@ -250,7 +280,10 @@ pub fn keep_focus(resp: &Response) {
 /// (text, dim text) colors for a row in the given state.
 pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
     if selected {
-        (theme.selection_text, theme.selection_text.gamma_multiply(0.75))
+        (
+            theme.selection_text,
+            theme.selection_text.gamma_multiply(0.75),
+        )
     } else {
         (theme.text, theme.text_dim)
     }
@@ -258,7 +291,13 @@ pub fn row_colors(theme: &Theme, selected: bool) -> (Color32, Color32) {
 
 /// Allocate one full-width list row, paint its highlight (selected / hovered) and scroll it into
 /// view when `scroll` is set. The caller paints the contents inside the returned rect.
-pub fn list_row(ui: &mut Ui, theme: &Theme, selected: bool, height: f32, scroll: bool) -> (Response, Rect) {
+pub fn list_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    selected: bool,
+    height: f32,
+    scroll: bool,
+) -> (Response, Rect) {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -285,7 +324,12 @@ pub fn section_header(ui: &mut Ui, theme: &Theme, label: &str, icon: &str) {
     ui.horizontal(|ui| {
         ui.add_space(6.0);
         ui.label(egui::RichText::new(icon).small().color(theme.text_dim));
-        ui.label(egui::RichText::new(label).small().strong().color(theme.text_dim));
+        ui.label(
+            egui::RichText::new(label)
+                .small()
+                .strong()
+                .color(theme.text_dim),
+        );
     });
 }
 
@@ -305,7 +349,8 @@ pub fn no_matches_row(ui: &mut Ui, theme: &Theme, text: &str) {
 pub fn key_hints(ui: &mut Ui, theme: &Theme, hints: &[(&str, &str)]) {
     ui.add_space(2.0);
     let r = ui.available_rect_before_wrap();
-    ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    ui.painter()
+        .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
@@ -327,7 +372,9 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
         .fill(theme.surface)
         .corner_radius(3)
         .inner_margin(egui::Margin::symmetric(4, 0))
-        .show(ui, |ui| ui.label(egui::RichText::new(text).small().color(theme.text_dim)))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().color(theme.text_dim))
+        })
         .response
 }
 
@@ -337,16 +384,38 @@ pub fn paint_chip(ui: &Ui, theme: &Theme, right: f32, cy: f32, text: &str, color
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, color);
     let size = galley.size() + vec2(8.0, 2.0);
     let rect = Rect::from_min_size(egui::pos2(right - size.x, cy - size.y / 2.0), size);
-    ui.painter().rect(rect, 3, theme.surface, Stroke::new(1.0, theme.separator), egui::StrokeKind::Inside);
-    ui.painter().galley(rect.min + vec2(4.0, 1.0), galley, color);
+    ui.painter().rect(
+        rect,
+        3,
+        theme.surface,
+        Stroke::new(1.0, theme.separator),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.min + vec2(4.0, 1.0), galley, color);
     rect.left()
 }
 
 /// Build a single-line layout job with the chars at `indices` (char indices) highlighted.
-pub fn highlight_job(text: &str, indices: &[usize], font: FontId, color: Color32, hl: Color32) -> LayoutJob {
+pub fn highlight_job(
+    text: &str,
+    indices: &[usize],
+    font: FontId,
+    color: Color32,
+    hl: Color32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let normal = TextFormat { font_id: font.clone(), color, ..Default::default() };
-    let strong = TextFormat { font_id: font, color: hl, underline: Stroke::new(1.0, hl), ..Default::default() };
+    let normal = TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let strong = TextFormat {
+        font_id: font,
+        color: hl,
+        underline: Stroke::new(1.0, hl),
+        ..Default::default()
+    };
     if indices.is_empty() {
         job.append(text, 0.0, normal);
         return job;
@@ -356,7 +425,15 @@ pub fn highlight_job(text: &str, indices: &[usize], font: FontId, color: Color32
     for (ci, ch) in text.chars().enumerate() {
         let h = indices.contains(&ci);
         if h != run_hl && !run.is_empty() {
-            job.append(&run, 0.0, if run_hl { strong.clone() } else { normal.clone() });
+            job.append(
+                &run,
+                0.0,
+                if run_hl {
+                    strong.clone()
+                } else {
+                    normal.clone()
+                },
+            );
             run.clear();
         }
         run_hl = h;
@@ -394,7 +471,12 @@ pub fn paint_job_centered(ui: &Ui, rect: Rect, x: f32, mut job: LayoutJob, max_w
 
 /// Score `pattern` against several haystacks; returns the best score and the highlight
 /// indices for haystack 0 (if it matched).
-pub fn best_score(fz: &mut Fuzzy, pattern: &str, primary: &str, others: &[&str]) -> Option<(u32, Vec<usize>)> {
+pub fn best_score(
+    fz: &mut Fuzzy,
+    pattern: &str,
+    primary: &str,
+    others: &[&str],
+) -> Option<(u32, Vec<usize>)> {
     let main = fz.indices(pattern, primary);
     let mut best = main.as_ref().map(|(s, _)| s.saturating_add(1)).unwrap_or(0);
     let mut any = main.is_some();
@@ -408,7 +490,12 @@ pub fn best_score(fz: &mut Fuzzy, pattern: &str, primary: &str, others: &[&str])
 }
 
 /// Scroll area used for popup lists.
-pub fn list_area<R>(ui: &mut Ui, id_salt: &str, max_height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+pub fn list_area<R>(
+    ui: &mut Ui,
+    id_salt: &str,
+    max_height: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
     egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .max_height(max_height)
@@ -460,7 +547,8 @@ fn mru_id() -> Id {
 }
 
 pub fn recent_commands(ctx: &egui::Context) -> Vec<CommandId> {
-    ctx.data(|d| d.get_temp::<Vec<CommandId>>(mru_id())).unwrap_or_default()
+    ctx.data(|d| d.get_temp::<Vec<CommandId>>(mru_id()))
+        .unwrap_or_default()
 }
 
 pub fn push_recent_command(ctx: &egui::Context, id: CommandId) {
@@ -489,14 +577,29 @@ fn palette_rows(
     if q.is_empty() {
         let mut rows: Vec<PalRow> = Vec::new();
         for &id in favs {
-            rows.push(PalRow { id, hl: vec![], fav: true, recent: false });
+            rows.push(PalRow {
+                id,
+                hl: vec![],
+                fav: true,
+                recent: false,
+            });
         }
         for &id in recent.iter().filter(|c| !favs.contains(c)).take(5) {
-            rows.push(PalRow { id, hl: vec![], fav: false, recent: true });
+            rows.push(PalRow {
+                id,
+                hl: vec![],
+                fav: false,
+                recent: true,
+            });
         }
         for &id in CommandId::ALL {
             if !rows.iter().any(|r| r.id == id) {
-                rows.push(PalRow { id, hl: vec![], fav: false, recent: false });
+                rows.push(PalRow {
+                    id,
+                    hl: vec![],
+                    fav: false,
+                    recent: false,
+                });
             }
         }
         return rows;
@@ -506,9 +609,16 @@ fn palette_rows(
         let keys = cfg.keymap.keys_for(id).join(" ");
         let cat_label = format!("{} {}", id.category(), id.label());
         let label = state.fuzzy.indices(q, id.label());
-        let mut best = label.as_ref().map(|(s, _)| s.saturating_mul(2).saturating_add(10)).unwrap_or(0);
+        let mut best = label
+            .as_ref()
+            .map(|(s, _)| s.saturating_mul(2).saturating_add(10))
+            .unwrap_or(0);
         let mut any = label.is_some();
-        for (hay, weight) in [(cat_label.as_str(), 1u32), (keys.as_str(), 2), (id.description(), 1)] {
+        for (hay, weight) in [
+            (cat_label.as_str(), 1u32),
+            (keys.as_str(), 2),
+            (id.description(), 1),
+        ] {
             if hay.is_empty() {
                 continue;
             }
@@ -523,7 +633,15 @@ fn palette_rows(
                 best = best.saturating_add(8);
             }
             let hl = label.map(|(_, i)| i).unwrap_or_default();
-            scored.push((best, PalRow { id, hl, fav, recent: recent.contains(&id) }));
+            scored.push((
+                best,
+                PalRow {
+                    id,
+                    hl,
+                    fav,
+                    recent: recent.contains(&id),
+                },
+            ));
         }
     }
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.label().cmp(b.1.id.label())));
@@ -531,16 +649,38 @@ fn palette_rows(
 }
 
 #[allow(dead_code)] // consumed by the optional GPUI binary
-pub(crate) fn native_commands(text: &str, cfg: &crate::config::Config, ctx: &egui::Context) -> Vec<CommandId> {
-    let mut state = PaletteState::default();
-    state.text = text.to_owned();
-    palette_rows(&mut state, cfg, &cfg.favorite_commands, &recent_commands(ctx)).into_iter().map(|row| row.id).collect()
+pub(crate) fn native_commands(
+    text: &str,
+    cfg: &crate::config::Config,
+    ctx: &egui::Context,
+) -> Vec<CommandId> {
+    let mut state = PaletteState {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    palette_rows(
+        &mut state,
+        cfg,
+        &cfg.favorite_commands,
+        &recent_commands(ctx),
+    )
+    .into_iter()
+    .map(|row| row.id)
+    .collect()
 }
 
-pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: &Workspace) -> bool {
+pub fn show(
+    ctx: &egui::Context,
+    state: &mut PaletteState,
+    sh: &mut Shared,
+    ws: &Workspace,
+) -> bool {
     let _ = ws;
     let theme = sh.theme.clone();
-    let favs: Vec<CommandId> = state.favorites_changed.clone().unwrap_or_else(|| sh.cfg.favorite_commands.clone());
+    let favs: Vec<CommandId> = state
+        .favorites_changed
+        .clone()
+        .unwrap_or_else(|| sh.cfg.favorite_commands.clone());
     let recent = recent_commands(ctx);
     let rows = palette_rows(state, sh.cfg, &favs, &recent);
 
@@ -610,14 +750,27 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
                 let sel = i == state.selected;
                 let (resp, rect) = list_row(ui, &theme, sel, 36.0, scroll);
                 let (text, dim) = row_colors(&theme, sel);
-                let hl = if sel { theme.selection_text } else { theme.accent };
+                let hl = if sel {
+                    theme.selection_text
+                } else {
+                    theme.accent
+                };
                 let mut right = rect.right() - 8.0;
                 // star toggle
-                let star_rect = Rect::from_center_size(egui::pos2(right - 9.0, rect.center().y), vec2(18.0, 18.0));
+                let star_rect = Rect::from_center_size(
+                    egui::pos2(right - 9.0, rect.center().y),
+                    vec2(18.0, 18.0),
+                );
                 let star = ui.interact(star_rect, id.with(("star", row.id)), Sense::click());
                 if row.fav || sel || resp.hovered() || star.hovered() {
                     let c = if row.fav { theme.warning } else { dim };
-                    ui.painter().text(star_rect.center(), Align2::CENTER_CENTER, ph::STAR, small.clone(), c);
+                    ui.painter().text(
+                        star_rect.center(),
+                        Align2::CENTER_CENTER,
+                        ph::STAR,
+                        small.clone(),
+                        c,
+                    );
                 }
                 if star.clicked() {
                     toggle_fav = Some(row.id);
@@ -636,7 +789,13 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
                 }
                 // category column
                 let x0 = rect.left() + 10.0;
-                paint_job_centered(ui, rect, x0, plain_job(row.id.category(), small.clone(), dim), 78.0);
+                paint_job_centered(
+                    ui,
+                    rect,
+                    x0,
+                    plain_job(row.id.category(), small.clone(), dim),
+                    78.0,
+                );
                 let x1 = x0 + 86.0;
                 let w = (right - x1 - 8.0).max(20.0);
                 paint_job(
@@ -660,7 +819,12 @@ pub fn show(ctx: &egui::Context, state: &mut PaletteState, sh: &mut Shared, ws: 
         key_hints(
             ui,
             &theme,
-            &[("Up Down", "navigate"), ("Enter", "run"), ("Ctrl+D", "favorite"), ("Escape", "dismiss")],
+            &[
+                ("Up Down", "navigate"),
+                ("Enter", "run"),
+                ("Ctrl+D", "favorite"),
+                ("Escape", "dismiss"),
+            ],
         );
     });
 
@@ -688,7 +852,9 @@ mod smoke {
     use crate::config::{Config, UserData};
     use crate::fs::clipboard::FileClipboard;
     use crate::fs::dirload::DirService;
-    use crate::ui::{Popup, Shared, Theme, assets::AssetCache, batch_rename, dialogs, goto, options, palette};
+    use crate::ui::{
+        Popup, Shared, Theme, assets::AssetCache, batch_rename, dialogs, goto, options, palette,
+    };
     use crate::workspace::{Destination, Workspace};
     use egui::{Event, Key, Modifiers};
     use std::path::PathBuf;
@@ -733,12 +899,27 @@ mod smoke {
             mut f: impl FnMut(&egui::Context, &mut Shared, &Workspace) -> R,
         ) -> R {
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
                 events,
                 ..Default::default()
             };
             let mut out = None;
-            let Env { ctx, cfg, user, theme, dirs, clip, assets, actions, open_popup, ws, places } = self;
+            let Env {
+                ctx,
+                cfg,
+                user,
+                theme,
+                dirs,
+                clip,
+                assets,
+                actions,
+                open_popup,
+                ws,
+                places,
+            } = self;
             let c = ctx.clone();
             c.run_ui(input, |ui| {
                 let mut sh = Shared {
@@ -763,7 +944,13 @@ mod smoke {
     }
 
     fn key(k: Key, m: Modifiers) -> Event {
-        Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: m }
+        Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        }
     }
     fn text(s: &str) -> Event {
         Event::Text(s.into())
@@ -783,17 +970,32 @@ mod smoke {
         let mut env = Env::new(&d);
         let mut st = palette::PaletteState::default();
         assert!(env.frame(vec![], |c, sh, ws| palette::show(c, &mut st, sh, ws)));
-        assert!(env.frame(vec![text("reopen closed")], |c, sh, ws| palette::show(c, &mut st, sh, ws)));
+        assert!(
+            env.frame(vec![text("reopen closed")], |c, sh, ws| palette::show(
+                c, &mut st, sh, ws
+            ))
+        );
         assert_eq!(st.text, "reopen closed");
         // Ctrl+D stars the highlighted command
-        assert!(env.frame(vec![key(Key::D, Modifiers::CTRL)], |c, sh, ws| palette::show(c, &mut st, sh, ws)));
+        assert!(env.frame(vec![key(Key::D, Modifiers::CTRL)], |c, sh, ws| {
+            palette::show(c, &mut st, sh, ws)
+        }));
         assert_eq!(st.favorites_changed, Some(vec![CommandId::ReopenClosedTab]));
-        let open = env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| palette::show(c, &mut st, sh, ws));
+        let open = env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+            palette::show(c, &mut st, sh, ws)
+        });
         assert!(!open);
-        assert!(matches!(env.actions.as_slice(), [Action::Run(CommandId::ReopenClosedTab)]));
+        assert!(matches!(
+            env.actions.as_slice(),
+            [Action::Run(CommandId::ReopenClosedTab)]
+        ));
         // Escape closes
         let mut st = palette::PaletteState::default();
-        assert!(!env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| palette::show(c, &mut st, sh, ws)));
+        assert!(
+            !env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| {
+                palette::show(c, &mut st, sh, ws)
+            })
+        );
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -803,34 +1005,66 @@ mod smoke {
         let mut env = Env::new(&d);
         let mut st = goto::GoToState::new(d.clone());
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        env.frame(vec![text("alp")], |c, sh, ws| goto::show(c, &mut st, sh, ws));
+        env.frame(vec![text("alp")], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        env.frame(vec![key(Key::Tab, Modifiers::NONE)], |c, sh, ws| goto::show(c, &mut st, sh, ws));
+        env.frame(vec![key(Key::Tab, Modifiers::NONE)], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
         assert_eq!(st.text, "Alpha/");
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
         // first row is the typed folder itself; Down moves to "inner"; Ctrl+Enter opens a tab
-        env.frame(vec![key(Key::ArrowDown, Modifiers::NONE)], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        let open = env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, ws| goto::show(c, &mut st, sh, ws));
+        env.frame(vec![key(Key::ArrowDown, Modifiers::NONE)], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
+        let open = env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
         assert!(!open);
         match env.actions.as_slice() {
-            [Action::Navigate { path, dest: Destination::NewTab, .. }] => assert_eq!(path, &d.join("Alpha/inner")),
+            [
+                Action::Navigate {
+                    path,
+                    dest: Destination::NewTab,
+                    ..
+                },
+            ] => assert_eq!(path, &d.join("Alpha/inner")),
             other => panic!("unexpected {other:?}"),
         }
         // a file reveals
         env.actions.clear();
         let mut st = goto::GoToState::new(d.clone());
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        env.frame(vec![text("beta.txt")], |c, sh, ws| goto::show(c, &mut st, sh, ws));
+        env.frame(vec![text("beta.txt")], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| goto::show(c, &mut st, sh, ws)));
-        assert!(matches!(env.actions.as_slice(), [Action::Reveal { dest: Destination::CurrentTab, .. }]));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                goto::show(c, &mut st, sh, ws)
+            })
+        );
+        assert!(matches!(
+            env.actions.as_slice(),
+            [Action::Reveal {
+                dest: Destination::CurrentTab,
+                ..
+            }]
+        ));
         // invalid path: inline error, popup stays open
         env.actions.clear();
         let mut st = goto::GoToState::new(d.clone());
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        env.frame(vec![text("/no/such/cockpit/dir/")], |c, sh, ws| goto::show(c, &mut st, sh, ws));
+        env.frame(vec![text("/no/such/cockpit/dir/")], |c, sh, ws| {
+            goto::show(c, &mut st, sh, ws)
+        });
         env.frame(vec![], |c, sh, ws| goto::show(c, &mut st, sh, ws));
-        assert!(env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| goto::show(c, &mut st, sh, ws)));
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                goto::show(c, &mut st, sh, ws)
+            })
+        );
         assert!(st.error.is_some());
         assert!(env.actions.is_empty());
         let _ = std::fs::remove_dir_all(d);
@@ -845,14 +1079,23 @@ mod smoke {
         let (keep, c) = env.frame(vec![], |c, sh, _| options::show(c, &mut st, sh));
         assert!(keep && c.is_none());
         st.capturing = Some(CommandId::Quit);
-        env.frame(vec![key(Key::T, Modifiers::CTRL)], |c, sh, _| options::show(c, &mut st, sh));
+        env.frame(vec![key(Key::T, Modifiers::CTRL)], |c, sh, _| {
+            options::show(c, &mut st, sh)
+        });
         assert!(st.pending_bind.is_some(), "Ctrl+T conflicts with New Tab");
         st.pending_bind = None;
         st.capturing = Some(CommandId::Quit);
-        let (keep, c) = env
-            .frame(vec![key(Key::F12, Modifiers::CTRL.plus(Modifiers::ALT))], |c, sh, _| options::show(c, &mut st, sh));
+        let (keep, c) = env.frame(
+            vec![key(Key::F12, Modifiers::CTRL.plus(Modifiers::ALT))],
+            |c, sh, _| options::show(c, &mut st, sh),
+        );
         assert!(keep);
-        assert!(c.unwrap().keymap.keys_for(CommandId::Quit).contains(&"Ctrl+Alt+F12".to_string()));
+        assert!(
+            c.unwrap()
+                .keymap
+                .keys_for(CommandId::Quit)
+                .contains(&"Ctrl+Alt+F12".to_string())
+        );
         // every category renders
         for cat in options::Category::ALL {
             st.category = cat;
@@ -860,7 +1103,9 @@ mod smoke {
         }
         st.search = "hidden".into();
         env.frame(vec![], |c, sh, _| options::show(c, &mut st, sh));
-        let (keep, _) = env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, _| options::show(c, &mut st, sh));
+        let (keep, _) = env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, _| {
+            options::show(c, &mut st, sh)
+        });
         assert!(!keep);
         let _ = std::fs::remove_dir_all(d);
     }
@@ -872,11 +1117,20 @@ mod smoke {
         let mut st = batch_rename::BatchRenameState::new(vec![d.join("Alpha"), d.join("beta.txt")]);
         assert!(env.frame(vec![], |c, sh, _| batch_rename::show(c, &mut st, sh)));
         // nothing changed: Ctrl+Enter keeps the dialog open
-        assert!(env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, _| batch_rename::show(c, &mut st, sh)));
-        st.steps.push(batch_rename::Step::Case(batch_rename::CaseMode::Upper));
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, _| {
+                batch_rename::show(c, &mut st, sh)
+            })
+        );
+        st.steps
+            .push(batch_rename::Step::Case(batch_rename::CaseMode::Upper));
         assert!(env.frame(vec![], |c, sh, _| batch_rename::show(c, &mut st, sh)));
         assert_eq!(st.items[1].1, "BETA.txt");
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, _| batch_rename::show(c, &mut st, sh)));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::CTRL)], |c, sh, _| {
+                batch_rename::show(c, &mut st, sh)
+            })
+        );
         match env.actions.as_slice() {
             [Action::RenameMany(v)] => assert_eq!(v.len(), 2),
             other => panic!("unexpected {other:?}"),
@@ -894,7 +1148,11 @@ mod smoke {
             then: Action::Toast("done".into()),
         };
         assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         assert!(matches!(env.actions.as_slice(), [Action::Toast(_)]));
         env.actions.clear();
 
@@ -906,10 +1164,20 @@ mod smoke {
         };
         env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
         // "Alpha" exists: Enter does nothing
-        assert!(env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         // typing replaces the selected text
-        env.frame(vec![text("Gamma")], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        env.frame(vec![text("Gamma")], |c, sh, ws| {
+            dialogs::show(c, &mut dl, sh, ws)
+        });
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         match env.actions.as_slice() {
             [Action::CreateFolder { name, .. }] => assert_eq!(name, "Gamma"),
             other => panic!("unexpected {other:?}"),
@@ -925,7 +1193,11 @@ mod smoke {
             just_opened: true,
         };
         assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         match env.actions.as_slice() {
             [Action::Compress { dest, sources, .. }] => {
                 assert_eq!(*dest, d.join("beta.zip"));
@@ -943,37 +1215,82 @@ mod smoke {
         };
         std::fs::write(d.join("beta.txt.zip"), "").unwrap();
         env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
-        assert!(env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         assert!(env.actions.is_empty());
-        assert!(!env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
+        assert!(
+            !env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
         assert!(env.actions.is_empty());
 
         // list dialogs render and close with Escape
-        let mut all = vec![
-            dialogs::Dialog::Properties { paths: vec![d.join("Alpha"), d.join("beta.txt")] },
-            dialogs::Dialog::Properties { paths: vec![d.join("beta.txt")] },
-            dialogs::Dialog::OpenWith { paths: vec![d.join("beta.txt")], show_all: true, filter: String::new() },
-            dialogs::Dialog::SearchTabs { text: String::new(), selected: 0, just_opened: true },
+        let mut all = [
+            dialogs::Dialog::Properties {
+                paths: vec![d.join("Alpha"), d.join("beta.txt")],
+            },
+            dialogs::Dialog::Properties {
+                paths: vec![d.join("beta.txt")],
+            },
+            dialogs::Dialog::OpenWith {
+                paths: vec![d.join("beta.txt")],
+                show_all: true,
+                filter: String::new(),
+            },
+            dialogs::Dialog::SearchTabs {
+                text: String::new(),
+                selected: 0,
+                just_opened: true,
+            },
             dialogs::Dialog::Layouts { selected: 0 },
             dialogs::Dialog::NewDocument { dir: d.clone() },
-            dialogs::Dialog::Message { title: "Hi".into(), message: "There".into() },
+            dialogs::Dialog::Message {
+                title: "Hi".into(),
+                message: "There".into(),
+            },
         ];
         for dl in all.iter_mut() {
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
             assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
-            assert!(!env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, dl, sh, ws)));
+            assert!(
+                !env.frame(vec![key(Key::Escape, Modifiers::NONE)], |c, sh, ws| {
+                    dialogs::show(c, dl, sh, ws)
+                })
+            );
         }
         // search tabs: Enter activates the open tab
-        let mut dl = dialogs::Dialog::SearchTabs { text: String::new(), selected: 0, just_opened: true };
+        let mut dl = dialogs::Dialog::SearchTabs {
+            text: String::new(),
+            selected: 0,
+            just_opened: true,
+        };
         env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
-        assert!(matches!(env.actions.as_slice(), [Action::ActivateTab { index: 0, .. }]));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
+        assert!(matches!(
+            env.actions.as_slice(),
+            [Action::ActivateTab { index: 0, .. }]
+        ));
         env.actions.clear();
         // new document: Enter on "Empty File" opens the new-file prompt
         let mut dl = dialogs::Dialog::NewDocument { dir: d.clone() };
         env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
-        assert!(!env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
-        assert!(matches!(env.open_popup, Some(Popup::Dialog(dialogs::Dialog::Prompt { .. }))));
+        assert!(
+            !env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                dialogs::show(c, &mut dl, sh, ws)
+            })
+        );
+        assert!(matches!(
+            env.open_popup,
+            Some(Popup::Dialog(dialogs::Dialog::Prompt { .. }))
+        ));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -983,7 +1300,19 @@ mod smoke {
         let mut env = Env::new(&d);
         // the menus only add widgets to a Ui; render them into the plain root Ui
         let ctx = env.ctx.clone();
-        let Env { cfg, user, theme, dirs, clip, assets, actions, open_popup, ws, places, .. } = &mut env;
+        let Env {
+            cfg,
+            user,
+            theme,
+            dirs,
+            clip,
+            assets,
+            actions,
+            open_popup,
+            ws,
+            places,
+            ..
+        } = &mut env;
         ctx.run_ui(egui::RawInput::default(), |ui| {
             let mut sh = Shared {
                 cfg,

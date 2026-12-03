@@ -3,19 +3,18 @@
 //! frame is drawn. Per-tab view state (cursor, selection, scroll, inline rename) is mutated
 //! directly by the views since it is pure UI state.
 
-pub mod wake;
-pub mod diagnostics;
 pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
 pub mod context_menu;
+pub mod diagnostics;
 pub mod dialogs;
 pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;
-pub mod media;
 pub mod jobs;
+pub mod media;
 pub mod options;
 pub mod palette;
 pub mod panel;
@@ -24,6 +23,7 @@ pub mod source_control;
 pub mod sysicons;
 pub mod theme;
 pub mod views;
+pub mod wake;
 pub mod workspace_view;
 
 use crate::commands::{Action, CommandId};
@@ -89,7 +89,12 @@ pub fn install_fonts(ctx: &egui::Context) {
     std::thread::spawn(move || {
         let extra = system_fallback_fonts();
         with_font_state(|s| {
-            s.fallback = Some(extra.into_iter().map(|(name, data)| (name, std::sync::Arc::new(data))).collect());
+            s.fallback = Some(
+                extra
+                    .into_iter()
+                    .map(|(name, data)| (name, std::sync::Arc::new(data)))
+                    .collect(),
+            );
             s.fallback_loading = false;
         });
         ctx.set_fonts(compose_fonts());
@@ -139,15 +144,28 @@ fn compose_fonts() -> egui::FontDefinitions {
     use egui::FontFamily;
     let mut fonts = egui::FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor-fill", egui_phosphor::Variant::Fill.font_bytes());
-    let (desktop, fallback) = with_font_state(|s| (s.desktop.clone(), s.fallback.clone().unwrap_or_default()));
+    egui_phosphor::add_font_bytes_as_family(
+        &mut fonts,
+        "phosphor-fill",
+        egui_phosphor::Variant::Fill.font_bytes(),
+    );
+    let (desktop, fallback) =
+        with_font_state(|s| (s.desktop.clone(), s.fallback.clone().unwrap_or_default()));
     if let Some(ui) = desktop.ui {
         fonts.font_data.insert("system-ui".into(), ui);
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "system-ui".into());
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system-ui".into());
     }
     if let Some(mono) = desktop.mono {
         fonts.font_data.insert("system-mono".into(), mono);
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "system-mono".into());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "system-mono".into());
     }
     for (name, data) in fallback {
         fonts.font_data.insert(name.clone(), data);
@@ -155,12 +173,18 @@ fn compose_fonts() -> egui::FontDefinitions {
             fonts.families.entry(fam).or_default().push(name.clone());
         }
     }
-    let mut bold = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    let mut bold = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     if let Some(b) = desktop.ui_bold {
         fonts.font_data.insert("system-ui-bold".into(), b);
         bold.insert(0, "system-ui-bold".into());
     }
-    fonts.families.insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
+    fonts
+        .families
+        .insert(FontFamily::Name(BOLD_FAMILY.into()), bold);
     fonts
 }
 
@@ -173,16 +197,25 @@ fn load_system_font(family: &str, bold: bool) -> Option<egui::FontData> {
     }
     let style = if bold { "Bold" } else { "Regular" };
     let pattern = format!("{family}:style={style}");
-    let out = crate::desktop::run("fc-match", &["-f", "%{file}\t%{index}\t%{family}", &pattern])?;
+    let out = crate::desktop::run(
+        "fc-match",
+        &["-f", "%{file}\t%{index}\t%{family}", &pattern],
+    )?;
     let mut parts = out.split('\t');
     let file = parts.next()?.trim();
     let index: u32 = parts.next()?.trim().parse().unwrap_or(0);
     let matched_family = parts.next().unwrap_or("");
     // fontconfig substitutes a default font for unknown families: keep egui's own then
-    if !matched_family.split(',').any(|f| f.trim().eq_ignore_ascii_case(family.trim())) {
+    if !matched_family
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(family.trim()))
+    {
         return None;
     }
-    let ext = std::path::Path::new(file).extension()?.to_str()?.to_ascii_lowercase();
+    let ext = std::path::Path::new(file)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
     if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
         return None;
     }
@@ -197,7 +230,7 @@ fn load_system_font(family: &str, bold: bool) -> Option<egui::FontData> {
     let mut data = egui::FontData::from_owned(bytes);
     data.index = face;
     let want = if bold { 700.0 } else { 400.0 };
-    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag.to_string() == "wght") {
+    if let Some(axis) = data.variation_axes().into_iter().find(|a| a.tag == "wght") {
         if (axis.default - want).abs() > 1.0 && axis.range.contains(want) {
             data.tweak.coords = egui::epaint::text::VariationCoords::new([("wght", want)]);
         }
@@ -210,8 +243,14 @@ fn load_system_font(family: &str, bold: bool) -> Option<egui::FontData> {
 /// Sanity-check an OpenType/TrueType file (or collection member) before handing it to egui,
 /// which panics on fonts it cannot parse.
 fn sfnt_ok(b: &[u8], index: u32) -> bool {
-    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
-    let u16_at = |o: usize| b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as usize);
+    let u32_at = |o: usize| {
+        b.get(o..o + 4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let u16_at = |o: usize| {
+        b.get(o..o + 2)
+            .map(|s| u16::from_be_bytes([s[0], s[1]]) as usize)
+    };
     let offset = match b.get(0..4) {
         Some(b"ttcf") => {
             let Some(n) = u32_at(8) else { return false };
@@ -226,24 +265,34 @@ fn sfnt_ok(b: &[u8], index: u32) -> bool {
         Some([0, 1, 0, 0]) | Some(b"OTTO") | Some(b"true") if index == 0 => 0,
         _ => return false,
     };
-    if !matches!(b.get(offset..offset + 4), Some([0, 1, 0, 0]) | Some(b"OTTO") | Some(b"true")) {
+    if !matches!(
+        b.get(offset..offset + 4),
+        Some([0, 1, 0, 0]) | Some(b"OTTO") | Some(b"true")
+    ) {
         return false;
     }
-    let Some(num_tables) = u16_at(offset + 4) else { return false };
+    let Some(num_tables) = u16_at(offset + 4) else {
+        return false;
+    };
     if num_tables == 0 {
         return false;
     }
     (0..num_tables).all(|i| {
         let rec = offset + 12 + 16 * i;
         match (u32_at(rec + 8), u32_at(rec + 12)) {
-            (Some(off), Some(len)) => (off as usize).checked_add(len as usize).is_some_and(|end| end <= b.len()),
+            (Some(off), Some(len)) => (off as usize)
+                .checked_add(len as usize)
+                .is_some_and(|end| end <= b.len()),
             _ => false,
         }
     })
 }
 
 fn sfnt_face_offset(b: &[u8], index: u32) -> Option<usize> {
-    let u32_at = |o: usize| b.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
+    let u32_at = |o: usize| {
+        b.get(o..o + 4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
     if b.get(0..4)? == b"ttcf" {
         Some(u32_at(12 + 4 * index as usize)? as usize)
     } else {
@@ -259,10 +308,12 @@ fn strip_private_use(b: &mut [u8], index: u32) {
     const P0: u32 = 0xE000;
     const P1: u32 = 0xF8FF;
     fn rd16(b: &[u8], o: usize) -> Option<u32> {
-        b.get(o..o + 2).map(|s| u16::from_be_bytes([s[0], s[1]]) as u32)
+        b.get(o..o + 2)
+            .map(|s| u16::from_be_bytes([s[0], s[1]]) as u32)
     }
     fn rd32(b: &[u8], o: usize) -> Option<u32> {
-        b.get(o..o + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+        b.get(o..o + 4)
+            .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     }
     fn wr16(b: &mut [u8], o: usize, v: u32) {
         if let Some(s) = b.get_mut(o..o + 2) {
@@ -274,17 +325,29 @@ fn strip_private_use(b: &mut [u8], index: u32) {
             s.copy_from_slice(&v.to_be_bytes());
         }
     }
-    let Some(face) = sfnt_face_offset(b, index) else { return };
-    let Some(num_tables) = rd16(b, face + 4) else { return };
+    let Some(face) = sfnt_face_offset(b, index) else {
+        return;
+    };
+    let Some(num_tables) = rd16(b, face + 4) else {
+        return;
+    };
     let cmap = (0..num_tables as usize).find_map(|i| {
         let rec = face + 12 + 16 * i;
-        (b.get(rec..rec + 4)? == b"cmap").then(|| rd32(b, rec + 8)).flatten()
+        (b.get(rec..rec + 4)? == b"cmap")
+            .then(|| rd32(b, rec + 8))
+            .flatten()
     });
-    let Some(cmap) = cmap.map(|c| c as usize) else { return };
-    let Some(n_sub) = rd16(b, cmap + 2) else { return };
+    let Some(cmap) = cmap.map(|c| c as usize) else {
+        return;
+    };
+    let Some(n_sub) = rd16(b, cmap + 2) else {
+        return;
+    };
     let mut done: Vec<usize> = Vec::new();
     for i in 0..n_sub as usize {
-        let Some(off) = rd32(b, cmap + 4 + 8 * i + 4) else { return };
+        let Some(off) = rd32(b, cmap + 4 + 8 * i + 4) else {
+            return;
+        };
         let sub = cmap + off as usize;
         if done.contains(&sub) {
             continue; // several encoding records may share a subtable
@@ -292,14 +355,19 @@ fn strip_private_use(b: &mut [u8], index: u32) {
         done.push(sub);
         match rd16(b, sub) {
             Some(4) => {
-                let Some(seg_x2) = rd16(b, sub + 6).map(|v| v as usize) else { continue };
+                let Some(seg_x2) = rd16(b, sub + 6).map(|v| v as usize) else {
+                    continue;
+                };
                 let ends = sub + 14;
                 let starts = ends + seg_x2 + 2;
                 let deltas = starts + seg_x2;
                 let ranges = deltas + seg_x2;
                 for s in 0..seg_x2 / 2 {
-                    let (Some(start), Some(end), Some(ro)) = (rd16(b, starts + 2 * s), rd16(b, ends + 2 * s), rd16(b, ranges + 2 * s))
-                    else {
+                    let (Some(start), Some(end), Some(ro)) = (
+                        rd16(b, starts + 2 * s),
+                        rd16(b, ends + 2 * s),
+                        rd16(b, ranges + 2 * s),
+                    ) else {
                         break;
                     };
                     if end < P0 || start > P1 || (start < P0 && end > P1) {
@@ -324,7 +392,11 @@ fn strip_private_use(b: &mut [u8], index: u32) {
                 let Some(n) = rd32(b, sub + 12) else { continue };
                 for g in 0..n as usize {
                     let o = sub + 16 + 12 * g;
-                    let (Some(start), Some(end), Some(gid)) = (rd32(b, o), rd32(b, o + 4), rd32(b, o + 8)) else { break };
+                    let (Some(start), Some(end), Some(gid)) =
+                        (rd32(b, o), rd32(b, o + 4), rd32(b, o + 8))
+                    else {
+                        break;
+                    };
                     if end < P0 || start > P1 || (start < P0 && end > P1) {
                         continue;
                     }
@@ -348,20 +420,35 @@ fn strip_private_use(b: &mut [u8], index: u32) {
 fn system_fallback_fonts() -> Vec<(String, egui::FontData)> {
     let mut seen: Vec<(String, u32)> = Vec::new();
     let mut out = Vec::new();
-    for lang in ["ja", "ko", "zh-cn", "zh-tw", "ar", "he", "th", "hi", "bn", "ta", "el", "hy", "ka", "am"] {
-        let Some(text) = crate::desktop::run("fc-match", &["-f", "%{file}\t%{index}", &format!("sans-serif:lang={lang}")]) else {
+    for lang in [
+        "ja", "ko", "zh-cn", "zh-tw", "ar", "he", "th", "hi", "bn", "ta", "el", "hy", "ka", "am",
+    ] {
+        let Some(text) = crate::desktop::run(
+            "fc-match",
+            &[
+                "-f",
+                "%{file}\t%{index}",
+                &format!("sans-serif:lang={lang}"),
+            ],
+        ) else {
             if lang == "ja" {
                 return out; // no fontconfig
             }
             continue;
         };
-        let Some((file, index)) = text.split_once('\t') else { continue };
+        let Some((file, index)) = text.split_once('\t') else {
+            continue;
+        };
         let index: u32 = index.trim().parse().unwrap_or(0);
         if file.is_empty() || seen.iter().any(|(f, i)| f == file && *i == index) {
             continue;
         }
         seen.push((file.to_string(), index));
-        let ext = std::path::Path::new(file).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ext = std::path::Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
         if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
             continue;
         }
@@ -407,10 +494,19 @@ impl Shared<'_> {
     }
     /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
     /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
-    pub fn drop_paths(&mut self, sources: Vec<std::path::PathBuf>, dest_dir: std::path::PathBuf, mods: &egui::Modifiers) {
+    pub fn drop_paths(
+        &mut self,
+        sources: Vec<std::path::PathBuf>,
+        dest_dir: std::path::PathBuf,
+        mods: &egui::Modifiers,
+    ) {
         match views::DropOp::chosen(mods, self.cfg.drop_action) {
             Some(op) => self.act(op.action(sources, dest_dir)),
-            None => self.act(Action::AskDrop { sources, dest_dir, offer: None }),
+            None => self.act(Action::AskDrop {
+                sources,
+                dest_dir,
+                offer: None,
+            }),
         }
     }
     /// Display text of the first key binding of a command ("" if unbound).
@@ -463,13 +559,21 @@ mod font_tests {
     #[test]
     fn system_fonts_load_when_present() {
         // only meaningful where fontconfig knows the family; must never panic
-        for (fam, bold) in [("Adwaita Sans", false), ("Adwaita Sans", true), ("Adwaita Mono", false), ("DejaVu Sans", true)] {
+        for (fam, bold) in [
+            ("Adwaita Sans", false),
+            ("Adwaita Sans", true),
+            ("Adwaita Mono", false),
+            ("DejaVu Sans", true),
+        ] {
             if let Some(d) = super::load_system_font(fam, bold) {
                 assert!(d.index < 0x10000);
                 eprintln!(
                     "{fam} bold={bold}: index {} axes {:?} coords {:?}",
                     d.index,
-                    d.variation_axes().iter().map(|a| (a.tag.to_string(), a.default)).collect::<Vec<_>>(),
+                    d.variation_axes()
+                        .iter()
+                        .map(|a| (a.tag.to_string(), a.default))
+                        .collect::<Vec<_>>(),
                     d.tweak.coords
                 );
             }
@@ -483,12 +587,25 @@ mod font_tests {
     #[test]
     fn system_font_leaves_icons_to_phosphor() {
         use egui::FontFamily;
-        let Some(data) = super::load_system_font("Adwaita Sans", false) else { return };
+        let Some(data) = super::load_system_font("Adwaita Sans", false) else {
+            return;
+        };
         let mut fonts = egui::FontDefinitions::empty();
-        fonts.font_data.insert("t".into(), std::sync::Arc::new(data));
-        egui_phosphor::add_font_bytes_as_family(&mut fonts, "phosphor", egui_phosphor::Variant::Regular.font_bytes());
-        fonts.families.insert(FontFamily::Proportional, vec!["t".into(), "phosphor".into()]);
-        fonts.families.insert(FontFamily::Name("t-only".into()), vec!["t".into()]);
+        fonts
+            .font_data
+            .insert("t".into(), std::sync::Arc::new(data));
+        egui_phosphor::add_font_bytes_as_family(
+            &mut fonts,
+            "phosphor",
+            egui_phosphor::Variant::Regular.font_bytes(),
+        );
+        fonts.families.insert(
+            FontFamily::Proportional,
+            vec!["t".into(), "phosphor".into()],
+        );
+        fonts
+            .families
+            .insert(FontFamily::Name("t-only".into()), vec!["t".into()]);
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts);
         for _ in 0..2 {
@@ -498,14 +615,21 @@ mod font_tests {
         let chain = egui::FontId::proportional(20.0);
         let icon_only = egui::FontId::new(20.0, FontFamily::Name("phosphor".into()));
         let text_only = egui::FontId::new(20.0, FontFamily::Name("t-only".into()));
-        let icons = [egui_phosphor::regular::HARD_DRIVES, egui_phosphor::regular::HOUSE, egui_phosphor::regular::FOLDER];
+        let icons = [
+            egui_phosphor::regular::HARD_DRIVES,
+            egui_phosphor::regular::HOUSE,
+            egui_phosphor::regular::FOLDER,
+        ];
         let (icon_w, text_w) = ctx.fonts_mut(|f| {
             let icon_w: Vec<(f32, f32)> = icons
                 .iter()
                 .map(|i| i.chars().next().unwrap())
                 .map(|c| (f.glyph_width(&chain, c), f.glyph_width(&icon_only, c)))
                 .collect();
-            let text_w: Vec<(f32, f32)> = "Agé→".chars().map(|c| (f.glyph_width(&chain, c), f.glyph_width(&text_only, c))).collect();
+            let text_w: Vec<(f32, f32)> = "Agé→"
+                .chars()
+                .map(|c| (f.glyph_width(&chain, c), f.glyph_width(&text_only, c)))
+                .collect();
             (icon_w, text_w)
         });
         for (a, b) in icon_w.into_iter().chain(text_w) {
@@ -513,7 +637,6 @@ mod font_tests {
         }
     }
 }
-
 
 pub mod audio_visual;
 

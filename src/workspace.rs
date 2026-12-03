@@ -32,7 +32,13 @@ pub struct Query {
 
 impl Default for Query {
     fn default() -> Self {
-        Query { text: String::new(), flatten: false, show_files: true, show_folders: true, types: None }
+        Query {
+            text: String::new(),
+            flatten: false,
+            show_files: true,
+            show_folders: true,
+            types: None,
+        }
     }
 }
 
@@ -132,7 +138,10 @@ impl Tab {
     pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
         if crate::fs::recent::is_recent(&location) {
             prefs.mode = crate::model::ViewMode::Grid;
-            prefs.sort = crate::model::SortSpec { key: crate::model::SortKey::Activity, ascending: false };
+            prefs.sort = crate::model::SortSpec {
+                key: crate::model::SortKey::Activity,
+                ascending: false,
+            };
         }
         Tab {
             id: TabId(next_id()),
@@ -178,8 +187,14 @@ impl Tab {
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.
     pub fn column_navigate(&mut self, next: &Path) {
         if self.columns_active() && next.parent() == Some(self.location.as_path()) {
-            if let Some(column) = self.column_current.clone() { self.column_ancestors.push(column); }
-        } else if let Some(index) = self.column_ancestors.iter().position(|column| column.path == next) {
+            if let Some(column) = self.column_current.clone() {
+                self.column_ancestors.push(column);
+            }
+        } else if let Some(index) = self
+            .column_ancestors
+            .iter()
+            .position(|column| column.path == next)
+        {
             self.column_ancestors.truncate(index);
         } else {
             self.column_ancestors.clear();
@@ -189,8 +204,12 @@ impl Tab {
     }
 
     pub fn title(&self) -> String {
-        if crate::fs::recent::is_recent(&self.location) { return "Recent".into(); }
-        if crate::fs::starred::is_starred(&self.location) { return "Starred".into(); }
+        if crate::fs::recent::is_recent(&self.location) {
+            return "Recent".into();
+        }
+        if crate::fs::starred::is_starred(&self.location) {
+            return "Starred".into();
+        }
         self.location
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -223,7 +242,12 @@ impl Tab {
         if self.tree_active() {
             Box::new(self.tree_rows.iter().map(|(_, e)| &e.path))
         } else {
-            Box::new(self.visible.order.iter().map(|&i| &self.listing.entries[i].path))
+            Box::new(
+                self.visible
+                    .order
+                    .iter()
+                    .map(|&i| &self.listing.entries[i].path),
+            )
         }
     }
 
@@ -232,7 +256,11 @@ impl Tab {
     /// targeted (no fallback). With no selection, the cursor item if it is visible.
     pub fn targets(&self) -> Vec<PathBuf> {
         if !self.selection.is_empty() {
-            return self.visible_paths().filter(|p| self.selection.contains(*p)).cloned().collect();
+            return self
+                .visible_paths()
+                .filter(|p| self.selection.contains(*p))
+                .cloned()
+                .collect();
         }
         match &self.cursor {
             Some(c) if self.visible_paths().any(|p| p == c) => vec![c.clone()],
@@ -245,7 +273,10 @@ impl Tab {
         if self.selection.is_empty() {
             return 0;
         }
-        let visible = self.visible_paths().filter(|p| self.selection.contains(*p)).count();
+        let visible = self
+            .visible_paths()
+            .filter(|p| self.selection.contains(*p))
+            .count();
         self.selection.len().saturating_sub(visible)
     }
 
@@ -255,10 +286,18 @@ impl Tab {
 
     /// Entry for `path` from the listing, or from an expanded Tree folder.
     pub fn entry(&self, path: &Path) -> Option<&crate::model::Entry> {
-        self.listing.entries.iter().find(|e| e.path == path).or_else(|| {
-            let parent = path.parent()?;
-            self.tree_children.get(parent)?.entries.iter().find(|e| e.path == path)
-        })
+        self.listing
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .or_else(|| {
+                let parent = path.parent()?;
+                self.tree_children
+                    .get(parent)?
+                    .entries
+                    .iter()
+                    .find(|e| e.path == path)
+            })
     }
 
     pub fn cursor_entry(&self) -> Option<&crate::model::Entry> {
@@ -270,7 +309,10 @@ impl Tab {
         TabSnapshot {
             location: self.location.clone(),
             prefs: self.prefs.clone(),
-            query: Query { text: String::new(), ..self.query.clone() },
+            query: Query {
+                text: String::new(),
+                ..self.query.clone()
+            },
             locked: self.locked,
         }
     }
@@ -301,7 +343,11 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(tab: Tab) -> Panel {
-        Panel { id: PanelId(next_id()), tabs: vec![tab], active: 0 }
+        Panel {
+            id: PanelId(next_id()),
+            tabs: vec![tab],
+            active: 0,
+        }
     }
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
@@ -322,7 +368,12 @@ pub enum Axis {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum SplitNode {
     Leaf(PanelId),
-    Split { axis: Axis, ratio: f32, a: Box<SplitNode>, b: Box<SplitNode> },
+    Split {
+        axis: Axis,
+        ratio: f32,
+        a: Box<SplitNode>,
+        b: Box<SplitNode>,
+    },
 }
 
 impl SplitNode {
@@ -337,7 +388,13 @@ impl SplitNode {
     }
 
     /// Replace leaf `target` with a split of (target, new) along `axis`. `new_first` puts the new panel first.
-    pub fn split_leaf(&mut self, target: PanelId, new: PanelId, axis: Axis, new_first: bool) -> bool {
+    pub fn split_leaf(
+        &mut self,
+        target: PanelId,
+        new: PanelId,
+        axis: Axis,
+        new_first: bool,
+    ) -> bool {
         match self {
             SplitNode::Leaf(p) if *p == target => {
                 let (a, b) = if new_first {
@@ -345,12 +402,18 @@ impl SplitNode {
                 } else {
                     (SplitNode::Leaf(target), SplitNode::Leaf(new))
                 };
-                *self = SplitNode::Split { axis, ratio: 0.5, a: Box::new(a), b: Box::new(b) };
+                *self = SplitNode::Split {
+                    axis,
+                    ratio: 0.5,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                };
                 true
             }
             SplitNode::Leaf(_) => false,
             SplitNode::Split { a, b, .. } => {
-                a.split_leaf(target, new, axis, new_first) || b.split_leaf(target, new, axis, new_first)
+                a.split_leaf(target, new, axis, new_first)
+                    || b.split_leaf(target, new, axis, new_first)
             }
         }
     }
@@ -398,7 +461,12 @@ impl Workspace {
     pub fn new(start: PathBuf, prefs: ViewPrefs) -> Workspace {
         let panel = Panel::new(Tab::new(start, prefs));
         let id = panel.id;
-        Workspace { root: SplitNode::Leaf(id), panels: vec![panel], focused: id, closed_tabs: Vec::new() }
+        Workspace {
+            root: SplitNode::Leaf(id),
+            panels: vec![panel],
+            focused: id,
+            closed_tabs: Vec::new(),
+        }
     }
 
     pub fn panel(&self, id: PanelId) -> Option<&Panel> {
@@ -423,7 +491,10 @@ impl Workspace {
     }
 
     pub fn find_tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
-        self.panels.iter_mut().flat_map(|p| p.tabs.iter_mut()).find(|t| t.id == id)
+        self.panels
+            .iter_mut()
+            .flat_map(|p| p.tabs.iter_mut())
+            .find(|t| t.id == id)
     }
 
     pub fn all_tabs(&self) -> impl Iterator<Item = &Tab> {
@@ -448,7 +519,12 @@ impl Workspace {
         if !self.root.split_leaf(target, id, axis, new_first) {
             // target missing: split the root
             let old = std::mem::replace(&mut self.root, SplitNode::Leaf(id));
-            self.root = SplitNode::Split { axis, ratio: 0.5, a: Box::new(old), b: Box::new(SplitNode::Leaf(id)) };
+            self.root = SplitNode::Split {
+                axis,
+                ratio: 0.5,
+                a: Box::new(old),
+                b: Box::new(SplitNode::Leaf(id)),
+            };
         }
         self.focused = id;
         id
@@ -475,7 +551,9 @@ impl Workspace {
     /// final panel the last tab is kept (design doc 6.1: documented behavior).
     pub fn close_tab(&mut self, panel: PanelId, index: usize) {
         let single_panel = self.panels.len() <= 1;
-        let Some(p) = self.panel_mut(panel) else { return };
+        let Some(p) = self.panel_mut(panel) else {
+            return;
+        };
         if index >= p.tabs.len() {
             return;
         }
@@ -500,13 +578,13 @@ impl Workspace {
     /// an unknown destination leaves everything unchanged.
     pub fn move_tab(&mut self, from: PanelId, index: usize, to: PanelId, to_index: usize) {
         if from == to {
-            if let Some(p) = self.panel_mut(from) {
-                if index < p.tabs.len() {
-                    let t = p.tabs.remove(index);
-                    let i = to_index.min(p.tabs.len());
-                    p.tabs.insert(i, t);
-                    p.active = i;
-                }
+            if let Some(p) = self.panel_mut(from)
+                && index < p.tabs.len()
+            {
+                let t = p.tabs.remove(index);
+                let i = to_index.min(p.tabs.len());
+                p.tabs.insert(i, t);
+                p.active = i;
             }
             return;
         }
@@ -558,7 +636,11 @@ impl Workspace {
             panels: self
                 .panels
                 .iter()
-                .map(|p| LayoutPanel { id: p.id, tabs: p.tabs.iter().map(|t| t.snapshot()).collect(), active: p.active })
+                .map(|p| LayoutPanel {
+                    id: p.id,
+                    tabs: p.tabs.iter().map(|t| t.snapshot()).collect(),
+                    active: p.active,
+                })
                 .collect(),
             focused: self.focused,
         }
@@ -587,8 +669,17 @@ impl Workspace {
         while NEXT_ID.load(Ordering::Relaxed) <= max {
             next_id();
         }
-        let focused = if leaves.contains(&l.focused) { l.focused } else { leaves[0] };
-        Some(Workspace { root: l.root.clone(), panels, focused, closed_tabs: Vec::new() })
+        let focused = if leaves.contains(&l.focused) {
+            l.focused
+        } else {
+            leaves[0]
+        };
+        Some(Workspace {
+            root: l.root.clone(),
+            panels,
+            focused,
+            closed_tabs: Vec::new(),
+        })
     }
 }
 
@@ -613,7 +704,9 @@ mod tests {
     fn ws_with(n: usize) -> Workspace {
         let mut ws = Workspace::new("/".into(), Default::default());
         for i in 1..n {
-            ws.panels[0].tabs.push(Tab::new(format!("/t{i}").into(), Default::default()));
+            ws.panels[0]
+                .tabs
+                .push(Tab::new(format!("/t{i}").into(), Default::default()));
         }
         ws
     }
@@ -624,7 +717,12 @@ mod tests {
         let a = ws.panels[0].id;
         ws.panels[0].active = 2;
         let active_id = ws.panels[0].tabs[2].id;
-        let b = ws.split(a, Tab::new("/x".into(), Default::default()), Axis::Horizontal, false);
+        let b = ws.split(
+            a,
+            Tab::new("/x".into(), Default::default()),
+            Axis::Horizontal,
+            false,
+        );
         ws.move_tab(a, 0, b, 0);
         let pa = ws.panel(a).unwrap();
         assert_eq!(pa.tabs[pa.active].id, active_id);
@@ -653,11 +751,15 @@ mod tests {
     #[test]
     fn targets_ignore_filtered_selection() {
         let mut t = Tab::new("/".into(), Default::default());
-        let mk = |n: &str| crate::model::Entry::from_path(std::path::Path::new("/")).map(|mut e| {
-            e.path = format!("/{n}").into();
-            e.name = n.into();
-            e
-        }).unwrap();
+        let mk = |n: &str| {
+            crate::model::Entry::from_path(std::path::Path::new("/"))
+                .map(|mut e| {
+                    e.path = format!("/{n}").into();
+                    e.name = n.into();
+                    e
+                })
+                .unwrap()
+        };
         t.listing.entries = std::sync::Arc::new(vec![mk("a"), mk("b")]);
         t.visible.order = vec![0];
         t.selection = ["/a".into(), "/b".into()].into_iter().collect();

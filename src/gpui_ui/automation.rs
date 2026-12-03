@@ -9,7 +9,10 @@ pub(super) struct Automation {
 impl Automation {
     pub fn from_env() -> Self {
         Self {
-            steps: crate::automation::command_steps().into_iter().filter(|s| !s.is_empty()).collect(),
+            steps: crate::automation::command_steps()
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
             next: Some(std::time::Instant::now() + Duration::from_millis(250)),
             ..Default::default()
         }
@@ -42,9 +45,18 @@ impl Cockpit {
         };
         self.automation.next = Some(std::time::Instant::now() + Duration::from_millis(80));
         if let Some(n) = step.strip_prefix("wait_ms:") {
-            self.automation.next = Some(std::time::Instant::now() + Duration::from_millis(n.parse().unwrap()));
+            self.automation.next =
+                Some(std::time::Instant::now() + Duration::from_millis(n.parse().unwrap()));
         } else if let Some(path) = step.strip_prefix("open_dir:") {
-            self.action(Action::Navigate { tab: Some(self.core.ws.tab().id), path: path.into(), dest: Destination::CurrentTab }, window, cx);
+            self.action(
+                Action::Navigate {
+                    tab: Some(self.core.ws.tab().id),
+                    path: path.into(),
+                    dest: Destination::CurrentTab,
+                },
+                window,
+                cx,
+            );
         } else if let Some(n) = step.strip_prefix("wait:") {
             self.automation.next = Some(
                 std::time::Instant::now()
@@ -96,12 +108,17 @@ impl Cockpit {
             }
         } else if let Some(delta) = step.strip_prefix("image-wheel:") {
             let delta: f32 = delta.parse().unwrap();
-            self.preview.zoom_image(delta, self.preview.image_center(), window.scale_factor());
+            self.preview
+                .zoom_image(delta, self.preview.image_center(), window.scale_factor());
             cx.notify();
         } else if let Some(dimensions) = step.strip_prefix("resize:") {
-            if let Some((w,h)) = dimensions.split_once('x') { window.resize(size(px(w.parse().unwrap()), px(h.parse().unwrap()))); }
+            if let Some((w, h)) = dimensions.split_once('x') {
+                window.resize(size(px(w.parse().unwrap()), px(h.parse().unwrap())));
+            }
         } else if step == "play" {
-            if std::env::var_os("COCKPIT_BENCHMARK").is_some() { self.preview.volume(0.); }
+            if std::env::var_os("COCKPIT_BENCHMARK").is_some() {
+                self.preview.volume(0.);
+            }
             self.preview.set_playing(true);
         } else if step == "pause" {
             self.preview.set_playing(false);

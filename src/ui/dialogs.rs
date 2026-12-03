@@ -42,9 +42,7 @@ pub enum Dialog {
     },
     /// Properties of one or more items: name, location, type/mime, size (+ recursive stats for
     /// folders), counts, dates, permissions (rwx grid, editable via chmod), owner/group, link target.
-    Properties {
-        paths: Vec<PathBuf>,
-    },
+    Properties { paths: Vec<PathBuf> },
     /// Choose an application for the given files (apps_for_mime + "show all").
     OpenWith {
         paths: Vec<PathBuf>,
@@ -58,18 +56,11 @@ pub enum Dialog {
         just_opened: bool,
     },
     /// Pick / delete saved layouts.
-    Layouts {
-        selected: usize,
-    },
+    Layouts { selected: usize },
     /// Pick a template to instantiate (palette "New Document").
-    NewDocument {
-        dir: PathBuf,
-    },
+    NewDocument { dir: PathBuf },
     /// Plain message with OK.
-    Message {
-        title: String,
-        message: String,
-    },
+    Message { title: String, message: String },
     /// Create an archive of `sources` in `dir`: name (without extension) and format.
     Compress {
         sources: Vec<PathBuf>,
@@ -82,7 +73,11 @@ pub enum Dialog {
 
 /// Per-dialog state kept in egui temp memory. `init` runs when the dialog (identified by `id`)
 /// was not shown in the previous frame, i.e. when it is (re)opened.
-pub fn session<T: Send + 'static>(ctx: &egui::Context, id: Id, init: impl FnOnce() -> T) -> Arc<Mutex<T>> {
+pub fn session<T: Send + 'static>(
+    ctx: &egui::Context,
+    id: Id,
+    init: impl FnOnce() -> T,
+) -> Arc<Mutex<T>> {
     let now = ctx.cumulative_frame_nr();
     let prev = ctx.data(|d| d.get_temp::<(u64, Arc<Mutex<T>>)>(id));
     let s = match prev {
@@ -96,17 +91,38 @@ pub fn session<T: Send + 'static>(ctx: &egui::Context, id: Id, init: impl FnOnce
 /// Returns false when the dialog should close.
 pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Workspace) -> bool {
     match dialog {
-        Dialog::Confirm { title, message, then } => confirm(ctx, sh, title, message, then),
-        Dialog::Prompt { title, text, kind, just_opened } => prompt(ctx, sh, title, text, kind, just_opened),
+        Dialog::Confirm {
+            title,
+            message,
+            then,
+        } => confirm(ctx, sh, title, message, then),
+        Dialog::Prompt {
+            title,
+            text,
+            kind,
+            just_opened,
+        } => prompt(ctx, sh, title, text, kind, just_opened),
         Dialog::Properties { paths } => properties(ctx, sh, paths),
-        Dialog::OpenWith { paths, show_all, filter } => open_with(ctx, sh, paths, show_all, filter),
-        Dialog::SearchTabs { text, selected, just_opened } => search_tabs(ctx, sh, ws, text, selected, just_opened),
+        Dialog::OpenWith {
+            paths,
+            show_all,
+            filter,
+        } => open_with(ctx, sh, paths, show_all, filter),
+        Dialog::SearchTabs {
+            text,
+            selected,
+            just_opened,
+        } => search_tabs(ctx, sh, ws, text, selected, just_opened),
         Dialog::Layouts { selected } => layouts(ctx, sh, selected),
         Dialog::NewDocument { dir } => new_document(ctx, sh, dir),
         Dialog::Message { title, message } => message_box(ctx, sh, title, message),
-        Dialog::Compress { sources, dir, name, format, just_opened } => {
-            compress(ctx, sh, sources, dir, name, format, just_opened)
-        }
+        Dialog::Compress {
+            sources,
+            dir,
+            name,
+            format,
+            just_opened,
+        } => compress(ctx, sh, sources, dir, name, format, just_opened),
     }
 }
 
@@ -119,16 +135,25 @@ fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: e
 }
 
 fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(fg)).fill(fill).min_size(vec2(84.0, 26.0))
+    egui::Button::new(RichText::new(text.to_string()).color(fg))
+        .fill(fill)
+        .min_size(vec2(84.0, 26.0))
 }
 
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
-    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_)) || title.to_lowercase().contains("delete")
+    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_))
+        || title.to_lowercase().contains("delete")
 }
 
-fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, then: &Action) -> bool {
+fn confirm(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    title: &str,
+    message: &str,
+    then: &Action,
+) -> bool {
     let theme = sh.theme.clone();
     let destructive = is_destructive(title, then);
     let enter = !palette::take_key(ctx, Key::Enter).is_empty();
@@ -141,22 +166,44 @@ fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, the
         return false;
     }
     let mut result: Option<bool> = None;
-    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_confirm"), &theme, 420.0, |ui| {
-        let (icon, color) = if destructive { (ph::WARNING, theme.error) } else { (ph::INFO, theme.accent) };
-        title_row(ui, &theme, icon, title, color);
-        ui.label(RichText::new(message).color(theme.text));
-        ui.add_space(14.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = title.split_whitespace().next().filter(|_| title.len() < 24).map(|_| title).unwrap_or("OK");
-            let fill = if destructive { theme.error } else { theme.accent };
-            if ui.add(accent_button(label, fill, egui::Color32::WHITE)).on_hover_text("Enter").clicked() {
-                result = Some(true);
-            }
-            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
-                result = Some(false);
-            }
+    let (_, outside) =
+        palette::dialog_shell(ctx, Id::new("cockpit_confirm"), &theme, 420.0, |ui| {
+            let (icon, color) = if destructive {
+                (ph::WARNING, theme.error)
+            } else {
+                (ph::INFO, theme.accent)
+            };
+            title_row(ui, &theme, icon, title, color);
+            ui.label(RichText::new(message).color(theme.text));
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = title
+                    .split_whitespace()
+                    .next()
+                    .filter(|_| title.len() < 24)
+                    .map(|_| title)
+                    .unwrap_or("OK");
+                let fill = if destructive {
+                    theme.error
+                } else {
+                    theme.accent
+                };
+                if ui
+                    .add(accent_button(label, fill, egui::Color32::WHITE))
+                    .on_hover_text("Enter")
+                    .clicked()
+                {
+                    result = Some(true);
+                }
+                if ui
+                    .add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0)))
+                    .on_hover_text("Escape")
+                    .clicked()
+                {
+                    result = Some(false);
+                }
+            });
         });
-    });
     match result {
         Some(true) => {
             sh.act(then.clone());
@@ -169,27 +216,37 @@ fn confirm(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str, the
 
 fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str) -> bool {
     let theme = sh.theme.clone();
-    if !palette::take_key(ctx, Key::Enter).is_empty() || !palette::take_key(ctx, Key::Escape).is_empty() {
+    if !palette::take_key(ctx, Key::Enter).is_empty()
+        || !palette::take_key(ctx, Key::Escape).is_empty()
+    {
         return false;
     }
     let mut close = false;
-    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_message"), &theme, 420.0, |ui| {
-        title_row(ui, &theme, ph::INFO, title, theme.accent);
-        ui.label(RichText::new(message).color(theme.text));
-        ui.add_space(14.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(accent_button("OK", theme.accent, egui::Color32::WHITE)).clicked() {
-                close = true;
-            }
+    let (_, outside) =
+        palette::dialog_shell(ctx, Id::new("cockpit_message"), &theme, 420.0, |ui| {
+            title_row(ui, &theme, ph::INFO, title, theme.accent);
+            ui.label(RichText::new(message).color(theme.text));
+            ui.add_space(14.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(accent_button("OK", theme.accent, egui::Color32::WHITE))
+                    .clicked()
+                {
+                    close = true;
+                }
+            });
         });
-    });
     !(close || outside)
 }
 
 // ------------------------------------------------------------------ Prompt
 
 /// Validate a prompt value. `Err` blocks submitting; `Ok(Some(_))` is a non-blocking warning.
-pub fn validate_prompt(kind: &PromptKind, text: &str, layouts: &[String]) -> Result<Option<String>, String> {
+pub fn validate_prompt(
+    kind: &PromptKind,
+    text: &str,
+    layouts: &[String],
+) -> Result<Option<String>, String> {
     let name = text.trim();
     if name.is_empty() {
         return Err("Enter a name".into());
@@ -257,7 +314,11 @@ fn prompt(
         };
         title_row(ui, &theme, icon, title, theme.accent);
         if let PromptKind::NewFolder { dir } | PromptKind::NewFile { dir } = kind {
-            ui.label(RichText::new(format!("in {}", display_path(dir))).small().color(theme.text_dim));
+            ui.label(
+                RichText::new(format!("in {}", display_path(dir)))
+                    .small()
+                    .color(theme.text_dim),
+            );
         }
         let r = egui::TextEdit::singleline(text)
             .id(edit_id)
@@ -283,11 +344,24 @@ fn prompt(
         }
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = if matches!(kind, PromptKind::SaveLayout) { "Save" } else { "Create" };
-            if ui.add_enabled(valid.is_ok(), accent_button(label, theme.accent, egui::Color32::WHITE)).clicked() {
+            let label = if matches!(kind, PromptKind::SaveLayout) {
+                "Save"
+            } else {
+                "Create"
+            };
+            if ui
+                .add_enabled(
+                    valid.is_ok(),
+                    accent_button(label, theme.accent, egui::Color32::WHITE),
+                )
+                .clicked()
+            {
                 submit = true;
             }
-            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).clicked() {
+            if ui
+                .add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0)))
+                .clicked()
+            {
                 cancel = true;
             }
         });
@@ -298,8 +372,14 @@ fn prompt(
     if submit && valid.is_ok() {
         let name = text.trim().to_string();
         sh.act(match kind {
-            PromptKind::NewFolder { dir } => Action::CreateFolder { dir: dir.clone(), name },
-            PromptKind::NewFile { dir } => Action::CreateFile { dir: dir.clone(), name },
+            PromptKind::NewFolder { dir } => Action::CreateFolder {
+                dir: dir.clone(),
+                name,
+            },
+            PromptKind::NewFile { dir } => Action::CreateFile {
+                dir: dir.clone(),
+                name,
+            },
             PromptKind::SaveLayout => Action::SaveLayout(name),
         });
         return false;
@@ -367,16 +447,26 @@ fn compress(
         palette::set_text_cursor(ctx, edit_id, name, true);
     }
     let tools = archive::available_tools();
-    let formats: Vec<ArchiveFormat> = ArchiveFormat::ALL.into_iter().filter(|&f| tools.can_compress(f)).collect();
+    let formats: Vec<ArchiveFormat> = ArchiveFormat::ALL
+        .into_iter()
+        .filter(|&f| tools.can_compress(f))
+        .collect();
     let mut cancel = false;
     let mut valid = validate_compress(dir, name, *format);
     let (_, outside) = palette::dialog_shell(ctx, id, &theme, 440.0, |ui| {
         title_row(ui, &theme, ph::FILE_ZIP, "Compress", theme.accent);
         let what = match sources {
-            [one] => format!("“{}”", one.file_name().unwrap_or_default().to_string_lossy()),
+            [one] => format!(
+                "“{}”",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
             many => format!("{} items", many.len()),
         };
-        ui.label(RichText::new(format!("{what} in {}", display_path(dir))).small().color(theme.text_dim));
+        ui.label(
+            RichText::new(format!("{what} in {}", display_path(dir)))
+                .small()
+                .color(theme.text_dim),
+        );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let ext = RichText::new(format.extension()).color(theme.text_dim);
@@ -391,7 +481,9 @@ fn compress(
             });
             let r = egui::TextEdit::singleline(name)
                 .id(edit_id)
-                .desired_width((ui.available_width() - ext_w - ui.spacing().item_spacing.x).max(60.0))
+                .desired_width(
+                    (ui.available_width() - ext_w - ui.spacing().item_spacing.x).max(60.0),
+                )
                 .return_key(None)
                 .margin(vec2(6.0, 5.0))
                 .show(ui)
@@ -405,14 +497,14 @@ fn compress(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Format").color(theme.text));
-            egui::ComboBox::from_id_salt(id.with("format")).selected_text(format.label()).width(220.0).show_ui(
-                ui,
-                |ui| {
+            egui::ComboBox::from_id_salt(id.with("format"))
+                .selected_text(format.label())
+                .width(220.0)
+                .show_ui(ui, |ui| {
                     for f in &formats {
                         ui.selectable_value(format, *f, f.label());
                     }
-                },
-            );
+                });
         });
         // the format may just have changed
         valid = validate_compress(dir, name, *format);
@@ -433,13 +525,20 @@ fn compress(
         ui.add_space(8.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add_enabled(valid.is_ok(), accent_button("Create", theme.accent, egui::Color32::WHITE))
+                .add_enabled(
+                    valid.is_ok(),
+                    accent_button("Create", theme.accent, egui::Color32::WHITE),
+                )
                 .on_hover_text("Enter")
                 .clicked()
             {
                 submit = true;
             }
-            if ui.add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0))).on_hover_text("Escape").clicked() {
+            if ui
+                .add(egui::Button::new("Cancel").min_size(vec2(84.0, 26.0)))
+                .on_hover_text("Escape")
+                .clicked()
+            {
                 cancel = true;
             }
         });
@@ -448,7 +547,11 @@ fn compress(
         return false;
     }
     if submit && let Ok(dest) = valid {
-        sh.act(Action::Compress { sources: sources.to_vec(), dest, format: *format });
+        sh.act(Action::Compress {
+            sources: sources.to_vec(),
+            dest,
+            format: *format,
+        });
         return false;
     }
     !outside
@@ -478,11 +581,13 @@ fn spawn_loader<T: Send + 'static>(
 ) -> Pending<T> {
     let slot: Pending<T> = Arc::new(Mutex::new(None));
     let (s2, ctx) = (slot.clone(), ctx.clone());
-    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
-        let v = f();
-        *s2.lock() = Some(v);
-        crate::ui::wake::request(&ctx);
-    });
+    let _ = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let v = f();
+            *s2.lock() = Some(v);
+            crate::ui::wake::request(&ctx);
+        });
     slot
 }
 
@@ -541,7 +646,9 @@ pub fn user_name(uid: u32) -> String {
     let rc = unsafe { libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result) };
     if rc == 0 && !result.is_null() && !pwd.pw_name.is_null() {
         // SAFETY: pw_name points into `buf`, NUL-terminated by getpwuid_r.
-        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }.to_string_lossy().into_owned()
+        unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+            .to_string_lossy()
+            .into_owned()
     } else {
         uid.to_string()
     }
@@ -556,7 +663,9 @@ pub fn group_name(gid: u32) -> String {
     let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) };
     if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
         // SAFETY: gr_name points into `buf`, NUL-terminated.
-        unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }.to_string_lossy().into_owned()
+        unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+            .to_string_lossy()
+            .into_owned()
     } else {
         gid.to_string()
     }
@@ -587,7 +696,9 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
     });
     let mut s = sess.lock();
     s.poll();
-    if !palette::take_key(ctx, Key::Escape).is_empty() || !palette::take_key(ctx, Key::Enter).is_empty() {
+    if !palette::take_key(ctx, Key::Escape).is_empty()
+        || !palette::take_key(ctx, Key::Enter).is_empty()
+    {
         return false;
     }
     let loading = s.items.is_none();
@@ -614,7 +725,10 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             ui.label(RichText::new(glyph).size(32.0).color(color));
             ui.vertical(|ui| {
                 let name = if n == 1 {
-                    paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+                    paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "/".into())
                 } else {
                     format!("{n} items")
                 };
@@ -627,7 +741,10 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                         .map(|e| format!("{} · {}", icons::type_label(e), ok[0].mime))
                         .unwrap_or_default()
                 } else {
-                    let dirs = ok.iter().filter(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())).count();
+                    let dirs = ok
+                        .iter()
+                        .filter(|i| i.entry.as_ref().is_some_and(|e| e.is_dir()))
+                        .count();
                     format!("{} files, {} folders", ok.len() - dirs, dirs)
                 };
                 ui.label(RichText::new(sub).small().color(theme.text_dim));
@@ -637,77 +754,91 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         for it in items.iter().filter(|i| i.error.is_some()) {
             ui.colored_label(
                 theme.error,
-                format!("{} {}: {}", ph::WARNING_CIRCLE, it.path.display(), it.error.as_deref().unwrap_or("")),
+                format!(
+                    "{} {}: {}",
+                    ph::WARNING_CIRCLE,
+                    it.path.display(),
+                    it.error.as_deref().unwrap_or("")
+                ),
             );
         }
-        egui::Grid::new(id.with("grid")).striped(false).num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
-            let key = |ui: &mut egui::Ui, k: &str| {
-                ui.label(RichText::new(k).color(theme.text_dim));
-            };
-            // location
-            let parents: Vec<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
-            key(ui, "Location");
-            if let Some(first) = parents.first().filter(|f| parents.iter().all(|p| p == *f)) {
-                ui.label(display_path(first));
-            } else {
-                ui.label("Multiple folders");
-            }
-            ui.end_row();
-            // size
-            let mut bytes = 0u64;
-            let (mut files, mut dirs, mut pending) = (0u64, 0u64, false);
-            for it in &ok {
-                let e = it.entry.as_ref().unwrap();
-                if e.is_dir() {
-                    dirs += 1;
-                    match sh.dirs.stats(&it.path) {
-                        Some(st) => {
-                            bytes += st.bytes;
-                            files += st.files;
-                            dirs += st.dirs;
-                            pending |= !st.done;
-                        }
-                        None => pending = true,
-                    }
+        egui::Grid::new(id.with("grid"))
+            .striped(false)
+            .num_columns(2)
+            .spacing([12.0, 5.0])
+            .show(ui, |ui| {
+                let key = |ui: &mut egui::Ui, k: &str| {
+                    ui.label(RichText::new(k).color(theme.text_dim));
+                };
+                // location
+                let parents: Vec<&Path> = paths.iter().filter_map(|p| p.parent()).collect();
+                key(ui, "Location");
+                if let Some(first) = parents.first().filter(|f| parents.iter().all(|p| p == *f)) {
+                    ui.label(display_path(first));
                 } else {
-                    files += 1;
-                    bytes += e.size.unwrap_or(0);
+                    ui.label("Multiple folders");
                 }
-            }
-            key(ui, "Size");
-            if loading {
-                ui.label(LOADING);
-            } else {
-                ui.label(format!(
-                    "{} ({} bytes){}",
-                    fmt_size(bytes),
-                    group_digits(bytes),
-                    if pending { " — calculating…" } else { "" }
-                ));
-            }
-            ui.end_row();
-            if loading && n > 1 {
-                key(ui, "Contains");
-                ui.label(LOADING);
                 ui.end_row();
-            } else if ok.iter().any(|i| i.entry.as_ref().is_some_and(|e| e.is_dir())) || n > 1 {
-                key(ui, "Contains");
-                ui.label(format!(
-                    "{} files, {} folders{}",
-                    group_digits(files),
-                    group_digits(dirs),
-                    if pending { "…" } else { "" }
-                ));
+                // size
+                let mut bytes = 0u64;
+                let (mut files, mut dirs, mut pending) = (0u64, 0u64, false);
+                for it in &ok {
+                    let e = it.entry.as_ref().unwrap();
+                    if e.is_dir() {
+                        dirs += 1;
+                        match sh.dirs.stats(&it.path) {
+                            Some(st) => {
+                                bytes += st.bytes;
+                                files += st.files;
+                                dirs += st.dirs;
+                                pending |= !st.done;
+                            }
+                            None => pending = true,
+                        }
+                    } else {
+                        files += 1;
+                        bytes += e.size.unwrap_or(0);
+                    }
+                }
+                key(ui, "Size");
+                if loading {
+                    ui.label(LOADING);
+                } else {
+                    ui.label(format!(
+                        "{} ({} bytes){}",
+                        fmt_size(bytes),
+                        group_digits(bytes),
+                        if pending { " — calculating…" } else { "" }
+                    ));
+                }
                 ui.end_row();
-            }
-            if n == 1 && loading {
-                for k in ["Modified", "Created", "Accessed", "Owner", "Group"] {
-                    key(ui, k);
+                if loading && n > 1 {
+                    key(ui, "Contains");
                     ui.label(LOADING);
                     ui.end_row();
+                } else if ok
+                    .iter()
+                    .any(|i| i.entry.as_ref().is_some_and(|e| e.is_dir()))
+                    || n > 1
+                {
+                    key(ui, "Contains");
+                    ui.label(format!(
+                        "{} files, {} folders{}",
+                        group_digits(files),
+                        group_digits(dirs),
+                        if pending { "…" } else { "" }
+                    ));
+                    ui.end_row();
                 }
-            } else if n == 1 {
-                if let Some(e) = ok.first().and_then(|i| i.entry.as_ref()) {
+                if n == 1 && loading {
+                    for k in ["Modified", "Created", "Accessed", "Owner", "Group"] {
+                        key(ui, k);
+                        ui.label(LOADING);
+                        ui.end_row();
+                    }
+                } else if n == 1
+                    && let Some(e) = ok.first().and_then(|i| i.entry.as_ref())
+                {
                     if let Some(t) = &e.link_target {
                         key(ui, "Link target");
                         ui.label(t.display().to_string());
@@ -729,8 +860,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
                     ui.label(format!("{} ({})", ok[0].group, e.gid));
                     ui.end_row();
                 }
-            }
-        });
+            });
         if loading {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -741,30 +871,42 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         if !ok.is_empty() {
             ui.add_space(6.0);
             ui.label(RichText::new("Permissions").strong().color(theme.text));
-            egui::Grid::new(id.with("perm")).striped(false).num_columns(4).spacing([16.0, 3.0]).show(ui, |ui| {
-                ui.label("");
-                for h in ["Read", "Write", "Execute"] {
-                    ui.label(RichText::new(h).small().color(theme.text_dim));
-                }
-                ui.end_row();
-                for (row, who) in ["Owner", "Group", "Others"].iter().enumerate() {
-                    ui.label(RichText::new(*who).color(theme.text_dim));
-                    for (col, _) in ["r", "w", "x"].iter().enumerate() {
-                        let bit = 1u32 << (8 - (row * 3 + col));
-                        let set = ok.iter().filter(|i| i.entry.as_ref().unwrap().mode & bit != 0).count();
-                        let mut v = set == ok.len();
-                        let mixed = set > 0 && set < ok.len();
-                        if ui.add(egui::Checkbox::without_text(&mut v).indeterminate(mixed)).changed() {
-                            chmod = Some((bit, v));
-                        }
+            egui::Grid::new(id.with("perm"))
+                .striped(false)
+                .num_columns(4)
+                .spacing([16.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    for h in ["Read", "Write", "Execute"] {
+                        ui.label(RichText::new(h).small().color(theme.text_dim));
                     }
                     ui.end_row();
-                }
-            });
+                    for (row, who) in ["Owner", "Group", "Others"].iter().enumerate() {
+                        ui.label(RichText::new(*who).color(theme.text_dim));
+                        for (col, _) in ["r", "w", "x"].iter().enumerate() {
+                            let bit = 1u32 << (8 - (row * 3 + col));
+                            let set = ok
+                                .iter()
+                                .filter(|i| i.entry.as_ref().unwrap().mode & bit != 0)
+                                .count();
+                            let mut v = set == ok.len();
+                            let mixed = set > 0 && set < ok.len();
+                            if ui
+                                .add(egui::Checkbox::without_text(&mut v).indeterminate(mixed))
+                                .changed()
+                            {
+                                chmod = Some((bit, v));
+                            }
+                        }
+                        ui.end_row();
+                    }
+                });
             if n == 1 {
                 let mode = ok[0].entry.as_ref().unwrap().mode;
                 ui.label(
-                    RichText::new(format!("{:04o}  {}", mode, mode_string(mode))).monospace().color(theme.text_dim),
+                    RichText::new(format!("{:04o}  {}", mode, mode_string(mode)))
+                        .monospace()
+                        .color(theme.text_dim),
                 );
             }
         }
@@ -773,7 +915,10 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         }
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(accent_button("Close", theme.accent, egui::Color32::WHITE)).clicked() {
+            if ui
+                .add(accent_button("Close", theme.accent, egui::Color32::WHITE))
+                .clicked()
+            {
                 close = true;
             }
         });
@@ -807,7 +952,7 @@ fn group_digits(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -871,11 +1016,21 @@ fn open_with(
     });
     let mut s = sess.lock();
     if *show_all && s.all_pending.is_none() {
-        s.all_pending = Some(spawn_loader(ctx, "open-with-all", || Arc::new(launch::all_apps())));
+        s.all_pending = Some(spawn_loader(ctx, "open-with-all", || {
+            Arc::new(launch::all_apps())
+        }));
     }
     s.poll();
-    let loading = if *show_all { s.all.is_none() } else { s.apps.is_none() };
-    let mime = s.apps.as_ref().map(|(m, _)| m.clone()).unwrap_or_else(|| LOADING.to_string());
+    let loading = if *show_all {
+        s.all.is_none()
+    } else {
+        s.apps.is_none()
+    };
+    let mime = s
+        .apps
+        .as_ref()
+        .map(|(m, _)| m.clone())
+        .unwrap_or_else(|| LOADING.to_string());
     let source: AppList = if *show_all {
         s.all.clone().unwrap_or_default()
     } else {
@@ -910,16 +1065,30 @@ fn open_with(
     let mut toggled = false;
     let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
         let what = if paths.len() == 1 {
-            paths[0].file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+            paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
         } else {
             format!("{} files", paths.len())
         };
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            ui.label(RichText::new(format!("Open {what} with…")).strong().color(theme.text));
+            ui.label(
+                RichText::new(format!("Open {what} with…"))
+                    .strong()
+                    .color(theme.text),
+            );
             ui.label(RichText::new(&mime).small().color(theme.text_dim));
         });
-        let r = palette::search_field(ui, &theme, id.with("q"), filter, "Filter applications…", first);
+        let r = palette::search_field(
+            ui,
+            &theme,
+            id.with("q"),
+            filter,
+            "Filter applications…",
+            first,
+        );
         palette::keep_focus(&r);
         if r.changed() {
             s.selected = 0;
@@ -946,16 +1115,25 @@ fn open_with(
                 ui.painter().text(
                     egui::pos2(rect.left() + 16.0, rect.center().y),
                     egui::Align2::CENTER_CENTER,
-                    if a.terminal { ph::TERMINAL_WINDOW } else { ph::APP_WINDOW },
+                    if a.terminal {
+                        ph::TERMINAL_WINDOW
+                    } else {
+                        ph::APP_WINDOW
+                    },
                     body.clone(),
                     dim,
                 );
                 let mut right = rect.right() - 8.0;
                 if a.is_default {
-                    right = palette::paint_chip(ui, &theme, right, rect.center().y, "default", dim) - 6.0;
+                    right = palette::paint_chip(ui, &theme, right, rect.center().y, "default", dim)
+                        - 6.0;
                 }
                 let x1 = rect.left() + 32.0;
-                let hlc = if selected { theme.selection_text } else { theme.accent };
+                let hlc = if selected {
+                    theme.selection_text
+                } else {
+                    theme.accent
+                };
                 let lr = palette::paint_job_centered(
                     ui,
                     rect,
@@ -981,14 +1159,25 @@ fn open_with(
                 toggled = true;
             }
         });
-        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "open"), ("Escape", "dismiss")]);
+        palette::key_hints(
+            ui,
+            &theme,
+            &[
+                ("Up Down", "navigate"),
+                ("Enter", "open"),
+                ("Escape", "dismiss"),
+            ],
+        );
     });
     if toggled {
         s.selected = 0;
         s.scroll = true;
     }
     if let Some(desktop_id) = chosen {
-        sh.act(Action::OpenWithApp { paths: paths.to_vec(), desktop_id });
+        sh.act(Action::OpenWithApp {
+            paths: paths.to_vec(),
+            desktop_id,
+        });
         return false;
     }
     !outside
@@ -1062,7 +1251,14 @@ fn search_tabs(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| c.location.display().to_string());
-        rows.push(TabRow { title, path: c.location.clone(), open: None, panel_no: 0, active: false, hl: vec![] });
+        rows.push(TabRow {
+            title,
+            path: c.location.clone(),
+            open: None,
+            panel_no: 0,
+            active: false,
+            hl: vec![],
+        });
     }
     if !q.is_empty() {
         let mut scored: Vec<(u32, TabRow)> = Vec::new();
@@ -1073,7 +1269,7 @@ fn search_tabs(
                 scored.push((sc + if r.open.is_some() { 1 } else { 0 }, r));
             }
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|row| std::cmp::Reverse(row.0));
         rows = scored.into_iter().map(|(_, r)| r).collect();
     }
     let keys = palette::list_keys(ctx, selected, rows.len());
@@ -1104,65 +1300,97 @@ fn search_tabs(
             *selected = 0;
             s.scroll = true;
         }
-        palette::list_area(ui, "search_tabs_list", palette::max_list_height(ctx), |ui| {
-            if rows.is_empty() {
-                palette::no_matches_row(ui, &theme, "No matches");
-            }
-            let body = egui::TextStyle::Body.resolve(ui.style());
-            let small = egui::TextStyle::Small.resolve(ui.style());
-            for (i, r) in rows.iter().enumerate() {
-                let sel = i == *selected;
-                let (resp, rect) = palette::list_row(ui, &theme, sel, 26.0, scroll);
-                let (text_c, dim) = row_colors(&theme, sel);
-                let glyph = if r.open.is_some() { ph::FOLDER } else { ph::CLOCK_COUNTER_CLOCKWISE };
-                ui.painter().text(
-                    egui::pos2(rect.left() + 16.0, rect.center().y),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    body.clone(),
-                    if sel {
-                        theme.selection_text
-                    } else if r.open.is_some() {
-                        theme.folder
-                    } else {
-                        theme.text_dim
-                    },
-                );
-                let tag = match r.open {
-                    Some(_) if r.active => format!("Panel {} · current", r.panel_no),
-                    Some(_) => format!("Panel {}", r.panel_no),
-                    None => "closed".to_string(),
-                };
-                let right = palette::paint_chip(ui, &theme, rect.right() - 8.0, rect.center().y, &tag, dim) - 8.0;
-                let x1 = rect.left() + 32.0;
-                let hlc = if sel { theme.selection_text } else { theme.accent };
-                let title_c = if r.open.is_some() { text_c } else { dim };
-                let lr = palette::paint_job_centered(
-                    ui,
-                    rect,
-                    x1,
-                    palette::highlight_job(&r.title, &r.hl, body.clone(), title_c, hlc),
-                    (right - x1) * 0.5,
-                );
-                palette::paint_job_centered(
-                    ui,
-                    rect,
-                    lr.right() + 10.0,
-                    palette::plain_job(&display_path(&r.path), small.clone(), dim),
-                    right - lr.right() - 14.0,
-                );
-                if resp.clicked() {
-                    chosen = Some(i);
+        palette::list_area(
+            ui,
+            "search_tabs_list",
+            palette::max_list_height(ctx),
+            |ui| {
+                if rows.is_empty() {
+                    palette::no_matches_row(ui, &theme, "No matches");
                 }
-            }
-        });
-        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "switch"), ("Escape", "dismiss")]);
+                let body = egui::TextStyle::Body.resolve(ui.style());
+                let small = egui::TextStyle::Small.resolve(ui.style());
+                for (i, r) in rows.iter().enumerate() {
+                    let sel = i == *selected;
+                    let (resp, rect) = palette::list_row(ui, &theme, sel, 26.0, scroll);
+                    let (text_c, dim) = row_colors(&theme, sel);
+                    let glyph = if r.open.is_some() {
+                        ph::FOLDER
+                    } else {
+                        ph::CLOCK_COUNTER_CLOCKWISE
+                    };
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 16.0, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        body.clone(),
+                        if sel {
+                            theme.selection_text
+                        } else if r.open.is_some() {
+                            theme.folder
+                        } else {
+                            theme.text_dim
+                        },
+                    );
+                    let tag = match r.open {
+                        Some(_) if r.active => format!("Panel {} · current", r.panel_no),
+                        Some(_) => format!("Panel {}", r.panel_no),
+                        None => "closed".to_string(),
+                    };
+                    let right = palette::paint_chip(
+                        ui,
+                        &theme,
+                        rect.right() - 8.0,
+                        rect.center().y,
+                        &tag,
+                        dim,
+                    ) - 8.0;
+                    let x1 = rect.left() + 32.0;
+                    let hlc = if sel {
+                        theme.selection_text
+                    } else {
+                        theme.accent
+                    };
+                    let title_c = if r.open.is_some() { text_c } else { dim };
+                    let lr = palette::paint_job_centered(
+                        ui,
+                        rect,
+                        x1,
+                        palette::highlight_job(&r.title, &r.hl, body.clone(), title_c, hlc),
+                        (right - x1) * 0.5,
+                    );
+                    palette::paint_job_centered(
+                        ui,
+                        rect,
+                        lr.right() + 10.0,
+                        palette::plain_job(&display_path(&r.path), small.clone(), dim),
+                        right - lr.right() - 14.0,
+                    );
+                    if resp.clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            },
+        );
+        palette::key_hints(
+            ui,
+            &theme,
+            &[
+                ("Up Down", "navigate"),
+                ("Enter", "switch"),
+                ("Escape", "dismiss"),
+            ],
+        );
     });
     if let Some(i) = chosen {
         let r = &rows[i];
         match r.open {
             Some((panel, index)) => sh.act(Action::ActivateTab { panel, index }),
-            None => sh.act(Action::Navigate { tab: None, path: r.path.clone(), dest: Destination::NewTab }),
+            None => sh.act(Action::Navigate {
+                tab: None,
+                path: r.path.clone(),
+                dest: Destination::NewTab,
+            }),
         }
         return false;
     }
@@ -1180,7 +1408,13 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
     let mut rows: Vec<(String, String, Vec<usize>)> = Vec::new();
     for (name, l) in sh.user.layouts.iter() {
         let tabs: usize = l.panels.iter().map(|p| p.tabs.len()).sum();
-        let detail = format!("{} panel{}, {} tab{}", l.panels.len(), plural(l.panels.len()), tabs, plural(tabs));
+        let detail = format!(
+            "{} panel{}, {} tab{}",
+            l.panels.len(),
+            plural(l.panels.len()),
+            tabs,
+            plural(tabs)
+        );
         if q.is_empty() {
             rows.push((name.clone(), detail, vec![]));
         } else if let Some((_, hl)) = s.fuzzy.indices(&q, name) {
@@ -1219,7 +1453,11 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
         }
         palette::list_area(ui, "layouts_list", palette::max_list_height(ctx), |ui| {
             if rows.is_empty() {
-                let msg = if sh.user.layouts.is_empty() { "No saved layouts yet" } else { "No matches" };
+                let msg = if sh.user.layouts.is_empty() {
+                    "No saved layouts yet"
+                } else {
+                    "No matches"
+                };
                 palette::no_matches_row(ui, &theme, msg);
             }
             let body = egui::TextStyle::Body.resolve(ui.style());
@@ -1236,7 +1474,11 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
                     dim,
                 );
                 let x1 = rect.left() + 32.0;
-                let hlc = if sel { theme.selection_text } else { theme.accent };
+                let hlc = if sel {
+                    theme.selection_text
+                } else {
+                    theme.accent
+                };
                 let lr = palette::paint_job_centered(
                     ui,
                     rect,
@@ -1258,16 +1500,29 @@ fn layouts(ctx: &egui::Context, sh: &mut Shared, selected: &mut usize) -> bool {
         });
         ui.horizontal(|ui| {
             ui.add_space(6.0);
-            if ui.button(format!("{} Save current layout…", ph::PLUS)).clicked() {
+            if ui
+                .button(format!("{} Save current layout…", ph::PLUS))
+                .clicked()
+            {
                 save_new = true;
             }
-            if let Some(name) = rows.get(*selected).map(|r| r.0.clone()) {
-                if ui.button(format!("{} Delete \"{name}\"", ph::TRASH)).clicked() {
-                    delete = Some(name);
-                }
+            if let Some(name) = rows.get(*selected).map(|r| r.0.clone())
+                && ui
+                    .button(format!("{} Delete \"{name}\"", ph::TRASH))
+                    .clicked()
+            {
+                delete = Some(name);
             }
         });
-        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "load"), ("Escape", "dismiss")]);
+        palette::key_hints(
+            ui,
+            &theme,
+            &[
+                ("Up Down", "navigate"),
+                ("Enter", "load"),
+                ("Escape", "dismiss"),
+            ],
+        );
     });
     if let Some(name) = delete {
         sh.act(Action::DeleteLayout(name));
@@ -1299,7 +1554,11 @@ fn plural(n: usize) -> &'static str {
 pub fn flatten_templates(nodes: &[TemplateNode]) -> Vec<(String, PathBuf)> {
     fn walk(nodes: &[TemplateNode], prefix: &str, out: &mut Vec<(String, PathBuf)>) {
         for n in nodes {
-            let label = if prefix.is_empty() { n.label.clone() } else { format!("{prefix} › {}", n.label) };
+            let label = if prefix.is_empty() {
+                n.label.clone()
+            } else {
+                format!("{prefix} › {}", n.label)
+            };
             if n.is_dir {
                 walk(&n.children, &label, out);
             } else {
@@ -1322,7 +1581,14 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
     // row 0 is always "Empty File" (template None)
     let mut rows: Vec<(String, Option<PathBuf>, Vec<usize>)> = Vec::new();
     if q.is_empty() || s.fuzzy.score(&q, "Empty File").is_some() {
-        let hl = if q.is_empty() { vec![] } else { s.fuzzy.indices(&q, "Empty File").map(|x| x.1).unwrap_or_default() };
+        let hl = if q.is_empty() {
+            vec![]
+        } else {
+            s.fuzzy
+                .indices(&q, "Empty File")
+                .map(|x| x.1)
+                .unwrap_or_default()
+        };
         rows.push(("Empty File".into(), None, hl));
     }
     for (label, path) in &all {
@@ -1350,7 +1616,12 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
     let mut open_folder = false;
     let (_, outside) = palette::popup_shell(ctx, id, &theme, 520.0, |ui| {
         let selected = s.selected;
-        let FuzzySession { filter, selected: sel_mut, scroll: scroll_mut, .. } = &mut *s;
+        let FuzzySession {
+            filter,
+            selected: sel_mut,
+            scroll: scroll_mut,
+            ..
+        } = &mut *s;
         let r = palette::search_field_with_icon(
             ui,
             &theme,
@@ -1367,7 +1638,11 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
         }
         ui.horizontal(|ui| {
             ui.add_space(8.0);
-            ui.label(RichText::new(format!("in {}", display_path(dir))).small().color(theme.text_dim));
+            ui.label(
+                RichText::new(format!("in {}", display_path(dir)))
+                    .small()
+                    .color(theme.text_dim),
+            );
         });
         palette::list_area(ui, "new_doc_list", palette::max_list_height(ctx), |ui| {
             if rows.is_empty() {
@@ -1389,7 +1664,11 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
                     body.clone(),
                     if sel { theme.selection_text } else { color },
                 );
-                let hlc = if sel { theme.selection_text } else { theme.accent };
+                let hlc = if sel {
+                    theme.selection_text
+                } else {
+                    theme.accent
+                };
                 palette::paint_job_centered(
                     ui,
                     rect,
@@ -1405,14 +1684,28 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
         if all.is_empty() {
             ui.add_space(4.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Put files in ~/Templates to see them here").color(theme.text_dim));
-                if ui.button(format!("{} Open Templates Folder", ph::FOLDER_OPEN)).clicked() {
+                ui.label(
+                    RichText::new("Put files in ~/Templates to see them here")
+                        .color(theme.text_dim),
+                );
+                if ui
+                    .button(format!("{} Open Templates Folder", ph::FOLDER_OPEN))
+                    .clicked()
+                {
                     open_folder = true;
                 }
             });
             ui.add_space(4.0);
         }
-        palette::key_hints(ui, &theme, &[("Up Down", "navigate"), ("Enter", "create"), ("Escape", "dismiss")]);
+        palette::key_hints(
+            ui,
+            &theme,
+            &[
+                ("Up Down", "navigate"),
+                ("Enter", "create"),
+                ("Escape", "dismiss"),
+            ],
+        );
     });
     if open_folder {
         sh.run(CommandId::OpenTemplatesFolder);
@@ -1420,14 +1713,19 @@ fn new_document(ctx: &egui::Context, sh: &mut Shared, dir: &Path) -> bool {
     }
     match chosen {
         Some(Some(template)) => {
-            sh.act(Action::CreateFromTemplate { template, dir: dir.to_path_buf() });
+            sh.act(Action::CreateFromTemplate {
+                template,
+                dir: dir.to_path_buf(),
+            });
             false
         }
         Some(None) => {
             *sh.open_popup = Some(Popup::Dialog(Dialog::Prompt {
                 title: "New Empty File".into(),
                 text: "New File".into(),
-                kind: PromptKind::NewFile { dir: dir.to_path_buf() },
+                kind: PromptKind::NewFile {
+                    dir: dir.to_path_buf(),
+                },
                 just_opened: true,
             }));
             false
@@ -1447,8 +1745,16 @@ mod tests {
         assert!(validate_prompt(&k, "", &[]).is_err());
         assert!(validate_prompt(&k, "a/b", &[]).is_err());
         assert!(validate_prompt(&k, "..", &[]).is_err());
-        assert!(validate_prompt(&k, "cockpit-surely-free-name-☃", &[]).unwrap().is_none());
-        assert!(validate_prompt(&PromptKind::SaveLayout, "x", &["x".into()]).unwrap().is_some());
+        assert!(
+            validate_prompt(&k, "cockpit-surely-free-name-☃", &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            validate_prompt(&PromptKind::SaveLayout, "x", &["x".into()])
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
@@ -1459,9 +1765,15 @@ mod tests {
         assert!(validate_compress(&dir, "..", ArchiveFormat::Zip).is_err());
         assert!(validate_compress(&dir, &"x".repeat(252), ArchiveFormat::Zip).is_err());
         let name = "cockpit-surely-free-archive-☃";
-        assert_eq!(validate_compress(&dir, name, ArchiveFormat::TarGz).unwrap(), dir.join(format!("{name}.tar.gz")));
+        assert_eq!(
+            validate_compress(&dir, name, ArchiveFormat::TarGz).unwrap(),
+            dir.join(format!("{name}.tar.gz"))
+        );
         assert_eq!(archive_file_name("x.ZIP", ArchiveFormat::Zip), "x.ZIP");
-        assert_eq!(archive_file_name("x.zip", ArchiveFormat::TarXz), "x.zip.tar.xz");
+        assert_eq!(
+            archive_file_name("x.zip", ArchiveFormat::TarXz),
+            "x.zip.tar.xz"
+        );
         assert_eq!(archive_file_name(".zip", ArchiveFormat::Zip), ".zip.zip");
         // an existing target blocks
         let taken = dir.join(format!("cockpit-compress-taken-{}.zip", std::process::id()));
@@ -1484,7 +1796,13 @@ mod tests {
                 children: vec![],
             }],
         }];
-        assert_eq!(flatten_templates(&t), vec![("Office › Sheet".to_string(), PathBuf::from("/t/Office/Sheet.ods"))]);
+        assert_eq!(
+            flatten_templates(&t),
+            vec![(
+                "Office › Sheet".to_string(),
+                PathBuf::from("/t/Office/Sheet.ods")
+            )]
+        );
     }
 
     #[test]

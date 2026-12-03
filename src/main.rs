@@ -16,10 +16,21 @@ mod workspace;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    let start: Option<PathBuf> = std::env::args_os().nth(1).map(launch_args::arg_to_path).map(|p| {
-        let p = if p.is_relative() { std::env::current_dir().unwrap_or_default().join(p) } else { p };
-        app::normalize(&p)
-    });
+    // The Inspector meshes STEP files in a child process running this binary.
+    if std::env::args_os().nth(1).as_deref() == Some(fs::mesh::step::HELPER_ARG.as_ref()) {
+        std::process::exit(fs::mesh::step::helper_main());
+    }
+    let start: Option<PathBuf> = std::env::args_os()
+        .nth(1)
+        .map(launch_args::arg_to_path)
+        .map(|p| {
+            let p = if p.is_relative() {
+                std::env::current_dir().unwrap_or_default().join(p)
+            } else {
+                p
+            };
+            app::normalize(&p)
+        });
 
     let options = eframe::NativeOptions {
         // client-side decorations: the header bar draws the window controls (see ui::chrome)

@@ -146,12 +146,25 @@ commands! {
 pub enum Action {
     Run(CommandId),
     /// Navigate the given tab (or the focused tab when `None`).
-    Navigate { tab: Option<TabId>, path: PathBuf, dest: Destination },
+    Navigate {
+        tab: Option<TabId>,
+        path: PathBuf,
+        dest: Destination,
+    },
     /// Open a path: folders navigate, files launch with the default app.
-    Open { path: PathBuf, dest: Destination },
+    Open {
+        path: PathBuf,
+        dest: Destination,
+    },
     /// Reveal: navigate to the parent and put the cursor on the item.
-    Reveal { path: PathBuf, dest: Destination },
-    OpenWithApp { paths: Vec<PathBuf>, desktop_id: String },
+    Reveal {
+        path: PathBuf,
+        dest: Destination,
+    },
+    OpenWithApp {
+        paths: Vec<PathBuf>,
+        desktop_id: String,
+    },
     /// Run a user script with the current targets (Nautilus-compatible environment).
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
@@ -159,41 +172,98 @@ pub enum Action {
     /// Change the "Display newly opened folders as" option.
     SetNewFolderView(crate::config::NewFolderView),
     FocusPanel(PanelId),
-    SelectColumnItem { tab: TabId, dir: PathBuf, path: PathBuf },
-    ActivateTab { panel: PanelId, index: usize },
-    CloseTabAt { panel: PanelId, index: usize },
-    MoveTab { from: PanelId, index: usize, to: PanelId, to_index: usize },
+    SelectColumnItem {
+        tab: TabId,
+        dir: PathBuf,
+        path: PathBuf,
+    },
+    ActivateTab {
+        panel: PanelId,
+        index: usize,
+    },
+    CloseTabAt {
+        panel: PanelId,
+        index: usize,
+    },
+    MoveTab {
+        from: PanelId,
+        index: usize,
+        to: PanelId,
+        to_index: usize,
+    },
     /// Move a tab into a new split next to `target`.
-    SplitWithTab { from: PanelId, index: usize, target: PanelId, axis: crate::workspace::Axis, new_first: bool },
-    Copy { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Move { sources: Vec<PathBuf>, dest_dir: PathBuf },
-    Link { sources: Vec<PathBuf>, dest_dir: PathBuf },
+    SplitWithTab {
+        from: PanelId,
+        index: usize,
+        target: PanelId,
+        axis: crate::workspace::Axis,
+        new_first: bool,
+    },
+    Copy {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
+    Link {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     TrashPaths(Vec<PathBuf>),
     DeletePaths(Vec<PathBuf>),
     /// Commit an inline/batch rename: (old path, new file name).
     RenameMany(Vec<(PathBuf, String)>),
-    CreateFolder { dir: PathBuf, name: String },
-    CreateFile { dir: PathBuf, name: String },
-    CreateFromTemplate { template: PathBuf, dir: PathBuf },
+    CreateFolder {
+        dir: PathBuf,
+        name: String,
+    },
+    CreateFile {
+        dir: PathBuf,
+        name: String,
+    },
+    CreateFromTemplate {
+        template: PathBuf,
+        dir: PathBuf,
+    },
     /// Extract archives into `dest_dir` (a tracked job).
-    Extract { archives: Vec<PathBuf>, dest_dir: PathBuf },
+    Extract {
+        archives: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
     /// Create the archive `dest` from `sources` (a tracked job).
-    Compress { sources: Vec<PathBuf>, dest: PathBuf, format: crate::fs::archive::ArchiveFormat },
-    SetStarred { paths: Vec<PathBuf>, starred: bool },
+    Compress {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        format: crate::fs::archive::ArchiveFormat,
+    },
+    SetStarred {
+        paths: Vec<PathBuf>,
+        starred: bool,
+    },
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
     SetShowRecentLocations(bool),
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
     /// `offer`: the source app's drop, held open until an operation is picked.
-    AskDrop { sources: Vec<PathBuf>, dest_dir: PathBuf, offer: Option<crate::native_dnd::DropOffer> },
+    AskDrop {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        offer: Option<crate::native_dnd::DropOffer>,
+    },
     /// Set the execute bit on the AppImage that was confirmed (unchanged since), then run it.
     RunAppImage(PathBuf, crate::fs::launch::FileStamp),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),
     /// Ask for confirmation, then run the inner action.
-    Confirm { title: String, message: String, then: Box<Action> },
+    Confirm {
+        title: String,
+        message: String,
+        then: Box<Action>,
+    },
     /// Show a transient notification.
     Toast(String),
 }
@@ -209,7 +279,12 @@ pub struct Chord {
 
 impl Chord {
     pub fn parse(s: &str) -> Option<Chord> {
-        let mut c = Chord { ctrl: false, shift: false, alt: false, key: String::new() };
+        let mut c = Chord {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: String::new(),
+        };
         for part in s.split('+').map(str::trim).filter(|p| !p.is_empty()) {
             match part.to_ascii_lowercase().as_str() {
                 "ctrl" | "control" => c.ctrl = true,
@@ -286,17 +361,21 @@ impl Keymap {
 
     /// Commands that share a chord with `id`'s bindings (conflict display).
     pub fn conflicts(&self, id: CommandId) -> Vec<(String, CommandId)> {
-        let mine: Vec<Chord> = self.keys_for(id).iter().filter_map(|k| Chord::parse(k)).collect();
+        let mine: Vec<Chord> = self
+            .keys_for(id)
+            .iter()
+            .filter_map(|k| Chord::parse(k))
+            .collect();
         let mut out = Vec::new();
         for &other in CommandId::ALL {
             if other == id {
                 continue;
             }
             for k in self.keys_for(other) {
-                if let Some(c) = Chord::parse(&k) {
-                    if mine.contains(&c) {
-                        out.push((c.display(), other));
-                    }
+                if let Some(c) = Chord::parse(&k)
+                    && mine.contains(&c)
+                {
+                    out.push((c.display(), other));
                 }
             }
         }
@@ -329,8 +408,14 @@ mod tests {
         k.overrides.insert(CommandId::Trash, vec!["Ctrl+T".into()]);
         let b = k.bindings();
         let ct = Chord::parse("Ctrl+T").unwrap();
-        assert_eq!(b.iter().find(|(c, _)| *c == ct).unwrap().1, CommandId::Trash);
-        assert_eq!(k.conflicts(CommandId::Trash), vec![("Ctrl+T".to_string(), CommandId::NewTab)]);
+        assert_eq!(
+            b.iter().find(|(c, _)| *c == ct).unwrap().1,
+            CommandId::Trash
+        );
+        assert_eq!(
+            k.conflicts(CommandId::Trash),
+            vec![("Ctrl+T".to_string(), CommandId::NewTab)]
+        );
     }
 
     #[test]

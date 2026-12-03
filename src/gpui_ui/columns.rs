@@ -1,6 +1,11 @@
 use super::*;
 impl Cockpit {
-    pub(super) fn finder_columns(&mut self, panel: PanelId, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn finder_columns(
+        &mut self,
+        panel: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tab = self.core.ws.panel(panel).unwrap().tab();
         let id = tab.id;
         let active = tab.column_ancestors.len();
@@ -12,7 +17,10 @@ impl Cockpit {
                 .get(&panel)
                 .map(|b| f32::from(b.size.width))
                 .unwrap_or(f32::from(window.viewport_size().width));
-            scroll.set_offset(point(px(-(columns.len() as f32 * 260. - width).max(0.)), px(0.)));
+            scroll.set_offset(point(
+                px(-(columns.len() as f32 * 260. - width).max(0.)),
+                px(0.),
+            ));
         }
         let vertical = self.finder_vertical.entry(id).or_default().clone();
         let mut strip = div().flex().h_full().min_w_0();
@@ -30,19 +38,26 @@ impl Cockpit {
                 .border_r_1()
                 .border_color(color(self.core.theme.separator))
                 .child(
-                    div()
-                        .h(px(30.))
-                        .px_2()
-                        .flex_shrink_0()
-                        .truncate()
-                        .child(path.file_name().unwrap_or_default().to_string_lossy().into_owned()),
+                    div().h(px(30.)).px_2().flex_shrink_0().truncate().child(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
                 );
             if entries.is_empty() {
-                pane = pane.child(div().p_3().text_color(color(self.core.theme.text_dim)).child(match &column.state {
-                    crate::model::ScanState::Loading | crate::model::ScanState::Idle => "Loading…".to_string(),
-                    crate::model::ScanState::Error(error) => error.clone(),
-                    _ => "Empty folder".to_string(),
-                }));
+                pane = pane.child(
+                    div()
+                        .p_3()
+                        .text_color(color(self.core.theme.text_dim))
+                        .child(match &column.state {
+                            crate::model::ScanState::Loading | crate::model::ScanState::Idle => {
+                                "Loading…".to_string()
+                            }
+                            crate::model::ScanState::Error(error) => error.clone(),
+                            _ => "Empty folder".to_string(),
+                        }),
+                );
             }
             let list = uniform_list(
                 path_id,
@@ -64,11 +79,17 @@ impl Cockpit {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .when(marked.as_ref() == Some(&entry.path), |s| s.bg(color(this.core.theme.selection)))
+                                .when(marked.as_ref() == Some(&entry.path), |s| {
+                                    s.bg(color(this.core.theme.selection))
+                                })
                                 .child(icon)
                                 .child(div().flex_1().truncate().child(entry.name.clone()))
                                 .when(entry.is_dir(), |s| {
-                                    s.child(div().font_family("Phosphor").child(egui_phosphor::regular::CARET_RIGHT))
+                                    s.child(
+                                        div()
+                                            .font_family("Phosphor")
+                                            .child(egui_phosphor::regular::CARET_RIGHT),
+                                    )
                                 })
                                 .on_mouse_down(
                                     MouseButton::Left,

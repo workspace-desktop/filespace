@@ -41,28 +41,27 @@ pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
             dirs.load_children(tab.id, tab.generation, path.clone(), cfg.show_hidden);
         }
     }
-    if different || changed {
-        if let Some(path) = next {
-            if let Some(listing) = tab.tree_children.get(&path) {
-                let mut child = Tab::new(path.clone(), tab.prefs.clone());
-                child.listing = listing.clone();
-                child.query.show_files = tab.query.show_files;
-                child.query.show_folders = tab.query.show_folders;
-                child.query.types = tab.query.types.clone();
-                let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p));
-                tab.column_preview = Some(BrowserColumn {
-                    path,
-                    entries: Arc::new(
-                        visible
-                            .order
-                            .iter()
-                            .map(|&i| listing.entries[i].clone())
-                            .collect(),
-                    ),
-                    state: listing.state.clone(),
-                });
-            }
-        }
+    if (different || changed)
+        && let Some(path) = next
+        && let Some(listing) = tab.tree_children.get(&path)
+    {
+        let mut child = Tab::new(path.clone(), tab.prefs.clone());
+        child.listing = listing.clone();
+        child.query.show_files = tab.query.show_files;
+        child.query.show_folders = tab.query.show_folders;
+        child.query.types = tab.query.types.clone();
+        let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p));
+        tab.column_preview = Some(BrowserColumn {
+            path,
+            entries: Arc::new(
+                visible
+                    .order
+                    .iter()
+                    .map(|&i| listing.entries[i].clone())
+                    .collect(),
+            ),
+            state: listing.state.clone(),
+        });
     }
 }
 
@@ -138,16 +137,16 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 _ => {}
                             }
                             let mut scroll = egui::ScrollArea::vertical();
-                            if index == active && tab.scroll_to_cursor {
-                                if let Some(row) = items
+                            if index == active
+                                && tab.scroll_to_cursor
+                                && let Some(row) = items
                                     .iter()
                                     .position(|e| tab.cursor.as_ref() == Some(&e.path))
-                                {
-                                    scroll = scroll.vertical_scroll_offset(
-                                        (row as f32 * row_h - (height - 35.) / 2.).max(0.),
-                                    );
-                                    tab.scroll_to_cursor = false;
-                                }
+                            {
+                                scroll = scroll.vertical_scroll_offset(
+                                    (row as f32 * row_h - (height - 35.) / 2.).max(0.),
+                                );
+                                tab.scroll_to_cursor = false;
                             }
                             scroll
                                 .id_salt(("finder-column", tab.id, &column.path))
