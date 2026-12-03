@@ -93,10 +93,12 @@ fn watched_and_owned_changes_preserve_open_views() {
             )),
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| app.draw(ui)).textures_delta.clear();
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        output.shapes
     };
-    frame(&mut app);
-    frame(&mut app);
+    drop(frame(&mut app));
+    drop(frame(&mut app));
     let editor = egui::Id::new(("inline_rename", second));
     assert!(ctx.memory(|m| m.has_focus(editor)));
     let tree = app.tab_mut(second).unwrap();
@@ -127,8 +129,8 @@ fn watched_and_owned_changes_preserve_open_views() {
         assert!(t.new_files.sample(&temp, Instant::now()).is_none());
     }
 
-    frame(&mut app);
-    frame(&mut app);
+    drop(frame(&mut app));
+    drop(frame(&mut app));
     assert!(
         ctx.read_response(egui::Id::new(("row", second, &keep)))
             .is_none()
@@ -195,4 +197,54 @@ fn watched_and_owned_changes_preserve_open_views() {
             .sample(&dir.join("off.txt"), Instant::now())
             .is_none()
     }));
+
+    let tree_panel = app
+        .ws
+        .panels
+        .iter()
+        .find(|p| p.tab().id == second)
+        .unwrap()
+        .id;
+    app.ws.close_panel(tree_panel);
+    app.cfg.highlight_new_files = true;
+    app.cfg.animations = false; // one constant fill, independently identifiable in egui's paint output
+    app.cfg.show_inspector = false;
+    app.theme.accent = egui::Color32::GREEN;
+    let tint = app.theme.accent.gamma_multiply(0.30);
+    let shown = sub.join("visible.txt");
+    fs::write(&shown, "").unwrap();
+    app.refresh_tab(first);
+    until(&mut app, |a| a.ws.tab().entry(&shown).is_some());
+    for mode in [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Tree,
+        ViewMode::Columns,
+    ] {
+        let tab = app.ws.tab_mut();
+        tab.prefs.mode = mode;
+        tab.visible_dirty = true;
+        app.recompute_visible();
+        let count = frame(&mut app)
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == tint))
+            .count();
+        assert_eq!(count, 1, "{mode:?} should tint exactly one item");
+    }
+
+    let selection = egui::Color32::from_rgb(35, 80, 115);
+    app.theme.selection = selection;
+    app.ws.tab_mut().selection.insert(shown);
+    let shapes = frame(&mut app);
+    assert!(
+        shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == selection))
+    );
+    assert!(
+        !shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == tint))
+    );
 }
