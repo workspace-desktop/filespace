@@ -212,7 +212,7 @@ pub enum Action {
         dest_dir: PathBuf,
     },
     TrashPaths(crate::fs::ops::SelectedSources),
-    DeletePaths(Vec<PathBuf>),
+    DeletePaths(crate::fs::ops::SelectedSources),
     /// Commit an inline/batch rename: (old path, new file name).
     RenameMany(Vec<(PathBuf, String)>),
     CreateFolder {

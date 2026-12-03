@@ -3700,6 +3700,22 @@ mod tests {
     }
 
     #[test]
+    fn permanent_delete_confirmation_skips_a_replaced_file() {
+        let t = TempDir::new("delete-confirmation");
+        let path = t.p("item");
+        write(&path, "selected");
+        let selected = SelectedSources::capture(vec![path.clone()]);
+        fs::rename(&path, t.p("original")).unwrap();
+        write(&path, "replacement");
+
+        let mut ops = svc();
+        let job = ops.submit_selected(selected, |paths| OpRequest::Delete { paths });
+        let result = wait_with(&mut ops, job, &[]);
+        assert!(matches!(result.state, JobState::Failed(msg) if msg.contains(CHANGED_MSG)));
+        assert_eq!(read(&path), "replacement");
+    }
+
+    #[test]
     fn items_changed_after_selection_are_skipped() {
         let t = TempDir::new("ident");
         write(&t.p("blk/src/f"), "1");

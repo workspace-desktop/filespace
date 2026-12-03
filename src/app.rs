@@ -76,8 +76,6 @@ pub struct CockpitApp {
     pub popup: Option<Popup>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
-    /// Incoming copy offers awaiting their operation's final result.
-    drop_jobs: std::collections::HashMap<JobId, crate::native_dnd::DropOffer>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
     queued_menus: std::collections::VecDeque<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
@@ -179,7 +177,6 @@ impl CockpitApp {
             },
             popup: None,
             drop_menu: None,
-            drop_jobs: Default::default(),
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
             actions: Vec::new(),
@@ -581,10 +578,9 @@ impl CockpitApp {
         &mut self,
         selected: SelectedSources,
         request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
-    ) -> JobId {
+    ) {
         let job = self.ops.submit_selected(selected, request);
         self.job_tabs.insert(job, (self.ws.tab().id, false));
-        job
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -1035,7 +1031,7 @@ impl CockpitApp {
                     return;
                 }
                 if !self.cfg.confirm_delete {
-                    self.actions.push(Action::DeletePaths(targets));
+                    self.actions.push(Action::DeletePaths(SelectedSources::capture(targets)));
                     return;
                 }
                 let n = targets.len();
@@ -1047,7 +1043,7 @@ impl CockpitApp {
                 self.actions.push(Action::Confirm {
                     title: "Delete Permanently".into(),
                     message: format!("Permanently delete {what}? This cannot be undone."),
-                    then: Box::new(Action::DeletePaths(targets)),
+                    then: Box::new(Action::DeletePaths(SelectedSources::capture(targets))),
                 });
             }
             NewFolder | NewFile => {
@@ -1394,8 +1390,8 @@ impl CockpitApp {
                 self.submit_selected(paths, |paths| OpRequest::Trash { paths });
             }
             Action::DeletePaths(paths) => {
-                self.move_cursor_off(&paths);
-                self.submit(OpRequest::Delete { paths });
+                self.move_cursor_off(paths.paths());
+                self.submit_selected(paths, |paths| OpRequest::Delete { paths });
             }
             Action::RenameMany(items) => {
                 let items: Vec<_> = items
@@ -1730,11 +1726,6 @@ impl CockpitApp {
                 if self.undo_stack.len() > 50 {
                     self.undo_stack.remove(0);
                 }
-            }
-            if let Some(offer) = self.drop_jobs.remove(&id)
-                && let Some(dnd) = &self.native_dnd
-            {
-                dnd.settle_drop(offer, state == JobState::Completed);
             }
             if let Some(clip_gen) = self.cut_jobs.remove(&id)
                 && state == JobState::Completed
@@ -2291,11 +2282,17 @@ impl CockpitApp {
             .map(|p| p.tab().location.clone())
     }
 
+    fn settle_drop(&self, offer: Option<crate::native_dnd::DropOffer>, submitted: bool) {
+        if let (Some(offer), Some(dnd)) = (offer, &self.native_dnd) {
+            dnd.settle_drop(offer, submitted);
+        }
+    }
+
     /// Files dropped from another app onto `target`. The other app names the paths, so
     /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
-    /// after a successful copy, or abandoned.
+    /// when a local operation is submitted, or abandoned if the drop is rejected.
     pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
@@ -2304,33 +2301,25 @@ impl CockpitApp {
         alt: bool,
         offer: Option<crate::native_dnd::DropOffer>,
     ) {
-        let cancel = |app: &Self| {
-            if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
-                d.settle_drop(o, false);
-            }
-        };
         match target {
             None => {
-                cancel(self);
+                self.settle_drop(offer, false);
                 self.toast("Drop files onto a folder view to copy them there");
             }
             Some(dest_dir)
                 if crate::fs::trash::is_trash_dir(&dest_dir)
                     || crate::fs::starred::is_virtual(&dest_dir) =>
             {
-                cancel(self);
+                self.settle_drop(offer, false);
                 self.toast("Drop files from other apps onto a regular folder");
             }
             Some(dest_dir) if alt => {
                 self.submit(OpRequest::Link { sources, dest_dir });
-                // the offer was negotiated as a copy: a link isn't one, so it ends as cancelled
-                cancel(self);
+                self.settle_drop(offer, true);
             }
             Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                let job = self.submit(OpRequest::Copy { sources, dest_dir });
-                if let Some(offer) = offer {
-                    self.drop_jobs.insert(job, offer);
-                }
+                self.submit(OpRequest::Copy { sources, dest_dir });
+                self.settle_drop(offer, true);
             }
             Some(dest_dir) => self.actions.push(Action::AskDrop {
                 sources,
@@ -2460,21 +2449,13 @@ impl CockpitApp {
         self.drop_menu = self.queued_menus.pop_front();
         if let Some(op) = op {
             let dest_dir = m.dest_dir;
-            let job = self.submit_selected(m.sources, |sources| match op {
+            self.submit_selected(m.sources, |sources| match op {
                 DropOp::Copy => OpRequest::Copy { sources, dest_dir },
                 DropOp::Move => OpRequest::Move { sources, dest_dir },
                 DropOp::Link => OpRequest::Link { sources, dest_dir },
             });
-            if op == DropOp::Copy
-                && let Some(offer) = m.offer
-            {
-                self.drop_jobs.insert(job, offer);
-                return;
-            }
         }
-        if let (Some(offer), Some(dnd)) = (m.offer, &self.native_dnd) {
-            dnd.settle_drop(offer, false);
-        }
+        self.settle_drop(m.offer, op.is_some());
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -2631,13 +2612,24 @@ impl eframe::App for CockpitApp {
                     .iter()
                     .position(|p| p.id == d.id)
                     .map(|i| self.pending_drops.swap_remove(i));
-                let Some(p) = pending.filter(|_| !d.paths.is_empty()) else {
-                    if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
-                        dnd.settle_drop(o, false);
+                let files = match d.files {
+                    Ok(files) => files,
+                    Err(message) => {
+                        self.toast_err(message);
+                        continue;
                     }
+                };
+                let Some(p) = pending.filter(|_| !files.paths.is_empty()) else {
+                    self.settle_drop(files.offer, false);
                     continue;
                 };
-                self.external_drop(d.paths, p.target, d.moved || p.shift, p.alt, d.offer);
+                self.external_drop(
+                    files.paths,
+                    p.target,
+                    files.moved || p.shift,
+                    p.alt,
+                    files.offer,
+                );
             }
         }
         // drops delivered by winit (X11)
@@ -2784,7 +2776,7 @@ struct DropMenu {
     sources: SelectedSources,
     dest_dir: PathBuf,
     pos: egui::Pos2,
-    /// Drop from another app, finished only once the copy succeeds.
+    /// Negotiated Copy offer awaiting the user's choice.
     offer: Option<crate::native_dnd::DropOffer>,
 }
 
