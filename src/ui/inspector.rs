@@ -1931,45 +1931,82 @@ fn player_view(
             }
             (Some(_), view) => view,
         };
-        ui.horizontal_wrapped(|ui| {
-            if let Some(module) = module {
-                // Four tabs: keep them on one line in a narrow Inspector.
-                ui.spacing_mut().item_spacing.x = 2.0;
-                ui.spacing_mut().button_padding.x = 6.0;
-                for (view, label, command) in [
-                    (ModuleView::Pattern, "Pattern", CommandId::ModuleViewPattern),
-                    (
-                        ModuleView::Samples,
-                        module.info.voices().0,
-                        CommandId::ModuleViewSamples,
-                    ),
-                ] {
-                    let response = ui.selectable_label(module_view == view, label);
+        // (selected, label, command) of each tab; modules put their views in front.
+        let mut tabs = Vec::new();
+        if let Some(module) = module {
+            tabs.push((
+                module_view == ModuleView::Pattern,
+                "Pattern",
+                CommandId::ModuleViewPattern,
+            ));
+            tabs.push((
+                module_view == ModuleView::Samples,
+                module.info.voices().0,
+                CommandId::ModuleViewSamples,
+            ));
+        }
+        for (mode, command) in [
+            (AudioView::None, CommandId::AudioViewNone),
+            (AudioView::Waveform, CommandId::AudioViewWaveform),
+            (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
+        ] {
+            if module.is_none() || mode != AudioView::None {
+                let selected =
+                    module_view == ModuleView::Audio && sh.cfg.inspector_audio_view == mode;
+                tabs.push((selected, mode.label(), command));
+            }
+        }
+        // Keep the tabs clear of the panel's edges and of the toolbar above them.
+        let margin = egui::Margin {
+            left: 10,
+            right: 10,
+            top: 8,
+            bottom: 2,
+        };
+        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                // Slightly smaller text keeps four tabs on one line in a narrow Inspector.
+                let mut font = egui::TextStyle::Button.resolve(ui.style());
+                let smallest = (font.size * 0.85).max(9.0);
+                let padding = ui.spacing().button_padding.x;
+                let room = ui.available_width();
+                loop {
+                    let text: f32 = tabs
+                        .iter()
+                        .map(|(_, label, _)| {
+                            let galley = ui.painter().layout_no_wrap(
+                                (*label).to_owned(),
+                                font.clone(),
+                                Color32::WHITE,
+                            );
+                            galley.size().x + 2.0 * padding
+                        })
+                        .sum();
+                    let gaps = 4.0 * tabs.len().saturating_sub(1) as f32;
+                    if text + gaps <= room || font.size <= smallest {
+                        break;
+                    }
+                    font.size = (font.size - 0.5).max(smallest);
+                }
+                for (selected, label, command) in tabs {
+                    let text = RichText::new(label).font(font.clone());
+                    let response = ui.selectable_label(selected, text);
                     if response.clicked() {
                         response.surrender_focus();
                         sh.run(command);
+                        let audio = matches!(
+                            command,
+                            CommandId::AudioViewNone
+                                | CommandId::AudioViewWaveform
+                                | CommandId::AudioViewSpectrogram
+                        );
+                        if module.is_some() && audio {
+                            sh.run(CommandId::ModuleViewAudio);
+                        }
                     }
                 }
-            }
-            for (mode, command) in [
-                (AudioView::None, CommandId::AudioViewNone),
-                (AudioView::Waveform, CommandId::AudioViewWaveform),
-                (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
-            ] {
-                if module.is_some() && mode == AudioView::None {
-                    continue;
-                }
-                let selected =
-                    module_view == ModuleView::Audio && sh.cfg.inspector_audio_view == mode;
-                let response = ui.selectable_label(selected, mode.label());
-                if response.clicked() {
-                    response.surrender_focus();
-                    sh.run(command);
-                    if module.is_some() {
-                        sh.run(CommandId::ModuleViewAudio);
-                    }
-                }
-            }
+            });
         });
         if let Some(module) = module
             && module_view != ModuleView::Audio
@@ -1978,8 +2015,11 @@ fn player_view(
             let actions = if module_view == ModuleView::Samples {
                 crate::ui::tracker_view::samples(ui, t, module, size)
             } else {
-                let compact = sh.cfg.inspector_module_compact;
-                crate::ui::tracker_view::pattern(ui, t, module, compact, size)
+                let view = crate::ui::tracker_view::View {
+                    compact: sh.cfg.inspector_module_compact,
+                    fit: sh.cfg.inspector_module_fit,
+                };
+                crate::ui::tracker_view::pattern(ui, t, module, view, size)
             };
             if let Some(seconds) = actions.seek {
                 player.seek(seconds);
@@ -1989,6 +2029,9 @@ fn player_view(
             }
             if actions.toggle_compact {
                 sh.run(CommandId::ToggleModuleCompact);
+            }
+            if actions.toggle_fit {
+                sh.run(CommandId::ToggleModuleFit);
             }
             return;
         }

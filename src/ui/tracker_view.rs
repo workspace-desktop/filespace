@@ -15,6 +15,16 @@ pub struct Actions {
     /// Silence or restore a channel.
     pub mute: Option<(usize, bool)>,
     pub toggle_compact: bool,
+    pub toggle_fit: bool,
+}
+
+/// How the pattern is shown.
+#[derive(Clone, Copy)]
+pub struct View {
+    /// Only notes and instruments.
+    pub compact: bool,
+    /// Squeeze every channel into the panel, dropping detail as the room runs out.
+    pub fit: bool,
 }
 
 /// Rows searched backwards for the instrument a sounding channel is playing.
@@ -67,29 +77,98 @@ fn shown_columns(compact: bool, volume_column: bool) -> Vec<usize> {
     }
 }
 
-fn compact_switch(ui: &mut egui::Ui, compact: bool) -> bool {
+/// Text smaller than this is not readable: narrower channels show notes as ticks.
+const SMALLEST_FONT: f32 = 7.0;
+
+/// How the grid is drawn in the room it has.
+#[derive(Debug, PartialEq)]
+struct Squeezed {
+    /// Characters of a cell that are shown.
+    columns: Vec<usize>,
+    font_size: f32,
+    /// Blank character widths between two channels.
+    pad: f32,
+    /// Too narrow for text: a cell with a note is a tick.
+    ticks: bool,
+}
+
+/// Fit `channels` into `room` (the grid width in characters of the normal font): drop the
+/// effect and volume columns, then the instrument, then the spacing, then shrink the text,
+/// and at last draw ticks.
+fn squeeze(chosen: Vec<usize>, channels: usize, digits: usize, room: f32, size: f32) -> Squeezed {
+    let needed =
+        |shown: usize, pad: f32| digits as f32 + 2.0 + channels as f32 * (shown as f32 + pad);
+    let mut steps = vec![(chosen, 2.0)];
+    if steps[0].0.len() > 6 {
+        steps.push(((0..6).collect(), 2.0));
+    }
+    steps.push(((0..3).collect(), 2.0));
+    steps.push(((0..3).collect(), 1.0));
+    let last = steps.len() - 1;
+    for (index, (columns, pad)) in steps.into_iter().enumerate() {
+        let scale = room / needed(columns.len(), pad);
+        if scale >= 1.0 {
+            return Squeezed {
+                columns,
+                font_size: size,
+                pad,
+                ticks: false,
+            };
+        }
+        if index == last {
+            // Half-point steps, so that resizing the panel does not fill the font atlas.
+            let shrunk = (size * scale * 2.0).floor() / 2.0;
+            return Squeezed {
+                columns,
+                font_size: shrunk.max(SMALLEST_FONT),
+                pad,
+                ticks: shrunk < SMALLEST_FONT,
+            };
+        }
+    }
+    unreachable!("the last step always returns")
+}
+
+fn switch(ui: &mut egui::Ui, on: bool, label: &str, hint: &str) -> bool {
     let switch = ui
-        .selectable_label(compact, RichText::new("Compact").small())
-        .on_hover_text("Show only notes and instruments, to fit more channels");
+        .selectable_label(on, RichText::new(label).small())
+        .on_hover_text(hint);
     if switch.clicked() {
         switch.surrender_focus();
     }
     switch.clicked()
 }
 
+/// The switches at the right of the song header.
+fn view_switches(ui: &mut egui::Ui, view: View, actions: &mut Actions) {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    actions.toggle_fit |= switch(
+        ui,
+        view.fit,
+        "Fit",
+        "Squeeze all channels into the panel, dropping detail when they do not fit",
+    );
+    actions.toggle_compact |= switch(
+        ui,
+        view.compact,
+        "Compact",
+        "Show only notes and instruments, to fit more channels",
+    );
+}
+
 /// Title, format and the live position of the song; only the position when the panel is
-/// short (`roomy` is false). Returns true when the compact-columns switch was clicked (it
-/// is only offered when `compact` is given).
+/// short (`roomy` is false). The pattern's switches are offered when `view` is given, and
+/// their clicks are returned.
 fn song_header(
     ui: &mut egui::Ui,
     t: &Theme,
     status: &TrackerStatus,
-    compact: Option<bool>,
+    view: Option<View>,
     roomy: bool,
-) -> bool {
+) -> Actions {
     let info = &status.info;
     let mark = &status.mark;
-    let mut toggled = false;
+    let mut actions = Actions::default();
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(10, if roomy { 6 } else { 3 }))
         .show(ui, |ui| {
@@ -107,8 +186,8 @@ fn song_header(
                 let row = vec2(ui.available_width(), 20.0);
                 let layout = egui::Layout::right_to_left(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if let Some(compact) = compact {
-                        toggled |= compact_switch(ui, compact);
+                    if let Some(view) = view {
+                        view_switches(ui, view, &mut actions);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(title).truncate());
@@ -155,8 +234,24 @@ fn song_header(
                     ("BPM", format!("{:.0}", mark.bpm)),
                 ];
                 for (label, value) in pairs {
-                    ui.label(RichText::new(label).small().color(t.text_dim));
-                    ui.label(RichText::new(value).small().monospace().color(t.text));
+                    let label = RichText::new(label).small().color(t.text_dim);
+                    let value = RichText::new(value).small().monospace().color(t.text);
+                    // On the single line, leave out what would be cut off.
+                    if !roomy {
+                        let width = |text: &RichText| {
+                            let text = egui::WidgetText::from(text.clone());
+                            let wrap = egui::TextWrapMode::Extend;
+                            let style = egui::TextStyle::Small;
+                            text.into_galley(ui, Some(wrap), f32::INFINITY, style)
+                                .size()
+                                .x
+                        };
+                        if width(&label) + width(&value) + 4.0 > ui.available_width() {
+                            break;
+                        }
+                    }
+                    ui.label(label);
+                    ui.label(value);
                     ui.add_space(if narrow { 2.0 } else { 6.0 });
                 }
             };
@@ -167,8 +262,8 @@ fn song_header(
                 let row = vec2(ui.available_width(), 20.0);
                 let layout = egui::Layout::right_to_left(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if let Some(compact) = compact {
-                        toggled |= compact_switch(ui, compact);
+                    if let Some(view) = view {
+                        view_switches(ui, view, &mut actions);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
@@ -177,7 +272,7 @@ fn song_header(
                 });
             }
         });
-    toggled
+    actions
 }
 
 /// The row shown `delta` rows from the playing one: its pattern, its row number and whether
@@ -259,23 +354,14 @@ pub fn pattern(
     ui: &mut egui::Ui,
     t: &Theme,
     status: &TrackerStatus,
-    compact: bool,
+    view: View,
     font_size: f32,
 ) -> Actions {
     // A short panel keeps its rows for the pattern.
     let roomy = ui.available_height() >= 320.0;
-    let mut actions = Actions {
-        toggle_compact: song_header(ui, t, status, Some(compact), roomy),
-        ..Default::default()
-    };
+    let mut actions = song_header(ui, t, status, Some(view), roomy);
     let info = &status.info;
     let mark = &status.mark;
-    let font = FontId::monospace((font_size - 1.0).clamp(8.0, 28.0));
-    let (row_h, char_w) = ui
-        .ctx()
-        .fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, '0')));
-    let row_h = (row_h + 2.0).round();
-    let columns = shown_columns(compact, info.volume_column);
     let palette = Palette::new(t);
 
     let strip_h = 30.0;
@@ -294,10 +380,42 @@ pub fn pattern(
         .to_string()
         .len()
         .max(2);
+    let measure = |font: &FontId| {
+        ui.ctx()
+            .fonts_mut(|f| (f.row_height(font), f.glyph_width(font, '0')))
+    };
+    let size = (font_size - 1.0).clamp(8.0, 28.0);
+    let chosen = shown_columns(view.compact, info.volume_column);
+    let squeezed = if view.fit && info.channels > 0 {
+        let (_, normal_w) = measure(&FontId::monospace(size));
+        squeeze(chosen, info.channels, digits, grid.width() / normal_w, size)
+    } else {
+        Squeezed {
+            columns: chosen,
+            font_size: size,
+            pad: 2.0,
+            ticks: false,
+        }
+    };
+    let font = FontId::monospace(squeezed.font_size);
+    let (row_h, char_w) = measure(&font);
+    let row_h = (row_h + 2.0).round();
+    let columns = &squeezed.columns;
     let gutter = (digits as f32 + 2.0) * char_w;
-    let col_w = (columns.len() as f32 + 2.0) * char_w;
+    let inset = squeezed.pad * 0.5 * char_w;
+    let mut col_w = (columns.len() as f32 + squeezed.pad) * char_w;
+    let mut content_w = gutter + info.channels as f32 * col_w;
+    // Ticks share the room evenly; so does text that measured a hair too wide.
+    if view.fit && (squeezed.ticks || content_w > grid.width()) {
+        let share = (grid.width() - gutter) / info.channels.max(1) as f32;
+        col_w = share.max(1.0);
+        content_w = if share >= 1.0 {
+            grid.width()
+        } else {
+            gutter + info.channels as f32 * col_w
+        };
+    }
     let header_h = row_h + 7.0;
-    let content_w = gutter + info.channels as f32 * col_w;
 
     let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(grid).id_salt("module-grid"));
     grid_ui.set_clip_rect(grid.intersect(ui.clip_rect()));
@@ -354,9 +472,26 @@ pub fn pattern(
                     };
                     let x = rect.left() + gutter + channel as f32 * col_w;
                     let muted = status.muted.get(channel).copied().unwrap_or(false);
-                    let origin = pos2(x + char_w, y + 1.0);
+                    let origin = pos2(x + inset, y + 1.0);
                     let fade = if muted { fade * 0.35 } else { fade };
-                    if cell.is_empty() {
+                    if squeezed.ticks {
+                        if cell.is_empty() {
+                            continue;
+                        }
+                        let gap = if col_w >= 4.0 { 1.0 } else { 0.0 };
+                        let tick = Rect::from_min_max(
+                            pos2(x + gap, y + 1.0),
+                            pos2(x + col_w - gap, y + row_h - 1.0),
+                        );
+                        let color = if cell.part(0) != Part::Note {
+                            palette.empty
+                        } else if playing {
+                            t.selection_text
+                        } else {
+                            palette.note
+                        };
+                        cells.rect_filled(tick, 1.0, color.gamma_multiply(fade));
+                    } else if cell.is_empty() {
                         let dots: String = columns
                             .iter()
                             .map(|&i| cell.text.get(i).copied().unwrap_or(b' ') as char)
@@ -371,7 +506,7 @@ pub fn pattern(
                     } else {
                         let current = playing.then_some(t.selection_text);
                         paint_cell(
-                            &cells, origin, char_w, &font, cell, &columns, &palette, fade, current,
+                            &cells, origin, char_w, &font, cell, columns, &palette, fade, current,
                         );
                     }
                 }
@@ -400,11 +535,19 @@ pub fn pattern(
                 head.bottom() - 0.5,
                 Stroke::new(1.0, t.separator),
             );
+            let widest = info.channels.to_string().len() as f32 * char_w + 3.0;
+            let numbered = [1, 2, 4, 8, 16]
+                .into_iter()
+                .find(|&every| widest <= every as f32 * col_w)
+                .unwrap_or(32);
             for channel in first_channel..last_channel {
                 let x = rect.left() + gutter + channel as f32 * col_w;
                 let column = Rect::from_min_size(pos2(x, rect.top()), vec2(col_w, header_h));
                 let muted = status.muted.get(channel).copied().unwrap_or(false);
-                cells.vline(x, rect.y_range(), Stroke::new(1.0, t.separator));
+                // Hair-thin channels get a line every fourth one.
+                if col_w >= 6.0 || channel % 4 == 0 {
+                    cells.vline(x, rect.y_range(), Stroke::new(1.0, t.separator));
+                }
                 let mut label = t.text_dim;
                 if status.can_mute {
                     let hit = column.intersect(cells_clip);
@@ -425,25 +568,29 @@ pub fn pattern(
                         }
                     }
                 }
-                let name = if muted {
-                    format!("{} off", channel + 1)
-                } else {
-                    (channel + 1).to_string()
-                };
-                cells.text(
-                    pos2(x + char_w, rect.top() + 1.0),
-                    Align2::LEFT_TOP,
-                    name,
-                    font.clone(),
-                    if muted {
-                        label.gamma_multiply(0.6)
-                    } else {
-                        label
-                    },
-                );
+                let number = (channel + 1).to_string();
+                let wide = |text: &str| text.len() as f32 * char_w + 2.0 <= col_w;
+                let off = format!("{number} off");
+                let name = if muted && wide(&off) { off } else { number };
+                // Channels narrower than their number: only every few are numbered.
+                if channel % numbered == 0 {
+                    let room = ((col_w - name.len() as f32 * char_w) / 2.0).max(1.0);
+                    cells.text(
+                        pos2(x + inset.min(room), rect.top() + 1.0),
+                        Align2::LEFT_TOP,
+                        name,
+                        font.clone(),
+                        if muted {
+                            label.gamma_multiply(0.6)
+                        } else {
+                            label
+                        },
+                    );
+                }
+                let edge = inset.min(col_w * 0.2);
                 let meter = Rect::from_min_size(
-                    pos2(x + char_w, head.bottom() - 6.0),
-                    vec2(col_w - 2.0 * char_w, 3.0),
+                    pos2(x + edge, head.bottom() - 6.0),
+                    vec2((col_w - 2.0 * edge).max(1.0), 3.0),
                 );
                 cells.rect_filled(meter, 1.5, t.separator);
                 let level = status.mark.levels.get(channel).copied().unwrap_or(0) as f32 / 255.0;
@@ -564,7 +711,7 @@ fn sounding(status: &TrackerStatus) -> Vec<usize> {
 /// The song message and the sample or instrument names, with a dot beside those sounding.
 pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: f32) -> Actions {
     let roomy = ui.available_height() >= 320.0;
-    song_header(ui, t, status, None, roomy);
+    let _ = song_header(ui, t, status, None, roomy);
     let info = &status.info;
     let (_, names) = info.voices();
     let playing = sounding(status);
@@ -681,6 +828,28 @@ mod tests {
     }
 
     #[test]
+    fn fitting_drops_detail_before_it_shrinks_the_text() {
+        let full: Vec<usize> = (0..CELL_CHARS).collect();
+        let fit = |channels, room| squeeze(full.clone(), channels, 2, room, 12.0);
+        // 4 + 4 * 15 characters: everything fits
+        assert_eq!(fit(4, 64.0).columns.len(), CELL_CHARS);
+        // then note and instrument, then the note alone, then the note with less spacing
+        assert_eq!((fit(4, 63.0).columns.len(), fit(4, 63.0).pad), (6, 2.0));
+        assert_eq!((fit(4, 35.0).columns.len(), fit(4, 35.0).pad), (3, 2.0));
+        assert_eq!((fit(4, 23.0).columns.len(), fit(4, 23.0).pad), (3, 1.0));
+        assert_eq!(fit(4, 23.0).font_size, 12.0);
+        // 16 channels need 68 characters for their notes: smaller text in half points
+        let small = fit(16, 51.0);
+        assert_eq!((small.font_size, small.ticks), (9.0, false));
+        // too small to read: ticks
+        let ticks = fit(64, 51.0);
+        assert_eq!((ticks.font_size, ticks.ticks), (SMALLEST_FONT, true));
+        // a compact choice never grows back to the full columns
+        let compact = squeeze((0..6).collect(), 4, 2, 500.0, 12.0);
+        assert_eq!(compact.columns.len(), 6);
+    }
+
+    #[test]
     fn rows_continue_into_neighbouring_patterns() {
         if !tracker::available() {
             return;
@@ -743,7 +912,13 @@ mod tests {
         stream.read(&mut pcm);
         let status = status(&stream, tracker::BYTES_PER_SECOND / 2);
         let theme = Theme::cockpit_dark();
-        for (width, compact) in [(260.0, false), (900.0, false), (420.0, true)] {
+        for (width, compact, fit) in [
+            (260.0, false, false),
+            (900.0, false, false),
+            (420.0, true, false),
+            (420.0, true, true),
+            (60.0, false, true),
+        ] {
             let ctx = egui::Context::default();
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 500.0))),
@@ -752,7 +927,7 @@ mod tests {
             let mut output = ctx.run_ui(input, |ui| {
                 let half = ui.available_height() / 2.0;
                 ui.allocate_ui(vec2(ui.available_width(), half), |ui| {
-                    pattern(ui, &theme, &status, compact, 13.0);
+                    pattern(ui, &theme, &status, View { compact, fit }, 13.0);
                 });
                 samples(ui, &theme, &status, 13.0);
             });

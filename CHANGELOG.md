@@ -18,7 +18,8 @@ First public version (0.1.0), not yet tagged.
   playback via libmpv with waveform and spectrogram views.
 - Tracker modules (MOD, XM, S3M, IT and related formats) play through libopenmpt with a
   scrolling pattern view, per-channel level meters and mute, a clickable order list, and
-  sample and instrument names.
+  sample and instrument names. The pattern is compact by default (notes and instruments),
+  and a Fit switch squeezes all channels into the Inspector.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.

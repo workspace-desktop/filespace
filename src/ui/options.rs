@@ -504,6 +504,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Fit all tracker channels",
+            "Squeeze every channel of a tracker pattern into the Inspector instead of scrolling sideways. Detail is dropped as the room runs out: first effects and volume, then instruments, then the text shrinks, and very wide songs show their notes as ticks.",
+            Kind::Bool(
+                |c| c.inspector_module_fit,
+                |c, v| c.inspector_module_fit = v,
+            ),
+        ),
+        s(
+            Layout,
             "Keep playing when switching files",
             "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
             Kind::Bool(

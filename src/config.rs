@@ -89,6 +89,8 @@ pub struct Config {
     pub inspector_module_view: crate::ui::audio_visual::ModuleView,
     /// Show only notes and instruments in the pattern view.
     pub inspector_module_compact: bool,
+    /// Squeeze all channels of a pattern into the panel instead of scrolling sideways.
+    pub inspector_module_fit: bool,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
     pub rounded_corners: bool,
@@ -162,7 +164,8 @@ impl Default for Config {
             inspector_keep_playing: false,
             inspector_audio_view: Default::default(),
             inspector_module_view: Default::default(),
-            inspector_module_compact: false,
+            inspector_module_compact: true,
+            inspector_module_fit: false,
             density: 1,
             rounded_corners: true,
             animations: true,

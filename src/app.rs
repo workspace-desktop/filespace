@@ -851,6 +851,10 @@ impl CockpitApp {
                 self.cfg.inspector_module_compact = !self.cfg.inspector_module_compact;
                 self.cfg_dirty = true;
             }
+            ToggleModuleFit => {
+                self.cfg.inspector_module_fit = !self.cfg.inspector_module_fit;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorKeepPlaying => {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;

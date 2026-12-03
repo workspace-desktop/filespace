@@ -246,9 +246,11 @@ restarts, but playback always starts paused in a new session.
 Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
 runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows
 exactly the row you hear, through tempo changes and pattern jumps. The **Pattern** tab
-shows note, instrument, volume and effect for every channel; the volume column is hidden
-for songs that never use it, and **Compact** keeps only notes and instruments so that more
-channels fit. Row, order, pattern and instrument numbers are decimal, as in OpenMPT.
+shows note and instrument for every channel; switch **Compact** off to add the volume and
+effect columns (the volume column stays hidden for songs that never use it). **Fit**
+squeezes every channel into the panel instead of scrolling sideways: it drops the
+instruments, then shrinks the text, and songs with very many channels show their notes as
+ticks. Row, order, pattern and instrument numbers are decimal, as in OpenMPT.
 Waveform and Spectrogram remain available as tabs. Modules are recognized by their file
 header, so `go.mod` opens as text and a camcorder `.mod` stays a video. Files up to 64 MiB
 are loaded; without libopenmpt, mpv plays the formats its FFmpeg build supports and the

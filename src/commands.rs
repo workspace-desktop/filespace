@@ -88,6 +88,7 @@ commands! {
     ModuleViewSamples => ("View", "Module: Samples and instruments", "List a tracker module's sample or instrument names and its message", []),
     ModuleViewAudio => ("View", "Module: Audio visualization", "Show the waveform or spectrogram of a tracker module", []),
     ToggleModuleCompact => ("View", "Module: Compact pattern columns", "Show only notes and instruments, to fit more channels", []),
+    ToggleModuleFit => ("View", "Module: Fit all channels", "Squeeze every channel of a tracker pattern into the Inspector, dropping detail when they do not fit", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),
