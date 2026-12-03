@@ -145,6 +145,23 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
     ))
 }
 
+fn check_execute_access(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the empty C string and open descriptor are valid.
+    if unsafe {
+        libc::faccessat(
+            file.as_raw_fd(),
+            c"".as_ptr(),
+            libc::X_OK,
+            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+        )
+    } < 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Keep a private, read-only snapshot under its real filename. AppImage runtimes
 /// reopen the path of /proc/self/exe to mount the embedded filesystem.
 fn appimage_snapshot(
@@ -158,15 +175,30 @@ fn appimage_snapshot(
     if FileStamp::of(&before) != expected {
         return Err(changed.into());
     }
-    let dir = tempfile::Builder::new()
-        .prefix("cockpit-appimage-")
-        .permissions(std::fs::Permissions::from_mode(0o700))
-        .tempdir()
+    let name = path.file_name().ok_or("missing AppImage name")?;
+    let staging = |parent: PathBuf| -> std::io::Result<_> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("cockpit-appimage-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?;
+        let image = dir.path().join(name);
+        let copy = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&image)?;
+        check_execute_access(&copy)?;
+        Ok((dir, image, copy))
+    };
+    // Some desktops mount their temporary directory noexec.
+    let (dir, image, mut copy) = staging(std::env::temp_dir())
+        .or_else(|error| {
+            let cache = dirs::cache_dir().ok_or(error)?;
+            std::fs::create_dir_all(&cache)?;
+            staging(cache)
+        })
         .map_err(|e| e.to_string())?;
-    let image = dir
-        .path()
-        .join(path.file_name().ok_or("missing AppImage name")?);
-    let mut copy = std::fs::File::create_new(&image).map_err(|e| e.to_string())?;
     // FICLONE copies the file atomically on filesystems supporting reflinks.
     // SAFETY: both descriptors remain open throughout the ioctl.
     if unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } < 0 {
@@ -182,17 +214,18 @@ fn appimage_snapshot(
     Ok((dir, image))
 }
 
-/// Enable execution on the confirmed file and launch its isolated snapshot.
+/// Run on a worker: copying may take time, and the AppImage runtime needs the
+/// snapshot path until it exits.
 pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
-    use std::os::fd::AsRawFd;
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     let source = open_regular_file(&path).map_err(|e| e.to_string())?;
-    let (dir, image) = appimage_snapshot(&source, &path, expected)?;
+    let (_snapshot_dir, image) = appimage_snapshot(&source, &path, expected)?;
     let m = source.metadata().map_err(|e| e.to_string())?;
     if FileStamp::of(&m) != expected {
         return Err("the file changed after you confirmed, so it was not run".into());
     }
     let mode = m.permissions().mode();
+    // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
     let new = (mode & !0o6000) | (mode & 0o444) >> 2;
     if new & 0o111 == 0 {
         return Err("the file is not readable".into());
@@ -202,24 +235,21 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // A snapshot on another mount must still honor execute access (including
     // noexec) on the original. Check the descriptor so a rename cannot redirect it.
-    // SAFETY: the empty C string and open source descriptor are valid.
-    if unsafe {
-        libc::faccessat(
-            source.as_raw_fd(),
-            c"".as_ptr(),
-            libc::X_OK,
-            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
+    check_execute_access(&source).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(image);
     cmd.arg0(&path);
     if let Some(parent) = path.parent() {
         cmd.current_dir(parent);
     }
-    spawn_command_keeping(cmd, Some(dir)).map_err(|e| format!("{}: {e}", path.display()))
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    child.wait().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Run AppImages directly; open other files with the default application. Never waits for the child.
@@ -384,27 +414,18 @@ pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String>
     spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
 }
 
-fn spawn_command(cmd: Command) -> Result<(), String> {
-    spawn_command_keeping(cmd, None)
-}
-
-fn spawn_command_keeping(
-    mut cmd: Command,
-    snapshot: Option<tempfile::TempDir>,
-) -> Result<(), String> {
+fn spawn_command(mut cmd: Command) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    std::thread::Builder::new()
+    let _ = std::thread::Builder::new()
         .name("reaper".into())
         .stack_size(64 * 1024)
         .spawn(move || {
             let _ = child.wait();
-            drop(snapshot);
-        })
-        .map_err(|e| e.to_string())?;
+        });
     Ok(())
 }
 
