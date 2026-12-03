@@ -25,6 +25,8 @@ const MAX_THUMB_FILE: u64 = 16 * 1024 * 1024;
 const MAX_OUTPUT_FILE: u64 = 64 * 1024 * 1024;
 /// Largest side accepted when decoding a thumbnailer's output.
 const MAX_OUTPUT_SIDE: u32 = 8192;
+/// Cover tags are untrusted even while they are being demuxed by external helpers.
+const COVER_ADDRESS_SPACE: u64 = 512 << 20;
 const APP_NAME: &str = "cockpit";
 
 // ---------------------------------------------------------------------------------------------
@@ -524,7 +526,10 @@ impl ThumbCache {
         let generate = |t: &Thumbnailer| {
             let out = temp_name(&self.scratch, "png");
             let remaining = THUMBNAILER_TIMEOUT.saturating_sub(started.elapsed());
-            let res = run_thumbnailer(t, path, &uri, &out, size.px(), remaining, cancel)
+            let memory_limit =
+                matches!(source, ThumbnailSource::EmbeddedCover(_)).then_some(COVER_ADDRESS_SPACE);
+            let cmd = t.command(path, &uri, &out, size.px())?;
+            let res = run_helper(cmd, &t.name, remaining, cancel, memory_limit)
                 .and_then(|()| load_output(&out, size.px()));
             let _ = std::fs::remove_file(out);
             res
@@ -532,13 +537,13 @@ impl ThumbCache {
         let res = match source {
             ThumbnailSource::EmbeddedCover(desktop) => {
                 let out = temp_name(&self.scratch, "img");
-                let res =
-                    extract_cover(path, &out, cancel).and_then(|()| load_output(&out, size.px()));
+                let res = match (extract_cover(path, &out, cancel), desktop) {
+                    (Ok(()), _) => load_output(&out, size.px()),
+                    (Err(_), Some(t)) => generate(t),
+                    (Err(error), None) => Err(error),
+                };
                 let _ = std::fs::remove_file(out);
-                match desktop {
-                    Some(t) if res.is_err() => generate(t),
-                    _ => res,
-                }
+                res
             }
             ThumbnailSource::Desktop(t) => {
                 let res = generate(t);
@@ -791,31 +796,31 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|p| exe(p))
 }
 
-/// Run a thumbnailer: no shell, stdin/stdout/stderr detached, nice 10, own process group
-/// (killed as a whole on timeout or cancellation), dies with its parent thread.
-pub fn run_thumbnailer(
-    t: &Thumbnailer,
-    input: &Path,
-    uri: &str,
-    output: &Path,
-    size: u32,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-    let argv = expand_exec(&t.exec, input, uri, output, size);
-    let prog = find_program(&argv[0].to_string_lossy())
-        .ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
-    let mut cmd = std::process::Command::new(prog);
-    cmd.arg0(&argv[0]).args(&argv[1..]);
-    run_helper(cmd, &t.name, timeout, cancel)
+impl Thumbnailer {
+    fn command(
+        &self,
+        input: &Path,
+        uri: &str,
+        output: &Path,
+        size: u32,
+    ) -> Result<std::process::Command, String> {
+        use std::os::unix::process::CommandExt;
+        let argv = expand_exec(&self.exec, input, uri, output, size);
+        let prog = find_program(&argv[0].to_string_lossy())
+            .ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
+        let mut cmd = std::process::Command::new(prog);
+        cmd.arg0(&argv[0]).args(&argv[1..]);
+        Ok(cmd)
+    }
 }
 
+/// Run the helper in its own process group and kill the group on timeout or cancellation.
 fn run_helper(
     mut cmd: std::process::Command,
     name: &str,
     timeout: Duration,
     cancel: &AtomicBool,
+    address_space: Option<u64>,
 ) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     if cancel.load(Ordering::Relaxed) {
@@ -830,7 +835,10 @@ fn run_helper(
         .process_group(0);
     // SAFETY: only async-signal-safe syscalls between fork and exec.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            if let Some(bytes) = address_space {
+                super::launch::cap_address_space(bytes)?;
+            }
             libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
             Ok(())
@@ -1074,8 +1082,6 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
 
 /// Stream-copy one attached picture without asking ffmpeg to decode its pixels.
 fn extract_cover(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
-
     let started = Instant::now();
     let extract = |stream: &str| {
         let mut cmd = std::process::Command::new("ffmpeg");
@@ -1106,16 +1112,12 @@ fn extract_cover(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<(),
             "image2pipe",
         ])
         .arg(output);
-        // Demuxing untrusted picture tags can allocate before the packet reaches our reader.
-        // SAFETY: cap_address_space uses only async-signal-safe syscalls.
-        unsafe {
-            cmd.pre_exec(|| super::launch::cap_address_space(512 << 20));
-        }
         run_helper(
             cmd,
             "ffmpeg",
             THUMBNAILER_TIMEOUT.saturating_sub(started.elapsed()),
             cancel,
+            Some(COVER_ADDRESS_SPACE),
         )
     };
     // ffmpeg normalizes ID3, FLAC and Xiph picture types to the same comment.
@@ -1559,6 +1561,39 @@ mod tests {
 
         let bare = make_track("bare.mp3", &[], &[]);
         assert!(extract(&bare).is_err());
+        // A desktop reader can supply other kinds of artwork within the same cap, but
+        // must never re-decode an embedded picture rejected by our reader's size limits.
+        let desktop = Thumbnailer {
+            name: "test desktop reader".into(),
+            exec: vec![
+                "sh".into(),
+                "-c".into(),
+                format!(
+                    "test \"$(ulimit -v)\" -le {} && cp \"$1\" \"$2\"",
+                    COVER_ADDRESS_SPACE >> 10
+                ),
+                "sh".into(),
+                dir.path().join("back.png").to_str().unwrap().into(),
+                "%o".into(),
+            ],
+            try_exec: None,
+            mime_types: Vec::new(),
+        };
+        let with_desktop = |path: &Path| {
+            cache.generate(
+                ThumbnailSource::EmbeddedCover(Some(&desktop)),
+                path,
+                "audio/test",
+                ThumbSize::Normal,
+                &AtomicBool::new(false),
+            )
+        };
+        assert_eq!(with_desktop(&bare).unwrap().dimensions(), (8, 8));
+        image::RgbImage::new(MAX_OUTPUT_SIDE + 1, 1)
+            .save(dir.path().join("oversize.png"))
+            .unwrap();
+        let oversize = make_track("oversize.mp3", &["oversize.png"], &[]);
+        assert!(with_desktop(&oversize).is_err());
         let cancel = AtomicBool::new(true);
         assert_eq!(
             extract_cover(&two, &dir.path().join("cancelled.img"), &cancel).unwrap_err(),
@@ -1657,14 +1692,12 @@ mod tests {
             ..ok.clone()
         };
         let t = Instant::now();
-        let r = run_thumbnailer(
-            &slow,
-            &src,
-            "u",
-            &d.join("o.png"),
-            128,
+        let r = run_helper(
+            slow.command(&src, "u", &d.join("o.png"), 128).unwrap(),
+            &slow.name,
             Duration::from_millis(200),
             &cancel,
+            None,
         );
         assert!(r.unwrap_err().contains("timed out"));
         assert!(t.elapsed() < Duration::from_secs(3));
