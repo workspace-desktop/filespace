@@ -3207,6 +3207,37 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_a_folder_keeps_its_children_visible_until_the_worker_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("first"), "").unwrap();
+        let ctx = egui::Context::default();
+        let mut rt = InspectorRuntime::default();
+        let key = |version| LoadKey {
+            path: dir.path().to_owned(),
+            version,
+            source: false,
+        };
+        rt.select(&ctx, key(1), false);
+        wait(rt.load.as_ref().unwrap());
+        std::fs::write(dir.path().join("second"), "").unwrap();
+        rt.select(&ctx, key(2), false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let slot = rt.load.as_ref().unwrap().slot.lock().unwrap();
+            let Some(Content::Folder { children, .. }) = slot.as_ref().map(|i| &i.content) else {
+                panic!("folder preview disappeared during refresh")
+            };
+            assert_eq!(children[0].name, "first");
+            if children.len() == 2 {
+                break;
+            }
+            drop(slot);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn model_files_preview_fall_back_and_show_source() {
         let d = std::env::temp_dir().join(format!("cockpit-insp-model-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
