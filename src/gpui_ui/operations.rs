@@ -43,7 +43,7 @@ impl Cockpit {
         let m = window.modifiers();
         self.core.external_drop(
             sources,
-            Some(dest_dir),
+            Some(dest_dir.into()),
             m.shift,
             m.alt || (m.control && m.shift),
             None,

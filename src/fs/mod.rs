@@ -1,6 +1,8 @@
 //! Filesystem layer: no egui widgets here, only services and pure functions.
 
 pub mod archive;
+pub mod arrangements;
+pub mod canvas;
 pub mod clipboard;
 pub mod dirload;
 pub mod launch;

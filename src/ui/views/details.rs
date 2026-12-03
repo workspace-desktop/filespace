@@ -177,6 +177,25 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
     for &(c, x0, x1) in &lay {
         let r = Rect::from_x_y_ranges(hdr.left() + x0..=hdr.left() + x1, hdr.y_range());
         let resp = ui.interact(r, Id::new(("details_hdr", tab.id, c as u8)), Sense::click());
+        if c == Col::Name {
+            crate::ui::menu::context(&resp, |ui| {
+                let reason = crate::fs::arrangements::unavailable(tab);
+                let r = ui.add_enabled(
+                    reason.is_none(),
+                    crate::ui::menu::Row::choice(
+                        tab.prefs.sort.key == SortKey::Manual,
+                        "Manual order",
+                    ),
+                );
+                if r.clicked() {
+                    sh.run(CommandId::SortManual);
+                    ui.close();
+                }
+                if let Some(msg) = reason {
+                    r.on_disabled_hover_text(msg);
+                }
+            });
+        }
         let sortable = c.sort().is_some();
         if resp.hovered() && sortable {
             painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), 6.0, theme.hover);
@@ -513,7 +532,21 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
             rename_housekeeping(ui, sh, tab, &items);
 
-            drop_logic(ui, sh, tab, env, clip, hovered_dir.as_deref());
+            flow_drop(
+                ui,
+                sh,
+                tab,
+                env,
+                clip,
+                hovered_dir.as_deref(),
+                Flow {
+                    first: rect_of_row(0).translate(origin.to_vec2()),
+                    stride: vec2(width, row_h),
+                    wrap: n.max(1),
+                    horizontal: false,
+                },
+                &items,
+            );
             let hit = |r: Rect| -> Vec<usize> {
                 if r.max.y < 0.0 || n_rows == 0 {
                     return Vec::new();

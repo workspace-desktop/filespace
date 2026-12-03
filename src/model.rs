@@ -164,6 +164,7 @@ pub enum SortKey {
     Activity,
     Created,
     Type,
+    Manual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -198,6 +199,8 @@ pub struct ViewPrefs {
     pub group: GroupBy,
     /// Grid icon size in points (also scales list/details row icons a bit).
     pub zoom: f32,
+    #[serde(default)]
+    pub free_placement: bool,
 }
 
 impl Default for ViewPrefs {
@@ -207,6 +210,7 @@ impl Default for ViewPrefs {
             sort: SortSpec::default(),
             group: GroupBy::None,
             zoom: 96.0,
+            free_placement: false,
         }
     }
 }

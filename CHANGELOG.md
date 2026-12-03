@@ -13,6 +13,8 @@ First public version (0.1.0), not yet tagged.
   flattened search (Expand), Recent and Starred collections, and session restore.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
+- Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
+- Free placement in Icons, with optional snapping, spatial keyboard navigation and cleanup.
 - Inspector previews for images, SVG, text, hex, folders, PDF text, archives, fonts,
   3D models (OBJ, STL, PLY, glTF/GLB, 3MF and STEP, with a 3D/contents toggle; STEP is
   meshed in a resource-limited helper process), Blender thumbnails, and audio/video

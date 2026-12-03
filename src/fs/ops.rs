@@ -201,6 +201,7 @@ pub enum OpEvent {
         touched_dirs: Vec<PathBuf>,
         /// Newly created paths (cursor/select them after a refresh).
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     },
 }
@@ -320,6 +321,7 @@ pub struct OpService {
     tx: Option<Sender<Job>>,
     events: Receiver<OpEvent>,
     next_id: JobId,
+    pending_completions: usize,
 }
 
 impl OpService {
@@ -348,6 +350,7 @@ impl OpService {
                             state,
                             touched_dirs: Vec::new(),
                             created: Vec::new(),
+                            remapped: Vec::new(),
                             undo: None,
                         });
                         crate::ui::wake::request(&ctx);
@@ -360,6 +363,7 @@ impl OpService {
             tx: Some(tx),
             events: erx,
             next_id: 1,
+            pending_completions: 0,
         }
     }
 
@@ -367,6 +371,7 @@ impl OpService {
         let title = title_for(&task, !record_undo);
         let id = self.next_id;
         self.next_id += 1;
+        self.pending_completions += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let (dtx, drx) = unbounded();
         let status = JobStatus {
@@ -517,9 +522,16 @@ impl OpService {
             .retain(|s| !(s.status.id == id && s.status.state.is_finished()));
     }
 
+    /// Folder arrangements must wait until all operation remaps have been delivered.
+    pub fn has_pending_completions(&self) -> bool {
+        self.pending_completions != 0
+    }
+
     /// Drain completion events. Called once per frame.
     pub fn poll(&mut self) -> Vec<OpEvent> {
-        self.events.try_iter().collect()
+        let events: Vec<_> = self.events.try_iter().collect();
+        self.pending_completions -= events.len();
+        events
     }
 }
 
@@ -849,6 +861,7 @@ impl<'a> Runner<'a> {
             state,
             touched_dirs: touched,
             created,
+            remapped: r.undo_moves.into_iter().chain(r.undo_renames).collect(),
             undo,
         });
         crate::ui::wake::request(ctx);
@@ -2907,6 +2920,7 @@ mod tests {
         status: JobStatus,
         touched: Vec<PathBuf>,
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     }
 
@@ -2941,6 +2955,7 @@ mod tests {
                         touched_dirs,
                         created,
                         undo,
+                        remapped,
                     } = ev;
                     if eid == id {
                         return Done {
@@ -2948,6 +2963,7 @@ mod tests {
                             status,
                             touched: touched_dirs,
                             created,
+                            remapped,
                             undo,
                         };
                     }
@@ -3210,6 +3226,13 @@ mod tests {
         assert!(!t.p("a/one.txt").exists() && !t.p("a/dir").exists());
         assert_eq!(read(&t.p("b/dir/two.txt")), "2");
         assert_eq!(d.created, vec![t.p("b/one.txt"), t.p("b/dir")]);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("b/one.txt"), t.p("a/one.txt")),
+                (t.p("b/dir"), t.p("a/dir"))
+            ]
+        );
         let undo = d.undo.expect("undo");
         assert_eq!(
             undo,
@@ -3221,6 +3244,13 @@ mod tests {
         let id = s.undo(undo);
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.state, JobState::Completed);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("a/dir"), t.p("b/dir")),
+                (t.p("a/one.txt"), t.p("b/one.txt"))
+            ]
+        );
         assert!(d.undo.is_none());
         assert_eq!(read(&t.p("a/one.txt")), "1");
         assert_eq!(read(&t.p("a/dir/two.txt")), "2");

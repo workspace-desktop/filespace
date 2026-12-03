@@ -205,7 +205,7 @@ mod tests {
     fn publish(t: &mut Tab, list: Listing, cfg: &Config, now: Instant) {
         t.new_files.replacing(&t.location, &t.listing, &list);
         t.listing = list;
-        t.visible = crate::query::compute_visible(t, cfg, &|_| None);
+        t.visible = crate::query::compute_visible(t, cfg, &|_| None, &Default::default());
         NewFiles::update(t, true, true, cfg, now);
     }
 

@@ -3,11 +3,41 @@
 use super::*;
 use crate::{config::Config, fs::dirload::DirService, workspace::BrowserColumn};
 
-pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
+pub fn prepare(
+    tab: &mut Tab,
+    cfg: &Config,
+    dirs: &DirService,
+    changed: bool,
+    arrangements: &crate::fs::arrangements::Arrangements,
+) {
     if !tab.columns_active() {
         return;
     }
     if changed || tab.column_current.is_none() {
+        if tab.prefs.sort.key == crate::model::SortKey::Manual {
+            let enabled = crate::fs::arrangements::unavailable(tab).is_none();
+            for column in &mut tab.column_ancestors {
+                let ranks = if enabled && column.entries.len() <= crate::fs::arrangements::MAX_ITEMS
+                {
+                    arrangements.ranks(&column.path)
+                } else {
+                    Default::default()
+                };
+                let rank = |e: &Entry| {
+                    e.path
+                        .file_name()
+                        .and_then(|n| ranks.get(Path::new(n)))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                };
+                Arc::make_mut(&mut column.entries).sort_by(|a, b| {
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| crate::query::natural_cmp(&a.name, &b.name))
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+            }
+        }
         tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
     }
     let next = tab
@@ -37,10 +67,13 @@ pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
     {
         let mut child = Tab::new(path.clone(), tab.prefs.clone());
         child.listing = listing.clone();
+        if tab.prefs.sort.key == crate::model::SortKey::Manual {
+            child.query.text.clone_from(&tab.query.text);
+        }
         child.query.show_files = tab.query.show_files;
         child.query.show_folders = tab.query.show_folders;
         child.query.types = tab.query.types.clone();
-        let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p));
+        let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p), arrangements);
         tab.column_preview = Some(BrowserColumn::from_tab(&child, &visible));
     }
 }

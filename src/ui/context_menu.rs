@@ -447,9 +447,17 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
                 CommandId::SortByModified,
             ),
             (SortKey::Type, "Type", CommandId::SortByType),
+            (SortKey::Manual, "Manual", CommandId::SortManual),
         ] {
             let on = p.sort.key == key;
-            let text = if on {
+            if key == SortKey::Manual
+                && let Some(reason) = crate::fs::arrangements::unavailable(tab)
+            {
+                ui.add_enabled(false, Row::choice(on, label))
+                    .on_disabled_hover_text(reason);
+                continue;
+            }
+            let text = if on && key != SortKey::Manual {
                 format!("{label}  {arrow}")
             } else {
                 label.to_string()

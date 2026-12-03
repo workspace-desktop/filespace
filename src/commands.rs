@@ -67,6 +67,13 @@ commands! {
     ZoomIn => ("View", "Zoom In", "Increase icon size", ["Ctrl+Plus", "Ctrl+Equals"]),
     ZoomOut => ("View", "Zoom Out", "Decrease icon size", ["Ctrl+Minus"]),
     ZoomReset => ("View", "Reset Zoom", "Reset icon size", ["Ctrl+0"]),
+    FreePlacement => ("View", "Free placement", "Switch between flowing and hand-placed icons", []),
+    SnapIcons => ("View", "Snap to grid", "Align hand-placed icons to free cells", []),
+    CleanIcons => ("View", "Clean up", "Snap icons to their nearest free cells", []),
+    CleanIconsByName => ("View", "Clean up by name", "Arrange icons by name in rows", []),
+    SortManual => ("View", "Manual order", "Arrange this folder by hand", []),
+    MoveEarlier => ("View", "Move item earlier", "Move the selection earlier in manual order", ["Ctrl+Shift+Up"]),
+    MoveLater => ("View", "Move item later", "Move the selection later in manual order", ["Ctrl+Shift+Down"]),
     SortByName => ("View", "Sort By Name", "Sort by name (toggle direction)", []),
     SortBySize => ("View", "Sort By Size", "Sort by size (toggle direction)", []),
     SortByModified => ("View", "Sort By Date Modified", "Sort by modification date (toggle direction)", []),
@@ -154,6 +161,16 @@ commands! {
 #[derive(Clone, Debug)]
 pub enum Action {
     Run(CommandId),
+    SetCanvas {
+        tab: TabId,
+        dir: PathBuf,
+        canvas: std::sync::Arc<crate::fs::canvas::Canvas>,
+    },
+    Reorder {
+        tab: TabId,
+        paths: Vec<PathBuf>,
+        before: Option<PathBuf>,
+    },
     /// Navigate the given tab (or the focused tab when `None`).
     Navigate {
         tab: Option<TabId>,
@@ -264,6 +281,7 @@ pub enum Action {
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
     /// `offer`: the source app's drop, held open until an operation is picked.
     AskDrop {
+        placement: Option<crate::app::DropPlacement>,
         pos: Option<egui::Pos2>,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,

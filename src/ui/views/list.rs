@@ -137,7 +137,21 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
                 rename_housekeeping(ui, sh, tab, &items);
 
-                drop_logic(ui, sh, tab, env, clip, hovered_dir.as_deref());
+                flow_drop(
+                    ui,
+                    sh,
+                    tab,
+                    env,
+                    clip,
+                    hovered_dir.as_deref(),
+                    Flow {
+                        first: rect_of(0).translate(origin.to_vec2()),
+                        stride: vec2(col_w, row_h),
+                        wrap: rows_per_col,
+                        horizontal: false,
+                    },
+                    &items,
+                );
                 let hit = |r: Rect| -> Vec<usize> {
                     if n == 0 {
                         return Vec::new();
