@@ -96,8 +96,8 @@ pub struct VisualKey {
     pub mode: AudioView,
 }
 
-/// Finished pictures kept for files the user has looked at.
-const VISITED: usize = 6;
+/// Total whole-track slots, including the current file, hover and four arrow neighbors.
+const CACHE_LIMIT: usize = 6;
 /// Neighbor pictures rendered at the same time (the current file always starts at once).
 const PREFETCH_PARALLEL: usize = 2;
 
@@ -148,9 +148,7 @@ impl Drop for Slot {
     }
 }
 
-/// Whole-track pictures for the current file, the last [`VISITED`] files that finished, and
-/// the files one arrow-key press away (rendered ahead, dropped when no longer adjacent
-/// unless they were visited).
+/// Up to [`CACHE_LIMIT`] whole-track pictures, prioritizing the current file and prefetches.
 #[derive(Default)]
 pub struct AudioCache {
     slots: Vec<Slot>,
@@ -175,6 +173,17 @@ impl AudioCache {
     /// or text selection).
     pub fn prefetch(&mut self, wanted: &[VisualKey], ctx: &egui::Context) {
         self.update(None, wanted, ctx);
+    }
+    pub fn prefetch_loading(
+        &mut self,
+        loading: Option<VisualKey>,
+        mut wanted: Vec<VisualKey>,
+        ctx: &egui::Context,
+    ) {
+        if let Some(key) = loading {
+            wanted.insert(0, key);
+        }
+        self.prefetch(&wanted, ctx);
     }
     fn update(
         &mut self,
@@ -214,20 +223,15 @@ impl AudioCache {
             }
             None => true,
         };
-        // least recently shown finished pictures go first; VISITED counts the current one
-        let limit = if current.is_some() {
-            VISITED - 1
-        } else {
-            VISITED
-        };
-        loop {
-            let kept: Vec<usize> = (0..self.slots.len())
-                .filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key))
-                .collect();
-            if kept.len() <= limit {
-                break;
-            }
-            let Some(&oldest) = kept.iter().min_by_key(|&&j| self.slots[j].used) else {
+        while self.slots.len() > CACHE_LIMIT {
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !wanted(&s.key))
+                .min_by_key(|(_, s)| s.used)
+                .map(|(i, _)| i)
+            else {
                 break;
             };
             self.slots.remove(oldest);
@@ -681,6 +685,39 @@ mod tests {
         assert_eq!(z, TimeZoom::default());
     }
     #[test]
+    fn prefetched_neighbor_survives_inspector_loading_pass() {
+        let ctx = egui::Context::default();
+        let key = |name: &str| VisualKey {
+            path: name.into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let (a, b, c) = (key("a.wav"), key("b.wav"), key("c.wav"));
+        let mut cache = AudioCache::default();
+        // A is visible; B is the next arrow-key target.
+        cache.sync(&a, std::slice::from_ref(&b), &ctx);
+        let prefetched = cache
+            .slots
+            .iter()
+            .find(|s| s.key == b)
+            .unwrap()
+            .result
+            .clone();
+        // Finish A so the normal scheduler starts B's render.
+        *cache.slots[0].result.lock().unwrap() = Some(Err("fixture".into()));
+        cache.sync(&a, std::slice::from_ref(&b), &ctx);
+        assert!(cache.slots.iter().any(|s| s.key == b && s.started));
+        // The views moved the cursor to B after drawing the Inspector. Its
+        // inspection is pending, and its freshly computed neighbors exclude B.
+        cache.prefetch_loading(Some(b.clone()), vec![a.clone(), c.clone()], &ctx);
+        cache.sync(&b, &[a, c], &ctx);
+        let selected = cache.slots.iter().find(|s| s.key == b).unwrap();
+        assert!(
+            Arc::ptr_eq(&prefetched, &selected.result),
+            "render was replaced"
+        );
+    }
+    #[test]
     fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
             || crate::fs::launch::find_in_path("ffprobe").is_none()
@@ -726,9 +763,10 @@ mod tests {
         for i in 0..10 {
             wait(&mut cache, &key(i), &[]);
         }
-        assert_eq!(cache.len(), VISITED);
+        assert_eq!(cache.len(), CACHE_LIMIT);
         // neighbors are added; unvisited ones vanish once they are no longer adjacent
         wait(&mut cache, &key(20), &[key(21), key(22)]);
+        assert_eq!(cache.len(), CACHE_LIMIT);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         wait(&mut cache, &key(30), &[]);
         assert!(
@@ -738,7 +776,7 @@ mod tests {
                 .any(|s| s.key == key(21) || s.key == key(22))
         );
         assert!(cache.slots.iter().any(|s| s.key == key(20)));
-        assert_eq!(cache.len(), VISITED);
+        assert!(cache.len() <= CACHE_LIMIT);
         // a hovered file renders while nothing is shown and is ready once it is selected
         let start = Instant::now();
         while !cache.slots.iter().any(|s| s.key == key(22) && s.done()) {
@@ -752,8 +790,7 @@ mod tests {
         cache.prefetch(&[], &ctx);
         assert!(!cache.slots.iter().any(|s| s.key == key(21)));
         assert!(cache.slots.iter().any(|s| s.key == key(22)));
-        // with no audio file shown, all six visited pictures stay
-        assert_eq!(cache.slots.iter().filter(|s| s.visited).count(), VISITED);
+        assert!(cache.slots.iter().all(|s| s.visited));
         // failed pictures are not kept once the file is left
         let missing = VisualKey {
             path: dir.join("missing.wav"),

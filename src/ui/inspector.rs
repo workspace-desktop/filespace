@@ -1086,6 +1086,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         .as_ref()
         .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     let insp: Option<&Inspection> = guard.as_ref().and_then(|g| g.as_ref());
+    let inspection_pending = insp.is_none();
     let entry: Option<Entry> = insp.and_then(|i| i.entry.clone()).or(hint);
     let is_image = is_image
         && insp
@@ -1293,7 +1294,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 mode,
             })
             .collect();
-        state.playback.audio.prefetch(&wanted, &ctx);
+        let loading = (inspection_pending
+            && is_audio_path(&path)
+            && entry.as_ref().is_some_and(|e| e.kind == EntryKind::File))
+        .then(|| crate::ui::audio_visual::VisualKey {
+            path,
+            version,
+            mode,
+        });
+        state.playback.audio.prefetch_loading(loading, wanted, &ctx);
     }
     ui.advance_cursor_after_rect(rect);
 }
