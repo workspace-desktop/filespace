@@ -193,11 +193,16 @@ impl AudioCache {
     ) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
+        let budget = CACHE_LIMIT - usize::from(current.is_some());
+        let neighbors = &neighbors[..neighbors.len().min(budget)];
         let wanted = |k: &VisualKey| current == Some(k) || neighbors.contains(k);
         // unfinished, failed or never-shown pictures that are no longer adjacent are dropped
         // (cancelled; failures are retried on the next visit)
-        self.slots
-            .retain(|s| wanted(&s.key) || (s.visited && s.ok()));
+        self.slots.retain(|s| {
+            let revisiting_failure =
+                current == Some(&s.key) && s.visited && s.used != clock - 1 && s.done() && !s.ok();
+            !revisiting_failure && (wanted(&s.key) || (s.visited && s.ok()))
+        });
         for k in current.into_iter().chain(neighbors) {
             if !self.slots.iter().any(|s| &s.key == k) {
                 let slot = Slot {
@@ -273,12 +278,13 @@ pub const DETAIL_MIN_W: usize = 256;
 pub const DETAIL_MAX_W: usize = 8192;
 
 /// Picture width for the window `start..end` seconds when `view` seconds span `px` pixels.
-pub fn detail_width(px: f32, view: f64, start: f64, end: f64) -> usize {
+pub fn detail_width(px: f32, view: f64, start: f64, end: f64, texture_limit: usize) -> usize {
     let w = (px as f64 * (end - start) / view.max(1e-9)).ceil();
     (w as usize)
         .div_ceil(64)
         .saturating_mul(64)
         .clamp(DETAIL_MIN_W, DETAIL_MAX_W)
+        .min(texture_limit)
 }
 
 /// A sharper picture of one time window, rendered when the view is zoomed in. The last
@@ -287,6 +293,8 @@ pub fn detail_width(px: f32, view: f64, start: f64, end: f64) -> usize {
 #[derive(Default)]
 pub struct DetailVisual {
     request: Option<(VisualKey, f64, f64, usize)>,
+    failed: bool,
+    retried: bool,
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>,
     shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
@@ -307,10 +315,22 @@ impl DetailVisual {
         width: usize,
         ctx: &egui::Context,
     ) {
+        let limit = ctx.input(|i| i.max_texture_side);
+        let width = width.min(limit);
+        if limit < H {
+            return;
+        }
+        let request = (key.clone(), start, end, width);
+        let same = self.request.as_ref() == Some(&request);
+        if same && (!self.failed || self.retried) {
+            return;
+        }
+        self.retried = same;
+        self.failed = false;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
-        self.request = Some((key.clone(), start, end, width));
+        self.request = Some(request);
         let (key, cancel, out, ctx) = (
             key.clone(),
             self.cancel.clone(),
@@ -352,16 +372,19 @@ impl DetailVisual {
     pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
         self.request
             .as_ref()
-            .filter(|r| &r.0 == key)
+            .filter(|r| !self.failed && &r.0 == key)
             .map(|r| (r.1, r.2, r.3))
     }
     /// The newest finished picture for `key` and its window.
     pub fn ready(&mut self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
         if let Some((k, start, end, _)) = &self.request
             && let Ok(mut r) = self.result.lock()
-            && let Some(Ok(tex)) = r.take()
+            && let Some(result) = r.take()
         {
-            self.shown = Some((k.clone(), *start, *end, tex));
+            match result {
+                Ok(tex) => self.shown = Some((k.clone(), *start, *end, tex)),
+                Err(_) => self.failed = true,
+            }
         }
         self.shown
             .as_ref()
@@ -815,6 +838,53 @@ mod tests {
         assert!(!cache.slots.iter().any(|s| s.key == missing));
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn failed_neighbor_is_retried_once_per_visit() {
+        let ctx = egui::Context::default();
+        let a = VisualKey {
+            path: "a.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let b = VisualKey {
+            path: "b.wav".into(),
+            ..a.clone()
+        };
+        let mut cache = AudioCache::default();
+        cache.sync(&a, &[], &ctx);
+        let first = cache.slots[0].result.clone();
+        *first.lock().unwrap() = Some(Err("fixture".into()));
+        cache.sync(&b, std::slice::from_ref(&a), &ctx);
+        cache.sync(&a, &[], &ctx);
+        let second = cache.slots[0].result.clone();
+        assert!(!Arc::ptr_eq(&first, &second));
+        *second.lock().unwrap() = Some(Err("fixture".into()));
+        assert!(cache.sync(&a, &[], &ctx).unwrap().is_err());
+        assert!(Arc::ptr_eq(&second, &cache.slots[0].result));
+    }
+
+    #[test]
+    fn detail_failure_allows_one_retry_for_the_same_window() {
+        let ctx = egui::Context::default();
+        let key = VisualKey {
+            path: "missing.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let width = detail_width(3000.0, 1.0, 0.0, 1.5, 4096);
+        assert_eq!(width, 4096);
+        let mut detail = DetailVisual::default();
+        detail.request(&key, 0., 1., width, &ctx);
+        for retried in [false, true] {
+            let previous = detail.result.clone();
+            *previous.lock().unwrap() = Some(Err("fixture".into()));
+            detail.ready(&key);
+            assert!(detail.requested(&key).is_none());
+            detail.request(&key, 0., 1., width, &ctx);
+            assert_eq!(Arc::ptr_eq(&previous, &detail.result), retried);
+        }
+    }
+
     #[test]
     fn long_tracks_are_not_decoded() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()

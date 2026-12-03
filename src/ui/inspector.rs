@@ -1297,7 +1297,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         let loading = (inspection_pending
             && is_audio_path(&path)
             && entry.as_ref().is_some_and(|e| e.kind == EntryKind::File))
-        .then(|| crate::ui::audio_visual::VisualKey {
+        .then_some(crate::ui::audio_visual::VisualKey {
             path,
             version,
             mode,
@@ -2191,12 +2191,14 @@ fn player_view(
                         // a sharper window at the plot's pixel width, with margin for small pans; while
                         // playing it also covers the next page, so following the playhead stays sharp
                         use crate::ui::audio_visual::detail_width;
+                        let texture_limit = ui.input(|i| i.max_texture_side);
                         let (len, px) = (e - s, plot.width() * ui.ctx().pixels_per_point());
                         let ahead = if playback.playing { len } else { 0.0 };
                         let fits = |(ds, de, w): (f64, f64, usize), until: f64| {
                             ds <= s + 1e-6
                                 && de >= until.min(dur) - 1e-6
-                                && w as f64 >= detail_width(px, len, ds, de) as f64 * 0.9
+                                && w as f64
+                                    >= detail_width(px, len, ds, de, texture_limit) as f64 * 0.9
                         };
                         let requested = playback.detail.requested(&key);
                         if !requested.is_some_and(|r| fits(r, e + ahead)) {
@@ -2214,7 +2216,7 @@ fn player_view(
                                     &key,
                                     ds,
                                     de,
-                                    detail_width(px, len, ds, de),
+                                    detail_width(px, len, ds, de, texture_limit),
                                     ui.ctx(),
                                 );
                             } else {
