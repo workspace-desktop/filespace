@@ -36,6 +36,7 @@ a release requirement.
 - **Views**: Details (sortable columns plus background-computed folder sizes), List,
   Icons with thumbnails, an inline Tree, and Finder-style Columns (Ctrl+5). Grouping by type, date, or size. Zoom. Each
   folder or folder hierarchy can remember its own view preferences.
+- **Highlight new files** briefly tints new and renamed entries in open folders with the theme accent (Options → Files).
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
