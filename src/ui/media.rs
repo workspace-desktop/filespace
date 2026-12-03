@@ -80,6 +80,15 @@ impl Player {
         }
         Self { tx, status, stop }
     }
+    #[cfg(test)]
+    pub(super) fn with_test_status(status: Status) -> Self {
+        Self {
+            tx: crossbeam_channel::unbounded().0,
+            status: Arc::new(Mutex::new(status)),
+            stop: Default::default(),
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.status
             .lock()

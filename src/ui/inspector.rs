@@ -3152,6 +3152,150 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_spinner_waits_for_a_continuous_miss_on_the_same_key() {
+        let mut picture = PictureTransition::default();
+        let mut key = VisualKey {
+            path: "one.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        assert_eq!(picture.spinner_delay(&key, 1.), Duration::from_millis(150));
+        assert!(!picture.spinner_delay(&key, 1.14).is_zero());
+        assert!(picture.spinner_delay(&key, 1.16).is_zero());
+        key.mode = AudioView::Spectrogram;
+        assert_eq!(picture.spinner_delay(&key, 2.), Duration::from_millis(150));
+    }
+
+    #[test]
+    fn audio_switch_frames_preserve_toolbar_plot_and_time_label_geometry() {
+        use crate::ui::media::{Player, Status};
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = Theme::cockpit_dark();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
+        let mut playback = Playback::default();
+        let mut cfg = crate::config::Config::default();
+        let texture = |name| {
+            ctx.load_texture(
+                name,
+                egui::ColorImage::filled([8, 2], Color32::WHITE),
+                Default::default(),
+            )
+        };
+        let first = texture("track A waveform");
+        let second = texture("track B spectrogram");
+        for width in [240., 340., 750.] {
+            let frame = |playback: &mut Playback,
+                         cfg: &crate::config::Config,
+                         assets: &mut AssetCache,
+                         duration,
+                         picture: Option<&egui::TextureHandle>,
+                         drawn: &egui::TextureHandle| {
+                playback.player = Some(Player::with_test_status(Status {
+                    loaded: duration > 0.,
+                    duration,
+                    ..Default::default()
+                }));
+                let key = VisualKey {
+                    path: "track".into(),
+                    version: 1,
+                    mode: cfg.inspector_audio_view,
+                };
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 630.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let mut sh = Shared {
+                            cfg,
+                            user: &Default::default(),
+                            theme: &theme,
+                            dirs: &dirs,
+                            clipboard: &Default::default(),
+                            templates: &[],
+                            mounts: &[],
+                            places: &[],
+                            assets,
+                            actions: &mut Vec::new(),
+                            open_popup: &mut None,
+                            focused_panel: crate::workspace::PanelId(1),
+                        };
+                        player_view(
+                            ui,
+                            playback,
+                            &mut sh,
+                            &key.path,
+                            Some(&key),
+                            picture.cloned().map(Ok),
+                        );
+                    },
+                );
+                let mut toolbar = Vec::new();
+                let mut label_y = Vec::new();
+                let mut plot = None;
+                for shape in &out.shapes {
+                    match &shape.shape {
+                        egui::Shape::Text(t) => {
+                            let text = t.galley.text();
+                            if [
+                                "None",
+                                "Waveform",
+                                "Spectrogram",
+                                ph::CROSSHAIR,
+                                ph::ARROWS_OUT_LINE_HORIZONTAL,
+                                ph::MAGNIFYING_GLASS_PLUS,
+                                ph::MAGNIFYING_GLASS_MINUS,
+                            ]
+                            .contains(&text)
+                            {
+                                toolbar.push((text.to_owned(), t.pos));
+                            } else if text.contains(':')
+                                && !text.contains(" / ")
+                                && !text.starts_with("Frequency")
+                            {
+                                label_y.push(t.pos.y);
+                            }
+                        }
+                        egui::Shape::Mesh(m) if m.texture_id == drawn.id() => {
+                            plot = Some(m.calc_bounds())
+                        }
+                        _ => {}
+                    }
+                }
+                out.textures_delta.clear();
+                assert_eq!(toolbar.len(), 7);
+                assert_eq!(label_y.len(), 2);
+                (
+                    toolbar,
+                    label_y,
+                    plot.expect("expected texture on this frame"),
+                )
+            };
+            cfg.inspector_audio_view = AudioView::Waveform;
+            let ready = frame(&mut playback, &cfg, &mut assets, 90., Some(&first), &first);
+            playback.switch_file(false);
+            cfg.inspector_audio_view = AudioView::Spectrogram;
+            let pending = frame(&mut playback, &cfg, &mut assets, 0., None, &first);
+            assert_eq!(pending, ready);
+            let cached = frame(&mut playback, &cfg, &mut assets, 0., Some(&second), &second);
+            assert_eq!(cached, ready);
+            playback.zoom.zoom(2., 0.5, 0.01);
+            let zoomed = frame(
+                &mut playback,
+                &cfg,
+                &mut assets,
+                90.,
+                Some(&second),
+                &second,
+            );
+            assert_eq!(zoomed, ready);
+            playback.switch_file(false);
+        }
+    }
+
+    #[test]
     fn precise_clock_rolls_over_minutes() {
         assert_eq!(clock(59.96, true), "1:00.0");
         assert_eq!(clock(125.34, true), "2:05.3");

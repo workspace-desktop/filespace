@@ -947,6 +947,61 @@ mod tests {
     }
 
     #[test]
+    fn plan_prioritizes_the_selected_view_and_limits_neighbors_to_that_view() {
+        for mode in [AudioView::None, AudioView::Waveform, AudioView::Spectrogram] {
+            let key = |n: &str| VisualKey {
+                path: n.into(),
+                version: 3,
+                mode,
+            };
+            let current = key("selected.flac");
+            let neighbors = [
+                key("1.flac"),
+                key("2.flac"),
+                key("3.flac"),
+                key("4.flac"),
+                key("5.flac"),
+            ];
+            let order = load_order(Some(&current), &neighbors);
+            assert_eq!(order.len(), CACHE_LIMIT);
+            assert_eq!(order[0], current);
+            for mode in [AudioView::Waveform, AudioView::Spectrogram, AudioView::None] {
+                assert!(order[..3].contains(&VisualKey {
+                    mode,
+                    ..current.clone()
+                }));
+            }
+            assert_eq!(order[3..], neighbors);
+            assert_eq!(load_order(None, &neighbors), neighbors);
+            for name in ["tracker.XM", "demo.s3m", "music.mod", "theme.IT"] {
+                let tracker = key(name);
+                assert!(load_order(None, std::slice::from_ref(&tracker)).is_empty());
+                assert_eq!(load_order(Some(&tracker), &[]), [tracker]);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_selections_cancel_cold_requests_before_starting_any_worker() {
+        let ctx = egui::Context::default();
+        let mut cache = AudioCache::default();
+        let mut previous: Option<Arc<AtomicBool>> = None;
+        for i in 0..10 {
+            let current = VisualKey {
+                path: format!("{i}.wav").into(),
+                version: 1,
+                mode: AudioView::Waveform,
+            };
+            cache.sync(&current, &[], &ctx);
+            assert!(cache.slots.iter().all(|s| !s.started));
+            if let Some(cancel) = previous.take() {
+                assert!(cancel.load(Ordering::Relaxed));
+            }
+            previous = Some(cache.slots[0].cancel.clone());
+        }
+    }
+
+    #[test]
     fn prefetched_neighbor_survives_inspector_loading_pass() {
         let ctx = egui::Context::default();
         let key = |name: &str| VisualKey {
@@ -1113,6 +1168,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[test]
+    fn embedded_cover_and_both_plots_share_their_original_uploads() {
+        use crate::fs::thumbnailer::ThumbCache;
+        use crate::ui::assets::AssetCache;
+        if crate::fs::launch::find_in_path("ffmpeg").is_none()
+            || crate::fs::launch::find_in_path("ffprobe").is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.png");
+        image::RgbaImage::from_pixel(32, 24, image::Rgba([190, 80, 40, 255]))
+            .save(&cover)
+            .unwrap();
+        let path = dir.path().join("track.flac");
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=0.25",
+                    "-i"
+                ])
+                .arg(&cover)
+                .args([
+                    "-map",
+                    "0:a",
+                    "-map",
+                    "1:v",
+                    "-c:v",
+                    "copy",
+                    "-disposition:v",
+                    "attached_pic"
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = egui::Context::default();
+        let shared = ThumbCache::new(dir.path().join("cache"), dir.path().join("scratch"));
+        let mut assets = AssetCache::with_cache(ctx.clone(), 32, Some(shared));
+        let current = VisualKey {
+            path,
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let next = VisualKey {
+            path: dir.path().join("neighbor.flac"),
+            ..current.clone()
+        };
+        std::fs::copy(&current.path, &next.path).unwrap();
+        let mut frame = |cache: &mut AudioCache, key: &VisualKey, near: &[VisualKey]| {
+            assets.poll();
+            cache.update(Some(key), near, &ctx, |k, c, start| {
+                assets.audio_cover(&k.path, None, c, start)
+            })
+        };
+        let mut cache = AudioCache::default();
+        for (key, near) in [(&current, std::slice::from_ref(&next)), (&next, &[][..])] {
+            let first_frame = frame(&mut cache, key, near);
+            if key == &next {
+                assert!(
+                    first_frame.unwrap().is_ok(),
+                    "prefetched neighbor missing on selection frame"
+                );
+                let mut delta = ctx.tex_manager().write().take_delta();
+                assert!(
+                    delta.set.is_empty(),
+                    "selection uploaded the prefetched image again"
+                );
+                delta.clear();
+            }
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !cache.slots.iter().all(Slot::done) {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(10));
+                frame(&mut cache, key, near);
+            }
+            let mut delta = ctx.tex_manager().write().take_delta();
+            for slot in &cache.slots {
+                let id = slot.result.as_ref().unwrap().as_ref().unwrap().id();
+                let new_upload =
+                    key == &current || (slot.key.path == next.path && slot.key.mode != next.mode);
+                assert_eq!(delta.set.contains_key(&id), new_upload, "{:?}", slot.key);
+            }
+            delta.clear();
+        }
+        let loaded: Vec<_> = cache
+            .slots
+            .iter()
+            .filter(|s| s.key.path == next.path)
+            .map(|s| (s.key.clone(), s.result.clone().unwrap().unwrap().id()))
+            .collect();
+        assert_eq!(loaded.len(), 3);
+        for (key, id) in loaded.iter().rev().chain(&loaded) {
+            assert_eq!(
+                cache
+                    .update(Some(key), &[], &ctx, |_, _, _| panic!(
+                        "warm cover requested again"
+                    ))
+                    .unwrap()
+                    .unwrap()
+                    .id(),
+                *id
+            );
+        }
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert!(delta.set.is_empty());
+        delta.clear();
+    }
+
+    #[test]
     fn failed_neighbor_is_retried_once_per_visit() {
         let ctx = egui::Context::default();
         let a = VisualKey {
@@ -1144,6 +1314,36 @@ mod tests {
             &second,
             &cache.slots.iter().find(|s| s.key == a).unwrap().cancel
         ));
+    }
+
+    #[test]
+    fn panning_back_reuses_the_shown_detail_and_discards_the_unused_pixels() {
+        let ctx = egui::Context::default();
+        let key = VisualKey {
+            path: "track.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let shown = ctx.load_texture(
+            "detail",
+            egui::ColorImage::filled([512, H], egui::Color32::WHITE),
+            Default::default(),
+        );
+        let id = shown.id();
+        let mut detail = DetailVisual::default();
+        detail.shown = Some((key.clone(), 0., 2., shown));
+        detail.request = Some((key.clone(), 4., 6., 512));
+        detail.pending = true;
+        *detail.result.lock().unwrap() = Some(Ok(vec![0; 512 * H * 4]));
+        let view = 0.5..1.5;
+        assert_eq!(detail.ready(&key, view.clone(), &ctx).unwrap().2.id(), id);
+        assert!(
+            detail
+                .next_window(&key, view, 10., 256., false, 4096)
+                .is_none()
+        );
+        assert_eq!(detail.request, Some((key, 0., 2., 512)));
+        assert!(detail.result.lock().unwrap().is_none());
     }
 
     #[test]
