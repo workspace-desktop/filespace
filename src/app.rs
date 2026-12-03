@@ -1489,17 +1489,9 @@ impl CockpitApp {
                 }
             }
             Action::RunAppImage(p, id) => {
-                let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    if let Err(e) = launch::run_appimage(&p, id) {
-                        let _ = tx.send((
-                            format!("Could not run {}: {e}", p.display()),
-                            true,
-                            Vec::new(),
-                        ));
-                        crate::ui::wake::request(&ctx);
-                    }
-                });
+                if let Err(e) = launch::run_appimage(&p, id) {
+                    self.toast_err(format!("Could not run {}: {e}", p.display()));
+                }
             }
             Action::AskDrop {
                 sources,
