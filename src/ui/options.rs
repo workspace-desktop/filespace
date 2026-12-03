@@ -93,6 +93,7 @@ fn s(category: Category, label: &'static str, description: &'static str, kind: K
 /// The table of every user-facing `Config` field (`schema_version` is internal; `keymap` is
 /// edited in the Key Bindings section).
 pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
+    use crate::config::LongNames;
     use Category::*;
     vec![
         // ---------------- appearance
@@ -244,6 +245,45 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Show file extensions",
             "Show extensions in file names",
             Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
+        ),
+        s(
+            Files,
+            "Shorten shared name beginnings",
+            "Make room for the distinguishing part when a group of names starts alike",
+            Kind::Bool(
+                |c| c.shorten_shared_beginnings,
+                |c, v| c.shorten_shared_beginnings = v,
+            ),
+        ),
+        s(
+            Files,
+            "Long names",
+            "Choose which part to keep when a name overflows",
+            Kind::Choice(
+                |c| c.long_names as usize,
+                |c, v| c.long_names = [LongNames::CutEnd, LongNames::CutMiddle][v],
+                &["Cut the end", "Cut the middle (keep extension)"],
+            ),
+        ),
+        s(
+            Files,
+            "Shared beginning: minimum files",
+            "Number of matching names needed to shorten their shared beginning",
+            Kind::Custom(|ui, c, _| {
+                ui.add(
+                    egui::DragValue::new(&mut c.shared_beginning_min_files).range(2..=usize::MAX),
+                );
+            }),
+        ),
+        s(
+            Files,
+            "Shared beginning: minimum length",
+            "Minimum number of shared characters before shortening",
+            Kind::Custom(|ui, c, _| {
+                ui.add(
+                    egui::DragValue::new(&mut c.shared_beginning_min_length).range(1..=usize::MAX),
+                );
+            }),
         ),
         s(
             Files,
