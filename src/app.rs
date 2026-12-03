@@ -2024,6 +2024,7 @@ impl CockpitApp {
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
         let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
+        let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
         let mut fired: Vec<CommandId> = Vec::new();
         let mut typed = String::new();
         let bindings = &self.bindings;
@@ -2048,6 +2049,10 @@ impl CockpitApp {
                                 && key_matches(&c.key, *key)
                         });
                         if let Some((_, id)) = hit
+                            && !(trim_widget_focused
+                                && !ctrl
+                                && !modifiers.alt
+                                && matches!(key, egui::Key::Enter | egui::Key::Space))
                             && (!restricted || allowed_while_typing(*id))
                         {
                             consumed = true;

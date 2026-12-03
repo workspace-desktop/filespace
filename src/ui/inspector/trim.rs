@@ -309,7 +309,7 @@ fn suffix_anchor_chars(text: &str, total_chars: usize) -> usize {
 /// Map a media time (in seconds) to an x coordinate inside `inner_left..inner_left+inner_width`.
 /// Does not clamp to the visible window so off-screen handles/cuts compute accurately.
 fn time_to_x(time: f64, duration: f64, zoom: TimeZoom, inner_left: f32, inner_width: f32) -> f32 {
-    if duration <= 0.0 || zoom.len() <= 0.0 || inner_width <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 || zoom.len() <= 0.0 || inner_width <= 0.0 {
         return inner_left;
     }
     let frac = (time / duration).clamp(0.0, 1.0);
@@ -319,42 +319,11 @@ fn time_to_x(time: f64, duration: f64, zoom: TimeZoom, inner_left: f32, inner_wi
 
 /// Map an x coordinate inside the track back to a clamped media time in `0..=duration`.
 fn x_to_time(x: f32, duration: f64, zoom: TimeZoom, inner_left: f32, inner_width: f32) -> f64 {
-    if duration <= 0.0 || inner_width <= 0.0 {
+    if !duration.is_finite() || duration <= 0.0 || inner_width <= 0.0 {
         return 0.0;
     }
     let norm = f64::from((x - inner_left) / inner_width);
     (zoom.at(norm) * duration).clamp(0.0, duration)
-}
-
-/// Hit-test the 20 pt target of each 14 pt outside-sitting trim handle.
-fn hit_test_handle(
-    pointer_x: f32,
-    start_x: f32,
-    end_x: f32,
-    track_left: f32,
-    track_right: f32,
-) -> Option<Handle> {
-    let pad = (HANDLE_HIT_WIDTH - HANDLE_WIDTH) * 0.5; // 3 pt on each side of the 14 pt handle
-    let start_visible = start_x >= track_left && start_x <= track_right + HANDLE_WIDTH;
-    let end_visible = end_x >= track_left - HANDLE_WIDTH && end_x <= track_right;
-
-    let hit_start =
-        start_visible && pointer_x >= start_x - HANDLE_WIDTH - pad && pointer_x <= start_x + pad;
-    let hit_end =
-        end_visible && pointer_x >= end_x - pad && pointer_x <= end_x + HANDLE_WIDTH + pad;
-
-    match (hit_start, hit_end) {
-        (true, false) => Some(Handle::Start),
-        (false, true) => Some(Handle::End),
-        (true, true) => {
-            if pointer_x <= (start_x + end_x) * 0.5 {
-                Some(Handle::Start)
-            } else {
-                Some(Handle::End)
-            }
-        }
-        (false, false) => None,
-    }
 }
 
 type XSpan = (f32, f32);
@@ -469,6 +438,11 @@ fn ruler_ticks(view_start: f64, view_end: f64, inner_width: f32) -> RulerLayout 
         .iter()
         .find(|&&(step, _)| (step / span) as f32 * width >= min_major_px)
         .unwrap_or(&STEPS[STEPS.len() - 1]);
+    let major_step = if major_step == 1800. {
+        major_step.max(span / f64::from((width / min_major_px).max(1.)))
+    } else {
+        major_step
+    };
     let minor_step = major_step / f64::from(subdivs);
     let show_tenths = major_step < 2.0;
 
@@ -603,6 +577,8 @@ struct Edit {
     replace: bool,
     settings: convert::Settings,
     drag: Option<Handle>,
+    grab_offset: f32,
+    pending_seek: Option<(f64, f64)>,
     last_seek: f64,
     zoom: TimeZoom,
     zoom_changed: f64,
@@ -633,6 +609,8 @@ impl Edit {
             replace: false,
             settings: Default::default(),
             drag: None,
+            grab_offset: 0.,
+            pending_seek: None,
             last_seek: f64::NEG_INFINITY,
             zoom: TimeZoom::default(),
             zoom_changed: 0.0,
@@ -1083,7 +1061,7 @@ impl Trim {
         draw_timeline_section(
             &mut body_ui,
             theme,
-            sh,
+            sh.cfg.inspector_follow_playhead,
             edit,
             player,
             status,
@@ -1294,7 +1272,13 @@ fn draw_audio_header(
             .max_rect(zoom_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
     );
-    draw_zoom_cluster(&mut zoom_ui, theme, edit, status, sh);
+    draw_zoom_cluster(
+        &mut zoom_ui,
+        theme,
+        edit,
+        status,
+        sh.cfg.inspector_follow_playhead,
+    );
 
     // Title & metadata in the middle
     let meta_left = cover_rect.right() + 12.0;
@@ -1338,7 +1322,13 @@ fn zoom_cluster_width(zoomed: bool) -> f32 {
     }
 }
 
-fn draw_zoom_cluster(ui: &mut Ui, theme: &Theme, edit: &mut Edit, status: &Status, sh: &Shared) {
+fn draw_zoom_cluster(
+    ui: &mut Ui,
+    theme: &Theme,
+    edit: &mut Edit,
+    status: &Status,
+    follow_enabled: bool,
+) {
     ui.spacing_mut().item_spacing.x = 2.0;
     let now = ui.input(|i| i.time);
     let dur = edit.range.duration;
@@ -1346,8 +1336,7 @@ fn draw_zoom_cluster(ui: &mut Ui, theme: &Theme, edit: &mut Edit, status: &Statu
     let zoomed = edit.zoom.zoomed();
     let playing = status.loaded && !status.paused && !status.eof;
     let pf = f64::from(fraction(status.position, dur));
-    let anchor =
-        (playing && sh.cfg.inspector_follow_playhead && !edit.follow_suspended).then_some(pf);
+    let anchor = (playing && follow_enabled && !edit.follow_suspended).then_some(pf);
 
     let btn_size = vec2(24.0, TL_HEAD_HEIGHT);
     let fit = ui
@@ -1415,7 +1404,7 @@ fn draw_zoom_cluster(ui: &mut Ui, theme: &Theme, edit: &mut Edit, status: &Statu
 fn draw_timeline_section(
     ui: &mut Ui,
     theme: &Theme,
-    sh: &Shared,
+    follow_enabled: bool,
     edit: &mut Edit,
     player: &Player,
     status: &Status,
@@ -1429,7 +1418,6 @@ fn draw_timeline_section(
     let duration = edit.range.duration;
     let now = ui.input(|i| i.time);
     let playing = status.loaded && !status.paused && !status.eof;
-    let follow_enabled = sh.cfg.inspector_follow_playhead;
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = TL_GAP;
@@ -1454,7 +1442,7 @@ fn draw_timeline_section(
                     .max_rect(zoom_rect)
                     .layout(egui::Layout::right_to_left(egui::Align::Center)),
             );
-            draw_zoom_cluster(&mut zoom_ui, theme, edit, status, sh);
+            draw_zoom_cluster(&mut zoom_ui, theme, edit, status, follow_enabled);
 
             let meta_rect = Rect::from_min_max(
                 head_rect.min,
@@ -1515,8 +1503,8 @@ fn draw_timeline_section(
             let zoom_scroll = if shift && scroll.x == 0.0 { 0.0 } else { scroll.y };
             let factor = f64::from(pinch) * (f64::from(zoom_scroll) * 0.004).exp();
             if (factor - 1.0).abs() > 1e-6 {
-                let anchor = (playing && follow_enabled && !edit.follow_suspended).then_some(pf);
-                edit.zoom.zoom_at(factor, norm_x, min_len, anchor);
+                edit.zoom.zoom(factor, norm_x, min_len);
+                if playing { edit.follow_suspended = follow_enabled; }
             }
             if pan_px != 0.0 && edit.zoom.zoomed() {
                 edit.follow_suspended = follow_enabled;
@@ -1532,7 +1520,7 @@ fn draw_timeline_section(
         let track_resp = ui
             .interact(tl_rect, ui.id().with("trim-timeline"), Sense::click_and_drag())
             .on_hover_text(
-                "Click to seek · Drag handles to trim · Scroll to zoom · Shift+scroll to pan · Double-click to fit",
+                "Click to seek · Drag handles to trim · Scroll to zoom · Middle-drag or Shift+scroll to pan · Double-click to fit",
             );
         track_resp.widget_info(|| {
             WidgetInfo::slider(true, status.position, "Timeline")
@@ -1587,6 +1575,9 @@ fn draw_timeline_section(
             resp.on_hover_text(format!("End: {}", format_time(edit.range.end)))
         });
 
+        for resp in [Some(&track_resp), start_resp.as_ref(), end_resp.as_ref()].into_iter().flatten() {
+            lock_horizontal_keys(ui, resp);
+        }
         // Keyboard nudging on focused handles and timeline
         for (resp_opt, handle) in [(&start_resp, Handle::Start), (&end_resp, Handle::End)] {
             if let Some(resp) = resp_opt
@@ -1630,113 +1621,82 @@ fn draw_timeline_section(
             }
         }
 
-        // Pointer drag for start/end handles (with edge auto-pan when zoomed)
-        let mut handle_active = false;
+        // A gesture belongs to the widget under the original press. Keep the offset from
+        // the cut line so grabbing the outside of its handle never jumps the boundary.
+        let primary = egui::PointerButton::Primary;
         let dt = ui.input(|i| i.stable_dt);
-        for (resp_opt, handle) in [(&start_resp, Handle::Start), (&end_resp, Handle::End)] {
-            let Some(resp) = resp_opt else { continue };
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-            }
-            let active = resp.is_pointer_button_down_on() || resp.dragged();
-            if active || resp.drag_stopped() {
-                handle_active = true;
-                edit.drag = Some(handle);
-                if let Some(p) = resp.interact_pointer_pos() {
-                    if edit.zoom.zoomed() {
-                        let pan = edge_pan_delta(
-                            p.x,
-                            track_inner.left(),
-                            track_inner.right(),
-                            edit.zoom.len(),
-                            dt,
-                        );
-                        if pan != 0.0 {
-                            let prev = edit.zoom.start;
-                            edit.zoom.pan(pan);
-                            if (edit.zoom.start - prev).abs() > 1e-9 {
-                                edit.follow_suspended = follow_enabled;
-                                ui.ctx().request_repaint();
-                            }
-                        }
-                    }
-                    let pos = x_to_time(
-                        p.x,
-                        duration,
-                        edit.zoom,
-                        track_inner.left(),
-                        track_inner.width(),
-                    );
-                    let target = edit.set(handle, pos);
-                    if now - edit.last_seek >= 0.075 || resp.drag_stopped() {
-                        pause(player);
-                        player.seek(target);
-                        edit.last_seek = now;
-                    }
+        let mut seek = None;
+        let mut handle_active = false;
+        for (resp, handle, cut_x) in [(&start_resp, Handle::Start, start_x), (&end_resp, Handle::End, end_x)] {
+            let Some(resp) = resp else {continue};
+            if resp.hovered() || resp.dragged() { ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal); }
+            handle_active |= resp.is_pointer_button_down_on();
+            let stopped = resp.drag_stopped_by(primary);
+            if !(resp.dragged_by(primary) || stopped) { continue; }
+            handle_active = true;
+            edit.pending_seek = None;
+            if let Some(p) = resp.interact_pointer_pos() {
+                if edit.drag != Some(handle) {
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+                    edit.grab_offset = cut_x - origin.x;
+                    edit.drag = Some(handle);
                 }
-                if resp.drag_stopped() {
-                    if resp.contains_pointer() {
-                        resp.surrender_focus();
-                    }
-                    edit.drag = None;
+                let x = p.x + edit.grab_offset;
+                let seconds_at = |zoom| x_to_time(x, duration, zoom, track_inner.left(), track_inner.width());
+                let (min, max) = match handle {
+                    Handle::Start => (0., edit.range.end - MIN_KEEP),
+                    Handle::End => (edit.range.start + MIN_KEEP, duration),
+                };
+                if !stopped {
+                    let pos = seconds_at(edit.zoom);
+                    let pan = edge_pan_delta(p.x, track_inner.left(), track_inner.right(), edit.zoom.len(), dt)
+                        .clamp(((min - pos) / duration).min(0.), ((max - pos) / duration).max(0.));
+                    let prev = edit.zoom;
+                    edit.zoom.pan(pan);
+                    if edit.zoom != prev { ui.ctx().request_repaint(); }
                 }
+                let target = edit.set(handle, seconds_at(edit.zoom));
+                if stopped || now - edit.last_seek >= 0.075 { seek = Some(target); }
             }
         }
+        if !ui.input(|i| i.pointer.primary_down()) { edit.drag = None; }
 
-        // Pointer click / scrub / double-click on the timeline body
-        let mut scrubbing = false;
-        if !handle_active {
-            if track_resp.double_clicked() {
-                edit.zoom = TimeZoom::default();
-                edit.follow_suspended = false;
-                if track_resp.contains_pointer() {
-                    track_resp.surrender_focus();
-                }
-            } else if track_resp.is_pointer_button_down_on()
-                || track_resp.clicked()
-                || track_resp.drag_stopped()
-            {
-                scrubbing = true;
-                if let Some(p) = track_resp.interact_pointer_pos() {
-                    // Fallback hit test if pointer started very close to a handle
-                    if edit.drag.is_none()
-                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
-                        && track_rect.y_range().contains(origin.y)
-                        && let Some(h) = hit_test_handle(
-                            origin.x,
-                            start_x,
-                            end_x,
-                            track_rect.left(),
-                            track_rect.right(),
-                        )
-                    {
-                        edit.drag = Some(h);
-                    }
-                    let pos = x_to_time(
-                        p.x,
-                        duration,
-                        edit.zoom,
-                        track_inner.left(),
-                        track_inner.width(),
-                    );
-                    let target = edit.drag.map_or(pos, |h| edit.set(h, pos));
-                    edit.follow_suspended = false;
-                    if now - edit.last_seek >= 0.075
-                        || track_resp.drag_stopped()
-                        || track_resp.clicked()
-                    {
-                        pause(player);
-                        player.seek(target);
-                        edit.last_seek = now;
-                    }
-                }
-                if track_resp.drag_stopped() || track_resp.clicked() {
-                    if track_resp.contains_pointer() {
-                        track_resp.surrender_focus();
-                    }
-                    edit.drag = None;
-                }
+        let scrubbing = track_resp.dragged_by(primary) || track_resp.drag_stopped_by(primary);
+        let panning = track_resp.dragged_by(egui::PointerButton::Middle);
+        if panning {
+            edit.follow_suspended = follow_enabled;
+            edit.zoom.pan(-f64::from(track_resp.drag_delta().x / track_inner.width().max(1.)) * edit.zoom.len());
+        } else if track_resp.double_clicked() {
+            edit.pending_seek = None;
+            edit.zoom = TimeZoom::default();
+            edit.follow_suspended = false;
+        } else if (scrubbing || track_resp.clicked_by(primary))
+            && let Some(p) = track_resp.interact_pointer_pos()
+        {
+            let target = x_to_time(p.x, duration, edit.zoom, track_inner.left(), track_inner.width());
+            if scrubbing {
+                edit.pending_seek = None;
+                if track_resp.drag_stopped() || now - edit.last_seek >= 0.075 { seek = Some(target); }
+            } else {
+                // Both releases of a double click are reported as clicks. Defer the first
+                // seek until egui can distinguish it from a fit gesture.
+                let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+                edit.pending_seek = Some((now + delay, target));
             }
+        }
+        if let Some((deadline, target)) = edit.pending_seek {
+            if now >= deadline {
+                edit.pending_seek = None;
+                seek = Some(target);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
+            }
+        }
+        if let Some(target) = seek {
+            pause(player);
+            player.seek(target);
+            edit.last_seek = now;
+            if !handle_active { edit.follow_suspended = false; }
         }
 
         if edit.zoom != before_zoom {
@@ -2057,6 +2017,20 @@ fn draw_timeline_section(
     });
 }
 
+fn lock_horizontal_keys(ui: &Ui, response: &egui::Response) {
+    if response.has_focus() {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+    }
+}
+
 fn draw_overview_strip(
     ui: &mut Ui,
     theme: &Theme,
@@ -2079,6 +2053,7 @@ fn draw_overview_strip(
     let span = (1.0 - z.len()).max(1e-9);
     let thumb = Rect::from_x_y_ranges(thumb_x..=thumb_x + thumb_w, strip.y_range());
 
+    lock_horizontal_keys(ui, &bar);
     if bar.has_focus() {
         let step = 0.1 * z.len();
         if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
@@ -2094,7 +2069,9 @@ fn draw_overview_strip(
 
     if bar.is_pointer_button_down_on() || bar.dragged() {
         if let Some(p) = bar.interact_pointer_pos() {
-            if bar.drag_started() && !thumb.expand2(vec2(0.0, 4.0)).contains(p) {
+            if bar.drag_started()
+                && !thumb.contains(ui.input(|i| i.pointer.press_origin()).unwrap_or(p))
+            {
                 let start = f64::from((p.x - strip.left() - thumb_w * 0.5) / free) * span;
                 edit.zoom.pan(start.clamp(0.0, span) - edit.zoom.start);
             } else if bar.dragged() {
@@ -2979,6 +2956,94 @@ mod tests {
     }
 
     #[test]
+    fn timeline_pointer_gestures_use_the_egui_hit_targets() {
+        let ctx = egui::Context::default();
+        let theme = Theme::cockpit_dark();
+        let status = Status {
+            loaded: true,
+            paused: true,
+            ..Default::default()
+        };
+        let player = Player::with_test_status(status.clone());
+        let mut detail = DetailVisual::default();
+        let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
+        let mut frame = |edit: &mut Edit, time, events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500., 200.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    draw_timeline_section(
+                        ui,
+                        &theme,
+                        true,
+                        edit,
+                        &player,
+                        &status,
+                        false,
+                        false,
+                        74.,
+                        None,
+                        None,
+                        &mut detail,
+                    )
+                },
+            );
+        };
+        let button = |x, pressed| egui::Event::PointerButton {
+            pos: pos2(x, 50.),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let moved = |x| egui::Event::PointerMoved(pos2(x, 50.));
+        frame(&mut edit, 0., vec![]);
+        frame(&mut edit, 0.1, vec![moved(8.), button(8., true)]);
+        frame(&mut edit, 0.12, vec![moved(58.)]);
+        let first = edit.range.start;
+        assert!(first > 3. && first < 4., "drag from handle margin: {first}");
+        let sought = edit.last_seek;
+        frame(&mut edit, 0.13, vec![moved(62.)]);
+        assert!(edit.range.start > first);
+        assert_eq!(edit.last_seek, sought);
+        frame(&mut edit, 0.14, vec![button(62., false)]);
+        assert!(edit.drag.is_none());
+        assert_eq!(edit.last_seek, 0.14);
+        edit.zoom.zoom(2., 0.5, 0.01);
+        frame(&mut edit, 1., vec![moved(180.), button(180., true)]);
+        frame(&mut edit, 1.02, vec![button(180., false)]);
+        let (_, target) = edit.pending_seek.unwrap();
+        assert!(
+            (target
+                - x_to_time(
+                    180.,
+                    edit.range.duration,
+                    edit.zoom,
+                    TRACK_INSET,
+                    500. - 2. * TRACK_INSET
+                ))
+            .abs()
+                < 0.01
+        );
+        frame(&mut edit, 1.1, vec![button(180., true)]);
+        frame(&mut edit, 1.12, vec![button(180., false)]);
+        frame(&mut edit, 1.6, vec![]);
+        assert!(!edit.zoom.zoomed());
+        assert!(edit.pending_seek.is_none());
+        assert_eq!(
+            edit.last_seek, 0.14,
+            "fit must not send either click to the player"
+        );
+        frame(&mut edit, 2., vec![moved(300.), button(300., true)]);
+        frame(&mut edit, 2.02, vec![button(300., false)]);
+        frame(&mut edit, 2.5, vec![]);
+        assert_eq!(edit.last_seek, 2.5);
+    }
+
+    #[test]
     fn editable_clocks() {
         for (text, seconds) in [
             ("8", 8.),
@@ -3130,39 +3195,34 @@ mod tests {
         let (tl, tr) = (0.0, 500.0);
         let (sx, ex) = (100.0, 400.0);
 
+        let hits = |x, start, end| {
+            let (left, right) = handle_hit_ranges(start, end, tl, tr);
+            [(left, Handle::Start), (right, Handle::End)]
+                .into_iter()
+                .find(|(span, _)| span.is_some_and(|(lo, hi)| (lo..=hi).contains(&x)))
+                .map(|(_, handle)| handle)
+        };
         // Left handle sits at [86..100], 20 pt hit target is [83..103]
-        assert_eq!(hit_test_handle(82.0, sx, ex, tl, tr), None);
-        assert_eq!(hit_test_handle(83.5, sx, ex, tl, tr), Some(Handle::Start));
-        assert_eq!(hit_test_handle(93.0, sx, ex, tl, tr), Some(Handle::Start));
-        assert_eq!(hit_test_handle(102.5, sx, ex, tl, tr), Some(Handle::Start));
-        assert_eq!(hit_test_handle(104.0, sx, ex, tl, tr), None);
+        assert_eq!(hits(82.0, sx, ex), None);
+        assert_eq!(hits(83.5, sx, ex), Some(Handle::Start));
+        assert_eq!(hits(93.0, sx, ex), Some(Handle::Start));
+        assert_eq!(hits(102.5, sx, ex), Some(Handle::Start));
+        assert_eq!(hits(104.0, sx, ex), None);
 
         // Right handle sits at [400..414], 20 pt hit target is [397..417]
-        assert_eq!(hit_test_handle(396.0, sx, ex, tl, tr), None);
-        assert_eq!(hit_test_handle(397.5, sx, ex, tl, tr), Some(Handle::End));
-        assert_eq!(hit_test_handle(407.0, sx, ex, tl, tr), Some(Handle::End));
-        assert_eq!(hit_test_handle(416.5, sx, ex, tl, tr), Some(Handle::End));
-        assert_eq!(hit_test_handle(418.0, sx, ex, tl, tr), None);
+        assert_eq!(hits(396.0, sx, ex), None);
+        assert_eq!(hits(397.5, sx, ex), Some(Handle::End));
+        assert_eq!(hits(407.0, sx, ex), Some(Handle::End));
+        assert_eq!(hits(416.5, sx, ex), Some(Handle::End));
+        assert_eq!(hits(418.0, sx, ex), None);
 
         // Handles at extremes stay inside track inset
-        assert_eq!(
-            hit_test_handle(7.0, 14.0, 486.0, tl, tr),
-            Some(Handle::Start)
-        );
-        assert_eq!(
-            hit_test_handle(493.0, 14.0, 486.0, tl, tr),
-            Some(Handle::End)
-        );
+        assert_eq!(hits(7.0, 14.0, 486.0), Some(Handle::Start));
+        assert_eq!(hits(493.0, 14.0, 486.0), Some(Handle::End));
 
         // Very close handles tie-break cleanly at midpoint
-        assert_eq!(
-            hit_test_handle(199.5, 200.0, 202.0, tl, tr),
-            Some(Handle::Start)
-        );
-        assert_eq!(
-            hit_test_handle(201.5, 200.0, 202.0, tl, tr),
-            Some(Handle::End)
-        );
+        assert_eq!(hits(199.5, 200.0, 202.0), Some(Handle::Start));
+        assert_eq!(hits(201.5, 200.0, 202.0), Some(Handle::End));
     }
 
     #[test]
