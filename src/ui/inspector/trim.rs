@@ -96,6 +96,11 @@ fn format_time(seconds: f64) -> String {
     format!("{}.{}", timestamp((tenths / 10) as f64), tenths % 10)
 }
 
+fn total_time(seconds: f64) -> String {
+    let time = format_time(seconds);
+    time.strip_suffix(".0").unwrap_or(&time).to_owned()
+}
+
 struct Edit {
     info: MediaInfo,
     range: Range,
@@ -465,7 +470,7 @@ fn bounds_controls(ui: &mut Ui, edit: &mut Edit, player: &Player, status: &Statu
         RichText::new(format!(
             "Keeps {} of {}",
             format_time(r.end - r.start),
-            timestamp(r.duration)
+            total_time(r.duration)
         ))
         .small(),
     );
@@ -610,7 +615,7 @@ fn preview(
         ui.monospace(format!(
             "{} / {}",
             format_time(status.position),
-            timestamp(duration)
+            total_time(duration)
         ));
     });
 }
@@ -631,6 +636,8 @@ mod tests {
             assert_eq!(parse_time(&format_time(seconds)), Some(seconds));
         }
         assert_eq!(format_time(59.96), "1:00.0");
+        assert_eq!(total_time(0.4), "0:00.4");
+        assert_eq!(total_time(252.), "4:12");
         for bad in [
             "", "-2", "NaN", "inf", "1e3", "1:60", "1:60:00", "1::02", "1.2:03", "1:2:3:4", "1.2.3",
         ] {

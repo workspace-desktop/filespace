@@ -1656,11 +1656,29 @@ fn toolbar(
         }
         separator(ui, t);
     }
-    if !collection
-        && !state.trimming()
-        && tool_button(ui, t, ph::INFO, state.show_properties, "Properties").clicked()
-    {
-        state.show_properties = !state.show_properties;
+    if !collection {
+        // Keep Edit and Open in the same positions while the editor occupies the properties pane.
+        let enabled = !state.trimming();
+        let size = vec2(chrome::BUTTON, chrome::BUTTON);
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let info = chrome::header_button(
+            ui,
+            rect,
+            ui.id().with("Properties"),
+            ph::INFO,
+            enabled,
+            enabled && state.show_properties,
+            t,
+        )
+        .on_hover_text(if enabled {
+            "Properties"
+        } else {
+            "Close the trim editor to show properties"
+        });
+        if info.clicked() {
+            info.surrender_focus();
+            state.show_properties = !state.show_properties;
+        }
     }
     if editable {
         let missing = crate::fs::media_edit::tools_missing();
