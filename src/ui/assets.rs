@@ -602,12 +602,13 @@ impl AssetCache {
         self.folders.remove(path);
     }
 
-    pub fn clear(&mut self) {
-        self.slots.clear();
-        self.dims.clear();
-        self.folders.clear();
+    /// F5 retries failed and pending previews. Ready entries already include their mtime.
+    pub fn retry_unfinished(&mut self) {
+        self.slots
+            .retain(|_, slot| matches!(slot, Slot::Ready { .. }));
+        self.folders
+            .retain(|_, slot| matches!(slot, FolderSlot::Listed { .. }));
         self.ext_support.clear();
-        self.used = 0;
         self.failed = 0;
         self.epoch += 1;
         self.queue.jobs.lock().clear();

@@ -258,7 +258,7 @@ impl CockpitApp {
                 .map(|t| t.id)
                 .collect();
             for id in ids {
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
         }
         for _ in 0..8 {
@@ -311,15 +311,25 @@ impl CockpitApp {
         self.ws.find_tab_mut(id)
     }
 
-    /// (Re)load a tab's location. Keeps the old listing visible until results arrive.
     fn load_tab(&mut self, id: TabId) {
+        self.request_listing(id, false);
+    }
+
+    fn refresh_tab(&mut self, id: TabId) {
+        self.request_listing(id, true);
+    }
+
+    fn request_listing(&mut self, id: TabId, refresh: bool) {
         let show_hidden = self.cfg.show_hidden;
         let ignore = self.cfg.search_ignore.clone();
         let Some(tab) = self.ws.find_tab_mut(id) else {
             return;
         };
         tab.generation += 1;
-        tab.listing.state = ScanState::Loading;
+        // A ready directory remains usable while its replacement is being enumerated.
+        if !(refresh && tab.listing.state == ScanState::Done && !tab.query.flatten) {
+            tab.listing.state = ScanState::Loading;
+        }
         // keep old tree children visible until the fresh replies replace them
         let generation = tab.generation;
         let req = LoadRequest {
@@ -709,10 +719,10 @@ impl CockpitApp {
                 let t = self.ws.tab();
                 let id = t.id;
                 let loc = t.location.clone();
-                self.assets.clear();
+                self.assets.retry_unfinished();
                 self.dirs.invalidate_stats(&loc);
                 self.templates_scanned = None;
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
             NewTab => {
                 let loc = self.current_dir();
@@ -1697,7 +1707,7 @@ impl CockpitApp {
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
-                        self.load_tab(id);
+                        self.refresh_tab(id);
                     }
                 }
                 DirEvent::Stats { dir, stats } => {
@@ -1767,7 +1777,7 @@ impl CockpitApp {
                 .map(|t| t.id)
                 .collect();
             for tid in ids {
-                self.load_tab(tid);
+                self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
             match state {
@@ -2531,7 +2541,7 @@ impl eframe::App for CockpitApp {
                 .map(|t| t.id)
                 .collect();
             for id in ids {
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
         }
         self.handle_keys(&ctx);
