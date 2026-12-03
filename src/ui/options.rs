@@ -6,6 +6,7 @@ use crate::commands::{Chord, CommandId};
 use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{GroupBy, SortKey};
+use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, Ui, vec2};
@@ -616,14 +617,17 @@ pub fn scheme_names() -> Vec<String> {
 }
 
 fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(value.as_str())
-        .width(200.0)
-        .show_ui(ui, |ui| {
+    menu::combo(
+        ui,
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(value.as_str())
+            .width(200.0),
+        |ui| {
             for n in scheme_names() {
-                ui.selectable_value(value, n.clone(), n);
+                menu::select_value(ui, value, n.clone(), n);
             }
-        });
+        },
+    );
 }
 
 /// Render `fmt` with chrono without panicking on invalid specifiers.
@@ -1146,14 +1150,17 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                     Kind::Choice(get, set, options) => {
                         let cur = get(cfg).min(options.len() - 1);
                         let mut v = cur;
-                        egui::ComboBox::from_id_salt("choice")
-                            .selected_text(options[cur])
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
+                        menu::combo(
+                            ui,
+                            egui::ComboBox::from_id_salt("choice")
+                                .selected_text(options[cur])
+                                .width(200.0),
+                            |ui| {
                                 for (i, o) in options.iter().enumerate() {
-                                    ui.selectable_value(&mut v, i, *o);
+                                    menu::select_value(ui, &mut v, i, *o);
                                 }
-                            });
+                            },
+                        );
                         if v != cur {
                             set(cfg, v);
                         }

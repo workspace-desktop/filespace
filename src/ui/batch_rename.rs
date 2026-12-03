@@ -13,6 +13,7 @@
 //! extension), `{id}` (8 hex chars derived from the original path; stable).
 
 use crate::commands::Action;
+use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, vec2};
@@ -559,17 +560,20 @@ fn at_combo(
         InsertAt::Position(_) => "at position",
     };
     let mut v = *at;
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(label(at))
-        .width(96.0)
-        .show_ui(ui, |ui| {
+    menu::combo(
+        ui,
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(label(at))
+            .width(96.0),
+        |ui| {
             for o in [InsertAt::Start, InsertAt::End, InsertAt::Position(0)] {
                 let sel = std::mem::discriminant(&v) == std::mem::discriminant(&o);
-                if ui.selectable_label(sel, label(&o)).clicked() && !sel {
+                if ui.add(menu::Row::choice(sel, label(&o))).clicked() && !sel {
                     v = o;
                 }
             }
-        });
+        },
+    );
     if let InsertAt::Position(p) = &mut v
         && ui.add(egui::DragValue::new(p).range(0..=255)).changed()
     {
@@ -695,18 +699,21 @@ fn step_ui(ui: &mut egui::Ui, i: usize, step: &mut Step, theme: &Theme, edit: &m
         } => {
             text_field(ui, template, 80.0, "{date}", edit, k("tpl"));
             let mut v = *source;
-            egui::ComboBox::from_id_salt(k("src"))
-                .selected_text(match v {
-                    DateSource::Modified => "modified",
-                    DateSource::Created => "created",
-                    DateSource::Today => "today",
-                })
-                .width(84.0)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut v, DateSource::Modified, "modified");
-                    ui.selectable_value(&mut v, DateSource::Created, "created");
-                    ui.selectable_value(&mut v, DateSource::Today, "today");
-                });
+            menu::combo(
+                ui,
+                egui::ComboBox::from_id_salt(k("src"))
+                    .selected_text(match v {
+                        DateSource::Modified => "modified",
+                        DateSource::Created => "created",
+                        DateSource::Today => "today",
+                    })
+                    .width(84.0),
+                |ui| {
+                    menu::select_value(ui, &mut v, DateSource::Modified, "modified");
+                    menu::select_value(ui, &mut v, DateSource::Created, "created");
+                    menu::select_value(ui, &mut v, DateSource::Today, "today");
+                },
+            );
             if v != *source {
                 *source = v;
                 *edit = Some(k("src.combo"));

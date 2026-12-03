@@ -54,6 +54,12 @@ fn contents<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     })
 }
 
+pub fn combo(ui: &mut Ui, combo: egui::ComboBox, add: impl FnOnce(&mut Ui)) {
+    combo
+        .popup_style(style.into())
+        .show_ui(ui, |ui| measure_width(ui, add));
+}
+
 pub fn popup(popup: Popup<'_>, add: impl FnOnce(&mut Ui)) {
     popup.style(style).show(|ui| contents(ui, add));
 }
@@ -203,6 +209,17 @@ pub fn command(ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str,
     if ui.add(row.trailing(sh.shortcut(cmd))).clicked() {
         sh.run(cmd);
         ui.close();
+    }
+}
+
+pub fn select_value<T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    option: T,
+    label: impl Into<WidgetText>,
+) {
+    if ui.add(Row::choice(*current == option, label)).clicked() {
+        *current = option;
     }
 }
 
