@@ -98,6 +98,7 @@ pub struct Config {
     pub midi_soundfont: String,
     #[serde(default)]
     pub media_convert: crate::ui::convert::Settings,
+    pub inspector_follow_playhead: bool,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
     /// View for tracker modules (MOD, XM, S3M, IT, …).
     pub inspector_module_view: crate::ui::audio_visual::ModuleView,
@@ -182,6 +183,7 @@ impl Default for Config {
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
             midi_soundfont: String::new(),
+            inspector_follow_playhead: true,
             inspector_audio_view: Default::default(),
             inspector_module_view: Default::default(),
             inspector_module_compact: true,
@@ -440,10 +442,25 @@ mod tests {
     fn partial_config_loads_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
+        assert!(c.inspector_follow_playhead);
         assert_eq!(c.drop_action, DropChoice::Ask);
         assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn disabling_follow_playhead_survives_reload() {
+        let config = Config {
+            inspector_follow_playhead: false,
+            ..Config::default()
+        };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(
+            !serde_json::from_str::<Config>(&saved)
+                .unwrap()
+                .inspector_follow_playhead
+        );
     }
 
     #[test]

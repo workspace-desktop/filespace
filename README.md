@@ -377,15 +377,17 @@ Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
 Audio inspectors in both editions offer **None**, **Waveform**, and **Spectrogram**.
 The view choice is remembered. A white playhead follows playback; click the picture
 to seek (egui also supports dragging). In egui, scroll over the picture to zoom the time
-axis around the pointer, Shift+scroll to pan, and double-click (or the reset button) to
+axis, Shift+scroll to pan, and double-click (or the reset button) to
 show the whole track; once the view settles, the visible window is re-rendered sharply
-at the picture's pixel width (while playing, the next page is rendered ahead, so following
-the playhead stays sharp). A scroll bar under the zoomed picture pans it.
-egui caches up to six whole-track pictures, including the current track, the audio file
-under the pointer and the files one arrow-key press away (up/down in Details, all four
-directions in Icons). Spare slots keep recently viewed tracks. Selecting a file with a
-cached picture displays it immediately. Tracker modules are skipped during prefetch.
-Selecting Waveform or Spectrogram for a module uses the same cache and zoom controls. The spectrogram
+at the picture's pixel width. A scroll bar under the zoomed picture pans it.
+**Follow playhead** is on by default and centers the zoomed view during playback. Panning suspends it until you click the toggle, seek, or select another file.
+The egui Inspector loads the selected view first, then prepares the track’s other views.
+**None** shows embedded cover art when available. The file under the pointer and the
+files one arrow-key press away (up/down in Details, all four directions in Icons)
+are prefetched in the selected view only. The eight picture slots include these
+neighbors and the current track. On a cache miss the previous picture stays dimmed
+until the new view is ready. Tracker and MIDI files are skipped during prefetch. Explicit tracker waveform and
+spectrogram views use libopenmpt PCM and the same cache and zoom controls. The spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.

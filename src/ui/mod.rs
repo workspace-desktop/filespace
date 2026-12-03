@@ -519,7 +519,7 @@ pub fn shortcut_text(cfg: &Config, id: CommandId) -> String {
 pub enum Popup {
     GoTo(goto::GoToState),
     Palette(palette::PaletteState),
-    Options(options::OptionsState),
+    Options(Box<options::OptionsState>),
     BatchRename(batch_rename::BatchRenameState),
     Convert(convert::Dialog),
     Dialog(dialogs::Dialog),

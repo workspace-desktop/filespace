@@ -884,6 +884,11 @@ impl CockpitApp {
                 self.cfg.inspector_module_fit = !self.cfg.inspector_module_fit;
                 self.cfg_dirty = true;
             }
+            ToggleInspectorFollowPlayhead => {
+                let resumed = self.inspector.playback.resume_follow();
+                self.cfg.inspector_follow_playhead = resumed || !self.cfg.inspector_follow_playhead;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorKeepPlaying => {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;
@@ -1249,7 +1254,7 @@ impl CockpitApp {
                         .into(),
                 }))
             }
-            Options => self.popup = Some(Popup::Options(ui::options::OptionsState::new(&self.cfg))),
+            Options => self.popup = Some(Popup::Options(Box::new(ui::options::OptionsState::new(&self.cfg)))),
             ToggleTheme => {
                 let dark = self.theme.dark;
                 self.cfg.theme = if dark { config::ThemeChoice::Light } else { config::ThemeChoice::Dark };
@@ -2299,6 +2304,9 @@ impl CockpitApp {
             }
             if let Some(c) = new_cfg {
                 let hidden_changed = c.show_hidden != self.cfg.show_hidden;
+                if c.inspector_follow_playhead != self.cfg.inspector_follow_playhead {
+                    self.inspector.playback.resume_follow();
+                }
                 self.cfg = c;
                 self.cfg_dirty = true;
                 if hidden_changed {

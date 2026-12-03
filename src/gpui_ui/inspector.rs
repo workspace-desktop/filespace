@@ -199,7 +199,7 @@ impl Preview {
         }
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
-                if matches!(data.content, Content::Media(_)) {
+                if let Content::Media(kind) = data.content {
                     self.player = Some(Player::with_decoder_threads(
                         bridge,
                         path,
@@ -207,6 +207,7 @@ impl Preview {
                         self.volume,
                         0,
                         core.cfg.midi_soundfont.as_str().into(),
+                        kind == MediaKind::Video,
                     ));
                 }
                 self.lines = Arc::new(match &data.content {

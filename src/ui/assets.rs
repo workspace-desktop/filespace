@@ -84,6 +84,7 @@ struct Key {
 enum Slot {
     Loading {
         last_req: Arc<AtomicU64>,
+        cover: Option<Arc<AtomicBool>>,
     },
     Ready {
         tex: egui::TextureHandle,
@@ -124,7 +125,7 @@ impl FolderSlot {
 }
 
 enum Task {
-    Asset(Key),
+    Asset(Key, Option<Arc<AtomicBool>>),
     Folder {
         dir: PathBuf,
         mtime: Option<SystemTime>,
@@ -277,7 +278,7 @@ pub struct AssetCache {
     /// Lower-case extension → "an external thumbnailer handles it".
     ext_support: HashMap<OsString, bool>,
     queue: Arc<Queue>,
-    rx: Receiver<Done>,
+    rx: Receiver<(Done, Option<Arc<AtomicBool>>)>,
     budget: usize,
     used: usize,
     tick: u64,
@@ -287,6 +288,7 @@ pub struct AssetCache {
 
 impl Drop for AssetCache {
     fn drop(&mut self) {
+        self.cancel_covers();
         self.queue.shutdown.store(true, Ordering::Relaxed);
         self.queue.cv.notify_all();
         self.queue.ext_cv.notify_all();
@@ -349,8 +351,15 @@ impl AssetCache {
         b
     }
 
-    fn lookup(&mut self, path: &Path, mtime: Option<SystemTime>, bucket: u32) -> Asset {
-        if !self.can_thumbnail(path) {
+    fn lookup(
+        &mut self,
+        path: &Path,
+        mtime: Option<SystemTime>,
+        bucket: u32,
+        cover: Option<&Arc<AtomicBool>>,
+        start: bool,
+    ) -> Asset {
+        if cover.is_none() && !self.can_thumbnail(path) {
             return Asset::None;
         }
         let key = Key {
@@ -360,6 +369,10 @@ impl AssetCache {
         };
         let tick = self.tick;
         let now = self.queue.now_ms();
+        if matches!(self.slots.get(&key), Some(Slot::Loading { cover: Some(c), .. }) if c.load(Ordering::Relaxed))
+        {
+            self.slots.remove(&key);
+        }
         match self.slots.get_mut(&key) {
             Some(Slot::Ready {
                 tex,
@@ -374,24 +387,30 @@ impl AssetCache {
                 };
             }
             Some(Slot::Failed(m)) => return Asset::Failed(m.clone()),
-            Some(Slot::Loading { last_req }) => {
+            Some(Slot::Loading { last_req, .. }) => {
                 last_req.store(now, Ordering::Relaxed);
             }
+            None if !start => return Asset::Loading,
             None => {
                 let last_req = Arc::new(AtomicU64::new(now));
                 self.slots.insert(
                     key.clone(),
                     Slot::Loading {
                         last_req: last_req.clone(),
+                        cover: cover.cloned(),
                     },
                 );
                 self.queue.jobs.lock().push(Job {
-                    task: Task::Asset(key.clone()),
+                    task: Task::Asset(key.clone(), cover.cloned()),
                     epoch: self.epoch,
                     last_req,
                 });
                 self.queue.cv.notify_one();
             }
+        }
+        // Audio slots retain their finished texture, so only publish the intended bucket.
+        if cover.is_some() {
+            return Asset::Loading;
         }
         // While loading, show another resolution of the same image if we have one.
         for b in THUMB_BUCKETS.iter().copied().chain([1024, 2048, 4096]) {
@@ -430,7 +449,7 @@ impl AssetCache {
         if !Self::is_image(path) {
             b = ThumbSize::for_px(b).px();
         }
-        self.lookup(path, mtime, b)
+        self.lookup(path, mtime, b, None, true)
     }
 
     #[allow(dead_code)]
@@ -442,7 +461,31 @@ impl AssetCache {
         if !Self::is_image(path) {
             b = ThumbSize::for_px(b.min(1024)).px();
         }
-        self.lookup(path, mtime, b)
+        self.lookup(path, mtime, b, None, true)
+    }
+
+    /// Share the Inspector image bucket and texture with ordinary previews. A cold
+    /// request waits for the audio scheduler's debounce; a cache hit is immediate.
+    pub fn audio_cover(
+        &mut self,
+        path: &Path,
+        mtime: Option<SystemTime>,
+        cancel: &Arc<AtomicBool>,
+        start: bool,
+    ) -> Asset {
+        self.lookup(path, mtime, 1024, Some(cancel), start)
+    }
+
+    fn cancel_covers(&self) {
+        for slot in self.slots.values() {
+            if let Slot::Loading {
+                cover: Some(cancel),
+                ..
+            } = slot
+            {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -592,6 +635,10 @@ impl AssetCache {
             match s {
                 Slot::Ready { bytes, .. } => freed += *bytes,
                 Slot::Failed(_) => failed += 1,
+                Slot::Loading {
+                    cover: Some(cancel),
+                    ..
+                } => cancel.store(true, Ordering::Relaxed),
                 Slot::Loading { .. } => {}
             }
             false
@@ -603,6 +650,7 @@ impl AssetCache {
     }
 
     pub fn clear(&mut self) {
+        self.cancel_covers();
         self.slots.clear();
         self.dims.clear();
         self.folders.clear();
@@ -622,7 +670,22 @@ impl AssetCache {
     pub fn poll(&mut self) {
         self.icons.poll();
         self.tick += 1;
-        while let Ok(done) = self.rx.try_recv() {
+        while let Ok((done, cover)) = self.rx.try_recv() {
+            if let Some(cancel) = cover
+                && cancel.load(Ordering::Relaxed)
+            {
+                let key = match &done {
+                    Done::Decoded { key, .. }
+                    | Done::Failed { key, .. }
+                    | Done::Dropped { key, .. } => key,
+                    Done::Listed { .. } => unreachable!(),
+                };
+                if matches!(self.slots.get(key), Some(Slot::Loading {cover: Some(active), ..}) if Arc::ptr_eq(active, &cancel))
+                {
+                    self.slots.remove(key);
+                }
+                continue;
+            }
             match done {
                 Done::Decoded {
                     key,
@@ -750,14 +813,19 @@ impl AssetCache {
 
 /// In-process worker: cache lookups, image decodes, folder listings. Jobs that need an
 /// external thumbnailer are handed to the external queue.
-fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
+fn worker(q: Arc<Queue>, tx: Sender<(Done, Option<Arc<AtomicBool>>)>, ctx: egui::Context) {
     while let Some(Job {
         task,
         epoch,
         last_req,
     }) = q.pop(&q.jobs, &q.cv)
     {
-        let stale = q.is_stale(&last_req);
+        let cover = match &task {
+            Task::Asset(_, cover) => cover.clone(),
+            Task::Folder { .. } => None,
+        };
+        let stale =
+            q.is_stale(&last_req) || cover.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
         let msg = match task {
             Task::Folder { dir, mtime } => {
                 let listing = (!stale).then(|| list_folder(&dir));
@@ -768,8 +836,8 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                     listing,
                 }
             }
-            Task::Asset(key) if stale => Done::Dropped { key, epoch },
-            Task::Asset(key) => match load(&q, &key) {
+            Task::Asset(key, _) if stale => Done::Dropped { key, epoch },
+            Task::Asset(key, _) => match load(&q, &key, cover.as_deref()) {
                 Loaded::Image(image, dims) => Done::Decoded {
                     key,
                     epoch,
@@ -779,7 +847,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 Loaded::Failed(msg) => Done::Failed { key, epoch, msg },
                 Loaded::NeedsExternal => {
                     q.external.lock().push(Job {
-                        task: Task::Asset(key),
+                        task: Task::Asset(key, cover),
                         epoch,
                         last_req,
                     });
@@ -788,7 +856,7 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 }
             },
         };
-        if tx.send(msg).is_err() {
+        if tx.send((msg, cover)).is_err() {
             return;
         }
         crate::ui::wake::request(&ctx);
@@ -796,28 +864,31 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
 }
 
 /// Runs external thumbnailers, one process per worker ([`EXTERNAL_WORKERS`] in total).
-fn external_worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
+fn external_worker(q: Arc<Queue>, tx: Sender<(Done, Option<Arc<AtomicBool>>)>, ctx: egui::Context) {
     while let Some(Job {
         task,
         epoch,
         last_req,
     }) = q.pop(&q.external, &q.ext_cv)
     {
-        let Task::Asset(key) = task else { continue };
-        let msg = if q.is_stale(&last_req) {
-            Done::Dropped { key, epoch }
-        } else {
-            match load_external(&q, &key) {
-                Ok((image, dims)) => Done::Decoded {
-                    key,
-                    epoch,
-                    image,
-                    dims,
-                },
-                Err(msg) => Done::Failed { key, epoch, msg },
-            }
+        let Task::Asset(key, cover) = task else {
+            continue;
         };
-        if tx.send(msg).is_err() {
+        let msg =
+            if q.is_stale(&last_req) || cover.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                Done::Dropped { key, epoch }
+            } else {
+                match load_external(&q, &key, cover.as_deref()) {
+                    Ok((image, dims)) => Done::Decoded {
+                        key,
+                        epoch,
+                        image,
+                        dims,
+                    },
+                    Err(msg) => Done::Failed { key, epoch, msg },
+                }
+            };
+        if tx.send((msg, cover)).is_err() {
             return;
         }
         crate::ui::wake::request(&ctx);
@@ -833,14 +904,21 @@ enum Loaded {
 /// Everything short of running an external program: a valid shared-cache thumbnail, else an
 /// in-process image decode (stored back into the shared cache), else `NeedsExternal` when a
 /// thumbnailer handles the type and no failure is recorded for this file version.
-fn load(q: &Queue, key: &Key) -> Loaded {
+fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
     let path = &key.path;
+    let cancel = cover.unwrap_or(&q.shutdown);
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) => return Loaded::Failed(e.to_string()),
     };
     if !meta.is_file() {
         return Loaded::Failed("Not a regular file".into());
+    }
+    if cover.is_some()
+        && crate::fs::launch::open_regular_file(path)
+            .is_ok_and(|f| crate::fs::midi::has_header(&f) || crate::fs::tracker::has_header(&f))
+    {
+        return Loaded::Failed("No cover art".into());
     }
     let image = AssetCache::is_image(path);
     // Inspector-sized previews of images: direct decode, the cache stops at 1024 px.
@@ -849,7 +927,7 @@ fn load(q: &Queue, key: &Key) -> Loaded {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
     if vector || (key.bucket > ThumbSize::XLarge.px() && image) {
-        return match decode_file(path, key.bucket, &q.mem, &q.shutdown) {
+        return match decode_file(path, key.bucket, &q.mem, cancel) {
             Ok((rgba, dims)) => Loaded::Image(to_color_image(&rgba), Some(dims)),
             Err(e) => Loaded::Failed(e),
         };
@@ -861,7 +939,7 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     let uri = thumbnailer::file_uri(path);
     if let Some(c) = cache
         && let Some((bytes, _)) = c.lookup(&uri, stamp, size)
-        && let Ok((rgba, _)) = decode_png_bytes(&bytes, key.bucket, &q.mem, &q.shutdown)
+        && let Ok((rgba, _)) = decode_png_bytes(&bytes, key.bucket, &q.mem, cancel)
     {
         let dims = if image {
             thumbnailer::thumb_image_dims(&bytes)
@@ -872,7 +950,7 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     }
     let external = thumbnailer::registry().for_path(path).is_some();
     if image {
-        match decode_file(path, size.px(), &q.mem, &q.shutdown) {
+        match decode_file(path, size.px(), &q.mem, cancel) {
             Ok((rgba, dims)) => {
                 if let Some(c) = cache
                     && dims[0].max(dims[1]) > size.px()
@@ -890,7 +968,7 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     let Some(c) = cache else {
         return Loaded::Failed("No thumbnail".into());
     };
-    if !external {
+    if !external && cover.is_none() {
         return Loaded::Failed("No thumbnailer for this type".into());
     }
     if c.has_failed(&uri, stamp) {
@@ -899,25 +977,35 @@ fn load(q: &Queue, key: &Key) -> Loaded {
     Loaded::NeedsExternal
 }
 
-fn load_external(q: &Queue, key: &Key) -> Result<(egui::ColorImage, Option<[u32; 2]>), String> {
+fn load_external(
+    q: &Queue,
+    key: &Key,
+    cover: Option<&AtomicBool>,
+) -> Result<(egui::ColorImage, Option<[u32; 2]>), String> {
     let path = &key.path;
+    let cancel = cover.unwrap_or(&q.shutdown);
     let cache = q.cache.as_ref().ok_or("No thumbnail cache")?;
     let size = ThumbSize::for_px(key.bucket.min(ThumbSize::XXLarge.px()));
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     let uri = thumbnailer::file_uri(path);
     // another request (other bucket, other app) may have produced it meanwhile
     if let Some((bytes, _)) = cache.lookup(&uri, FileStamp::of(&meta), size)
-        && let Ok((rgba, _)) = decode_png_bytes(&bytes, key.bucket, &q.mem, &q.shutdown)
+        && let Ok((rgba, _)) = decode_png_bytes(&bytes, key.bucket, &q.mem, cancel)
     {
         return Ok((to_color_image(&rgba), None));
     }
-    let (t, mime) = thumbnailer::registry()
-        .for_path(path)
-        .ok_or("No thumbnailer for this type")?;
-    let Some(_reserved) = q.mem.acquire(EXTERNAL_DECODE_RESERVE, &q.shutdown) else {
+    let Some(_reserved) = q.mem.acquire(EXTERNAL_DECODE_RESERVE, cancel) else {
         return Err("Cancelled".into());
     };
-    let rgba = cache.generate(t, path, &mime, size, &q.shutdown)?;
+    let registry = thumbnailer::registry();
+    let (t, mime) = registry
+        .for_path(path)
+        .or_else(|| {
+            cover?;
+            Some((thumbnailer::cover_thumbnailer()?, registry.mime_for(path)?))
+        })
+        .ok_or("No thumbnailer for this type")?;
+    let rgba = cache.generate(t, path, &mime, size, cancel)?;
     Ok((to_color_image(&fit(rgba, key.bucket)), None))
 }
 
@@ -1333,7 +1421,7 @@ mod tests {
             mtime: None,
             bucket: 128,
         };
-        assert!(matches!(load(&q, &key), Loaded::Failed(_)));
+        assert!(matches!(load(&q, &key, None), Loaded::Failed(_)));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1351,7 +1439,7 @@ mod tests {
             mtime: None,
             bucket: 64,
         };
-        let Loaded::Image(img, dims) = load(&q, &key) else {
+        let Loaded::Image(img, dims) = load(&q, &key, None) else {
             panic!("not decoded")
         };
         assert_eq!((img.size, dims), ([64, 32], Some([800, 400])));
@@ -1380,6 +1468,7 @@ mod tests {
                 bucket: 128,
                 ..key.clone()
             },
+            None,
         ) else {
             panic!()
         };
@@ -1397,7 +1486,8 @@ mod tests {
                     path: small.clone(),
                     mtime: None,
                     bucket: 128
-                }
+                },
+                None,
             ),
             Loaded::Image(..)
         ));
@@ -1415,7 +1505,8 @@ mod tests {
                     path: inside.clone(),
                     mtime: None,
                     bucket: 64
-                }
+                },
+                None,
             ),
             Loaded::Image(..)
         ));
@@ -1434,7 +1525,8 @@ mod tests {
                     path: txt,
                     mtime: None,
                     bucket: 128
-                }
+                },
+                None,
             ),
             Loaded::Failed(_)
         ));

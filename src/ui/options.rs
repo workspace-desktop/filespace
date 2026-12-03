@@ -545,6 +545,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Follow playhead",
+            "Center the zoomed waveform or spectrogram during playback. Pan to suspend following until the next seek or file selection.",
+            Kind::Bool(
+                |c| c.inspector_follow_playhead,
+                |c, v| c.inspector_follow_playhead = v,
+            ),
+        ),
+        s(
+            Layout,
             "Keep playing when switching files",
             "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
             Kind::Bool(

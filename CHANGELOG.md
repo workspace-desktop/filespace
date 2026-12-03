@@ -29,6 +29,10 @@ First public version (0.1.0), not yet tagged.
   cancellation, and trash-backed replacement with Undo.
 - Trim ordinary audio and video in the egui Inspector. Drag the handles or enter
   times, preview the kept range, and save a fast stream copy or an exact re-encode.
+- The egui audio Inspector keeps zoom controls in place when switching files, holds the
+  previous picture while loading, and preloads cover art, waveform and spectrogram for
+  the selected track. Neighboring tracks preload only the selected view.
+- Follow playhead in the egui Inspector keeps zoomed waveforms and spectrograms centered during playback.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.
