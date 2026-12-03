@@ -219,7 +219,8 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             let r1 = (((vp.max.y - PAD) / tile_h).ceil().max(0.0) as usize).min(n_rows);
             let painter = ui.painter().clone();
             let mut hovered_dir: Option<PathBuf> = None;
-            let external = free && ui.input(|i| !i.raw.hovered_files.is_empty());
+            let external =
+                free && env.drag.is_none() && ui.input(|i| !i.raw.hovered_files.is_empty());
             let mut geometry = Geometry {
                 columns: ((avail_w - 2. * PAD) / tile_w).floor().max(1.) as usize,
                 origin: origin + offset,

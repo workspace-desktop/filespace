@@ -1457,6 +1457,9 @@ pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&En
 // ============================================================================ tests
 
 #[cfg(test)]
+mod drop_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1469,119 +1472,6 @@ mod tests {
             .iter()
             .map(|s| p(s))
             .collect()
-    }
-
-    #[test]
-    fn arrangement_drags_through_each_view_distinguish_placement_from_folder_drops() {
-        use crate::config::{Config, UserData};
-        use crate::model::{ScanState, SortKey, ViewMode};
-        use egui::{Event, PointerButton, RawInput};
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        let folder = dir.join("a");
-        std::fs::create_dir(&folder).unwrap();
-        let file = dir.join("b.txt");
-        std::fs::write(&file, "").unwrap();
-        let ctx = egui::Context::default();
-        crate::ui::install_fonts(&ctx);
-        let cfg = Config {
-            drop_action: DropChoice::Move,
-            show_thumbnails: false,
-            ..Default::default()
-        };
-        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
-        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
-        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
-        let panel = PanelId(1);
-        for (mode, free) in [
-            (ViewMode::Details, false),
-            (ViewMode::List, false),
-            (ViewMode::Grid, false),
-            (ViewMode::Grid, true),
-        ] {
-            let mut tab = Tab::new(dir.into(), Default::default());
-            tab.prefs.mode = mode;
-            tab.prefs.free_placement = free;
-            tab.prefs.sort.key = SortKey::Manual;
-            tab.listing.entries = Arc::new(vec![
-                Entry::from_path(&folder).unwrap(),
-                Entry::from_path(&file).unwrap(),
-            ]);
-            tab.listing.state = ScanState::Done;
-            tab.visible.order = vec![0, 1];
-            let mut actions = Vec::new();
-            let id = tab.id;
-            let mut frame = |events: Vec<Event>, actions: &mut Vec<Action>| {
-                let input = RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 620.))),
-                    events,
-                    ..Default::default()
-                };
-                let mut out = ctx.run_ui(input, |ui| {
-                    let mut sh = Shared {
-                        cfg: &cfg,
-                        user: &UserData::default(),
-                        theme: &theme,
-                        dirs: &dirs,
-                        clipboard: &Default::default(),
-                        templates: &[],
-                        mounts: &[],
-                        places: &[],
-                        assets: &mut assets,
-                        actions,
-                        open_popup: &mut None,
-                        focused_panel: panel,
-                    };
-                    egui::CentralPanel::default().show(ui, |ui| match mode {
-                        ViewMode::Details => details::show(ui, &mut tab, &mut sh, true),
-                        ViewMode::List => list::show(ui, &mut tab, &mut sh, true),
-                        ViewMode::Grid => grid::show(ui, &mut tab, &mut sh, true),
-                        _ => unreachable!(),
-                    });
-                });
-                out.textures_delta.clear();
-            };
-            for _ in 0..3 {
-                frame(vec![], &mut actions);
-            }
-            let row = |path: &Path| ctx.read_response(Id::new(("row", id, path))).unwrap().rect;
-            let source = row(&file);
-            let start = egui::pos2(source.left() + 16., source.center().y);
-            let rect = row(&folder);
-            let gap = if free {
-                rect.center() + vec2(420., 220.)
-            } else if mode == ViewMode::Grid {
-                egui::pos2(rect.left() + 1., rect.center().y)
-            } else {
-                egui::pos2(rect.left() + 16., rect.top() + 1.)
-            };
-            for (p, reorder) in [(gap, true), (rect.center(), false)] {
-                let press = |pos, pressed| Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                };
-                actions.clear();
-                for events in [
-                    vec![Event::PointerMoved(start)],
-                    vec![press(start, true)],
-                    vec![Event::PointerMoved(start + vec2(9., 0.))],
-                    vec![Event::PointerMoved(p)],
-                    vec![],
-                    vec![press(p, false)],
-                ] {
-                    frame(events, &mut actions);
-                }
-                if reorder && free {
-                    assert!(actions.iter().any(|a| matches!(a,Action::SetCanvas {tab,canvas,..} if *tab == id && canvas.point(&file).unwrap().1 > 0 && canvas.valid())),"{actions:?}");
-                } else if reorder {
-                    assert!(actions.iter().any(|a| matches!(a,Action::Reorder {tab,paths,before:Some(next)} if *tab == id && paths == std::slice::from_ref(&file) && next == &folder)),"{mode:?}: {actions:?}");
-                } else {
-                    assert!(actions.iter().any(|a| matches!(a,Action::Move {sources,dest_dir} if sources == std::slice::from_ref(&file) && dest_dir == &folder)),"{mode:?}: {actions:?}");
-                }
-            }
-        }
     }
 
     #[test]
