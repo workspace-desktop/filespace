@@ -820,7 +820,13 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(cache.sync(&key(22), &[], &ctx).is_some_and(|r| r.is_ok()));
+        let hovered = cache.slots.iter().find(|s| s.key == key(22)).unwrap();
+        let cached = hovered.result.lock().unwrap().clone().unwrap().unwrap();
+        cache.prefetch_loading(Some(key(22)), vec![key(21)], &ctx);
+        assert_eq!(
+            cache.sync(&key(22), &[], &ctx).unwrap().unwrap().id(),
+            cached.id()
+        );
         cache.prefetch(&[key(21)], &ctx);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         cache.prefetch(&[], &ctx);
