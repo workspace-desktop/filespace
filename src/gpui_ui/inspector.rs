@@ -592,6 +592,9 @@ impl Cockpit {
                                     .update(cx, |s, cx| s.set_value(value, window, cx));
                             }
                         }
+                        if status.seeking && status.instruments.is_some() {
+                            content = content.child("Seeking…");
+                        }
                         if let Some((label, _)) = status.instruments {
                             content = content.child(
                                 div()

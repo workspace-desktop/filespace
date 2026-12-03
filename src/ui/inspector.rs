@@ -2249,13 +2249,12 @@ fn player_view(
             if let Some(warning) = warning {
                 line.on_hover_text(warning);
             }
-            message(
-                ui,
-                t,
-                ui.available_rect_before_wrap(),
-                ph::MUSIC_NOTES,
-                "MIDI",
-            );
+            let rect = ui.available_rect_before_wrap();
+            if status.seeking {
+                loading(ui, t, rect);
+            } else {
+                message(ui, t, rect, ph::MUSIC_NOTES, "MIDI");
+            }
         } else {
             loading(ui, t, rect);
         }

@@ -15,6 +15,7 @@ pub struct Status {
     pub position: f64,
     pub duration: f64,
     pub loaded: bool,
+    pub seeking: bool,
     pub eof: bool,
     pub paused: bool,
     pub error: Option<String>,
@@ -454,6 +455,7 @@ impl Engine {
             (3, c"eof-reached", 3),
             (4, c"video-params/aspect", 5),
             (5, c"pause", 3),
+            (6, c"seeking", 3),
         ] {
             unsafe {
                 (engine.api.observe)(handle, id, name.as_ptr(), format);
@@ -646,6 +648,8 @@ fn run(
                         status.eof = unsafe { *p.data.cast::<c_int>() != 0 };
                     } else if p.format == 3 && event.userdata == 5 {
                         status.paused = unsafe { *p.data.cast::<c_int>() != 0 };
+                    } else if p.format == 3 && event.userdata == 6 {
+                        status.seeking = unsafe { *p.data.cast::<c_int>() != 0 };
                     }
                 }
                 _ if event.error < 0 => {
