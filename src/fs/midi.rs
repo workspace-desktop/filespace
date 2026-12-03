@@ -1,12 +1,12 @@
 //! Standard MIDI and RIFF MIDI rendered to seekable 48 kHz stereo float PCM.
-//! Only the score and one block of audio are retained, regardless of duration.
+//! An anonymous sparse PCM file keeps backward reads independent of song complexity.
 mod bank;
 
 use crate::fs::tracker::{FRAME_BYTES, SAMPLE_RATE};
 use midly::{Format, MetaMessage, Timing, TrackEventKind};
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{
@@ -16,7 +16,9 @@ use std::sync::{
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 1_000_000;
-const MAX_SECONDS: f64 = 3. * 3600.;
+const MAX_SECONDS: f64 = 600.;
+const MAX_BLOCK_EVENTS: usize = 1024;
+const DENSE: &str = "MIDI exceeds 1024 events in one audio block";
 const TAIL: u64 = 2 * SAMPLE_RATE as u64;
 const BLOCK: usize = 1024;
 pub const DAMAGED: &str = "This MIDI file is damaged";
@@ -78,12 +80,20 @@ impl Song {
             }
             track_count += 1;
             let mut ended = false;
+            let mut same_tick = 0;
             for event in track.map_err(|_| DAMAGED)? {
                 count += 1;
                 if count > MAX_EVENTS {
                     return Err("MIDI exceeds one million events".into());
                 }
                 let event = event.map_err(|_| DAMAGED)?;
+                if event.delta.as_int() != 0 {
+                    same_tick = 0;
+                }
+                same_tick += 1;
+                if same_tick > MAX_BLOCK_EVENTS {
+                    return Err(DENSE.into());
+                }
                 tick += u64::from(event.delta.as_int());
                 match event.kind {
                     TrackEventKind::Midi { channel, message } => {
@@ -120,6 +130,8 @@ impl Song {
         let mut seconds = 0.;
         let mut last_tick = 0;
         let mut tempo = 500_000;
+        let mut block = 0;
+        let mut block_events = 0;
         for (tick, message) in &mut events {
             let seconds_per_tick = match header.timing {
                 Timing::Metrical(ppq) => f64::from(tempo) / (1e6 * f64::from(ppq.as_int())),
@@ -132,10 +144,19 @@ impl Song {
             }
             seconds += (*tick - last_tick) as f64 * seconds_per_tick;
             if seconds > MAX_SECONDS {
-                return Err("MIDI exceeds the three-hour playback limit".into());
+                return Err("MIDI exceeds the ten-minute playback limit".into());
             }
             last_tick = *tick;
             *tick = (seconds * f64::from(SAMPLE_RATE)).round() as u64;
+            let event_block = *tick / BLOCK as u64;
+            if event_block != block {
+                block_events = 0;
+                block = event_block;
+            }
+            block_events += 1;
+            if block_events > MAX_BLOCK_EVENTS {
+                return Err(DENSE.into());
+            }
             match message {
                 Message::Tempo(value) => tempo = *value,
                 Message::Reset => tempo = 500_000,
@@ -168,16 +189,39 @@ struct Renderer {
     event: usize,
     /// First frame past the buffered block (zero before the first render).
     rendered: u64,
-    pcm: [u8; BLOCK * FRAME_BYTES as usize],
-    offset: u64,
-}
-
-fn synth(font: &Arc<SoundFont>) -> Result<Synthesizer, String> {
-    Synthesizer::new(font, &SynthesizerSettings::new(SAMPLE_RATE as i32)).map_err(|e| e.to_string())
+    cache: File,
+    // RustySynth exposes neither active voices nor its effect delay lines.
+    // Never skip while a key or sustain pedal could keep a voice alive.
+    keys: [u128; 16],
+    pedals: u16,
+    quiet_frames: u64,
+    idle: bool,
 }
 
 impl Renderer {
-    fn block(&mut self, song: &Song) {
+    fn midi(&mut self, status: u8, key: u8, value: u8) {
+        let channel = usize::from(status & 15);
+        match (status & 0xf0, key, value) {
+            (0x80, _, _) | (0x90, _, 0) => self.keys[channel] &= !(1 << key),
+            (0x90, _, _) => {
+                self.keys[channel] |= 1 << key;
+                self.idle = false;
+                self.quiet_frames = 0;
+            }
+            (0xb0, 64, 64..) => self.pedals |= 1 << channel,
+            (0xb0, 64 | 121, _) => self.pedals &= !(1 << channel),
+            (0xb0, 120 | 123, _) => self.keys[channel] = 0,
+            _ => {}
+        }
+        self.synth.process_midi_message(
+            channel as i32,
+            (status & 0xf0).into(),
+            key.into(),
+            value.into(),
+        );
+    }
+
+    fn block(&mut self, song: &Song, stop: &AtomicBool, cancelled: &AtomicBool) -> io::Result<()> {
         let mut left = [0.; BLOCK];
         let mut right = [0.; BLOCK];
         let end = self.rendered + BLOCK as u64;
@@ -186,34 +230,60 @@ impl Renderer {
             if frame >= end {
                 break;
             }
+            if stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             let at = (frame - self.rendered) as usize;
-            self.synth
-                .render(&mut left[start..at], &mut right[start..at]);
+            if !self.idle {
+                self.synth
+                    .render(&mut left[start..at], &mut right[start..at]);
+            }
             match message {
-                Message::Midi([status, a, b]) => self.synth.process_midi_message(
-                    (status & 15).into(),
-                    (status & 0xf0).into(),
-                    a.into(),
-                    b.into(),
-                ),
-                Message::Reset => self.synth.reset(),
+                Message::Midi([status, a, b]) => self.midi(status, a, b),
+                Message::Reset => {
+                    self.synth.reset();
+                    self.keys = [0; 16];
+                    self.pedals = 0;
+                    self.idle = true;
+                }
                 Message::Release => {
                     for channel in 0..16 {
                         self.synth.process_midi_message(channel, 0xb0, 64, 0);
                     }
                     self.synth.note_off_all(false);
+                    self.keys = [0; 16];
+                    self.pedals = 0;
                 }
                 Message::Tempo(_) => unreachable!("tempo resolved when loading the score"),
             }
             self.event += 1;
             start = at;
         }
-        self.synth.render(&mut left[start..], &mut right[start..]);
-        for ((bytes, l), r) in self.pcm.chunks_exact_mut(8).zip(left).zip(right) {
+        if !self.idle {
+            self.synth.render(&mut left[start..], &mut right[start..]);
+            // Let released notes and effects decay before eliding a rest. A
+            // quiet attack, a held note and a sustained chord must keep running.
+            if self.pedals == 0
+                && self.keys == [0; 16]
+                && left.iter().chain(&right).all(|s| s.abs() <= 1e-6)
+            {
+                self.quiet_frames += BLOCK as u64;
+                if self.quiet_frames >= TAIL {
+                    self.synth.note_off_all(true);
+                    self.idle = true;
+                }
+            } else {
+                self.quiet_frames = 0;
+            }
+        }
+        let mut pcm = [0; BLOCK * FRAME_BYTES as usize];
+        for ((bytes, l), r) in pcm.chunks_exact_mut(8).zip(left).zip(right) {
             bytes[..4].copy_from_slice(&l.to_le_bytes());
             bytes[4..].copy_from_slice(&r.to_le_bytes());
         }
+        self.cache.write_all_at(&pcm, self.rendered * FRAME_BYTES)?;
         self.rendered = end;
+        Ok(())
     }
 }
 
@@ -221,7 +291,9 @@ pub struct Stream {
     song: Song,
     bank: bank::Bank,
     renderer: Mutex<Renderer>,
+    offset: Mutex<u64>,
     stop: Arc<AtomicBool>,
+    cancelled: AtomicBool,
 }
 
 impl Stream {
@@ -239,18 +311,30 @@ impl Stream {
     }
 
     fn new(song: Song, bank: bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
+        let cache =
+            tempfile::tempfile().map_err(|e| format!("Cannot create MIDI seek cache: {e}"))?;
+        cache
+            .set_len(song.frames * FRAME_BYTES)
+            .map_err(|e| e.to_string())?;
+        let synth = Synthesizer::new(&bank.font, &SynthesizerSettings::new(SAMPLE_RATE as i32))
+            .map_err(|e| e.to_string())?;
         let renderer = Renderer {
-            synth: synth(&bank.font)?,
+            synth,
             event: 0,
             rendered: 0,
-            pcm: [0; BLOCK * 8],
-            offset: 0,
+            cache,
+            keys: [0; 16],
+            pedals: 0,
+            quiet_frames: 0,
+            idle: true,
         };
         Ok(Self {
             song,
             bank,
             renderer: Mutex::new(renderer),
+            offset: Mutex::new(0),
             stop,
+            cancelled: AtomicBool::new(false),
         })
     }
 
@@ -262,39 +346,62 @@ impl Stream {
         self.song.frames * FRAME_BYTES
     }
 
-    pub fn seek(&self, offset: u64) -> u64 {
-        // libmpv also probes EOF. Defer synthesis until it actually requests bytes.
-        let offset = offset.min(self.size());
-        self.renderer.lock().unwrap().offset = offset;
-        offset
+    fn interrupted(&self) -> bool {
+        self.stop.load(Ordering::Acquire) || self.cancelled.load(Ordering::Acquire)
     }
 
-    pub fn read(&self, out: &mut [u8]) -> usize {
-        let mut r = self.renderer.lock().unwrap();
-        let len = (out.len() as u64).min(self.size() - r.offset) as usize;
-        let mut written = 0;
-        while written < len && !self.stop.load(Ordering::Relaxed) {
-            let frame = r.offset / FRAME_BYTES;
-            if frame < r.rendered.saturating_sub(BLOCK as u64) {
-                // A fresh synth also resets effect delay lines and oscillator phase.
-                let Ok(fresh) = synth(&self.bank.font) else {
-                    break;
-                };
-                r.synth = fresh;
-                r.event = 0;
-                r.rendered = 0;
-            }
-            if frame >= r.rendered {
-                r.block(&self.song);
-                continue;
-            }
-            let start = (r.offset % r.pcm.len() as u64) as usize;
-            let n = (r.pcm.len() - start).min(len - written);
-            out[written..written + n].copy_from_slice(&r.pcm[start..start + n]);
-            written += n;
-            r.offset += n as u64;
+    pub fn seek(&self, offset: u64) -> io::Result<u64> {
+        if self.interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
-        written
+        // libmpv also probes EOF. Defer synthesis until it actually requests bytes.
+        let offset = offset.min(self.size());
+        *self.offset.lock().unwrap() = offset;
+        Ok(offset)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn read(&self, out: &mut [u8]) -> io::Result<usize> {
+        if self.interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let mut r = self.renderer.lock().unwrap();
+        let offset = *self.offset.lock().unwrap();
+        let len = (out.len() as u64).min(self.size() - offset) as usize;
+        if len == 0 {
+            return Ok(0);
+        }
+        let end = (offset + len as u64).div_ceil(FRAME_BYTES);
+        while r.rendered < end {
+            if self.interrupted() || *self.offset.lock().unwrap() != offset {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if r.idle {
+                let next_event = self.song.events.get(r.event).map_or(u64::MAX, |e| e.0);
+                let until = end
+                    .next_multiple_of(BLOCK as u64)
+                    .min(next_event / BLOCK as u64 * BLOCK as u64);
+                if until > r.rendered {
+                    r.rendered = until;
+                    continue;
+                }
+            }
+            if let Err(e) = r.block(&self.song, &self.stop, &self.cancelled) {
+                // A partial block cannot be resumed after a write error or cancellation.
+                self.cancel();
+                return Err(e);
+            }
+        }
+        r.cache.read_exact_at(&mut out[..len], offset)?;
+        let mut cursor = self.offset.lock().unwrap();
+        if self.interrupted() || *cursor != offset {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        *cursor += len as u64;
+        Ok(len)
     }
 }
 
@@ -340,8 +447,8 @@ pub(crate) mod tests {
         let s = stream(&data);
         assert_eq!(s.size(), (24000 + TAIL) * 8);
         let mut pcm = vec![0; s.size() as usize];
-        assert_eq!(s.read(&mut pcm), pcm.len());
-        assert_eq!(s.read(&mut [0; 1]), 0);
+        assert_eq!(s.read(&mut pcm).unwrap(), pcm.len());
+        assert_eq!(s.read(&mut [0; 1]).unwrap(), 0);
         let samples: Vec<_> = pcm
             .chunks_exact(4)
             .map(|p| f32::from_le_bytes(p.try_into().unwrap()))
@@ -363,16 +470,147 @@ pub(crate) mod tests {
             let at = at as u64;
             let position = at.min(s.size());
             for reader in [&s, &other] {
-                assert_eq!(reader.seek(at), position);
+                assert_eq!(reader.seek(at).unwrap(), position);
                 let mut chunk = [0; 9973];
-                let n = reader.read(&mut chunk);
+                let n = reader.read(&mut chunk).unwrap();
                 assert_eq!(n, chunk.len().min(pcm.len() - position as usize));
                 assert_eq!(&chunk[..n], &pcm[position as usize..position as usize + n]);
             }
         }
-        s.seek(0);
+        s.seek(0).unwrap();
         s.stop.store(true, Ordering::Relaxed);
-        assert_eq!(s.read(&mut [0; 128]), 0);
+        assert_eq!(
+            s.read(&mut [0; 128]).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    fn delta(ticks: u32) -> Vec<u8> {
+        let mut bytes = vec![(ticks & 127) as u8];
+        let mut n = ticks >> 7;
+        while n > 0 {
+            bytes.push((n as u8 & 127) | 128);
+            n >>= 7;
+        }
+        bytes.reverse();
+        bytes
+    }
+
+    #[test]
+    fn ten_minute_rest_opens_and_seeks_without_rendering_the_gap() {
+        use std::os::unix::fs::MetadataExt;
+        // A four-byte delta, both before the first note and after a released note.
+        for prefix in [vec![], NOTES[..8].to_vec()] {
+            let mut track = prefix;
+            track.extend(delta(39_000_000));
+            track.extend([0xff, 0x2f, 0]);
+            let start = std::time::Instant::now();
+            let player = stream(&smf(0, 32767, &[&track]));
+            player.seek(player.size() - 8).unwrap();
+            let mut last = [1; 8];
+            assert_eq!(player.read(&mut last).unwrap(), 8);
+            assert_eq!(last, [0; 8]);
+            let used = player
+                .renderer
+                .lock()
+                .unwrap()
+                .cache
+                .metadata()
+                .unwrap()
+                .blocks()
+                * 512;
+            assert!(used < 4 * 1024 * 1024, "{used} bytes allocated");
+            eprintln!("Rest open + seek + read: {:?}", start.elapsed());
+            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn rejects_a_million_simultaneous_events_and_density_across_tracks() {
+        let mut track = [0, 0xb0, 7, 100].repeat(1_000_000);
+        track.extend([0, 0xff, 0x2f, 0]);
+        let data = smf(0, 96, &[&track]);
+        let start = std::time::Instant::now();
+        assert_eq!(Song::parse(&data).err().as_deref(), Some(DENSE));
+        eprintln!("Dense score rejected in {:?}", start.elapsed());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+
+        let mut small = [0, 0xb0, 7, 100].repeat(MAX_BLOCK_EVENTS / 2);
+        small.extend([1, 0xff, 0x2f, 0]);
+        assert_eq!(
+            Song::parse(&smf(1, 96, &[&small, &small, &small]))
+                .err()
+                .as_deref(),
+            Some(DENSE)
+        );
+    }
+
+    fn dense_song() -> Vec<u8> {
+        let mut track = vec![0, 0xc0, 16];
+        for key in 32..96 {
+            track.extend([0, 0x90, key, 100]);
+        }
+        for tick in 0..60_000 {
+            track.extend([1, 0xb0, 1, (tick % 128) as u8]);
+        }
+        track.extend([0, 0xff, 0x2f, 0]);
+        smf(0, 50, &[&track])
+    }
+
+    #[test]
+    fn cancel_and_player_drop_interrupt_in_flight_catchup() {
+        use std::os::unix::fs::MetadataExt;
+        use std::time::{Duration, Instant};
+        for drop_player in [false, true] {
+            let player = Arc::new(stream(&dense_song()));
+            let cache = player.renderer.lock().unwrap().cache.try_clone().unwrap();
+            player.seek(player.size() - 8).unwrap();
+            let worker = player.clone();
+            let done = std::thread::spawn(move || worker.read(&mut [0; 8]));
+            let start = Instant::now();
+            while cache.metadata().unwrap().blocks() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(2));
+                std::thread::yield_now();
+            }
+            let start = Instant::now();
+            if drop_player {
+                player.stop.store(true, Ordering::Release);
+            } else {
+                player.cancel();
+            }
+            assert_eq!(
+                done.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+            assert!(player.seek(0).is_err());
+            eprintln!("Catch-up stopped in {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_millis(250));
+        }
+    }
+
+    /// Device-free release benchmark at the duration and polyphony limits.
+    #[test]
+    #[ignore]
+    fn dense_midi_seek_timing() {
+        use std::time::{Duration, Instant};
+        let player = stream(&dense_song());
+        let start = Instant::now();
+        player.seek(player.size() - 8).unwrap();
+        assert_eq!(player.read(&mut [0; 8]).unwrap(), 8);
+        let cold = start.elapsed();
+        let start = Instant::now();
+        let bytes = 1024 * 1024;
+        player
+            .seek(player.size() - TAIL * FRAME_BYTES - bytes)
+            .unwrap();
+        let mut pcm = vec![0; bytes as usize];
+        assert_eq!(player.read(&mut pcm).unwrap(), pcm.len());
+        let rewind = start.elapsed();
+        assert!(pcm.iter().any(|b| *b != 0));
+        eprintln!(
+            "10 min, 64 voices, 60k controllers: cold seek {cold:?}, backward seek + 1 MiB read {rewind:?}"
+        );
+        assert!(rewind < Duration::from_millis(100));
     }
 
     #[test]
@@ -385,7 +623,7 @@ pub(crate) mod tests {
             notes.extend(track);
             let player = stream(&smf(0, 96, &[&notes]));
             let mut pcm = vec![0; 32000];
-            assert_eq!(player.read(&mut pcm), pcm.len());
+            assert_eq!(player.read(&mut pcm).unwrap(), pcm.len());
             assert!(
                 pcm.chunks_exact(4)
                     .any(|s| f32::from_le_bytes(s.try_into().unwrap()).abs() > 0.001)
@@ -441,7 +679,7 @@ pub(crate) mod tests {
             assert_eq!(Song::parse(&data).err().as_deref(), Some(DAMAGED));
         }
         let long = smf(0, 1, &[&[0xff, 0xff, 0xff, 0x7f, 0xff, 0x2f, 0]]);
-        assert!(Song::parse(&long).err().unwrap().contains("three-hour"));
+        assert!(Song::parse(&long).err().unwrap().contains("ten-minute"));
         let file = tempfile::tempfile().unwrap();
         file.set_len(MAX_FILE + 1).unwrap();
         assert!(Song::load(&file).err().unwrap().contains("16 MiB"));

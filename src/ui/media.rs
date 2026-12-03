@@ -180,16 +180,16 @@ impl PcmStream {
             Self::Midi(s) => s.size(),
         }
     }
-    fn read(&self, out: &mut [u8]) -> usize {
+    fn read(&self, out: &mut [u8]) -> i64 {
         match self {
-            Self::Module(s) => s.read(out),
-            Self::Midi(s) => s.read(out),
+            Self::Module(s) => s.read(out) as i64,
+            Self::Midi(s) => s.read(out).map_or(-1, |n| n as i64),
         }
     }
-    fn seek(&self, offset: u64) -> u64 {
+    fn seek(&self, offset: u64) -> i64 {
         match self {
-            Self::Module(s) => s.seek(offset),
-            Self::Midi(s) => s.seek(offset),
+            Self::Module(s) => s.seek(offset) as i64,
+            Self::Midi(s) => s.seek(offset).map_or(-1, |n| n as i64),
         }
     }
 }
@@ -202,7 +202,7 @@ unsafe extern "C" fn stream_open(
     info: *mut StreamInfo,
 ) -> c_int {
     let stream = user.cast_const().cast::<PcmStream>();
-    if std::panic::catch_unwind(|| unsafe { (*stream).seek(0) }).is_err() {
+    if std::panic::catch_unwind(|| unsafe { (*stream).seek(0) }).unwrap_or(-1) < 0 {
         return -13; // MPV_ERROR_LOADING_FAILED
     }
     unsafe {
@@ -213,6 +213,9 @@ unsafe extern "C" fn stream_open(
         (*info).seek = Some(stream_seek);
         (*info).size = Some(stream_size);
         (*info).close = Some(stream_close);
+        if matches!(&*stream, PcmStream::Midi(_)) {
+            (*info).cancel = Some(stream_cancel);
+        }
     }
     0
 }
@@ -220,18 +223,22 @@ unsafe extern "C" fn stream_read(cookie: *mut c_void, buffer: *mut c_char, bytes
     let stream = cookie.cast_const().cast::<PcmStream>();
     let len = bytes.min(1 << 20) as usize;
     std::panic::catch_unwind(|| unsafe {
-        (*stream).read(std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)) as i64
+        (*stream).read(std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len))
     })
     .unwrap_or(-1)
 }
 unsafe extern "C" fn stream_seek(cookie: *mut c_void, offset: i64) -> i64 {
     let stream = cookie.cast_const().cast::<PcmStream>();
-    std::panic::catch_unwind(|| unsafe { (*stream).seek(offset.max(0) as u64) as i64 })
-        .unwrap_or(-1)
+    std::panic::catch_unwind(|| unsafe { (*stream).seek(offset.max(0) as u64) }).unwrap_or(-1)
 }
 unsafe extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
     let stream = cookie.cast_const().cast::<PcmStream>();
     unsafe { (*stream).size() as i64 }
+}
+unsafe extern "C" fn stream_cancel(cookie: *mut c_void) {
+    if let PcmStream::Midi(s) = unsafe { &*cookie.cast::<PcmStream>() } {
+        s.cancel();
+    }
 }
 unsafe extern "C" fn stream_close(cookie: *mut c_void) {
     unsafe { Arc::decrement_strong_count(cookie.cast_const().cast::<PcmStream>()) };
@@ -904,6 +911,12 @@ mod tests {
             assert_eq!(
                 info.read.unwrap()(cookie, again.as_mut_ptr().cast(), 200),
                 0
+            );
+            info.cancel.unwrap()(cookie);
+            assert_eq!(info.seek.unwrap()(cookie, 0), -1);
+            assert_eq!(
+                info.read.unwrap()(cookie, again.as_mut_ptr().cast(), 200),
+                -1
             );
             info.close.unwrap()(cookie);
         }

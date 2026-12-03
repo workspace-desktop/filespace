@@ -67,7 +67,7 @@ raw-window-handle = "0.6"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 
-[dev-dependencies]
+# Anonymous, sparse rewind storage for rendered MIDI.
 tempfile = "3.27"
 
 [profile.release]
