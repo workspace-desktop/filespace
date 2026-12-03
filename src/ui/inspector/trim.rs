@@ -578,6 +578,7 @@ struct Edit {
     settings: convert::Settings,
     drag: Option<Handle>,
     grab_offset: f32,
+    overview_grab: Option<f32>,
     pending_seek: Option<(f64, f64)>,
     last_seek: f64,
     zoom: TimeZoom,
@@ -610,6 +611,7 @@ impl Edit {
             settings: Default::default(),
             drag: None,
             grab_offset: 0.,
+            overview_grab: None,
             pending_seek: None,
             last_seek: f64::NEG_INFINITY,
             zoom: TimeZoom::default(),
@@ -1118,7 +1120,10 @@ impl Trim {
         let job = edit.job(&path);
         let validation_err = edit.validation(&job);
         let footer_content = if edit.replace {
-            FooterContent::Replace(format!("Replaces {}", file_title(&path)))
+            FooterContent::Replace(format!(
+                "Replaces {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
         } else {
             FooterContent::NewCopy {
                 name: self.inputs.names.preview(&job),
@@ -1718,7 +1723,7 @@ fn draw_timeline_section(
 
         // Follow playhead while playing (same suspend-on-pan rule as Waveform view)
         let following = follow_enabled && !edit.follow_suspended;
-        if !handle_active && !scrubbing && playing && following && edit.zoom.zoomed() {
+        if !handle_active && !scrubbing && edit.overview_grab.is_none() && playing && following && edit.zoom.zoomed() {
             edit.zoom = edit.zoom.following(pf, true, true);
         }
 
@@ -2026,7 +2031,7 @@ fn draw_timeline_section(
         // ---- 18 pt zoomed overview strip (minimap)
         if z.zoomed() {
             draw_overview_strip(ui, theme, edit, status, follow_enabled, wave);
-        }
+        } else { edit.overview_grab = None; }
     });
 }
 
@@ -2080,23 +2085,25 @@ fn draw_overview_strip(
         }
     }
 
-    if bar.is_pointer_button_down_on() || bar.dragged() {
-        if let Some(p) = bar.interact_pointer_pos() {
-            if bar.drag_started()
-                && !thumb.contains(ui.input(|i| i.pointer.press_origin()).unwrap_or(p))
-            {
-                let start = f64::from((p.x - strip.left() - thumb_w * 0.5) / free) * span;
-                edit.zoom.pan(start.clamp(0.0, span) - edit.zoom.start);
-            } else if bar.dragged() {
-                edit.zoom.pan(f64::from(bar.drag_delta().x / free) * span);
-            }
-        }
-    } else if bar.clicked()
+    let primary = egui::PointerButton::Primary;
+    if (bar.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())
+        || bar.drag_stopped_by(primary)
+        || bar.clicked_by(primary))
         && let Some(p) = bar.interact_pointer_pos()
-        && !thumb.contains(p)
     {
-        let start = f64::from((p.x - strip.left() - thumb_w * 0.5) / free) * span;
+        let offset = edit.overview_grab.get_or_insert_with(|| {
+            let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+            if thumb.contains(press) {
+                press.x - thumb_x
+            } else {
+                thumb_w * 0.5
+            }
+        });
+        let start = f64::from((p.x - strip.left() - *offset) / free) * span;
         edit.zoom.pan(start.clamp(0.0, span) - edit.zoom.start);
+    }
+    if !ui.input(|i| i.pointer.primary_down()) {
+        edit.overview_grab = None;
     }
 
     if edit.zoom != z {
@@ -2254,6 +2261,7 @@ fn draw_transport_row(
         });
     };
 
+    let time_field_id = ui.id().with("trim-time");
     let draw_mark = |ui: &mut Ui, edit: &mut Edit, handle: Handle| {
         let (idx, btn_label, field_label, tip) = match handle {
             Handle::Start => (
@@ -2283,6 +2291,7 @@ fn draw_transport_row(
             let response = ui.add_sized(
                 vec2(field_w, 28.0),
                 egui::TextEdit::singleline(&mut edit.fields[idx])
+                    .id(time_field_id.with(idx))
                     .horizontal_align(egui::Align::Center)
                     .vertical_align(egui::Align::Center)
                     .font(egui::TextStyle::Body),
@@ -2617,7 +2626,7 @@ fn draw_footer(
     let row_rect = ui.max_rect();
 
     // Right-aligned Cancel and Save buttons (30 pt high)
-    let btns_w = 78.0 + 8.0 + 78.0;
+    let btns_w = 72.0 + 8.0 + 72.0;
     let btns_rect = Rect::from_min_max(
         pos2(
             (row_rect.right() - btns_w).max(row_rect.left()),
@@ -2629,9 +2638,19 @@ fn draw_footer(
         egui::UiBuilder::new()
             .id_salt("trim-footer-buttons")
             .max_rect(btns_rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     btns_ui.spacing_mut().item_spacing.x = 8.0;
+
+    let back = btns_ui.add(
+        egui::Button::new(RichText::new("Cancel").color(theme.text))
+            .fill(theme.text.gamma_multiply(0.08))
+            .corner_radius(6.0)
+            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
+    );
+    if clicked(back) {
+        cancel = true;
+    }
 
     let save_fill = if can_save {
         theme.accent
@@ -2655,16 +2674,6 @@ fn draw_footer(
     }
     if clicked(go) {
         save = true;
-    }
-
-    let back = btns_ui.add(
-        egui::Button::new(RichText::new("Cancel").color(theme.text))
-            .fill(theme.text.gamma_multiply(0.08))
-            .corner_radius(6.0)
-            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
-    );
-    if clicked(back) {
-        cancel = true;
     }
 
     // Left-aligned single-line middle-elided output filename
@@ -3056,6 +3065,84 @@ mod tests {
         frame(&mut edit, 2.02, vec![button(300., false)]);
         frame(&mut edit, 2.5, vec![]);
         assert_eq!(edit.last_seek, 2.5);
+    }
+
+    #[test]
+    fn enter_commits_valid_time_and_rejects_bad_text_without_saving() {
+        let ctx = egui::Context::default();
+        let theme = Theme::cockpit_dark();
+        let status = Status {
+            loaded: true,
+            paused: true,
+            ..Default::default()
+        };
+        let player = Player::with_test_status(status.clone());
+        let path = Path::new("clip.mp4");
+        let mut edit = Edit::new(sample_video_info(), path).unwrap();
+        let frame = |edit: &mut Edit, focus, events| {
+            let mut saved = false;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(750., 160.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(ui.id().with("trim-time").with(0usize)));
+                    }
+                    draw_transport_row(ui, &theme, edit, &player, &status, 70., true);
+                    let error = edit.validation(&edit.job(path));
+                    let (_, save) = draw_footer(
+                        ui,
+                        &theme,
+                        FooterContent::Loading(""),
+                        error.is_none(),
+                        error.as_deref(),
+                    );
+                    saved |= save;
+                },
+            )
+            .textures_delta
+            .clear();
+            assert!(!saved);
+        };
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let replace_text = |text: &str| {
+            vec![
+                key(Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text(text.into()),
+            ]
+        };
+        frame(&mut edit, true, vec![]);
+        frame(&mut edit, false, replace_text("bad"));
+        frame(
+            &mut edit,
+            false,
+            vec![key(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(edit.range.start, 0.);
+        assert_eq!(edit.fields[0], "bad");
+        assert!(
+            edit.validation(&edit.job(path))
+                .unwrap()
+                .contains("Enter a time")
+        );
+        frame(&mut edit, true, vec![]);
+        frame(&mut edit, false, replace_text("0:04.5"));
+        frame(
+            &mut edit,
+            false,
+            vec![key(Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert_eq!(edit.range.start, 4.5);
+        assert!(edit.validation(&edit.job(path)).is_none());
     }
 
     #[test]
