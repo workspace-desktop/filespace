@@ -63,6 +63,7 @@ a release requirement.
   view: the playing row stays in the middle, each channel has a level meter and can be
   muted by clicking its header, and clicking a position in the order list jumps there.
   A Samples (or Instruments) tab lists the names, which often carry the author's message.
+  Standard MIDI files play with a SoundFont or the built-in synth.
   OTF, TTF and WOFF (version 1) fonts show a specimen with family/style information,
   letters, numbers and sample sentences without installing the font. Symbol fonts
   show their available characters. Font previews run in the background with a 32 MiB limit.
@@ -265,6 +266,8 @@ unknown binary files (hex), and these additional formats:
 - **Video and audio**: an embedded player with Play/Pause, seeking, elapsed time and volume.
   Files load paused by default. With the audio view set to **None**, the cover stored in
   the file is shown, if the desktop has an audio thumbnailer (such as ffmpegthumbnailer).
+- **MIDI** files (`.mid`, `.midi`, `.kar`, and RIFF `.rmi`) play with the same transport
+  and volume controls. The Inspector names the active instrument bank.
 - **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
   pattern, sample and instrument views (see below).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
@@ -293,6 +296,13 @@ media file then starts from the beginning. Press Pause to keep subsequent files 
 Selecting a non-media file stops the previous sound but remembers the play state;
 closing the inspector stops playback and resets it. The setting persists across app
 restarts, but playback always starts paused in a new session.
+
+To choose MIDI instruments, enter an SF2 file path in **Options → Layout → MIDI
+SoundFont**. Otherwise Cockpit tries an SF2 with the same stem beside the song,
+then the only SF2 in that folder, then installed banks in `soundfonts`, `sounds/sf2`,
+and `sf2` under the XDG data directories and `/usr/share`. If none loads, the
+built-in synth supplies simple melodic sounds and percussion. MIDI playback
+accepts scores up to 16 MiB and three hours, with a two-second release tail.
 
 Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
 runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows

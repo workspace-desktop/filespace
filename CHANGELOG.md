@@ -20,6 +20,8 @@ First public version (0.1.0), not yet tagged.
   scrolling pattern view, per-channel level meters and mute, a clickable order list, and
   sample and instrument names. The pattern is compact by default (notes and instruments),
   and a Fit switch squeezes all channels into the Inspector.
+- MIDI playback in the Inspector, with a configurable SF2 SoundFont, automatic
+  discovery of nearby and installed banks, and a built-in synth with percussion.
 - The Inspector shows an audio file's embedded cover art when no waveform or spectrogram
   is selected.
 - Convert / Compress audio and video in the egui edition, with multi-file jobs,
