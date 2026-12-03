@@ -16,6 +16,7 @@ First public version (0.1.0), not yet tagged.
   3D models (OBJ, STL, PLY, glTF/GLB, 3MF and STEP, with a 3D/contents toggle; STEP is
   meshed in a resource-limited helper process), Blender thumbnails, and audio/video
   playback via libmpv with waveform and spectrogram views.
+- Follow playhead in the egui Inspector keeps zoomed waveforms and spectrograms centered during playback.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.
