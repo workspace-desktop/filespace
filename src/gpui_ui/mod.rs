@@ -73,6 +73,7 @@ pub(super) struct Cockpit {
     filter_subscriptions: HashMap<TabId, Subscription>,
     input: Entity<InputState>,
     modal: Option<dialogs::Modal>,
+    drop_prompt_open: bool,
     modal_index: usize,
     app_choices: Option<(
         Vec<crate::fs::launch::DesktopApp>,
@@ -192,6 +193,7 @@ impl Cockpit {
             filter_subscriptions: HashMap::new(),
             input,
             modal: None,
+            drop_prompt_open: false,
             modal_index: 0,
             app_choices: None,
             app_choices_pending: Default::default(),
