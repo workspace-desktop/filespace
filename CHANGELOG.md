@@ -23,7 +23,10 @@ First public version (0.1.0), not yet tagged.
 - The Inspector shows an audio file's embedded cover art when no waveform or spectrogram
   is selected.
 - Convert / Compress audio and video in the egui edition, with multi-file jobs,
-  size and quality controls, audio extraction, cancellation, and trash-backed replacement.
+  format, quality and resolution controls, audio extraction, live output names,
+  cancellation, and trash-backed replacement with Undo.
+- Trim ordinary audio and video in the egui Inspector. Drag the handles or enter
+  times, preview the kept range, and save a fast stream copy or an exact re-encode.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.

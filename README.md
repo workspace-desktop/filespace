@@ -241,6 +241,13 @@ If the container cannot hold the tracks or their codec, choose another format or
 re-encode. MP3 and FLAC preserve embedded artwork. Opus can retain one cover up
 to 16 MiB. WAV omits artwork. FLAC is lossless and WAV uses 16-bit PCM.
 
+For a single file, the egui Inspector’s scissors button opens **Trim or convert**.
+**Fast, no quality loss** copies the selected range into the source container. It cuts
+at packet boundaries, so video can begin at the preceding keyframe. **Exact, re-encode**
+cuts at the requested time and offers the same format, quality, resolution and audio
+controls as Convert / Compress. Cockpit selects Exact when Fast cannot retain the
+source streams. Both modes require `ffmpeg` and `ffprobe`.
+
 Conversions run one at a time in the file-operations panel. Cancel stops the active
 encoder and skips the remaining files. Each completed file is synced before Cockpit
 publishes it beside its source. New copies use numbered names when needed.
@@ -269,6 +276,16 @@ unknown binary files (hex), and these additional formats:
 Embedded playback requires **libmpv** (`libmpv.so.2`, usually supplied by the mpv or
 libmpv package). It is loaded at runtime; other previews work without it. The player
 uses a bounded software-rendered video surface (up to 960 × 640) and system audio.
+
+To trim ordinary audio or video, click the scissors in the Inspector toolbar. Drag
+either handle, enter a time such as `1:23.4`, or seek and click **Set start** or
+**Set end**. Dragging a handle pauses the player at that frame. Audio shows its
+waveform while editing, including when another audio view is selected. **Play**
+previews the kept range and pauses at its end.
+
+**Save** queues a copy such as `clip (trimmed).mp4` beside the source. **Replace
+the original** sends the original to the Trash and lets Undo restore it. Cancel,
+Esc, closing the Inspector or changing the previewed file discards the edit.
 
 Turn on **Keep playing when switching files** below the player or in Preferences →
 Layout to audition a folder with arrow keys or clicks. Press Play once: each selected
