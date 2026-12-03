@@ -2,6 +2,8 @@
 //! their PCM. All sample and loop positions are in sample points, not bytes.
 use std::ops::Range;
 
+const MAX_SAMPLE_POINTS: usize = 8 * 1024 * 1024;
+
 pub(crate) struct Instrument<'a> {
     pub name: &'a str,
     pub pcm: Vec<i16>,
@@ -59,7 +61,7 @@ pub(crate) fn write(
     let points = instruments
         .iter()
         .try_fold(0usize, |n, s| n.checked_add(s.pcm.len())?.checked_add(46));
-    if points.is_none_or(|n| n > 8 * 1024 * 1024) {
+    if points.is_none_or(|n| n > MAX_SAMPLE_POINTS) {
         return Err("Generated SoundFont exceeds 16 MiB of sample data".into());
     }
     let mut phdr = Vec::new();
@@ -188,6 +190,13 @@ mod tests {
             (32, 224, 22050)
         );
         assert_eq!(&parsed.get_wave_data()[..256], sample.pcm);
+        sample.pcm.resize(MAX_SAMPLE_POINTS, 0);
+        assert!(
+            write(std::slice::from_ref(&sample), std::slice::from_ref(&preset))
+                .unwrap_err()
+                .contains("16 MiB")
+        );
+        sample.pcm.truncate(256);
         sample.sustain_loop = Some(32..257);
         assert!(write(&[sample], &[preset]).is_err());
     }

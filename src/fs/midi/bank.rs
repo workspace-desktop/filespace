@@ -1,6 +1,7 @@
 use crate::fs::launch::open_regular_file;
 use crate::fs::sf2::{self, Instrument, Preset};
 use rustysynth::SoundFont;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -316,29 +317,32 @@ fn resolve(
         .into_iter()
         .chain(std::iter::once_with(|| nearby(song)).flatten())
         .chain(std::iter::once_with(|| system_fonts(roots)).flatten());
-    let mut warning = None;
-    for path in candidates {
-        let label = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        match cache.load(&path) {
-            Ok(font) => {
-                return Ok(Bank {
-                    font,
-                    label,
-                    warning,
-                });
+    let mut warnings = Vec::new();
+    let mut tried = HashSet::new();
+    let selected = candidates
+        .filter(|path| tried.insert(path.clone()))
+        .find_map(|path| {
+            let label = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            match cache.load(&path) {
+                Ok(font) => Some((font, label)),
+                Err(e) => {
+                    warnings.push(format!("{label}: {e}"));
+                    None
+                }
             }
-            Err(e) if warning.is_none() => warning = Some(format!("{label}: {e}")),
-            Err(_) => {}
-        }
-    }
+        });
+    let (font, label) = match selected {
+        Some(bank) => bank,
+        None => (cache.basic()?, BASIC.into()),
+    };
     Ok(Bank {
-        font: cache.basic()?,
-        label: BASIC.into(),
-        warning,
+        font,
+        label,
+        warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
     })
 }
 
@@ -474,7 +478,16 @@ mod tests {
                 .unwrap()
                 .contains("4096 region pairs per note")
         );
+        eprintln!(
+            "Over-budget neighbor rejected, fallback ready in {:?}",
+            started.elapsed()
+        );
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        let missing = dir.path().join("missing.sf2");
+        let fallback = resolve(&missing, &song, &[], &mut Cache::default()).unwrap();
+        let warning = fallback.warning.unwrap();
+        assert!(warning.contains("missing.sf2") && warning.contains("4096 region pairs per note"));
     }
 
     #[test]
