@@ -146,7 +146,11 @@ impl VisualSeek {
 impl Playback {
     /// Return whether the command resumed a manual pan, so the preference stays enabled.
     pub fn resume_follow(&mut self) -> bool {
-        std::mem::take(&mut self.follow_suspended)
+        if let Some(trim) = &mut self.trim {
+            trim.resume_follow()
+        } else {
+            std::mem::take(&mut self.follow_suspended)
+        }
     }
 
     fn switch_file(&mut self, keep_playing: bool) {
