@@ -1839,7 +1839,7 @@ mod tests {
         let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
@@ -1877,7 +1877,7 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         assert!(!dir.join("launched").exists());

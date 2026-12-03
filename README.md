@@ -366,11 +366,11 @@ axis around the pointer, Shift+scroll to pan, and double-click (or the reset but
 show the whole track; once the view settles, the visible window is re-rendered sharply
 at the picture's pixel width (while playing, the next page is rendered ahead, so following
 the playhead stays sharp). A scroll bar under the zoomed picture pans it.
-egui keeps the pictures of the last six audio files in memory and renders the files one
-arrow-key press away ahead of time (up/down in Details, all four directions in Icons),
-plus an audio file the pointer rests on. Selecting a file with a cached picture displays
-it immediately. Tracker modules are skipped during prefetch. Selecting Waveform or Spectrogram
-for a module uses the same cache and zoom controls. Pictures cover the whole track. The spectrogram
+egui caches up to six whole-track pictures, including the current track, the audio file
+under the pointer and the files one arrow-key press away (up/down in Details, all four
+directions in Icons). Spare slots keep recently viewed tracks. Selecting a file with a
+cached picture displays it immediately. Tracker modules are skipped during prefetch.
+Selecting Waveform or Spectrogram for a module uses the same cache and zoom controls. The spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.

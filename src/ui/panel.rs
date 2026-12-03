@@ -324,7 +324,15 @@ fn tab_drop_target(
     // release even when the pointer reached the chip within the same frame
     let visible = r.intersect(ui.clip_rect());
     if visible.is_positive() {
-        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(crate::workspace::PanelId, crate::workspace::TabId, Rect)>>(crate::ui::drop_tab_id()).push((pid, t.id, visible)));
+        ui.ctx().data_mut(|d| {
+            d.get_temp_mut_or_default::<Vec<crate::ui::DropTab>>(crate::ui::drop_tab_id())
+                .push(crate::ui::DropTab {
+                    panel: pid,
+                    tab: t.id,
+                    rect: visible,
+                    location: t.location.clone(),
+                })
+        });
     }
     if !ui.rect_contains_pointer(r) {
         return false;
@@ -345,7 +353,7 @@ fn tab_drop_target(
             StrokeKind::Inside,
         );
         if let Some(d) = drag
-            && ui.input(|i| i.pointer.any_released())
+            && ui.input(|i| i.pointer.primary_released())
         {
             egui::DragAndDrop::clear_payload(ui.ctx());
             sh.drop_paths(d.paths.clone(), t.location.clone(), mods);

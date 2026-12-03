@@ -52,7 +52,7 @@ const MAX_SENDS: usize = 8;
 const MAX_READERS: usize = 4;
 /// Most files taken from one incoming drop.
 const MAX_DROP_PATHS: usize = 10_000;
-/// Upper bound for an incoming uri list; larger offers keep only their complete lines.
+/// Upper bound for an incoming uri list; larger offers are rejected in full.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
 /// Setup threads that timed out but may still use the display (see [`join_detached`]).
@@ -103,7 +103,7 @@ struct Inner {
     /// An incoming drag is over the window.
     hovering: bool,
     /// The files of our own outgoing drag while the compositor carries it.
-    own_drag: Option<FileDrag>,
+    own_drag: Option<OutgoingDrag>,
     /// Our own drag is over the window (restored as the internal egui drag).
     own_hover: bool,
     /// Incoming drops released since the app last looked (their uri lists are being read).
@@ -116,7 +116,24 @@ struct Inner {
     incoming: Vec<Incoming>,
 }
 
+struct OutgoingDrag {
+    source: WlDataSource,
+    files: FileDrag,
+    /// The compositor has sent an event on this source or taken the pointer grab.
+    observed: bool,
+}
+
 impl Inner {
+    fn observe_handoff(&mut self, ctx: &egui::Context) {
+        if let Some(drag) = &mut self.own_drag
+            && !drag.observed
+        {
+            drag.observed = true;
+            self.release_pending = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn take_live_offer(&mut self, offer: DropOffer) -> Option<WlDataOffer> {
         self.held_offers.remove(&offer).filter(Proxy::is_alive)
     }
@@ -152,7 +169,10 @@ impl Shared {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
                 Incoming::Leave | Incoming::DropBegin(..) => i.hovering = false,
                 Incoming::Drop(_) => {}
-                Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
+                Incoming::OwnEnter(..) => {
+                    i.observe_handoff(&self.ctx);
+                    (i.own_hover, i.hovering) = (true, false);
+                }
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
             i.incoming.push(e);
@@ -319,6 +339,13 @@ impl NativeDnd {
             return;
         };
         let payload = Arc::new(Payload::new(&drag.paths));
+        let Ok(mut inner) = self.shared.inner.lock() else {
+            return;
+        };
+        // Encoding a large selection can outlast the implicit button grab.
+        if inner.press != Some(serial) {
+            return;
+        }
         let source = self.manager.create_data_source(&self.qh, payload);
         for mime in Payload::MIMES {
             source.offer(mime.into());
@@ -326,14 +353,15 @@ impl NativeDnd {
         source.offer(OWN_MIME.into());
         source.set_actions(DndAction::Copy);
         // recorded before the drag starts: a compositor that cancels at once clears it again
-        if let Ok(mut i) = self.shared.inner.lock() {
-            i.release_pending = true;
-            i.press = None;
-            i.own_drag = Some((*drag).clone());
-        }
+        inner.press = None;
+        inner.own_drag = Some(OutgoingDrag {
+            source: source.clone(),
+            files: (*drag).clone(),
+            observed: false,
+        });
         device.start_drag(Some(&source), &self.surface, None, serial);
+        drop(inner);
         let _ = self.conn.flush();
-        egui::DragAndDrop::clear_payload(ctx);
         ctx.request_repaint();
     }
 
@@ -348,6 +376,7 @@ impl NativeDnd {
         let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
         let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
         if std::mem::take(&mut inner.release_pending) {
+            egui::DragAndDrop::clear_payload(ctx);
             let pos = latest.unwrap_or_default();
             raw.events.push(egui::Event::PointerButton {
                 pos,
@@ -424,6 +453,12 @@ impl Drop for NativeDnd {
             .unwrap_or_default();
         for w in workers {
             let _ = w.join();
+        }
+        if let Ok(mut inner) = self.shared.inner.lock()
+            && let Some(drag) = inner.own_drag.take()
+            && drag.source.is_alive()
+        {
+            drag.source.destroy();
         }
         // drops still waiting for the user end as cancelled
         let held = self
@@ -557,10 +592,14 @@ fn write_pipe(fd: OwnedFd, data: &[u8]) {
     }
 }
 
-/// Read a pipe until EOF, `limit` bytes or 10 s; `None` on errors or timeout.
-fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> Option<Vec<u8>> {
+/// Read a complete offer within the byte and time limits.
+fn read_pipe(
+    r: &mut std::io::PipeReader,
+    limit: u64,
+    closing: &AtomicBool,
+) -> Result<Vec<u8>, &'static str> {
     if !set_nonblocking(r) {
-        return None;
+        return Err("Could not read the dropped files");
     }
     let (mut buf, mut chunk, deadline) = (
         Vec::new(),
@@ -569,25 +608,23 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
     );
     loop {
         if closing.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return None;
+            return Err("Could not read the dropped files");
         }
         match r.read(&mut chunk) {
-            Ok(0) => return Some(buf),
+            Ok(0) => return Ok(buf),
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n.min((limit as usize).saturating_sub(buf.len()))]);
-                if buf.len() as u64 >= limit {
-                    // the last line may be cut mid-URI (and name a different, shorter path)
-                    buf.truncate(buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
-                    return Some(buf);
+                if buf.len() as u64 + n as u64 > limit {
+                    return Err("Dropped file list exceeds the byte limit");
                 }
+                buf.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if !wait_fd(r, libc::POLLIN, deadline) {
-                    return None;
+                    return Err("Could not read the dropped files");
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return Err("Could not read the dropped files"),
         }
     }
 }
@@ -799,9 +836,20 @@ impl Dispatch<WlPointer, ()> for State {
                 state: WEnum::Value(s),
                 ..
             } => {
+                // An ignored start_drag has no terminal event. A real button event
+                // without a pointer leave or source event means the grab was not taken.
+                if i.own_drag.as_ref().is_some_and(|d| !d.observed)
+                    && let Some(drag) = i.own_drag.take()
+                {
+                    drag.source.destroy();
+                    i.release_pending = false;
+                }
                 i.press = (s == wl_pointer::ButtonState::Pressed).then_some(serial);
             }
-            wl_pointer::Event::Leave { .. } => i.press = None,
+            wl_pointer::Event::Leave { .. } => {
+                i.press = None;
+                i.observe_handoff(&state.shared.ctx);
+            }
             _ => {}
         }
     }
@@ -838,6 +886,11 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Ok(mut i) = state.shared.inner.lock()
+            && i.own_drag.as_ref().is_some_and(|d| &d.source == source)
+        {
+            i.observe_handoff(&state.shared.ctx);
+        }
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 // a destination may ask again and again during one drag: share the payload and
@@ -858,15 +911,18 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
                 }
             }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
-                source.destroy();
-                let hovering = state.shared.inner.lock().map(|mut i| {
+                if source.is_alive() {
+                    source.destroy();
+                }
+                if let Ok(mut i) = state.shared.inner.lock()
+                    && i.own_drag.as_ref().is_some_and(|d| &d.source == source)
+                {
                     i.own_drag = None;
-                    i.own_hover
-                });
-                // cancelled while over the window without a leave or drop: drop the restored
-                // internal drag too, or a later release could still act on it
-                if matches!(event, wl_data_source::Event::Cancelled) && hovering.unwrap_or(false) {
-                    state.shared.push(Incoming::OwnLeave);
+                    if matches!(event, wl_data_source::Event::Cancelled) && i.own_hover {
+                        i.own_hover = false;
+                        i.incoming.push(Incoming::OwnLeave);
+                        state.shared.ctx.request_repaint();
+                    }
                 }
             }
             _ => {}
@@ -933,7 +989,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                             .inner
                             .lock()
                             .ok()
-                            .and_then(|i| i.own_drag.clone())
+                            .and_then(|i| i.own_drag.as_ref().map(|d| d.files.clone()))
                     } else {
                         None
                     };
@@ -1043,19 +1099,23 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
         .name("cockpit-dnd-read".into())
         .spawn(move || {
             let offer = worker_offer;
-            let Some(buf) = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing) else {
-                sh.reject_read(id, &offer, &worker_conn, "Could not read the dropped files");
-                return;
-            };
+            let received = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing);
             let action = offer
                 .data::<OfferData>()
                 .map_or(0, |d| d.action.load(Ordering::Acquire));
             let moved = action == DndAction::Move.bits();
-            // no negotiated action is a cancelled drop: nothing to copy
-            let paths = if action == 0 {
-                Vec::new()
-            } else {
-                parse_uri_list(&buf)
+            let paths = match received.and_then(|buf| {
+                if action == 0 {
+                    Ok(Vec::new())
+                } else {
+                    parse_uri_list(&buf)
+                }
+            }) {
+                Ok(paths) => paths,
+                Err(message) => {
+                    sh.reject_read(id, &offer, &worker_conn, message);
+                    return;
+                }
             };
             // Only a negotiated Copy can be acknowledged at submission. Finishing a Move
             // would let the source delete its files while Cockpit still needs them.
@@ -1111,7 +1171,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
     }
-    let rest = rest.split(['#', '?']).next()?;
+    if rest.contains(['#', '?']) {
+        return None;
+    }
     let path = match rest.strip_prefix("//") {
         Some(auth) => {
             let slash = auth.find('/')?;
@@ -1132,17 +1194,26 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
-pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
-    // a source could pack millions of tiny lines into the size limit: dedupe and cap
+pub fn parse_uri_list(data: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
     let mut seen = std::collections::HashSet::new();
-    data.split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(uri_to_path)
-        .filter(|p| seen.insert(p.clone()))
-        .take(MAX_DROP_PATHS)
-        .collect()
+    let mut paths = Vec::new();
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let path = std::str::from_utf8(line)
+            .ok()
+            .and_then(uri_to_path)
+            .ok_or("Drop contains an invalid or non-local file URI")?;
+        if seen.insert(path.clone()) {
+            if paths.len() == MAX_DROP_PATHS {
+                return Err("Too many files in one drop");
+            }
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1204,32 +1275,65 @@ mod tests {
     #[test]
     fn uri_lists_are_deduplicated_and_capped() {
         assert_eq!(
-            parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n"),
+            parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n").unwrap(),
             vec![PathBuf::from("/a"), PathBuf::from("/b")]
         );
-        let many: String = (0..MAX_DROP_PATHS + 50)
+        let mut many: String = (0..MAX_DROP_PATHS)
             .map(|i| format!("file:///f{i}\n"))
             .collect();
-        assert_eq!(parse_uri_list(many.as_bytes()).len(), MAX_DROP_PATHS);
+        assert_eq!(
+            parse_uri_list(many.as_bytes()).unwrap().len(),
+            MAX_DROP_PATHS
+        );
+        many.push_str("file:///extra\n");
+        assert_eq!(
+            parse_uri_list(many.as_bytes()),
+            Err("Too many files in one drop")
+        );
     }
 
     #[test]
-    fn truncated_offers_keep_complete_lines() {
+    fn read_pipe_rejects_overflow_and_accepts_exact_limit() {
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\nfile:///home/u/report.pdf\n")
             .unwrap();
         drop(w);
         assert_eq!(
-            read_pipe(&mut r, 20, &AtomicBool::new(false)).unwrap(),
-            b"file:///a\n"
+            read_pipe(&mut r, 20, &AtomicBool::new(false)),
+            Err("Dropped file list exceeds the byte limit")
         );
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\n").unwrap();
         drop(w);
         assert_eq!(
-            read_pipe(&mut r, 1 << 20, &AtomicBool::new(false)).unwrap(),
+            read_pipe(&mut r, 10, &AtomicBool::new(false)).unwrap(),
             b"file:///a\n"
         );
+    }
+
+    #[test]
+    fn full_size_offer_requires_eof_at_the_byte_limit() {
+        for extra in [0, 1] {
+            let (mut reader, mut writer) = std::io::pipe().unwrap();
+            let sender = std::thread::spawn(move || {
+                std::io::copy(
+                    &mut std::io::repeat(b'x').take(MAX_OFFER_BYTES + extra),
+                    &mut writer,
+                )
+                .unwrap();
+            });
+            let result = read_pipe(&mut reader, MAX_OFFER_BYTES, &AtomicBool::new(false));
+            drop(reader);
+            sender.join().unwrap();
+            assert_eq!(
+                result.map(|bytes| bytes.len() as u64),
+                if extra == 0 {
+                    Ok(MAX_OFFER_BYTES)
+                } else {
+                    Err("Dropped file list exceeds the byte limit")
+                }
+            );
+        }
     }
 
     #[test]
@@ -1257,7 +1361,9 @@ mod tests {
         assert_eq!(uri_to_path("file:///x/y"), Some("/x/y".into()));
         assert_eq!(uri_to_path("file://localhost/x%20y"), Some("/x y".into()));
         assert_eq!(uri_to_path("file:/x/y"), Some("/x/y".into()));
-        assert_eq!(uri_to_path("file:///x/y#frag"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("file:///x/y#frag"), None);
+        assert_eq!(uri_to_path("file:///x/y?q"), None);
+        assert_eq!(uri_to_path("file:///x%23y%3Fz"), Some("/x#y?z".into()));
         assert_eq!(uri_to_path("file:///x/%zz%4"), Some("/x/%zz%4".into()));
         assert_eq!(uri_to_path("file://otherhost/x"), None);
         assert_eq!(uri_to_path("https://example.com/x"), None);
@@ -1269,14 +1375,22 @@ mod tests {
 
     #[test]
     fn uri_list_parsing() {
-        let body = b"# a comment\r\nfile:///a%20b\r\n\r\nhttps://example.com/\r\nfile:///c\nfile:///d%23e\r\n";
+        let body = b"# a comment\r\nfile:///a%20b\r\n\r\nfile:///c\nfile:///d%23e\r\n";
         assert_eq!(
-            parse_uri_list(body),
+            parse_uri_list(body).unwrap(),
             vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]
         );
-        assert!(parse_uri_list(b"").is_empty());
+        assert!(parse_uri_list(b"").unwrap().is_empty());
         // Malformed input must not be rewritten into another local filename.
-        assert!(parse_uri_list(b"file:///bad\xffname\nfile:///bad%00name").is_empty());
+        for invalid in [
+            b"file:///bad\xffname".as_slice(),
+            b"file:///bad%00name",
+            b"https://example.com/",
+            b"file:///u/C#/x",
+            b"file:///u/a?b",
+        ] {
+            assert!(parse_uri_list(&[b"file:///valid\n", invalid].concat()).is_err());
+        }
     }
 
     #[test]
@@ -1293,7 +1407,7 @@ mod tests {
         assert_eq!(p.for_mime("text/plain"), Some(&b"/a b\n/c"[..]));
         assert_eq!(p.for_mime("image/png"), None);
         assert_eq!(
-            parse_uri_list(&p.uri_list),
+            parse_uri_list(&p.uri_list).unwrap(),
             vec![PathBuf::from("/a b"), "/c".into()]
         );
     }

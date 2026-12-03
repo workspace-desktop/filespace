@@ -262,6 +262,7 @@ pub enum Action {
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
     /// `offer`: the source app's drop, held open until an operation is picked.
     AskDrop {
+        pos: Option<egui::Pos2>,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
         offer: Option<crate::native_dnd::DropOffer>,

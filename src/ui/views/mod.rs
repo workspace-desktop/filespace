@@ -199,6 +199,7 @@ pub(crate) fn internal_drop_action(
     Some(match DropOp::chosen(mods, cfg.drop_action) {
         Some(op) => op.action(sources, dest_dir),
         None => Action::AskDrop {
+            pos: None,
             sources,
             dest_dir,
             offer: None,

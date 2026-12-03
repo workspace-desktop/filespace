@@ -74,6 +74,7 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
+    appimage_prompts: std::collections::VecDeque<Dialog>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
@@ -178,6 +179,7 @@ impl CockpitApp {
                 ..Default::default()
             },
             popup: None,
+            appimage_prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
@@ -1268,15 +1270,22 @@ impl CockpitApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            self.actions.push(Action::Confirm {
+            self.egui_ctx.request_repaint();
+            self.appimage_prompts.push_back(Dialog::Confirm {
                 title: "Run AppImage".into(),
                 message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Box::new(Action::RunAppImage(p.to_path_buf(), id)),
+                then: Action::RunAppImage(p.to_path_buf(), id),
             });
             return;
         }
         if let Err(e) = launch::open_default(p) {
             self.toast_err(format!("Could not open {}: {e}", p.display()));
+        }
+    }
+
+    pub(crate) fn next_appimage_prompt(&mut self) {
+        if self.popup.is_none() {
+            self.popup = self.appimage_prompts.pop_front().map(Popup::Dialog);
         }
     }
 
@@ -1537,9 +1546,10 @@ impl CockpitApp {
                 sources,
                 dest_dir,
                 offer,
+                pos,
             } => {
-                let pos = ctx
-                    .pointer_latest_pos()
+                let pos = pos
+                    .or_else(|| ctx.pointer_latest_pos())
                     .unwrap_or_else(|| ctx.content_rect().center());
                 let menu = DropMenu {
                     sources: SelectedSources::capture(sources),
@@ -2147,6 +2157,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        self.next_appimage_prompt();
         let ctx = ui.ctx().clone();
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
@@ -2315,7 +2326,6 @@ impl CockpitApp {
         }
 
         ui::jobs::show(&ctx, &mut self.ops, &self.theme);
-        self.draw_drop_menu(&ctx);
         self.draw_toasts(&ctx);
         ui::chrome::window_frame(ui, &self.theme);
     }
@@ -2325,21 +2335,14 @@ impl CockpitApp {
     fn external_drop_target(
         &self,
         ctx: &egui::Context,
-        chips: &[(PanelId, TabId, egui::Rect)],
+        chips: &[ui::DropTab],
         at: Option<egui::Pos2>,
     ) -> Option<PathBuf> {
         let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) else {
             return Some(self.current_dir());
         };
-        if let Some((pid, tid, _)) = chips.iter().find(|(_, _, rect)| rect.contains(pos)) {
-            // A chip that disappeared since it was painted has no destination.
-            return self
-                .ws
-                .panel(*pid)?
-                .tabs
-                .iter()
-                .find(|t| t.id == *tid)
-                .map(|t| t.location.clone());
+        if let Some(chip) = chips.iter().find(|chip| chip.rect.contains(pos)) {
+            return chip.destination(&self.ws);
         }
         self.ws
             .panels
@@ -2361,13 +2364,14 @@ impl CockpitApp {
     /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
-    /// when a local operation is submitted, or abandoned if the drop is rejected.
+    /// only when the submitted local operation is Copy.
     pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
         target: Option<PathBuf>,
         move_: bool,
         alt: bool,
+        pos: Option<egui::Pos2>,
         offer: Option<crate::native_dnd::DropOffer>,
     ) {
         match target {
@@ -2384,7 +2388,7 @@ impl CockpitApp {
             }
             Some(dest_dir) if alt => {
                 self.submit(OpRequest::Link { sources, dest_dir });
-                self.settle_drop(offer, true);
+                self.settle_drop(offer, false);
             }
             Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
                 self.submit(OpRequest::Copy { sources, dest_dir });
@@ -2394,6 +2398,7 @@ impl CockpitApp {
                 sources,
                 dest_dir,
                 offer,
+                pos,
             }),
         }
     }
@@ -2418,82 +2423,83 @@ impl CockpitApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| m.dest_dir.display().to_string());
-        let area = egui::Area::new(egui::Id::new("drop-menu"))
+        let menu = egui::Area::new(egui::Id::new("drop-menu"))
             .order(egui::Order::Foreground)
             // the pointer rests on the menu's title, so whatever was under it loses hover
             // (no tooltip on top of the menu) and the first item is right below it
             .fixed_pos(m.pos - egui::vec2(16.0, 12.0))
-            .constrain(true)
-            .show(ctx, |ui| {
-                egui::Frame::menu(ui.style()).show(ui, |ui| {
-                    ui.set_width(220.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("{what} → {into}"))
-                                .small()
-                                .color(t.text_dim),
-                        )
-                        .truncate(),
-                    );
-                    // where the files come from (drops from other apps name arbitrary paths)
-                    let from = match sources.first().and_then(|p| p.parent()) {
-                        Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
-                        _ => "several folders".into(),
-                    };
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!("from {from}"))
-                                .small()
-                                .color(t.text_dim),
-                        )
-                        .truncate(),
+            .constrain(true);
+        ctx.memory_mut(|m| m.set_modal_layer(menu.layer()));
+        let area = menu.show(ctx, |ui| {
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                ui.set_width(220.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{what} → {into}"))
+                            .small()
+                            .color(t.text_dim),
                     )
-                    .on_hover_ui(|ui| {
-                        const SHOWN: usize = 12;
-                        for p in sources.iter().take(SHOWN) {
-                            ui.label(p.display().to_string());
-                        }
-                        if sources.len() > SHOWN {
-                            ui.label(
-                                egui::RichText::new(format!("and {} more", sources.len() - SHOWN))
-                                    .color(t.text_dim),
-                            );
-                        }
-                    });
-                    ui.add_space(2.0);
-                    for (op, icon, text) in [
-                        (
-                            DropOp::Move,
-                            egui_phosphor::regular::ARROW_SQUARE_IN,
-                            "Move Here",
-                        ),
-                        (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
-                        (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
-                    ] {
-                        if ui
-                            .add(
-                                egui::Button::new(format!("{icon}  {text}"))
-                                    .frame(false)
-                                    .min_size(egui::vec2(ui.available_width(), 0.0)),
-                            )
-                            .clicked()
-                        {
-                            pick = Some(Some(op));
-                        }
+                    .truncate(),
+                );
+                // where the files come from (drops from other apps name arbitrary paths)
+                let from = match sources.first().and_then(|p| p.parent()) {
+                    Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
+                    _ => "several folders".into(),
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("from {from}"))
+                            .small()
+                            .color(t.text_dim),
+                    )
+                    .truncate(),
+                )
+                .on_hover_ui(|ui| {
+                    const SHOWN: usize = 12;
+                    for p in sources.iter().take(SHOWN) {
+                        ui.label(p.display().to_string());
                     }
-                    ui.separator();
+                    if sources.len() > SHOWN {
+                        ui.label(
+                            egui::RichText::new(format!("and {} more", sources.len() - SHOWN))
+                                .color(t.text_dim),
+                        );
+                    }
+                });
+                ui.add_space(2.0);
+                for (op, icon, text) in [
+                    (
+                        DropOp::Move,
+                        egui_phosphor::regular::ARROW_SQUARE_IN,
+                        "Move Here",
+                    ),
+                    (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
+                    (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
+                ] {
                     if ui
                         .add(
-                            egui::Button::new(format!("{}  Cancel", egui_phosphor::regular::X))
+                            egui::Button::new(format!("{icon}  {text}"))
                                 .frame(false)
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                         )
                         .clicked()
                     {
-                        pick = Some(None);
+                        pick = Some(Some(op));
                     }
-                });
+                }
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new(format!("{}  Cancel", egui_phosphor::regular::X))
+                            .frame(false)
+                            .min_size(egui::vec2(ui.available_width(), 0.0)),
+                    )
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
             });
+        });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || area.response.clicked_elsewhere() {
             pick.get_or_insert(None);
         }
@@ -2524,7 +2530,7 @@ impl CockpitApp {
                 DropOp::Link => OpRequest::Link { sources, dest_dir },
             });
         }
-        self.settle_drop(m.offer, op.is_some());
+        self.settle_drop(m.offer, op == Some(DropOp::Copy));
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -2661,7 +2667,7 @@ impl eframe::App for CockpitApp {
         // panel under the pointer (focused panel if unknown); see `external_drop`.
         // the tab chip under the pointer last frame (the tab strips record it while drawing)
         let chips = ctx
-            .data_mut(|d| d.remove_temp::<Vec<(PanelId, TabId, egui::Rect)>>(ui::drop_tab_id()))
+            .data_mut(|d| d.remove_temp::<Vec<ui::DropTab>>(ui::drop_tab_id()))
             .unwrap_or_default();
         let (shift, alt) = ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
         if let Some(dnd) = &self.native_dnd {
@@ -2672,6 +2678,7 @@ impl eframe::App for CockpitApp {
                 let target = self.external_drop_target(&ctx, &chips, Some(at));
                 self.pending_drops.push(PendingDrop {
                     id,
+                    pos: at,
                     target,
                     shift,
                     alt,
@@ -2700,6 +2707,7 @@ impl eframe::App for CockpitApp {
                     p.target,
                     files.moved || p.shift,
                     p.alt,
+                    Some(p.pos),
                     files.offer,
                 );
             }
@@ -2714,15 +2722,13 @@ impl eframe::App for CockpitApp {
         });
         if !dropped.is_empty() {
             let target = self.external_drop_target(&ctx, &chips, None);
-            self.external_drop(dropped, target, shift, alt, None);
+            self.external_drop(dropped, target, shift, alt, ctx.pointer_latest_pos(), None);
         }
 
         // the Move / Copy menu is modal for the keyboard: Escape cancels it, nothing else
         // reaches the views or the shortcuts underneath
         if self.drop_menu.is_some() {
-            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.close_drop_menu(None);
-            }
+            self.draw_drop_menu(&ctx);
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
                     !matches!(
@@ -2837,6 +2843,7 @@ fn tilde(path: &Path) -> String {
 
 /// A drop from another app released but not read yet: its target and modifiers at release.
 struct PendingDrop {
+    pos: egui::Pos2,
     id: u64,
     target: Option<PathBuf>,
     shift: bool,

@@ -1226,6 +1226,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         .as_ref()
         .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
     let insp: Option<&Inspection> = guard.as_ref().and_then(|g| g.as_ref());
+    let inspection_pending = insp.is_none();
     let entry: Option<Entry> = insp.and_then(|i| i.entry.clone()).or(hint);
     let is_image = is_image
         && insp
@@ -1435,7 +1436,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         state.playback.audio.cancel_unfinished();
     } else if !audio_shown {
         let wanted = audio_prefetch(&ctx, tab, mode);
-        state.playback.audio.prefetch(&wanted, &ctx);
+        let loading = (inspection_pending
+            && prefetchable_audio(&path)
+            && entry.as_ref().is_some_and(|e| e.kind == EntryKind::File))
+        .then_some(VisualKey {
+            path,
+            version,
+            mode,
+        });
+        state.playback.audio.prefetch_loading(loading, wanted, &ctx);
     }
     ui.advance_cursor_after_rect(rect);
 }
@@ -2474,6 +2483,7 @@ fn player_view(
                     if playback.playing
                         && playback.zoom.zoomed()
                         && playback.playhead_visible
+                        && playback.zoom_changed != now
                         && pf > playback.zoom.end
                     {
                         playback
@@ -2515,12 +2525,14 @@ fn player_view(
                         // a sharper window at the plot's pixel width, with margin for small pans; while
                         // playing it also covers the next page, so following the playhead stays sharp
                         use crate::ui::audio_visual::detail_width;
+                        let texture_limit = ui.input(|i| i.max_texture_side);
                         let (len, px) = (e - s, plot.width() * ui.ctx().pixels_per_point());
                         let ahead = if playback.playing { len } else { 0.0 };
                         let fits = |(ds, de, w): (f64, f64, usize), until: f64| {
                             ds <= s + 1e-6
                                 && de >= until.min(dur) - 1e-6
-                                && w as f64 >= detail_width(px, len, ds, de) as f64 * 0.9
+                                && w as f64
+                                    >= detail_width(px, len, ds, de, texture_limit) as f64 * 0.9
                         };
                         let requested = playback.detail.requested(&key);
                         if !requested.is_some_and(|r| fits(r, e + ahead)) {
@@ -2538,7 +2550,7 @@ fn player_view(
                                     &key,
                                     ds,
                                     de,
-                                    detail_width(px, len, ds, de),
+                                    detail_width(px, len, ds, de, texture_limit),
                                     ui.ctx(),
                                 );
                             } else {
@@ -2561,7 +2573,8 @@ fn player_view(
                             egui::Stroke::new(2., Color32::WHITE),
                         );
                     }
-                    if (hit.clicked() || hit.dragged())
+                    if !hit.double_clicked()
+                        && (hit.clicked() || hit.dragged())
                         && dur > 0.0
                         && let Some(pos) = hit.interact_pointer_pos()
                     {
@@ -2618,6 +2631,8 @@ fn player_view(
                                 .pan(start.clamp(0.0, span) - playback.zoom.start);
                         }
                         if playback.zoom != z {
+                            playback.playhead_visible =
+                                (playback.zoom.start..=playback.zoom.end).contains(&pf);
                             playback.zoom_changed = now;
                             ui.ctx().request_repaint();
                         }

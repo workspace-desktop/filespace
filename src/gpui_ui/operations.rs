@@ -47,6 +47,7 @@ impl Cockpit {
             m.shift,
             m.alt || (m.control && m.shift),
             None,
+            None,
         );
         self.tick(cx);
         self.show_drop_prompt(window, cx);

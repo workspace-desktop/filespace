@@ -18,6 +18,9 @@ pub(super) enum Modal {
 }
 impl Cockpit {
     pub(super) fn consume_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_none() {
+            self.core.next_appimage_prompt();
+        }
         if let Some(popup) = self.core.popup.take() {
             let (modal, text) = match popup {
                 Popup::GoTo(_) => (

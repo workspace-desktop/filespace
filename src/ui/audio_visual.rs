@@ -105,8 +105,8 @@ pub struct VisualKey {
     pub mode: AudioView,
 }
 
-/// Finished pictures kept for files the user has looked at.
-const VISITED: usize = 6;
+/// Total whole-track slots, including the current file, hover and four arrow neighbors.
+const CACHE_LIMIT: usize = 6;
 /// Neighbor pictures rendered at the same time (the current file always starts at once).
 const PREFETCH_PARALLEL: usize = 2;
 
@@ -157,9 +157,7 @@ impl Drop for Slot {
     }
 }
 
-/// Whole-track pictures for the current file, the last [`VISITED`] files that finished, and
-/// the files one arrow-key press away (rendered ahead, dropped when no longer adjacent
-/// unless they were visited).
+/// Up to [`CACHE_LIMIT`] whole-track pictures, prioritizing the current file and prefetches.
 #[derive(Default)]
 pub struct AudioCache {
     slots: Vec<Slot>,
@@ -185,6 +183,17 @@ impl AudioCache {
     pub fn prefetch(&mut self, wanted: &[VisualKey], ctx: &egui::Context) {
         self.update(None, wanted, ctx);
     }
+    pub fn prefetch_loading(
+        &mut self,
+        loading: Option<VisualKey>,
+        mut wanted: Vec<VisualKey>,
+        ctx: &egui::Context,
+    ) {
+        if let Some(key) = loading {
+            wanted.insert(0, key);
+        }
+        self.prefetch(&wanted, ctx);
+    }
     fn update(
         &mut self,
         current: Option<&VisualKey>,
@@ -193,11 +202,16 @@ impl AudioCache {
     ) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
+        let budget = CACHE_LIMIT - usize::from(current.is_some());
+        let neighbors = &neighbors[..neighbors.len().min(budget)];
         let wanted = |k: &VisualKey| current == Some(k) || neighbors.contains(k);
         // unfinished, failed or never-shown pictures that are no longer adjacent are dropped
         // (cancelled; failures are retried on the next visit)
-        self.slots
-            .retain(|s| wanted(&s.key) || (s.visited && s.ok()));
+        self.slots.retain(|s| {
+            let revisiting_failure =
+                current == Some(&s.key) && s.visited && s.used != clock - 1 && s.done() && !s.ok();
+            !revisiting_failure && (wanted(&s.key) || (s.visited && s.ok()))
+        });
         for k in current.into_iter().chain(neighbors) {
             if !self.slots.iter().any(|s| &s.key == k) {
                 let slot = Slot {
@@ -223,20 +237,15 @@ impl AudioCache {
             }
             None => true,
         };
-        // least recently shown finished pictures go first; VISITED counts the current one
-        let limit = if current.is_some() {
-            VISITED - 1
-        } else {
-            VISITED
-        };
-        loop {
-            let kept: Vec<usize> = (0..self.slots.len())
-                .filter(|&j| self.slots[j].visited && !wanted(&self.slots[j].key))
-                .collect();
-            if kept.len() <= limit {
-                break;
-            }
-            let Some(&oldest) = kept.iter().min_by_key(|&&j| self.slots[j].used) else {
+        while self.slots.len() > CACHE_LIMIT {
+            let Some(oldest) = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !wanted(&s.key))
+                .min_by_key(|(_, s)| s.used)
+                .map(|(i, _)| i)
+            else {
                 break;
             };
             self.slots.remove(oldest);
@@ -278,12 +287,13 @@ pub const DETAIL_MIN_W: usize = 256;
 pub const DETAIL_MAX_W: usize = 8192;
 
 /// Picture width for the window `start..end` seconds when `view` seconds span `px` pixels.
-pub fn detail_width(px: f32, view: f64, start: f64, end: f64) -> usize {
+pub fn detail_width(px: f32, view: f64, start: f64, end: f64, texture_limit: usize) -> usize {
     let w = (px as f64 * (end - start) / view.max(1e-9)).ceil();
     (w as usize)
         .div_ceil(64)
         .saturating_mul(64)
         .clamp(DETAIL_MIN_W, DETAIL_MAX_W)
+        .min(texture_limit)
 }
 
 /// A sharper picture of one time window, rendered when the view is zoomed in. The last
@@ -292,6 +302,8 @@ pub fn detail_width(px: f32, view: f64, start: f64, end: f64) -> usize {
 #[derive(Default)]
 pub struct DetailVisual {
     request: Option<(VisualKey, f64, f64, usize)>,
+    failed: bool,
+    retried: bool,
     cancel: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>,
     shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
@@ -312,10 +324,22 @@ impl DetailVisual {
         width: usize,
         ctx: &egui::Context,
     ) {
+        let limit = ctx.input(|i| i.max_texture_side);
+        let width = width.min(limit);
+        if limit < H {
+            return;
+        }
+        let request = (key.clone(), start, end, width);
+        let same = self.request.as_ref() == Some(&request);
+        if same && (!self.failed || self.retried) {
+            return;
+        }
+        self.retried = same;
+        self.failed = false;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
-        self.request = Some((key.clone(), start, end, width));
+        self.request = Some(request);
         let (key, cancel, out, ctx) = (
             key.clone(),
             self.cancel.clone(),
@@ -357,16 +381,19 @@ impl DetailVisual {
     pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
         self.request
             .as_ref()
-            .filter(|r| &r.0 == key)
+            .filter(|r| !self.failed && &r.0 == key)
             .map(|r| (r.1, r.2, r.3))
     }
     /// The newest finished picture for `key` and its window.
     pub fn ready(&mut self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
         if let Some((k, start, end, _)) = &self.request
             && let Ok(mut r) = self.result.lock()
-            && let Some(Ok(tex)) = r.take()
+            && let Some(result) = r.take()
         {
-            self.shown = Some((k.clone(), *start, *end, tex));
+            match result {
+                Ok(tex) => self.shown = Some((k.clone(), *start, *end, tex)),
+                Err(_) => self.failed = true,
+            }
         }
         self.shown
             .as_ref()
@@ -462,7 +489,23 @@ fn render(
     } else {
         22050
     };
+    let (seek, length) = window
+        .map(|(start, len)| (start.max(0.), len.clamp(0.01, 1800.)))
+        .unwrap_or((0., 1800.));
+    let samples = (length * rate as f64).round() as usize;
     let filter = match mode {
+        AudioView::Waveform if window.is_some() => {
+            // showwavespic assigns the division remainder to its last column.
+            // Pad to a whole number of equally sized bins, render those bins,
+            // then scale and crop off the padded time at the right edge.
+            let bin = samples.div_ceil(width);
+            let columns = samples.div_ceil(bin);
+            let padded = columns * bin;
+            let scaled = (padded as u64 * width as u64).div_ceil(samples as u64);
+            format!(
+                "aformat=channel_layouts=mono,aresample={rate},apad=whole_len={padded},atrim=end_sample={padded},showwavespic=s={columns}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba,scale={scaled}:{H}:flags=neighbor,crop={width}:{H}:0:0"
+            )
+        }
         AudioView::Waveform => format!(
             "aformat=channel_layouts=mono,aresample={rate},showwavespic=s={width}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba"
         ),
@@ -470,9 +513,6 @@ fn render(
             "aformat=channel_layouts=mono,aresample={rate},showspectrumpic=s={width}x{H}:legend=0:scale=log:fscale=log:color=magma,format=rgba"
         ),
     };
-    let (seek, length) = window
-        .map(|(start, len)| (start.max(0.), len.clamp(0.01, 1800.)))
-        .unwrap_or((0., 1800.));
     let mut command = Command::new(tool);
     command.args([
         "-v",
@@ -486,12 +526,12 @@ fn render(
         "file,pipe",
     ]);
     if seek > 0. {
-        command.args(["-ss", &format!("{seek:.3}")]);
+        command.args(["-ss", &format!("{seek:.9}")]);
     }
     command
         .args([
             "-t",
-            &format!("{length:.3}"),
+            &format!("{length:.9}"),
             "-i",
             "/proc/self/fd/0",
             "-filter_complex",
@@ -690,6 +730,39 @@ mod tests {
         assert_eq!(z, TimeZoom::default());
     }
     #[test]
+    fn prefetched_neighbor_survives_inspector_loading_pass() {
+        let ctx = egui::Context::default();
+        let key = |name: &str| VisualKey {
+            path: name.into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let (a, b, c) = (key("a.wav"), key("b.wav"), key("c.wav"));
+        let mut cache = AudioCache::default();
+        // A is visible; B is the next arrow-key target.
+        cache.sync(&a, std::slice::from_ref(&b), &ctx);
+        let prefetched = cache
+            .slots
+            .iter()
+            .find(|s| s.key == b)
+            .unwrap()
+            .result
+            .clone();
+        // Finish A so the normal scheduler starts B's render.
+        *cache.slots[0].result.lock().unwrap() = Some(Err("fixture".into()));
+        cache.sync(&a, std::slice::from_ref(&b), &ctx);
+        assert!(cache.slots.iter().any(|s| s.key == b && s.started));
+        // The views moved the cursor to B after drawing the Inspector. Its
+        // inspection is pending, and its freshly computed neighbors exclude B.
+        cache.prefetch_loading(Some(b.clone()), vec![a.clone(), c.clone()], &ctx);
+        cache.sync(&b, &[a, c], &ctx);
+        let selected = cache.slots.iter().find(|s| s.key == b).unwrap();
+        assert!(
+            Arc::ptr_eq(&prefetched, &selected.result),
+            "render was replaced"
+        );
+    }
+    #[test]
     fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
             || crate::fs::launch::find_in_path("ffprobe").is_none()
@@ -735,9 +808,10 @@ mod tests {
         for i in 0..10 {
             wait(&mut cache, &key(i), &[]);
         }
-        assert_eq!(cache.len(), VISITED);
+        assert_eq!(cache.len(), CACHE_LIMIT);
         // neighbors are added; unvisited ones vanish once they are no longer adjacent
         wait(&mut cache, &key(20), &[key(21), key(22)]);
+        assert_eq!(cache.len(), CACHE_LIMIT);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         wait(&mut cache, &key(30), &[]);
         assert!(
@@ -747,7 +821,7 @@ mod tests {
                 .any(|s| s.key == key(21) || s.key == key(22))
         );
         assert!(cache.slots.iter().any(|s| s.key == key(20)));
-        assert_eq!(cache.len(), VISITED);
+        assert!(cache.len() <= CACHE_LIMIT);
         // a hovered file renders while nothing is shown and is ready once it is selected
         let start = Instant::now();
         while !cache.slots.iter().any(|s| s.key == key(22) && s.done()) {
@@ -755,14 +829,19 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(cache.sync(&key(22), &[], &ctx).is_some_and(|r| r.is_ok()));
+        let hovered = cache.slots.iter().find(|s| s.key == key(22)).unwrap();
+        let cached = hovered.result.lock().unwrap().clone().unwrap().unwrap();
+        cache.prefetch_loading(Some(key(22)), vec![key(21)], &ctx);
+        assert_eq!(
+            cache.sync(&key(22), &[], &ctx).unwrap().unwrap().id(),
+            cached.id()
+        );
         cache.prefetch(&[key(21)], &ctx);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         cache.prefetch(&[], &ctx);
         assert!(!cache.slots.iter().any(|s| s.key == key(21)));
         assert!(cache.slots.iter().any(|s| s.key == key(22)));
-        // with no audio file shown, all six visited pictures stay
-        assert_eq!(cache.slots.iter().filter(|s| s.visited).count(), VISITED);
+        assert!(cache.slots.iter().all(|s| s.visited));
         // failed pictures are not kept once the file is left
         let missing = VisualKey {
             path: dir.join("missing.wav"),
@@ -774,6 +853,53 @@ mod tests {
         assert!(!cache.slots.iter().any(|s| s.key == missing));
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn failed_neighbor_is_retried_once_per_visit() {
+        let ctx = egui::Context::default();
+        let a = VisualKey {
+            path: "a.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let b = VisualKey {
+            path: "b.wav".into(),
+            ..a.clone()
+        };
+        let mut cache = AudioCache::default();
+        cache.sync(&a, &[], &ctx);
+        let first = cache.slots[0].result.clone();
+        *first.lock().unwrap() = Some(Err("fixture".into()));
+        cache.sync(&b, std::slice::from_ref(&a), &ctx);
+        cache.sync(&a, &[], &ctx);
+        let second = cache.slots[0].result.clone();
+        assert!(!Arc::ptr_eq(&first, &second));
+        *second.lock().unwrap() = Some(Err("fixture".into()));
+        assert!(cache.sync(&a, &[], &ctx).unwrap().is_err());
+        assert!(Arc::ptr_eq(&second, &cache.slots[0].result));
+    }
+
+    #[test]
+    fn detail_failure_allows_one_retry_for_the_same_window() {
+        let ctx = egui::Context::default();
+        let key = VisualKey {
+            path: "missing.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let width = detail_width(3000.0, 1.0, 0.0, 1.5, 4096);
+        assert_eq!(width, 4096);
+        let mut detail = DetailVisual::default();
+        detail.request(&key, 0., 1., width, &ctx);
+        for retried in [false, true] {
+            let previous = detail.result.clone();
+            *previous.lock().unwrap() = Some(Err("fixture".into()));
+            detail.ready(&key);
+            assert!(detail.requested(&key).is_none());
+            detail.request(&key, 0., 1., width, &ctx);
+            assert_eq!(Arc::ptr_eq(&previous, &detail.result), retried);
+        }
+    }
+
     #[test]
     fn long_tracks_are_not_decoded() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
@@ -831,44 +957,42 @@ mod tests {
     #[test]
     fn address_space_cap_respects_a_lower_inherited_limit() {
         use std::os::unix::process::CommandExt;
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "ulimit -v"]).stdout(Stdio::piped());
-        // SAFETY: only async-signal-safe calls in the child
-        unsafe {
-            cmd.pre_exec(|| {
-                let low = libc::rlimit {
-                    rlim_cur: 256 << 20,
-                    rlim_max: 256 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &low);
-                cap_address_space(512 << 20)
-            });
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success());
+        // Exercise both an inherited hard cap and a lower soft cap without
+        // asking the child to raise either limit of this test runner.
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            (256u64 << 10).to_string()
+            unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) },
+            0
         );
-        // a lower inherited soft limit (below the hard one) stays too
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "ulimit -Sv"]).stdout(Stdio::piped());
-        // SAFETY: only async-signal-safe calls in the child
-        unsafe {
-            cmd.pre_exec(|| {
-                let low = libc::rlimit {
-                    rlim_cur: 128 << 20,
-                    rlim_max: 2048 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &low);
-                cap_address_space(512 << 20)
-            });
+        for hard in [true, false] {
+            let soft = inherited
+                .rlim_cur
+                .min(if hard { 256 << 20 } else { 128 << 20 });
+            let low = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: if hard { soft } else { inherited.rlim_max },
+            };
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "ulimit -Sv"]).stdout(Stdio::piped());
+            // SAFETY: only async-signal-safe calls in the child.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setrlimit(libc::RLIMIT_AS, &low) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    cap_address_space(512 << 20)
+                });
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                (soft >> 10).to_string()
+            );
         }
-        let out = cmd.output().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            (128u64 << 10).to_string()
-        );
     }
     #[test]
     fn cancelled_analysis_never_starts_helper() {
@@ -925,6 +1049,46 @@ mod tests {
             assert!(player.status().position > 1.);
         }
     }
+    #[test]
+    fn detail_waveform_places_a_pulse_at_its_track_time() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none()
+            || crate::fs::launch::find_in_path("ffprobe").is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pulse.wav");
+        // A 1 ms pulse at 250 ms in a 375 ms window with a non-integral
+        // samples-to-pixels ratio. A last-column remainder shifts it by ~200 px.
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=if(between(t\\,0.250\\,0.251)\\,0.9\\,0):s=44100:d=0.375",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let width = 2432;
+        let rgba = render(
+            &path,
+            AudioView::Waveform,
+            Some((0., 0.375)),
+            width,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let row = &rgba[(H / 4) * width * 4..][..width * 4];
+        let first = row.chunks_exact(4).position(|p| p[3] != 0).unwrap();
+        assert!(first.abs_diff(width * 2 / 3) <= 2, "pulse at {first}");
+    }
+
     #[test]
     fn generated_audio_has_both_pictures() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
