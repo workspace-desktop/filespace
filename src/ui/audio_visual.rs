@@ -457,7 +457,23 @@ fn render(
     } else {
         22050
     };
+    let (seek, length) = window
+        .map(|(start, len)| (start.max(0.), len.clamp(0.01, 1800.)))
+        .unwrap_or((0., 1800.));
+    let samples = (length * rate as f64).round() as usize;
     let filter = match mode {
+        AudioView::Waveform if window.is_some() => {
+            // showwavespic assigns the division remainder to its last column.
+            // Pad to a whole number of equally sized bins, render those bins,
+            // then scale and crop off the padded time at the right edge.
+            let bin = samples.div_ceil(width);
+            let columns = samples.div_ceil(bin);
+            let padded = columns * bin;
+            let scaled = (padded as u64 * width as u64).div_ceil(samples as u64);
+            format!(
+                "aformat=channel_layouts=mono,aresample={rate},apad=whole_len={padded},atrim=end_sample={padded},showwavespic=s={columns}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba,scale={scaled}:{H}:flags=neighbor,crop={width}:{H}:0:0"
+            )
+        }
         AudioView::Waveform => format!(
             "aformat=channel_layouts=mono,aresample={rate},showwavespic=s={width}x{H}:colors=0xee813b:scale=sqrt:filter=peak,format=rgba"
         ),
@@ -465,9 +481,6 @@ fn render(
             "aformat=channel_layouts=mono,aresample={rate},showspectrumpic=s={width}x{H}:legend=0:scale=log:fscale=log:color=magma,format=rgba"
         ),
     };
-    let (seek, length) = window
-        .map(|(start, len)| (start.max(0.), len.clamp(0.01, 1800.)))
-        .unwrap_or((0., 1800.));
     let mut command = Command::new(tool);
     command.args([
         "-v",
@@ -481,12 +494,12 @@ fn render(
         "file,pipe",
     ]);
     if seek > 0. {
-        command.args(["-ss", &format!("{seek:.3}")]);
+        command.args(["-ss", &format!("{seek:.9}")]);
     }
     command
         .args([
             "-t",
-            &format!("{length:.3}"),
+            &format!("{length:.9}"),
             "-i",
             "/proc/self/fd/0",
             "-filter_complex",
@@ -953,6 +966,46 @@ mod tests {
             assert!(player.status().position > 1.);
         }
     }
+    #[test]
+    fn detail_waveform_places_a_pulse_at_its_track_time() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none()
+            || crate::fs::launch::find_in_path("ffprobe").is_none()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pulse.wav");
+        // A 1 ms pulse at 250 ms in a 375 ms window with a non-integral
+        // samples-to-pixels ratio. A last-column remainder shifts it by ~200 px.
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "aevalsrc=if(between(t\\,0.250\\,0.251)\\,0.9\\,0):s=44100:d=0.375",
+                ])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let width = 2432;
+        let rgba = render(
+            &path,
+            AudioView::Waveform,
+            Some((0., 0.375)),
+            width,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let row = &rgba[(H / 4) * width * 4..][..width * 4];
+        let first = row.chunks_exact(4).position(|p| p[3] != 0).unwrap();
+        assert!(first.abs_diff(width * 2 / 3) <= 2, "pulse at {first}");
+    }
+
     #[test]
     fn generated_audio_has_both_pictures() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
