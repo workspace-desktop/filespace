@@ -2901,7 +2901,16 @@ mod tests {
                     ("Flac", AudioCodec::Flac, Container::Flac),
                     ("Wav", AudioCodec::Wav, Container::Wav),
                 ] {
-                    for (quality, kbps) in [(0, 64), (65, 160), (100, 320)] {
+                    for quality in 0..=100 {
+                        let kbps = match quality {
+                            0..=16 => 64,
+                            17..=33 => 96,
+                            34..=49 => 128,
+                            50..=66 => 160,
+                            67..=83 => 192,
+                            84..=99 => 256,
+                            _ => 320,
+                        };
                         for height in [None, Some(1080), Some(720), Some(480)] {
                             for (track, soundtrack) in [
                                 ("Keep", Audio::Keep),
@@ -2918,11 +2927,6 @@ mod tests {
                                     },
                                 ),
                             ] {
-                                edit.settings = serde_json::from_value(serde_json::json!({
-                                    "video": video_name, "audio": audio_name, "quality": quality,
-                                    "height": height, "soundtrack": track,
-                                }))
-                                .unwrap();
                                 // Independent reference for Settings::job and the trim overrides
                                 // in the pre-redesign Convert dialog and Inspector.
                                 let encoded = match video_codec.filter(|_| video_source) {
@@ -2952,15 +2956,27 @@ mod tests {
                                         },
                                     },
                                 };
-                                assert_eq!(
-                                    edit.settings.job(path.into(), video_source),
-                                    Job {
-                                        source: path.into(),
-                                        mode: encoded,
-                                        trim: None,
-                                        save: Save::NewCopy,
-                                    }
-                                );
+                                for replace in [false, true] {
+                                    let settings: convert::Settings = serde_json::from_value(serde_json::json!({
+                                    "video": video_name, "audio": audio_name, "quality": quality,
+                                    "height": height, "soundtrack": track, "replace": replace,
+                                }))
+                                .unwrap();
+                                    assert_eq!(
+                                        settings.job(path.into(), video_source),
+                                        Job {
+                                            source: path.into(),
+                                            mode: encoded,
+                                            trim: None,
+                                            save: if replace {
+                                                Save::ReplaceOriginal
+                                            } else {
+                                                Save::NewCopy
+                                            }
+                                        }
+                                    );
+                                    edit.settings = settings;
+                                }
                                 for exact in [false, true] {
                                     edit.exact = exact || copy_format.is_none();
                                     for replace in [false, true] {
