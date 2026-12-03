@@ -665,6 +665,9 @@ impl Edit {
     }
 
     fn validation(&mut self, job: &Job) -> Option<String> {
+        if self.fields.iter().any(|text| parse_time(text).is_none()) {
+            return Some("Enter a time in seconds, m:ss or h:mm:ss.".into());
+        }
         if !self.exact {
             return (self.range.start == 0. && self.range.end == self.range.duration)
                 .then(|| "Move a handle to trim the file.".into());
@@ -1104,8 +1107,6 @@ impl Trim {
         );
 
         // 4. Collapsible Options card
-        let job = edit.job(&path);
-        let validation_err = edit.validation(&job);
         let measured_body_h = draw_options_card(
             &mut body_ui,
             theme,
@@ -1115,17 +1116,15 @@ impl Trim {
             compact,
             opts_drawer_max_h,
             options_open,
-            if edit.exact {
-                validation_err.as_deref()
-            } else {
-                None
-            },
+            &path,
         );
         if let Some(h) = measured_body_h {
             self.last_options_body_h = h;
         }
 
         // 5. Pinned action footer
+        let job = edit.job(&path);
+        let validation_err = edit.validation(&job);
         let preview_name = self.inputs.names.preview(&job);
         let footer_content = if edit.replace {
             FooterContent::Replace(format!("Replaces {preview_name}"))
@@ -2299,11 +2298,22 @@ fn draw_transport_row(
                     .font(egui::TextStyle::Body),
             );
             response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, field_label));
+            if parse_time(&edit.fields[idx]).is_none() {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    3.,
+                    Stroke::new(1.5, theme.error),
+                    StrokeKind::Inside,
+                );
+                response
+                    .clone()
+                    .on_hover_text("Enter seconds, m:ss or h:mm:ss.");
+            }
             if response.lost_focus() {
                 let old = [edit.range.start, edit.range.end][idx];
                 let text = &edit.fields[idx];
                 if *text != format_time(old) {
-                    let time = parse_time(text).unwrap_or(old);
+                    let Some(time) = parse_time(text) else { return };
                     let pos = edit.set(handle, time);
                     pause(player);
                     player.seek(pos);
@@ -2391,7 +2401,7 @@ fn draw_options_card(
     compact: bool,
     drawer_max_h: f32,
     options_open: &mut bool,
-    encode_error: Option<&str>,
+    path: &Path,
 ) -> Option<f32> {
     let summary = options_summary(edit.exact, edit.settings, is_video, edit.replace, compact);
     let mut measured_body_h = None;
@@ -2580,7 +2590,9 @@ fn draw_options_card(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 edit.options_body(ui, theme, two_cols);
-                                if let Some(err) = encode_error {
+                                if edit.exact
+                                    && let Some(err) = edit.validation(&edit.job(path))
+                                {
                                     ui.add_space(6.0);
                                     ui.colored_label(theme.error, err);
                                 }
@@ -2831,6 +2843,138 @@ mod tests {
                 sample_rate: Some(48000),
                 bit_rate: None,
             }],
+        }
+    }
+
+    #[test]
+    fn editor_jobs_match_46a266c() {
+        use media::{Audio, AudioCodec, Video, VideoCodec};
+
+        for (path, info, copy_format) in [
+            ("clip.mp4", sample_video_info(), Some(Container::Mp4)),
+            ("song.flac", sample_audio_info(), Some(Container::Flac)),
+            ("clip.avi", sample_video_info(), None),
+        ] {
+            let path = Path::new(path);
+            let video_source = info.video().is_some();
+            let mut edit = Edit::new(info, path).unwrap();
+            // The old closed/default state ran the same copy preflight as the radio buttons.
+            assert_eq!(edit.exact, copy_format.is_none());
+            assert_eq!(edit.settings, convert::Settings::default());
+            assert!(!edit.replace);
+            for (video_name, video_codec) in [
+                ("H264", Some(VideoCodec::H264)),
+                ("Hevc", Some(VideoCodec::Hevc)),
+                ("Av1", Some(VideoCodec::Av1)),
+                ("AudioOnly", None),
+            ] {
+                for (audio_name, codec, audio_container) in [
+                    ("Mp3", AudioCodec::Mp3, Container::Mp3),
+                    ("Opus", AudioCodec::Opus, Container::Opus),
+                    ("Flac", AudioCodec::Flac, Container::Flac),
+                    ("Wav", AudioCodec::Wav, Container::Wav),
+                ] {
+                    for (quality, kbps) in [(0, 64), (65, 160), (100, 320)] {
+                        for height in [None, Some(1080), Some(720), Some(480)] {
+                            for (track, soundtrack) in [
+                                ("Keep", Audio::Keep),
+                                ("Remove", Audio::Remove),
+                                (
+                                    "Encode",
+                                    Audio::Encode {
+                                        codec: if video_name == "Av1" {
+                                            AudioCodec::Opus
+                                        } else {
+                                            AudioCodec::Aac
+                                        },
+                                        kbps: Some(160),
+                                    },
+                                ),
+                            ] {
+                                edit.settings = serde_json::from_value(serde_json::json!({
+                                    "video": video_name, "audio": audio_name, "quality": quality,
+                                    "height": height, "soundtrack": track,
+                                }))
+                                .unwrap();
+                                // Independent reference for Settings::job and the trim overrides
+                                // in the pre-redesign Convert dialog and Inspector.
+                                let encoded = match video_codec.filter(|_| video_source) {
+                                    Some(codec) => Mode::Encode {
+                                        video: Some(Video {
+                                            codec,
+                                            quality,
+                                            max_height: height,
+                                        }),
+                                        audio: soundtrack,
+                                        container: if codec == VideoCodec::Av1 {
+                                            Container::Webm
+                                        } else {
+                                            Container::Mp4
+                                        },
+                                    },
+                                    None => Mode::Encode {
+                                        video: None,
+                                        container: audio_container,
+                                        audio: Audio::Encode {
+                                            codec,
+                                            kbps: matches!(
+                                                codec,
+                                                AudioCodec::Mp3 | AudioCodec::Opus
+                                            )
+                                            .then_some(kbps),
+                                        },
+                                    },
+                                };
+                                assert_eq!(
+                                    edit.settings.job(path.into(), video_source),
+                                    Job {
+                                        source: path.into(),
+                                        mode: encoded,
+                                        trim: None,
+                                        save: Save::NewCopy,
+                                    }
+                                );
+                                for exact in [false, true] {
+                                    edit.exact = exact || copy_format.is_none();
+                                    for replace in [false, true] {
+                                        edit.replace = replace;
+                                        for (start, end) in
+                                            [(0., edit.range.duration), (1.25, 4.75)]
+                                        {
+                                            edit.set(Handle::Start, start);
+                                            edit.set(Handle::End, end);
+                                            let mode = copy_format
+                                                .filter(|_| !exact)
+                                                .map_or(encoded, |container| Mode::Copy {
+                                                    container,
+                                                });
+                                            assert_eq!(
+                                                edit.job(path),
+                                                Job {
+                                                    source: path.into(),
+                                                    trim: Some((start, end)),
+                                                    mode,
+                                                    save: if replace {
+                                                        Save::ReplaceOriginal
+                                                    } else {
+                                                        Save::NewCopy
+                                                    },
+                                                }
+                                            );
+                                            if !edit.exact {
+                                                assert_eq!(
+                                                    edit.validation(&edit.job(path)).is_some(),
+                                                    start == 0.
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
