@@ -2303,7 +2303,7 @@ impl CockpitApp {
     /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
-    /// when a local operation is submitted, or abandoned if the drop is rejected.
+    /// only when the submitted local operation is Copy.
     pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
