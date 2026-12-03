@@ -457,11 +457,20 @@ fn tab_strip(
         let t = &panel.tabs[0];
         let title_font = FontId::proportional(font.size + 0.5);
         let lock_w = if t.locked { 20.0 } else { 0.0 };
-        let g = ui.painter().layout_job(views::details::plain_job(
+        let width = (avail - 24.0 - lock_w).max(8.0);
+        let text = super::file_labels::plain(
+            ui.ctx(),
             &titles[0],
+            &title_font,
+            width,
+            sh.cfg.long_names,
+            titles[0].len(),
+        );
+        let g = ui.painter().layout_job(views::details::plain_job(
+            &text,
             theme.text,
             &title_font,
-            (avail - 24.0 - lock_w).max(8.0),
+            width,
         ));
         let w = (g.size().x + 24.0 + lock_w).min(avail);
         let cx = strip
@@ -471,6 +480,9 @@ fn tab_strip(
         let r = Rect::from_center_size(pos2(cx, cy), vec2(w, TAB_H));
         tab_rects.push(r);
         let resp = ui.interact(r, Id::new(("tab", pid, t.id)), Sense::click_and_drag());
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, true, &titles[0])
+        });
         if role.window && chrome::csd() {
             chrome::handle_window_drag(ui, &resp);
         } else {
@@ -566,6 +578,14 @@ fn tab_strip(
                     let t = &panel.tabs[i];
                     let is_active = i == active;
                     let resp = ui.interact(r, Id::new(("tab", pid, t.id)), Sense::click_and_drag());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            is_active,
+                            &titles[i],
+                        )
+                    });
                     // geometric hover: `resp.hovered()` turns false once the pointer is over the close
                     // button (a separate widget on top), which would hide the button under the pointer
                     let tab_hovered = ui.rect_contains_pointer(r)
@@ -651,12 +671,16 @@ fn tab_strip(
                         right = close_r.left() - 2.0;
                     }
                     let tx = r.left() + 34.0;
-                    let galley = p.layout_job(views::details::plain_job(
+                    let width = (right - tx).max(8.0);
+                    let text = super::file_labels::plain(
+                        ui.ctx(),
                         &titles[i],
-                        fg,
                         &font,
-                        (right - tx).max(8.0),
-                    ));
+                        width,
+                        sh.cfg.long_names,
+                        titles[i].len(),
+                    );
+                    let galley = p.layout_job(views::details::plain_job(&text, fg, &font, width));
                     p.galley(pos2(tx, r.center().y - galley.size().y / 2.0), galley, fg);
 
                     if show_close {

@@ -125,7 +125,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 );
                 let text_x = icon_rect.right() + 10.0;
                 let text_w = (rect.right() - text_x - 8.0).max(8.0);
-                let name = env.display_name(e);
+                let name = env.label(e, &resp, &env.font, text_w, 1, None);
                 let cut = env.is_cut(&e.path);
                 let pre = painter.layout_job(env.name_job(
                     name,

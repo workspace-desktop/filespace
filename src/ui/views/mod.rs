@@ -18,6 +18,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
+use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -344,13 +345,16 @@ pub struct ViewEnv {
     pub font: FontId,
     pub small: FontId,
     pub row_h: f32,
-    pub show_ext: bool,
+    show_ext: bool,
+    tooltips: bool,
+    long_names: crate::config::LongNames,
+    groups: Arc<Groups>,
     pub drag: Option<Arc<FileDrag>>,
     pub modifiers: Modifiers,
 }
 
 impl ViewEnv {
-    pub fn new(ui: &Ui, sh: &Shared, tab: &Tab, focused: bool, panel: PanelId) -> ViewEnv {
+    pub fn new(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool, panel: PanelId) -> ViewEnv {
         let cut = match sh.clipboard.peek() {
             Some(c) if c.cut => c.paths.iter().cloned().collect(),
             _ => HashSet::new(),
@@ -372,6 +376,9 @@ impl ViewEnv {
             small,
             row_h: row_height(sh),
             show_ext: sh.cfg.show_extensions,
+            tooltips: sh.cfg.show_tooltips,
+            long_names: sh.cfg.long_names,
+            groups: ListingCache::for_tab(ui.ctx(), tab, sh.cfg),
             drag: egui::DragAndDrop::payload::<FileDrag>(ui.ctx()),
             modifiers: ui.input(|i| i.modifiers),
         }
@@ -381,15 +388,25 @@ impl ViewEnv {
         !self.cut.is_empty() && self.cut.contains(p)
     }
 
-    /// Name as displayed (extension hidden for files when extensions are off).
-    pub fn display_name<'e>(&self, e: &'e Entry) -> &'e str {
-        if self.show_ext || e.is_dir() {
-            return &e.name;
-        }
-        match e.name.rfind('.') {
-            Some(i) if i > 0 => &e.name[..i],
-            _ => &e.name,
-        }
+    pub fn label<'a>(
+        &self,
+        e: &'a Entry,
+        resp: &Response,
+        font: &FontId,
+        width: f32,
+        rows: usize,
+        column: Option<&Path>,
+    ) -> Label<'a> {
+        let label = Label::new(
+            &resp.ctx,
+            e,
+            Space { font, width, rows },
+            self.groups.prefix(e, column),
+            self.long_names,
+            self.show_ext,
+        );
+        label.describe(resp, self.tooltips);
+        label
     }
 
     /// Matched char indices of the filter pattern in `text` (for highlighting).
@@ -408,7 +425,7 @@ impl ViewEnv {
     #[allow(clippy::too_many_arguments)]
     pub fn name_job(
         &self,
-        text: &str,
+        name: Label<'_>,
         color: Color32,
         accent: Color32,
         font: &FontId,
@@ -416,47 +433,24 @@ impl ViewEnv {
         max_rows: usize,
         halign: Align,
     ) -> LayoutJob {
-        let idx = self.match_indices(text);
-        let mut job = LayoutJob {
-            wrap: TextWrapping {
-                max_width: width.max(1.0),
-                max_rows,
-                break_anywhere: max_rows <= 1,
-                overflow_character: Some('…'),
-            },
-            halign,
-            ..Default::default()
+        let idx = self.match_indices(name.full);
+        let mut job = if idx.is_empty() {
+            LayoutJob::simple(name.cuts.text(name.text), font.clone(), color, width)
+        } else {
+            let mut job = LayoutJob::default();
+            let plain = TextFormat::simple(font.clone(), color);
+            let hl = TextFormat {
+                color: accent,
+                underline: Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                ..plain.clone()
+            };
+            name.highlight(&idx, |part, matched| {
+                job.append(part, 0.0, if matched { hl.clone() } else { plain.clone() })
+            });
+            job
         };
-        let plain = TextFormat {
-            font_id: font.clone(),
-            color,
-            ..Default::default()
-        };
-        if idx.is_empty() {
-            job.append(text, 0.0, plain);
-            return job;
-        }
-        let hl = TextFormat {
-            font_id: font.clone(),
-            color: accent,
-            underline: Stroke::new(1.0, accent.gamma_multiply(0.6)),
-            ..Default::default()
-        };
-        let set: HashSet<usize> = idx.into_iter().collect();
-        let mut buf = String::new();
-        let mut cur_hl = false;
-        for (ci, ch) in text.chars().enumerate() {
-            let h = set.contains(&ci);
-            if h != cur_hl && !buf.is_empty() {
-                job.append(&buf, 0.0, if cur_hl { hl.clone() } else { plain.clone() });
-                buf.clear();
-            }
-            cur_hl = h;
-            buf.push(ch);
-        }
-        if !buf.is_empty() {
-            job.append(&buf, 0.0, if cur_hl { hl } else { plain });
-        }
+        job.wrap = file_labels::wrapping(width, max_rows);
+        job.halign = halign;
         job
     }
 }

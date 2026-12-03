@@ -1548,8 +1548,19 @@ fn toolbar(
     if avail > 30.0 {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(name).color(t.text)).truncate())
-                .on_hover_text(path.display().to_string());
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let text = super::file_labels::plain(
+                ui.ctx(),
+                &name,
+                &font,
+                avail,
+                sh.cfg.long_names,
+                super::name_elision::stem_end(&name),
+            );
+            let resp =
+                ui.add(egui::Label::new(RichText::new(text).font(font).color(t.text)).truncate());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
+            resp.on_hover_text(path.display().to_string());
         });
     }
 }

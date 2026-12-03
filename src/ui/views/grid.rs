@@ -156,7 +156,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     } else {
                         theme.accent
                     };
-                    let name = env.display_name(e);
+                    let name = env.label(e, &resp, &name_font, name_rect.width(), 2, None);
                     let g = painter.layout_job(env.name_job(
                         name,
                         color,

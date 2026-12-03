@@ -9,12 +9,14 @@ pub mod chrome;
 pub mod context_menu;
 pub mod diagnostics;
 pub mod dialogs;
+pub(crate) mod file_labels;
 pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;
 pub mod jobs;
 pub mod media;
+mod name_elision;
 pub mod options;
 pub mod palette;
 pub mod panel;
@@ -77,6 +79,7 @@ fn with_font_state<R>(f: impl FnOnce(&mut FontState) -> R) -> R {
 /// background, so startup isn't delayed by large font files.
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(compose_fonts());
+    file_labels::fonts_changed(ctx);
     let start = with_font_state(|s| {
         let start = s.fallback.is_none() && !s.fallback_loading;
         s.fallback_loading |= start;
@@ -98,6 +101,7 @@ pub fn install_fonts(ctx: &egui::Context) {
             s.fallback_loading = false;
         });
         ctx.set_fonts(compose_fonts());
+        file_labels::fonts_changed(&ctx);
         ctx.request_repaint();
     });
 }
@@ -135,6 +139,7 @@ pub fn install_desktop_fonts(ctx: &egui::Context, desktop: &crate::desktop::Desk
         });
         if current {
             ctx.set_fonts(compose_fonts());
+            file_labels::fonts_changed(&ctx);
             ctx.request_repaint();
         }
     });
