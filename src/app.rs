@@ -109,8 +109,8 @@ pub struct CockpitApp {
     cfg_dirty: bool,
     last_save: Instant,
     last_layout: Option<crate::workspace::Layout>,
-    /// Job -> (tab that requested it, start inline rename on the created item).
-    job_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
+    /// New-from-template explicitly opens the inline editor once the file exists.
+    template_jobs: std::collections::HashMap<JobId, TabId>,
     /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
     /// that clipboard content is cleared only if the move completes.
     cut_jobs: std::collections::HashMap<JobId, u64>,
@@ -206,7 +206,7 @@ impl CockpitApp {
             cfg_dirty: cfg_migrated,
             last_save: Instant::now(),
             last_layout: None,
-            job_tabs: Default::default(),
+            template_jobs: Default::default(),
             cut_jobs: Default::default(),
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
@@ -254,7 +254,7 @@ impl CockpitApp {
             let ids: Vec<_> = self
                 .ws
                 .all_tabs()
-                .filter(|t| reload.contains(&t.location))
+                .filter(|t| reload.iter().any(|d| t.affected_by(d)))
                 .map(|t| t.id)
                 .collect();
             for id in ids {
@@ -322,9 +322,13 @@ impl CockpitApp {
     fn request_listing(&mut self, id: TabId, refresh: bool) {
         let show_hidden = self.cfg.show_hidden;
         let ignore = self.cfg.search_ignore.clone();
+        let highlight = self.egui_fonts
+            && self.cfg.highlight_new_files
+            && self.ws.panels.iter().any(|panel| panel.tab().id == id);
         let Some(tab) = self.ws.find_tab_mut(id) else {
             return;
         };
+        crate::new_files::NewFiles::begin_load(tab, refresh, highlight);
         tab.generation += 1;
         // A ready directory remains usable while its replacement is being enumerated.
         if !(refresh && tab.listing.state == ScanState::Done && !tab.query.flatten) {
@@ -343,7 +347,7 @@ impl CockpitApp {
         };
         let expanded: Vec<PathBuf> =
             if matches!(tab.prefs.mode, ViewMode::Tree | ViewMode::Columns) && !tab.query.flatten {
-                tab.tree_expanded.iter().cloned().collect()
+                tab.watched_children().cloned().collect()
             } else {
                 vec![]
             };
@@ -571,28 +575,6 @@ impl CockpitApp {
             t.pending_cursor = Some(came_from);
         }
         self.load_tab(tab_id);
-    }
-
-    fn submit(&mut self, req: OpRequest) -> JobId {
-        self.submit_for(req, false)
-    }
-
-    /// Submit an operation on behalf of the focused tab; created items get selected there
-    /// (and renamed inline when `rename` is set) once its listing refreshes.
-    fn submit_for(&mut self, req: OpRequest, rename: bool) -> JobId {
-        let tab = self.ws.tab().id;
-        let id = self.ops.submit(req);
-        self.job_tabs.insert(id, (tab, rename));
-        id
-    }
-
-    fn submit_selected(
-        &mut self,
-        selected: SelectedSources,
-        request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
-    ) {
-        let job = self.ops.submit_selected(selected, request);
-        self.job_tabs.insert(job, (self.ws.tab().id, false));
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -844,6 +826,10 @@ impl CockpitApp {
                 let s = if self.cfg.show_hidden { "Showing hidden files" } else { "Hiding hidden files" };
                 self.toast(s);
             }
+            ToggleHighlightNewFiles => {
+                self.cfg.highlight_new_files = !self.cfg.highlight_new_files;
+                self.cfg_dirty = true;
+            }
             ToggleFoldersFirst => {
                 self.cfg.folders_first = !self.cfg.folders_first;
                 self.cfg_dirty = true;
@@ -960,10 +946,10 @@ impl CockpitApp {
                     let dest_dir = self.current_dir();
                     if c.cut {
                         let clip_gen = self.clipboard.generation();
-                        let job = self.submit(OpRequest::Move { sources: c.paths, dest_dir });
+                        let job = self.ops.submit(OpRequest::Move { sources: c.paths, dest_dir });
                         self.cut_jobs.insert(job, clip_gen);
                     } else {
-                        self.submit(OpRequest::Copy { sources: c.paths, dest_dir });
+                        self.ops.submit(OpRequest::Copy { sources: c.paths, dest_dir });
                     }
                 }
             }
@@ -992,7 +978,7 @@ impl CockpitApp {
                 if sources.is_empty() {
                     return;
                 }
-                self.submit(if id == CopyToOtherPanel {
+                self.ops.submit(if id == CopyToOtherPanel {
                     OpRequest::Copy { sources, dest_dir }
                 } else {
                     OpRequest::Move { sources, dest_dir }
@@ -1083,13 +1069,13 @@ impl CockpitApp {
                 let sources = self.targets();
                 if !sources.is_empty() {
                     let dest_dir = self.current_dir();
-                    self.submit(OpRequest::Link { sources, dest_dir });
+                    self.ops.submit(OpRequest::Link { sources, dest_dir });
                 }
             }
             Duplicate => {
                 let sources = self.targets();
                 if !sources.is_empty() {
-                    self.submit(OpRequest::Duplicate { sources });
+                    self.ops.submit(OpRequest::Duplicate { sources });
                 }
             }
             ExtractHere | ExtractToOtherPanel => {
@@ -1396,21 +1382,23 @@ impl CockpitApp {
                 }
             }
             Action::Copy { sources, dest_dir } => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                self.ops.submit(OpRequest::Copy { sources, dest_dir });
             }
             Action::Move { sources, dest_dir } => {
-                self.submit(OpRequest::Move { sources, dest_dir });
+                self.ops.submit(OpRequest::Move { sources, dest_dir });
             }
             Action::Link { sources, dest_dir } => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                self.ops.submit(OpRequest::Link { sources, dest_dir });
             }
             Action::TrashPaths(paths) => {
                 self.move_cursor_off(paths.paths());
-                self.submit_selected(paths, |paths| OpRequest::Trash { paths });
+                self.ops
+                    .submit_selected(paths, |paths| OpRequest::Trash { paths });
             }
             Action::DeletePaths(paths) => {
                 self.move_cursor_off(paths.paths());
-                self.submit_selected(paths, |paths| OpRequest::Delete { paths });
+                self.ops
+                    .submit_selected(paths, |paths| OpRequest::Delete { paths });
             }
             Action::RenameMany(items) => {
                 let items: Vec<_> = items
@@ -1422,37 +1410,35 @@ impl CockpitApp {
                     })
                     .collect();
                 if !items.is_empty() {
-                    self.submit(OpRequest::Rename { items });
+                    self.ops.submit(OpRequest::Rename { items });
                 }
             }
             Action::CreateFolder { dir, name } => {
-                self.submit(OpRequest::CreateDir {
+                self.ops.submit(OpRequest::CreateDir {
                     path: dir.join(&name),
                 });
             }
             Action::CreateFile { dir, name } => {
-                self.submit(OpRequest::CreateFile {
+                self.ops.submit(OpRequest::CreateFile {
                     path: dir.join(&name),
                 });
             }
             Action::CreateFromTemplate { template, dir } => {
-                self.submit_for(
-                    OpRequest::FromTemplate {
-                        template,
-                        dest_dir: dir,
-                    },
-                    true,
-                );
+                let job = self.ops.submit(OpRequest::FromTemplate {
+                    template,
+                    dest_dir: dir,
+                });
+                self.template_jobs.insert(job, self.ws.tab().id);
             }
             Action::Extract { archives, dest_dir } => {
-                self.submit(OpRequest::Extract { archives, dest_dir });
+                self.ops.submit(OpRequest::Extract { archives, dest_dir });
             }
             Action::Compress {
                 sources,
                 dest,
                 format,
             } => {
-                self.submit(OpRequest::Compress {
+                self.ops.submit(OpRequest::Compress {
                     sources,
                     dest,
                     format,
@@ -1623,6 +1609,7 @@ impl CockpitApp {
                             .iter()
                             .position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
                     });
+                    t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
                     t.visible_dirty = true;
                     if !finished {
@@ -1681,11 +1668,21 @@ impl CockpitApp {
                     listing,
                 } => {
                     if let Some(t) = self.ws.find_tab_mut(tab) {
-                        // drop late replies: older generation, or folder collapsed/left meanwhile
-                        if t.generation == generation
-                            && t.tree_expanded.contains(&dir)
-                            && dir.starts_with(&t.location)
+                        if t.generation != generation {
+                            continue;
+                        }
+                        if t.columns_active()
+                            && let Some(column) =
+                                t.column_ancestors.iter_mut().find(|c| c.path == dir)
                         {
+                            t.new_files
+                                .replacing(&dir, &column.source.listing, &listing);
+                            column.refresh(listing, &self.cfg, &|p| self.dirs.stats(p));
+                            t.visible_dirty = true;
+                        } else if t.tree_expanded.contains(&dir) && dir.starts_with(&t.location) {
+                            if let Some(old) = t.tree_children.get(&dir) {
+                                t.new_files.replacing(&dir, old, &listing);
+                            }
                             t.tree_children.insert(dir, listing);
                             t.visible_dirty = true;
                         }
@@ -1699,11 +1696,7 @@ impl CockpitApp {
                     let ids: Vec<TabId> = self
                         .ws
                         .all_tabs()
-                        .filter(|t| {
-                            t.location == dir
-                                || t.tree_expanded.contains(&dir)
-                                || (t.query.flatten && dir.starts_with(&t.location))
-                        })
+                        .filter(|t| t.affected_by(&dir))
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
@@ -1742,6 +1735,22 @@ impl CockpitApp {
                 if crate::fs::starred::remap(&mut self.user.starred, moves) {
                     self.user_dirty = true;
                 }
+                if let UndoRecord::Renames(pairs) = &u {
+                    let renamed: std::collections::HashMap<_, _> =
+                        pairs.iter().map(|(new, old)| (old, new)).collect();
+                    for t in self.ws.all_tabs_mut() {
+                        t.selection = t
+                            .selection
+                            .drain()
+                            .map(|p| renamed.get(&p).copied().cloned().unwrap_or(p))
+                            .collect();
+                        for path in [&mut t.cursor, &mut t.anchor].into_iter().flatten() {
+                            if let Some(&new) = renamed.get(path) {
+                                path.clone_from(new);
+                            }
+                        }
+                    }
+                }
                 self.undo_stack.push(u);
                 if self.undo_stack.len() > 50 {
                     self.undo_stack.remove(0);
@@ -1752,13 +1761,14 @@ impl CockpitApp {
             {
                 self.clipboard.clear_if(clip_gen);
             }
-            let origin = self.job_tabs.remove(&id);
-            if let Some((tab, rename)) = origin
-                && !created.is_empty()
+            let origin = self.template_jobs.remove(&id);
+            if let Some(tab) = origin
+                && created.len() == 1
                 && let Some(t) = self.ws.find_tab_mut(tab)
+                && created[0].parent() == Some(t.location.as_path())
             {
-                t.pending_select = created.clone();
-                t.pending_rename = rename && created.len() == 1;
+                t.pending_select = created;
+                t.pending_rename = true;
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
@@ -1769,10 +1779,8 @@ impl CockpitApp {
                 .all_tabs()
                 .filter(|t| {
                     crate::fs::starred::is_virtual(&t.location)
-                        || touched_dirs.iter().any(|d| {
-                            *d == t.location || (t.query.flatten && d.starts_with(&t.location))
-                        })
-                        || origin.is_some_and(|(o, _)| o == t.id && !t.pending_select.is_empty())
+                        || touched_dirs.iter().any(|d| t.affected_by(d))
+                        || origin == Some(t.id) && t.pending_rename
                 })
                 .map(|t| t.id)
                 .collect();
@@ -1880,7 +1888,7 @@ impl CockpitApp {
             if !crate::fs::starred::is_virtual(&t.location) {
                 want.insert(t.location.clone());
             }
-            want.extend(t.tree_expanded.iter().cloned());
+            want.extend(t.watched_children().cloned());
         }
         if self.templates_dir_exists {
             want.insert(mounts::templates_dir());
@@ -1900,7 +1908,15 @@ impl CockpitApp {
         let cfg = &self.cfg;
         let dirs = &self.dirs;
         let stats = |p: &Path| dirs.stats(p);
-        for t in self.ws.all_tabs_mut() {
+        let now = Instant::now();
+        for (t, visible) in self.ws.panels.iter_mut().flat_map(|panel| {
+            let active = panel.active;
+            panel
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .map(move |(i, tab)| (tab, i == active))
+        }) {
             let changed = t.visible_dirty;
             if t.visible_dirty {
                 t.visible = crate::query::compute_visible(t, cfg, &stats);
@@ -1920,6 +1936,7 @@ impl CockpitApp {
                 }
             }
             crate::ui::views::columns::prepare(t, cfg, dirs, changed);
+            crate::new_files::NewFiles::update(t, changed, self.egui_fonts && visible, cfg, now);
         }
     }
 
@@ -2328,11 +2345,11 @@ impl CockpitApp {
                 self.toast("Drop files from other apps onto a regular folder");
             }
             Some(dest_dir) if alt => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                self.ops.submit(OpRequest::Link { sources, dest_dir });
                 self.settle_drop(offer, false);
             }
             Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                self.ops.submit(OpRequest::Copy { sources, dest_dir });
                 self.settle_drop(offer, true);
             }
             Some(dest_dir) => self.actions.push(Action::AskDrop {
@@ -2465,7 +2482,7 @@ impl CockpitApp {
         self.drop_menu = self.queued_menus.pop_front();
         if let Some(op) = op {
             let dest_dir = m.dest_dir;
-            self.submit_selected(m.sources, |sources| match op {
+            self.ops.submit_selected(m.sources, |sources| match op {
                 DropOp::Copy => OpRequest::Copy { sources, dest_dir },
                 DropOp::Move => OpRequest::Move { sources, dest_dir },
                 DropOp::Link => OpRequest::Link { sources, dest_dir },
@@ -2537,7 +2554,7 @@ impl eframe::App for CockpitApp {
             let ids: Vec<TabId> = self
                 .ws
                 .all_tabs()
-                .filter(|t| reload.contains(&t.location))
+                .filter(|t| reload.iter().any(|d| t.affected_by(d)))
                 .map(|t| t.id)
                 .collect();
             for id in ids {
@@ -2943,3 +2960,7 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
     }
     key.name().eq_ignore_ascii_case(name) || key.symbol_or_name().eq_ignore_ascii_case(name)
 }
+
+#[cfg(test)]
+#[path = "app/refresh_tests.rs"]
+mod refresh_tests;

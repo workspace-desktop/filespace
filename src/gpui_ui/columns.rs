@@ -50,7 +50,7 @@ impl Cockpit {
                     div()
                         .p_3()
                         .text_color(color(self.core.theme.text_dim))
-                        .child(match &column.state {
+                        .child(match &column.source.listing.state {
                             crate::model::ScanState::Loading | crate::model::ScanState::Idle => {
                                 "Loading…".to_string()
                             }

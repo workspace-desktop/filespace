@@ -265,6 +265,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Files,
+            "Highlight new files",
+            "Fade in new entries with the accent colour when an open folder changes",
+            Kind::Bool(|c| c.highlight_new_files, |c, v| c.highlight_new_files = v),
+        ),
+        s(
+            Files,
             "Thumbnails",
             "Load image and video thumbnails in views",
             Kind::Bool(|c| c.show_thumbnails, |c, v| c.show_thumbnails = v),

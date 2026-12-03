@@ -535,26 +535,46 @@ pub struct Look {
     pub alt: bool,
 }
 
-pub fn paint_item_bg(
-    painter: &egui::Painter,
-    rect: Rect,
+/// Paint the normal interaction layers above any arrival tint. Only the returned
+/// foreground painter fades, so selection, hover, and the rename editor stay legible.
+fn paint_item(
+    ui: &Ui,
+    tab: &Tab,
+    entry: &Entry,
+    shape: (Rect, f32),
     look: Look,
     focused: bool,
     theme: &Theme,
-    radius: f32,
-) {
+) -> egui::Painter {
+    let (rect, radius) = shape;
+    let mut painter = ui.painter().clone();
     if look.alt && !look.selected {
         painter.rect_filled(rect, radius, theme.alt_row);
     }
-    if look.selected {
-        let c = if focused {
+    let fill = if look.selected {
+        Some(if focused {
             theme.selection
         } else {
             theme.selection.gamma_multiply(0.7)
-        };
-        painter.rect_filled(rect, radius, c);
-    } else if look.hovered {
-        painter.rect_filled(rect, radius, theme.hover);
+        })
+    } else {
+        look.hovered.then_some(theme.hover)
+    };
+    let effect = ui
+        .is_rect_visible(rect)
+        .then(|| tab.new_files.sample(&entry.path, std::time::Instant::now()))
+        .flatten();
+    if let Some(effect) = &effect {
+        let covered = painter.opacity() == 1.0 && fill.is_some_and(|c| c.a() == 255);
+        if !covered {
+            painter.rect_filled(rect, radius, theme.accent.gamma_multiply(effect.tint));
+        }
+        if effect.opacity < 1.0 || (!covered && theme.accent.a() > 0) {
+            ui.ctx().request_repaint_after(effect.repaint_after);
+        }
+    }
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, radius, fill);
     }
     if look.drop {
         painter.rect(
@@ -578,6 +598,10 @@ pub fn paint_item_bg(
             StrokeKind::Inside,
         );
     }
+    if let Some(effect) = effect {
+        painter.multiply_opacity(effect.opacity);
+    }
+    painter
 }
 
 /// Text color for an item.
@@ -1202,8 +1226,30 @@ pub fn scroll_to_cursor(
 
 // ============================================================================ inline rename
 
+#[derive(Clone)]
+struct DrawnRename {
+    frame: u64,
+    displaced: bool,
+    visible_gen: u64,
+    rect: Rect,
+    font: FontId,
+}
+
 /// Inline rename editor over `rect` (screen). Enter/focus loss commits, Escape cancels.
 pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, font: &FontId) {
+    let drawn = DrawnRename {
+        frame: ui.ctx().cumulative_frame_nr(),
+        displaced: false,
+        visible_gen: tab.visible_gen,
+        rect,
+        font: font.clone(),
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab.id)), drawn));
+    draw_rename_editor(ui, sh, tab, rect, font);
+}
+
+fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, font: &FontId) {
     let tab_id = tab.id;
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
@@ -1226,9 +1272,6 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
         ui.ctx().memory_mut(|m| m.request_focus(id));
         r.just_started = false;
     }
-    let frame = ui.ctx().cumulative_frame_nr();
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab_id)), frame));
     let theme = sh.theme;
     ui.painter().rect(
         rect,
@@ -1269,17 +1312,18 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
 
 /// Call once per frame after the rows were drawn: an inline rename whose editor was not drawn
 /// (scrolled away) commits like a focus loss; one whose item vanished is cancelled.
-pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&Entry]) {
+pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &[&Entry]) {
     let Some(r) = &tab.rename else { return };
     let frame = ui.ctx().cumulative_frame_nr();
-    let drawn = ui
-        .ctx()
-        .data(|d| d.get_temp::<u64>(Id::new(("inline_rename_drawn", tab.id))))
-        == Some(frame);
-    if drawn {
+    let id = Id::new(("inline_rename_drawn", tab.id));
+    let drawn = ui.ctx().data(|d| d.get_temp::<DrawnRename>(id));
+    if drawn.as_ref().is_some_and(|last| last.frame == frame) {
         return;
     }
-    if !items.iter().any(|e| e.path == r.path) {
+    let already_checked = drawn
+        .as_ref()
+        .is_some_and(|last| last.displaced && last.visible_gen == tab.visible_gen);
+    if !already_checked && !items.iter().any(|e| e.path == r.path) {
         if !matches!(tab.listing.state, ScanState::Loading | ScanState::Partial) {
             tab.rename = None;
         }
@@ -1287,6 +1331,21 @@ pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&En
     }
     if r.just_started {
         return; // scrolling into view this frame
+    }
+    if let Some(mut last) =
+        drawn.filter(|last| last.displaced || last.visible_gen != tab.visible_gen)
+    {
+        // A sorted insertion can push the edited row off screen. Keep the same widget
+        // alive (keyboard focus, draft and caret), without scrolling to it or painting it.
+        let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(last.rect));
+        clipped.set_clip_rect(Rect::NOTHING);
+        draw_rename_editor(&mut clipped, sh, tab, last.rect, &last.font);
+        if !already_checked {
+            last.displaced = true;
+            last.visible_gen = tab.visible_gen;
+            ui.ctx().data_mut(|d| d.insert_temp(id, last));
+        }
+        return;
     }
     if let Some(r) = tab.rename.take() {
         let text = r.text.trim().to_string();

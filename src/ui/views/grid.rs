@@ -69,7 +69,6 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
             let r0 = ((vp.min.y - PAD) / tile_h).floor().max(0.0) as usize;
             let r1 = (((vp.max.y - PAD) / tile_h).ceil().max(0.0) as usize).min(n_rows);
-            let painter = ui.painter().clone();
             let mut hovered_dir: Option<PathBuf> = None;
             for k in (r0 * cols).min(n)..(r1 * cols).min(n) {
                 let e = items[k];
@@ -92,7 +91,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     drop: out.drop_ok,
                     alt: false,
                 };
-                paint_item_bg(&painter, rect, look, env.focused, theme, 10.0);
+                let painter = paint_item(ui, tab, e, (rect, 10.0), look, env.focused, theme);
 
                 let icon_rect = Rect::from_center_size(
                     egui::pos2(rect.center().x, rect.top() + 7.0 + zoom / 2.0),

@@ -112,6 +112,7 @@ pub struct Config {
     pub compact_paths: bool,
     /// Open GoTo instead of editing the path inline when clicking the path bar.
     pub breadcrumb_popup: bool,
+    pub highlight_new_files: bool,
     pub show_thumbnails: bool,
     pub click_mode: ClickMode,
     pub background_double_click_up: bool,
@@ -184,6 +185,7 @@ impl Default for Config {
             folders_first: true,
             compact_paths: false,
             breadcrumb_popup: false,
+            highlight_new_files: true,
             show_thumbnails: true,
             click_mode: ClickMode::Double,
             background_double_click_up: true,
