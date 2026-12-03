@@ -109,7 +109,7 @@ impl DropView {
                 focused_panel: PANEL,
             };
             egui::CentralPanel::default().show(ui, |ui| {
-                let env = ViewEnv::new(ui, &sh, &self.tab, true, PANEL);
+                let env = ViewEnv::new(ui, &sh, &mut self.tab, true, PANEL);
                 match self.tab.prefs.mode {
                     ViewMode::Details => details::show_with(ui, &mut self.tab, &mut sh, &env),
                     ViewMode::List => list::show_with(ui, &mut self.tab, &mut sh, &env),

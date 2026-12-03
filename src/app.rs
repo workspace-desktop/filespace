@@ -982,6 +982,21 @@ impl CockpitApp {
                 self.cfg.show_extensions = !self.cfg.show_extensions;
                 self.cfg_dirty = true;
             }
+            ToggleSharedBeginnings => {
+                self.cfg.shorten_shared_beginnings = !self.cfg.shorten_shared_beginnings;
+                self.cfg_dirty = true;
+            }
+            ToggleLongNames => {
+                use crate::config::LongNames::*;
+                self.cfg.long_names = match self.cfg.long_names { CutEnd => CutMiddle, CutMiddle => CutEnd };
+                self.cfg_dirty = true;
+            }
+            SharedBeginningThresholds => {
+                let mut options = ui::options::OptionsState::new(&self.cfg);
+                options.category = ui::options::Category::Files;
+                options.search = "Shared beginning: minimum".into();
+                self.popup = Some(Popup::Options(Box::new(options)));
+            }
             ToggleFiles | ToggleFolders => {
                 let t = self.ws.tab_mut();
                 if id == ToggleFiles {

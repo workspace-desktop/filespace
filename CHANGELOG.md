@@ -15,6 +15,8 @@ First public version (0.1.0), not yet tagged.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
 - Free placement in Icons, with optional snapping, spatial keyboard navigation and cleanup.
+- Configurable shortening of repeated file name beginnings in all five egui file views,
+  with a choice of end or middle elision and full names on hover.
 - Inspector previews for images, SVG, text, hex, folders, PDF text, archives, fonts,
   3D models (OBJ, STL, PLY, glTF/GLB, 3MF and STEP, with a 3D/contents toggle; STEP is
   meshed in a resource-limited helper process), Blender thumbnails, and audio/video

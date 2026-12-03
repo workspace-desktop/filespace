@@ -122,19 +122,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(260.);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(
-                                        column
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy(),
-                                    )
-                                    .strong(),
-                                )
-                                .truncate(),
-                            );
+                            file_labels::column_heading(ui, &column.path, sh.cfg);
                             ui.separator();
                             let items = column.entries.iter().collect::<Vec<_>>();
                             match &column.source.listing.state {
@@ -239,7 +227,14 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             rename_editor(ui, sh, tab, text_rect, &env.font);
                                         } else {
                                             let galley = p.layout_job(env.name_job(
-                                                env.display_name(entry),
+                                                env.label(
+                                                    entry,
+                                                    &response,
+                                                    &env.font,
+                                                    text_rect.width(),
+                                                    1,
+                                                    Some(&column.path),
+                                                ),
                                                 sh.theme.text,
                                                 sh.theme.accent,
                                                 &env.font,

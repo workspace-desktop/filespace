@@ -147,6 +147,7 @@ pub struct Tab {
     pub arrangement_scan: bool,
     /// Bumped whenever `visible` is recomputed (sorting or grouping may reorder in place).
     pub visible_gen: u64,
+    pub(crate) label_cache: crate::ui::file_labels::ListingCache,
     /// Group labels collapsed by the user.
     pub collapsed_groups: HashSet<String>,
     // --- selection contract (design doc 6.4): cursor, selection and anchor are independent ---
@@ -222,6 +223,7 @@ impl Tab {
             visible_dirty: true,
             arrangement_scan: true,
             visible_gen: 0,
+            label_cache: Default::default(),
             collapsed_groups: HashSet::new(),
             cursor: None,
             selection: HashSet::new(),

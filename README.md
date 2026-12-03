@@ -54,6 +54,9 @@ a release requirement.
   using the initial tile proportions, so zoom scales the layout and resizing preserves it.
   Newly arrived files take free cells after the existing rows. A drop from another app
   onto the canvas uses the release position once the copy, move or link completes.
+- **Long file names** in the egui views can give more room to the part that identifies
+  a file. For example, a narrow tile can show `[Gr…mo 2] Go Race.mp3`. Hover over a
+  shortened label for the full name. Renaming and searching use the original name.
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
@@ -135,6 +138,33 @@ Enable **Performance overlay** in the main menu or Options to see process RAM (R
 estimated content/cache memory, and rendered FPS. The content estimate includes decoded
 textures, file metadata, and preview text; it excludes GPU/decoder overhead and helper
 processes. FPS measures actual redraws, so it is deliberately low while idle.
+
+### File name display
+
+In **Options → Files & Folders**, **Shorten shared name beginnings** is on by default.
+It takes effect only when a label overflows. Grid uses both lines. List and Tree rows,
+the Details Name column and each Finder-style column use their available width.
+**Shared beginning: minimum files** defaults to **3**, and **Shared beginning: minimum
+length** to **8** graphemes. The command palette can toggle shortening, switch modes
+or open the two minimum settings.
+
+Cockpit uses the longest beginning shared by the minimum number of visible names. It
+prefers a break after whitespace, `-`, `_`, `.`, `]` or `)`, or between letters and digits.
+A partially shared number stays with the title, including leading zeroes. Short prefixes
+like `IMG_` and `Track ` fall below the default minimum. Alternate extensions of the
+same stem alone do not trigger a shared stub. Tree siblings and individual columns
+form separate groups.
+
+The stub keeps two graphemes at either end, or three if the complete title still fits.
+It also keeps surrounding brackets, separators and a trailing bracketed number. In
+a very narrow space the prefix can shrink to a single ellipsis to leave room for the
+title. These stub sizes are fixed.
+
+**Long names** defaults to **Cut the end**. **Cut the middle (keep extension)** retains
+the beginning and ending. Both modes reserve room for the extension on names whose
+shared beginning was shortened. Hidden extensions stay hidden. Right-to-left and mixed
+right-to-left names use the general rule, as do tab titles and the Inspector header.
+Filter matches inside an ellipsis are hidden. Visible matches keep their highlighting.
 
 ## Experimental GPUI edition
 

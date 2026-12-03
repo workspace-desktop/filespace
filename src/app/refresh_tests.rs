@@ -247,4 +247,63 @@ fn watched_and_owned_changes_preserve_open_views() {
             .iter()
             .any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == tint))
     );
+
+    // A real watcher publication must feed the arrangement, visible generation and
+    // sibling prefix index together, in both flowing and free icon layouts.
+    let siblings = [
+        "Zircon Observatory Spectral Survey - Nightfall",
+        "Zircon Observatory Spectral Survey - Meridian",
+        "Zircon Observatory Spectral Survey - Aurora",
+        "Zircon Observatory Spectral Survey - Dawn",
+    ]
+    .map(|n| sub.join(format!("{n}.txt")));
+    for file in &siblings[..2] {
+        fs::write(file, "").unwrap();
+    }
+    until(&mut app, |a| {
+        a.ws.tab().entry(&siblings[1]).is_some() && a.ws.tab().entry(&siblings[0]).is_some()
+    });
+    app.run(&ctx, CommandId::ViewGrid);
+    app.run(&ctx, CommandId::SortManual);
+    app.recompute_visible();
+    app.reorder(first, vec![siblings[0].clone()], Some(siblings[1].clone()));
+    app.cfg.shared_beginning_min_files = 3;
+    app.recompute_visible();
+    for (free, new) in [(false, &siblings[2]), (true, &siblings[3])] {
+        if free {
+            app.run(&ctx, CommandId::FreePlacement);
+            app.recompute_visible();
+            drop(frame(&mut app));
+            let canvas = app.ws.tab().canvas.as_ref().unwrap().as_ref().clone();
+            app.arrangements.set_canvas(&sub, canvas);
+        }
+        fs::write(new, "").unwrap();
+        until(&mut app, |a| a.ws.tab().entry(new).is_some());
+        let rank = app.arrangements.ranks(&sub);
+        assert_eq!(
+            rank.get(Path::new(new.file_name().unwrap())),
+            Some(&(rank.len() - 1))
+        );
+        let tab = app.ws.tab();
+        assert!(tab.new_files.sample(new, Instant::now()).is_some());
+        if free {
+            assert_eq!(
+                tab.canvas.as_ref().unwrap().point(new),
+                app.arrangements.canvas(&sub).unwrap().point(new)
+            );
+            assert!(tab.canvas.as_ref().unwrap().point(new).is_some());
+        } else {
+            assert_eq!(
+                tab.listing.entries[*tab.visible.order.last().unwrap()].path,
+                *new
+            );
+        }
+        let generation = tab.visible_gen;
+        let groups = ui::file_labels::ListingCache::for_tab(&ctx, app.ws.tab_mut(), &app.cfg);
+        assert!(groups.prefix(app.ws.tab().entry(new).unwrap(), None) > 0);
+        app.recompute_visible();
+        assert_eq!(generation, app.ws.tab().visible_gen);
+        let same = ui::file_labels::ListingCache::for_tab(&ctx, app.ws.tab_mut(), &app.cfg);
+        assert!(Arc::ptr_eq(&groups, &same));
+    }
 }

@@ -76,6 +76,13 @@ pub enum InspectorDock {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LongNames {
+    #[default]
+    CutEnd,
+    CutMiddle,
+}
+
 /// User options. Every field has a serde default so old/partial files keep loading.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -118,6 +125,10 @@ pub struct Config {
     // files
     pub show_hidden: bool,
     pub show_extensions: bool,
+    pub shorten_shared_beginnings: bool,
+    pub long_names: LongNames,
+    pub shared_beginning_min_files: usize,
+    pub shared_beginning_min_length: usize,
     pub folders_first: bool,
     pub compact_paths: bool,
     /// Open GoTo instead of editing the path inline when clicking the path bar.
@@ -198,6 +209,10 @@ impl Default for Config {
             show_diagnostics: false,
             show_hidden: false,
             show_extensions: true,
+            shorten_shared_beginnings: true,
+            long_names: LongNames::CutEnd,
+            shared_beginning_min_files: 3,
+            shared_beginning_min_length: 8,
             folders_first: true,
             compact_paths: false,
             breadcrumb_popup: false,

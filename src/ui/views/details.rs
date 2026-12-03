@@ -357,7 +357,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 let text_w = (rect.left() + nx1 - text_x - 6.0).max(10.0);
                 let cut = env.is_cut(&e.path);
                 let selected_before = tab.selection.contains(&e.path);
-                let name = env.display_name(e);
+                let name = env.label(e, &resp, &env.font, text_w, 1, None);
                 let job_color = item_text_color(theme, selected_before, cut);
                 let accent = if selected_before {
                     theme.selection_text
