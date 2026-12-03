@@ -557,10 +557,14 @@ fn write_pipe(fd: OwnedFd, data: &[u8]) {
     }
 }
 
-/// Read a pipe until EOF, `limit` bytes or 10 s; `None` on errors or timeout.
-fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> Option<Vec<u8>> {
+/// Read a complete offer within the byte and time limits.
+fn read_pipe(
+    r: &mut std::io::PipeReader,
+    limit: u64,
+    closing: &AtomicBool,
+) -> Result<Vec<u8>, &'static str> {
     if !set_nonblocking(r) {
-        return None;
+        return Err("Could not read the dropped files");
     }
     let (mut buf, mut chunk, deadline) = (
         Vec::new(),
@@ -569,25 +573,23 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
     );
     loop {
         if closing.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return None;
+            return Err("Could not read the dropped files");
         }
         match r.read(&mut chunk) {
-            Ok(0) => return Some(buf),
+            Ok(0) => return Ok(buf),
             Ok(n) => {
-                buf.extend_from_slice(&chunk[..n.min((limit as usize).saturating_sub(buf.len()))]);
-                if buf.len() as u64 >= limit {
-                    // the last line may be cut mid-URI (and name a different, shorter path)
-                    buf.truncate(buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
-                    return Some(buf);
+                if buf.len() as u64 + n as u64 > limit {
+                    return Err("Dropped file list exceeds the byte limit");
                 }
+                buf.extend_from_slice(&chunk[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if !wait_fd(r, libc::POLLIN, deadline) {
-                    return None;
+                    return Err("Could not read the dropped files");
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(_) => return Err("Could not read the dropped files"),
         }
     }
 }
@@ -1043,10 +1045,6 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
         .name("cockpit-dnd-read".into())
         .spawn(move || {
             let offer = worker_offer;
-            let Some(buf) = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing) else {
-                sh.reject_read(id, &offer, &worker_conn, "Could not read the dropped files");
-                return;
-            };
             let action = offer
                 .data::<OfferData>()
                 .map_or(0, |d| d.action.load(Ordering::Acquire));
@@ -1055,7 +1053,15 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
             let paths = if action == 0 {
                 Vec::new()
             } else {
-                parse_uri_list(&buf)
+                match read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing)
+                    .and_then(|buf| parse_uri_list(&buf))
+                {
+                    Ok(paths) => paths,
+                    Err(message) => {
+                        sh.reject_read(id, &offer, &worker_conn, message);
+                        return;
+                    }
+                }
             };
             // Only a negotiated Copy can be acknowledged at submission. Finishing a Move
             // would let the source delete its files while Cockpit still needs them.
@@ -1111,7 +1117,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     if !scheme.eq_ignore_ascii_case("file") {
         return None;
     }
-    let rest = rest.split(['#', '?']).next()?;
+    if rest.contains(['#', '?']) {
+        return None;
+    }
     let path = match rest.strip_prefix("//") {
         Some(auth) => {
             let slash = auth.find('/')?;
@@ -1132,17 +1140,26 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
-pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
-    // a source could pack millions of tiny lines into the size limit: dedupe and cap
+pub fn parse_uri_list(data: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
     let mut seen = std::collections::HashSet::new();
-    data.split(|&b| b == b'\n')
-        .filter_map(|line| std::str::from_utf8(line).ok())
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(uri_to_path)
-        .filter(|p| seen.insert(p.clone()))
-        .take(MAX_DROP_PATHS)
-        .collect()
+    let mut paths = Vec::new();
+    for line in data.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let path = std::str::from_utf8(line)
+            .ok()
+            .and_then(uri_to_path)
+            .ok_or("Drop contains an invalid or non-local file URI")?;
+        if seen.insert(path.clone()) {
+            if paths.len() == MAX_DROP_PATHS {
+                return Err("Too many files in one drop");
+            }
+            paths.push(path);
+        }
+    }
+    Ok(paths)
 }
 
 #[cfg(test)]
@@ -1204,30 +1221,38 @@ mod tests {
     #[test]
     fn uri_lists_are_deduplicated_and_capped() {
         assert_eq!(
-            parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n"),
+            parse_uri_list(b"file:///a\r\nfile:///a\r\nfile:///b\r\n").unwrap(),
             vec![PathBuf::from("/a"), PathBuf::from("/b")]
         );
-        let many: String = (0..MAX_DROP_PATHS + 50)
+        let mut many: String = (0..MAX_DROP_PATHS)
             .map(|i| format!("file:///f{i}\n"))
             .collect();
-        assert_eq!(parse_uri_list(many.as_bytes()).len(), MAX_DROP_PATHS);
+        assert_eq!(
+            parse_uri_list(many.as_bytes()).unwrap().len(),
+            MAX_DROP_PATHS
+        );
+        many.push_str("file:///extra\n");
+        assert_eq!(
+            parse_uri_list(many.as_bytes()),
+            Err("Too many files in one drop")
+        );
     }
 
     #[test]
-    fn truncated_offers_keep_complete_lines() {
+    fn read_pipe_rejects_overflow_and_accepts_exact_limit() {
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\nfile:///home/u/report.pdf\n")
             .unwrap();
         drop(w);
         assert_eq!(
-            read_pipe(&mut r, 20, &AtomicBool::new(false)).unwrap(),
-            b"file:///a\n"
+            read_pipe(&mut r, 20, &AtomicBool::new(false)),
+            Err("Dropped file list exceeds the byte limit")
         );
         let (mut r, mut w) = std::io::pipe().unwrap();
         w.write_all(b"file:///a\n").unwrap();
         drop(w);
         assert_eq!(
-            read_pipe(&mut r, 1 << 20, &AtomicBool::new(false)).unwrap(),
+            read_pipe(&mut r, 10, &AtomicBool::new(false)).unwrap(),
             b"file:///a\n"
         );
     }
@@ -1257,7 +1282,9 @@ mod tests {
         assert_eq!(uri_to_path("file:///x/y"), Some("/x/y".into()));
         assert_eq!(uri_to_path("file://localhost/x%20y"), Some("/x y".into()));
         assert_eq!(uri_to_path("file:/x/y"), Some("/x/y".into()));
-        assert_eq!(uri_to_path("file:///x/y#frag"), Some("/x/y".into()));
+        assert_eq!(uri_to_path("file:///x/y#frag"), None);
+        assert_eq!(uri_to_path("file:///x/y?q"), None);
+        assert_eq!(uri_to_path("file:///x%23y%3Fz"), Some("/x#y?z".into()));
         assert_eq!(uri_to_path("file:///x/%zz%4"), Some("/x/%zz%4".into()));
         assert_eq!(uri_to_path("file://otherhost/x"), None);
         assert_eq!(uri_to_path("https://example.com/x"), None);
@@ -1269,14 +1296,22 @@ mod tests {
 
     #[test]
     fn uri_list_parsing() {
-        let body = b"# a comment\r\nfile:///a%20b\r\n\r\nhttps://example.com/\r\nfile:///c\nfile:///d%23e\r\n";
+        let body = b"# a comment\r\nfile:///a%20b\r\n\r\nfile:///c\nfile:///d%23e\r\n";
         assert_eq!(
-            parse_uri_list(body),
+            parse_uri_list(body).unwrap(),
             vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]
         );
-        assert!(parse_uri_list(b"").is_empty());
+        assert!(parse_uri_list(b"").unwrap().is_empty());
         // Malformed input must not be rewritten into another local filename.
-        assert!(parse_uri_list(b"file:///bad\xffname\nfile:///bad%00name").is_empty());
+        for invalid in [
+            b"file:///bad\xffname".as_slice(),
+            b"file:///bad%00name",
+            b"https://example.com/",
+            b"file:///u/C#/x",
+            b"file:///u/a?b",
+        ] {
+            assert!(parse_uri_list(&[b"file:///valid\n", invalid].concat()).is_err());
+        }
     }
 
     #[test]
@@ -1293,7 +1328,7 @@ mod tests {
         assert_eq!(p.for_mime("text/plain"), Some(&b"/a b\n/c"[..]));
         assert_eq!(p.for_mime("image/png"), None);
         assert_eq!(
-            parse_uri_list(&p.uri_list),
+            parse_uri_list(&p.uri_list).unwrap(),
             vec![PathBuf::from("/a b"), "/c".into()]
         );
     }
