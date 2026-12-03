@@ -145,52 +145,81 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
     ))
 }
 
-/// Make the AppImage the user confirmed executable and run exactly that file: the opened
-/// descriptor must still match `expected` (same file, unchanged); it is then chmodded
-/// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
+/// Keep a private, read-only snapshot under its real filename. AppImage runtimes
+/// reopen the path of /proc/self/exe to mount the embedded filesystem.
+fn appimage_snapshot(
+    source: &std::fs::File,
+    path: &Path,
+    expected: FileStamp,
+) -> Result<(tempfile::TempDir, PathBuf), String> {
+    use std::os::fd::AsRawFd;
+    let changed = "the file changed after you confirmed, so it was not run";
+    let before = source.metadata().map_err(|e| e.to_string())?;
+    if FileStamp::of(&before) != expected {
+        return Err(changed.into());
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("cockpit-appimage-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .map_err(|e| e.to_string())?;
+    let image = dir
+        .path()
+        .join(path.file_name().ok_or("missing AppImage name")?);
+    let mut copy = std::fs::File::create_new(&image).map_err(|e| e.to_string())?;
+    // FICLONE copies the file atomically on filesystems supporting reflinks.
+    // SAFETY: both descriptors remain open throughout the ioctl.
+    if unsafe { libc::ioctl(copy.as_raw_fd(), libc::FICLONE, source.as_raw_fd()) } < 0 {
+        std::io::copy(&mut source.take(before.len()), &mut copy).map_err(|e| e.to_string())?;
+    }
+    if FileStamp::of(&source.metadata().map_err(|e| e.to_string())?) != expected
+        || copy.metadata().map_err(|e| e.to_string())?.len() != before.len()
+    {
+        return Err(changed.into());
+    }
+    copy.set_permissions(std::fs::Permissions::from_mode(0o500))
+        .map_err(|e| e.to_string())?;
+    Ok((dir, image))
+}
+
+/// Enable execution on the confirmed file and launch its isolated snapshot.
 pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
-    let f = open_regular_file(path).map_err(|e| e.to_string())?;
-    let m = f.metadata().map_err(|e| e.to_string())?;
+    use std::os::fd::AsRawFd;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let source = open_regular_file(&path).map_err(|e| e.to_string())?;
+    let (dir, image) = appimage_snapshot(&source, &path, expected)?;
+    let m = source.metadata().map_err(|e| e.to_string())?;
     if FileStamp::of(&m) != expected {
         return Err("the file changed after you confirmed, so it was not run".into());
     }
     let mode = m.permissions().mode();
-    // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
     let new = (mode & !0o6000) | (mode & 0o444) >> 2;
     if new & 0o111 == 0 {
         return Err("the file is not readable".into());
     }
-    f.set_permissions(std::fs::Permissions::from_mode(new))
+    source
+        .set_permissions(std::fs::Permissions::from_mode(new))
         .map_err(|e| e.to_string())?;
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
-    // started with one closed, the file itself could have been opened as 0, 1 or 2)
-    // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
-    let dup = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-    if dup < 0 {
+    // A snapshot on another mount must still honor execute access (including
+    // noexec) on the original. Check the descriptor so a rename cannot redirect it.
+    // SAFETY: the empty C string and open source descriptor are valid.
+    if unsafe {
+        libc::faccessat(
+            source.as_raw_fd(),
+            c"".as_ptr(),
+            libc::X_OK,
+            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+        )
+    } != 0
+    {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    // SAFETY: `dup` is a fresh descriptor owned by nobody else
-    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
-    let fd = owned.as_raw_fd();
-    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    let mut cmd = Command::new(image);
     cmd.arg0(&path);
     if let Some(parent) = path.parent() {
         cmd.current_dir(parent);
     }
-    // the child keeps the descriptor across exec, so an interpreter (#!) can open it too
-    // SAFETY: fcntl on an inherited descriptor is async-signal-safe
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))
+    spawn_command_keeping(cmd, Some(dir)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Run AppImages directly; open other files with the default application. Never waits for the child.
@@ -355,18 +384,27 @@ pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String>
     spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
 }
 
-fn spawn_command(mut cmd: Command) -> Result<(), String> {
+fn spawn_command(cmd: Command) -> Result<(), String> {
+    spawn_command_keeping(cmd, None)
+}
+
+fn spawn_command_keeping(
+    mut cmd: Command,
+    snapshot: Option<tempfile::TempDir>,
+) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("reaper".into())
         .stack_size(64 * 1024)
         .spawn(move || {
             let _ = child.wait();
-        });
+            drop(snapshot);
+        })
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1818,18 +1856,29 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_snapshot_is_independent_of_in_place_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.AppImage");
+        std::fs::write(&path, b"confirmed").unwrap();
+        let file = open_regular_file(&path).unwrap();
+        let (_dir, snapshot) = appimage_snapshot(&file, &path, file_id(&path).unwrap()).unwrap();
+        std::fs::write(&path, b"new bytes").unwrap();
+        assert_eq!(std::fs::read(snapshot).unwrap(), b"confirmed");
+    }
+
+    #[test]
     fn executable_appimage_runs_directly_with_literal_path_and_parent_cwd() {
         let dir = std::env::temp_dir().join(format!("cockpit-appimage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         assert!(open_default(&app).unwrap_err().contains("not executable"));
-        // the confirmed file runs through its descriptor, with its own path and folder
+        // the confirmed snapshot runs with the original working directory
         let id = file_id(&app).unwrap();
         run_appimage(&app, id).unwrap();
         assert_eq!(
@@ -1862,7 +1911,7 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         assert!(!dir.join("launched").exists());
