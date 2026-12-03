@@ -157,6 +157,9 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
                 let frac = progress_fraction(j);
                 progress_bar(ui, frac, t);
                 let mut parts = Vec::new();
+                if let Some(fraction) = j.item_fraction {
+                    parts.push(format!("{:.0}% of this file", fraction * 100.));
+                }
                 if j.total_bytes > 0 {
                     parts.push(format!(
                         "{} of {}",
@@ -290,6 +293,11 @@ fn progress_bar(ui: &mut egui::Ui, frac: Option<f32>, t: &Theme) {
 
 /// Progress in 0..1 by bytes when known, else by items; `None` = indeterminate.
 pub fn progress_fraction(j: &JobStatus) -> Option<f32> {
+    if let Some(f) = j.item_fraction
+        && j.total_items > 0
+    {
+        return Some(((j.done_items as f32 + f) / j.total_items as f32).min(1.));
+    }
     if j.total_bytes > 0 {
         Some((j.done_bytes as f64 / j.total_bytes as f64).clamp(0.0, 1.0) as f32)
     } else if j.total_items > 0 {
@@ -521,6 +529,7 @@ mod tests {
             id: 1,
             title: String::new(),
             state: JobState::Running,
+            item_fraction: None,
             total_bytes: total_b,
             done_bytes: done_b,
             total_items: total_i,

@@ -4,6 +4,7 @@ pub mod archive;
 pub mod clipboard;
 pub mod dirload;
 pub mod launch;
+pub mod media_edit;
 pub mod mounts;
 pub mod ops;
 mod ops_ident;

@@ -40,12 +40,15 @@ use std::time::{Duration, Instant};
 
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::ops_ident::{self as ident, Ident, XEnd};
-use crate::fs::templates;
+use crate::fs::{media_edit, templates};
 
 pub type JobId = u64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpRequest {
+    Convert {
+        jobs: Vec<media_edit::Job>,
+    },
     Copy {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
@@ -144,6 +147,8 @@ pub struct JobStatus {
     /// Human title, e.g. "Copying 12 items to Documents".
     pub title: String,
     pub state: JobState,
+    /// Encoded fraction of the current media item.
+    pub item_fraction: Option<f32>,
     pub total_bytes: u64,
     pub done_bytes: u64,
     pub total_items: u64,
@@ -236,6 +241,7 @@ fn capture_selection(task: &Task) -> Selection {
             | OpRequest::Link { sources, .. }
             | OpRequest::Duplicate { sources }
             | OpRequest::Compress { sources, .. } => sources.iter().collect(),
+            OpRequest::Convert { jobs } => jobs.iter().map(|j| &j.source).collect(),
             OpRequest::Extract { archives, .. } => archives.iter().collect(),
             OpRequest::Trash { paths } | OpRequest::Delete { paths } => paths.iter().collect(),
             OpRequest::Rename { items } => items.iter().map(|(p, _)| p).collect(),
@@ -356,6 +362,7 @@ impl OpService {
             id,
             title,
             state: JobState::Preparing,
+            item_fraction: None,
             total_bytes: 0,
             done_bytes: 0,
             total_items: 0,
@@ -494,6 +501,18 @@ impl Drop for OpService {
             let _ = s.decide.send((ConflictChoice::Cancel, false));
         }
         self.tx = None;
+        // Give a running encoder time to reap its process group and unlink its staging
+        // file on ordinary shutdown. A hung filesystem must not hold the window open.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self
+            .shared
+            .lock()
+            .iter()
+            .any(|s| s.status.item_fraction.is_some() && !s.status.state.is_finished())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -545,6 +564,10 @@ fn title_for(task: &Task, undo: bool) -> String {
                 format!("Creating “{}”", display_name(template))
             }
             OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
+            OpRequest::Convert { jobs } => match jobs.as_slice() {
+                [one] => format!("Converting “{}”", display_name(&one.source)),
+                many => format!("Converting {} files", many.len()),
+            },
             OpRequest::Compress { sources, dest, .. } => {
                 format!("Compressing {} to “{}”", what(sources), display_name(dest))
             }
@@ -937,6 +960,7 @@ impl<'a> Runner<'a> {
             | Task::Req(OpRequest::CreateFile { .. })
             | Task::Req(OpRequest::FromTemplate { .. })
             | Task::Req(OpRequest::Extract { .. })
+            | Task::Req(OpRequest::Convert { .. })
             | Task::Req(OpRequest::Compress { .. }) => {
                 if self.undo_replaced.is_empty() {
                     UndoRecord::Created(self.undo_created.clone())
@@ -1023,6 +1047,10 @@ impl<'a> Runner<'a> {
             }
             Task::Req(OpRequest::Extract { archives, dest_dir }) => {
                 self.extract_all(&archives, &dest_dir)
+            }
+            Task::Req(OpRequest::Convert { jobs }) => {
+                self.convert(&jobs);
+                None
             }
             Task::Req(OpRequest::Compress {
                 sources,
@@ -2035,8 +2063,24 @@ impl<'a> Runner<'a> {
     /// Move `p` to the trash and identify the exact entry created for it. `Ok(None)`: it is
     /// in the trash, but which entry is ours could not be determined.
     fn trash_one(&mut self, p: &Path) -> Result<Option<TrashRef>, String> {
+        self.trash_one_checked(p, None)
+    }
+
+    fn trash_one_checked(
+        &mut self,
+        p: &Path,
+        expected: Option<Ident>,
+    ) -> Result<Option<TrashRef>, String> {
         let original = trash_path_of(p);
         let before = trash_bk::list().map(|v| trash_ids(&v));
+        if let Some(expected) = expected {
+            if let Err(e) = &before {
+                return Err(format!("Cannot read Trash ({e})"));
+            }
+            if !fs::symlink_metadata(p).is_ok_and(|m| expected.unchanged(&m)) {
+                return Err("Source changed during conversion".into());
+            }
+        }
         trash_bk::delete(p)?;
         let (Ok(before), Ok(after)) = (before, trash_bk::list()) else {
             return Ok(None);
@@ -2234,6 +2278,94 @@ impl<'a> Runner<'a> {
         self.progressed = true;
         self.created.push(p.clone());
         self.note_created(&p);
+    }
+
+    fn convert(&mut self, jobs: &[media_edit::Job]) {
+        self.st.total_items = jobs.len() as u64;
+        self.set_state(JobState::Running);
+        for job in jobs {
+            if self.canceled() {
+                break;
+            }
+            self.st.item_fraction = Some(0.);
+            self.set_current(&job.source);
+            self.flush(true);
+            let result = self.convert_one(job);
+            match result {
+                Ok((path, id)) => {
+                    self.touch(path.parent());
+                    self.progressed = true;
+                    self.undo_created.push((path.clone(), id));
+                    if let Some(dir) = path.parent()
+                        && let Err(e) = ident::sync_dir(dir)
+                    {
+                        self.err(
+                            dir,
+                            format!("Converted file published; could not sync its folder ({e})"),
+                        );
+                    }
+                    self.created.push(path);
+                }
+                Err(message) if !self.canceled() => self.err(&job.source, message),
+                Err(_) => break,
+            }
+            self.st.item_fraction = Some(0.);
+            self.item_done();
+        }
+    }
+
+    fn convert_one(&mut self, job: &media_edit::Job) -> Result<(PathBuf, Ident), String> {
+        let id = self
+            .selected
+            .get(&job.source)
+            .copied()
+            .flatten()
+            .ok_or(CHANGED_MSG)?;
+        let stage = media_edit::encode(job, id, &self.cancel.clone(), |fraction| {
+            self.st.item_fraction = Some(fraction);
+            self.flush(false);
+        })?;
+        if self.canceled() {
+            return Err("Canceled".into());
+        }
+        let output_id = stage.output_identity().map_err(|e| io_msg(&e))?;
+        if job.save == media_edit::Save::ReplaceOriginal {
+            let dest = job.source.with_extension(job.container().ext());
+            let replacement = if dest != job.source && exists_nofollow(&dest) {
+                Err("The destination name is occupied".into())
+            } else {
+                self.trash_one_checked(&job.source, Some(stage.source_id))
+            };
+            match replacement {
+                Ok(receipt) => {
+                    self.progressed = true;
+                    self.touch(job.source.parent());
+                    let published = stage.publish(&dest);
+                    if let Some(r) = receipt {
+                        if published.is_ok() || self.restore_ref(&r).is_err() {
+                            self.undo_replaced.push(r);
+                        }
+                    } else {
+                        self.err(&job.source,"Original is in the Trash; restore it manually because its entry could not be identified");
+                    }
+                    match published {
+                        Ok(()) => return Ok((dest, output_id)),
+                        Err(e) => self.err(
+                            &dest,
+                            format!("Could not publish replacement ({e}); saving a new copy"),
+                        ),
+                    }
+                }
+                Err(e) => self.err(
+                    &job.source,
+                    format!("{e}. Original kept; saving a new copy"),
+                ),
+            }
+        }
+        stage
+            .publish_copy(job)
+            .map(|p| (p, output_id))
+            .map_err(|e| io_msg(&e))
     }
 
     fn extract_all(&mut self, archives: &[PathBuf], dest_dir: &Path) -> Option<String> {
@@ -2698,6 +2830,7 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod media;
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -3627,6 +3760,7 @@ mod tests {
             id: 0,
             title: String::new(),
             state: JobState::Running,
+            item_fraction: None,
             total_bytes: 0,
             done_bytes: 0,
             total_items: 0,
