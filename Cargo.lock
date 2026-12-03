@@ -1220,6 +1220,8 @@ dependencies = [
  "truck-meshalgo",
  "truck-stepio",
  "ttf-parser 0.25.1",
+ "unicode-bidi",
+ "unicode-segmentation",
  "walkdir",
  "wayland-backend",
  "wayland-client",
