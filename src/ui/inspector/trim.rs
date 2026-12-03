@@ -830,7 +830,23 @@ impl Trim {
         }
     }
 
-    pub fn cover_cancel(&self) -> &Arc<AtomicBool> {
+    pub fn poll_waveform_eligibility(&mut self, path: &Path) -> bool {
+        if let Some(result) = self.inputs.poll() {
+            self.edit = Some(result.and_then(|infos| {
+                Edit::new(infos.into_iter().next().expect("single trim source"), path)
+            }));
+        }
+
+        self.edit
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .is_some_and(|e| e.info.audio().is_some() && e.range.duration <= MAX_SECONDS)
+    }
+
+    pub fn cover_cancel(&mut self) -> &Arc<AtomicBool> {
+        if self.cover_cancel.load(Ordering::Relaxed) {
+            self.cover_cancel = Default::default();
+        }
         &self.cover_cancel
     }
 
@@ -892,11 +908,6 @@ impl Trim {
         options_open: &mut bool,
     ) -> bool {
         let path = self.inputs.selected.paths()[0].clone();
-        if let Some(result) = self.inputs.poll() {
-            self.edit = Some(result.and_then(|infos| {
-                Edit::new(infos.into_iter().next().expect("single trim source"), &path)
-            }));
-        }
 
         let theme = sh.theme;
         let available = ui.available_rect_before_wrap();
@@ -1103,12 +1114,11 @@ impl Trim {
         // 5. Pinned action footer
         let job = edit.job(&path);
         let validation_err = edit.validation(&job);
-        let preview_name = self.inputs.names.preview(&job);
         let footer_content = if edit.replace {
-            FooterContent::Replace(format!("Replaces {preview_name}"))
+            FooterContent::Replace(format!("Replaces {}", file_title(&path)))
         } else {
             FooterContent::NewCopy {
-                name: preview_name,
+                name: self.inputs.names.preview(&job),
                 is_video,
                 hint: (!edit.exact).then_some(validation_err.as_deref()).flatten(),
             }
@@ -2968,7 +2978,7 @@ mod tests {
         let mut detail = DetailVisual::default();
         let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
         let mut frame = |edit: &mut Edit, time, events| {
-            let _ = ctx.run_ui(
+            ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500., 200.))),
                     time: Some(time),
@@ -2991,7 +3001,9 @@ mod tests {
                         &mut detail,
                     )
                 },
-            );
+            )
+            .textures_delta
+            .clear();
         };
         let button = |x, pressed| egui::Event::PointerButton {
             pos: pos2(x, 50.),

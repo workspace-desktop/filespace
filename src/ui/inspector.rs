@@ -190,6 +190,8 @@ impl InspectorState {
     }
     pub fn cancel_trim(&mut self) {
         if self.playback.trim.take().is_some() {
+            self.playback.detail.cancel();
+            self.playback.audio.cancel_unfinished();
             self.playback.playing = false;
             if let Some(player) = &self.playback.player {
                 trim::pause(player);
@@ -1407,27 +1409,30 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     } else {
         sh.cfg.inspector_audio_view
     };
-    let wants_picture = match media {
-        Some(MediaKind::Audio) => true,
-        Some(MediaKind::Video) => state.trimming(),
-        Some(MediaKind::Module) => state.playback.player.as_ref().is_some_and(|p| {
-            let status = p.status();
-            mode != AudioView::None
-                && MediaKind::Module.ready_view(
-                    status.loaded,
-                    status.tracker.is_some(),
-                    sh.cfg.inspector_module_view,
-                    mode,
-                ) == Some(ModuleView::Audio)
-        }),
-        _ => false,
+    let wants_picture = if let Some(trim) = state.playback.trim.as_mut() {
+        trim.poll_waveform_eligibility(&path)
+    } else {
+        match media {
+            Some(MediaKind::Audio) => true,
+            Some(MediaKind::Module) => state.playback.player.as_ref().is_some_and(|p| {
+                let status = p.status();
+                mode != AudioView::None
+                    && MediaKind::Module.ready_view(
+                        status.loaded,
+                        status.tracker.is_some(),
+                        sh.cfg.inspector_module_view,
+                        mode,
+                    ) == Some(ModuleView::Audio)
+            }),
+            _ => false,
+        }
     };
     let current = wants_picture.then(|| VisualKey {
         path: path.clone(),
         version,
         mode,
     });
-    let neighbors = if state.pinned.is_none() {
+    let neighbors = if state.pinned.is_none() && !state.trimming() {
         audio_prefetch(&ctx, tab)
     } else {
         Vec::new()
@@ -1440,7 +1445,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             mode,
         })
         .collect();
-    let prefetch_modes = media != Some(MediaKind::Video);
+    let prefetch_modes = !state.trimming();
     let picture = state.playback.audio.update_with_prefetch(
         current.as_ref(),
         &near,
@@ -1458,15 +1463,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             sh.assets.audio_cover(&key.path, mtime, cancel, start)
         },
     );
-    let trim_cover = if state.trimming() && media == Some(MediaKind::Audio) {
-        let cancel = state
-            .playback
-            .trim
-            .as_ref()
-            .map(trim::Trim::cover_cancel)
-            .cloned()
-            .unwrap_or_default();
-        match sh.assets.audio_cover(&path, listed_mtime, &cancel, true) {
+    let trim_cover = if let Some(trim) = &mut state.playback.trim
+        && media == Some(MediaKind::Audio)
+    {
+        match sh
+            .assets
+            .audio_cover(&path, listed_mtime, trim.cover_cancel(), true)
+        {
             crate::ui::assets::Asset::Ready { tex, .. } => Some(tex),
             _ => None,
         }
@@ -2309,6 +2312,7 @@ fn player_view(
             &mut playback.trim_options_open,
         ) {
             trim::pause(player);
+            playback.audio.cancel_unfinished();
             playback.detail.cancel();
             playback.playing = false;
             playback.trim = None;
