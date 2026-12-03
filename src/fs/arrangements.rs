@@ -440,6 +440,8 @@ impl Arrangements {
         };
         let parents: HashSet<_> = map.keys().filter_map(|p| p.parent()).collect();
         let destinations: HashSet<_> = map.values().copied().collect();
+        let destination_parents: HashSet<_> =
+            destinations.iter().filter_map(|p| p.parent()).collect();
         self.folders.retain(|f| {
             let path = decode(&f.path).unwrap();
             let replaced =
@@ -461,21 +463,40 @@ impl Arrangements {
                 self.edited.insert(f.path.clone());
                 self.dirty = true;
             }
-            if !parents.contains(dir.as_path()) {
+            if !parents.contains(dir.as_path()) && !destination_parents.contains(dest.as_path()) {
                 continue;
             }
+            enum ItemChange<'a> {
+                Keep,
+                Overwritten,
+                Move(&'a Path, &'a OsStr),
+            }
+            let mut changed = false;
+            let mut item_change = |n: &str| {
+                let name = decode(n).unwrap();
+                // Look up the original source first: a destination in a swap or
+                // chain still owns its slot until its own move is applied.
+                let change = match map.get(dir.join(&name).as_path()) {
+                    Some(to) => match (to.parent(), to.file_name()) {
+                        (Some(parent), Some(name)) => ItemChange::Move(parent, name),
+                        _ => ItemChange::Keep,
+                    },
+                    None if destinations.contains(dest.join(name).as_path()) => {
+                        ItemChange::Overwritten
+                    }
+                    None => ItemChange::Keep,
+                };
+                changed |= !matches!(change, ItemChange::Keep);
+                change
+            };
             if let Some(canvas) = &mut f.canvas {
                 let mut renamed = Vec::new();
                 canvas.points.retain(|n, point| {
-                    let from = dir.join(decode(n).unwrap());
-                    let Some(to) = map.get(from.as_path()) else {
-                        return true;
+                    let (parent, name) = match item_change(n) {
+                        ItemChange::Keep => return true,
+                        ItemChange::Overwritten => return false,
+                        ItemChange::Move(parent, name) => (parent, name),
                     };
-                    let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
-                        return true;
-                    };
-                    self.dirty = true;
-                    self.edited.insert(f.path.clone());
                     if parent == dest {
                         renamed.push((key(name), *point));
                     } else {
@@ -493,36 +514,28 @@ impl Arrangements {
             }
             let mut renamed = BTreeMap::new();
             f.slots.retain(|n, slot| {
-                let from = dir.join(decode(n).unwrap());
-                let Some(to) = map.get(from.as_path()) else {
-                    return true;
-                };
-                let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
-                    return true;
+                let (parent, name) = match item_change(n) {
+                    ItemChange::Keep => return true,
+                    ItemChange::Overwritten => return false,
+                    ItemChange::Move(parent, name) => (parent, name),
                 };
                 if parent == dest {
                     renamed.insert(key(name), *slot);
                 } else {
                     incoming.push((parent.to_owned(), *slot, key(name)));
                 }
-                self.edited.insert(f.path.clone());
-                self.dirty = true;
                 false
             });
             f.slots.extend(renamed);
             let mut slot = 0;
             f.order.retain_mut(|n| {
-                let from = dir.join(decode(n).unwrap());
                 let index = slot;
                 slot += 1;
-                let Some(to) = map.get(from.as_path()) else {
-                    return true;
+                let (parent, name) = match item_change(n) {
+                    ItemChange::Keep => return true,
+                    ItemChange::Overwritten => return false,
+                    ItemChange::Move(parent, name) => (parent, name),
                 };
-                let (Some(parent), Some(name)) = (to.parent(), to.file_name()) else {
-                    return true;
-                };
-                self.dirty = true;
-                self.edited.insert(f.path.clone());
                 if parent == dest {
                     *n = key(name);
                     true
@@ -531,6 +544,10 @@ impl Arrangements {
                     false
                 }
             });
+            if changed {
+                self.edited.insert(f.path.clone());
+                self.dirty = true;
+            }
         }
         for (dir, (base, points)) in incoming_points {
             let f = self.folder_for_move(&dir);
@@ -774,6 +791,94 @@ mod tests {
             Point(100, 300)
         );
         assert!(store.canvas(Path::new("/r")).is_none());
+    }
+
+    #[test]
+    fn overwrites_swaps_and_chains_carry_the_sources_order_and_points() {
+        use super::super::canvas::Point;
+        let dir = Path::new("/album");
+        let a = Point(35, 18);
+        let b = Point(12, 22);
+        let c = Point(77, 41);
+        for (moves, survivors) in [
+            (vec![("a", "b")], vec![("c", c), ("b", a)]),
+            (
+                vec![("a", "b"), ("b", "a")],
+                vec![("a", b), ("c", c), ("b", a)],
+            ),
+            (vec![("a", "b"), ("b", "c")], vec![("c", b), ("b", a)]),
+        ] {
+            let mut canvas = Canvas::empty(3, 1.);
+            canvas.snap = false;
+            canvas.points = [("a".into(), a), ("b".into(), b), ("c".into(), c)].into();
+            let mut store = Arrangements::default();
+            store.folders.push(Folder {
+                path: key(dir.as_os_str()),
+                order: ["b", "c", "a"].map(String::from).into(),
+                canvas: Some(canvas),
+                ..Default::default()
+            });
+            store.remap(
+                &moves
+                    .iter()
+                    .map(|(from, to)| (dir.join(to), dir.join(from)))
+                    .collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                names(&store, dir),
+                survivors.iter().map(|(n, _)| *n).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                store.canvas(dir).unwrap().points,
+                survivors.into_iter().map(|(n, p)| (n.into(), p)).collect()
+            );
+        }
+    }
+
+    #[test]
+    fn cross_folder_overwrites_use_original_slots_and_discard_untracked_destinations() {
+        use super::super::canvas::Point;
+        let mut store = Arrangements::default();
+        for (dir, order) in [
+            ("/one", vec!["b", "a", "x"]),
+            ("/two", vec!["x", "y", "z", "w", "v"]),
+        ] {
+            let mut canvas = Canvas::empty(3, 1.);
+            canvas.snap = false;
+            for (i, &n) in order.iter().enumerate() {
+                canvas.points.insert(n.into(), Point(i as i32, 12));
+            }
+            store.folders.push(Folder {
+                path: dir.into(),
+                order: order.into_iter().map(String::from).collect(),
+                canvas: Some(canvas),
+                ..Default::default()
+            });
+        }
+        let one = Path::new("/one");
+        let two = Path::new("/two");
+        store.remap(&[
+            (one.join("b"), one.join("a")),
+            (two.join("x"), one.join("x")),
+            (two.join("y"), PathBuf::from("/untracked/y")),
+        ]);
+        assert_eq!(names(&store, one), ["b"]);
+        assert_eq!(names(&store, two), ["z", "w", "x", "v"]);
+        assert_eq!(
+            store.canvas(one).unwrap().points,
+            [("b".into(), Point(1, 12))].into()
+        );
+        assert_eq!(
+            store.canvas(two).unwrap().points,
+            [
+                ("z".into(), Point(2, 12)),
+                ("w".into(), Point(3, 12)),
+                ("v".into(), Point(4, 12)),
+                ("x".into(), Point(2, 12))
+            ]
+            .into()
+        );
+        assert!(store.dirty);
     }
 
     #[test]
