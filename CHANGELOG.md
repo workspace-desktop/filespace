@@ -12,6 +12,8 @@ First public version (0.1.0), not yet tagged.
 - egui file manager for Linux: split panels with tabs, GoTo, command palette,
   flattened search (Expand), Recent and Starred collections, and session restore.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
+- Configurable shortening of repeated file name beginnings in all five egui file views,
+  with a choice of end or middle elision and full names on hover.
 - Inspector previews for images, SVG, text, hex, folders, PDF text, archives, fonts,
   3D models (OBJ, STL, PLY, glTF/GLB, 3MF and STEP, with a 3D/contents toggle; STEP is
   meshed in a resource-limited helper process), Blender thumbnails, and audio/video
