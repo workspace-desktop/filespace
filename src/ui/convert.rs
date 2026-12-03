@@ -670,21 +670,24 @@ pub(super) fn quality_control(ui: &mut Ui, t: &Theme, s: &mut Settings, all_vide
     let video = s.video(all_video);
     section(ui, t, "Quality");
     if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
-        ui.label(
-            RichText::new(if s.audio == AudioFormat::Flac {
-                "Lossless compression"
-            } else {
-                "Uncompressed · 16-bit PCM"
-            })
-            .small()
-            .color(t.text_dim),
-        );
+        let label = RichText::new(if s.audio == AudioFormat::Flac {
+            "Lossless compression"
+        } else {
+            "Uncompressed · 16-bit PCM"
+        });
+        ui.label(if super::panel::compact_media_controls(ui) {
+            label.small().color(t.text_dim)
+        } else {
+            label
+        });
         return;
     }
     ui.spacing_mut().slider_width = (ui.available_width() - 4.).max(40.);
     let slider = ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
     slider.widget_info(|| egui::WidgetInfo::slider(true, f64::from(s.quality), "Quality"));
-    if (slider.clicked() || slider.drag_stopped()) && slider.contains_pointer() {
+    if slider.clicked_by(egui::PointerButton::Primary)
+        || slider.drag_stopped_by(egui::PointerButton::Primary)
+    {
         slider.surrender_focus();
     }
     let quality = s.quality_word();

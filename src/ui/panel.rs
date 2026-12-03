@@ -1688,11 +1688,11 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             ) {
                 sh.run(CommandId::SnapIcons);
             }
-            ui.horizontal(|ui| {
-                if ui.add(Row::new("", "Clean up")).clicked() {
+            ui.columns(2, |cols| {
+                if cols[0].add(Row::new("", "Clean up")).clicked() {
                     sh.run(CommandId::CleanIcons);
                 }
-                if ui.add(Row::new("", "Clean up by name")).clicked() {
+                if cols[1].add(Row::new("", "Clean up by name")).clicked() {
                     sh.run(CommandId::CleanIconsByName);
                 }
             });
