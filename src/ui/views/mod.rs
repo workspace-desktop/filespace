@@ -15,7 +15,7 @@ pub mod list;
 pub mod tree;
 
 use crate::commands::{Action, CommandId};
-use crate::config::ClickMode;
+use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::{FileDrag, Shared, Theme};
@@ -164,7 +164,8 @@ pub fn can_drop(sources: &[PathBuf], dest: &Path) -> bool {
         && !sources.iter().all(|s| s.parent() == Some(dest))
 }
 
-/// Drop operation from modifiers: Ctrl → copy, Ctrl+Shift or Alt → link, otherwise move.
+/// Drop operation: Ctrl → copy, Ctrl+Shift or Alt → link, Shift → move, otherwise the
+/// "When dropping files" option (`None` = ask with a menu at the pointer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropOp {
     Move,
@@ -173,14 +174,20 @@ pub enum DropOp {
 }
 
 impl DropOp {
-    pub fn from_modifiers(m: &Modifiers) -> DropOp {
+    pub fn chosen(m: &Modifiers, default: DropChoice) -> Option<DropOp> {
         let ctrl = m.ctrl || m.command;
         if m.alt || (ctrl && m.shift) {
-            DropOp::Link
+            Some(DropOp::Link)
         } else if ctrl {
-            DropOp::Copy
+            Some(DropOp::Copy)
+        } else if m.shift {
+            Some(DropOp::Move)
         } else {
-            DropOp::Move
+            match default {
+                DropChoice::Ask => None,
+                DropChoice::Move => Some(DropOp::Move),
+                DropChoice::Copy => Some(DropOp::Copy),
+            }
         }
     }
     pub fn label(self) -> &'static str {
@@ -672,12 +679,56 @@ pub fn keyboard(
     focused: bool,
     step: &dyn Fn(usize, Nav) -> Option<usize>,
 ) {
-    if !keyboard_allowed(ui, tab, focused) {
+    if keyboard_allowed(ui, tab, focused) {
+        handle_escape(ui, tab);
+        for (nav, m) in take_nav_keys(ui) {
+            nav_to(tab, items, nav, m, step);
+        }
+    }
+    update_neighbors(tab, items, step);
+}
+
+/// Record the items that Up/Down/Left/Right would move the cursor to. The cursor is only
+/// searched for again when the cursor, the item list or the layout changed.
+pub fn update_neighbors(
+    tab: &mut Tab,
+    items: &[&Entry],
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&tab.cursor, tab.visible_gen).hash(&mut h);
+    (
+        items.len(),
+        items.first().map(|e| *e as *const Entry as usize),
+        items.last().map(|e| *e as *const Entry as usize),
+    )
+        .hash(&mut h);
+    // layout signature: where the steps go from the first item
+    [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);
+    let key = h.finish();
+    if tab.nav_neighbors.key == key {
         return;
     }
-    handle_escape(ui, tab);
-    for (nav, m) in take_nav_keys(ui) {
-        nav_to(tab, items, nav, m, step);
+    tab.nav_neighbors.key = key;
+    tab.nav_neighbors.entries.clear();
+    let Some(pos) = tab
+        .cursor
+        .as_deref()
+        .and_then(|c| items.iter().position(|e| e.path == c))
+    else {
+        return;
+    };
+    for nav in [Nav::Up, Nav::Down, Nav::Left, Nav::Right] {
+        if let Some(i) = step(pos, nav).filter(|&i| i != pos)
+            && !tab
+                .nav_neighbors
+                .entries
+                .iter()
+                .any(|e| e.path == items[i].path)
+        {
+            tab.nav_neighbors.entries.push(items[i].clone());
+        }
     }
 }
 
@@ -766,6 +817,10 @@ pub fn item_interact(
         tab.cursor = Some(e.path.clone());
     }
 
+    if resp.hovered() && e.kind == crate::model::EntryKind::File {
+        note_hovered_file(ui.ctx(), e);
+    }
+
     if resp.drag_started_by(egui::PointerButton::Primary) {
         let press = ui
             .input(|i| i.pointer.press_origin())
@@ -835,6 +890,72 @@ pub fn background_interact(
     resp
 }
 
+/// The file under the pointer in any view, so previews can warm up before it is selected.
+#[derive(Clone)]
+struct HoveredFile {
+    entry: Entry,
+    since: f64,
+    pass: u64,
+}
+
+fn hovered_file_id() -> Id {
+    Id::new("hovered_file")
+}
+
+fn note_hovered_file(ctx: &egui::Context, e: &Entry) {
+    let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
+    let fresh = ctx.data_mut(|d| {
+        match d.get_temp_mut_or_insert_with(hovered_file_id(), || HoveredFile {
+            entry: e.clone(),
+            since: now,
+            pass: 0,
+        }) {
+            h if h.entry.path == e.path && h.pass + 1 >= pass => {
+                h.pass = pass;
+                false
+            }
+            h => {
+                *h = HoveredFile {
+                    entry: e.clone(),
+                    since: now,
+                    pass,
+                };
+                true
+            }
+        }
+    });
+    // the inspector (drawn before the views) checks the dwell: wake it once the rest is over
+    if fresh {
+        ctx.request_repaint_after(std::time::Duration::from_millis(HOVER_DWELL_MS + 10));
+    }
+}
+
+/// How long the pointer rests on a file before [`hovered_file`] reports it (for callers
+/// that warm previews up; they pass this or longer).
+pub const HOVER_DWELL_MS: u64 = 150;
+
+/// The file hovered in the last pass, once the pointer has rested on it for `dwell` seconds
+/// (sweeping across a list doesn't count).
+pub fn hovered_file(ctx: &egui::Context, dwell: f64) -> Option<Entry> {
+    let h = ctx.data(|d| d.get_temp::<HoveredFile>(hovered_file_id()))?;
+    let pass = ctx.cumulative_pass_nr();
+    if h.pass + 1 < pass {
+        return None;
+    }
+    // recorded last pass (the views run after the inspector): after the pointer moved, one
+    // more pass shows whether it is still on the file, so a file it left stops being
+    // prefetched even when the window then goes idle (resting on it repaints nothing)
+    if h.pass < pass && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+        ctx.request_repaint();
+    }
+    let rested = ctx.input(|i| i.time) - h.since;
+    if rested < dwell {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(dwell - rested));
+        return None;
+    }
+    Some(h.entry)
+}
+
 /// File drops into the view: onto `hovered_dir` when it accepts, else into the current folder.
 /// Paints the background highlight. Call after the rows were interacted.
 pub fn drop_logic(
@@ -866,13 +987,12 @@ pub fn drop_logic(
         && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
         && ok
     {
-        let op = DropOp::from_modifiers(&env.modifiers);
-        sh.act(op.action(d.paths.clone(), dest.to_path_buf()));
+        sh.drop_paths(d.paths.clone(), dest.to_path_buf(), &env.modifiers);
     }
 }
 
 /// Floating label next to the pointer while files are dragged from `panel`.
-pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
+pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, default: DropChoice, panel: PanelId) {
     let Some(d) = egui::DragAndDrop::payload::<FileDrag>(ctx) else {
         return;
     };
@@ -883,7 +1003,7 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
         return;
     };
     let mods = ctx.input(|i| i.modifiers);
-    let op = DropOp::from_modifiers(&mods);
+    let op = DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label);
     let what = if d.paths.len() == 1 {
         d.paths[0]
             .file_name()
@@ -897,11 +1017,7 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, panel: PanelId) {
         Id::new("file_drag_preview"),
     ));
     let font = FontId::proportional(12.0);
-    let text = format!(
-        "{}  {what}   ·  {}",
-        egui_phosphor::regular::FILES,
-        op.label()
-    );
+    let text = format!("{}  {what}   ·  {op}", egui_phosphor::regular::FILES);
     let galley = painter.layout_no_wrap(text, font, theme.text);
     let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
     painter.rect(
@@ -1287,15 +1403,31 @@ mod tests {
             command: true,
             ..Default::default()
         };
-        assert_eq!(DropOp::from_modifiers(&Modifiers::NONE), DropOp::Move);
-        assert_eq!(DropOp::from_modifiers(&ctrl), DropOp::Copy);
+        let ask = DropChoice::Ask;
+        assert_eq!(DropOp::chosen(&Modifiers::NONE, ask), None);
         assert_eq!(
-            DropOp::from_modifiers(&Modifiers {
-                shift: true,
-                ..ctrl
-            }),
-            DropOp::Link
+            DropOp::chosen(&Modifiers::NONE, DropChoice::Move),
+            Some(DropOp::Move)
         );
-        assert_eq!(DropOp::from_modifiers(&Modifiers::ALT), DropOp::Link);
+        assert_eq!(
+            DropOp::chosen(&Modifiers::NONE, DropChoice::Copy),
+            Some(DropOp::Copy)
+        );
+        assert_eq!(
+            DropOp::chosen(&Modifiers::SHIFT, DropChoice::Copy),
+            Some(DropOp::Move)
+        );
+        assert_eq!(DropOp::chosen(&ctrl, DropChoice::Move), Some(DropOp::Copy));
+        assert_eq!(
+            DropOp::chosen(
+                &Modifiers {
+                    shift: true,
+                    ..ctrl
+                },
+                ask
+            ),
+            Some(DropOp::Link)
+        );
+        assert_eq!(DropOp::chosen(&Modifiers::ALT, ask), Some(DropOp::Link));
     }
 }

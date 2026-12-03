@@ -58,6 +58,17 @@ impl NewFolderView {
     }
 }
 
+/// What a plain drag-and-drop of files inside Cockpit does (Ctrl, Shift and Alt still copy,
+/// move and link directly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DropChoice {
+    /// Show a Move / Copy / Link menu at the pointer.
+    #[default]
+    Ask,
+    Move,
+    Copy,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum InspectorDock {
     #[default]
@@ -118,6 +129,10 @@ pub struct Config {
     pub locale_dates: bool,
     pub date_format: String,
     pub track_recents: bool,
+    /// Show the recently visited folders as a sidebar section (they always feed GoTo).
+    pub show_recent_locations: bool,
+    /// Plain drops inside Cockpit: ask, move or copy.
+    pub drop_action: DropChoice,
     /// Asset (thumbnail/preview) cache budget in megabytes.
     pub asset_cache_mb: u32,
     pub default_view: ViewPrefs,
@@ -190,6 +205,8 @@ impl Default for Config {
             locale_dates: true,
             date_format: "%Y-%m-%d %H:%M".into(),
             track_recents: true,
+            show_recent_locations: false,
+            drop_action: DropChoice::Ask,
             asset_cache_mb: 256,
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,

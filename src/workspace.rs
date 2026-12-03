@@ -92,6 +92,8 @@ pub struct Tab {
     pub generation: u64,
     pub visible: VisibleItems,
     pub visible_dirty: bool,
+    /// Bumped whenever `visible` is recomputed (sorting or grouping may reorder in place).
+    pub visible_gen: u64,
     /// Group labels collapsed by the user.
     pub collapsed_groups: HashSet<String>,
     // --- selection contract (design doc 6.4): cursor, selection and anchor are independent ---
@@ -120,6 +122,16 @@ pub struct Tab {
     /// Tree view rows (depth, entry) after filtering/sorting; recomputed with `visible`.
     /// Empty unless the tab is in Tree view.
     pub tree_rows: std::sync::Arc<Vec<(usize, crate::model::Entry)>>,
+    /// Items one arrow-key press away from the cursor in the current view layout (the
+    /// Inspector warms their previews). Maintained by the views.
+    pub nav_neighbors: NavNeighbors,
+}
+
+/// Cursor neighbors plus the layout signature they were computed for.
+#[derive(Debug, Default)]
+pub struct NavNeighbors {
+    pub(crate) key: u64,
+    pub entries: Vec<crate::model::Entry>,
 }
 
 impl Tab {
@@ -148,6 +160,7 @@ impl Tab {
             generation: 0,
             visible: VisibleItems::default(),
             visible_dirty: true,
+            visible_gen: 0,
             collapsed_groups: HashSet::new(),
             cursor: None,
             selection: HashSet::new(),
@@ -163,6 +176,7 @@ impl Tab {
             cursor_hint: None,
             remembered_cursor: Default::default(),
             tree_rows: Default::default(),
+            nav_neighbors: Default::default(),
         }
     }
 

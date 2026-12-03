@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::{
     assets::{Asset, AssetCache},
-    inspector::{Content, Inspection},
+    inspector::{Content, Inspection, MediaKind},
     media::Player,
 };
 use gpui_component::{checkbox::Checkbox, slider::Slider};
@@ -199,7 +199,7 @@ impl Preview {
         }
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
-                if matches!(data.content, Content::Media { .. }) {
+                if matches!(data.content, Content::Media(_)) {
                     self.player = Some(Player::new(bridge, path, self.playing, self.volume));
                 }
                 self.lines = Arc::new(match &data.content {
@@ -223,7 +223,7 @@ impl Preview {
         }
         if matches!(
             self.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
+            Some(Content::Media(MediaKind::Audio | MediaKind::Module))
         ) {
             if let (Some(path), Some(player)) = (&self.path, &self.player) {
                 self.audio.sync(
@@ -327,7 +327,7 @@ impl Cockpit {
                     Asset::Ready { tex, .. } => Some(tex),
                     _ => None,
                 },
-                Content::Media { .. } => self
+                Content::Media(_) => self
                     .preview
                     .player
                     .as_ref()
@@ -575,7 +575,7 @@ impl Cockpit {
                             .unwrap_or_else(|| "No preview available".into()),
                     );
                 }
-                Content::Media { .. } => {
+                Content::Media(_) => {
                     if let Some(player) = &self.preview.player {
                         let status = player.status();
                         if status.duration > 0. {
@@ -699,7 +699,7 @@ impl Cockpit {
         }
         if matches!(
             self.preview.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
+            Some(Content::Media(MediaKind::Audio | MediaKind::Module))
         ) {
             content = content.child(self.audio_visualization(cx));
         }

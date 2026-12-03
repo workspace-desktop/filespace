@@ -13,6 +13,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
+use crate::ui::audio_visual::{AudioView, ModuleView, VisualKey};
 use crate::ui::{Shared, Theme, chrome};
 use crate::workspace::{Destination, Workspace};
 use egui::{
@@ -59,7 +60,14 @@ pub struct InspectorState {
 
 #[derive(Default)]
 pub struct Playback {
-    audio: crate::ui::audio_visual::AudioVisual,
+    /// Survives file switches: recently shown and neighboring audio pictures.
+    audio: crate::ui::audio_visual::AudioCache,
+    zoom: crate::ui::audio_visual::TimeZoom,
+    detail: crate::ui::audio_visual::DetailVisual,
+    /// `ctx.input().time` of the last zoom/pan; the sharp window renders once it settles.
+    zoom_changed: f64,
+    /// The playhead was inside the zoomed window last frame (the window then follows it).
+    playhead_visible: bool,
     player: Option<crate::ui::media::Player>,
     playing: bool,
     volume: Option<f64>,
@@ -68,7 +76,8 @@ pub struct Playback {
 
 impl Playback {
     fn switch_file(&mut self, keep_playing: bool) {
-        self.audio = Default::default();
+        self.zoom = Default::default();
+        self.detail = Default::default();
         self.player = None;
         self.seek = None;
         if !keep_playing {
@@ -85,7 +94,7 @@ impl InspectorState {
             Content::Image => "image",
             Content::Model(_) => "model",
             Content::Text(_) => "text",
-            Content::Media { .. } => "media",
+            Content::Media(_) => "media",
             Content::Preview { .. } => "document",
             Content::Hex { .. } => "hex",
             Content::Folder { .. } => "folder",
@@ -108,8 +117,10 @@ impl InspectorState {
             player.pause(!playing);
         }
     }
+    /// The inspector closed: stop playback and any audio analysis still running.
     pub fn stop_playback(&mut self) {
         self.playback.switch_file(false);
+        self.playback.audio.cancel_unfinished();
     }
 
     /// The current preview request has produced a result.
@@ -180,13 +191,40 @@ pub(crate) struct Inspection {
     pub(crate) content: Content,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MediaKind {
+    Audio,
+    Module,
+    Video,
+}
+
+impl MediaKind {
+    /// Ordinary audio can show a cached picture immediately. A module waits for
+    /// the player to choose its tracker stream or the plain libmpv fallback.
+    fn ready_view(
+        self,
+        loaded: bool,
+        has_tracker: bool,
+        configured: ModuleView,
+        audio: AudioView,
+    ) -> Option<ModuleView> {
+        match self {
+            Self::Video => None,
+            Self::Module if !loaded => None,
+            Self::Module if has_tracker => Some(match (configured, audio) {
+                (ModuleView::Audio, AudioView::None) => ModuleView::Pattern,
+                _ => configured,
+            }),
+            _ => Some(ModuleView::Audio),
+        }
+    }
+}
+
 pub(crate) enum Content {
     Image,
     Model(crate::fs::mesh::Model),
     Font(crate::fs::font::Specimen),
-    Media {
-        video: bool,
-    },
+    Media(MediaKind),
     Preview {
         title: &'static str,
         text: String,
@@ -490,6 +528,26 @@ pub(crate) fn inspect(
     out
 }
 
+fn is_audio_ext(ext: &str) -> bool {
+    matches!(ext, "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac")
+}
+
+/// Only ordinary audio is rendered speculatively. Use names alone on the UI thread.
+fn prefetchable_audio(path: &Path) -> bool {
+    if crate::fs::tracker::is_module_name(path) {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    is_audio_ext(&ext)
+        || mime_guess::from_ext(&ext)
+            .first()
+            .is_some_and(|m| m.type_() == "audio")
+}
+
 /// Prefer explicit readers, then desktop thumbnailers for formats such as office documents,
 /// fonts, HEIF and RAW photos. Text and unknown binary files keep their existing previews.
 fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Content> {
@@ -508,7 +566,7 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
     }
     // Before the MIME checks: the shared MIME database calls `.mod` a video.
     if crate::fs::tracker::is_module_file(path) {
-        return Some(Content::Media { video: false });
+        return Some(Content::Media(MediaKind::Module));
     }
     // `go.mod` shares its extension with tracker modules and MPEG video, so desktop
     // thumbnailers claim it; it is text.
@@ -519,13 +577,13 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             ext.as_str(),
             "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "wmv"
         );
-    let audio = mime.starts_with("audio/")
-        || matches!(
-            ext.as_str(),
-            "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac"
-        );
+    let audio = mime.starts_with("audio/") || is_audio_ext(&ext);
     if video || audio {
-        return Some(Content::Media { video });
+        return Some(Content::Media(if video {
+            MediaKind::Video
+        } else {
+            MediaKind::Audio
+        }));
     }
     let (title, result, thumbnail) = if mime == "application/pdf" || ext == "pdf" {
         (
@@ -1123,6 +1181,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     );
     content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui2 = &mut content_ui;
+    let mut audio_shown = false;
     // A model file shown as text (by choice or because it cannot be previewed) offers the
     // same "Show 3D model" checkbox as the 3D view, to switch back.
     if model_file
@@ -1171,9 +1230,23 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 i.error.as_deref().unwrap_or("Not available"),
             ),
             Some(i) => match &i.content {
-                Content::Media { video } => {
-                    let modified = entry.as_ref().and_then(|e| e.modified);
-                    player_view(ui2, &mut state.playback, sh, &path, modified, *video)
+                Content::Media(kind) => {
+                    let neighbors = if state.pinned.is_some() || *kind == MediaKind::Video {
+                        Vec::new()
+                    } else {
+                        audio_prefetch(ui2.ctx(), tab, sh.cfg.inspector_audio_view)
+                    };
+                    audio_shown = *kind != MediaKind::Video;
+                    player_view(
+                        ui2,
+                        &mut state.playback,
+                        sh,
+                        &path,
+                        version,
+                        entry.as_ref().and_then(|e| e.modified),
+                        &neighbors,
+                        *kind,
+                    )
                 }
                 Content::Preview {
                     title,
@@ -1245,7 +1318,45 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             },
         }
     }
+    // no audio picture on screen: still warm up the hovered and adjacent audio files
+    let mode = sh.cfg.inspector_audio_view;
+    if mode == AudioView::None {
+        // pictures switched off: cancel running and queued renders (finished ones stay cached)
+        state.playback.audio.prefetch(&[], &ctx);
+        state.playback.detail.cancel();
+    } else if !audio_shown && state.pinned.is_none() {
+        let wanted = audio_prefetch(&ctx, tab, mode);
+        state.playback.audio.prefetch(&wanted, &ctx);
+    }
     ui.advance_cursor_after_rect(rect);
+}
+
+/// Audio files whose pictures are rendered ahead: the one under the pointer (after a short
+/// rest) first, then the files one arrow-key press away.
+fn audio_prefetch(
+    ctx: &egui::Context,
+    tab: &crate::workspace::Tab,
+    mode: AudioView,
+) -> Vec<VisualKey> {
+    if mode == AudioView::None {
+        return Vec::new();
+    }
+    let hovered =
+        crate::ui::views::hovered_file(ctx, crate::ui::views::HOVER_DWELL_MS as f64 / 1000.0);
+    let mut out: Vec<VisualKey> = Vec::new();
+    for e in hovered.iter().chain(&tab.nav_neighbors.entries) {
+        if e.kind == EntryKind::File
+            && prefetchable_audio(&e.path)
+            && !out.iter().any(|k| k.path == e.path)
+        {
+            out.push(VisualKey {
+                path: e.path.clone(),
+                version: time_version(e.modified) ^ e.size.unwrap_or(0).rotate_left(17),
+                mode,
+            });
+        }
+    }
+    out
 }
 
 fn tool_button(
@@ -1827,13 +1938,25 @@ fn timestamp(seconds: f64) -> String {
     }
 }
 
+fn clock(seconds: f64, precise: bool) -> String {
+    if !precise {
+        return timestamp(seconds);
+    }
+    // round once to tenths so 59.96 s reads 1:00.0, not 0:60.0
+    let tenths = (seconds.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn player_view(
     ui: &mut egui::Ui,
     playback: &mut Playback,
     sh: &mut Shared,
     path: &Path,
-    modified: Option<std::time::SystemTime>,
-    video: bool,
+    version: u64,
+    modified: Option<SystemTime>,
+    neighbors: &[VisualKey],
+    kind: MediaKind,
 ) {
     let volume = *playback.volume.get_or_insert(70.0);
     let player = playback.player.get_or_insert_with(|| {
@@ -1847,17 +1970,28 @@ fn player_view(
     });
     let status = player.status();
     let t = sh.theme;
-    if !video {
-        use crate::ui::audio_visual::{AudioView, ModuleView};
-        // A module showing its pattern or samples needs no waveform analysis.
-        let mode = if status.tracker.is_some() && sh.cfg.inspector_module_view != ModuleView::Audio
-        {
-            AudioView::None
-        } else {
-            sh.cfg.inspector_audio_view
-        };
-        playback.audio.sync(path, mode, status.duration, ui.ctx());
-    }
+    let module = status.tracker.as_ref();
+    let mode = sh.cfg.inspector_audio_view;
+    let key = VisualKey {
+        path: path.to_path_buf(),
+        version,
+        mode,
+    };
+    let module_view = kind.ready_view(
+        status.loaded,
+        module.is_some(),
+        sh.cfg.inspector_module_view,
+        mode,
+    );
+    let visual = if mode != AudioView::None && module_view == Some(ModuleView::Audio) {
+        playback.audio.sync(&key, neighbors, ui.ctx())
+    } else {
+        if kind != MediaKind::Video && mode != AudioView::None {
+            playback.audio.prefetch(neighbors, ui.ctx());
+            playback.detail.cancel();
+        }
+        None
+    };
     egui::Panel::bottom("inspector-player-controls")
         .frame(egui::Frame::new().fill(t.surface).inner_margin(8.0))
         .show(ui, |ui| {
@@ -1909,7 +2043,7 @@ fn player_view(
     let rect = ui.available_rect_before_wrap();
     if let Some(error) = &status.error {
         message(ui, t, rect, ph::WARNING_CIRCLE, error);
-    } else if video {
+    } else if kind == MediaKind::Video {
         if let Some(tex) = &status.texture {
             let size = tex.size_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y).max(0.0);
@@ -1922,16 +2056,16 @@ fn player_view(
         } else {
             loading(ui, t, rect);
         }
-    } else if status.loaded {
-        use crate::ui::audio_visual::{AudioView, ModuleView};
-        let module = status.tracker.as_ref();
-        // Tracker modules add their pattern and sample views in front of the audio pictures.
-        let module_view = match (module, sh.cfg.inspector_module_view) {
-            (None, _) => ModuleView::Audio,
-            (Some(_), ModuleView::Audio) if sh.cfg.inspector_audio_view == AudioView::None => {
-                ModuleView::Pattern
-            }
-            (Some(_), view) => view,
+    } else if let Some(module_view) = module_view
+        && (status.loaded || visual.is_some())
+    {
+        // a cached picture shows before the player has opened the file (zoom waits for the duration)
+        let dur = if status.loaded { status.duration } else { 0.0 };
+        // smallest window: a quarter second (or the whole track if shorter)
+        let min_len = if dur > 0.0 {
+            (0.25 / dur).min(1.0)
+        } else {
+            1.0
         };
         // (selected, label, command) of each tab; modules put their views in front.
         let mut tabs = Vec::new();
@@ -2009,6 +2143,62 @@ fn player_view(
                     }
                 }
             });
+            if module_view == ModuleView::Audio
+                && mode != AudioView::None
+                && dur > 0.0
+                && dur <= crate::ui::audio_visual::MAX_SECONDS
+            {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), ui.spacing().interact_size.y),
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let zoomed = playback.zoom.zoomed();
+                        let reset = ui
+                            .add_enabled(
+                                zoomed,
+                                egui::Button::new(ph::ARROWS_OUT_LINE_HORIZONTAL).frame(false),
+                            )
+                            .on_hover_text("Show the whole track (double-click)");
+                        let zin = ui
+                            .add_enabled(
+                                playback.zoom.len() > min_len + 1e-9,
+                                egui::Button::new(ph::MAGNIFYING_GLASS_PLUS).frame(false),
+                            )
+                            .on_hover_text("Zoom in (scroll over the picture)");
+                        let zout = ui
+                            .add_enabled(
+                                zoomed,
+                                egui::Button::new(ph::MAGNIFYING_GLASS_MINUS).frame(false),
+                            )
+                            .on_hover_text("Zoom out");
+                        let before = playback.zoom;
+                        if reset.clicked() {
+                            playback.zoom = Default::default();
+                        }
+                        if zin.clicked() {
+                            playback.zoom.zoom(2.0, 0.5, min_len);
+                        }
+                        if zout.clicked() {
+                            playback.zoom.zoom(0.5, 0.5, min_len);
+                        }
+                        for r in [reset, zin, zout] {
+                            if r.clicked() {
+                                r.surrender_focus();
+                            }
+                        }
+                        if playback.zoom != before {
+                            playback.zoom_changed = ui.input(|i| i.time);
+                        }
+                        if zoomed && ui.available_width() > 48.0 {
+                            ui.label(
+                                RichText::new(format!("{:.1}×", 1.0 / playback.zoom.len()))
+                                    .small()
+                                    .color(t.text_dim),
+                            );
+                        }
+                    },
+                );
+            }
         });
         if let Some(module) = module
             && module_view != ModuleView::Audio
@@ -2041,7 +2231,7 @@ fn player_view(
             ui.label(RichText::new(note).small().color(t.text_dim));
         }
         let area = ui.available_rect_before_wrap().shrink2(vec2(16., 28.));
-        if sh.cfg.inspector_audio_view == AudioView::None {
+        if mode == AudioView::None {
             // The cover stored in the file, as the desktop's audio thumbnailer extracts it
             // (the same picture the file list shows). No spinner: most files have none.
             let cover = match module {
@@ -2060,58 +2250,250 @@ fn player_view(
             } else {
                 message(ui, t, area, ph::MUSIC_NOTES, "Audio");
             }
+        } else if dur > crate::ui::audio_visual::MAX_SECONDS {
+            message(
+                ui,
+                t,
+                area,
+                ph::WARNING_CIRCLE,
+                crate::ui::audio_visual::TOO_LONG,
+            );
         } else {
-            match playback.audio.result() {
+            match visual {
                 Some(Ok(texture)) => {
+                    // room below the picture for the scroll bar and the time labels
+                    let below = if playback.zoom.zoomed() { 22.0 } else { 0.0 };
                     let plot = Rect::from_center_size(
-                        area.center(),
-                        vec2(area.width(), area.height().clamp(1., 320.)),
+                        area.center() - vec2(0.0, below / 2.0),
+                        vec2(area.width(), (area.height() - below).clamp(1., 320.)),
                     );
-                    ui.painter()
-                        .rect_filled(plot, 0., Color32::from_rgb(20, 20, 24));
-                    ui.painter().image(
+                    let hit = ui.allocate_rect(plot, Sense::click_and_drag())
+                        .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
+                    let now = ui.input(|i| i.time);
+                    let before = playback.zoom;
+                    if dur > 0.0 && hit.hovered() {
+                        let (scroll, pinch, pointer) = ui.input(|i| {
+                            (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos())
+                        });
+                        let x = pointer
+                            .map(|p| ((p.x - plot.left()) / plot.width()) as f64)
+                            .unwrap_or(0.5);
+                        let factor = pinch as f64 * (scroll.y as f64 * 0.004).exp();
+                        if (factor - 1.0).abs() > 1e-6 {
+                            playback.zoom.zoom(factor, x, min_len);
+                        }
+                        if scroll.x != 0.0 {
+                            playback
+                                .zoom
+                                .pan(-(scroll.x / plot.width()) as f64 * playback.zoom.len());
+                        }
+                        if scroll != Vec2::ZERO {
+                            ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                        }
+                    }
+                    if hit.double_clicked() {
+                        playback.zoom = Default::default();
+                    }
+                    // only the user's zooming and panning waits for the view to settle
+                    if playback.zoom != before {
+                        playback.zoom_changed = now;
+                    }
+                    let pf = crate::ui::audio_visual::fraction(status.position, dur) as f64;
+                    // while playing, page the window along with the playhead (unless panned away from it)
+                    if playback.playing
+                        && playback.zoom.zoomed()
+                        && playback.playhead_visible
+                        && pf > playback.zoom.end
+                    {
+                        playback
+                            .zoom
+                            .pan(pf - playback.zoom.start - playback.zoom.len() * 0.05);
+                    }
+                    let z = playback.zoom;
+                    playback.playhead_visible = (z.start..=z.end).contains(&pf);
+
+                    let painter = ui.painter_at(plot);
+                    painter.rect_filled(plot, 0., Color32::from_rgb(20, 20, 24));
+                    // the whole-track picture stretched, then the sharp window on top once rendered
+                    painter.image(
                         texture.id(),
                         plot,
-                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                        Rect::from_min_max(pos2(z.start as f32, 0.), pos2(z.end as f32, 1.)),
                         Color32::WHITE,
                     );
-                    let x = plot.left()
-                        + plot.width()
-                            * crate::ui::audio_visual::fraction(status.position, status.duration);
-                    ui.painter().line_segment(
-                        [pos2(x, plot.top()), pos2(x, plot.bottom())],
-                        egui::Stroke::new(4., Color32::BLACK),
-                    );
-                    ui.painter().line_segment(
-                        [pos2(x, plot.top()), pos2(x, plot.bottom())],
-                        egui::Stroke::new(2., Color32::WHITE),
-                    );
-                    let hit = ui
-                        .allocate_rect(plot, Sense::click_and_drag())
-                        .on_hover_text("Click or drag to seek");
-                    if (hit.clicked() || hit.dragged())
-                        && let Some(pos) = hit.interact_pointer_pos()
-                    {
-                        player.seek(
-                            ((pos.x - plot.left()) / plot.width()).clamp(0., 1.) as f64
-                                * status.duration,
+                    if z.zoomed() && dur > 0.0 {
+                        let (s, e) = (z.start * dur, z.end * dur);
+                        if let Some((ds, de, tex)) = playback.detail.ready(&key) {
+                            let (a, b) = (s.max(ds), e.min(de));
+                            if b > a {
+                                let sx = |v: f64| {
+                                    plot.left() + ((v - s) / (e - s)) as f32 * plot.width()
+                                };
+                                let u = |v: f64| ((v - ds) / (de - ds)) as f32;
+                                let r = Rect::from_x_y_ranges(sx(a)..=sx(b), plot.y_range());
+                                // the waveform picture is transparent around the wave: hide the stretched one below
+                                painter.rect_filled(r, 0., Color32::from_rgb(20, 20, 24));
+                                painter.image(
+                                    tex.id(),
+                                    r,
+                                    Rect::from_min_max(pos2(u(a), 0.), pos2(u(b), 1.)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+                        // a sharper window at the plot's pixel width, with margin for small pans; while
+                        // playing it also covers the next page, so following the playhead stays sharp
+                        use crate::ui::audio_visual::detail_width;
+                        let (len, px) = (e - s, plot.width() * ui.ctx().pixels_per_point());
+                        let ahead = if playback.playing { len } else { 0.0 };
+                        let fits = |(ds, de, w): (f64, f64, usize), until: f64| {
+                            ds <= s + 1e-6
+                                && de >= until.min(dur) - 1e-6
+                                && w as f64 >= detail_width(px, len, ds, de) as f64 * 0.9
+                        };
+                        let requested = playback.detail.requested(&key);
+                        if !requested.is_some_and(|r| fits(r, e + ahead)) {
+                            // only the look-ahead is missing (the view itself is covered): no need to wait
+                            if requested.is_some_and(|r| fits(r, e))
+                                || now - playback.zoom_changed > 0.25
+                            {
+                                let (ds, de) = if playback.playing {
+                                    (s - len * 0.1, e + len * 1.5)
+                                } else {
+                                    (s - len * 0.25, e + len * 0.25)
+                                };
+                                let (ds, de) = (ds.max(0.0), de.min(dur));
+                                playback.detail.request(
+                                    &key,
+                                    ds,
+                                    de,
+                                    detail_width(px, len, ds, de),
+                                    ui.ctx(),
+                                );
+                            } else {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(260));
+                            }
+                        }
+                    } else {
+                        // back to the whole track: stop a running detail render, drop the picture
+                        playback.detail.cancel();
+                    }
+                    if (z.start..=z.end).contains(&pf) {
+                        let x = plot.left() + plot.width() * ((pf - z.start) / z.len()) as f32;
+                        painter.line_segment(
+                            [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                            egui::Stroke::new(4., Color32::BLACK),
+                        );
+                        painter.line_segment(
+                            [pos2(x, plot.top()), pos2(x, plot.bottom())],
+                            egui::Stroke::new(2., Color32::WHITE),
                         );
                     }
+                    if (hit.clicked() || hit.dragged())
+                        && dur > 0.0
+                        && let Some(pos) = hit.interact_pointer_pos()
+                    {
+                        player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur);
+                    }
+                    let precise = z.zoomed() && z.len() * dur < 60.0;
+                    let mut label_y = plot.bottom() + 8.0;
+                    if z.zoomed() {
+                        // scroll bar: where the visible window sits in the track; drag the thumb to
+                        // pan, press the track to jump there (the hit area is taller than the bar)
+                        let strip = Rect::from_x_y_ranges(
+                            plot.x_range(),
+                            plot.bottom() + 8.0..=plot.bottom() + 18.0,
+                        );
+                        let bar = ui.interact(
+                            strip.expand2(vec2(0.0, 5.0)),
+                            ui.id().with("audio_scrollbar"),
+                            Sense::click_and_drag(),
+                        );
+                        let thumb_w = (strip.width() * z.len() as f32)
+                            .max(24.0)
+                            .min(strip.width());
+                        // the thumb keeps a minimum width: map positions through the free track length
+                        let free = (strip.width() - thumb_w).max(1.0);
+                        let span = (1.0 - z.len()).max(1e-9);
+                        let thumb_x = |z: &crate::ui::audio_visual::TimeZoom| {
+                            strip.left() + free * (z.start / span) as f32
+                        };
+                        let thumb = Rect::from_x_y_ranges(
+                            thumb_x(&z)..=thumb_x(&z) + thumb_w,
+                            strip.y_range(),
+                        );
+                        if bar.is_pointer_button_down_on() || bar.dragged() {
+                            if let Some(p) = bar.interact_pointer_pos() {
+                                if bar.drag_started() && !thumb.expand2(vec2(0.0, 5.0)).contains(p)
+                                {
+                                    // jump: center the thumb under the pointer
+                                    let start =
+                                        ((p.x - strip.left() - thumb_w / 2.0) / free) as f64 * span;
+                                    playback
+                                        .zoom
+                                        .pan(start.clamp(0.0, span) - playback.zoom.start);
+                                } else if bar.dragged() {
+                                    playback.zoom.pan((bar.drag_delta().x / free) as f64 * span);
+                                }
+                            }
+                        } else if bar.clicked()
+                            && let Some(p) = bar.interact_pointer_pos()
+                            && !thumb.contains(p)
+                        {
+                            let start = ((p.x - strip.left() - thumb_w / 2.0) / free) as f64 * span;
+                            playback
+                                .zoom
+                                .pan(start.clamp(0.0, span) - playback.zoom.start);
+                        }
+                        if playback.zoom != z {
+                            playback.zoom_changed = now;
+                            ui.ctx().request_repaint();
+                        }
+                        let active = bar.hovered() || bar.dragged();
+                        if active {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if bar.dragged() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        }
+                        ui.painter().rect_filled(
+                            strip,
+                            5.0,
+                            t.text.gamma_multiply(if active { 0.18 } else { 0.12 }),
+                        );
+                        let thumb = Rect::from_x_y_ranges(
+                            thumb_x(&playback.zoom)..=thumb_x(&playback.zoom) + thumb_w,
+                            strip.y_range(),
+                        );
+                        ui.painter().rect_filled(
+                            thumb,
+                            5.0,
+                            if active {
+                                t.accent
+                            } else {
+                                t.accent.gamma_multiply(0.85)
+                            },
+                        );
+                        label_y = strip.bottom() + 6.0;
+                    }
                     ui.painter().text(
-                        plot.left_bottom() + vec2(0., 8.),
+                        pos2(plot.left(), label_y),
                         egui::Align2::LEFT_TOP,
-                        "0:00",
+                        clock(z.start * dur, precise),
                         FontId::proportional(12.),
                         t.text_dim,
                     );
-                    ui.painter().text(
-                        plot.right_bottom() + vec2(0., 8.),
-                        egui::Align2::RIGHT_TOP,
-                        timestamp(status.duration),
-                        FontId::proportional(12.),
-                        t.text_dim,
-                    );
-                    if sh.cfg.inspector_audio_view == AudioView::Spectrogram {
+                    if dur > 0.0 {
+                        ui.painter().text(
+                            pos2(plot.right(), label_y),
+                            egui::Align2::RIGHT_TOP,
+                            clock(z.end * dur, precise),
+                            FontId::proportional(12.),
+                            t.text_dim,
+                        );
+                    }
+                    if mode == AudioView::Spectrogram {
                         ui.painter().text(
                             plot.left_top() - vec2(0., 8.),
                             egui::Align2::LEFT_BOTTOM,
@@ -2672,6 +3054,54 @@ fn group_digits(n: u64) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prefetch_skips_tracker_names_even_with_an_audio_extension() {
+        for name in [
+            "song.XM",
+            "song.it",
+            "mod.demo.mp3",
+            "song.MOD",
+            "notes.txt",
+        ] {
+            assert!(!prefetchable_audio(Path::new(name)), "{name}");
+        }
+        for name in ["song.FLAC", "song.mp3", "song.aiff"] {
+            assert!(prefetchable_audio(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn tracker_pictures_wait_for_the_player_and_the_audio_tab() {
+        for audio in [AudioView::Waveform, AudioView::Spectrogram] {
+            for tab in [ModuleView::Pattern, ModuleView::Samples, ModuleView::Audio] {
+                assert_eq!(MediaKind::Module.ready_view(false, false, tab, audio), None);
+                assert_eq!(
+                    MediaKind::Module.ready_view(true, true, tab, audio),
+                    Some(tab)
+                );
+                assert_eq!(
+                    MediaKind::Audio.ready_view(false, false, tab, audio),
+                    Some(ModuleView::Audio)
+                );
+            }
+        }
+        assert_eq!(
+            MediaKind::Module.ready_view(true, true, ModuleView::Audio, AudioView::None),
+            Some(ModuleView::Pattern)
+        );
+        assert_eq!(
+            MediaKind::Module.ready_view(true, false, ModuleView::Pattern, AudioView::Waveform),
+            Some(ModuleView::Audio)
+        );
+    }
+
+    #[test]
+    fn precise_clock_rolls_over_minutes() {
+        assert_eq!(clock(59.96, true), "1:00.0");
+        assert_eq!(clock(125.34, true), "2:05.3");
+        assert_eq!(clock(0.0, true), "0:00.0");
+    }
+
     fn lines_of(s: &str) -> Vec<&str> {
         let (r, _) = split_lines(s);
         r.into_iter().map(|r| &s[r]).collect()
@@ -2860,7 +3290,9 @@ mod tests {
             ("book.epub", "application/epub+zip", "Archive contents"),
         ] {
             match extended_preview(Path::new(name), mime, &cancel) {
-                Some(Content::Media { video }) => assert_eq!(video, mime.starts_with("video/")),
+                Some(Content::Media(kind)) => {
+                    assert_eq!(kind == MediaKind::Video, mime.starts_with("video/"))
+                }
                 Some(Content::Preview { title, .. }) => {
                     assert!(title.starts_with(expected), "{name}: {title}")
                 }
