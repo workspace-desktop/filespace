@@ -12,10 +12,12 @@ use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::launch::{self, DesktopApp};
 use crate::fs::templates::TemplateNode;
 use crate::model::{GroupBy, SortKey, ViewMode};
-use crate::ui::{Shared, Theme, icons};
+use crate::ui::{
+    Shared, icons,
+    menu::{self, Row},
+};
 use crate::workspace::{Destination, PanelId, Tab};
-use egui::containers::menu::SubMenuButton;
-use egui::{Button, Id, RichText, Ui};
+use egui::{Id, RichText, Ui};
 use egui_phosphor::regular as ph;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,10 +25,6 @@ use std::sync::Arc;
 
 /// Number of applications listed directly in "Open With ▸".
 const OPEN_WITH_TOP: usize = 6;
-
-fn icon_text(theme: &Theme, glyph: &str, color: Option<egui::Color32>) -> RichText {
-    RichText::new(glyph).color(color.unwrap_or(theme.text_dim))
-}
 
 /// A menu entry with icon, label and the command's shortcut right-aligned.
 fn entry(
@@ -38,8 +36,7 @@ fn entry(
     enabled: bool,
 ) -> bool {
     let shortcut = id.map(|c| sh.shortcut(c)).unwrap_or_default();
-    let b =
-        Button::new((icon_text(sh.theme, glyph, None), label.to_string())).shortcut_text(shortcut);
+    let b = Row::new(glyph, label).trailing(shortcut);
     ui.add_enabled(enabled, b).clicked()
 }
 
@@ -57,26 +54,7 @@ fn cmd_label(ui: &mut Ui, sh: &mut Shared, glyph: &str, label: &str, id: Command
 
 /// Checkable entry (radio-like) that runs a command.
 fn check_cmd(ui: &mut Ui, sh: &mut Shared, checked: bool, label: &str, id: CommandId) {
-    let glyph = if checked { ph::CHECK } else { " " };
-    let b = Button::new((
-        icon_text(sh.theme, glyph, Some(sh.theme.accent)),
-        label.to_string(),
-    ))
-    .shortcut_text(sh.shortcut(id));
-    if ui.add(b).clicked() {
-        sh.run(id);
-        ui.close();
-    }
-}
-
-fn submenu<R>(
-    ui: &mut Ui,
-    theme: &Theme,
-    glyph: &str,
-    label: &str,
-    add: impl FnOnce(&mut Ui) -> R,
-) {
-    SubMenuButton::new((icon_text(theme, glyph, None), label.to_string())).ui(ui, add);
+    menu::command(ui, sh, Some(checked), label, id);
 }
 
 /// Applications for a MIME type, cached per type in egui temp memory (scanning .desktop files
@@ -137,7 +115,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             ph::ARROW_COUNTER_CLOCKWISE,
             CommandId::RestoreFromTrash,
         );
-        ui.separator();
+        menu::separator(ui);
     }
     if single_dir {
         cmd_label(ui, sh, ph::FOLDER_OPEN, "Open", CommandId::OpenItem, true);
@@ -156,8 +134,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         let first = files[0].clone();
         let mime = mime_for(ui.ctx(), &first);
         let apps = apps_for(ui.ctx(), &mime);
-        let theme = sh.theme.clone();
-        submenu(ui, &theme, ph::APP_WINDOW, "Open With", |ui| {
+        Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
             for a in apps.iter().take(OPEN_WITH_TOP) {
                 let label = if a.is_default {
                     format!("{} (default)", a.name)
@@ -169,10 +146,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
                 } else {
                     ph::APP_WINDOW
                 };
-                if ui
-                    .add(Button::new((icon_text(&theme, glyph, None), label)))
-                    .clicked()
-                {
+                if ui.add(Row::new(glyph, label)).clicked() {
                     sh.act(Action::OpenWithApp {
                         paths: files.clone(),
                         desktop_id: a.id.clone(),
@@ -183,10 +157,10 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             if apps.is_empty() {
                 ui.add_enabled(
                     false,
-                    Button::new(RichText::new("No registered applications").italics()),
+                    Row::new("", RichText::new("No registered applications").italics()),
                 );
             }
-            ui.separator();
+            menu::separator(ui);
             cmd_label(
                 ui,
                 sh,
@@ -222,19 +196,19 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     if searching {
         cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenContainingFolder);
     }
-    ui.separator();
+    menu::separator(ui);
     cmd(ui, sh, ph::SCISSORS, CommandId::Cut);
     cmd(ui, sh, ph::COPY, CommandId::Copy);
     if single_dir {
         // pasting while a folder is targeted pastes into the current folder (the command's contract)
         cmd(ui, sh, ph::CLIPBOARD, CommandId::Paste);
     }
-    submenu(ui, &sh.theme.clone(), ph::COPY_SIMPLE, "Copy Path", |ui| {
+    Row::new(ph::COPY_SIMPLE, "Copy Path").submenu(ui, |ui| {
         cmd(ui, sh, ph::PATH, CommandId::CopyPath);
         cmd(ui, sh, ph::PATH, CommandId::CopyPathQuoted);
         cmd(ui, sh, ph::TEXT_T, CommandId::CopyName);
     });
-    ui.separator();
+    menu::separator(ui);
     if n > 1 {
         cmd_label(
             ui,
@@ -249,13 +223,11 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
     cmd(ui, sh, ph::FILES, CommandId::Duplicate);
     cmd(ui, sh, ph::LINK, CommandId::CreateSymlink);
-    ui.separator();
+    menu::separator(ui);
     if super::convert::eligible(tab, &targets) {
         let missing = crate::fs::media_edit::tools_missing();
-        let button = Button::new((
-            icon_text(sh.theme, ph::FILM_STRIP, None),
-            CommandId::ConvertMedia.label(),
-        ));
+        let button = Row::new(ph::FILM_STRIP, CommandId::ConvertMedia.label())
+            .trailing(sh.shortcut(CommandId::ConvertMedia));
         let r = ui.add_enabled(missing.is_none(), button);
         if let Some(name) = missing {
             r.on_disabled_hover_text(format!("Install {name} to convert media"));
@@ -282,11 +254,8 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         let can = ArchiveFormat::ALL
             .into_iter()
             .any(|f| tools.can_compress(f));
-        let b = Button::new((
-            icon_text(sh.theme, ph::FILE_ZIP, None),
-            CommandId::Compress.label(),
-        ))
-        .shortcut_text(sh.shortcut(CommandId::Compress));
+        let b = Row::new(ph::FILE_ZIP, CommandId::Compress.label())
+            .trailing(sh.shortcut(CommandId::Compress));
         let r = ui
             .add_enabled(can, b)
             .on_disabled_hover_text("No archive program found (install zip, tar or 7-Zip)");
@@ -294,21 +263,19 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             sh.run(CommandId::Compress);
             ui.close();
         }
-        ui.separator();
+        menu::separator(ui);
     }
     cmd(ui, sh, ph::TRASH, CommandId::Trash);
     {
-        let b = Button::new((
-            icon_text(sh.theme, ph::X_CIRCLE, Some(sh.theme.error)),
-            RichText::new("Delete Permanently").color(sh.theme.error),
-        ))
-        .shortcut_text(sh.shortcut(CommandId::DeletePermanently));
+        let b = Row::new(ph::X_CIRCLE, "Delete Permanently")
+            .destructive()
+            .trailing(sh.shortcut(CommandId::DeletePermanently));
         if ui.add(b).clicked() {
             sh.run(CommandId::DeletePermanently);
             ui.close();
         }
     }
-    ui.separator();
+    menu::separator(ui);
     if single_dir {
         let bookmarked = cursor
             .as_ref()
@@ -351,15 +318,14 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
     cmd(ui, sh, ph::TERMINAL_WINDOW, CommandId::OpenTerminal);
     let scripts = crate::fs::scripts::cached();
-    let theme = sh.theme.clone();
-    submenu(ui, &theme, ph::SCROLL, "Scripts", |ui| {
+    Row::new(ph::SCROLL, "Scripts").submenu(ui, |ui| {
         scripts_menu(ui, sh, &scripts);
         if !scripts.is_empty() {
-            ui.separator();
+            menu::separator(ui);
         } else {
             ui.add_enabled(
                 false,
-                Button::new(RichText::new("No scripts yet").italics()),
+                Row::new("", RichText::new("No scripts yet").italics()),
             );
         }
         cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenScriptsFolder);
@@ -370,19 +336,10 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
 /// Nautilus-compatible scripts: folders become submenus, clicking runs the script with
 /// the current targets.
 fn scripts_menu(ui: &mut Ui, sh: &mut Shared, nodes: &[crate::fs::scripts::ScriptNode]) {
-    let theme = sh.theme.clone();
     for n in nodes {
         if n.is_dir {
-            submenu(ui, &theme, ph::FOLDER, &n.label, |ui| {
-                scripts_menu(ui, sh, &n.children)
-            });
-        } else if ui
-            .add(Button::new((
-                icon_text(&theme, ph::SCROLL, None),
-                n.label.clone(),
-            )))
-            .clicked()
-        {
+            Row::new(ph::FOLDER, &n.label).submenu(ui, |ui| scripts_menu(ui, sh, &n.children));
+        } else if ui.add(Row::new(ph::SCROLL, &n.label)).clicked() {
             sh.act(Action::RunScript(n.path.clone()));
             ui.close();
         }
@@ -390,28 +347,22 @@ fn scripts_menu(ui: &mut Ui, sh: &mut Shared, nodes: &[crate::fs::scripts::Scrip
 }
 
 pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
-    let theme = sh.theme.clone();
     let dir = tab.location.clone();
     if crate::fs::trash::is_trash_dir(&dir) {
-        let b = Button::new((
-            icon_text(sh.theme, ph::TRASH, Some(sh.theme.error)),
-            RichText::new("Empty Trash").color(sh.theme.error),
-        ));
+        let b = Row::new(ph::TRASH, "Empty Trash").destructive();
         if ui.add(b).clicked() {
             sh.run(CommandId::EmptyTrash);
             ui.close();
         }
-        ui.separator();
+        menu::separator(ui);
     }
     cmd(ui, sh, ph::FOLDER_PLUS, CommandId::NewFolder);
-    submenu(ui, &theme, ph::FILE_PLUS, "New Document", |ui| {
-        templates_menu(ui, sh, &dir)
-    });
+    Row::new(ph::FILE_PLUS, "New Document").submenu(ui, |ui| templates_menu(ui, sh, &dir));
     cmd(ui, sh, ph::CLIPBOARD, CommandId::Paste);
     cmd(ui, sh, ph::SELECTION_ALL, CommandId::SelectAll);
-    ui.separator();
+    menu::separator(ui);
     let p = &tab.prefs;
-    submenu(ui, &theme, ph::SQUARES_FOUR, "View", |ui| {
+    Row::new(ph::SQUARES_FOUR, "View").submenu(ui, |ui| {
         check_cmd(
             ui,
             sh,
@@ -447,11 +398,11 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             "Columns",
             CommandId::ViewColumns,
         );
-        ui.separator();
+        menu::separator(ui);
         cmd(ui, sh, ph::PLUS, CommandId::ZoomIn);
         cmd(ui, sh, ph::X, CommandId::ZoomOut);
         cmd(ui, sh, ph::ARROW_COUNTER_CLOCKWISE, CommandId::ZoomReset);
-        ui.separator();
+        menu::separator(ui);
         check_cmd(
             ui,
             sh,
@@ -480,12 +431,12 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             "Quick Access",
             CommandId::ToggleSidebar,
         );
-        ui.separator();
+        menu::separator(ui);
         cmd(ui, sh, ph::FLOW_ARROW, CommandId::SaveFolderView);
         cmd(ui, sh, ph::TREE_STRUCTURE, CommandId::SaveFolderViewTree);
         cmd(ui, sh, ph::ERASER, CommandId::ResetFolderView);
     });
-    submenu(ui, &theme, ph::SORT_ASCENDING, "Sort By", |ui| {
+    Row::new(ph::SORT_ASCENDING, "Sort By").submenu(ui, |ui| {
         let arrow = if p.sort.ascending { "↑" } else { "↓" };
         for (key, label, id) in [
             (SortKey::Name, "Name", CommandId::SortByName),
@@ -506,7 +457,7 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             check_cmd(ui, sh, on, &text, id);
         }
     });
-    submenu(ui, &theme, ph::STACK, "Group By", |ui| {
+    Row::new(ph::STACK, "Group By").submenu(ui, |ui| {
         check_cmd(
             ui,
             sh,
@@ -536,7 +487,7 @@ pub fn background_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
             CommandId::GroupBySize,
         );
     });
-    ui.separator();
+    menu::separator(ui);
     cmd(ui, sh, ph::ARROWS_CLOCKWISE, CommandId::Refresh);
     cmd(ui, sh, ph::TERMINAL_WINDOW, CommandId::OpenTerminal);
     let bookmarked = sh.user.is_bookmarked(&dir);
@@ -584,12 +535,12 @@ pub fn templates_menu(ui: &mut egui::Ui, sh: &mut Shared, dir: &std::path::Path)
     if templates.is_empty() {
         ui.add_enabled(
             false,
-            Button::new(RichText::new("No templates in ~/Templates").italics()),
+            Row::new("", RichText::new("No templates in ~/Templates").italics()),
         );
     } else {
         template_nodes(ui, sh, &templates, dir);
     }
-    ui.separator();
+    menu::separator(ui);
     cmd_label(
         ui,
         sh,
@@ -598,25 +549,20 @@ pub fn templates_menu(ui: &mut egui::Ui, sh: &mut Shared, dir: &std::path::Path)
         CommandId::NewFile,
         true,
     );
-    ui.separator();
+    menu::separator(ui);
     cmd(ui, sh, ph::FOLDER_OPEN, CommandId::OpenTemplatesFolder);
 }
 
 fn template_nodes(ui: &mut Ui, sh: &mut Shared, nodes: &[TemplateNode], dir: &Path) {
-    let theme = sh.theme.clone();
     for n in nodes {
         if n.is_dir {
-            submenu(ui, &theme, ph::FOLDER, &n.label, |ui| {
-                template_nodes(ui, sh, &n.children, dir)
-            });
+            Row::new(ph::FOLDER, &n.label)
+                .submenu(ui, |ui| template_nodes(ui, sh, &n.children, dir));
         } else {
             let (glyph, color) =
-                icons::icon_for(&crate::ui::goto::fake_entry(&n.path, false), &theme);
+                icons::icon_for(&crate::ui::goto::fake_entry(&n.path, false), sh.theme);
             if ui
-                .add(Button::new((
-                    icon_text(&theme, glyph, Some(color)),
-                    n.label.clone(),
-                )))
+                .add(Row::new(glyph, &n.label).icon_color(color))
                 .clicked()
             {
                 sh.act(Action::CreateFromTemplate {
@@ -672,7 +618,7 @@ pub fn tab_menu_for(
         CommandId::CloseTabsRight,
         index + 1 < tab_count,
     );
-    ui.separator();
+    menu::separator(ui);
     run(
         ui,
         sh,
@@ -699,7 +645,7 @@ pub fn tab_menu_for(
         CommandId::ToggleTabLock,
         true,
     );
-    ui.separator();
+    menu::separator(ui);
     run(
         ui,
         sh,
@@ -733,7 +679,7 @@ pub fn tab_menu_for(
                 });
                 ui.close();
             }
-            ui.separator();
+            menu::separator(ui);
             if entry(
                 ui,
                 sh,
@@ -755,7 +701,7 @@ pub fn tab_menu_for(
                 CommandId::OpenInNewWindow,
                 true,
             );
-            ui.separator();
+            menu::separator(ui);
             run(ui, sh, ph::PATH, "Copy Path", CommandId::CopyPath, true);
         }
     }

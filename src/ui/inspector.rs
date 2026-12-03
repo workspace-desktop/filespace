@@ -16,7 +16,10 @@ use crate::config::InspectorDock;
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
-use crate::ui::{Shared, Theme, chrome};
+use crate::ui::{
+    Shared, Theme, chrome,
+    menu::{self, Row},
+};
 use crate::workspace::{Destination, Workspace};
 use egui::{
     Color32, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
@@ -1712,22 +1715,25 @@ fn toolbar(
             false,
             "Image view options",
         );
-        egui::Popup::menu(&response).show(|ui| {
-            if ui.button("Fit to panel").clicked() {
+        menu::popup(egui::Popup::menu(&response), |ui| {
+            if ui.add(Row::new("", "Fit to panel")).clicked() {
                 state.fit = true;
                 state.pan = Vec2::ZERO;
                 ui.close();
             }
-            if ui.button("Actual size (1:1)").clicked() {
+            if ui.add(Row::new("", "Actual size (1:1)")).clicked() {
                 state.fit = false;
                 state.zoom = 1.0;
                 state.pan = Vec2::ZERO;
                 ui.close();
             }
-            ui.checkbox(
-                &mut state.hide_checkerboard,
-                "Hide transparency checkerboard",
-            );
+            let checked = state.hide_checkerboard;
+            if ui
+                .add(Row::choice(checked, "Hide transparency checkerboard"))
+                .clicked()
+            {
+                state.hide_checkerboard = !checked;
+            }
         });
     } else if image {
         if tool_button(ui, t, ph::CORNERS_OUT, state.fit, "Fit to panel").clicked() {
@@ -2020,8 +2026,8 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
         });
     let area = out.inner_rect;
     let resp = ui.interact(area, Id::new("inspector-text-menu"), Sense::click());
-    resp.context_menu(|ui| {
-        if ui.button(format!("{}  Copy Text", ph::COPY)).clicked() {
+    menu::context(&resp, |ui| {
+        if ui.add(Row::new(ph::COPY, "Copy Text")).clicked() {
             ui.ctx().copy_text(doc.text.clone());
             ui.close();
         }
@@ -3511,8 +3517,8 @@ fn properties(
                                     .sense(Sense::click()),
                             )
                             .on_hover_text(&v);
-                        r.context_menu(|ui| {
-                            if ui.button(format!("{}  Copy", ph::COPY)).clicked() {
+                        menu::context(&r, |ui| {
+                            if ui.add(Row::new(ph::COPY, "Copy")).clicked() {
                                 ui.ctx().copy_text(v.clone());
                                 ui.close();
                             }

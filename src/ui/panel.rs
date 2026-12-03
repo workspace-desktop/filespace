@@ -10,7 +10,10 @@ use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
 use crate::ui::views::{self, ViewEnv};
-use crate::ui::{FileDrag, Shared, TabDrag, Theme, context_menu, icons};
+use crate::ui::{
+    FileDrag, Shared, TabDrag, Theme, context_menu, icons,
+    menu::{self, Row},
+};
 use crate::workspace::{Destination, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
@@ -273,33 +276,6 @@ fn tip(resp: Response, sh: &Shared, text: &str, cmd: Option<CommandId>) -> Respo
     }
 }
 
-/// Menu entry with an optional check mark and shortcut text.
-fn menu_item(ui: &mut Ui, checked: Option<bool>, label: &str, shortcut: &str) -> bool {
-    let mark = match checked {
-        Some(true) => ph::CHECK,
-        Some(false) => "\u{2003}",
-        None => "",
-    };
-    let text = if mark.is_empty() {
-        label.to_string()
-    } else {
-        format!("{mark}  {label}")
-    };
-    let mut b = egui::Button::new(text);
-    if !shortcut.is_empty() {
-        b = b.shortcut_text(RichText::new(shortcut).weak());
-    }
-    ui.add(b).clicked()
-}
-
-fn run_item(ui: &mut Ui, sh: &mut Shared, checked: Option<bool>, label: &str, cmd: CommandId) {
-    let sc = sh.shortcut(cmd);
-    if menu_item(ui, checked, label, &sc) {
-        sh.run(cmd);
-        ui.close();
-    }
-}
-
 fn body_font(ui: &Ui) -> FontId {
     egui::TextStyle::Body.resolve(ui.style())
 }
@@ -418,7 +394,7 @@ fn tab_strip(
     } else if er.double_clicked() {
         sh.run(CommandId::NewTab);
     }
-    er.context_menu(|ui| {
+    menu::context(&er, |ui| {
         context_menu::tab_menu_for(ui, sh, pid, active, n, panel.tabs.get(active))
     });
 
@@ -512,7 +488,9 @@ fn tab_strip(
         } else {
             resp
         };
-        resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, 0, n, Some(t)));
+        menu::context(&resp, |ui| {
+            context_menu::tab_menu_for(ui, sh, pid, 0, n, Some(t))
+        });
     } else {
         let mut widths: Vec<f32> = titles
             .iter()
@@ -709,7 +687,9 @@ fn tab_strip(
                     } else {
                         resp
                     };
-                    resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
+                    menu::context(&resp, |ui| {
+                        context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t))
+                    });
                 }
             });
         if spring_target.is_none() {
@@ -907,7 +887,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         theme,
     );
     let hist = tip(hist, sh, "Recent locations in this tab", None);
-    egui::Popup::menu(&hist).show(|ui| {
+    menu::popup(egui::Popup::menu(&hist), |ui| {
         ui.set_min_width(240.0);
         let pos = tab.history_pos;
         for (i, p) in tab.history.iter().enumerate().rev() {
@@ -916,13 +896,12 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string());
             let resp = ui.add(
-                egui::Button::selectable(i == pos, format!("{}  {name}", ph::FOLDER)).right_text(
+                Row::new(ph::FOLDER, name).selected(i == pos).trailing(
                     RichText::new(
                         p.parent()
                             .map(|q| q.display().to_string())
                             .unwrap_or_default(),
                     )
-                    .weak()
                     .small(),
                 ),
             );
@@ -985,12 +964,14 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         );
     }
     let vb = tip(vb, sh, "View and sort options", None);
-    egui::Popup::from_toggle_button_response(&vb)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .align(egui::RectAlign::BOTTOM_END)
-        .gap(6.0)
-        .width(304.0)
-        .show(|ui| view_popover(ui, tab, sh));
+    menu::popup(
+        egui::Popup::from_toggle_button_response(&vb)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(6.0)
+            .width(304.0),
+        |ui| view_popover(ui, tab, sh),
+    );
 
     let bookmarked = sh.user.is_bookmarked(&tab.location);
     let sb = ui.interact(star_r, Id::new(("hdr_star", tid)), Sense::click());
@@ -1046,7 +1027,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         theme,
     );
     let mb = tip(mb, sh, "Panel options", None);
-    egui::Popup::menu(&mb).show(|ui| panel_menu(ui, tab, sh));
+    menu::popup(egui::Popup::menu(&mb), |ui| panel_menu(ui, tab, sh));
 
     // path bar
     let area = Rect::from_x_y_ranges(
@@ -1139,7 +1120,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         edit_location(tab, sh);
     }
     let bg = tip(bg, sh, "Click to type a path", Some(CommandId::GoTo));
-    bg.context_menu(|ui| crumb_menu(ui, sh, &tab.location));
+    menu::context(&bg, |ui| crumb_menu(ui, sh, &tab.location));
 
     let font = body_font(ui);
     let inner = area.shrink2(vec2(3.0, 3.0));
@@ -1230,12 +1211,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                     font.clone(),
                     theme.text_dim,
                 );
-                egui::Popup::menu(&resp).show(|ui| {
+                menu::popup(egui::Popup::menu(&resp), |ui| {
                     for &h in hidden.iter().rev() {
-                        if ui
-                            .button(format!("{}  {}", ph::FOLDER, segs[h].label))
-                            .clicked()
-                        {
+                        if ui.add(Row::new(ph::FOLDER, &segs[h].label)).clicked() {
                             sh.act(Action::Navigate {
                                 tab: Some(tid),
                                 path: segs[h].path.clone(),
@@ -1338,7 +1316,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         } else {
             resp
         };
-        resp.context_menu(|ui| crumb_menu(ui, sh, &s.path));
+        menu::context(&resp, |ui| crumb_menu(ui, sh, &s.path));
     }
     if expanded_tag {
         let r = Rect::from_min_size(
@@ -1359,19 +1337,19 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
 }
 
 fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
-    if ui.button(format!("{}  Copy Path", ph::COPY)).clicked() {
+    if ui.add(Row::new(ph::COPY, "Copy Path")).clicked() {
         ui.ctx().copy_text(path.display().to_string());
         sh.act(Action::Toast("Copied path".into()));
         ui.close();
     }
-    ui.separator();
+    menu::separator(ui);
     for (label, dest) in [
         ("Open In New Tab", Destination::NewTab),
         ("Open In Right Split", Destination::SplitRight),
         ("Open In Bottom Split", Destination::SplitBottom),
         ("Open In New Window", Destination::NewWindow),
     ] {
-        if ui.button(label).clicked() {
+        if ui.add(Row::new("", label)).clicked() {
             sh.act(Action::Navigate {
                 tab: None,
                 path: path.to_path_buf(),
@@ -1380,8 +1358,8 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
             ui.close();
         }
     }
-    ui.separator();
-    if ui.button(format!("{}  Bookmark", ph::STAR)).clicked() {
+    menu::separator(ui);
+    if ui.add(Row::new(ph::STAR, "Bookmark")).clicked() {
         sh.act(Action::AddBookmark(path.to_path_buf()));
         ui.close();
     }
@@ -1390,46 +1368,46 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
 /// Panel menu: filters and panel/layout actions (view and sort live in the View popover).
 fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
     ui.set_min_width(240.0);
-    run_item(
+    menu::command(
         ui,
         sh,
         Some(tab.query.flatten),
         "Expand Folder",
         CommandId::ToggleExpand,
     );
-    run_item(
+    menu::command(
         ui,
         sh,
         Some(sh.cfg.show_hidden),
         "Show Hidden Files",
         CommandId::ToggleHidden,
     );
-    run_item(
+    menu::command(
         ui,
         sh,
         Some(sh.cfg.show_extensions),
         "Show File Extensions",
         CommandId::ToggleExtensions,
     );
-    run_item(
+    menu::command(
         ui,
         sh,
         Some(tab.query.show_files),
         "Show Files",
         CommandId::ToggleFiles,
     );
-    run_item(
+    menu::command(
         ui,
         sh,
         Some(tab.query.show_folders),
         "Show Folders",
         CommandId::ToggleFolders,
     );
-    ui.separator();
-    run_item(ui, sh, None, "New Tab", CommandId::NewTab);
-    run_item(ui, sh, None, "Split Right", CommandId::SplitRight);
-    run_item(ui, sh, None, "Split Bottom", CommandId::SplitBottom);
-    run_item(ui, sh, None, "Close Panel", CommandId::ClosePanel);
+    menu::separator(ui);
+    menu::command(ui, sh, None, "New Tab", CommandId::NewTab);
+    menu::command(ui, sh, None, "Split Right", CommandId::SplitRight);
+    menu::command(ui, sh, None, "Split Bottom", CommandId::SplitBottom);
+    menu::command(ui, sh, None, "Close Panel", CommandId::ClosePanel);
 }
 
 // ================================================================================== View & Sort popover
@@ -1533,31 +1511,6 @@ pub(crate) fn segmented(
     clicked
 }
 
-/// Full-width row with a radio indicator. Returns true when clicked.
-fn radio_row(ui: &mut Ui, theme: &Theme, id: Id, selected: bool, label: &str) -> bool {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
-    let resp = ui.interact(r, id, Sense::click());
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.07));
-    }
-    let c = pos2(r.left() + 16.0, r.center().y);
-    if selected {
-        p.circle_filled(c, 8.0, theme.accent);
-        p.circle_filled(c, 3.0, Color32::WHITE);
-    } else {
-        p.circle_stroke(c, 7.5, Stroke::new(1.5, theme.text_dim));
-    }
-    p.text(
-        pos2(r.left() + 34.0, r.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        body_font(ui),
-        theme.text,
-    );
-    resp.clicked()
-}
-
 /// Full-width row with a libadwaita-style switch on the right. Returns true when clicked.
 fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
@@ -1616,6 +1569,7 @@ fn view_changed(tab: &mut Tab) {
 }
 
 fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
+    ui.set_width(290.0);
     let theme = sh.theme;
     let tid = tab.id;
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -1653,13 +1607,16 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     let mut picked: Option<SortKey> = None;
     ui.columns(2, |cols| {
         for (i, (k, label)) in keys.iter().enumerate() {
-            if radio_row(
-                &mut cols[i % 2],
-                theme,
-                Id::new(("vp_sort", tid, *k as u8)),
-                sort.key == *k,
-                label,
-            ) && sort.key != *k
+            let selected = sort.key == *k;
+            let (glyph, color) = if selected {
+                (ph::RADIO_BUTTON, theme.accent)
+            } else {
+                (ph::CIRCLE, theme.text_dim)
+            };
+            if cols[i % 2]
+                .add(Row::new(glyph, *label).icon_color(color))
+                .clicked()
+                && sort.key != *k
             {
                 picked = Some(*k);
             }
@@ -1710,7 +1667,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     }
 
     ui.add_space(4.0);
-    ui.separator();
+    menu::separator(ui);
     if switch_row(
         ui,
         theme,
@@ -1731,7 +1688,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     }
 
     // ---- zoom
-    ui.separator();
+    menu::separator(ui);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let minus = Rect::from_min_size(row.min, vec2(32.0, 32.0));
     let reset = Rect::from_min_size(pos2(row.right() - 32.0, row.top()), vec2(32.0, 32.0));
@@ -1788,7 +1745,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     }
 
     // ---- folder view memory
-    ui.separator();
+    menu::separator(ui);
     section_label(ui, theme, "Open new folders in");
     let cur = sh.cfg.new_folder_view;
     let nfv = [
@@ -2187,6 +2144,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     );
     let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
     egui::Popup::from_toggle_button_response(&tb)
+        .style(menu::style)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(280.0)
         .show(|ui| type_popup(ui, tab, sh));
@@ -2477,7 +2435,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
             tab.visible_dirty = true;
         }
     });
-    ui.separator();
+    menu::separator(ui);
     let all: BTreeSet<String> = tab
         .visible
         .type_counts
@@ -2504,53 +2462,20 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
                     continue;
                 }
                 let checked = tab.query.types.as_ref().is_none_or(|s| s.contains(ext));
-                let (r, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-                let p = ui.painter();
-                if resp.hovered() {
-                    p.rect_filled(r, 4.0, theme.hover);
-                }
-                let cb = Rect::from_center_size(
-                    egui::pos2(r.left() + 12.0, r.center().y),
-                    vec2(13.0, 13.0),
-                );
-                if checked {
-                    p.rect_filled(cb, 3.0, theme.accent);
-                    p.text(
-                        cb.center(),
-                        Align2::CENTER_CENTER,
-                        ph::CHECK,
-                        FontId::proportional(10.0),
-                        Color32::WHITE,
-                    );
+                let text = if shown_ext.is_empty() {
+                    label
                 } else {
-                    p.rect_stroke(
-                        cb,
-                        3.0,
-                        Stroke::new(1.0, theme.text_dim),
-                        StrokeKind::Inside,
-                    );
-                }
-                let tr = p.text(
-                    egui::pos2(r.left() + 26.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    &label,
-                    FontId::proportional(12.5),
-                    theme.text,
-                );
-                p.text(
-                    egui::pos2(tr.right() + 6.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    shown_ext,
-                    FontId::proportional(11.0),
-                    theme.text_dim,
-                );
-                p.text(
-                    egui::pos2(r.right() - 6.0, r.center().y),
-                    Align2::RIGHT_CENTER,
-                    count.to_string(),
-                    FontId::proportional(11.5),
-                    theme.text_dim,
+                    format!("{label}  {shown_ext}")
+                };
+                let (glyph, color) = if checked {
+                    (ph::CHECK_SQUARE, theme.accent)
+                } else {
+                    (ph::SQUARE, theme.text_dim)
+                };
+                let resp = ui.add(
+                    Row::new(glyph, text)
+                        .icon_color(color)
+                        .trailing(count.to_string()),
                 );
                 if resp.clicked() {
                     toggle = Some(ext.clone());

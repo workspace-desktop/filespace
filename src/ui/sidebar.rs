@@ -6,7 +6,10 @@
 
 use crate::commands::Action;
 use crate::model::Mount;
-use crate::ui::{FileDrag, Shared, Theme};
+use crate::ui::{
+    FileDrag, Shared, Theme,
+    menu::{self, Row},
+};
 use crate::workspace::{Destination, Workspace};
 use egui::{Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use egui_phosphor::regular as ph;
@@ -72,7 +75,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                             if r.clicked() || r.middle_clicked() {
                                 sh.act(Action::Navigate { tab: None, path: recent.clone(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
                             }
-                            r.context_menu(|ui| remove_place_menu(ui, sh, &recent, "Recent"));
+                            menu::context(&r, |ui| remove_place_menu(ui, sh, &recent, "Recent"));
                             r.on_hover_text("Files created, modified or accessed in the last 30 days in Home. Newest 1,000; refresh with F5.");
                         }
                         if !sh.cfg.hidden_places.contains(&crate::fs::starred::location()) {
@@ -82,7 +85,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
                             if r.clicked() || r.middle_clicked() {
                                 sh.act(Action::Navigate { tab: None, path: crate::fs::starred::location(), dest: if r.middle_clicked() { crate::workspace::Destination::BackgroundTab } else { crate::workspace::Destination::CurrentTab } });
                             }
-                            r.context_menu(|ui| remove_place_menu(ui, sh, &crate::fs::starred::location(), "Starred"));
+                            menu::context(&r, |ui| remove_place_menu(ui, sh, &crate::fs::starred::location(), "Starred"));
                             r.on_hover_text("Files and folders you starred. Right-click an item to add or remove it.");
                         }
                     }
@@ -418,7 +421,7 @@ fn handle_path_row(
             &ui.input(|i| i.modifiers),
         );
     }
-    r.context_menu(|ui| {
+    menu::context(r, |ui| {
         let nav = |sh: &mut Shared, dest| {
             sh.act(Action::Navigate {
                 tab: None,
@@ -427,63 +430,51 @@ fn handle_path_row(
             })
         };
         ui.add_enabled_ui(!offline, |ui| {
-            if ui.button(format!("{}  Open", ph::FOLDER_OPEN)).clicked() {
+            if ui.add(Row::new(ph::FOLDER_OPEN, "Open")).clicked() {
                 nav(sh, Destination::CurrentTab);
                 ui.close();
             }
-            if ui
-                .button(format!("{}  Open in New Tab", ph::PLUS))
-                .clicked()
-            {
+            if ui.add(Row::new(ph::PLUS, "Open in New Tab")).clicked() {
                 nav(sh, Destination::NewTab);
                 ui.close();
             }
             if ui
-                .button(format!(
-                    "{}  Open in Right Split",
-                    ph::SQUARE_SPLIT_HORIZONTAL
-                ))
+                .add(Row::new(ph::SQUARE_SPLIT_HORIZONTAL, "Open in Right Split"))
                 .clicked()
             {
                 nav(sh, Destination::SplitRight);
                 ui.close();
             }
             if ui
-                .button(format!(
-                    "{}  Open in Bottom Split",
-                    ph::SQUARE_SPLIT_VERTICAL
-                ))
+                .add(Row::new(ph::SQUARE_SPLIT_VERTICAL, "Open in Bottom Split"))
                 .clicked()
             {
                 nav(sh, Destination::SplitBottom);
                 ui.close();
             }
             if ui
-                .button(format!("{}  Open in New Window", ph::ARROW_SQUARE_OUT))
+                .add(Row::new(ph::ARROW_SQUARE_OUT, "Open in New Window"))
                 .clicked()
             {
                 nav(sh, Destination::NewWindow);
                 ui.close();
             }
         });
-        ui.separator();
-        if ui.button(format!("{}  Copy Path", ph::COPY)).clicked() {
+        menu::separator(ui);
+        if ui.add(Row::new(ph::COPY, "Copy Path")).clicked() {
             ui.ctx().copy_text(path.display().to_string());
             ui.close();
         }
         match kind {
             PathRowKind::Bookmark { .. } => {
-                if ui.button(format!("{}  Remove Bookmark", ph::X)).clicked() {
+                if ui.add(Row::new(ph::X, "Remove Bookmark")).clicked() {
                     sh.act(Action::RemoveBookmark(path.to_path_buf()));
                     ui.close();
                 }
             }
             PathRowKind::Place => {
                 if path == trash_dir() {
-                    let t = sh.theme;
-                    let b = egui::Button::new(
-                        egui::RichText::new(format!("{}  Empty Trash…", ph::TRASH)).color(t.error),
-                    );
+                    let b = Row::new(ph::TRASH, "Empty Trash…").destructive();
                     if ui.add(b).clicked() {
                         sh.run(crate::commands::CommandId::EmptyTrash);
                         ui.close();
@@ -499,15 +490,13 @@ fn handle_path_row(
             }
             PathRowKind::Recent => {
                 if !sh.user.is_bookmarked(path)
-                    && ui
-                        .button(format!("{}  Bookmark", ph::BOOKMARK_SIMPLE))
-                        .clicked()
+                    && ui.add(Row::new(ph::BOOKMARK_SIMPLE, "Bookmark")).clicked()
                 {
                     sh.act(Action::AddBookmark(path.to_path_buf()));
                     ui.close();
                 }
                 if ui
-                    .button(format!("{}  Hide Recent Locations", ph::EYE_SLASH))
+                    .add(Row::new(ph::EYE_SLASH, "Hide Recent Locations"))
                     .clicked()
                 {
                     sh.act(Action::SetShowRecentLocations(false));
@@ -520,7 +509,7 @@ fn handle_path_row(
 
 fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &str) {
     if ui
-        .button(format!("{}  Remove {} from Places", ph::X, label))
+        .add(Row::new(ph::X, format!("Remove {label} from Places")))
         .clicked()
     {
         sh.act(Action::HidePlace(path.to_path_buf()));
@@ -731,11 +720,8 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
     let mp = m.mount_point.clone();
     let removable = m.removable;
     let m2 = m.clone();
-    resp.context_menu(|ui| {
-        if ui
-            .button(format!("{}  Open in New Tab", ph::PLUS))
-            .clicked()
-        {
+    menu::context(&resp, |ui| {
+        if ui.add(Row::new(ph::PLUS, "Open in New Tab")).clicked() {
             sh.act(Action::Navigate {
                 tab: None,
                 path: mp.clone(),
@@ -744,10 +730,7 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
             ui.close();
         }
         if ui
-            .button(format!(
-                "{}  Open in Right Split",
-                ph::SQUARE_SPLIT_HORIZONTAL
-            ))
+            .add(Row::new(ph::SQUARE_SPLIT_HORIZONTAL, "Open in Right Split"))
             .clicked()
         {
             sh.act(Action::Navigate {
@@ -757,17 +740,14 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
             });
             ui.close();
         }
-        if ui.button(format!("{}  Copy Path", ph::COPY)).clicked() {
+        if ui.add(Row::new(ph::COPY, "Copy Path")).clicked() {
             ui.ctx().copy_text(mp.display().to_string());
             ui.close();
         }
         if removable {
-            ui.separator();
+            menu::separator(ui);
             if ui
-                .add_enabled(
-                    !ejecting,
-                    egui::Button::new(format!("{}  Eject", ph::EJECT)),
-                )
+                .add_enabled(!ejecting, Row::new(ph::EJECT, "Eject"))
                 .clicked()
             {
                 start_eject(ui.ctx().clone(), m2.clone());

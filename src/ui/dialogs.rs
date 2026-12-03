@@ -12,6 +12,7 @@ use crate::fs::search::Fuzzy;
 use crate::fs::templates::TemplateNode;
 use crate::model::Entry;
 use crate::ui::goto::{display_path, fmt_size};
+use crate::ui::menu;
 use crate::ui::palette::{self, row_colors};
 use crate::ui::{Popup, Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
@@ -507,14 +508,17 @@ fn compress(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Format").color(theme.text));
-            egui::ComboBox::from_id_salt(id.with("format"))
-                .selected_text(format.label())
-                .width(220.0)
-                .show_ui(ui, |ui| {
+            menu::combo(
+                ui,
+                egui::ComboBox::from_id_salt(id.with("format"))
+                    .selected_text(format.label())
+                    .width(220.0),
+                |ui| {
                     for f in &formats {
-                        ui.selectable_value(format, *f, f.label());
+                        menu::select_value(ui, format, *f, f.label());
                     }
-                });
+                },
+            );
         });
         // the format may just have changed
         valid = validate_compress(dir, name, *format);
