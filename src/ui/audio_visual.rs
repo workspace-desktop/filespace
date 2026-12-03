@@ -872,44 +872,42 @@ mod tests {
     #[test]
     fn address_space_cap_respects_a_lower_inherited_limit() {
         use std::os::unix::process::CommandExt;
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "ulimit -v"]).stdout(Stdio::piped());
-        // SAFETY: only async-signal-safe calls in the child
-        unsafe {
-            cmd.pre_exec(|| {
-                let low = libc::rlimit {
-                    rlim_cur: 256 << 20,
-                    rlim_max: 256 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &low);
-                cap_address_space(512 << 20)
-            });
-        }
-        let out = cmd.output().unwrap();
-        assert!(out.status.success());
+        // Exercise both an inherited hard cap and a lower soft cap without
+        // asking the child to raise either limit of this test runner.
+        let mut inherited = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            (256u64 << 10).to_string()
+            unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut inherited) },
+            0
         );
-        // a lower inherited soft limit (below the hard one) stays too
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "ulimit -Sv"]).stdout(Stdio::piped());
-        // SAFETY: only async-signal-safe calls in the child
-        unsafe {
-            cmd.pre_exec(|| {
-                let low = libc::rlimit {
-                    rlim_cur: 128 << 20,
-                    rlim_max: 2048 << 20,
-                };
-                libc::setrlimit(libc::RLIMIT_AS, &low);
-                cap_address_space(512 << 20)
-            });
+        for hard in [true, false] {
+            let soft = inherited
+                .rlim_cur
+                .min(if hard { 256 << 20 } else { 128 << 20 });
+            let low = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: if hard { soft } else { inherited.rlim_max },
+            };
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "ulimit -Sv"]).stdout(Stdio::piped());
+            // SAFETY: only async-signal-safe calls in the child.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::setrlimit(libc::RLIMIT_AS, &low) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    cap_address_space(512 << 20)
+                });
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                (soft >> 10).to_string()
+            );
         }
-        let out = cmd.output().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
-            (128u64 << 10).to_string()
-        );
     }
     #[test]
     fn cancelled_analysis_never_starts_helper() {
