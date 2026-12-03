@@ -36,7 +36,7 @@ pub(super) fn key(p: &OsStr) -> String {
 fn decode(s: &str) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
     let Some(hex) = s.strip_prefix('#') else {
-        return Some(s.into());
+        return (!s.as_bytes().contains(&0)).then(|| s.into());
     };
     let bytes = hex
         .as_bytes()
@@ -48,7 +48,12 @@ fn decode(s: &str) -> Option<PathBuf> {
             u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(std::ffi::OsString::from_vec(bytes).into())
+    if bytes.contains(&0) {
+        return None;
+    }
+    let path: PathBuf = std::ffi::OsString::from_vec(bytes).into();
+    // Reject aliases that cannot match the keys produced for directory entries.
+    (key(path.as_os_str()) == s).then_some(path)
 }
 
 pub(super) fn valid_name(s: &str) -> bool {
@@ -222,9 +227,9 @@ impl Arrangements {
                 f.order.len() + f.slots.len() <= MAX_ITEMS
                     && f.slots.iter().all(|(n, i)| valid_name(n) && *i < MAX_ITEMS)
                     && decode(&f.path).is_some_and(|p| p.is_absolute())
-                    && seen.insert(f.path.clone())
                     && f.order.iter().all(|n| valid_name(n))
                     && f.canvas.as_ref().is_none_or(Canvas::valid)
+                    && seen.insert(f.path.clone())
             });
             store.trim();
             Some(store)
@@ -442,6 +447,8 @@ impl Arrangements {
         let destinations: HashSet<_> = map.values().copied().collect();
         let destination_parents: HashSet<_> =
             destinations.iter().filter_map(|p| p.parent()).collect();
+        // load validates every retained folder path and every name in order,
+        // slots and canvas.points. In-memory edits encode filesystem names with key.
         self.folders.retain(|f| {
             let path = decode(&f.path).unwrap();
             let replaced =
@@ -708,6 +715,126 @@ mod tests {
         store.folders[0].order = vec!["x".into(); MAX_ITEMS + 1];
         fs::write(&path, serde_json::to_vec(&store).unwrap()).unwrap();
         assert!(Arrangements::load(&path).index(Path::new("/1")).is_none());
+    }
+
+    #[test]
+    fn load_discards_invalid_folder_records_before_remap() {
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("store.json");
+        let good = json!({"path": "/good", "order": ["x"]});
+        let canvas = json!({"columns": 1, "stretch": 1.0, "snap": true, "points": {"a": [0,0]}});
+        let base = json!({"path": "/bad", "order": ["a"], "canvas": canvas});
+        for (field, invalid) in [
+            ("/path", json!("#xz")),
+            ("/path", json!("relative")),
+            ("/path", json!("/bad\0path")),
+            ("/order/0", json!("#f")),
+            ("/order/0", json!("a/b")),
+            ("/order/0", json!("#00")),
+            ("/canvas/points", json!({"#xx": [0,0]})),
+            ("/canvas/points", json!({"a": [1,0]})),
+            ("/canvas/points", json!({"a": [0,0], "b": [0,0]})),
+            ("/canvas/columns", json!(0)),
+            ("/canvas/columns", json!(MAX_ITEMS + 1)),
+            ("/canvas/stretch", json!(2.0)),
+        ] {
+            let mut bad = base.clone();
+            *bad.pointer_mut(field).unwrap() = invalid;
+            fs::write(
+                &path,
+                json!({"version": 2, "folders": [bad, good]}).to_string(),
+            )
+            .unwrap();
+            let mut store = Arrangements::load(&path);
+            assert_eq!(store.folders.len(), 1, "{field}");
+            store.remap(&[
+                ("/good/y".into(), "/good/x".into()),
+                ("/bad/b".into(), "/bad/a".into()),
+            ]);
+            assert_eq!(names(&store, Path::new("/good")), ["y"]);
+        }
+        for slots in [json!({"#qq": 0}), json!({"a": MAX_ITEMS})] {
+            let mut bad = base.clone();
+            bad["slots"] = slots;
+            fs::write(&path, json!({"version": 2, "folders": [bad]}).to_string()).unwrap();
+            let mut store = Arrangements::load(&path);
+            assert!(store.folders.is_empty());
+            store.remap(&[("/bad/b".into(), "/bad/a".into())]);
+        }
+    }
+
+    #[test]
+    fn extreme_stored_points_clamp_and_wrap_at_the_last_cell() {
+        use super::super::canvas::{Point, SpatialIndex, UNIT};
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("store.json");
+        let dir = temp.path().join("folder");
+        fs::create_dir(&dir).unwrap();
+        for n in ["a", "b", "c"] {
+            fs::write(dir.join(n), "").unwrap();
+        }
+        let json = serde_json::json!({"version": 2, "folders": [{
+            "path": dir, "order": [], "canvas": {"columns": 1, "stretch": 1.0, "snap": true,
+                "points": {"a": [i32::MIN, i32::MAX], "b": [i32::MAX, i32::MIN]}}
+        }]});
+        fs::write(&file, json.to_string()).unwrap();
+        let mut store = Arrangements::load(&file);
+        store.reconcile(&dir, &listing(&dir));
+        let canvas = store.canvas(&dir).unwrap();
+        let last = Point::from_cells(f32::MAX, f32::MAX);
+        assert!(canvas.valid());
+        assert_eq!(canvas.points["a"], Point(0, last.1));
+        assert_eq!(canvas.points["b"], Point(last.0, 0));
+        assert_eq!(canvas.points["c"], Point(0, 0));
+        let index = SpatialIndex::new(canvas.points.values().copied().collect());
+        assert_eq!(index.extent, Point(last.0 + UNIT, last.1 + UNIT));
+        assert_eq!(index.intersect(Point(0, 0), last).len(), 3);
+    }
+
+    #[test]
+    fn mutated_files_survive_load_reconcile_and_remap() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("store.json");
+        let dir = temp.path().join("folder");
+        fs::create_dir(&dir).unwrap();
+        for n in ["a", "b"] {
+            fs::write(dir.join(n), "").unwrap();
+        }
+        let entries = listing(&dir);
+        let moves = [(dir.join("b"), dir.join("a"))];
+        let seed = serde_json::json!({"version": 2, "folders": [{
+            "path": dir, "order": ["b", "a"], "slots": {},
+            "canvas": {"columns": 8, "snap": false, "stretch": 1.2, "points": {"a": [100, 0]}}
+        }]})
+        .to_string()
+        .into_bytes();
+        let mut state = 0x7d45_u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 8
+        };
+        let mut loaded = 0;
+        for _ in 0..256 {
+            let mut bytes = seed.clone();
+            for _ in 0..1 + next() % 3 {
+                let i = next() as usize % bytes.len();
+                bytes[i] = match next() % 3 {
+                    0 => b'0' + (next() % 10) as u8,
+                    1 => b'a' + (next() % 26) as u8,
+                    _ => next() as u8,
+                };
+            }
+            fs::write(&file, bytes).unwrap();
+            let mut store = Arrangements::load(&file);
+            loaded += usize::from(store.index(&dir).is_some());
+            store.reconcile(&dir, &entries);
+            store.remap(&moves);
+        }
+        assert!(
+            (1..256).contains(&loaded),
+            "exercise both accepted and rejected records"
+        );
     }
 
     #[test]

@@ -8,7 +8,14 @@ pub const UNIT: i32 = 256;
 const LIMIT: i32 = 64_000 * UNIT;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(from = "[i32; 2]")]
 pub struct Point(pub i32, pub i32);
+
+impl From<[i32; 2]> for Point {
+    fn from([x, y]: [i32; 2]) -> Self {
+        Self(x.clamp(0, LIMIT), y.clamp(0, LIMIT))
+    }
+}
 
 impl Point {
     pub fn from_cells(x: f32, y: f32) -> Self {
@@ -124,6 +131,8 @@ impl Canvas {
             .copied()
     }
 
+    // A bounded canvas has at most MAX_ITEMS occupied cells. The nearest-cell
+    // searches here and in land therefore always find space in the 64,001² grid.
     pub fn receive(&mut self, moved: Vec<(String, Point)>) {
         for (n, _) in &moved {
             self.points.remove(n);
