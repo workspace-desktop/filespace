@@ -52,7 +52,7 @@ const MAX_SENDS: usize = 8;
 const MAX_READERS: usize = 4;
 /// Most files taken from one incoming drop.
 const MAX_DROP_PATHS: usize = 10_000;
-/// Upper bound for an incoming uri list; larger offers keep only their complete lines.
+/// Upper bound for an incoming uri list; larger offers are rejected in full.
 const MAX_OFFER_BYTES: u64 = 16 << 20;
 
 /// Setup threads that timed out but may still use the display (see [`join_detached`]).
@@ -103,7 +103,7 @@ struct Inner {
     /// An incoming drag is over the window.
     hovering: bool,
     /// The files of our own outgoing drag while the compositor carries it.
-    own_drag: Option<FileDrag>,
+    own_drag: Option<OutgoingDrag>,
     /// Our own drag is over the window (restored as the internal egui drag).
     own_hover: bool,
     /// Incoming drops released since the app last looked (their uri lists are being read).
@@ -116,7 +116,24 @@ struct Inner {
     incoming: Vec<Incoming>,
 }
 
+struct OutgoingDrag {
+    source: WlDataSource,
+    files: FileDrag,
+    /// The compositor has sent an event on this source or taken the pointer grab.
+    observed: bool,
+}
+
 impl Inner {
+    fn observe_handoff(&mut self, ctx: &egui::Context) {
+        if let Some(drag) = &mut self.own_drag
+            && !drag.observed
+        {
+            drag.observed = true;
+            self.release_pending = true;
+            ctx.request_repaint();
+        }
+    }
+
     fn take_live_offer(&mut self, offer: DropOffer) -> Option<WlDataOffer> {
         self.held_offers.remove(&offer).filter(Proxy::is_alive)
     }
@@ -152,7 +169,10 @@ impl Shared {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
                 Incoming::Leave | Incoming::DropBegin(..) => i.hovering = false,
                 Incoming::Drop(_) => {}
-                Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
+                Incoming::OwnEnter(..) => {
+                    i.observe_handoff(&self.ctx);
+                    (i.own_hover, i.hovering) = (true, false);
+                }
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
             i.incoming.push(e);
@@ -319,6 +339,13 @@ impl NativeDnd {
             return;
         };
         let payload = Arc::new(Payload::new(&drag.paths));
+        let Ok(mut inner) = self.shared.inner.lock() else {
+            return;
+        };
+        // Encoding a large selection can outlast the implicit button grab.
+        if inner.press != Some(serial) {
+            return;
+        }
         let source = self.manager.create_data_source(&self.qh, payload);
         for mime in Payload::MIMES {
             source.offer(mime.into());
@@ -326,14 +353,15 @@ impl NativeDnd {
         source.offer(OWN_MIME.into());
         source.set_actions(DndAction::Copy);
         // recorded before the drag starts: a compositor that cancels at once clears it again
-        if let Ok(mut i) = self.shared.inner.lock() {
-            i.release_pending = true;
-            i.press = None;
-            i.own_drag = Some((*drag).clone());
-        }
+        inner.press = None;
+        inner.own_drag = Some(OutgoingDrag {
+            source: source.clone(),
+            files: (*drag).clone(),
+            observed: false,
+        });
         device.start_drag(Some(&source), &self.surface, None, serial);
+        drop(inner);
         let _ = self.conn.flush();
-        egui::DragAndDrop::clear_payload(ctx);
         ctx.request_repaint();
     }
 
@@ -348,6 +376,7 @@ impl NativeDnd {
         let to_pos = |x: f64, y: f64| egui::pos2(x as f32 / zoom, y as f32 / zoom);
         let (latest, modifiers) = ctx.input(|i| (i.pointer.latest_pos(), i.modifiers));
         if std::mem::take(&mut inner.release_pending) {
+            egui::DragAndDrop::clear_payload(ctx);
             let pos = latest.unwrap_or_default();
             raw.events.push(egui::Event::PointerButton {
                 pos,
@@ -424,6 +453,12 @@ impl Drop for NativeDnd {
             .unwrap_or_default();
         for w in workers {
             let _ = w.join();
+        }
+        if let Ok(mut inner) = self.shared.inner.lock()
+            && let Some(drag) = inner.own_drag.take()
+            && drag.source.is_alive()
+        {
+            drag.source.destroy();
         }
         // drops still waiting for the user end as cancelled
         let held = self
@@ -801,9 +836,20 @@ impl Dispatch<WlPointer, ()> for State {
                 state: WEnum::Value(s),
                 ..
             } => {
+                // An ignored start_drag has no terminal event. A real button event
+                // without a pointer leave or source event means the grab was not taken.
+                if i.own_drag.as_ref().is_some_and(|d| !d.observed)
+                    && let Some(drag) = i.own_drag.take()
+                {
+                    drag.source.destroy();
+                    i.release_pending = false;
+                }
                 i.press = (s == wl_pointer::ButtonState::Pressed).then_some(serial);
             }
-            wl_pointer::Event::Leave { .. } => i.press = None,
+            wl_pointer::Event::Leave { .. } => {
+                i.press = None;
+                i.observe_handoff(&state.shared.ctx);
+            }
             _ => {}
         }
     }
@@ -840,6 +886,11 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if let Ok(mut i) = state.shared.inner.lock()
+            && i.own_drag.as_ref().is_some_and(|d| &d.source == source)
+        {
+            i.observe_handoff(&state.shared.ctx);
+        }
         match event {
             wl_data_source::Event::Send { mime_type, fd } => {
                 // a destination may ask again and again during one drag: share the payload and
@@ -860,15 +911,18 @@ impl Dispatch<WlDataSource, Arc<Payload>> for State {
                 }
             }
             wl_data_source::Event::Cancelled | wl_data_source::Event::DndFinished => {
-                source.destroy();
-                let hovering = state.shared.inner.lock().map(|mut i| {
+                if source.is_alive() {
+                    source.destroy();
+                }
+                if let Ok(mut i) = state.shared.inner.lock()
+                    && i.own_drag.as_ref().is_some_and(|d| &d.source == source)
+                {
                     i.own_drag = None;
-                    i.own_hover
-                });
-                // cancelled while over the window without a leave or drop: drop the restored
-                // internal drag too, or a later release could still act on it
-                if matches!(event, wl_data_source::Event::Cancelled) && hovering.unwrap_or(false) {
-                    state.shared.push(Incoming::OwnLeave);
+                    if matches!(event, wl_data_source::Event::Cancelled) && i.own_hover {
+                        i.own_hover = false;
+                        i.incoming.push(Incoming::OwnLeave);
+                        state.shared.ctx.request_repaint();
+                    }
                 }
             }
             _ => {}
@@ -935,7 +989,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                             .inner
                             .lock()
                             .ok()
-                            .and_then(|i| i.own_drag.clone())
+                            .and_then(|i| i.own_drag.as_ref().map(|d| d.files.clone()))
                     } else {
                         None
                     };
@@ -1045,22 +1099,22 @@ fn receive_drop(conn: Connection, offer: WlDataOffer, id: u64, shared: Arc<Share
         .name("cockpit-dnd-read".into())
         .spawn(move || {
             let offer = worker_offer;
+            let received = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing);
             let action = offer
                 .data::<OfferData>()
                 .map_or(0, |d| d.action.load(Ordering::Acquire));
             let moved = action == DndAction::Move.bits();
-            // no negotiated action is a cancelled drop: nothing to copy
-            let paths = if action == 0 {
-                Vec::new()
-            } else {
-                match read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing)
-                    .and_then(|buf| parse_uri_list(&buf))
-                {
-                    Ok(paths) => paths,
-                    Err(message) => {
-                        sh.reject_read(id, &offer, &worker_conn, message);
-                        return;
-                    }
+            let paths = match received.and_then(|buf| {
+                if action == 0 {
+                    Ok(Vec::new())
+                } else {
+                    parse_uri_list(&buf)
+                }
+            }) {
+                Ok(paths) => paths,
+                Err(message) => {
+                    sh.reject_read(id, &offer, &worker_conn, message);
+                    return;
                 }
             };
             // Only a negotiated Copy can be acknowledged at submission. Finishing a Move
