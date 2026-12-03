@@ -305,10 +305,12 @@ axis, Shift+scroll to pan, and double-click (or the reset button) to
 show the whole track; once the view settles, the visible window is re-rendered sharply
 at the picture's pixel width. A scroll bar under the zoomed picture pans it.
 **Follow playhead** is on by default and centers the zoomed view during playback. Panning suspends it until you click the toggle, seek, or select another file.
-egui caches up to six whole-track pictures, including the current track, the audio file
-under the pointer and the files one arrow-key press away (up/down in Details, all four
-directions in Icons). Spare slots keep recently viewed tracks. Selecting a file with a cached picture displays
-it immediately. Pictures cover the whole track. The spectrogram
+The egui Inspector loads the selected view first, then prepares the track’s other views.
+**None** shows embedded cover art when available. The file under the pointer and the
+files one arrow-key press away (up/down in Details, all four directions in Icons)
+are prefetched in the selected view only. The eight picture slots include these
+neighbors and the current track. On a cache miss the previous picture stays dimmed
+until the new view is ready. Waveforms and spectrograms cover the whole track. The spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.
