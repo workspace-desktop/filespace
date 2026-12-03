@@ -1,19 +1,61 @@
-//! Per-file trim session. The source selection, probe and output-name worker
-//! have the same lifetime as the edit, including when a pinned preview changes.
+//! Per-file media editor (trim & convert) embedded in the Inspector.
+//!
+//! Single-column layout: preview stage (or compact audio header), full-width zoomable
+//! waveform timeline with ruler and overview strip, transport row, collapsible options
+//! card, and a pinned action footer. The source selection, probe and output-name worker
+//! are shared with the Convert dialog in `crate::ui::convert`.
+
 use super::{MediaKind, timestamp};
-use crate::commands::Action;
-use crate::fs::media_edit::{self as media, Container, Job, MediaInfo, Mode, Save};
-use crate::ui::{
-    Shared, Theme, convert, dialogs,
-    media::{Player, Status},
+use crate::{
+    commands::Action,
+    fs::media_edit::{self as media, Container, Job, MediaInfo, Mode, Save},
+    ui::{
+        Shared,
+        audio_visual::{DetailVisual, MAX_SECONDS, TimeZoom, VisualKey, fraction},
+        convert,
+        media::{Player, Status},
+        theme::Theme,
+    },
 };
-use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Margin, Rect, RichText, Sense, Stroke,
+    StrokeKind, Ui, Vec2, WidgetInfo, WidgetType, pos2, vec2,
+};
 use egui_phosphor::regular as ph;
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 const MIN_KEEP: f64 = 0.1;
+const BODY_PAD: f32 = 12.0;
+const SECTION_GAP: f32 = 10.0;
+const CARD_RADIUS: f32 = 8.0;
+const TWO_COL_MIN_WIDTH: f32 = 560.0;
+const STAGE_MIN_WIDE: f32 = 160.0;
+const STAGE_MIN_NARROW: f32 = 140.0;
+const RULER_HEIGHT: f32 = 20.0;
+const VIDEO_TRACK_HEIGHT: f32 = 74.0;
+const AUDIO_TRACK_MIN_HEIGHT: f32 = 158.0;
+const TRACK_INSET: f32 = 14.0;
+const HANDLE_WIDTH: f32 = 14.0;
+const HANDLE_HIT_WIDTH: f32 = 20.0;
+const MINIMAP_HEIGHT: f32 = 18.0;
+const MINIMAP_MIN_THUMB: f32 = 28.0;
+const TL_HEAD_HEIGHT: f32 = 22.0;
+const TL_GAP: f32 = 6.0;
+const OPTS_BAR_HEIGHT: f32 = 36.0;
+const FOOTER_HEIGHT: f32 = 48.0;
+const FOOTER_BTN_HEIGHT: f32 = 30.0;
+const COVER_SIZE: f32 = 56.0;
+const SPINNER_SIZE: f32 = 28.0;
+const EDGE_PAN_ZONE: f32 = 24.0;
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Handle {
     Start,
     End,
@@ -57,6 +99,8 @@ impl Range {
     }
 }
 
+// ------------------------------------------------------------------ pure layout & formatting helpers
+
 fn parse_time(input: &str) -> Option<f64> {
     let (last, prefix) = input
         .trim()
@@ -92,7 +136,12 @@ fn parse_time(input: &str) -> Option<f64> {
 }
 
 fn format_time(seconds: f64) -> String {
-    let tenths = (seconds * 10.).round() as u64;
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    let tenths = (clamped * 10.).round() as u64;
     format!("{}.{}", timestamp((tenths / 10) as f64), tenths % 10)
 }
 
@@ -100,6 +149,450 @@ fn total_time(seconds: f64) -> String {
     let time = format_time(seconds);
     time.strip_suffix(".0").unwrap_or(&time).to_owned()
 }
+
+fn options_two_columns(panel_width: f32) -> bool {
+    panel_width >= TWO_COL_MIN_WIDTH
+}
+
+fn stage_min_height(panel_width: f32) -> f32 {
+    if options_two_columns(panel_width) {
+        STAGE_MIN_WIDE
+    } else {
+        STAGE_MIN_NARROW
+    }
+}
+
+fn transport_single_row(available_width: f32, needed_width: f32) -> bool {
+    needed_width <= available_width
+}
+
+fn fast_unavailable_note(source_has_video: bool) -> &'static str {
+    if source_has_video {
+        "This video's format can't be cut without re-encoding."
+    } else {
+        "This audio format can't be cut without re-encoding."
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OptionsSummary {
+    lead: String,
+    save_copy: Option<&'static str>,
+    replace_pill: Option<&'static str>,
+}
+
+impl OptionsSummary {
+    fn plain_text(&self) -> String {
+        if let Some(pill) = self.replace_pill {
+            format!("{} · {pill}", self.lead)
+        } else if let Some(copy) = self.save_copy {
+            format!("{} · {copy}", self.lead)
+        } else {
+            self.lead.clone()
+        }
+    }
+}
+
+fn options_summary(
+    exact: bool,
+    settings: convert::Settings,
+    source_has_video: bool,
+    replace: bool,
+    compact: bool,
+) -> OptionsSummary {
+    let lead = if !exact {
+        if compact {
+            "Fast cut".to_string()
+        } else {
+            "Fast cut, no quality loss".to_string()
+        }
+    } else {
+        format!("Exact cut · {}", settings.exact_summary(source_has_video))
+    };
+    let (save_copy, replace_pill) = if replace {
+        (
+            None,
+            Some(if compact {
+                "Replaces original"
+            } else {
+                "Replaces original (goes to Trash)"
+            }),
+        )
+    } else {
+        (
+            Some(if compact {
+                "New copy"
+            } else {
+                "New copy next to the file"
+            }),
+            None,
+        )
+    };
+    OptionsSummary {
+        lead,
+        save_copy,
+        replace_pill,
+    }
+}
+
+/// Middle-elide `text` to fit within `max_width`, preserving the trailing suffix and extension.
+fn middle_elide(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> String {
+    if text.is_empty() || measure(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width <= 0.0 || measure("…") >= max_width {
+        return "…".to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let total = chars.len();
+    if total <= 2 {
+        return "…".to_string();
+    }
+    // Prefer keeping a suffix such as " (trimmed).mov" or ".flac" intact when budget allows.
+    let suffix_chars = suffix_anchor_chars(text, total);
+
+    let build = |kept: usize| -> String {
+        let tail = suffix_chars
+            .min(kept.saturating_sub(kept.min(4) / 2))
+            .max(kept / 2);
+        let tail = tail.min(kept);
+        let head = kept - tail;
+        let mut out = String::with_capacity(text.len());
+        for &c in &chars[..head] {
+            out.push(c);
+        }
+        out.push('…');
+        for &c in &chars[total - tail..] {
+            out.push(c);
+        }
+        out
+    };
+
+    let mut lo = 0usize;
+    let mut hi = total - 1;
+    let mut best = "…".to_string();
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let candidate = build(mid);
+        if measure(&candidate) <= max_width {
+            best = candidate;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
+}
+
+fn suffix_anchor_chars(text: &str, total_chars: usize) -> usize {
+    let dot_byte = text.rfind('.');
+    let anchor_byte = match dot_byte {
+        Some(dot) if dot > 0 => {
+            // Keep " (trimmed).ext" or " (converted).ext" together if present right before the dot.
+            let stem = &text[..dot];
+            if stem.ends_with(')')
+                && let Some(open) = stem.rfind(" (")
+            {
+                open
+            } else {
+                dot
+            }
+        }
+        _ => return total_chars / 2,
+    };
+    let prefix_chars = text[..anchor_byte].chars().count();
+    total_chars.saturating_sub(prefix_chars)
+}
+
+/// Map a media time (in seconds) to an x coordinate inside `inner_left..inner_left+inner_width`.
+/// Does not clamp to the visible window so off-screen handles/cuts compute accurately.
+fn time_to_x(time: f64, duration: f64, zoom: TimeZoom, inner_left: f32, inner_width: f32) -> f32 {
+    if duration <= 0.0 || zoom.len() <= 0.0 || inner_width <= 0.0 {
+        return inner_left;
+    }
+    let frac = (time / duration).clamp(0.0, 1.0);
+    let norm = (frac - zoom.start) / zoom.len();
+    inner_left + inner_width * norm as f32
+}
+
+/// Map an x coordinate inside the track back to a clamped media time in `0..=duration`.
+fn x_to_time(x: f32, duration: f64, zoom: TimeZoom, inner_left: f32, inner_width: f32) -> f64 {
+    if duration <= 0.0 || inner_width <= 0.0 {
+        return 0.0;
+    }
+    let norm = f64::from((x - inner_left) / inner_width);
+    (zoom.at(norm) * duration).clamp(0.0, duration)
+}
+
+/// Hit-test the 20 pt target of each 14 pt outside-sitting trim handle.
+fn hit_test_handle(
+    pointer_x: f32,
+    start_x: f32,
+    end_x: f32,
+    track_left: f32,
+    track_right: f32,
+) -> Option<Handle> {
+    let pad = (HANDLE_HIT_WIDTH - HANDLE_WIDTH) * 0.5; // 3 pt on each side of the 14 pt handle
+    let start_visible = start_x >= track_left && start_x <= track_right + HANDLE_WIDTH;
+    let end_visible = end_x >= track_left - HANDLE_WIDTH && end_x <= track_right;
+
+    let hit_start =
+        start_visible && pointer_x >= start_x - HANDLE_WIDTH - pad && pointer_x <= start_x + pad;
+    let hit_end =
+        end_visible && pointer_x >= end_x - pad && pointer_x <= end_x + HANDLE_WIDTH + pad;
+
+    match (hit_start, hit_end) {
+        (true, false) => Some(Handle::Start),
+        (false, true) => Some(Handle::End),
+        (true, true) => {
+            if pointer_x <= (start_x + end_x) * 0.5 {
+                Some(Handle::Start)
+            } else {
+                Some(Handle::End)
+            }
+        }
+        (false, false) => None,
+    }
+}
+
+type XSpan = (f32, f32);
+
+/// Compute non-overlapping horizontal hit ranges for the start and end handles.
+fn handle_hit_ranges(
+    start_x: f32,
+    end_x: f32,
+    track_left: f32,
+    track_right: f32,
+) -> (Option<XSpan>, Option<XSpan>) {
+    let pad = (HANDLE_HIT_WIDTH - HANDLE_WIDTH) * 0.5;
+    let mid = (start_x + end_x) * 0.5;
+    let start_vis = start_x >= track_left && start_x <= track_right + HANDLE_WIDTH;
+    let end_vis = end_x >= track_left - HANDLE_WIDTH && end_x <= track_right;
+
+    let start_range = start_vis.then(|| {
+        let l = (start_x - HANDLE_WIDTH - pad).max(track_left);
+        let r = (start_x + pad).min(mid).min(track_right);
+        (l, r.max(l + 1.0))
+    });
+    let end_range = end_vis.then(|| {
+        let l = (end_x - pad).max(mid).max(track_left);
+        let r = (end_x + HANDLE_WIDTH + pad).min(track_right);
+        (l.min(r - 1.0), r)
+    });
+    (start_range, end_range)
+}
+
+/// Auto-pan delta (in track fractions) while dragging a handle near the edge of a zoomed view.
+fn edge_pan_delta(
+    pointer_x: f32,
+    inner_left: f32,
+    inner_right: f32,
+    zoom_len: f64,
+    dt: f32,
+) -> f64 {
+    if zoom_len >= 0.999 || dt <= 0.0 || inner_right <= inner_left {
+        return 0.0;
+    }
+    let dt = f64::from(dt.min(0.1));
+    let speed = 0.65 * zoom_len * dt;
+    if pointer_x < inner_left + EDGE_PAN_ZONE {
+        let strength = ((inner_left + EDGE_PAN_ZONE - pointer_x) / EDGE_PAN_ZONE).clamp(0.0, 2.0);
+        -f64::from(strength) * speed
+    } else if pointer_x > inner_right - EDGE_PAN_ZONE {
+        let strength =
+            ((pointer_x - (inner_right - EDGE_PAN_ZONE)) / EDGE_PAN_ZONE).clamp(0.0, 2.0);
+        f64::from(strength) * speed
+    } else {
+        0.0
+    }
+}
+
+/// Compute the overview minimap thumb `(left, width)` with a minimum width of 28 pt.
+fn overview_thumb(strip_left: f32, strip_width: f32, zoom: TimeZoom) -> (f32, f32) {
+    let thumb_w = (strip_width * zoom.len() as f32)
+        .max(MINIMAP_MIN_THUMB)
+        .min(strip_width);
+    let free = (strip_width - thumb_w).max(0.0);
+    let span = (1.0 - zoom.len()).max(1e-9);
+    let thumb_x = strip_left + free * (zoom.start / span).clamp(0.0, 1.0) as f32;
+    (thumb_x, thumb_w)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RulerTick {
+    /// Position in `[0.0, 1.0]` across the ruler inner span.
+    frac: f32,
+    major: bool,
+    label: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RulerLayout {
+    major_step: f64,
+    ticks: Vec<RulerTick>,
+    start_label: String,
+    end_label: String,
+}
+
+fn format_ruler_time(seconds: f64, show_tenths: bool) -> String {
+    if show_tenths || (seconds - seconds.round()).abs() > 0.05 {
+        format_time(seconds)
+    } else {
+        timestamp(seconds.round().max(0.0))
+    }
+}
+
+/// Choose major/minor tick spacing and labels for the visible time span `view_start..view_end`.
+fn ruler_ticks(view_start: f64, view_end: f64, inner_width: f32) -> RulerLayout {
+    const STEPS: &[(f64, u32)] = &[
+        (0.1, 2),
+        (0.2, 4),
+        (0.5, 5),
+        (1.0, 4),
+        (2.0, 4),
+        (5.0, 5),
+        (10.0, 5),
+        (15.0, 3),
+        (30.0, 3),
+        (60.0, 4),
+        (120.0, 4),
+        (300.0, 5),
+        (600.0, 4),
+        (1800.0, 3),
+    ];
+    let span = (view_end - view_start).max(1e-6);
+    let width = inner_width.max(1.0);
+    let min_major_px = 64.0_f32;
+    let &(major_step, subdivs) = STEPS
+        .iter()
+        .find(|&&(step, _)| (step / span) as f32 * width >= min_major_px)
+        .unwrap_or(&STEPS[STEPS.len() - 1]);
+    let minor_step = major_step / f64::from(subdivs);
+    let show_tenths = major_step < 2.0;
+
+    let first_idx = (view_start / minor_step).ceil() as i64;
+    let last_idx = (view_end / minor_step).floor() as i64;
+    let edge_guard = (44.0 / width).clamp(0.05, 0.35);
+
+    let mut ticks = Vec::new();
+    for idx in first_idx..=last_idx {
+        let t = idx as f64 * minor_step;
+        let frac = ((t - view_start) / span) as f32;
+        if !(-1e-4..=1.0001).contains(&frac) {
+            continue;
+        }
+        let frac = frac.clamp(0.0, 1.0);
+        let major = idx.rem_euclid(i64::from(subdivs)) == 0;
+        let label = (major && frac > edge_guard && frac < 1.0 - edge_guard)
+            .then(|| format_ruler_time(t, show_tenths));
+        ticks.push(RulerTick { frac, major, label });
+    }
+
+    RulerLayout {
+        major_step,
+        ticks,
+        start_label: format_ruler_time(view_start, show_tenths),
+        end_label: format_ruler_time(view_end, show_tenths),
+    }
+}
+
+fn pretty_codec(codec: &str) -> String {
+    match codec.to_ascii_lowercase().as_str() {
+        "h264" => "H.264".into(),
+        "hevc" | "h265" => "HEVC".into(),
+        "av1" => "AV1".into(),
+        "vp9" => "VP9".into(),
+        "vp8" => "VP8".into(),
+        "mpeg4" => "MPEG-4".into(),
+        "mjpeg" => "MJPEG".into(),
+        "prores" => "ProRes".into(),
+        "aac" => "AAC".into(),
+        "mp3" => "MP3".into(),
+        "opus" => "Opus".into(),
+        "flac" => "FLAC".into(),
+        "vorbis" => "Vorbis".into(),
+        "alac" => "ALAC".into(),
+        c if c.starts_with("pcm_") => "WAV".into(),
+        other => other.to_uppercase(),
+    }
+}
+
+fn video_meta_summary(info: &MediaInfo, compact: bool) -> String {
+    let mut parts = Vec::new();
+    if let Some(v) = info.video() {
+        if compact {
+            if v.height > 0 {
+                parts.push(format!("{}p", v.height));
+            }
+        } else {
+            if v.width > 0 && v.height > 0 {
+                parts.push(format!("{}×{}", v.width, v.height));
+            }
+            if let Some(fps) = v.frame_rate {
+                if (fps - fps.round()).abs() < 0.05 {
+                    parts.push(format!("{} fps", fps.round() as u32));
+                } else {
+                    parts.push(format!("{fps:.1} fps"));
+                }
+            }
+            parts.push(pretty_codec(&v.codec));
+        }
+    }
+    parts.push(total_time(info.duration));
+    parts.join(" · ")
+}
+
+fn audio_meta_summary(info: &MediaInfo) -> String {
+    let mut parts = Vec::new();
+    if let Some(a) = info.audio() {
+        parts.push(pretty_codec(&a.codec));
+        if let Some(sr) = a.sample_rate {
+            if sr % 1000 == 0 {
+                parts.push(format!("{} kHz", sr / 1000));
+            } else {
+                parts.push(format!("{:.1} kHz", sr as f64 / 1000.0));
+            }
+        }
+        if let Some(ch) = a.channels {
+            parts.push(match ch {
+                1 => "Mono".into(),
+                2 => "Stereo".into(),
+                n => format!("{n} ch"),
+            });
+        }
+        if let Some(br) = a.bit_rate
+            && br >= 1000
+            && !matches!(a.codec.as_str(), "flac" | "alac")
+            && !a.codec.starts_with("pcm_")
+        {
+            parts.push(format!("{} kbps", (br + 500) / 1000));
+        }
+    }
+    parts.push(total_time(info.duration));
+    parts.join(" · ")
+}
+
+fn zoom_range_label(zoom: TimeZoom, duration: f64) -> String {
+    let start = zoom.start * duration;
+    let end = zoom.end * duration;
+    format!(
+        "Showing {} – {} of {}",
+        format_time(start),
+        format_time(end),
+        total_time(duration)
+    )
+}
+
+fn file_title(path: &Path) -> String {
+    path.file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+// ------------------------------------------------------------------ editor state
 
 struct Edit {
     info: MediaInfo,
@@ -111,6 +604,10 @@ struct Edit {
     settings: convert::Settings,
     drag: Option<Handle>,
     last_seek: f64,
+    zoom: TimeZoom,
+    zoom_changed: f64,
+    detail_pixel_width: usize,
+    follow_suspended: bool,
     encode_validation: Option<(convert::Settings, Option<String>)>,
 }
 
@@ -137,6 +634,10 @@ impl Edit {
             settings: Default::default(),
             drag: None,
             last_seek: f64::NEG_INFINITY,
+            zoom: TimeZoom::default(),
+            zoom_changed: 0.0,
+            detail_pixel_width: 0,
+            follow_suspended: false,
             encode_validation: None,
         })
     }
@@ -163,71 +664,11 @@ impl Edit {
         job
     }
 
-    fn cut_controls(&mut self, ui: &mut Ui, theme: &Theme, reveal: bool) {
-        convert::section(ui, theme, "Cut");
-        let fast = ui.add_enabled(
-            self.fast.is_ok(),
-            egui::RadioButton::new(!self.exact, "Fast, no quality loss"),
-        );
-        if let Err(reason) = &self.fast {
-            fast.on_disabled_hover_text(reason);
-            ui.small(reason);
-        } else {
-            if clicked(fast) {
-                self.exact = false;
-            }
-            if self.info.video().is_some() {
-                ui.small("Video may start earlier, at the preceding keyframe.");
-            }
-        }
-        let exact = ui.radio(self.exact, "Exact, re-encode");
-        if reveal {
-            exact.scroll_to_me(Some(egui::Align::Min));
-        }
-        if clicked(exact) {
-            self.exact = true;
-        }
-        if self.exact {
-            convert::controls(
-                ui,
-                theme,
-                &mut self.settings,
-                std::slice::from_ref(&self.info),
-                self.info.video().is_some(),
-                media::encoders(),
-            );
-        }
-    }
-    fn save_options(
-        &mut self,
-        ui: &mut Ui,
-        theme: &Theme,
-        path: &Path,
-        names: &mut convert::OutputName,
-    ) {
-        convert::section(ui, theme, "Save as");
-        if clicked(ui.radio(!self.replace, "New copy next to the file")) {
-            self.replace = false;
-        }
-        let name = names.preview(&self.job(path));
-        ui.label(
-            RichText::new(name)
-                .small()
-                .monospace()
-                .color(theme.text_dim),
-        );
-        if clicked(ui.radio(self.replace, "Replace the original")) {
-            self.replace = true;
-        }
-        ui.small("The original goes to the Trash. Undo restores it.");
-    }
     fn validation(&mut self, job: &Job) -> Option<String> {
         if !self.exact {
             return (self.range.start == 0. && self.range.end == self.range.duration)
                 .then(|| "Move a handle to trim the file.".into());
         }
-        // Every range produced by the editor is valid. Only encoder settings
-        // change stream compatibility after the probe.
         if self
             .encode_validation
             .as_ref()
@@ -242,20 +683,159 @@ impl Edit {
             .and_then(|(_, error)| error.clone())
     }
 
-    fn play(&self, player: &Player, status: &Status) {
+    fn play(&mut self, player: &Player, status: &Status) {
+        self.follow_suspended = false;
         player.end(Some(self.range.end));
         if status.eof || !(self.range.start..self.range.end).contains(&status.position) {
             player.seek(self.range.start);
         }
         player.pause(false);
     }
+
+    fn min_zoom_len(&self) -> f64 {
+        if self.range.duration > 0.0 {
+            (0.25 / self.range.duration).min(1.0)
+        } else {
+            1.0
+        }
+    }
+
+    fn cut_control(&mut self, ui: &mut Ui, theme: &Theme) {
+        let source_has_video = self.info.video().is_some();
+        let disabled = [self.fast.as_ref().err().cloned(), None];
+        let selected = usize::from(self.exact);
+        if let Some(i) = convert::segmented_row(
+            ui,
+            theme,
+            "Cut",
+            &[("", "Fast, no quality loss"), ("", "Exact, re-encode")],
+            selected,
+            &disabled,
+        ) {
+            self.exact = i == 1;
+        }
+        if let Err(reason) = &self.fast {
+            ui.label(
+                RichText::new(fast_unavailable_note(source_has_video))
+                    .small()
+                    .color(theme.text_dim),
+            )
+            .on_hover_text(reason);
+        } else if !self.exact && source_has_video {
+            ui.label(
+                RichText::new("Video may start earlier, at the preceding keyframe.")
+                    .small()
+                    .color(theme.text_dim),
+            );
+        }
+    }
+
+    fn save_as_control(&mut self, ui: &mut Ui, theme: &Theme) {
+        if let Some(i) = convert::segmented_row(
+            ui,
+            theme,
+            "Save as",
+            &[("", "New copy"), ("", "Replace original")],
+            usize::from(self.replace),
+            &[],
+        ) {
+            self.replace = i == 1;
+        }
+        if self.replace {
+            ui.label(
+                RichText::new("Moves the original to the Trash. Undo brings it back.")
+                    .small()
+                    .color(theme.warning),
+            );
+        } else {
+            ui.label(
+                RichText::new("Saves next to the original file.")
+                    .small()
+                    .color(theme.text_dim),
+            );
+        }
+    }
+
+    fn options_body(&mut self, ui: &mut Ui, theme: &Theme, two_columns: bool) {
+        let enc = media::encoders();
+        let has_video = self.info.video().is_some();
+
+        if two_columns {
+            let total_w = ui.available_width().max(1.0);
+            let gap = 16.0;
+            let usable = (total_w - gap).max(2.0);
+            let left_w = (usable * 0.57).floor();
+            let right_w = (usable - left_w).max(1.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    vec2(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        self.cut_control(ui, theme);
+                        if self.exact {
+                            convert::format_controls(ui, theme, &mut self.settings, has_video, enc);
+                            if self.settings.has_video_output(has_video) {
+                                convert::quality_control(ui, theme, &mut self.settings, has_video);
+                            }
+                        }
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if self.exact {
+                            if self.settings.has_video_output(has_video) {
+                                convert::resolution_control(
+                                    ui,
+                                    theme,
+                                    &mut self.settings,
+                                    std::slice::from_ref(&self.info),
+                                );
+                                convert::audio_control(ui, theme, &mut self.settings, enc);
+                            } else {
+                                convert::quality_control(ui, theme, &mut self.settings, has_video);
+                            }
+                        }
+                        self.save_as_control(ui, theme);
+                    },
+                );
+            });
+        } else {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            self.cut_control(ui, theme);
+            if self.exact {
+                convert::controls(
+                    ui,
+                    theme,
+                    &mut self.settings,
+                    std::slice::from_ref(&self.info),
+                    has_video,
+                    enc,
+                );
+            }
+            self.save_as_control(ui, theme);
+        }
+    }
 }
 
 pub(super) struct Trim {
     inputs: convert::MediaInputs,
     edit: Option<Result<Edit, String>>,
+    cover_cancel: Arc<AtomicBool>,
     save_requested: bool,
-    reveal_controls: bool,
+    last_options_body_h: f32,
+}
+
+impl Drop for Trim {
+    fn drop(&mut self) {
+        self.cover_cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Trim {
@@ -263,13 +843,18 @@ impl Trim {
         Self {
             inputs: convert::MediaInputs::new(vec![path.into()], ctx.clone()),
             edit: None,
+            cover_cancel: Arc::new(AtomicBool::new(false)),
             save_requested: false,
-            reveal_controls: false,
+            last_options_body_h: 0.0,
         }
     }
 
-    pub fn play(&self, player: &Player) {
-        if let Some(Ok(edit)) = &self.edit {
+    pub fn cover_cancel(&self) -> &Arc<AtomicBool> {
+        &self.cover_cancel
+    }
+
+    pub fn play(&mut self, player: &Player) {
+        if let Some(Ok(edit)) = &mut self.edit {
             edit.play(player, &player.status());
         }
     }
@@ -283,21 +868,35 @@ impl Trim {
             player.seek(edit.range.start);
         }
     }
+
     pub fn set_exact(&mut self) {
         if let Some(Ok(edit)) = &mut self.edit {
             edit.exact = true;
-            self.reveal_controls = true;
         }
     }
+
     pub fn replace(&mut self) {
         if let Some(Ok(edit)) = &mut self.edit {
             edit.replace = true;
         }
     }
+
+    pub fn set_zoom(&mut self, factor: f64) {
+        if let Some(Ok(edit)) = &mut self.edit {
+            edit.zoom = TimeZoom::default();
+            if factor > 1.0 {
+                let min_len = edit.min_zoom_len();
+                let anchor = (edit.range.start / edit.range.duration).clamp(0.0, 1.0);
+                edit.zoom.zoom(factor, anchor, min_len);
+            }
+        }
+    }
+
     pub fn save(&mut self) {
         self.save_requested = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -305,101 +904,1859 @@ impl Trim {
         player: &Player,
         status: &Status,
         kind: MediaKind,
+        key: Option<&VisualKey>,
         wave: Option<Result<egui::TextureHandle, String>>,
+        cover: Option<&egui::TextureHandle>,
+        detail: &mut DetailVisual,
+        options_open: &mut bool,
     ) -> bool {
-        let path = &self.inputs.selected.paths()[0];
+        let path = self.inputs.selected.paths()[0].clone();
         if let Some(result) = self.inputs.poll() {
             self.edit = Some(result.and_then(|infos| {
-                Edit::new(infos.into_iter().next().expect("single trim source"), path)
+                Edit::new(infos.into_iter().next().expect("single trim source"), &path)
             }));
         }
+
+        let theme = sh.theme;
+        let available = ui.available_rect_before_wrap();
+        let panel_w = available.width();
+        let foot_top = (available.bottom() - FOOTER_HEIGHT).max(available.top());
+        let body_rect = Rect::from_min_max(available.min, pos2(available.right(), foot_top));
+        let foot_rect = Rect::from_min_max(pos2(available.left(), foot_top), available.max);
+
+        // Paint pinned footer surface & 1 pt top border.
+        ui.painter().rect_filled(foot_rect, 0.0, theme.surface);
+        ui.painter().hline(
+            foot_rect.x_range(),
+            foot_rect.top(),
+            Stroke::new(1.0, theme.separator),
+        );
+
         let mut open = true;
-        egui::Frame::new().inner_margin(10).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(6., 5.);
-            let Some(Ok(edit)) = &mut self.edit else {
-                if let Some(Err(e)) = &self.edit {
-                    ui.colored_label(sh.theme.error, e);
-                } else {
-                    ui.spinner();
-                    ui.label("Reading media information…");
-                }
-                open = !clicked(ui.button("Cancel"));
-                return;
-            };
-            let wide = ui.available_width() > 610.;
-            let bounds_beside_options = wide && ui.available_height() >= 190.;
-            let mut save = std::mem::take(&mut self.save_requested);
-            let theme = sh.theme;
-            let mut options = |ui: &mut Ui, edit: &mut Edit| {
-                let (job, error) = egui::ScrollArea::vertical()
-                    .max_height(
-                        (ui.available_height() - ui.spacing().interact_size.y.max(32.) - 6.)
-                            .max(1.),
-                    )
-                    .id_salt("trim-options")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if !bounds_beside_options {
-                            bounds_controls(ui, edit, player, status);
-                        }
-                        if let Some(error) = &status.error {
-                            ui.colored_label(sh.theme.error, error);
-                        }
-                        edit.cut_controls(ui, theme, std::mem::take(&mut self.reveal_controls));
-                        edit.save_options(ui, theme, path, &mut self.inputs.names);
-                        let job = edit.job(path);
-                        let error = edit.validation(&job);
-                        if let Some(reason) = &error {
-                            ui.small(reason);
-                        }
-                        (job, error)
-                    })
-                    .inner;
-                ui.horizontal_wrapped(|ui| {
-                    if clicked(ui.button("Cancel")) {
-                        open = false;
-                    }
-                    let go = ui.add_enabled(
-                        error.is_none(),
-                        dialogs::accent_button("Save", sh.theme.accent, Color32::WHITE),
-                    );
-                    if clicked(go) {
-                        save = true;
-                    }
-                });
-                if save && error.is_none() {
-                    sh.act(Action::ConvertMedia {
-                        selected: self.inputs.selected.clone(),
-                        jobs: vec![job],
-                        settings: None,
-                    });
-                    open = false;
-                }
-            };
-            if wide {
-                ui.columns(2, |cols| {
-                    preview(
-                        &mut cols[0],
+        let mut save = std::mem::take(&mut self.save_requested);
+
+        // ---- Loading or probe-error states
+        let Some(Ok(edit)) = &mut self.edit else {
+            let stage_rect = body_rect.shrink(BODY_PAD);
+            if stage_rect.width() > 2.0 && stage_rect.height() > 2.0 {
+                let mut body_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("trim-loading-body")
+                        .max_rect(stage_rect),
+                );
+                body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+                paint_stage_frame(&body_ui, theme, stage_rect, false);
+                match &self.edit {
+                    Some(Err(err)) => paint_stage_error(&body_ui, theme, stage_rect, err),
+                    None => paint_stage_loading(
+                        &mut body_ui,
                         theme,
-                        edit,
-                        player,
-                        status,
-                        kind,
-                        wave.as_ref(),
-                    );
-                    if bounds_beside_options {
-                        bounds_controls(&mut cols[0], edit, player, status);
-                    }
-                    options(&mut cols[1], edit);
-                });
-            } else {
-                preview(ui, theme, edit, player, status, kind, wave.as_ref());
-                options(ui, edit);
+                        stage_rect,
+                        "Reading media information…",
+                    ),
+                    Some(Ok(_)) => unreachable!(),
+                }
             }
-        });
+            let status_text = if self.edit.is_none() {
+                "Preparing editor…"
+            } else {
+                ""
+            };
+            let mut foot_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("trim-footer-loading")
+                    .max_rect(foot_rect.shrink2(vec2(12.0, 9.0))),
+            );
+            let (clicked_cancel, _) = draw_footer(
+                &mut foot_ui,
+                theme,
+                FooterContent::Loading(status_text),
+                false,
+                None,
+            );
+            if clicked_cancel {
+                open = false;
+            }
+            ui.advance_cursor_after_rect(available);
+            return open;
+        };
+
+        // ---- Active editing state
+        let is_video = kind == MediaKind::Video;
+        let two_cols = options_two_columns(panel_w);
+        let compact = panel_w < 460.0;
+        let body_inner = body_rect.shrink(BODY_PAD);
+
+        // Compute transport single-row decision ahead of layout so stage/track heights are exact.
+        let field_w = measure_time_field_width(ui, edit.range.duration);
+        let transport_needed = measure_transport_single_row_width(ui, edit.range.duration, field_w);
+        let single_row_transport = transport_single_row(body_inner.width(), transport_needed);
+        let transport_h = if single_row_transport { 30.0 } else { 64.0 };
+
+        let zoomed = edit.zoom.zoomed();
+        let minimap_extra = if zoomed { TL_GAP + MINIMAP_HEIGHT } else { 0.0 };
+
+        let estimated_opts_body = if *options_open {
+            if self.last_options_body_h > 0.0 {
+                self.last_options_body_h
+            } else {
+                estimate_options_body_height(edit.exact, is_video, two_cols)
+            }
+        } else {
+            0.0
+        };
+
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("trim-body")
+                .max_rect(body_inner)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
+        body_ui.spacing_mut().item_spacing = vec2(6.0, SECTION_GAP);
+
+        let stage_min = stage_min_height(panel_w);
+        let (stage_h, track_h, opts_drawer_max_h) = if is_video {
+            let tl_total_h =
+                TL_HEAD_HEIGHT + TL_GAP + RULER_HEIGHT + 1.0 + VIDEO_TRACK_HEIGHT + minimap_extra;
+            let fixed_non_stage = tl_total_h + transport_h + OPTS_BAR_HEIGHT + 3.0 * SECTION_GAP;
+            let max_for_opts = (body_inner.height() - fixed_non_stage - stage_min).max(110.0);
+            let used_opts = if *options_open {
+                (estimated_opts_body + 1.0).min(max_for_opts)
+            } else {
+                0.0
+            };
+            let stage_h = (body_inner.height() - fixed_non_stage - used_opts)
+                .max(stage_min.min((body_inner.height() - fixed_non_stage).max(60.0)));
+            (stage_h, VIDEO_TRACK_HEIGHT, max_for_opts)
+        } else {
+            let header_h = COVER_SIZE + 4.0;
+            let non_track = header_h
+                + RULER_HEIGHT
+                + 1.0
+                + minimap_extra
+                + transport_h
+                + OPTS_BAR_HEIGHT
+                + 3.0 * SECTION_GAP;
+            let max_for_opts =
+                (body_inner.height() - non_track - AUDIO_TRACK_MIN_HEIGHT).max(110.0);
+            let used_opts = if *options_open {
+                (estimated_opts_body + 1.0).min(max_for_opts)
+            } else {
+                0.0
+            };
+            let track_h = (body_inner.height() - non_track - used_opts)
+                .max(AUDIO_TRACK_MIN_HEIGHT.min((body_inner.height() - non_track).max(74.0)));
+            (0.0, track_h, max_for_opts)
+        };
+
+        // 1. Preview stage (video) OR compact audio header (audio)
+        if is_video {
+            let (stage_rect, _) =
+                body_ui.allocate_exact_size(vec2(body_inner.width(), stage_h), Sense::hover());
+            paint_stage_frame(&body_ui, theme, stage_rect, status.error.is_none());
+            if let Some(err) = &status.error {
+                paint_stage_error(&body_ui, theme, stage_rect, err);
+            } else if let Some(tex) = &status.texture {
+                let inner = stage_rect.shrink(1.0);
+                let size = tex.size_vec2();
+                if size.x > 0.0 && size.y > 0.0 {
+                    let scale = (inner.width() / size.x).min(inner.height() / size.y);
+                    body_ui.painter_at(inner).image(
+                        tex.id(),
+                        Rect::from_center_size(inner.center(), size * scale),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            } else if !status.loaded {
+                paint_stage_loading(&mut body_ui, theme, stage_rect, "Loading preview…");
+            }
+        } else {
+            draw_audio_header(&mut body_ui, theme, &path, edit, status, cover, sh);
+        }
+
+        // 2. Timeline section (video tl-head + ruler + track + zoomed overview strip)
+        draw_timeline_section(
+            &mut body_ui,
+            theme,
+            sh,
+            edit,
+            player,
+            status,
+            is_video,
+            compact,
+            track_h,
+            key,
+            wave.as_ref(),
+            detail,
+        );
+
+        // 3. Transport row
+        draw_transport_row(
+            &mut body_ui,
+            theme,
+            edit,
+            player,
+            status,
+            field_w,
+            single_row_transport,
+        );
+
+        // 4. Collapsible Options card
+        let job = edit.job(&path);
+        let validation_err = edit.validation(&job);
+        let measured_body_h = draw_options_card(
+            &mut body_ui,
+            theme,
+            edit,
+            is_video,
+            two_cols,
+            compact,
+            opts_drawer_max_h,
+            options_open,
+            if edit.exact {
+                validation_err.as_deref()
+            } else {
+                None
+            },
+        );
+        if let Some(h) = measured_body_h {
+            self.last_options_body_h = h;
+        }
+
+        // 5. Pinned action footer
+        let preview_name = self.inputs.names.preview(&job);
+        let footer_content = if edit.replace {
+            FooterContent::Replace(format!("Replaces {preview_name}"))
+        } else {
+            FooterContent::NewCopy {
+                name: preview_name,
+                is_video,
+                hint: (!edit.exact).then_some(validation_err.as_deref()).flatten(),
+            }
+        };
+        let mut foot_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("trim-footer")
+                .max_rect(foot_rect.shrink2(vec2(12.0, 9.0))),
+        );
+        let (clicked_cancel, clicked_save) = draw_footer(
+            &mut foot_ui,
+            theme,
+            footer_content,
+            validation_err.is_none(),
+            validation_err.as_deref(),
+        );
+        if clicked_cancel {
+            open = false;
+        }
+        if clicked_save {
+            save = true;
+        }
+
+        if save && validation_err.is_none() {
+            sh.act(Action::ConvertMedia {
+                selected: self.inputs.selected.clone(),
+                jobs: vec![job],
+                settings: None,
+            });
+            open = false;
+        }
+
+        ui.advance_cursor_after_rect(available);
         open
     }
+}
+
+// ------------------------------------------------------------------ rendering helpers
+
+fn paint_stage_frame(ui: &Ui, theme: &Theme, rect: Rect, cinema_backdrop: bool) {
+    let fill = if cinema_backdrop {
+        if theme.dark {
+            Color32::from_black_alpha(122)
+        } else {
+            Color32::from_rgb(0x1b, 0x1f, 0x26)
+        }
+    } else if theme.dark {
+        Color32::from_black_alpha(100)
+    } else {
+        theme.surface
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(CARD_RADIUS as u8),
+        fill,
+        Stroke::new(1.0, theme.separator),
+        StrokeKind::Inside,
+    );
+}
+
+fn paint_stage_loading(ui: &mut Ui, theme: &Theme, rect: Rect, label: &str) {
+    let block_h = SPINNER_SIZE + 10.0 + 18.0;
+    let block =
+        Rect::from_center_size(rect.center(), vec2((rect.width() - 24.0).max(1.0), block_h));
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("trim-stage-loading")
+            .max_rect(block)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    child.spacing_mut().item_spacing.y = 10.0;
+    child.add(egui::Spinner::new().size(SPINNER_SIZE).color(theme.accent));
+    child.label(RichText::new(label).color(theme.text_dim));
+}
+
+fn paint_stage_error(ui: &Ui, theme: &Theme, rect: Rect, error: &str) {
+    let painter = ui.painter_at(rect.shrink(12.0));
+    let center = rect.center();
+    painter.text(
+        pos2(center.x, center.y - 16.0),
+        Align2::CENTER_CENTER,
+        ph::WARNING_CIRCLE,
+        FontId::proportional(SPINNER_SIZE),
+        theme.error,
+    );
+    let galley = painter.layout(
+        error.to_string(),
+        FontId::proportional(13.0),
+        theme.text,
+        (rect.width() - 48.0).max(80.0),
+    );
+    painter.galley(
+        pos2(center.x - galley.size().x * 0.5, center.y + 8.0),
+        galley,
+        theme.text,
+    );
+}
+
+fn draw_audio_header(
+    ui: &mut Ui,
+    theme: &Theme,
+    path: &Path,
+    edit: &mut Edit,
+    status: &Status,
+    cover: Option<&egui::TextureHandle>,
+    sh: &Shared,
+) {
+    let width = ui.available_width();
+    let row_h = COVER_SIZE + 4.0;
+    let (row_rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+
+    // 56x56 cover art box
+    let cover_rect = Rect::from_min_size(
+        pos2(row_rect.left(), row_rect.center().y - COVER_SIZE * 0.5),
+        vec2(COVER_SIZE, COVER_SIZE),
+    );
+    ui.painter().rect_filled(cover_rect, 7.0, theme.surface);
+    if let Some(tex) = cover {
+        let sz = tex.size_vec2();
+        let inner = cover_rect.shrink(1.0);
+        if sz.x > 0.0 && sz.y > 0.0 {
+            // Center-crop to square inside the 56x56 cover box.
+            let uv = if sz.x > sz.y {
+                let inset = (1.0 - sz.y / sz.x) * 0.5;
+                Rect::from_min_max(pos2(inset, 0.0), pos2(1.0 - inset, 1.0))
+            } else {
+                let inset = (1.0 - sz.x / sz.y) * 0.5;
+                Rect::from_min_max(pos2(0.0, inset), pos2(1.0, 1.0 - inset))
+            };
+            ui.painter_at(inner)
+                .image(tex.id(), inner, uv, Color32::WHITE);
+        }
+    } else {
+        ui.painter().text(
+            cover_rect.center(),
+            Align2::CENTER_CENTER,
+            ph::MUSIC_NOTES,
+            FontId::proportional(24.0),
+            theme.text_dim,
+        );
+    }
+    ui.painter().rect_stroke(
+        cover_rect,
+        7.0,
+        Stroke::new(1.0, theme.separator),
+        StrokeKind::Inside,
+    );
+
+    // Zoom cluster anchored on the right of the audio header
+    let cluster_w = zoom_cluster_width(edit.zoom.zoomed());
+    let zoom_rect = Rect::from_min_max(
+        pos2(
+            (row_rect.right() - cluster_w).max(cover_rect.right() + 12.0),
+            row_rect.center().y - TL_HEAD_HEIGHT * 0.5,
+        ),
+        pos2(row_rect.right(), row_rect.center().y + TL_HEAD_HEIGHT * 0.5),
+    );
+    let mut zoom_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("trim-audio-zoom")
+            .max_rect(zoom_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    draw_zoom_cluster(&mut zoom_ui, theme, edit, status, sh);
+
+    // Title & metadata in the middle
+    let meta_left = cover_rect.right() + 12.0;
+    let meta_right = (zoom_rect.left() - 8.0).max(meta_left + 1.0);
+    let meta_rect = Rect::from_min_max(
+        pos2(meta_left, row_rect.top()),
+        pos2(meta_right, row_rect.bottom()),
+    );
+    let mut meta_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("trim-audio-meta")
+            .max_rect(meta_rect)
+            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+    );
+    meta_ui.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
+    meta_ui.add_space(10.0);
+    let title = file_title(path);
+    meta_ui.add(
+        egui::Label::new(RichText::new(&title).size(13.5).strong().color(theme.text)).truncate(),
+    );
+    meta_ui.add_space(2.0);
+    let sub = if let Some(err) = &status.error {
+        meta_ui.add(egui::Label::new(RichText::new(err).small().color(theme.error)).truncate());
+        None
+    } else if edit.zoom.zoomed() {
+        Some(zoom_range_label(edit.zoom, edit.range.duration))
+    } else {
+        Some(audio_meta_summary(&edit.info))
+    };
+    if let Some(sub) = sub {
+        meta_ui.add(egui::Label::new(RichText::new(sub).small().color(theme.text_dim)).truncate());
+    }
+}
+
+fn zoom_cluster_width(zoomed: bool) -> f32 {
+    let buttons = 3.0 * 24.0 + 2.0 * 2.0;
+    if zoomed {
+        buttons + 46.0
+    } else {
+        buttons + 4.0
+    }
+}
+
+fn draw_zoom_cluster(ui: &mut Ui, theme: &Theme, edit: &mut Edit, status: &Status, sh: &Shared) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    let now = ui.input(|i| i.time);
+    let dur = edit.range.duration;
+    let min_len = edit.min_zoom_len();
+    let zoomed = edit.zoom.zoomed();
+    let playing = status.loaded && !status.paused && !status.eof;
+    let pf = f64::from(fraction(status.position, dur));
+    let anchor =
+        (playing && sh.cfg.inspector_follow_playhead && !edit.follow_suspended).then_some(pf);
+
+    let btn_size = vec2(24.0, TL_HEAD_HEIGHT);
+    let fit = ui
+        .add_enabled(
+            zoomed,
+            egui::Button::new(ph::ARROWS_OUT_LINE_HORIZONTAL)
+                .frame(false)
+                .min_size(btn_size),
+        )
+        .on_hover_text("Show whole file (double-click)");
+    fit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Show whole file"));
+
+    let can_zoom_in = edit.zoom.len() > min_len + 1e-9;
+    let zin = ui
+        .add_enabled(
+            can_zoom_in,
+            egui::Button::new(ph::MAGNIFYING_GLASS_PLUS)
+                .frame(false)
+                .min_size(btn_size),
+        )
+        .on_hover_text("Zoom in (scroll over timeline)");
+    zin.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_zoom_in, "Zoom in"));
+
+    let zout = ui
+        .add_enabled(
+            zoomed,
+            egui::Button::new(ph::MAGNIFYING_GLASS_MINUS)
+                .frame(false)
+                .min_size(btn_size),
+        )
+        .on_hover_text("Zoom out");
+    zout.widget_info(|| WidgetInfo::labeled(WidgetType::Button, zoomed, "Zoom out"));
+
+    let before = edit.zoom;
+    if fit.clicked() {
+        edit.zoom = TimeZoom::default();
+        edit.follow_suspended = false;
+    }
+    if zin.clicked() {
+        edit.zoom.zoom_at(2.0, 0.5, min_len, anchor);
+    }
+    if zout.clicked() {
+        edit.zoom.zoom_at(0.5, 0.5, min_len, anchor);
+    }
+    for r in [fit, zin, zout] {
+        if r.clicked() && r.contains_pointer() {
+            r.surrender_focus();
+        }
+    }
+    if edit.zoom != before {
+        edit.zoom_changed = now;
+    }
+
+    if edit.zoom.zoomed() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!("{:.1}×", 1.0 / edit.zoom.len()))
+                .small()
+                .color(theme.text_dim),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_timeline_section(
+    ui: &mut Ui,
+    theme: &Theme,
+    sh: &Shared,
+    edit: &mut Edit,
+    player: &Player,
+    status: &Status,
+    is_video: bool,
+    compact: bool,
+    track_h: f32,
+    key: Option<&VisualKey>,
+    wave: Option<&Result<egui::TextureHandle, String>>,
+    detail: &mut DetailVisual,
+) {
+    let duration = edit.range.duration;
+    let now = ui.input(|i| i.time);
+    let playing = status.loaded && !status.paused && !status.eof;
+    let follow_enabled = sh.cfg.inspector_follow_playhead;
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = TL_GAP;
+
+        // Video timeline header row (audio places its zoom cluster in the audio header).
+        if is_video {
+            let (head_rect, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), TL_HEAD_HEIGHT),
+                Sense::hover(),
+            );
+            let cluster_w = zoom_cluster_width(edit.zoom.zoomed());
+            let zoom_rect = Rect::from_min_max(
+                pos2(
+                    (head_rect.right() - cluster_w).max(head_rect.left()),
+                    head_rect.top(),
+                ),
+                head_rect.max,
+            );
+            let mut zoom_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("trim-video-zoom")
+                    .max_rect(zoom_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            draw_zoom_cluster(&mut zoom_ui, theme, edit, status, sh);
+
+            let meta_rect = Rect::from_min_max(
+                head_rect.min,
+                pos2((zoom_rect.left() - 8.0).max(head_rect.left() + 1.0), head_rect.bottom()),
+            );
+            let meta_text = if edit.zoom.zoomed() {
+                zoom_range_label(edit.zoom, duration)
+            } else {
+                video_meta_summary(&edit.info, compact)
+            };
+            let mut meta_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("trim-video-meta")
+                    .max_rect(meta_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            meta_ui.set_clip_rect(meta_rect.intersect(ui.clip_rect()));
+            meta_ui.add(
+                egui::Label::new(RichText::new(meta_text).small().color(theme.text_dim)).truncate(),
+            );
+        }
+
+        // Main timeline container (ruler + track)
+        let tl_h = RULER_HEIGHT + 1.0 + track_h;
+        let (tl_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), tl_h), Sense::hover());
+        let ruler_rect =
+            Rect::from_min_size(tl_rect.min, vec2(tl_rect.width(), RULER_HEIGHT));
+        let track_rect = Rect::from_min_max(
+            pos2(tl_rect.left(), ruler_rect.bottom() + 1.0),
+            tl_rect.max,
+        );
+        let track_inner = track_rect.shrink2(vec2(TRACK_INSET, 0.0));
+        let ruler_inner = ruler_rect.shrink2(vec2(TRACK_INSET, 0.0));
+
+        let min_len = edit.min_zoom_len();
+        let pf = f64::from(fraction(status.position, duration));
+
+        // Handle scroll-wheel zoom / pan anywhere over the timeline container
+        let before_zoom = edit.zoom;
+        if duration > 0.0 && ui.rect_contains_pointer(tl_rect) {
+            let (scroll, pinch, pointer, shift) = ui.input(|i| {
+                (
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                    i.pointer.hover_pos(),
+                    i.modifiers.shift,
+                )
+            });
+            let norm_x = pointer
+                .map(|p| f64::from((p.x - track_inner.left()) / track_inner.width().max(1.0)))
+                .unwrap_or(0.5);
+            let pan_px = if shift && scroll.x == 0.0 && scroll.y != 0.0 {
+                scroll.y
+            } else {
+                scroll.x
+            };
+            let zoom_scroll = if shift && scroll.x == 0.0 { 0.0 } else { scroll.y };
+            let factor = f64::from(pinch) * (f64::from(zoom_scroll) * 0.004).exp();
+            if (factor - 1.0).abs() > 1e-6 {
+                let anchor = (playing && follow_enabled && !edit.follow_suspended).then_some(pf);
+                edit.zoom.zoom_at(factor, norm_x, min_len, anchor);
+            }
+            if pan_px != 0.0 && edit.zoom.zoomed() {
+                edit.follow_suspended = follow_enabled;
+                edit.zoom
+                    .pan(-f64::from(pan_px / track_inner.width().max(1.0)) * edit.zoom.len());
+            }
+            if scroll != Vec2::ZERO {
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
+        }
+
+        // Interactive track/ruler (registered first so handles on top win pointer priority)
+        let track_resp = ui
+            .interact(tl_rect, ui.id().with("trim-timeline"), Sense::click_and_drag())
+            .on_hover_text(
+                "Click to seek · Drag handles to trim · Scroll to zoom · Shift+scroll to pan · Double-click to fit",
+            );
+        track_resp.widget_info(|| {
+            WidgetInfo::slider(true, status.position, "Timeline")
+        });
+
+        // Compute handle positions and interactive hit targets
+        let start_x = time_to_x(
+            edit.range.start,
+            duration,
+            edit.zoom,
+            track_inner.left(),
+            track_inner.width(),
+        );
+        let end_x = time_to_x(
+            edit.range.end,
+            duration,
+            edit.zoom,
+            track_inner.left(),
+            track_inner.width(),
+        );
+        let (mut start_hit, mut end_hit) =
+            handle_hit_ranges(start_x, end_x, track_rect.left(), track_rect.right());
+        // Keep an active drag registered even if auto-panning shifts the handle briefly to the edge.
+        if edit.drag == Some(Handle::Start) && start_hit.is_none() {
+            start_hit = Some((track_rect.left(), track_rect.left() + HANDLE_WIDTH));
+        }
+        if edit.drag == Some(Handle::End) && end_hit.is_none() {
+            end_hit = Some((track_rect.right() - HANDLE_WIDTH, track_rect.right()));
+        }
+
+        let start_id = ui.id().with("trim-handle-start");
+        let end_id = ui.id().with("trim-handle-end");
+
+        let start_resp = start_hit.map(|(l, r)| {
+            let resp = ui.interact(
+                Rect::from_x_y_ranges(l..=r, track_rect.y_range()),
+                start_id,
+                Sense::click_and_drag(),
+            );
+            resp.widget_info(|| {
+                WidgetInfo::slider(true, edit.range.start, "Trim start handle")
+            });
+            resp.on_hover_text(format!("Start: {}", format_time(edit.range.start)))
+        });
+        let end_resp = end_hit.map(|(l, r)| {
+            let resp = ui.interact(
+                Rect::from_x_y_ranges(l..=r, track_rect.y_range()),
+                end_id,
+                Sense::click_and_drag(),
+            );
+            resp.widget_info(|| WidgetInfo::slider(true, edit.range.end, "Trim end handle"));
+            resp.on_hover_text(format!("End: {}", format_time(edit.range.end)))
+        });
+
+        // Keyboard nudging on focused handles and timeline
+        for (resp_opt, handle) in [(&start_resp, Handle::Start), (&end_resp, Handle::End)] {
+            if let Some(resp) = resp_opt
+                && resp.has_focus()
+            {
+                let step = if ui.input(|i| i.modifiers.shift) {
+                    1.0
+                } else {
+                    0.1
+                };
+                let delta = if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                    -step
+                } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                    step
+                } else {
+                    0.0
+                };
+                if delta != 0.0 {
+                    let cur = match handle {
+                        Handle::Start => edit.range.start,
+                        Handle::End => edit.range.end,
+                    };
+                    let pos = edit.set(handle, cur + delta);
+                    pause(player);
+                    player.seek(pos);
+                }
+            }
+        }
+        if track_resp.has_focus() {
+            let step = if ui.input(|i| i.modifiers.shift) {
+                2.0
+            } else {
+                0.5
+            };
+            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                pause(player);
+                player.seek((status.position - step).clamp(0.0, duration));
+            } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                pause(player);
+                player.seek((status.position + step).clamp(0.0, duration));
+            }
+        }
+
+        // Pointer drag for start/end handles (with edge auto-pan when zoomed)
+        let mut handle_active = false;
+        let dt = ui.input(|i| i.stable_dt);
+        for (resp_opt, handle) in [(&start_resp, Handle::Start), (&end_resp, Handle::End)] {
+            let Some(resp) = resp_opt else { continue };
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            let active = resp.is_pointer_button_down_on() || resp.dragged();
+            if active || resp.drag_stopped() {
+                handle_active = true;
+                edit.drag = Some(handle);
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if edit.zoom.zoomed() {
+                        let pan = edge_pan_delta(
+                            p.x,
+                            track_inner.left(),
+                            track_inner.right(),
+                            edit.zoom.len(),
+                            dt,
+                        );
+                        if pan != 0.0 {
+                            let prev = edit.zoom.start;
+                            edit.zoom.pan(pan);
+                            if (edit.zoom.start - prev).abs() > 1e-9 {
+                                edit.follow_suspended = follow_enabled;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
+                    let pos = x_to_time(
+                        p.x,
+                        duration,
+                        edit.zoom,
+                        track_inner.left(),
+                        track_inner.width(),
+                    );
+                    let target = edit.set(handle, pos);
+                    if now - edit.last_seek >= 0.075 || resp.drag_stopped() {
+                        pause(player);
+                        player.seek(target);
+                        edit.last_seek = now;
+                    }
+                }
+                if resp.drag_stopped() {
+                    if resp.contains_pointer() {
+                        resp.surrender_focus();
+                    }
+                    edit.drag = None;
+                }
+            }
+        }
+
+        // Pointer click / scrub / double-click on the timeline body
+        let mut scrubbing = false;
+        if !handle_active {
+            if track_resp.double_clicked() {
+                edit.zoom = TimeZoom::default();
+                edit.follow_suspended = false;
+                if track_resp.contains_pointer() {
+                    track_resp.surrender_focus();
+                }
+            } else if track_resp.is_pointer_button_down_on()
+                || track_resp.clicked()
+                || track_resp.drag_stopped()
+            {
+                scrubbing = true;
+                if let Some(p) = track_resp.interact_pointer_pos() {
+                    // Fallback hit test if pointer started very close to a handle
+                    if edit.drag.is_none()
+                        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+                        && track_rect.y_range().contains(origin.y)
+                        && let Some(h) = hit_test_handle(
+                            origin.x,
+                            start_x,
+                            end_x,
+                            track_rect.left(),
+                            track_rect.right(),
+                        )
+                    {
+                        edit.drag = Some(h);
+                    }
+                    let pos = x_to_time(
+                        p.x,
+                        duration,
+                        edit.zoom,
+                        track_inner.left(),
+                        track_inner.width(),
+                    );
+                    let target = edit.drag.map_or(pos, |h| edit.set(h, pos));
+                    edit.follow_suspended = false;
+                    if now - edit.last_seek >= 0.075
+                        || track_resp.drag_stopped()
+                        || track_resp.clicked()
+                    {
+                        pause(player);
+                        player.seek(target);
+                        edit.last_seek = now;
+                    }
+                }
+                if track_resp.drag_stopped() || track_resp.clicked() {
+                    if track_resp.contains_pointer() {
+                        track_resp.surrender_focus();
+                    }
+                    edit.drag = None;
+                }
+            }
+        }
+
+        if edit.zoom != before_zoom {
+            edit.zoom_changed = now;
+        }
+
+        // Follow playhead while playing (same suspend-on-pan rule as Waveform view)
+        let following = follow_enabled && !edit.follow_suspended;
+        if !handle_active && !scrubbing && playing && following && edit.zoom.zoomed() {
+            edit.zoom = edit.zoom.following(pf, true, true);
+        }
+
+        // Recompute coordinates after any zoom/drag updates this frame
+        let z = edit.zoom;
+        let start_x = time_to_x(
+            edit.range.start,
+            duration,
+            z,
+            track_inner.left(),
+            track_inner.width(),
+        );
+        let end_x = time_to_x(
+            edit.range.end,
+            duration,
+            z,
+            track_inner.left(),
+            track_inner.width(),
+        );
+        let playhead_x = time_to_x(
+            status.position,
+            duration,
+            z,
+            track_inner.left(),
+            track_inner.width(),
+        );
+
+        // ---- Paint timeline container
+        let painter = ui.painter_at(tl_rect);
+        let radius = CornerRadius::same(CARD_RADIUS as u8);
+        let track_bg = if theme.dark { theme.bg } else { theme.surface };
+        let ruler_bg = if theme.dark {
+            Color32::from_black_alpha(36)
+        } else {
+            Color32::from_black_alpha(12)
+        };
+        painter.rect_filled(tl_rect, radius, theme.surface);
+        painter.rect_filled(
+            ruler_rect,
+            CornerRadius {
+                nw: CARD_RADIUS as u8,
+                ne: CARD_RADIUS as u8,
+                sw: 0,
+                se: 0,
+            },
+            ruler_bg,
+        );
+        painter.rect_filled(
+            track_rect,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: CARD_RADIUS as u8,
+                se: CARD_RADIUS as u8,
+            },
+            track_bg,
+        );
+        painter.hline(
+            tl_rect.x_range(),
+            ruler_rect.bottom() + 0.5,
+            Stroke::new(1.0, theme.separator),
+        );
+
+        // Paint ruler ticks & labels
+        let view_start = z.start * duration;
+        let view_end = z.end * duration;
+        let ruler = ruler_ticks(view_start, view_end, ruler_inner.width());
+        let label_font = FontId::proportional(10.0);
+        for tick in &ruler.ticks {
+            let x = ruler_inner.left() + tick.frac * ruler_inner.width();
+            let h = if tick.major { 6.0 } else { 4.0 };
+            let alpha = if tick.major { 0.72 } else { 0.42 };
+            painter.vline(
+                x,
+                (ruler_rect.bottom() - h)..=ruler_rect.bottom(),
+                Stroke::new(1.0, theme.text_dim.linear_multiply(alpha)),
+            );
+            if let Some(lbl) = &tick.label {
+                painter.text(
+                    pos2(x, ruler_rect.top() + 2.0),
+                    Align2::CENTER_TOP,
+                    lbl,
+                    label_font.clone(),
+                    theme.text_dim,
+                );
+            }
+        }
+        painter.text(
+            pos2(ruler_inner.left(), ruler_rect.top() + 2.0),
+            Align2::LEFT_TOP,
+            &ruler.start_label,
+            label_font.clone(),
+            theme.text_dim,
+        );
+        painter.text(
+            pos2(ruler_inner.right(), ruler_rect.top() + 2.0),
+            Align2::RIGHT_TOP,
+            &ruler.end_label,
+            label_font,
+            theme.text_dim,
+        );
+
+        // Calm center baseline inside the track
+        let track_painter = ui.painter_at(track_rect);
+        track_painter.hline(
+            track_inner.x_range(),
+            track_rect.center().y,
+            Stroke::new(1.0, theme.separator.linear_multiply(0.75)),
+        );
+
+        // Waveform picture (whole-track cropped + sharp zoomed detail overlay)
+        let wave_pad_y = if is_video { 6.0 } else { 10.0 };
+        let wave_rect = track_inner.shrink2(vec2(0.0, wave_pad_y));
+        if let Some(Ok(tex)) = wave {
+            track_painter.image(
+                tex.id(),
+                wave_rect,
+                Rect::from_min_max(pos2(z.start as f32, 0.0), pos2(z.end as f32, 1.0)),
+                Color32::WHITE,
+            );
+            if z.zoomed() && duration > 0.0 && duration <= MAX_SECONDS && let Some(key) = key {
+                let (s, e) = (z.start * duration, z.end * duration);
+                if let Some((ds, de, dtex)) = detail.ready(key, s..e, ui.ctx()) {
+                    let (a, b) = (s.max(ds), e.min(de));
+                    if b > a {
+                        let sx = |v: f64| {
+                            wave_rect.left() + ((v - s) / (e - s)) as f32 * wave_rect.width()
+                        };
+                        let u = |v: f64| ((v - ds) / (de - ds)) as f32;
+                        let r = Rect::from_x_y_ranges(sx(a)..=sx(b), wave_rect.y_range());
+                        track_painter.rect_filled(r, 0.0, track_bg);
+                        track_painter.hline(
+                            r.x_range(),
+                            track_rect.center().y,
+                            Stroke::new(1.0, theme.separator.linear_multiply(0.75)),
+                        );
+                        track_painter.image(
+                            dtex.id(),
+                            r,
+                            Rect::from_min_max(pos2(u(a), 0.0), pos2(u(b), 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                let px = wave_rect.width() * ui.ctx().pixels_per_point();
+                let width_bucket = (px.ceil() as usize).div_ceil(64);
+                if width_bucket != edit.detail_pixel_width {
+                    edit.detail_pixel_width = width_bucket;
+                    edit.zoom_changed = now;
+                }
+                let remaining = edit.zoom_changed + 0.25 - now;
+                if remaining <= 0.0 {
+                    if let Some((start, end, width)) = detail.next_window(
+                        key,
+                        s..e,
+                        duration,
+                        px,
+                        playing && following,
+                        ui.input(|i| i.max_texture_side),
+                    ) {
+                        detail.request(key, start, end, width, ui.ctx());
+                    }
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs_f64(remaining));
+                }
+            } else {
+                detail.cancel();
+            }
+        } else {
+            detail.cancel();
+        }
+
+        // Cut shading (black ~58% on dark, softer on light)
+        let cut_fill = if theme.dark {
+            Color32::from_black_alpha(148)
+        } else {
+            Color32::from_black_alpha(108)
+        };
+        let left_cut_r = start_x.clamp(track_rect.left(), track_rect.right());
+        if left_cut_r > track_rect.left() {
+            track_painter.rect_filled(
+                Rect::from_x_y_ranges(track_rect.left()..=left_cut_r, track_rect.y_range()),
+                0.0,
+                cut_fill,
+            );
+        }
+        let right_cut_l = end_x.clamp(track_rect.left(), track_rect.right());
+        if right_cut_l < track_rect.right() {
+            track_painter.rect_filled(
+                Rect::from_x_y_ranges(right_cut_l..=track_rect.right(), track_rect.y_range()),
+                0.0,
+                cut_fill,
+            );
+        }
+
+        // Kept range: faint accent wash + 2.5 pt top & bottom rails
+        let keep_l = start_x.clamp(track_rect.left(), track_rect.right());
+        let keep_r = end_x.clamp(track_rect.left(), track_rect.right());
+        if keep_r > keep_l {
+            let keep_rect = Rect::from_x_y_ranges(keep_l..=keep_r, track_rect.y_range());
+            track_painter.rect_filled(keep_rect, 0.0, theme.accent.linear_multiply(0.09));
+            let rail = 2.5;
+            track_painter.rect_filled(
+                Rect::from_min_max(keep_rect.min, pos2(keep_rect.right(), keep_rect.top() + rail)),
+                0.0,
+                theme.accent,
+            );
+            track_painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(keep_rect.left(), keep_rect.bottom() - rail),
+                    keep_rect.max,
+                ),
+                0.0,
+                theme.accent,
+            );
+        }
+
+        // Trim handles: 14 pt wide sitting OUTSIDE the kept range
+        let grip_half_h = if is_video { 9.0 } else { 13.0 };
+        let draw_handle = |rect: Rect, corners: CornerRadius, resp: Option<&egui::Response>| {
+            let hot = resp.is_some_and(|r| r.hovered() || r.dragged());
+            let focused = resp.is_some_and(egui::Response::has_focus);
+            let fill = if hot {
+                theme.cursor
+            } else {
+                theme.accent
+            };
+            track_painter.rect_filled(rect, corners, fill);
+            if focused {
+                track_painter.rect_stroke(
+                    rect,
+                    corners,
+                    Stroke::new(1.5, theme.selection_text),
+                    StrokeKind::Inside,
+                );
+            }
+            let cx = rect.center().x;
+            let cy = rect.center().y;
+            let grip = Stroke::new(1.5, theme.selection_text.linear_multiply(0.88));
+            track_painter.vline(cx - 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
+            track_painter.vline(cx + 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
+        };
+
+        if start_x >= track_rect.left() && start_x <= track_rect.right() + HANDLE_WIDTH {
+            let rect = Rect::from_x_y_ranges(
+                (start_x - HANDLE_WIDTH)..=start_x,
+                track_rect.y_range(),
+            );
+            draw_handle(
+                rect,
+                CornerRadius {
+                    nw: 5,
+                    sw: 5,
+                    ne: 0,
+                    se: 0,
+                },
+                start_resp.as_ref(),
+            );
+        }
+        if end_x >= track_rect.left() - HANDLE_WIDTH && end_x <= track_rect.right() {
+            let rect = Rect::from_x_y_ranges(end_x..=(end_x + HANDLE_WIDTH), track_rect.y_range());
+            draw_handle(
+                rect,
+                CornerRadius {
+                    nw: 0,
+                    sw: 0,
+                    ne: 5,
+                    se: 5,
+                },
+                end_resp.as_ref(),
+            );
+        }
+
+        // Playhead painted over BOTH ruler and track
+        if playhead_x >= track_inner.left() - 1.0 && playhead_x <= track_inner.right() + 1.0 {
+            let halo = if theme.dark {
+                Color32::from_black_alpha(155)
+            } else {
+                Color32::from_white_alpha(185)
+            };
+            painter.vline(playhead_x, track_rect.y_range(), Stroke::new(4.0, halo));
+            painter.vline(playhead_x, track_rect.y_range(), Stroke::new(2.0, theme.text));
+            let cap_top = track_rect.top() - 6.0;
+            let cap_tip = track_rect.top() + 0.5;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(playhead_x - 5.0, cap_top),
+                    pos2(playhead_x + 5.0, cap_top),
+                    pos2(playhead_x, cap_tip),
+                ],
+                theme.text,
+                Stroke::NONE,
+            ));
+        }
+
+        // Outer border of timeline container (plus subtle focus ring when focused)
+        let border = if track_resp.has_focus() {
+            Stroke::new(1.5, theme.cursor)
+        } else {
+            Stroke::new(1.0, theme.separator)
+        };
+        painter.rect_stroke(tl_rect, radius, border, StrokeKind::Inside);
+
+        // ---- 18 pt zoomed overview strip (minimap)
+        if z.zoomed() {
+            draw_overview_strip(ui, theme, edit, status, follow_enabled, wave);
+        }
+    });
+}
+
+fn draw_overview_strip(
+    ui: &mut Ui,
+    theme: &Theme,
+    edit: &mut Edit,
+    status: &Status,
+    follow_enabled: bool,
+    wave: Option<&Result<egui::TextureHandle, String>>,
+) {
+    let now = ui.input(|i| i.time);
+    let duration = edit.range.duration;
+    let (strip, bar) = ui.allocate_exact_size(
+        vec2(ui.available_width(), MINIMAP_HEIGHT),
+        Sense::click_and_drag(),
+    );
+    bar.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, true, "Timeline overview"));
+
+    let z = edit.zoom;
+    let (thumb_x, thumb_w) = overview_thumb(strip.left(), strip.width(), z);
+    let free = (strip.width() - thumb_w).max(1.0);
+    let span = (1.0 - z.len()).max(1e-9);
+    let thumb = Rect::from_x_y_ranges(thumb_x..=thumb_x + thumb_w, strip.y_range());
+
+    if bar.has_focus() {
+        let step = 0.1 * z.len();
+        if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+            edit.zoom.pan(-step);
+            edit.follow_suspended = follow_enabled;
+            edit.zoom_changed = now;
+        } else if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+            edit.zoom.pan(step);
+            edit.follow_suspended = follow_enabled;
+            edit.zoom_changed = now;
+        }
+    }
+
+    if bar.is_pointer_button_down_on() || bar.dragged() {
+        if let Some(p) = bar.interact_pointer_pos() {
+            if bar.drag_started() && !thumb.expand2(vec2(0.0, 4.0)).contains(p) {
+                let start = f64::from((p.x - strip.left() - thumb_w * 0.5) / free) * span;
+                edit.zoom.pan(start.clamp(0.0, span) - edit.zoom.start);
+            } else if bar.dragged() {
+                edit.zoom.pan(f64::from(bar.drag_delta().x / free) * span);
+            }
+        }
+    } else if bar.clicked()
+        && let Some(p) = bar.interact_pointer_pos()
+        && !thumb.contains(p)
+    {
+        let start = f64::from((p.x - strip.left() - thumb_w * 0.5) / free) * span;
+        edit.zoom.pan(start.clamp(0.0, span) - edit.zoom.start);
+    }
+
+    if edit.zoom != z {
+        edit.follow_suspended = follow_enabled;
+        edit.zoom_changed = now;
+        ui.ctx().request_repaint();
+    }
+    if bar.drag_stopped() && bar.contains_pointer() {
+        bar.surrender_focus();
+    }
+
+    let active = bar.hovered() || bar.dragged();
+    if bar.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if active {
+        ui.ctx().set_cursor_icon(CursorIcon::Grab);
+    }
+
+    let painter = ui.painter_at(strip);
+    painter.rect_filled(strip, 5.0, theme.surface);
+
+    // Whole-file faint waveform inside the overview strip
+    if let Some(Ok(tex)) = wave {
+        painter.image(
+            tex.id(),
+            strip.shrink2(vec2(2.0, 3.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::from_white_alpha(90),
+        );
+    }
+
+    // Kept range highlight across the whole file
+    if duration > 0.0 {
+        let kl =
+            strip.left() + strip.width() * (edit.range.start / duration).clamp(0.0, 1.0) as f32;
+        let kr = strip.left() + strip.width() * (edit.range.end / duration).clamp(0.0, 1.0) as f32;
+        let keep_r = Rect::from_x_y_ranges(kl..=kr, strip.y_range());
+        painter.rect_filled(keep_r, 0.0, theme.accent.linear_multiply(0.22));
+        painter.vline(kl, strip.y_range(), Stroke::new(2.0, theme.accent));
+        painter.vline(kr, strip.y_range(), Stroke::new(2.0, theme.accent));
+
+        // Playhead hairline
+        let px = strip.left() + strip.width() * fraction(status.position, duration);
+        painter.vline(
+            px,
+            strip.y_range(),
+            Stroke::new(1.5, theme.text.linear_multiply(0.85)),
+        );
+    }
+
+    // Draggable viewport thumb
+    let (tx, tw) = overview_thumb(strip.left(), strip.width(), edit.zoom);
+    let view_thumb =
+        Rect::from_x_y_ranges(tx..=tx + tw, (strip.top() + 1.0)..=(strip.bottom() - 1.0));
+    painter.rect_filled(view_thumb, 4.0, theme.text.linear_multiply(0.12));
+    painter.rect_stroke(
+        view_thumb,
+        4.0,
+        Stroke::new(1.5, if active { theme.accent } else { theme.text }),
+        StrokeKind::Inside,
+    );
+
+    let border = if bar.has_focus() {
+        Stroke::new(1.5, theme.cursor)
+    } else {
+        Stroke::new(1.0, theme.separator)
+    };
+    painter.rect_stroke(strip, 5.0, border, StrokeKind::Inside);
+}
+
+fn measure_text(ui: &Ui, text: &str, font: FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+fn measure_time_field_width(ui: &Ui, duration: f64) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    (measure_text(ui, &format_time(duration), font) + 18.0).max(58.0)
+}
+
+fn measure_transport_single_row_width(ui: &Ui, duration: f64, field_w: f32) -> f32 {
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let small = egui::TextStyle::Small.resolve(ui.style());
+    let sample_t = format_time(duration);
+    let total_t = total_time(duration);
+    let play_w = measure_text(ui, &format!("{} Pause", ph::PAUSE), body.clone()) + 22.0;
+    let clock_w = measure_text(ui, &format!("{sample_t} / {total_t}"), body.clone()) + 4.0;
+    let marks_w = measure_text(ui, "Set start", body.clone())
+        + 18.0
+        + field_w
+        + 4.0
+        + 10.0
+        + measure_text(ui, "Set end", body)
+        + 18.0
+        + field_w
+        + 4.0;
+    let keeps_w = measure_text(ui, &format!("Keeps {sample_t} of {total_t}"), small) + 12.0;
+    play_w + clock_w + marks_w + keeps_w + 42.0
+}
+
+fn draw_transport_row(
+    ui: &mut Ui,
+    theme: &Theme,
+    edit: &mut Edit,
+    player: &Player,
+    status: &Status,
+    field_w: f32,
+    single_row: bool,
+) {
+    let duration = edit.range.duration;
+    let playing = status.loaded && !status.paused && !status.eof;
+
+    let draw_play = |ui: &mut Ui, edit: &mut Edit| {
+        let label = if playing {
+            format!("{} Pause", ph::PAUSE)
+        } else {
+            format!("{} Play", ph::PLAY)
+        };
+        let can_play = status.loaded && status.error.is_none();
+        let btn = ui.add_enabled(
+            can_play,
+            egui::Button::new(RichText::new(label).color(theme.text))
+                .fill(theme.surface)
+                .stroke(Stroke::new(1.0, theme.separator))
+                .corner_radius(6.0)
+                .min_size(vec2(66.0, 30.0)),
+        );
+        btn.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                can_play,
+                if playing { "Pause" } else { "Play" },
+            )
+        });
+        if clicked(btn) {
+            if playing {
+                pause(player);
+            } else {
+                edit.play(player, status);
+            }
+        }
+    };
+
+    let draw_clock = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label(
+                RichText::new(format_time(status.position))
+                    .strong()
+                    .color(theme.text),
+            );
+            ui.label(RichText::new(format!("/ {}", total_time(duration))).color(theme.text_dim));
+        });
+    };
+
+    let draw_mark = |ui: &mut Ui, edit: &mut Edit, handle: Handle| {
+        let (idx, btn_label, field_label, tip) = match handle {
+            Handle::Start => (
+                0,
+                "Set start",
+                "Start time",
+                "Set start to current playhead",
+            ),
+            Handle::End => (1, "Set end", "End time", "Set end to current playhead"),
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn = ui
+                .add_enabled(
+                    status.loaded,
+                    egui::Button::new(RichText::new(btn_label).size(12.0).color(theme.text))
+                        .fill(theme.surface)
+                        .corner_radius(6.0)
+                        .min_size(vec2(0.0, 28.0)),
+                )
+                .on_hover_text(tip);
+            if clicked(btn) {
+                pause(player);
+                let pos = edit.set(handle, status.position);
+                player.seek(pos);
+            }
+            let response = ui.add_sized(
+                vec2(field_w, 28.0),
+                egui::TextEdit::singleline(&mut edit.fields[idx])
+                    .horizontal_align(egui::Align::Center)
+                    .vertical_align(egui::Align::Center)
+                    .font(egui::TextStyle::Body),
+            );
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, field_label));
+            if response.lost_focus() {
+                let old = [edit.range.start, edit.range.end][idx];
+                let text = &edit.fields[idx];
+                if *text != format_time(old) {
+                    let time = parse_time(text).unwrap_or(old);
+                    let pos = edit.set(handle, time);
+                    pause(player);
+                    player.seek(pos);
+                }
+            }
+        });
+    };
+
+    let kept_text = format_time(edit.range.end - edit.range.start);
+    let total_text = total_time(duration);
+
+    if single_row {
+        ui.horizontal(|ui| {
+            ui.set_min_height(30.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
+            draw_play(ui, edit);
+            draw_clock(ui);
+
+            // Subtle 1 x 18 pt vertical divider
+            let (div, _) = ui.allocate_exact_size(vec2(5.0, 18.0), Sense::hover());
+            ui.painter().vline(
+                div.center().x,
+                div.y_range(),
+                Stroke::new(1.0, theme.separator),
+            );
+
+            draw_mark(ui, edit, Handle::Start);
+            draw_mark(ui, edit, Handle::End);
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                ui.label(
+                    RichText::new(format!("of {total_text}"))
+                        .small()
+                        .color(theme.text_dim),
+                );
+                ui.label(RichText::new(&kept_text).small().strong().color(theme.text));
+                ui.label(RichText::new("Keeps").small().color(theme.text_dim));
+            });
+        });
+    } else {
+        // Two tidy balanced rows in narrow Inspector
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.horizontal(|ui| {
+                ui.set_min_height(30.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                draw_play(ui, edit);
+                draw_clock(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    ui.label(RichText::new(&kept_text).small().strong().color(theme.text));
+                    ui.label(RichText::new("Keeps").small().color(theme.text_dim));
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.set_min_height(28.0);
+                draw_mark(ui, edit, Handle::Start);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    draw_mark(ui, edit, Handle::End);
+                });
+            });
+        });
+    }
+}
+
+fn estimate_options_body_height(exact: bool, is_video: bool, two_cols: bool) -> f32 {
+    match (exact, is_video, two_cols) {
+        (false, _, true) => 96.0,
+        (false, _, false) => 165.0,
+        (true, true, true) => 228.0,
+        (true, false, true) => 162.0,
+        (true, true, false) => 360.0,
+        (true, false, false) => 260.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_options_card(
+    ui: &mut Ui,
+    theme: &Theme,
+    edit: &mut Edit,
+    is_video: bool,
+    two_cols: bool,
+    compact: bool,
+    drawer_max_h: f32,
+    options_open: &mut bool,
+    encode_error: Option<&str>,
+) -> Option<f32> {
+    let summary = options_summary(edit.exact, edit.settings, is_video, edit.replace, compact);
+    let mut measured_body_h = None;
+
+    egui::Frame::new()
+        .fill(theme.surface)
+        .stroke(Stroke::new(1.0, theme.separator))
+        .corner_radius(CornerRadius::same(CARD_RADIUS as u8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.0;
+
+            // Clickable 36 pt summary bar
+            let (bar_rect, bar_resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), OPTS_BAR_HEIGHT), Sense::click());
+            bar_resp.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::Button,
+                    true,
+                    *options_open,
+                    format!("Options: {}", summary.plain_text()),
+                )
+            });
+            if bar_resp.hovered() {
+                ui.painter().rect_filled(
+                    bar_rect,
+                    if *options_open {
+                        CornerRadius {
+                            nw: CARD_RADIUS as u8,
+                            ne: CARD_RADIUS as u8,
+                            sw: 0,
+                            se: 0,
+                        }
+                    } else {
+                        CornerRadius::same(CARD_RADIUS as u8)
+                    },
+                    theme.hover,
+                );
+            }
+            if bar_resp.has_focus() {
+                ui.painter().rect_stroke(
+                    bar_rect,
+                    CornerRadius::same(CARD_RADIUS as u8),
+                    Stroke::new(1.5, theme.cursor),
+                    StrokeKind::Inside,
+                );
+            }
+            if clicked(bar_resp) {
+                *options_open = !*options_open;
+            }
+
+            // Paint summary bar contents
+            let inner = bar_rect.shrink2(vec2(12.0, 0.0));
+            let cy = inner.center().y;
+            let painter = ui.painter_at(inner);
+
+            // Left sliders icon
+            painter.text(
+                pos2(inner.left(), cy),
+                Align2::LEFT_CENTER,
+                ph::SLIDERS_HORIZONTAL,
+                FontId::proportional(15.0),
+                theme.text_dim,
+            );
+
+            // Right disclosure label + chevron
+            let chev = if *options_open {
+                ph::CARET_UP
+            } else {
+                ph::CARET_DOWN
+            };
+            let right_font = FontId::proportional(12.5);
+            let chev_galley = painter.layout_no_wrap(
+                chev.to_string(),
+                FontId::proportional(13.0),
+                theme.text_dim,
+            );
+            let opts_galley = painter.layout_no_wrap("Options".into(), right_font, theme.text);
+            let chev_x = inner.right() - chev_galley.size().x;
+            let opts_x = chev_x - 4.0 - opts_galley.size().x;
+            painter.galley(
+                pos2(chev_x, cy - chev_galley.size().y * 0.5),
+                chev_galley,
+                theme.text_dim,
+            );
+            painter.galley(
+                pos2(opts_x, cy - opts_galley.size().y * 0.5),
+                opts_galley,
+                theme.text,
+            );
+
+            // Middle summary text (and warning pill when Replace original is active)
+            let sum_left = inner.left() + 23.0;
+            let sum_right = (opts_x - 10.0).max(sum_left + 1.0);
+            let sum_rect =
+                Rect::from_min_max(pos2(sum_left, inner.top()), pos2(sum_right, inner.bottom()));
+            let sum_painter = ui.painter_at(sum_rect);
+            let sum_font = FontId::proportional(12.5);
+            let mut x = sum_left;
+
+            if let Some(pill) = summary.replace_pill {
+                // Measure pill first so it stays visible even when summary gets tight!
+                let pill_font = FontId::proportional(11.5);
+                let pill_text = format!("{} {pill}", ph::WARNING);
+                let pill_galley = sum_painter.layout_no_wrap(pill_text, pill_font, theme.warning);
+                let pill_w = pill_galley.size().x + 14.0;
+                let pill_h = (pill_galley.size().y + 5.0).min(24.0);
+                let sep_galley =
+                    sum_painter.layout_no_wrap(" · ".into(), sum_font.clone(), theme.text_dim);
+                let max_lead_w = (sum_right - x - pill_w - sep_galley.size().x).max(0.0);
+                if max_lead_w > 24.0 {
+                    let lead = middle_elide(&summary.lead, max_lead_w, |s| {
+                        sum_painter
+                            .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
+                            .size()
+                            .x
+                    });
+                    let lg = sum_painter.layout_no_wrap(lead, sum_font.clone(), theme.text);
+                    let lw = lg.size().x;
+                    sum_painter.galley(pos2(x, cy - lg.size().y * 0.5), lg, theme.text);
+                    x += lw;
+                    let sw = sep_galley.size().x;
+                    sum_painter.galley(
+                        pos2(x, cy - sep_galley.size().y * 0.5),
+                        sep_galley,
+                        theme.text_dim,
+                    );
+                    x += sw;
+                }
+                let pill_rect = Rect::from_min_size(
+                    pos2(x, cy - pill_h * 0.5),
+                    vec2(pill_w.min((sum_right - x).max(1.0)), pill_h),
+                );
+                sum_painter.rect_filled(pill_rect, 5.0, theme.warning.linear_multiply(0.16));
+                sum_painter.galley(
+                    pos2(pill_rect.left() + 7.0, cy - pill_galley.size().y * 0.5),
+                    pill_galley,
+                    theme.warning,
+                );
+            } else {
+                let lead_g =
+                    sum_painter.layout_no_wrap(summary.lead.clone(), sum_font.clone(), theme.text);
+                let save_str = summary
+                    .save_copy
+                    .map(|c| format!(" · {c}"))
+                    .unwrap_or_default();
+                let save_g =
+                    sum_painter.layout_no_wrap(save_str.clone(), sum_font.clone(), theme.text_dim);
+                let avail = sum_right - x;
+                if lead_g.size().x + save_g.size().x <= avail {
+                    let lw = lead_g.size().x;
+                    sum_painter.galley(pos2(x, cy - lead_g.size().y * 0.5), lead_g, theme.text);
+                    x += lw;
+                    sum_painter.galley(pos2(x, cy - save_g.size().y * 0.5), save_g, theme.text_dim);
+                } else {
+                    let combined = summary.plain_text();
+                    let elided = middle_elide(&combined, avail, |s| {
+                        sum_painter
+                            .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
+                            .size()
+                            .x
+                    });
+                    let g = sum_painter.layout_no_wrap(elided, sum_font, theme.text);
+                    sum_painter.galley(pos2(x, cy - g.size().y * 0.5), g, theme.text);
+                }
+            }
+
+            // Expanded options drawer
+            if *options_open {
+                let sep_y = ui.cursor().top();
+                ui.painter()
+                    .hline(bar_rect.x_range(), sep_y, Stroke::new(1.0, theme.separator));
+                ui.add_space(1.0);
+                let out = egui::ScrollArea::vertical()
+                    .id_salt("trim-options")
+                    .max_height(drawer_max_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        egui::Frame::new()
+                            .inner_margin(Margin {
+                                left: 14,
+                                right: 14,
+                                top: 6,
+                                bottom: 12,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                edit.options_body(ui, theme, two_cols);
+                                if let Some(err) = encode_error {
+                                    ui.add_space(6.0);
+                                    ui.colored_label(theme.error, err);
+                                }
+                            });
+                    });
+                measured_body_h = Some(out.content_size.y);
+            }
+        });
+
+    measured_body_h
+}
+
+enum FooterContent<'a> {
+    Loading(&'a str),
+    NewCopy {
+        name: String,
+        is_video: bool,
+        hint: Option<&'a str>,
+    },
+    Replace(String),
+}
+
+fn draw_footer(
+    ui: &mut Ui,
+    theme: &Theme,
+    content: FooterContent<'_>,
+    can_save: bool,
+    disabled_reason: Option<&str>,
+) -> (bool, bool) {
+    let mut cancel = false;
+    let mut save = false;
+    let row_rect = ui.max_rect();
+
+    // Right-aligned Cancel and Save buttons (30 pt high)
+    let btns_w = 78.0 + 8.0 + 78.0;
+    let btns_rect = Rect::from_min_max(
+        pos2(
+            (row_rect.right() - btns_w).max(row_rect.left()),
+            row_rect.top(),
+        ),
+        row_rect.max,
+    );
+    let mut btns_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("trim-footer-buttons")
+            .max_rect(btns_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    btns_ui.spacing_mut().item_spacing.x = 8.0;
+
+    let save_fill = if can_save {
+        theme.accent
+    } else {
+        theme.accent.linear_multiply(0.38)
+    };
+    let save_fg = if can_save {
+        theme.selection_text
+    } else {
+        theme.selection_text.linear_multiply(0.65)
+    };
+    let mut go = btns_ui.add_enabled(
+        can_save,
+        egui::Button::new(RichText::new("Save").strong().color(save_fg))
+            .fill(save_fill)
+            .corner_radius(6.0)
+            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
+    );
+    if let Some(reason) = disabled_reason {
+        go = go.on_disabled_hover_text(reason);
+    }
+    if clicked(go) {
+        save = true;
+    }
+
+    let back = btns_ui.add(
+        egui::Button::new(RichText::new("Cancel").color(theme.text))
+            .fill(theme.text.gamma_multiply(0.08))
+            .corner_radius(6.0)
+            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
+    );
+    if clicked(back) {
+        cancel = true;
+    }
+
+    // Left-aligned single-line middle-elided output filename
+    let left_rect = Rect::from_min_max(
+        row_rect.min,
+        pos2(
+            (btns_rect.left() - 10.0).max(row_rect.left() + 1.0),
+            row_rect.bottom(),
+        ),
+    );
+    let font = FontId::proportional(12.0);
+    let cy = left_rect.center().y;
+    let painter = ui.painter_at(left_rect);
+
+    match content {
+        FooterContent::Loading(text) => {
+            if !text.is_empty() {
+                painter.text(
+                    pos2(left_rect.left(), cy),
+                    Align2::LEFT_CENTER,
+                    text,
+                    font,
+                    theme.text_dim,
+                );
+            }
+        }
+        FooterContent::Replace(full) => {
+            painter.text(
+                pos2(left_rect.left(), cy),
+                Align2::LEFT_CENTER,
+                ph::WARNING,
+                FontId::proportional(14.0),
+                theme.warning,
+            );
+            let text_left = left_rect.left() + 20.0;
+            let avail = (left_rect.right() - text_left).max(1.0);
+            let elided = middle_elide(&full, avail, |s| measure_text(ui, s, font.clone()));
+            painter.text(
+                pos2(text_left, cy),
+                Align2::LEFT_CENTER,
+                &elided,
+                font,
+                theme.warning,
+            );
+            ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
+                .on_hover_text(full);
+        }
+        FooterContent::NewCopy {
+            name,
+            is_video,
+            hint,
+        } => {
+            let icon = if is_video {
+                ph::FILE_VIDEO
+            } else {
+                ph::FILE_AUDIO
+            };
+            painter.text(
+                pos2(left_rect.left(), cy),
+                Align2::LEFT_CENTER,
+                icon,
+                FontId::proportional(14.0),
+                theme.text_dim,
+            );
+            let text_left = left_rect.left() + 20.0;
+            let avail = (left_rect.right() - text_left).max(1.0);
+            let display_full = if let Some(hint) = hint {
+                let with_hint = format!("{name} · {hint}");
+                if measure_text(ui, &with_hint, font.clone()) <= avail {
+                    with_hint
+                } else {
+                    name.clone()
+                }
+            } else {
+                name.clone()
+            };
+            let elided = middle_elide(&display_full, avail, |s| measure_text(ui, s, font.clone()));
+            painter.text(
+                pos2(text_left, cy),
+                Align2::LEFT_CENTER,
+                &elided,
+                font,
+                theme.text.linear_multiply(0.88),
+            );
+            let tip = match hint {
+                Some(h) => format!("{name}\n{h}"),
+                None => name,
+            };
+            ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
+                .on_hover_text(tip);
+        }
+    }
+
+    (cancel, save)
 }
 
 pub(super) fn pause(player: &Player) {
@@ -409,220 +2766,74 @@ pub(super) fn pause(player: &Player) {
 
 fn clicked(response: egui::Response) -> bool {
     if response.clicked() {
-        response.surrender_focus();
+        if response.contains_pointer() {
+            response.surrender_focus();
+        }
         true
     } else {
         false
     }
 }
 
-fn bounds_controls(ui: &mut Ui, edit: &mut Edit, player: &Player, status: &Status) {
-    let measure = |text: String, style: egui::TextStyle| {
-        ui.painter()
-            .layout_no_wrap(text, style.resolve(ui.style()), Color32::WHITE)
-            .size()
-            .x
-    };
-    let field_width =
-        (measure(format_time(edit.range.duration), egui::TextStyle::Monospace) + 12.).max(72.);
-    let buttons = measure("Set start".into(), egui::TextStyle::Button)
-        + measure("Set end".into(), egui::TextStyle::Button);
-    let needed = 2. * field_width
-        + buttons
-        + 4. * ui.spacing().button_padding.x
-        + 3. * ui.spacing().item_spacing.x;
-    let fields = |ui: &mut Ui| {
-        for (i, (handle, label)) in [(Handle::Start, "Set start"), (Handle::End, "Set end")]
-            .into_iter()
-            .enumerate()
-        {
-            ui.horizontal(|ui| {
-                if clicked(ui.add_enabled(status.loaded, egui::Button::new(label))) {
-                    pause(player);
-                    let pos = edit.set(handle, status.position);
-                    player.seek(pos);
-                }
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut edit.fields[i])
-                        .desired_width(field_width)
-                        .font(egui::TextStyle::Monospace),
-                );
-                if response.lost_focus() {
-                    let old = [edit.range.start, edit.range.end][i];
-                    let text = &edit.fields[i];
-                    if *text != format_time(old) {
-                        let time = parse_time(text).unwrap_or(old);
-                        let pos = edit.set(handle, time);
-                        pause(player);
-                        player.seek(pos);
-                    }
-                }
-            });
-        }
-    };
-    if needed <= ui.available_width() {
-        ui.horizontal_wrapped(fields);
-    } else {
-        ui.vertical(fields);
-    }
-    let r = edit.range;
-    ui.label(
-        RichText::new(format!(
-            "Keeps {} of {}",
-            format_time(r.end - r.start),
-            total_time(r.duration)
-        ))
-        .small(),
-    );
-}
-
-fn preview(
-    ui: &mut Ui,
-    t: &Theme,
-    edit: &mut Edit,
-    player: &Player,
-    status: &Status,
-    kind: MediaKind,
-    wave: Option<&Result<egui::TextureHandle, String>>,
-) {
-    let h = ui.available_height();
-    if kind == MediaKind::Video {
-        let height = if ui.available_width() > 350. {
-            (h - 160.).clamp(20., 210.)
-        } else {
-            (h * 0.24).clamp(20., 155.)
-        };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        ui.painter().rect_filled(rect, 4., Color32::BLACK);
-        if let Some(tex) = &status.texture {
-            let size = tex.size_vec2();
-            let scale = (rect.width() / size.x).min(rect.height() / size.y);
-            ui.painter().image(
-                tex.id(),
-                Rect::from_center_size(rect.center(), size * scale),
-                Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-                Color32::WHITE,
-            );
-        }
-    }
-    let height = if kind == MediaKind::Video {
-        32.
-    } else {
-        (h * 0.2).clamp(35., 92.)
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
-    let track = rect.shrink2(vec2(5., 0.));
-    let duration = edit.range.duration;
-    let x = |time: f64| track.left() + track.width() * (time / duration).clamp(0., 1.) as f32;
-    if response.is_pointer_button_down_on() || response.clicked() || response.drag_stopped() {
-        let origin = ui.input(|i| i.pointer.press_origin());
-        if edit.drag.is_none()
-            && let Some(p) = origin
-        {
-            let start = (p.x - x(edit.range.start)).abs();
-            let end = (p.x - x(edit.range.end)).abs();
-            if start.min(end) <= 9. {
-                edit.drag = Some(if start <= end {
-                    Handle::Start
-                } else {
-                    Handle::End
-                });
-            }
-        }
-        if let Some(p) = response.interact_pointer_pos() {
-            let pos =
-                (f64::from((p.x - track.left()) / track.width()) * duration).clamp(0., duration);
-            let target = edit.drag.map_or(pos, |handle| edit.set(handle, pos));
-            let now = ui.input(|i| i.time);
-            if now - edit.last_seek >= 0.075 || response.drag_stopped() || response.clicked() {
-                pause(player);
-                player.seek(target);
-                edit.last_seek = now;
-            }
-        }
-        if response.drag_stopped() || response.clicked() {
-            response.surrender_focus();
-            edit.drag = None;
-        }
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, 4., t.surface);
-    if let Some(Ok(tex)) = wave {
-        painter.image(
-            tex.id(),
-            track,
-            Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
-            Color32::WHITE,
-        );
-    } else {
-        for i in 0..=20 {
-            let at = x(duration * f64::from(i) / 20.);
-            let mark = if i % 5 == 0 { 10. } else { 5. };
-            painter.vline(
-                at,
-                rect.bottom() - mark..=rect.bottom(),
-                Stroke::new(1., t.text_dim),
-            );
-        }
-    }
-    let start = x(edit.range.start);
-    let end = x(edit.range.end);
-    let slice = |a, b| Rect::from_x_y_ranges(a..=b, rect.y_range());
-    for r in [slice(rect.left(), start), slice(end, rect.right())] {
-        painter.rect_filled(r, 2., Color32::from_black_alpha(140));
-    }
-    painter.rect_filled(slice(start, end), 2., t.accent.linear_multiply(0.13));
-    painter.rect_stroke(
-        slice(start, end),
-        2.,
-        Stroke::new(2., t.accent),
-        egui::StrokeKind::Inside,
-    );
-    for at in [start, end] {
-        painter.rect_filled(slice(at - 5., at + 5.), 3., t.accent);
-        painter.vline(
-            at,
-            rect.center().y - 6. ..=rect.center().y + 6.,
-            Stroke::new(2., Color32::WHITE),
-        );
-    }
-    painter.vline(
-        x(status.position),
-        rect.y_range(),
-        Stroke::new(2., Color32::WHITE),
-    );
-    if let Some(Err(e)) = wave {
-        ui.small(e);
-    }
-    ui.horizontal_wrapped(|ui| {
-        let playing = status.loaded && !status.paused && !status.eof;
-        let label = if playing {
-            format!("{} Pause", ph::PAUSE)
-        } else {
-            format!("{} Play", ph::PLAY)
-        };
-        if clicked(ui.add_enabled(
-            status.loaded && status.error.is_none(),
-            egui::Button::new(label),
-        )) {
-            if playing {
-                pause(player);
-            } else {
-                edit.play(player, status);
-            }
-        }
-        ui.monospace(format!(
-            "{} / {}",
-            format_time(status.position),
-            total_time(duration)
-        ));
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::media_edit::{Kind, Stream};
+
+    fn sample_video_info() -> MediaInfo {
+        MediaInfo {
+            duration: 32.6,
+            format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
+            size: 10_000_000,
+            streams: vec![
+                Stream {
+                    index: 0,
+                    kind: Kind::Video,
+                    codec: "h264".into(),
+                    width: 1920,
+                    height: 1080,
+                    pixel_format: "yuv420p".into(),
+                    frame_rate: Some(29.97),
+                    channels: None,
+                    sample_rate: None,
+                    bit_rate: None,
+                },
+                Stream {
+                    index: 1,
+                    kind: Kind::Audio,
+                    codec: "aac".into(),
+                    width: 0,
+                    height: 0,
+                    pixel_format: String::new(),
+                    frame_rate: None,
+                    channels: Some(2),
+                    sample_rate: Some(48000),
+                    bit_rate: Some(160_000),
+                },
+            ],
+        }
+    }
+
+    fn sample_audio_info() -> MediaInfo {
+        MediaInfo {
+            duration: 228.0,
+            format: "flac".into(),
+            size: 30_000_000,
+            streams: vec![Stream {
+                index: 0,
+                kind: Kind::Audio,
+                codec: "flac".into(),
+                width: 0,
+                height: 0,
+                pixel_format: String::new(),
+                frame_rate: None,
+                channels: Some(2),
+                sample_rate: Some(48000),
+                bit_rate: None,
+            }],
+        }
+    }
+
     #[test]
     fn editable_clocks() {
         for (text, seconds) in [
@@ -644,6 +2855,7 @@ mod tests {
             assert_eq!(parse_time(bad), None);
         }
     }
+
     #[test]
     fn handles_stay_ordered_and_inside_file() {
         for bad in [0., 0.09, f64::INFINITY, f64::NAN] {
@@ -656,5 +2868,212 @@ mod tests {
         assert_eq!(r.set(Handle::End, 0.), 0.1);
         assert_eq!(r.set(Handle::Start, f64::NAN), 0.);
         assert_eq!(r.set(Handle::End, 8.), 3.);
+    }
+
+    #[test]
+    fn middle_elision_preserves_suffix_and_extension() {
+        let measure = |s: &str| s.chars().count() as f32 * 7.0;
+        let name = "DJI_20260718_coastline_take3 (trimmed).mov";
+
+        // Fits untouched
+        assert_eq!(middle_elide(name, 400.0, measure), name);
+
+        // Elided keeps both prefix and "(trimmed).mov"
+        let mid = middle_elide(name, 220.0, measure);
+        assert!(measure(&mid) <= 220.0);
+        assert!(mid.contains('…'));
+        assert!(mid.starts_with("DJI_"));
+        assert!(mid.ends_with(" (trimmed).mov"), "got {mid}");
+
+        // Narrower still keeps ".mov"
+        let tight = middle_elide(name, 120.0, measure);
+        assert!(measure(&tight) <= 120.0);
+        assert!(tight.contains('…'));
+        assert!(tight.ends_with(".mov"), "got {tight}");
+
+        // UTF-8 safe
+        let utf8 = "日本語の録音ファイル名 (trimmed).flac";
+        let elided_utf8 = middle_elide(utf8, 130.0, measure);
+        assert!(measure(&elided_utf8) <= 130.0);
+        assert!(elided_utf8.ends_with(".flac"), "got {elided_utf8}");
+
+        // Extreme narrow
+        assert_eq!(middle_elide(name, 5.0, measure), "…");
+        assert_eq!(middle_elide("", 50.0, measure), "");
+    }
+
+    #[test]
+    fn options_summary_covers_all_modes_and_replace_warning() {
+        let s = convert::Settings::default();
+        assert_eq!(
+            options_summary(false, s, true, false, false).plain_text(),
+            "Fast cut, no quality loss · New copy next to the file"
+        );
+        assert_eq!(
+            options_summary(false, s, true, false, true).plain_text(),
+            "Fast cut · New copy"
+        );
+        assert_eq!(
+            options_summary(false, s, true, true, false).plain_text(),
+            "Fast cut, no quality loss · Replaces original (goes to Trash)"
+        );
+        assert_eq!(
+            options_summary(false, s, true, true, true).plain_text(),
+            "Fast cut · Replaces original"
+        );
+        assert_eq!(
+            options_summary(true, s, true, false, false).plain_text(),
+            "Exact cut · MP4 (H.264), Good · New copy next to the file"
+        );
+        assert_eq!(
+            options_summary(true, s, false, false, false).plain_text(),
+            "Exact cut · MP3, Good · New copy next to the file"
+        );
+        assert_eq!(
+            fast_unavailable_note(true),
+            "This video's format can't be cut without re-encoding."
+        );
+        assert_eq!(
+            fast_unavailable_note(false),
+            "This audio format can't be cut without re-encoding."
+        );
+    }
+
+    #[test]
+    fn two_column_and_stage_height_thresholds() {
+        assert!(!options_two_columns(559.0));
+        assert!(options_two_columns(560.0));
+        assert!(options_two_columns(860.0));
+        assert_eq!(stage_min_height(380.0), 140.0);
+        assert_eq!(stage_min_height(560.0), 160.0);
+        assert!(transport_single_row(600.0, 540.0));
+        assert!(!transport_single_row(380.0, 540.0));
+    }
+
+    #[test]
+    fn time_x_roundtrip_through_zoom_window() {
+        let dur = 40.0;
+        let left = 24.0;
+        let width = 400.0;
+
+        // Full view (1x)
+        let full = TimeZoom::default();
+        assert!((time_to_x(0.0, dur, full, left, width) - left).abs() < 1e-4);
+        assert!((time_to_x(20.0, dur, full, left, width) - (left + 200.0)).abs() < 1e-4);
+        assert!((x_to_time(left + 100.0, dur, full, left, width) - 10.0).abs() < 1e-4);
+
+        // Zoomed 4x showing 0.25..0.50 (10s..20s)
+        let zoomed = TimeZoom {
+            start: 0.25,
+            end: 0.50,
+        };
+        assert!((time_to_x(10.0, dur, zoomed, left, width) - left).abs() < 1e-4);
+        assert!((time_to_x(15.0, dur, zoomed, left, width) - (left + 200.0)).abs() < 1e-4);
+        assert!((time_to_x(20.0, dur, zoomed, left, width) - (left + 400.0)).abs() < 1e-4);
+        // Off-screen time maps cleanly outside inner bounds
+        assert!(time_to_x(5.0, dur, zoomed, left, width) < left);
+        assert!(time_to_x(30.0, dur, zoomed, left, width) > left + width);
+        // Inverse maps back inside the zoom window
+        for t in [10.0, 12.5, 15.0, 19.8, 20.0] {
+            let x = time_to_x(t, dur, zoomed, left, width);
+            let rt = x_to_time(x, dur, zoomed, left, width);
+            assert!((rt - t).abs() < 1e-4, "t={t} -> x={x} -> rt={rt}");
+        }
+    }
+
+    #[test]
+    fn handle_hit_testing_and_tie_breaking() {
+        let (tl, tr) = (0.0, 500.0);
+        let (sx, ex) = (100.0, 400.0);
+
+        // Left handle sits at [86..100], 20 pt hit target is [83..103]
+        assert_eq!(hit_test_handle(82.0, sx, ex, tl, tr), None);
+        assert_eq!(hit_test_handle(83.5, sx, ex, tl, tr), Some(Handle::Start));
+        assert_eq!(hit_test_handle(93.0, sx, ex, tl, tr), Some(Handle::Start));
+        assert_eq!(hit_test_handle(102.5, sx, ex, tl, tr), Some(Handle::Start));
+        assert_eq!(hit_test_handle(104.0, sx, ex, tl, tr), None);
+
+        // Right handle sits at [400..414], 20 pt hit target is [397..417]
+        assert_eq!(hit_test_handle(396.0, sx, ex, tl, tr), None);
+        assert_eq!(hit_test_handle(397.5, sx, ex, tl, tr), Some(Handle::End));
+        assert_eq!(hit_test_handle(407.0, sx, ex, tl, tr), Some(Handle::End));
+        assert_eq!(hit_test_handle(416.5, sx, ex, tl, tr), Some(Handle::End));
+        assert_eq!(hit_test_handle(418.0, sx, ex, tl, tr), None);
+
+        // Handles at extremes stay inside track inset
+        assert_eq!(
+            hit_test_handle(7.0, 14.0, 486.0, tl, tr),
+            Some(Handle::Start)
+        );
+        assert_eq!(
+            hit_test_handle(493.0, 14.0, 486.0, tl, tr),
+            Some(Handle::End)
+        );
+
+        // Very close handles tie-break cleanly at midpoint
+        assert_eq!(
+            hit_test_handle(199.5, 200.0, 202.0, tl, tr),
+            Some(Handle::Start)
+        );
+        assert_eq!(
+            hit_test_handle(201.5, 200.0, 202.0, tl, tr),
+            Some(Handle::End)
+        );
+    }
+
+    #[test]
+    fn edge_auto_pan_and_overview_thumb_minimum() {
+        // Middle of track does not pan
+        assert_eq!(edge_pan_delta(200.0, 14.0, 486.0, 0.25, 0.016), 0.0);
+        // Near left edge pans left (negative), near right edge pans right (positive)
+        assert!(edge_pan_delta(20.0, 14.0, 486.0, 0.25, 0.016) < 0.0);
+        assert!(edge_pan_delta(480.0, 14.0, 486.0, 0.25, 0.016) > 0.0);
+        // Unzoomed never auto-pans
+        assert_eq!(edge_pan_delta(5.0, 14.0, 486.0, 1.0, 0.016), 0.0);
+
+        // Overview thumb obeys 28 pt minimum width even at deep zoom
+        let deep = TimeZoom {
+            start: 0.5,
+            end: 0.51,
+        };
+        let (tx, tw) = overview_thumb(10.0, 400.0, deep);
+        assert_eq!(tw, MINIMAP_MIN_THUMB);
+        assert!(tx >= 10.0 && tx + tw <= 410.0);
+    }
+
+    #[test]
+    fn ruler_tick_spacing_adapts_to_width_and_zoom() {
+        let wide = ruler_ticks(0.0, 32.6, 800.0);
+        assert_eq!(wide.major_step, 5.0);
+        assert_eq!(wide.start_label, "0:00");
+        assert_eq!(wide.end_label, "0:32.6");
+        assert!(wide.ticks.iter().any(|t| t.major && t.label.is_some()));
+
+        let narrow = ruler_ticks(0.0, 32.6, 320.0);
+        assert!(narrow.major_step >= 10.0);
+
+        let zoomed = ruler_ticks(4.0, 12.2, 800.0);
+        assert_eq!(zoomed.major_step, 1.0);
+        assert_eq!(zoomed.start_label, "0:04.0");
+        assert_eq!(zoomed.end_label, "0:12.2");
+    }
+
+    #[test]
+    fn metadata_summaries_format_cleanly() {
+        let v = sample_video_info();
+        assert_eq!(
+            video_meta_summary(&v, false),
+            "1920×1080 · 30 fps · H.264 · 0:32.6"
+        );
+        assert_eq!(video_meta_summary(&v, true), "1080p · 0:32.6");
+
+        let a = sample_audio_info();
+        assert_eq!(audio_meta_summary(&a), "FLAC · 48 kHz · Stereo · 3:48");
+
+        let z = TimeZoom {
+            start: 0.25,
+            end: 0.5,
+        };
+        assert_eq!(zoom_range_label(z, 40.0), "Showing 0:10.0 – 0:20.0 of 0:40");
     }
 }

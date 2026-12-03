@@ -66,6 +66,8 @@ pub struct InspectorState {
 #[derive(Default)]
 pub struct Playback {
     trim: Option<trim::Trim>,
+    /// Remembers whether the editor's Options drawer is expanded for this session.
+    trim_options_open: bool,
     /// Survives file switches: recently shown and neighboring audio pictures.
     audio: crate::ui::audio_visual::AudioCache,
     picture: PictureTransition,
@@ -239,8 +241,13 @@ impl InspectorState {
                         trim.set_range(a, b, player);
                     }
                 }
-                TrimStep::Exact => trim.set_exact(),
+                TrimStep::Exact => {
+                    trim.set_exact();
+                    self.playback.trim_options_open = true;
+                }
                 TrimStep::Replace => trim.replace(),
+                TrimStep::Options(open) => self.playback.trim_options_open = open,
+                TrimStep::Zoom(factor) => trim.set_zoom(factor),
                 TrimStep::Save => trim.save(),
             }
         }
@@ -260,7 +267,7 @@ impl InspectorState {
         self.playback.volume = Some(0.);
         if let Some(player) = &self.playback.player {
             player.volume(0.);
-            if playing && let Some(trim) = &self.playback.trim {
+            if playing && let Some(trim) = &mut self.playback.trim {
                 trim.play(player);
             } else {
                 player.pause(!playing);
@@ -1402,6 +1409,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     };
     let wants_picture = match media {
         Some(MediaKind::Audio) => true,
+        Some(MediaKind::Video) => state.trimming(),
         Some(MediaKind::Module) => state.playback.player.as_ref().is_some_and(|p| {
             let status = p.status();
             mode != AudioView::None
@@ -1432,21 +1440,39 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             mode,
         })
         .collect();
-    let picture =
-        state
+    let prefetch_modes = media != Some(MediaKind::Video);
+    let picture = state.playback.audio.update_with_prefetch(
+        current.as_ref(),
+        &near,
+        prefetch_modes,
+        &ctx,
+        |key, cancel, start| {
+            let mtime = if key.path == path {
+                listed_mtime
+            } else {
+                neighbors
+                    .iter()
+                    .find(|e| e.path == key.path)
+                    .and_then(|e| e.modified)
+            };
+            sh.assets.audio_cover(&key.path, mtime, cancel, start)
+        },
+    );
+    let trim_cover = if state.trimming() && media == Some(MediaKind::Audio) {
+        let cancel = state
             .playback
-            .audio
-            .update(current.as_ref(), &near, &ctx, |key, cancel, start| {
-                let mtime = if key.path == path {
-                    listed_mtime
-                } else {
-                    neighbors
-                        .iter()
-                        .find(|e| e.path == key.path)
-                        .and_then(|e| e.modified)
-                };
-                sh.assets.audio_cover(&key.path, mtime, cancel, start)
-            });
+            .trim
+            .as_ref()
+            .map(trim::Trim::cover_cancel)
+            .cloned()
+            .unwrap_or_default();
+        match sh.assets.audio_cover(&path, listed_mtime, &cancel, true) {
+            crate::ui::assets::Asset::Ready { tex, .. } => Some(tex),
+            _ => None,
+        }
+    } else {
+        None
+    };
     if media.is_none() {
         state.playback.player = None;
     }
@@ -1484,6 +1510,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             kind,
             current.as_ref(),
             picture,
+            trim_cover,
         );
     } else if showing_image {
         let mtime = entry.as_ref().and_then(|e| e.modified);
@@ -2238,6 +2265,7 @@ fn clock(seconds: f64, precise: bool) -> String {
     format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn player_view(
     ui: &mut egui::Ui,
     playback: &mut Playback,
@@ -2246,6 +2274,7 @@ fn player_view(
     kind: MediaKind,
     key: Option<&VisualKey>,
     visual: Option<Result<egui::TextureHandle, String>>,
+    trim_cover: Option<egui::TextureHandle>,
 ) {
     let video = kind == MediaKind::Video;
     let volume = *playback.volume.get_or_insert(70.0);
@@ -2267,8 +2296,20 @@ fn player_view(
     let status = player.status();
     let t = sh.theme;
     if let Some(trim) = &mut playback.trim {
-        if !trim.show(ui, sh, player, &status, kind, visual) {
+        if !trim.show(
+            ui,
+            sh,
+            player,
+            &status,
+            kind,
+            key,
+            visual,
+            trim_cover.as_ref(),
+            &mut playback.detail,
+            &mut playback.trim_options_open,
+        ) {
             trim::pause(player);
+            playback.detail.cancel();
             playback.playing = false;
             playback.trim = None;
         }
@@ -3729,6 +3770,7 @@ mod tests {
                             MediaKind::Audio,
                             Some(&key),
                             picture.cloned().map(Ok),
+                            None,
                         );
                     },
                 );

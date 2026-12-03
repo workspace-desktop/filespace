@@ -40,6 +40,8 @@ pub enum TrimStep {
     Range(f64, f64),
     Exact,
     Replace,
+    Options(bool),
+    Zoom(f64),
     Save,
 }
 
@@ -81,9 +83,15 @@ impl Automation {
                     a.parse().expect("start seconds"),
                     b.parse().expect("end seconds"),
                 ))));
+            } else if let Some(z) = part.strip_prefix("trim_zoom:") {
+                steps.push(Step::Do(AutoAction::Trim(TrimStep::Zoom(
+                    z.parse().expect("trim_zoom factor"),
+                ))));
             } else if let Some(step) = match part {
                 "trim_exact" => Some(TrimStep::Exact),
                 "trim_replace" => Some(TrimStep::Replace),
+                "trim_options" => Some(TrimStep::Options(true)),
+                "trim_options_close" => Some(TrimStep::Options(false)),
                 "trim_save" => Some(TrimStep::Save),
                 _ => None,
             } {

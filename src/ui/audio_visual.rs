@@ -125,19 +125,30 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// The first key is the foreground request when there is a selection. The remaining
 /// keys are considered in order once the foreground has produced a picture or error.
+#[cfg(test)]
 fn load_order(current: Option<&VisualKey>, neighbors: &[VisualKey]) -> Vec<VisualKey> {
+    load_order_with_prefetch(current, neighbors, true)
+}
+
+fn load_order_with_prefetch(
+    current: Option<&VisualKey>,
+    neighbors: &[VisualKey],
+    prefetch_modes: bool,
+) -> Vec<VisualKey> {
     let mut keys = Vec::with_capacity(CACHE_LIMIT);
     if let Some(key) = current {
         keys.push(key.clone());
-        for mode in [AudioView::Waveform, AudioView::Spectrogram, AudioView::None] {
-            if mode != key.mode
-                && !crate::fs::tracker::is_module_name(&key.path)
-                && !crate::fs::midi::is_midi_name(&key.path)
-            {
-                keys.push(VisualKey {
-                    mode,
-                    ..key.clone()
-                });
+        if prefetch_modes {
+            for mode in [AudioView::Waveform, AudioView::Spectrogram, AudioView::None] {
+                if mode != key.mode
+                    && !crate::fs::tracker::is_module_name(&key.path)
+                    && !crate::fs::midi::is_midi_name(&key.path)
+                {
+                    keys.push(VisualKey {
+                        mode,
+                        ..key.clone()
+                    });
+                }
             }
         }
     }
@@ -241,16 +252,28 @@ impl AudioCache {
             .retain(|s| s.visited && s.key.mode != AudioView::None && s.ok());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn update(
         &mut self,
         current: Option<&VisualKey>,
         neighbors: &[VisualKey],
         ctx: &egui::Context,
+        cover: impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
+    ) -> Option<Result<egui::TextureHandle, String>> {
+        self.update_with_prefetch(current, neighbors, true, ctx, cover)
+    }
+
+    pub fn update_with_prefetch(
+        &mut self,
+        current: Option<&VisualKey>,
+        neighbors: &[VisualKey],
+        prefetch_modes: bool,
+        ctx: &egui::Context,
         mut cover: impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
     ) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
-        let wanted = load_order(current, neighbors);
+        let wanted = load_order_with_prefetch(current, neighbors, prefetch_modes);
         self.slots.retain(|s| {
             let revisiting_failure =
                 current == Some(&s.key) && s.visited && s.used != clock - 1 && s.done() && !s.ok();

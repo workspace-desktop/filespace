@@ -179,6 +179,67 @@ impl Settings {
             },
         }
     }
+
+    pub(super) fn has_video_output(self, source_has_video: bool) -> bool {
+        self.video(source_has_video).is_some()
+    }
+
+    pub(super) fn quality_word(self) -> &'static str {
+        match self.quality {
+            0..=33 => "Compact",
+            34..=75 => "Good",
+            _ => "High",
+        }
+    }
+
+    /// Plain-language description of the chosen re-encode settings for summary lines.
+    pub(super) fn exact_summary(self, source_has_video: bool) -> String {
+        let quality = self.quality_word();
+        if source_has_video {
+            match self.video {
+                VideoFormat::H264 | VideoFormat::Hevc | VideoFormat::Av1 => {
+                    let format = match self.video {
+                        VideoFormat::H264 => "MP4 (H.264)",
+                        VideoFormat::Hevc => "MP4 (HEVC)",
+                        VideoFormat::Av1 => "WebM (AV1)",
+                        VideoFormat::AudioOnly => unreachable!(),
+                    };
+                    let mut parts = vec![format.to_string(), quality.to_string()];
+                    if let Some(h) = self.height {
+                        parts.push(format!("{h}p"));
+                    }
+                    if self.soundtrack == AudioSetting::Remove {
+                        parts.push("no audio".into());
+                    }
+                    parts.join(", ")
+                }
+                VideoFormat::AudioOnly => {
+                    let fmt = audio_format_name(self.audio);
+                    if matches!(self.audio, AudioFormat::Flac | AudioFormat::Wav) {
+                        format!("Audio only, {fmt}")
+                    } else {
+                        format!("Audio only, {fmt}, {quality}")
+                    }
+                }
+            }
+        } else {
+            let fmt = audio_format_name(self.audio);
+            if matches!(self.audio, AudioFormat::Flac | AudioFormat::Wav) {
+                fmt.to_string()
+            } else {
+                format!("{fmt}, {quality}")
+            }
+        }
+    }
+}
+
+fn audio_format_name(format: AudioFormat) -> &'static str {
+    match format {
+        AudioFormat::Mp3 => "MP3",
+        AudioFormat::Opus => "Opus",
+        AudioFormat::Flac => "FLAC",
+        AudioFormat::Wav => "WAV",
+    }
 }
 
 pub(super) struct MediaInputs {
@@ -508,10 +569,11 @@ fn hint(ui: &mut Ui, t: &Theme, label: &str) {
     });
 }
 pub(super) fn section(ui: &mut Ui, t: &Theme, label: &str) {
-    ui.add_space(6.);
+    ui.add_space(4.);
     ui.label(RichText::new(label).small().strong().color(t.text_dim));
 }
-fn row(
+
+pub(super) fn segmented_row(
     ui: &mut Ui,
     t: &Theme,
     label: &str,
@@ -520,7 +582,7 @@ fn row(
     disabled: &[Option<String>],
 ) -> Option<usize> {
     section(ui, t, label);
-    if ui.available_width() >= 400. {
+    if ui.available_width() >= 200. {
         return super::panel::segmented(
             ui,
             t,
@@ -543,7 +605,9 @@ fn row(
             if let Some(reason) = reason {
                 response.on_disabled_hover_text(reason);
             } else if response.clicked() {
-                response.surrender_focus();
+                if response.contains_pointer() {
+                    response.surrender_focus();
+                }
                 clicked = Some(i);
             }
         }
@@ -551,17 +615,17 @@ fn row(
     })
     .inner
 }
-pub(super) fn controls(
+
+pub(super) fn format_controls(
     ui: &mut Ui,
     t: &Theme,
     s: &mut Settings,
-    infos: &[MediaInfo],
     all_video: bool,
     enc: &Encoders,
 ) {
     if all_video {
         let disabled = VideoFormat::ALL.map(|f| f.codec().and_then(|c| enc.video(c).err()));
-        if let Some(i) = row(
+        if let Some(i) = segmented_row(
             ui,
             t,
             "Format",
@@ -577,10 +641,9 @@ pub(super) fn controls(
             s.video = VideoFormat::ALL[i];
         }
     }
-    let video = s.video(all_video);
-    if video.is_none() {
+    if s.video(all_video).is_none() {
         let disabled = AudioFormat::ALL.map(|f| enc.audio(f.codec()).err());
-        if let Some(i) = row(
+        if let Some(i) = segmented_row(
             ui,
             t,
             if all_video { "Audio format" } else { "Format" },
@@ -591,86 +654,145 @@ pub(super) fn controls(
             s.audio = AudioFormat::ALL[i];
         }
     }
+}
+
+pub(super) fn quality_control(ui: &mut Ui, t: &Theme, s: &mut Settings, all_video: bool) {
+    let video = s.video(all_video);
     section(ui, t, "Quality");
     if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
-        ui.label(if s.audio == AudioFormat::Flac {
-            "Lossless compression"
-        } else {
-            "Uncompressed · 16-bit PCM"
-        });
-    } else {
-        ui.spacing_mut().slider_width = ui.available_width() - 4.;
-        let slider = ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
-        if slider.clicked() || slider.drag_stopped() {
-            slider.surrender_focus();
-        }
-        let quality = match s.quality {
-            0..=33 => "Compact",
-            34..=75 => "Good",
-            _ => "High",
-        };
-        let label = if let Some(v) = s.video(all_video) {
-            format!("{quality} (CRF {})", v.crf())
-        } else {
-            format!("{quality} ({} kbps)", s.kbps())
-        };
-        let font = egui::TextStyle::Small.resolve(ui.style());
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width(), font.size + 4.),
-            egui::Sense::hover(),
+        ui.label(
+            RichText::new(if s.audio == AudioFormat::Flac {
+                "Lossless compression"
+            } else {
+                "Uncompressed · 16-bit PCM"
+            })
+            .small()
+            .color(t.text_dim),
         );
-        for (pos, align, text) in [
-            (
-                rect.left_center(),
-                egui::Align2::LEFT_CENTER,
-                "Smaller file",
-            ),
-            (rect.center(), egui::Align2::CENTER_CENTER, label.as_str()),
-            (
-                rect.right_center(),
-                egui::Align2::RIGHT_CENTER,
-                "Better quality",
-            ),
-        ] {
-            ui.painter()
-                .text(pos, align, text, font.clone(), t.text_dim);
-        }
+        return;
     }
-    if video.is_some() {
-        let heights = [None, Some(1080), Some(720), Some(480)];
-        let limit = min_height(infos);
-        let disabled = heights.map(|h| (h > limit).then(|| "Above the source height".into()));
-        let index = heights.iter().position(|&h| h == s.height).unwrap_or(0);
-        if let Some(i) = row(
-            ui,
-            t,
-            "Resolution",
-            &[("", "Original"), ("", "1080p"), ("", "720p"), ("", "480p")],
-            index,
-            &disabled,
-        ) {
-            s.height = heights[i];
-        }
-        let codec = s.soundtrack_codec();
-        let label = if codec == AudioCodec::Opus {
-            "Opus 160k"
-        } else {
-            "AAC 160k"
-        };
-        let disabled = [enc.audio(codec).err(), None, None];
-        if let Some(i) = row(
-            ui,
-            t,
-            "Audio",
-            &[("", label), ("", "Keep as is"), ("", "Remove")],
-            s.soundtrack as usize,
-            &disabled,
-        ) {
-            s.soundtrack = [
-                AudioSetting::Encode,
-                AudioSetting::Keep,
-                AudioSetting::Remove,
-            ][i];
-        }
+    ui.spacing_mut().slider_width = (ui.available_width() - 4.).max(40.);
+    let slider = ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
+    slider.widget_info(|| egui::WidgetInfo::slider(true, f64::from(s.quality), "Quality"));
+    if (slider.clicked() || slider.drag_stopped()) && slider.contains_pointer() {
+        slider.surrender_focus();
+    }
+    let quality = s.quality_word();
+    let label = if let Some(v) = video {
+        format!("{quality} (CRF {})", v.crf())
+    } else {
+        format!("{quality} ({} kbps)", s.kbps())
+    };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), font.size + 4.),
+        egui::Sense::hover(),
+    );
+    for (pos, align, text) in [
+        (
+            rect.left_center(),
+            egui::Align2::LEFT_CENTER,
+            "Smaller file",
+        ),
+        (rect.center(), egui::Align2::CENTER_CENTER, label.as_str()),
+        (
+            rect.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            "Better quality",
+        ),
+    ] {
+        ui.painter()
+            .text(pos, align, text, font.clone(), t.text_dim);
+    }
+}
+
+pub(super) fn resolution_control(ui: &mut Ui, t: &Theme, s: &mut Settings, infos: &[MediaInfo]) {
+    let heights = [None, Some(1080), Some(720), Some(480)];
+    let limit = min_height(infos);
+    let disabled = heights.map(|h| (h > limit).then(|| "Above the source height".into()));
+    let index = heights.iter().position(|&h| h == s.height).unwrap_or(0);
+    if let Some(i) = segmented_row(
+        ui,
+        t,
+        "Resolution",
+        &[("", "Original"), ("", "1080p"), ("", "720p"), ("", "480p")],
+        index,
+        &disabled,
+    ) {
+        s.height = heights[i];
+    }
+}
+
+pub(super) fn audio_control(ui: &mut Ui, t: &Theme, s: &mut Settings, enc: &Encoders) {
+    let codec = s.soundtrack_codec();
+    let label = if codec == AudioCodec::Opus {
+        "Opus 160k"
+    } else {
+        "AAC 160k"
+    };
+    let disabled = [enc.audio(codec).err(), None, None];
+    if let Some(i) = segmented_row(
+        ui,
+        t,
+        "Audio",
+        &[("", label), ("", "Keep as is"), ("", "Remove")],
+        s.soundtrack as usize,
+        &disabled,
+    ) {
+        s.soundtrack = [
+            AudioSetting::Encode,
+            AudioSetting::Keep,
+            AudioSetting::Remove,
+        ][i];
+    }
+}
+
+pub(super) fn controls(
+    ui: &mut Ui,
+    t: &Theme,
+    s: &mut Settings,
+    infos: &[MediaInfo],
+    all_video: bool,
+    enc: &Encoders,
+) {
+    format_controls(ui, t, s, all_video, enc);
+    quality_control(ui, t, s, all_video);
+    if s.has_video_output(all_video) {
+        resolution_control(ui, t, s, infos);
+        audio_control(ui, t, s, enc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_summary_covers_video_and_audio_combinations() {
+        let mut s = Settings::default();
+        assert_eq!(s.exact_summary(true), "MP4 (H.264), Good");
+        s.height = Some(1080);
+        assert_eq!(s.exact_summary(true), "MP4 (H.264), Good, 1080p");
+        s.video = VideoFormat::Hevc;
+        s.quality = 85;
+        s.height = Some(720);
+        s.soundtrack = AudioSetting::Remove;
+        assert_eq!(s.exact_summary(true), "MP4 (HEVC), High, 720p, no audio");
+        s.video = VideoFormat::Av1;
+        s.quality = 20;
+        s.height = None;
+        s.soundtrack = AudioSetting::Keep;
+        assert_eq!(s.exact_summary(true), "WebM (AV1), Compact");
+        s.video = VideoFormat::AudioOnly;
+        s.audio = AudioFormat::Opus;
+        s.quality = 65;
+        assert_eq!(s.exact_summary(true), "Audio only, Opus, Good");
+        s.audio = AudioFormat::Flac;
+        assert_eq!(s.exact_summary(true), "Audio only, FLAC");
+        assert_eq!(s.exact_summary(false), "FLAC");
+        s.audio = AudioFormat::Mp3;
+        assert_eq!(s.exact_summary(false), "MP3, Good");
+        s.audio = AudioFormat::Wav;
+        assert_eq!(s.exact_summary(false), "WAV");
     }
 }
