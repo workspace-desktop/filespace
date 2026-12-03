@@ -29,7 +29,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
     // gather every path we display so a single background probe covers them
     let mut probe_list: Vec<PathBuf> = sh.places.iter().map(|(_, p)| p.clone()).collect();
     probe_list.extend(sh.user.bookmarks.iter().map(|b| b.path.clone()));
-    if sh.cfg.track_recents {
+    if sh.cfg.track_recents && sh.cfg.show_recent_locations {
         probe_list.extend(sh.user.recents.iter().take(MAX_RECENTS).cloned());
     }
     let trash = trash_dir();
@@ -159,7 +159,7 @@ pub fn show(ui: &mut egui::Ui, sh: &mut Shared, ws: &Workspace) {
             }
 
             // ---- Recents
-            if sh.cfg.track_recents && !sh.user.recents.is_empty() {
+            if sh.cfg.track_recents && sh.cfg.show_recent_locations && !sh.user.recents.is_empty() {
                 section(ui, sh, "recents", "Recent", |ui, sh| {
                     let recents: Vec<PathBuf> = sh.user.recents.iter().take(MAX_RECENTS).cloned().collect();
                     for p in &recents {
@@ -412,8 +412,11 @@ fn handle_path_row(
         }
     }
     if let Some(drag) = r.dnd_release_payload::<FileDrag>().filter(|_| !offline) {
-        let op = crate::ui::views::DropOp::from_modifiers(&ui.input(|i| i.modifiers));
-        drop_files_into(sh, &drag, path, op);
+        sh.drop_paths(
+            drag.paths.clone(),
+            path.to_path_buf(),
+            &ui.input(|i| i.modifiers),
+        );
     }
     r.context_menu(|ui| {
         let nav = |sh: &mut Shared, dest| {
@@ -476,6 +479,16 @@ fn handle_path_row(
                 }
             }
             PathRowKind::Place => {
+                if path == trash_dir() {
+                    let t = sh.theme;
+                    let b = egui::Button::new(
+                        egui::RichText::new(format!("{}  Empty Trash…", ph::TRASH)).color(t.error),
+                    );
+                    if ui.add(b).clicked() {
+                        sh.run(crate::commands::CommandId::EmptyTrash);
+                        ui.close();
+                    }
+                }
                 let label = sh
                     .places
                     .iter()
@@ -493,6 +506,13 @@ fn handle_path_row(
                     sh.act(Action::AddBookmark(path.to_path_buf()));
                     ui.close();
                 }
+                if ui
+                    .button(format!("{}  Hide Recent Locations", ph::EYE_SLASH))
+                    .clicked()
+                {
+                    sh.act(Action::SetShowRecentLocations(false));
+                    ui.close();
+                }
             }
         }
     });
@@ -506,47 +526,6 @@ fn remove_place_menu(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, label: &st
         sh.act(Action::HidePlace(path.to_path_buf()));
         ui.close();
     }
-}
-
-/// Drop dragged files on a sidebar row. Uses the same modifier mapping as the views
-/// (Ctrl copy, Alt / Ctrl+Shift link, plain move). Dropping on Trash trashes properly
-/// (with .trashinfo, restorable) instead of moving into Trash/files.
-fn drop_files_into(sh: &mut Shared, drag: &FileDrag, dest: &Path, op: crate::ui::views::DropOp) {
-    if dest == trash_dir() {
-        let paths: Vec<PathBuf> = drag
-            .paths
-            .iter()
-            .filter(|p| !p.starts_with(dest))
-            .cloned()
-            .collect();
-        if paths.is_empty() {
-            return;
-        }
-        if sh.cfg.confirm_trash {
-            let n = paths.len();
-            sh.act(Action::Confirm {
-                title: "Move to Trash".into(),
-                message: format!(
-                    "Move {n} item{} to the trash?",
-                    if n == 1 { "" } else { "s" }
-                ),
-                then: Box::new(Action::TrashPaths(paths)),
-            });
-        } else {
-            sh.act(Action::TrashPaths(paths));
-        }
-        return;
-    }
-    let sources: Vec<PathBuf> = drag
-        .paths
-        .iter()
-        .filter(|p| p.as_path() != dest && p.parent() != Some(dest))
-        .cloned()
-        .collect();
-    if sources.is_empty() {
-        return;
-    }
-    sh.act(op.action(sources, dest.to_path_buf()));
 }
 
 /// Dropping folders on the Bookmarks section (but not on a row) bookmarks them.
@@ -743,11 +722,10 @@ fn drive_row(ui: &mut egui::Ui, sh: &mut Shared, m: &Mount, active: bool) {
         });
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
-        drop_files_into(
-            sh,
-            &drag,
-            &m.mount_point,
-            crate::ui::views::DropOp::from_modifiers(&ui.input(|i| i.modifiers)),
+        sh.drop_paths(
+            drag.paths.clone(),
+            m.mount_point.clone(),
+            &ui.input(|i| i.modifiers),
         );
     }
     let mp = m.mount_point.clone();

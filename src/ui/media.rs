@@ -264,6 +264,14 @@ impl Engine {
                 ));
             }
         }
+        // headless tests and automation: COCKPIT_MPV_AO=null plays silently on a running clock
+        if let Some(ao) = std::env::var("COCKPIT_MPV_AO")
+            .ok()
+            .filter(|v| !v.is_empty())
+            && let Ok(ao) = CString::new(ao)
+        {
+            unsafe { (engine.api.option)(handle, c"ao".as_ptr(), ao.as_ptr()) };
+        }
         if unsafe { (engine.api.initialize)(handle) } < 0 {
             return Err("Could not initialize media player".into());
         }

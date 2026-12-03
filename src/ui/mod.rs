@@ -492,6 +492,18 @@ impl Shared<'_> {
     pub fn run(&mut self, id: CommandId) {
         self.actions.push(Action::Run(id));
     }
+    /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
+    /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
+    pub fn drop_paths(
+        &mut self,
+        sources: Vec<std::path::PathBuf>,
+        dest_dir: std::path::PathBuf,
+        mods: &egui::Modifiers,
+    ) {
+        if let Some(action) = views::internal_drop_action(sources, dest_dir, mods, self.cfg) {
+            self.act(action);
+        }
+    }
     /// Display text of the first key binding of a command ("" if unbound).
     pub fn shortcut(&self, id: CommandId) -> String {
         shortcut_text(self.cfg, id)
@@ -516,6 +528,44 @@ pub enum Popup {
 pub struct FileDrag {
     pub paths: Vec<PathBuf>,
     pub from_panel: PanelId,
+}
+
+/// Destination and bounds of a tab chip at paint time.
+#[derive(Clone)]
+pub struct DropTab {
+    pub panel: PanelId,
+    pub tab: crate::workspace::TabId,
+    pub rect: egui::Rect,
+    pub location: PathBuf,
+}
+
+impl DropTab {
+    pub fn destination(&self, ws: &crate::workspace::Workspace) -> Option<PathBuf> {
+        ws.panel(self.panel)?
+            .tabs
+            .iter()
+            .find(|t| t.id == self.tab && t.location == self.location)
+            .map(|t| t.location.clone())
+    }
+}
+
+#[test]
+fn navigated_tab_rejects_drop_on_old_chip() {
+    let mut ws = crate::workspace::Workspace::new("/a".into(), Default::default());
+    let chip = DropTab {
+        panel: ws.focused,
+        tab: ws.tab().id,
+        rect: egui::Rect::ZERO,
+        location: ws.tab().location.clone(),
+    };
+    assert_eq!(chip.destination(&ws), Some("/a".into()));
+    ws.tab_mut().location = "/b".into();
+    assert_eq!(chip.destination(&ws), None);
+}
+
+/// Visible tab chips recorded by the last paint pass.
+pub fn drop_tab_id() -> egui::Id {
+    egui::Id::new("cockpit_tab_under_pointer")
 }
 
 /// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).

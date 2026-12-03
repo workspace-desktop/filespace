@@ -57,6 +57,13 @@ truck-meshalgo = { version = "0.4.0", default-features = false, features = ["tes
 truck-stepio = "0.3.0"
 walkdir = "2.5.0"
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2"] }
+# native Wayland drag and drop (winit 0.30 has none); shares winit's wl_display
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+
+[dev-dependencies]
+tempfile = "3.27"
 
 [profile.release]
 lto = "thin"

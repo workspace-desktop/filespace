@@ -111,13 +111,91 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
-/// Run AppImages directly; open other files with the default application. Never waits for the child.
-pub fn open_default(path: &Path) -> Result<(), String> {
-    if path
-        .extension()
+/// `*.AppImage` (any case) that is not a folder.
+pub fn is_appimage(path: &Path) -> bool {
+    path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
         && !path.is_dir()
-    {
+}
+
+/// Identity and version of a regular file (device, inode, size, mtime, ctime), to tie a
+/// confirmation to the exact file shown: replacing it changes the inode, rewriting it in
+/// place changes size, mtime or ctime (ctime can't be set back by an unprivileged writer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp([i64; 7]);
+
+impl FileStamp {
+    fn of(m: &std::fs::Metadata) -> FileStamp {
+        use std::os::unix::fs::MetadataExt;
+        FileStamp([
+            m.dev() as i64,
+            m.ino() as i64,
+            m.size() as i64,
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ])
+    }
+}
+
+pub fn file_id(path: &Path) -> Option<FileStamp> {
+    Some(FileStamp::of(
+        &open_regular_file(path).ok()?.metadata().ok()?,
+    ))
+}
+
+/// Make the AppImage the user confirmed executable and run exactly that file: the opened
+/// descriptor must still match `expected` (same file, unchanged); it is then chmodded
+/// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
+pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    let f = open_regular_file(path).map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if FileStamp::of(&m) != expected {
+        return Err("the file changed after you confirmed, so it was not run".into());
+    }
+    let mode = m.permissions().mode();
+    // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
+    let new = (mode & !0o6000) | (mode & 0o444) >> 2;
+    if new & 0o111 == 0 {
+        return Err("the file is not readable".into());
+    }
+    f.set_permissions(std::fs::Permissions::from_mode(new))
+        .map_err(|e| e.to_string())?;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
+    // started with one closed, the file itself could have been opened as 0, 1 or 2)
+    // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
+    let dup = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `dup` is a fresh descriptor owned by nobody else
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+    let fd = owned.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
+    cmd.arg0(&path);
+    if let Some(parent) = path.parent() {
+        cmd.current_dir(parent);
+    }
+    // the child keeps the descriptor across exec, so an interpreter (#!) can open it too
+    // SAFETY: fcntl on an inherited descriptor is async-signal-safe
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Run AppImages directly; open other files with the default application. Never waits for the child.
+pub fn open_default(path: &Path) -> Result<(), String> {
+    if is_appimage(path) {
         if !is_executable(path) {
             return Err(
                 "AppImage is not executable. Enable Execute in Properties → Permissions first."
@@ -1746,11 +1824,47 @@ mod tests {
         let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         assert!(open_default(&app).unwrap_err().contains("not executable"));
+        // the confirmed file runs through its descriptor, with its own path and folder
+        let id = file_id(&app).unwrap();
+        run_appimage(&app, id).unwrap();
+        assert_eq!(
+            std::fs::metadata(&app).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("launched")).unwrap(),
+            format!("{}\n0\n", dir.display())
+        );
+        std::fs::remove_file(dir.join("launched")).unwrap();
+        // a file rewritten in place after the prompt is not run
+        let id = file_id(&app).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&app, "#!/bin/sh\ntouch rewritten\n").unwrap();
+        assert!(run_appimage(&app, id).unwrap_err().contains("changed"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("rewritten").exists());
+        // a file swapped in after the prompt is not run
+        let other = dir.join("other");
+        std::fs::write(&other, "#!/bin/sh\ntouch swapped\n").unwrap();
+        std::fs::rename(&other, &app).unwrap();
+        assert!(run_appimage(&app, id).unwrap_err().contains("changed"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("swapped").exists());
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(
+            &app,
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
+        )
+        .unwrap();
         assert!(!dir.join("launched").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         open_default(&app).unwrap();

@@ -8,6 +8,7 @@ mod desktop;
 mod fs;
 mod launch_args;
 mod model;
+mod native_dnd;
 mod query;
 mod ui;
 mod workspace;
