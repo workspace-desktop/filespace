@@ -66,6 +66,7 @@ a release requirement.
   OTF, TTF and WOFF (version 1) fonts show a specimen with family/style information,
   letters, numbers and sample sentences without installing the font. Symbol fonts
   show their available characters. Font previews run in the background with a 32 MiB limit.
+- **Convert / Compress** audio and video from the file menu or command palette. Save a smaller video, extract its audio, or convert several tracks in one background operation.
 - **File operations**: copy, move, link, duplicate, trash, and delete run in the
   background with progress, conflict resolution, and undo. Clipboard interop with other
   file managers uses `x-special/gnome-copied-files`, so copy and paste work both ways
@@ -183,7 +184,8 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
 
 Optional tools, used only when present: `bsdtar` (libarchive), `tar`, `zip`, `unzip`,
 `7z` and `unrar` for archives; libmpv for embedded playback; libopenmpt for tracker
-modules; `ffmpeg` for audio visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
+modules; `ffmpeg` for audio visualizations and video thumbnails, and both `ffmpeg` and
+`ffprobe` for media conversion; `pdftotext` (Poppler) for PDF text; freedesktop
 thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-control status.
 
 ### Build
@@ -216,6 +218,28 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
 - Previews never execute files. Image decoding is size-limited. Special files (FIFOs,
   devices) are never opened. Opt-in source control runs only the tools you installed and
   configured, never commands named by a repository's own config.
+
+## Convert / Compress
+
+Select one or more regular audio or video files, then choose **Convert / Compress…**
+in the right-click menu or command palette. For video, choose H.264 or HEVC in MP4,
+AV1 in WebM, or **Audio only**. MP3, Opus, FLAC and WAV are available for audio.
+A mixed audio/video selection offers audio output. The dialog shows the encoders
+installed with FFmpeg and remembers the settings used for your last conversion.
+
+The resolution limit never enlarges a video. **Keep as is** copies every audio track.
+If the container cannot hold the tracks or their codec, choose another format or
+re-encode. MP3 and FLAC preserve embedded artwork. Opus can retain one cover up
+to 16 MiB. WAV omits artwork. FLAC is lossless and WAV uses 16-bit PCM.
+
+Conversions run one at a time in the file-operations panel. Cancel stops the active
+encoder and skips the remaining files. Each completed file is synced before Cockpit
+publishes it beside its source. New copies use numbered names when needed.
+**Replace the original** rechecks the original file's identity, size and modification
+time and moves it to the Trash. If the source changed, the new extension would
+collide, or the Trash is unavailable, Cockpit keeps the original and saves a separate
+copy. Undo trashes unchanged outputs and restores the original from its recorded
+Trash entry.
 
 ## Inspector previews
 

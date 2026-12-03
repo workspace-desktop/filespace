@@ -675,7 +675,7 @@ pub fn show(
     sh: &mut Shared,
     ws: &Workspace,
 ) -> bool {
-    let _ = ws;
+    let media_reason = super::convert::disabled(ws.tab());
     let theme = sh.theme.clone();
     let favs: Vec<CommandId> = state
         .favorites_changed
@@ -749,7 +749,13 @@ pub fn show(
                 }
                 let sel = i == state.selected;
                 let (resp, rect) = list_row(ui, &theme, sel, 36.0, scroll);
-                let (text, dim) = row_colors(&theme, sel);
+                let reason = (row.id == CommandId::ConvertMedia)
+                    .then_some(media_reason.as_deref())
+                    .flatten();
+                let (mut text, dim) = row_colors(&theme, sel);
+                if reason.is_some() {
+                    text = dim;
+                }
                 let hl = if sel {
                     theme.selection_text
                 } else {
@@ -807,10 +813,10 @@ pub fn show(
                 paint_job(
                     ui,
                     egui::pos2(x1, rect.top() + 19.0),
-                    plain_job(row.id.description(), small.clone(), dim),
+                    plain_job(reason.unwrap_or(row.id.description()), small.clone(), dim),
                     w,
                 );
-                if resp.clicked() {
+                if resp.clicked() && reason.is_none() {
                     state.selected = i;
                     run = Some(row.id);
                 }
@@ -837,7 +843,9 @@ pub fn show(
         }
         state.favorites_changed = Some(f);
     }
-    if let Some(c) = run {
+    if let Some(c) = run
+        && (c != CommandId::ConvertMedia || media_reason.is_none())
+    {
         push_recent_command(ctx, c);
         sh.run(c);
         return false;

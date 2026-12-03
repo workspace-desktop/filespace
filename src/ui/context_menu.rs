@@ -250,6 +250,20 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     cmd(ui, sh, ph::FILES, CommandId::Duplicate);
     cmd(ui, sh, ph::LINK, CommandId::CreateSymlink);
     ui.separator();
+    if super::convert::eligible(tab, &targets) {
+        let missing = crate::fs::media_edit::tools_missing();
+        let button = Button::new((
+            icon_text(sh.theme, ph::FILM_STRIP, None),
+            CommandId::ConvertMedia.label(),
+        ));
+        let r = ui.add_enabled(missing.is_none(), button);
+        if let Some(name) = missing {
+            r.on_disabled_hover_text(format!("Install {name} to convert media"));
+        } else if r.clicked() {
+            sh.run(CommandId::ConvertMedia);
+            ui.close();
+        }
+    }
     // archives: name-based checks only (no disk access); tools are detected once per process
     let tools = archive::available_tools();
     if files

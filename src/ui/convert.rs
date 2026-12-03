@@ -1,0 +1,614 @@
+//! Convert / Compress dialog. The probe worker also resolves name collisions for the
+//! live preview, so even a slow source directory never stalls dialog rendering.
+use super::{Shared, Theme, dialogs, palette, panel};
+use crate::commands::Action;
+use crate::fs::media_edit::{
+    self as media, Audio, AudioCodec, Container, Encoders, Job, MediaInfo, Mode, Save, Video,
+    VideoCodec,
+};
+use crate::workspace::Tab;
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use egui::{Color32, Id, Key, RichText, Ui, vec2};
+use egui_phosphor::regular as ph;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+pub(super) fn eligible(tab: &Tab, paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && paths.iter().all(|p| {
+            tab.entry(p).is_some_and(|e| {
+                !e.is_symlink
+                    && e.kind == crate::model::EntryKind::File
+                    && !crate::fs::tracker::is_module_name(p)
+                    && (mime_guess::from_path(p)
+                        .first_raw()
+                        .is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/"))
+                        || matches!(e.ext().as_str(), "mkv" | "m4v" | "opus" | "m4a" | "aac"))
+            })
+        })
+}
+pub(crate) fn disabled(tab: &Tab) -> Option<String> {
+    if !eligible(tab, &tab.targets()) {
+        return Some("Select regular audio or video files".into());
+    }
+    media::tools_missing().map(|name| format!("Install {name} to convert media"))
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+enum VideoFormat {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+    AudioOnly,
+}
+impl VideoFormat {
+    const ALL: [Self; 4] = [Self::H264, Self::Hevc, Self::Av1, Self::AudioOnly];
+    fn codec(self) -> Option<VideoCodec> {
+        match self {
+            Self::H264 => Some(VideoCodec::H264),
+            Self::Hevc => Some(VideoCodec::Hevc),
+            Self::Av1 => Some(VideoCodec::Av1),
+            Self::AudioOnly => None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+enum AudioFormat {
+    #[default]
+    Mp3,
+    Opus,
+    Flac,
+    Wav,
+}
+impl AudioFormat {
+    const ALL: [Self; 4] = [Self::Mp3, Self::Opus, Self::Flac, Self::Wav];
+    fn codec(self) -> AudioCodec {
+        match self {
+            Self::Mp3 => AudioCodec::Mp3,
+            Self::Opus => AudioCodec::Opus,
+            Self::Flac => AudioCodec::Flac,
+            Self::Wav => AudioCodec::Wav,
+        }
+    }
+    fn container(self) -> Container {
+        match self {
+            Self::Mp3 => Container::Mp3,
+            Self::Opus => Container::Opus,
+            Self::Flac => Container::Flac,
+            Self::Wav => Container::Wav,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+enum AudioSetting {
+    #[default]
+    Encode,
+    Keep,
+    Remove,
+}
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    video: VideoFormat,
+    audio: AudioFormat,
+    soundtrack: AudioSetting,
+    quality: u8,
+    height: Option<u32>,
+    replace: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            video: Default::default(),
+            audio: Default::default(),
+            soundtrack: Default::default(),
+            quality: 65,
+            height: None,
+            replace: false,
+        }
+    }
+}
+impl Settings {
+    fn kbps(self) -> u32 {
+        [64, 96, 128, 160, 192, 256, 320][self.quality.min(100) as usize * 6 / 100]
+    }
+    fn video(self, all_video: bool) -> Option<Video> {
+        all_video
+            .then(|| self.video.codec())
+            .flatten()
+            .map(|codec| Video {
+                codec,
+                quality: self.quality,
+                max_height: self.height,
+            })
+    }
+    fn soundtrack_codec(self) -> AudioCodec {
+        if self.video == VideoFormat::Av1 {
+            AudioCodec::Opus
+        } else {
+            AudioCodec::Aac
+        }
+    }
+    fn job(self, source: PathBuf, all_video: bool) -> Job {
+        let video = self.video(all_video);
+        let (container, audio) = if video.is_some() {
+            let codec = self.soundtrack_codec();
+            (
+                if self.video == VideoFormat::Av1 {
+                    Container::Webm
+                } else {
+                    Container::Mp4
+                },
+                match self.soundtrack {
+                    AudioSetting::Encode => Audio::Encode {
+                        codec,
+                        kbps: Some(160),
+                    },
+                    AudioSetting::Keep => Audio::Keep,
+                    AudioSetting::Remove => Audio::Remove,
+                },
+            )
+        } else {
+            let codec = self.audio.codec();
+            (
+                self.audio.container(),
+                Audio::Encode {
+                    codec,
+                    kbps: matches!(codec, AudioCodec::Mp3 | AudioCodec::Opus).then(|| self.kbps()),
+                },
+            )
+        };
+        Job {
+            source,
+            trim: None,
+            mode: Mode::Encode {
+                video,
+                audio,
+                container,
+            },
+            save: if self.replace {
+                Save::ReplaceOriginal
+            } else {
+                Save::NewCopy
+            },
+        }
+    }
+}
+
+pub struct Dialog {
+    paths: Vec<PathBuf>,
+    settings: Settings,
+    probes: Receiver<Result<Vec<MediaInfo>, String>>,
+    result: Option<Result<Vec<MediaInfo>, String>>,
+    names: Sender<Job>,
+    preview: Receiver<(Job, PathBuf)>,
+    requested: Option<Job>,
+    validation: Option<(Settings, Option<String>)>,
+    name: Option<PathBuf>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+impl Dialog {
+    pub fn new(paths: Vec<PathBuf>, settings: Settings, ctx: egui::Context) -> Self {
+        let (tx, probes) = unbounded();
+        let (names, requests) = unbounded::<Job>();
+        let (reply, preview) = unbounded();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let sources = paths.clone();
+        std::thread::spawn(move || {
+            let info = (|| {
+                if let Some(error) = &media::encoders().error {
+                    return Err(error.clone());
+                }
+                sources
+                    .iter()
+                    .map(|p| {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err("Canceled".into());
+                        }
+                        media::probe_cancel(p, &stop).map_err(|e| format!("{} · {e}", file_name(p)))
+                    })
+                    .collect()
+            })();
+            if tx.send(info).is_err() {
+                return;
+            }
+            super::wake::request(&ctx);
+            while let Ok(job) = requests.recv() {
+                let job = requests.try_iter().last().unwrap_or(job);
+                let name = job.preview_name();
+                if reply.send((job, name)).is_err() {
+                    break;
+                }
+                super::wake::request(&ctx);
+            }
+        });
+        Self {
+            paths,
+            settings,
+            probes,
+            result: None,
+            names,
+            preview,
+            requested: None,
+            validation: None,
+            name: None,
+            cancel,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, sh: &mut Shared) -> bool {
+        if !palette::take_key(ctx, Key::Escape).is_empty() {
+            return false;
+        }
+        let mut submit = !palette::take_key(ctx, Key::Enter).is_empty();
+        let mut cancel = false;
+        if let Ok(result) = self.probes.try_recv() {
+            if let Ok(infos) = &result {
+                self.settings.quality = self.settings.quality.min(100);
+                if ![480, 720, 1080].contains(&self.settings.height.unwrap_or(0))
+                    || self.settings.height > min_height(infos)
+                {
+                    self.settings.height = None;
+                }
+            }
+            self.result = Some(result);
+        }
+        let mut all_video = false;
+        let mut valid = false;
+        let theme = sh.theme;
+        let (_, outside) =
+            palette::dialog_shell(ctx, Id::new("convert_media"), theme, 450., |ui| {
+                dialogs::title_row(
+                    ui,
+                    theme,
+                    ph::FILM_STRIP,
+                    "Convert / Compress",
+                    theme.accent,
+                );
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 125.).max(95.))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let infos = match &self.result {
+                            Some(Ok(v)) => v,
+                            Some(Err(e)) => {
+                                ui.colored_label(theme.error, e);
+                                return;
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Reading media information…");
+                                });
+                                return;
+                            }
+                        };
+                        all_video = infos.iter().all(|i| i.video().is_some());
+                        header(ui, theme, &self.paths, infos);
+                        controls(
+                            ui,
+                            theme,
+                            &mut self.settings,
+                            infos,
+                            all_video,
+                            media::encoders(),
+                        );
+                        if self
+                            .validation
+                            .as_ref()
+                            .is_none_or(|(settings, _)| *settings != self.settings)
+                        {
+                            let error = self.paths.iter().zip(infos).find_map(|(path, info)| {
+                                let job = self.settings.job(path.clone(), all_video);
+                                media::arguments(
+                                    &job,
+                                    info,
+                                    media::encoders(),
+                                    Path::new("preview"),
+                                )
+                                .err()
+                                .map(|e| {
+                                    if infos.len() > 1 {
+                                        format!("{} · {e}", file_name(path))
+                                    } else {
+                                        e
+                                    }
+                                })
+                            });
+                            self.validation = Some((self.settings, error));
+                        }
+                        section(ui, theme, "Save as");
+                        radio(
+                            ui,
+                            &mut self.settings.replace,
+                            false,
+                            "New copy next to the file",
+                        );
+                        let first = self.settings.job(self.paths[0].clone(), all_video);
+                        if self.requested.as_ref() != Some(&first) {
+                            self.requested = Some(first.clone());
+                            self.name = None;
+                            let _ = self.names.send(first.clone());
+                        }
+                        for (j, p) in self.preview.try_iter() {
+                            if j == first {
+                                self.name = Some(p);
+                            }
+                        }
+                        let example = self
+                            .name
+                            .as_deref()
+                            .map(file_name)
+                            .unwrap_or_else(|| "Checking name…".into());
+                        let preview = if infos.len() > 1 {
+                            format!("First file: {example}")
+                        } else {
+                            example
+                        };
+                        hint(ui, theme, &preview);
+                        radio(ui, &mut self.settings.replace, true, "Replace the original");
+                        hint(
+                            ui,
+                            theme,
+                            "Moves the original to the Trash. Undo brings it back.",
+                        );
+                        if let Some((_, Some(e))) = &self.validation {
+                            ui.colored_label(theme.error, e);
+                        } else {
+                            valid = true;
+                        }
+                    });
+                ui.add_space(10.);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let go = ui.add_enabled(
+                        valid,
+                        dialogs::accent_button("Convert", theme.accent, Color32::WHITE),
+                    );
+                    if go.clicked() {
+                        go.surrender_focus();
+                        submit = true;
+                    }
+                    let back = ui.add(egui::Button::new("Cancel").min_size(vec2(84., 26.)));
+                    if back.clicked() {
+                        back.surrender_focus();
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel || outside {
+            return false;
+        }
+        if valid && submit {
+            sh.act(Action::ConvertMedia {
+                jobs: self
+                    .paths
+                    .iter()
+                    .map(|p| self.settings.job(p.clone(), all_video))
+                    .collect(),
+                settings: Some(self.settings),
+            });
+            return false;
+        }
+        true
+    }
+}
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn min_height(infos: &[MediaInfo]) -> Option<u32> {
+    infos
+        .iter()
+        .filter_map(|i| i.video().map(|v| v.height))
+        .min()
+}
+fn header(ui: &mut Ui, theme: &Theme, paths: &[PathBuf], infos: &[MediaInfo]) {
+    let line = if let [i] = infos {
+        let mut fields = vec![file_name(&paths[0]), crate::query::format_size(i.size)];
+        if let Some(v) = i.video() {
+            fields.push(format!("{}×{}", v.width, v.height));
+        }
+        if let Some(s) = i.video().or_else(|| i.audio()) {
+            fields.push(s.codec.to_uppercase());
+        }
+        let secs = i.duration.round() as u64;
+        fields.push(format!("{}:{:02}", secs / 60, secs % 60));
+        fields.join("  ·  ")
+    } else {
+        format!(
+            "{} files  ·  {}",
+            paths.len(),
+            crate::query::format_size(infos.iter().map(|i| i.size).sum())
+        )
+    };
+    let r = ui.add(egui::Label::new(RichText::new(&line).small().color(theme.text_dim)).truncate());
+    if let [i] = infos {
+        let mut details = vec![line, i.format.clone()];
+        for s in &i.streams {
+            let mut fields = vec![s.codec.clone()];
+            if let Some(f) = s.frame_rate {
+                fields.push(format!("{f:.2} fps"));
+            }
+            if let Some(n) = s.channels {
+                fields.push(format!("{n} ch"));
+            }
+            if let Some(n) = s.sample_rate {
+                fields.push(format!("{n} Hz"));
+            }
+            if let Some(n) = s.bit_rate {
+                fields.push(format!("{} kbps", n / 1000));
+            }
+            details.push(fields.join(" · "));
+        }
+        r.on_hover_text(details.join("\n"));
+    }
+}
+fn radio(ui: &mut Ui, value: &mut bool, choice: bool, label: &str) {
+    let r = ui.radio_value(value, choice, label);
+    if r.clicked() {
+        r.surrender_focus();
+    }
+}
+fn hint(ui: &mut Ui, t: &Theme, label: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(19.);
+        ui.add(egui::Label::new(RichText::new(label).small().color(t.text_dim)).truncate())
+            .on_hover_text(label);
+    });
+}
+fn section(ui: &mut Ui, t: &Theme, label: &str) {
+    ui.add_space(6.);
+    ui.label(RichText::new(label).small().strong().color(t.text_dim));
+}
+fn row(
+    ui: &mut Ui,
+    t: &Theme,
+    label: &str,
+    items: &[(&str, &str)],
+    selected: usize,
+    disabled: &[Option<String>],
+) -> Option<usize> {
+    section(ui, t, label);
+    panel::segmented(
+        ui,
+        t,
+        ui.id().with(label),
+        items,
+        Some(selected),
+        false,
+        disabled,
+    )
+}
+fn controls(
+    ui: &mut Ui,
+    t: &Theme,
+    s: &mut Settings,
+    infos: &[MediaInfo],
+    all_video: bool,
+    enc: &Encoders,
+) {
+    if all_video {
+        let disabled = VideoFormat::ALL.map(|f| f.codec().and_then(|c| enc.video(c).err()));
+        if let Some(i) = row(
+            ui,
+            t,
+            "Format",
+            &[
+                ("", "MP4 · H.264"),
+                ("", "MP4 · HEVC"),
+                ("", "WebM · AV1"),
+                ("", "Audio only"),
+            ],
+            s.video as usize,
+            &disabled,
+        ) {
+            s.video = VideoFormat::ALL[i];
+        }
+    }
+    let video = s.video(all_video);
+    if video.is_none() {
+        let disabled = AudioFormat::ALL.map(|f| enc.audio(f.codec()).err());
+        if let Some(i) = row(
+            ui,
+            t,
+            if all_video { "Audio format" } else { "Format" },
+            &[("", "MP3"), ("", "Opus"), ("", "FLAC"), ("", "WAV")],
+            s.audio as usize,
+            &disabled,
+        ) {
+            s.audio = AudioFormat::ALL[i];
+        }
+    }
+    section(ui, t, "Quality");
+    if video.is_none() && matches!(s.audio, AudioFormat::Flac | AudioFormat::Wav) {
+        ui.label(if s.audio == AudioFormat::Flac {
+            "Lossless compression"
+        } else {
+            "Uncompressed · 16-bit PCM"
+        });
+    } else {
+        ui.spacing_mut().slider_width = ui.available_width() - 4.;
+        ui.add(egui::Slider::new(&mut s.quality, 0..=100).show_value(false));
+        let quality = match s.quality {
+            0..=33 => "Compact",
+            34..=75 => "Good",
+            _ => "High",
+        };
+        let label = if let Some(v) = s.video(all_video) {
+            format!("{quality} (CRF {})", v.crf())
+        } else {
+            format!("{quality} ({} kbps)", s.kbps())
+        };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), font.size + 4.),
+            egui::Sense::hover(),
+        );
+        for (pos, align, text) in [
+            (
+                rect.left_center(),
+                egui::Align2::LEFT_CENTER,
+                "Smaller file",
+            ),
+            (rect.center(), egui::Align2::CENTER_CENTER, label.as_str()),
+            (
+                rect.right_center(),
+                egui::Align2::RIGHT_CENTER,
+                "Better quality",
+            ),
+        ] {
+            ui.painter()
+                .text(pos, align, text, font.clone(), t.text_dim);
+        }
+    }
+    if video.is_some() {
+        let heights = [None, Some(1080), Some(720), Some(480)];
+        let limit = min_height(infos);
+        let disabled = heights.map(|h| (h > limit).then(|| "Above the source height".into()));
+        let index = heights.iter().position(|&h| h == s.height).unwrap_or(0);
+        if let Some(i) = row(
+            ui,
+            t,
+            "Resolution",
+            &[("", "Original"), ("", "1080p"), ("", "720p"), ("", "480p")],
+            index,
+            &disabled,
+        ) {
+            s.height = heights[i];
+        }
+        let codec = s.soundtrack_codec();
+        let label = if codec == AudioCodec::Opus {
+            "Opus 160k"
+        } else {
+            "AAC 160k"
+        };
+        let disabled = [enc.audio(codec).err(), None, None];
+        if let Some(i) = row(
+            ui,
+            t,
+            "Audio",
+            &[("", label), ("", "Keep as is"), ("", "Remove")],
+            s.soundtrack as usize,
+            &disabled,
+        ) {
+            s.soundtrack = [
+                AudioSetting::Encode,
+                AudioSetting::Keep,
+                AudioSetting::Remove,
+            ][i];
+        }
+    }
+}

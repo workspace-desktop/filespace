@@ -34,6 +34,11 @@ impl Cockpit {
                     };
                     (Modal::Dialog(dialog), text)
                 }
+                Popup::Convert(_) => {
+                    self.core
+                        .toast("Convert / Compress is available in the egui edition");
+                    return;
+                }
                 Popup::BatchRename(state) => (Modal::Batch(state), String::new()),
             };
             self.fields.clear();

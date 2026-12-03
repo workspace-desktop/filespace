@@ -7,6 +7,7 @@ pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
 pub mod context_menu;
+pub mod convert;
 pub mod diagnostics;
 pub mod dialogs;
 pub mod folder_preview;
@@ -508,6 +509,7 @@ pub enum Popup {
     Palette(palette::PaletteState),
     Options(options::OptionsState),
     BatchRename(batch_rename::BatchRenameState),
+    Convert(convert::Dialog),
     Dialog(dialogs::Dialog),
 }
 

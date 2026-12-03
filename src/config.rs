@@ -84,6 +84,8 @@ pub struct Config {
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    #[serde(default)]
+    pub media_convert: crate::ui::convert::Settings,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
     /// View for tracker modules (MOD, XM, S3M, IT, …).
     pub inspector_module_view: crate::ui::audio_visual::ModuleView,
@@ -154,6 +156,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             schema_version: SCHEMA_VERSION,
+            media_convert: Default::default(),
             theme: ThemeChoice::FollowSystem,
             dark_scheme: "System".into(),
             light_scheme: "System".into(),

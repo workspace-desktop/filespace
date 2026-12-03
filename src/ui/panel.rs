@@ -1351,13 +1351,14 @@ fn section_label(ui: &mut Ui, theme: &Theme, text: &str) {
 }
 
 /// Segmented control (libadwaita "linked" toggle group). Returns the clicked index.
-fn segmented(
+pub(crate) fn segmented(
     ui: &mut Ui,
     theme: &Theme,
     id: Id,
     items: &[(&str, &str)],
     selected: Option<usize>,
     tall: bool,
+    disabled: &[Option<String>],
 ) -> Option<usize> {
     let h = if tall { 56.0 } else { 34.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -1372,14 +1373,34 @@ fn segmented(
             pos2(rect.left() + 3.0 + i as f32 * w, rect.top() + 3.0),
             vec2(w, h - 6.0),
         );
-        let resp = ui.interact(r, id.with(i), Sense::click());
+        let reason = disabled.get(i).and_then(Option::as_ref);
+        let resp = ui.interact(
+            r,
+            id.with(i),
+            if reason.is_some() {
+                Sense::hover()
+            } else {
+                Sense::click()
+            },
+        );
+        let resp = if let Some(reason) = reason {
+            resp.on_hover_text(reason)
+        } else {
+            resp
+        };
         let sel = selected == Some(i);
-        if sel {
+        if sel && reason.is_none() {
             p.rect_filled(r, 7.0, theme.accent);
-        } else if resp.hovered() {
+        } else if reason.is_none() && resp.hovered() {
             p.rect_filled(r, 7.0, theme.text.gamma_multiply(0.08));
         }
-        let fg = if sel { Color32::WHITE } else { theme.text };
+        let fg = if reason.is_some() {
+            theme.text_dim.gamma_multiply(0.7)
+        } else if sel {
+            Color32::WHITE
+        } else {
+            theme.text
+        };
         if tall {
             p.text(
                 pos2(r.center().x, r.top() + 16.0),
@@ -1409,7 +1430,8 @@ fn segmented(
             ));
             p.galley(r.center() - g.size() / 2.0, g, fg);
         }
-        if resp.clicked() {
+        if reason.is_none() && resp.clicked() {
+            resp.surrender_focus();
             clicked = Some(i);
         }
     }
@@ -1518,7 +1540,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     ];
     let items: Vec<(&str, &str)> = modes.iter().map(|(m, l, _)| (mode_icon(*m), *l)).collect();
     let sel = modes.iter().position(|(m, _, _)| *m == mode);
-    if let Some(i) = segmented(ui, theme, Id::new(("vp_mode", tid)), &items, sel, true) {
+    if let Some(i) = segmented(ui, theme, Id::new(("vp_mode", tid)), &items, sel, true, &[]) {
         sh.run(modes[i].2);
     }
 
@@ -1564,8 +1586,15 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         (ph::SORT_DESCENDING, desc_label),
     ];
     let cur = if tab.prefs.sort.ascending { 0 } else { 1 };
-    if let Some(i) = segmented(ui, theme, Id::new(("vp_dir", tid)), &dir, Some(cur), false)
-        && i != cur
+    if let Some(i) = segmented(
+        ui,
+        theme,
+        Id::new(("vp_dir", tid)),
+        &dir,
+        Some(cur),
+        false,
+        &[],
+    ) && i != cur
     {
         tab.prefs.sort.ascending = i == 0;
         view_changed(tab);
@@ -1581,7 +1610,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     ];
     let gi: Vec<(&str, &str)> = groups.iter().map(|(_, l, _)| ("", *l)).collect();
     let gsel = groups.iter().position(|(g, _, _)| *g == tab.prefs.group);
-    if let Some(i) = segmented(ui, theme, Id::new(("vp_group", tid)), &gi, gsel, false) {
+    if let Some(i) = segmented(ui, theme, Id::new(("vp_group", tid)), &gi, gsel, false, &[]) {
         sh.run(groups[i].2);
     }
 
@@ -1677,7 +1706,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
     ];
     let ni: Vec<(&str, &str)> = nfv.iter().map(|(_, l)| ("", *l)).collect();
     let nsel = nfv.iter().position(|(v, _)| *v == cur);
-    let r = segmented(ui, theme, Id::new(("vp_nfv", tid)), &ni, nsel, false);
+    let r = segmented(ui, theme, Id::new(("vp_nfv", tid)), &ni, nsel, false, &[]);
     if let Some(i) = r.filter(|&i| nfv[i].0 != cur) {
         sh.act(Action::SetNewFolderView(nfv[i].0));
     }

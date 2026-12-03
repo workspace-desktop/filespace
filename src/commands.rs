@@ -126,6 +126,7 @@ commands! {
     Duplicate => ("Edit", "Duplicate", "Duplicate items in place", ["Ctrl+D"]),
     ExtractHere => ("Edit", "Extract Here", "Extract the selected archives into the current folder", []),
     ExtractToOtherPanel => ("Edit", "Extract To Other Panel", "Extract the selected archives into the other panel's folder", []),
+    ConvertMedia => ("Edit", "Convert / Compress…", "Convert audio and video or save a smaller copy", []),
     Compress => ("Edit", "Compress…", "Create an archive (zip, tar.gz, 7z…) of the selected items", []),
     Properties => ("Edit", "Properties", "Show item properties", ["Alt+Enter"]),
     Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
@@ -236,6 +237,11 @@ pub enum Action {
     Extract {
         archives: Vec<PathBuf>,
         dest_dir: PathBuf,
+    },
+    ConvertMedia {
+        jobs: Vec<crate::fs::media_edit::Job>,
+        /// Set only when saving preferences from the Convert / Compress dialog.
+        settings: Option<crate::ui::convert::Settings>,
     },
     /// Create the archive `dest` from `sources` (a tracked job).
     Compress {

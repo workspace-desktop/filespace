@@ -126,7 +126,13 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
     }
 }
 
-fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: egui::Color32) {
+pub(super) fn title_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    icon: &str,
+    title: &str,
+    color: egui::Color32,
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon).size(18.0).color(color));
         ui.label(RichText::new(title).heading().color(theme.text));
@@ -134,7 +140,11 @@ fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: e
     ui.add_space(6.0);
 }
 
-fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Button<'static> {
+pub(super) fn accent_button(
+    text: &str,
+    fill: egui::Color32,
+    fg: egui::Color32,
+) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(fg))
         .fill(fill)
         .min_size(vec2(84.0, 26.0))

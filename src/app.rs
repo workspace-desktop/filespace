@@ -1097,6 +1097,13 @@ impl CockpitApp {
                 };
                 self.actions.push(Action::Extract { archives, dest_dir });
             }
+            ConvertMedia => {
+                if let Some(reason) = ui::convert::disabled(self.ws.tab()) {
+                    self.toast(reason);
+                } else {
+                    self.popup = Some(Popup::Convert(ui::convert::Dialog::new(self.targets(), self.cfg.media_convert, ctx.clone())));
+                }
+            }
             Compress => {
                 let sources = self.targets();
                 let Some(dir) = sources.first().and_then(|p| p.parent()).map(Path::to_path_buf) else { return };
@@ -1403,6 +1410,13 @@ impl CockpitApp {
             }
             Action::Extract { archives, dest_dir } => {
                 self.submit(OpRequest::Extract { archives, dest_dir });
+            }
+            Action::ConvertMedia { jobs, settings } => {
+                if let Some(settings) = settings {
+                    self.cfg.media_convert = settings;
+                    self.cfg_dirty = true;
+                }
+                self.submit(OpRequest::Convert { jobs });
             }
             Action::Compress {
                 sources,
@@ -2149,6 +2163,7 @@ impl CockpitApp {
                     new_cfg = c;
                 }
                 Some(Popup::BatchRename(s)) => close = !ui::batch_rename::show(&ctx, s, &mut sh),
+                Some(Popup::Convert(d)) => close = !d.show(&ctx, &mut sh),
                 Some(Popup::Dialog(d)) => close = !ui::dialogs::show(&ctx, d, &mut sh, ws),
                 None => {}
             }
