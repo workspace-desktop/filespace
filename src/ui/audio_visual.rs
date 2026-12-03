@@ -1,4 +1,5 @@
 //! Cancellable, bounded whole-track audio pictures shared by both frontends.
+use crate::fs::launch::cap_address_space;
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -737,30 +738,6 @@ fn render(
     let _ = child.wait();
     result
 }
-/// Lower the address-space limit to `bytes`, never above an inherited hard limit (raising
-/// it would fail). For `pre_exec`: getrlimit/setrlimit are async-signal-safe.
-fn cap_address_space(bytes: u64) -> std::io::Result<()> {
-    let mut cur = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: valid out-pointer
-    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let cap = (bytes as libc::rlim_t).min(cur.rlim_max);
-    // never loosen either limit: a lower inherited soft limit stays
-    let limit = libc::rlimit {
-        rlim_cur: cap.min(cur.rlim_cur),
-        rlim_max: cap,
-    };
-    // SAFETY: valid pointer to an initialized rlimit
-    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Track length from the container header via `ffprobe` (`None` if unavailable or slow);
 /// `input` is the opened file to measure.
 fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
@@ -1167,6 +1144,46 @@ mod tests {
         assert!(!cache.slots.iter().any(|s| s.key == missing));
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn audio_without_an_attachment_settles_on_no_cover_art() {
+        use crate::fs::thumbnailer::ThumbCache;
+        use crate::ui::assets::AssetCache;
+
+        if crate::fs::launch::find_in_path("ffmpeg").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let key = VisualKey {
+            path: dir.path().join("bare.mp3"),
+            version: 1,
+            mode: AudioView::None,
+        };
+        assert!(
+            Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.1"])
+                .arg(&key.path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let ctx = egui::Context::default();
+        let disk = ThumbCache::new(dir.path().join("cache"), dir.path().join("scratch"));
+        let mut assets = AssetCache::with_cache(ctx.clone(), 32, Some(disk));
+        let mut cache = AudioCache::default();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assets.poll();
+            if let Some(result) = cache.update(Some(&key), &[], &ctx, |k, c, start| {
+                assets.audio_cover(&k.path, None, c, start)
+            }) {
+                assert_eq!(result.err().as_deref(), Some("No cover art"));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn embedded_cover_and_both_plots_share_their_original_uploads() {
         use crate::fs::thumbnailer::ThumbCache;

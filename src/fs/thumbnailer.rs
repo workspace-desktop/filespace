@@ -355,6 +355,12 @@ pub struct ThumbCache {
     scratch: PathBuf,
 }
 
+/// Embedded audio pictures can fall back to the desktop reader for container-specific art.
+pub enum ThumbnailSource<'a> {
+    Desktop(&'a Thumbnailer),
+    EmbeddedCover(Option<&'a Thumbnailer>),
+}
+
 impl ThumbCache {
     pub fn new(root: PathBuf, scratch: PathBuf) -> ThumbCache {
         ThumbCache {
@@ -423,13 +429,22 @@ impl ThumbCache {
             })
     }
 
+    fn failure_version(mime: Option<&str>) -> &'static str {
+        if mime.is_some_and(|m| m.starts_with("audio/")) {
+            "3"
+        } else {
+            "2"
+        }
+    }
+
     /// Did a previous attempt for this exact file version fail?
     pub fn has_failed(&self, uri: &str, stamp: FileStamp) -> bool {
         Self::read_small(&self.fail_path(uri)).is_some_and(|b| {
             thumb_matches(&b, stamp)
                 && png_text_chunks(&b).is_some_and(|texts| {
-                    // Retry failures recorded before the FFmpeg fallback was introduced.
-                    text_value(&texts, "Cockpit::PreviewVersion") == Some("2")
+                    let mime = text_value(&texts, "Thumb::Mimetype");
+                    text_value(&texts, "Cockpit::PreviewVersion")
+                        == Some(Self::failure_version(mime))
                 })
         })
     }
@@ -456,7 +471,10 @@ impl ThumbCache {
     ) -> std::io::Result<()> {
         let img = image::RgbaImage::new(1, 1);
         let mut texts = Self::stamp_texts(uri, stamp, mime);
-        texts.push(("Cockpit::PreviewVersion", "2".into()));
+        texts.push((
+            "Cockpit::PreviewVersion",
+            Self::failure_version(mime).into(),
+        ));
         let png = encode_png(&img, &texts).map_err(std::io::Error::other)?;
         write_atomic(&self.fail_path(uri), &png)
     }
@@ -482,11 +500,11 @@ impl ThumbCache {
         Ok(dest)
     }
 
-    /// Run `t` on `path`, store the result at `size` and return it (scaled to fit `size`).
+    /// Run the thumbnail source on `path`, store the result at `size` and return it (scaled to fit `size`).
     /// Failures (including timeouts) are recorded in the fail cache; cancellation is not.
     pub fn generate(
         &self,
-        t: &Thumbnailer,
+        source: ThumbnailSource,
         path: &Path,
         mime: &str,
         size: ThumbSize,
@@ -502,23 +520,40 @@ impl ThumbCache {
         let stamp = FileStamp::of(&meta);
         let uri = file_uri(path);
         create_private_dir(&self.scratch).map_err(|e| e.to_string())?;
-        let out = temp_name(&self.scratch, "png");
         let started = Instant::now();
-        let mut res = run_thumbnailer(t, path, &uri, &out, size.px(), THUMBNAILER_TIMEOUT, cancel)
-            .and_then(|()| load_output(&out, size.px()));
-        // Some desktop thumbnailers fail on short clips. Decode the first frame directly
-        // with FFmpeg, within the original timeout, before recording a permanent failure.
-        if res.is_err()
-            && mime.starts_with("video/")
-            && !cancel.load(Ordering::Relaxed)
-            && let Some(fallback) = video_thumbnailer()
-            && t.name != fallback.name
-            && let Some(remaining) = THUMBNAILER_TIMEOUT.checked_sub(started.elapsed())
-        {
-            res = run_thumbnailer(fallback, path, &uri, &out, size.px(), remaining, cancel)
+        let generate = |t: &Thumbnailer| {
+            let out = temp_name(&self.scratch, "png");
+            let remaining = THUMBNAILER_TIMEOUT.saturating_sub(started.elapsed());
+            let res = run_thumbnailer(t, path, &uri, &out, size.px(), remaining, cancel)
                 .and_then(|()| load_output(&out, size.px()));
-        }
-        let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(out);
+            res
+        };
+        let res = match source {
+            ThumbnailSource::EmbeddedCover(desktop) => {
+                let out = temp_name(&self.scratch, "img");
+                let res =
+                    extract_cover(path, &out, cancel).and_then(|()| load_output(&out, size.px()));
+                let _ = std::fs::remove_file(out);
+                match desktop {
+                    Some(t) if res.is_err() => generate(t),
+                    _ => res,
+                }
+            }
+            ThumbnailSource::Desktop(t) => {
+                let res = generate(t);
+                // Some desktop thumbnailers fail on short clips. Try the first frame directly.
+                if res.is_err()
+                    && mime.starts_with("video/")
+                    && let Some(fallback) = video_thumbnailer()
+                    && t.name != fallback.name
+                {
+                    generate(fallback)
+                } else {
+                    res
+                }
+            }
+        };
         match res {
             Ok(img) => {
                 let _ = self.store(&uri, stamp, Some(mime), size, &img, None);
@@ -772,9 +807,24 @@ pub fn run_thumbnailer(
     let prog = find_program(&argv[0].to_string_lossy())
         .ok_or_else(|| format!("{} not found", argv[0].to_string_lossy()))?;
     let mut cmd = std::process::Command::new(prog);
-    cmd.arg0(&argv[0])
-        .args(&argv[1..])
-        .stdin(std::process::Stdio::null())
+    cmd.arg0(&argv[0]).args(&argv[1..]);
+    run_helper(cmd, &t.name, timeout, cancel)
+}
+
+fn run_helper(
+    mut cmd: std::process::Command,
+    name: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    if timeout.is_zero() {
+        return Err(format!("{name} timed out"));
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .process_group(0);
@@ -786,14 +836,14 @@ pub fn run_thumbnailer(
             Ok(())
         });
     }
-    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", t.name))?;
+    let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
     let pid = child.id() as i32;
     let start = Instant::now();
     let mut sleep = Duration::from_millis(5);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => return Err(format!("{} failed ({status})", t.name)),
+            Ok(Some(status)) => return Err(format!("{name} failed ({status})")),
             Ok(None) => {}
             Err(e) => return Err(e.to_string()),
         }
@@ -808,7 +858,7 @@ pub fn run_thumbnailer(
             return Err(if cancelled {
                 "Cancelled".into()
             } else {
-                format!("{} timed out", t.name)
+                format!("{name} timed out")
             });
         }
         std::thread::sleep(sleep);
@@ -1022,43 +1072,55 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
     .as_ref()
 }
 
-/// Extract only an embedded cover when no desktop audio thumbnailer handles a song.
-pub fn cover_thumbnailer() -> Option<&'static Thumbnailer> {
-    static T: OnceLock<Option<Thumbnailer>> = OnceLock::new();
-    T.get_or_init(|| {
-        find_program("ffmpeg")?;
-        Some(Thumbnailer {
-            name: "cockpit-embedded-cover".into(),
-            try_exec: None,
-            exec: [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-nostdin",
-                "-y",
-                "-protocol_whitelist",
-                "file,pipe",
-                "-threads",
-                "1",
-                "-i",
-                "%i",
-                "-map",
-                "0:disp:attached_pic",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "copy",
-                "-f",
-                "image2",
-                "%o",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-            mime_types: Vec::new(),
-        })
-    })
-    .as_ref()
+/// Stream-copy one attached picture without asking ffmpeg to decode its pixels.
+fn extract_cover(input: &Path, output: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let started = Instant::now();
+    let extract = |stream: &str| {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args([
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-max_alloc",
+            &MAX_OUTPUT_FILE.to_string(),
+            "-threads",
+            "1",
+            "-i",
+        ])
+        .arg(input)
+        .args([
+            "-map",
+            stream,
+            "-fs",
+            &MAX_OUTPUT_FILE.to_string(),
+            "-frames:v",
+            "1",
+            "-c:v",
+            "copy",
+            "-f",
+            "image2pipe",
+        ])
+        .arg(output);
+        // Demuxing untrusted picture tags can allocate before the packet reaches our reader.
+        // SAFETY: cap_address_space uses only async-signal-safe syscalls.
+        unsafe {
+            cmd.pre_exec(|| super::launch::cap_address_space(512 << 20));
+        }
+        run_helper(
+            cmd,
+            "ffmpeg",
+            THUMBNAILER_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+    };
+    // ffmpeg normalizes ID3, FLAC and Xiph picture types to the same comment.
+    extract("0:disp:attached_pic:m:comment:Cover (front)")
+        .or_else(|_| extract("0:disp:attached_pic:0"))
 }
 
 /// The system registry, loaded once (call early from a background thread to warm it).
@@ -1409,6 +1471,121 @@ mod tests {
     }
 
     #[test]
+    fn embedded_pictures_are_extracted_by_content_and_prefer_the_front() {
+        use std::process::Command;
+
+        if find_program("ffmpeg").is_none() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = ThumbCache::new(dir.path().join("cache"), dir.path().join("scratch"));
+        let pixels = image::RgbImage::from_pixel(32, 24, image::Rgb([200, 30, 60]));
+        let make_track = |name: &str, covers: &[&str], extra: &[&str]| {
+            let path = dir.path().join(name);
+            let mut cmd = Command::new("ffmpeg");
+            cmd.current_dir(dir.path()).args([
+                "-v",
+                "error",
+                "-nostdin",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=duration=0.1",
+            ]);
+            for cover in covers {
+                cmd.args(["-i", cover]);
+            }
+            cmd.args(["-map", "0:a"]);
+            for i in 1..=covers.len() {
+                cmd.args(["-map", &format!("{i}:v")]);
+            }
+            if !covers.is_empty() {
+                cmd.args(["-c:v", "copy", "-disposition:v", "attached_pic"]);
+            }
+            let out = cmd.args(extra).arg(&path).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            path
+        };
+        let extract = |path: &Path| {
+            cache.generate(
+                ThumbnailSource::EmbeddedCover(None),
+                path,
+                "audio/test",
+                ThumbSize::Normal,
+                &AtomicBool::new(false),
+            )
+        };
+        for ext in ["jpg", "png", "bmp", "gif", "webp"] {
+            let cover = format!("cover.{ext}");
+            pixels.save(dir.path().join(&cover)).unwrap();
+            let containers: &[&str] = match ext {
+                "jpg" => &["mp3", "m4a", "flac"],
+                "png" => &["mp3", "flac"],
+                _ => &["mp3"],
+            };
+            for container in containers {
+                let name = format!("{ext}.{container}");
+                let track = make_track(&name, &[&cover], &[]);
+                assert_eq!(extract(&track).unwrap().dimensions(), (32, 24), "{name}");
+            }
+        }
+        // A 3x2 red PNG in a base64-encoded FLAC PICTURE block (picture type 3).
+        let tag = concat!(
+            "METADATA_BLOCK_PICTURE=AAAAAwAAAAlpbWFnZS9wbmcAAAAAAAAAAwAAAAIAAAAYAAAAAAAAAEuJ",
+            "UE5HDQoaCgAAAA1JSERSAAAAAwAAAAIIAgAAABIW8U0AAAASSURBVHicY/jPwABBUOo/AwMAQdIF+yXRfCYAAAAASUVORK5CYII="
+        );
+        for name in ["comment.opus", "comment.ogg"] {
+            let track = make_track(name, &[], &["-metadata", tag]);
+            assert_eq!(extract(&track).unwrap().dimensions(), (3, 2), "{name}");
+        }
+        image::RgbImage::new(8, 8)
+            .save(dir.path().join("back.png"))
+            .unwrap();
+        let two = make_track(
+            "two.mp3",
+            &["back.png", "cover.jpg"],
+            &[
+                "-metadata:s:v:0",
+                "comment=Cover (back)",
+                "-metadata:s:v:1",
+                "comment=Cover (front)",
+            ],
+        );
+        assert_eq!(extract(&two).unwrap().dimensions(), (32, 24));
+
+        let bare = make_track("bare.mp3", &[], &[]);
+        assert!(extract(&bare).is_err());
+        let cancel = AtomicBool::new(true);
+        assert_eq!(
+            extract_cover(&two, &dir.path().join("cancelled.img"), &cancel).unwrap_err(),
+            "Cancelled"
+        );
+        assert!(!dir.path().join("cancelled.img").exists());
+    }
+
+    #[test]
+    fn cover_reader_bounds_encoded_size_and_dimensions_before_scaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cover.img");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_OUTPUT_FILE + 1)
+            .unwrap();
+        assert_eq!(
+            load_output(&path, 128).unwrap_err(),
+            "Thumbnailer output too large"
+        );
+        image::RgbImage::new(MAX_OUTPUT_SIDE + 1, 1)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        assert!(load_output(&path, 128).is_err());
+    }
+
+    #[test]
     fn generate_runs_thumbnailer_and_caches_failures() {
         let d = tmp_dir("gen");
         let cache = ThumbCache::new(d.join("thumbnails"), d.join("scratch"));
@@ -1435,7 +1612,13 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let img = cache
-            .generate(&ok, &src, "video/mp4", ThumbSize::Large, &cancel)
+            .generate(
+                ThumbnailSource::Desktop(&ok),
+                &src,
+                "video/mp4",
+                ThumbSize::Large,
+                &cancel,
+            )
             .unwrap();
         assert_eq!((img.width(), img.height()), (256, 128));
         let stamp = FileStamp::of(&std::fs::metadata(&src).unwrap());
@@ -1456,7 +1639,13 @@ mod tests {
         };
         assert!(
             cache
-                .generate(&bad, &src2, "video/mp4", ThumbSize::Normal, &cancel)
+                .generate(
+                    ThumbnailSource::Desktop(&bad),
+                    &src2,
+                    "video/mp4",
+                    ThumbSize::Normal,
+                    &cancel
+                )
                 .is_err()
         );
         let stamp2 = FileStamp::of(&std::fs::metadata(&src2).unwrap());
@@ -1485,7 +1674,13 @@ mod tests {
         std::fs::write(&inside, b"x").unwrap();
         assert!(
             cache
-                .generate(&ok, &inside, "video/mp4", ThumbSize::Normal, &cancel)
+                .generate(
+                    ThumbnailSource::Desktop(&ok),
+                    &inside,
+                    "video/mp4",
+                    ThumbSize::Normal,
+                    &cancel
+                )
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(d);
@@ -1510,7 +1705,13 @@ mod tests {
             let (t, mime) = reg.for_path(&f).expect("no thumbnailer");
             let t0 = Instant::now();
             let img = cache
-                .generate(t, &f, &mime, ThumbSize::Large, &cancel)
+                .generate(
+                    ThumbnailSource::Desktop(t),
+                    &f,
+                    &mime,
+                    ThumbSize::Large,
+                    &cancel,
+                )
                 .unwrap();
             println!(
                 "{} [{mime}] via {}: {}x{} in {:?}",
