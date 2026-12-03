@@ -307,12 +307,13 @@ at the picture's pixel width (while playing, the next page is rendered ahead, so
 the playhead stays sharp). A scroll bar under the zoomed picture pans it.
 egui keeps the pictures of the last six audio files in memory and renders the files one
 arrow-key press away ahead of time (up/down in Details, all four directions in Icons),
-plus an audio file the pointer rests on, so selecting it shows its picture immediately. Pictures cover the whole track; the spectrogram
+plus an audio file the pointer rests on. Selecting a file with a cached picture displays
+it immediately. Pictures cover the whole track. The spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.
-Analysis requires `ffmpeg`, runs independently of playback, and cancels when switching
-files. To bound analysis cost, tracks over 30 minutes show an explanation instead;
+Analysis uses `ffprobe` to check the duration and `ffmpeg` to render the picture,
+independently of playback. To bound analysis cost, tracks over 30 minutes show an explanation instead;
 playback remains available. Analysis also has a 30-second timeout and a memory limit.
 
 GPUI mouse-wheel scrolling uses compositor-paced easing when **Animations** is enabled.

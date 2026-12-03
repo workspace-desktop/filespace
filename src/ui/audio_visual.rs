@@ -342,6 +342,7 @@ impl DetailVisual {
         self.cancel.store(true, Ordering::Relaxed);
         self.request = None;
         self.shown = None;
+        self.result = Default::default();
     }
     /// The requested window (start, end seconds, width) for `key`, if one was requested.
     pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
@@ -432,20 +433,18 @@ fn render(
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
     // never decode more than MAX_SECONDS only to discard the picture of a longer track; a
     // length that can't be read is treated the same way (the decode would be unbounded)
-    if window.is_none() {
-        crate::fs::launch::find_in_path("ffprobe")
-            .ok_or("Install ffprobe (part of ffmpeg) to enable audio visualizations")?;
-        // probe the file that will be decoded, not whatever the path names by then
-        match input
-            .try_clone()
-            .ok()
-            .and_then(|f| probe_duration(f, cancel))
-        {
-            Some(d) if d > MAX_SECONDS => return Err(TOO_LONG.into()),
-            Some(_) => {}
-            None if cancel.load(Ordering::Relaxed) => return Err("Cancelled".into()),
-            None => return Err("Could not read the length of this track".into()),
-        }
+    crate::fs::launch::find_in_path("ffprobe")
+        .ok_or("Install ffprobe (part of ffmpeg) to enable audio visualizations")?;
+    // probe the file that will be decoded, not whatever the path names by then
+    match input
+        .try_clone()
+        .ok()
+        .and_then(|f| probe_duration(f, cancel))
+    {
+        Some(d) if d > MAX_SECONDS => return Err(TOO_LONG.into()),
+        Some(_) => {}
+        None if cancel.load(Ordering::Relaxed) => return Err("Cancelled".into()),
+        None => return Err("Could not read the length of this track".into()),
     }
     // short waveform windows keep more samples per pixel; spectrograms keep 22.05 kHz so a
     // zoomed detail shares the whole-track frequency axis (0–11.025 kHz)
@@ -538,6 +537,7 @@ fn render(
                         return Err("Invalid audio picture".into());
                     }
                     bytes.extend_from_slice(&chunk[..n]);
+                    continue;
                 }
                 Err(e)
                     if matches!(
@@ -638,7 +638,10 @@ fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
         .take(256)
         .read_to_string(&mut out)
         .ok()?;
-    out.trim().parse::<f64>().ok().filter(|d| d.is_finite())
+    out.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| d.is_finite() && *d > 0.)
 }
 
 pub fn fraction(position: f64, duration: f64) -> f32 {
@@ -679,7 +682,9 @@ mod tests {
     }
     #[test]
     fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
-        if crate::fs::launch::find_in_path("ffmpeg").is_none() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none()
+            || crate::fs::launch::find_in_path("ffprobe").is_none()
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!("cockpit-audio-cache-{}", std::process::id()));
@@ -800,6 +805,17 @@ mod tests {
             render(&path, AudioView::Waveform, None, W, &AtomicBool::new(false)).unwrap_err(),
             TOO_LONG
         );
+        assert_eq!(
+            render(
+                &path,
+                AudioView::Waveform,
+                Some((1., 0.5)),
+                W,
+                &AtomicBool::new(false)
+            )
+            .unwrap_err(),
+            TOO_LONG
+        );
         assert!(start.elapsed() < Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -902,7 +918,9 @@ mod tests {
     }
     #[test]
     fn generated_audio_has_both_pictures() {
-        if crate::fs::launch::find_in_path("ffmpeg").is_none() {
+        if crate::fs::launch::find_in_path("ffmpeg").is_none()
+            || crate::fs::launch::find_in_path("ffprobe").is_none()
+        {
             return;
         }
         let dir = std::env::temp_dir().join(format!("cockpit-audio-test-{}", std::process::id()));
