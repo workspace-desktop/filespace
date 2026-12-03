@@ -302,10 +302,12 @@ SoundFont**. Otherwise Cockpit tries an SF2 with the same stem beside the song,
 then the only SF2 in that folder, then installed banks in `soundfonts`, `sounds/sf2`,
 and `sf2` under the XDG data directories and `/usr/share`. If none loads, the
 built-in synth supplies simple melodic sounds and percussion. MIDI playback
-accepts scores up to 16 MiB and ten minutes, with a two-second release tail.
-Rendered audio is cached in an anonymous temporary file for exact seeking. Silent
-gaps use sparse storage. Ten minutes of continuous audio uses about 220 MiB,
-released when the player closes.
+accepts scores up to 16 MiB and 60 minutes, plus a two-second release tail.
+The player keeps up to 220 MiB of the opening audio (about ten minutes) in an
+anonymous file under `$XDG_CACHE_HOME/cockpit`, using sparse storage for rests.
+Later audio streams directly. Rewinding beyond the cached prefix re-renders from
+the start. If disk caching is unavailable, playback and seeking still work.
+Closing the stream releases its cache.
 
 Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
 runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows

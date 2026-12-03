@@ -1,5 +1,5 @@
 //! Standard MIDI and RIFF MIDI rendered to seekable 48 kHz stereo float PCM.
-//! An anonymous sparse PCM file keeps backward reads independent of song complexity.
+//! An optional anonymous disk file retains the leading PCM for fast rewinds.
 mod bank;
 
 use crate::fs::tracker::{FRAME_BYTES, SAMPLE_RATE};
@@ -7,7 +7,7 @@ use midly::{Format, MetaMessage, Timing, TrackEventKind};
 use rustysynth::{Synthesizer, SynthesizerSettings};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use std::os::{fd::AsRawFd, unix::fs::FileExt};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -16,7 +16,9 @@ use std::sync::{
 
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS: usize = 1_000_000;
-const MAX_SECONDS: f64 = 600.;
+const MAX_FRAMES: u64 = 3600 * SAMPLE_RATE as u64;
+const CACHE_BYTES: u64 = 220 * 1024 * 1024;
+const BLOCK_BYTES: usize = BLOCK * FRAME_BYTES as usize;
 const MAX_BLOCK_EVENTS: usize = 1024;
 const DENSE: &str = "MIDI exceeds 1024 events in one audio block";
 const TAIL: u64 = 2 * SAMPLE_RATE as u64;
@@ -189,11 +191,11 @@ impl Song {
                 return Err(DAMAGED.into());
             }
             seconds += (*tick - last_tick) as f64 * seconds_per_tick;
-            if seconds > MAX_SECONDS {
-                return Err("MIDI exceeds the ten-minute playback limit".into());
-            }
             last_tick = *tick;
             *tick = (seconds * f64::from(SAMPLE_RATE)).round() as u64;
+            if *tick > MAX_FRAMES {
+                return Err("MIDI exceeds the 60-minute playback limit".into());
+            }
             let event_block = *tick / BLOCK as u64;
             if event_block != block {
                 block_events = 0;
@@ -231,7 +233,7 @@ struct Renderer {
     event: usize,
     /// First frame past the buffered block (zero before the first render).
     rendered: u64,
-    cache: File,
+    pcm: [u8; BLOCK_BYTES],
     // RustySynth exposes neither active voices nor its effect delay lines.
     // Never skip while a key or sustain pedal could keep a voice alive.
     keys: [u128; 16],
@@ -241,6 +243,21 @@ struct Renderer {
 }
 
 impl Renderer {
+    fn new(font: &Arc<rustysynth::SoundFont>) -> Result<Self, String> {
+        let synth = Synthesizer::new(font, &SynthesizerSettings::new(SAMPLE_RATE as i32))
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            synth,
+            event: 0,
+            rendered: 0,
+            pcm: [0; BLOCK_BYTES],
+            keys: [0; 16],
+            pedals: 0,
+            quiet_frames: 0,
+            idle: true,
+        })
+    }
+
     fn midi(&mut self, status: u8, key: u8, value: u8) {
         let channel = usize::from(status & 15);
         match (status & 0xf0, key, value) {
@@ -318,12 +335,10 @@ impl Renderer {
                 self.quiet_frames = 0;
             }
         }
-        let mut pcm = [0; BLOCK * FRAME_BYTES as usize];
-        for ((bytes, l), r) in pcm.chunks_exact_mut(8).zip(left).zip(right) {
+        for ((bytes, l), r) in self.pcm.chunks_exact_mut(8).zip(left).zip(right) {
             bytes[..4].copy_from_slice(&l.to_le_bytes());
             bytes[4..].copy_from_slice(&r.to_le_bytes());
         }
-        self.cache.write_all_at(&pcm, self.rendered * FRAME_BYTES)?;
         self.rendered = end;
         Ok(())
     }
@@ -367,9 +382,60 @@ impl Source {
     }
 }
 
+/// Holes in the prefix represent silent blocks. Only bytes below `valid` have
+/// been synthesized. Dropping this optional cache never affects the live renderer.
+struct PrefixCache {
+    file: File,
+    limit: u64,
+    valid: u64,
+}
+
+impl PrefixCache {
+    fn open(dir: &Path, limit: u64) -> io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let file = tempfile::tempfile_in(dir)?;
+        let mut stat = std::mem::MaybeUninit::uninit();
+        // fstatfs initializes stat on success. XDG_CACHE_HOME can itself be tmpfs.
+        if unsafe { libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        const RAMFS_MAGIC: libc::c_long = 0x858458f6_u32 as libc::c_long; // linux/magic.h
+        if matches!(
+            unsafe { stat.assume_init() }.f_type,
+            libc::TMPFS_MAGIC | RAMFS_MAGIC
+        ) {
+            return Err(io::Error::other("Memory-backed cache directory"));
+        }
+        file.set_len(limit)?;
+        Ok(Self {
+            file,
+            limit,
+            valid: 0,
+        })
+    }
+
+    fn extend(&mut self, render: &Renderer, silent: bool) -> io::Result<()> {
+        let end = (render.rendered * FRAME_BYTES).min(self.limit);
+        if end > self.valid {
+            if !silent {
+                self.file
+                    .write_all_at(&render.pcm[..(end - self.valid) as usize], self.valid)?;
+            }
+            self.valid = end;
+        }
+        Ok(())
+    }
+}
+
+struct Reader {
+    render: Renderer,
+    cache: Option<PrefixCache>,
+}
+
 pub struct Stream {
     song: Arc<Song>,
-    renderer: Mutex<Renderer>,
+    font: Arc<rustysynth::SoundFont>,
+    reader: Mutex<Reader>,
     offset: Mutex<u64>,
     stop: Arc<AtomicBool>,
     cancelled: AtomicBool,
@@ -377,26 +443,26 @@ pub struct Stream {
 
 impl Stream {
     fn new(song: Arc<Song>, bank: &bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
-        let cache =
-            tempfile::tempfile().map_err(|e| format!("Cannot create MIDI seek cache: {e}"))?;
-        cache
-            .set_len(song.frames * FRAME_BYTES)
-            .map_err(|e| e.to_string())?;
-        let synth = Synthesizer::new(&bank.font, &SynthesizerSettings::new(SAMPLE_RATE as i32))
-            .map_err(|e| e.to_string())?;
-        let renderer = Renderer {
-            synth,
-            event: 0,
-            rendered: 0,
-            cache,
-            keys: [0; 16],
-            pedals: 0,
-            quiet_frames: 0,
-            idle: true,
-        };
+        let dir = dirs::cache_dir().map(|dir| dir.join("cockpit"));
+        Self::with_cache(song, bank, stop, dir.as_deref(), CACHE_BYTES)
+    }
+
+    fn with_cache(
+        song: Arc<Song>,
+        bank: &bank::Bank,
+        stop: Arc<AtomicBool>,
+        dir: Option<&Path>,
+        budget: u64,
+    ) -> Result<Self, String> {
+        let limit = budget.min(song.frames * FRAME_BYTES);
+        let cache = dir.and_then(|dir| PrefixCache::open(dir, limit).ok());
         Ok(Self {
             song,
-            renderer: Mutex::new(renderer),
+            font: bank.font.clone(),
+            reader: Mutex::new(Reader {
+                render: Renderer::new(&bank.font)?,
+                cache,
+            }),
             offset: Mutex::new(0),
             stop,
             cancelled: AtomicBool::new(false),
@@ -429,34 +495,67 @@ impl Stream {
         if self.interrupted() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let mut r = self.renderer.lock().unwrap();
+        let mut reader = self.reader.lock().unwrap();
+        let Reader { render: r, cache } = &mut *reader;
         let offset = *self.offset.lock().unwrap();
         let len = (out.len() as u64).min(self.size() - offset) as usize;
         if len == 0 {
             return Ok(0);
         }
-        let end = (offset + len as u64).div_ceil(FRAME_BYTES);
-        while r.rendered < end {
+        let mut written = 0;
+        while written < len {
             if self.interrupted() || *self.offset.lock().unwrap() != offset {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if r.idle {
-                let next_event = self.song.events.get(r.event).map_or(u64::MAX, |e| e.0);
-                let until = end
-                    .next_multiple_of(BLOCK as u64)
-                    .min(next_event / BLOCK as u64 * BLOCK as u64);
-                if until > r.rendered {
-                    r.rendered = until;
-                    continue;
+            let pos = offset + written as u64;
+            let block_end = r.rendered * FRAME_BYTES;
+            if pos < block_end.saturating_sub(BLOCK_BYTES as u64) {
+                if let Some(prefix) = cache
+                    && pos < prefix.valid
+                {
+                    let n = (len - written).min((prefix.valid - pos) as usize);
+                    if prefix
+                        .file
+                        .read_exact_at(&mut out[written..written + n], pos)
+                        .is_ok()
+                    {
+                        written += n;
+                        continue;
+                    }
+                    *cache = None;
                 }
+                // RustySynth's reset does not rewind its effect phases. Recreate
+                // the synth so replay matches the original render byte for byte.
+                *r = Renderer::new(&self.font).map_err(io::Error::other)?;
+                continue;
             }
-            if let Err(e) = r.block(&self.song, &self.stop, &self.cancelled) {
-                // A partial block cannot be resumed after a write error or cancellation.
-                self.cancel();
-                return Err(e);
+            if pos < block_end {
+                let start = (pos % BLOCK_BYTES as u64) as usize;
+                let n = (len - written).min(BLOCK_BYTES - start);
+                out[written..written + n].copy_from_slice(&r.pcm[start..start + n]);
+                written += n;
+                continue;
+            }
+            let target_block = pos / BLOCK_BYTES as u64;
+            let next_event_block = self
+                .song
+                .events
+                .get(r.event)
+                .map_or(u64::MAX, |e| e.0 / BLOCK as u64);
+            let until = (target_block + 1).min(next_event_block) * BLOCK as u64;
+            let silent = r.idle && until > r.rendered;
+            if silent {
+                r.pcm.fill(0);
+                r.rendered = until;
+            } else {
+                r.block(&self.song, &self.stop, &self.cancelled)?;
+            }
+            if let Some(prefix) = cache
+                && prefix.extend(r, silent).is_err()
+            {
+                *cache = None;
             }
         }
-        r.cache.read_exact_at(&mut out[..len], offset)?;
         let mut cursor = self.offset.lock().unwrap();
         if self.interrupted() || *cursor != offset {
             return Err(io::ErrorKind::Interrupted.into());
@@ -497,14 +596,17 @@ pub(crate) mod tests {
         path
     }
 
-    fn stream(data: &[u8]) -> Stream {
+    fn test_bank() -> bank::Bank {
         let font = SoundFont::new(&mut bank::basic_bank().unwrap().as_slice()).unwrap();
-        let bank = bank::Bank {
+        bank::Bank {
             font: Arc::new(font),
             label: String::new(),
             warning: None,
-        };
-        Stream::new(Arc::new(parse(data).unwrap()), &bank, Arc::default()).unwrap()
+        }
+    }
+
+    fn stream(data: &[u8]) -> Stream {
+        Stream::new(Arc::new(parse(data).unwrap()), &test_bank(), Arc::default()).unwrap()
     }
 
     #[test]
@@ -563,42 +665,102 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ten_minute_rest_opens_and_seeks_without_rendering_the_gap() {
-        use std::os::unix::fs::MetadataExt;
-        // A four-byte delta, both before the first note and after a released note.
-        for prefix in [vec![], NOTES[..8].to_vec()] {
-            let mut track = prefix;
-            track.extend(delta(39_000_000));
-            track.extend([0xff, 0x2f, 0]);
-            let dir = tempfile::tempdir().unwrap();
-            let path = write_song_and_bank(dir.path());
-            std::fs::write(&path, smf(0, 32767, &[&track])).unwrap();
-            let start = std::time::Instant::now();
-            let file = File::open(&path).unwrap();
-            let stop = AtomicBool::new(false);
-            let Sequence::Midi(song) = classify(&file, &path, &stop).unwrap() else {
-                panic!("expected MIDI");
+    fn hour_long_sparse_song_opens_plays_and_seeks_to_the_last_note() {
+        let mut track = NOTES[..8].to_vec();
+        track.extend(delta(3600 * 192 - 192));
+        track.extend_from_slice(&NOTES[1..]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_song_and_bank(dir.path());
+        std::fs::write(&path, smf(0, 96, &[&track])).unwrap();
+        let stop = AtomicBool::new(false);
+        let Sequence::Midi(song) = classify(&File::open(&path).unwrap(), &path, &stop).unwrap()
+        else {
+            panic!("expected MIDI");
+        };
+        let player = Source::open(song, &path, Path::new(""), Arc::new(stop))
+            .unwrap()
+            .reader()
+            .unwrap();
+        assert_eq!(player.size(), (MAX_FRAMES + TAIL) * FRAME_BYTES);
+        for at in [0, (MAX_FRAMES - 24000) * FRAME_BYTES] {
+            player.seek(at).unwrap();
+            let mut pcm = [0; 32000];
+            assert_eq!(player.read(&mut pcm).unwrap(), pcm.len());
+            assert!(pcm.iter().any(|&b| b != 0));
+        }
+        let reader = player.reader.lock().unwrap();
+        if let Some(cache) = &reader.cache {
+            use std::os::unix::fs::MetadataExt;
+            let stat = cache.file.metadata().unwrap();
+            assert_eq!(stat.nlink(), 0);
+            assert_eq!(stat.len(), CACHE_BYTES);
+            assert!(stat.blocks() * 512 < 4 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn bounded_prefix_and_uncached_rewinds_match_a_linear_render() {
+        let data = smf(0, 96, &[NOTES]);
+        let linear = stream(&data);
+        let mut pcm = vec![0; linear.size() as usize];
+        linear.read(&mut pcm).unwrap();
+        const BUDGET: u64 = 3 * BLOCK_BYTES as u64;
+        let dir = tempfile::tempdir().unwrap();
+        let invalid = dir.path().join("regular-file");
+        File::create(&invalid).unwrap();
+        for failure in ["none", "create", "write", "read"] {
+            let path = if failure == "create" {
+                &invalid
+            } else {
+                dir.path()
             };
-            let player = Source::open(song, &path, Path::new(""), Arc::new(stop))
-                .unwrap()
-                .reader()
-                .unwrap();
-            player.seek(player.size() - 8).unwrap();
-            let mut last = [1; 8];
-            assert_eq!(player.read(&mut last).unwrap(), 8);
-            assert_eq!(last, [0; 8]);
-            let used = player
-                .renderer
-                .lock()
-                .unwrap()
-                .cache
-                .metadata()
-                .unwrap()
-                .blocks()
-                * 512;
-            assert!(used < 4 * 1024 * 1024, "{used} bytes allocated");
-            eprintln!("Rest open + seek + read: {:?}", start.elapsed());
-            assert!(start.elapsed() < std::time::Duration::from_secs(1));
+            let player = Stream::with_cache(
+                Arc::new(parse(&data).unwrap()),
+                &test_bank(),
+                Arc::default(),
+                Some(path),
+                BUDGET,
+            )
+            .unwrap();
+            {
+                let mut reader = player.reader.lock().unwrap();
+                if failure == "create" {
+                    assert!(reader.cache.is_none());
+                } else {
+                    // Exercise the file I/O paths even on builders with a tmpfs cache directory.
+                    let file = tempfile::tempfile_in(dir.path()).unwrap();
+                    file.set_len(BUDGET).unwrap();
+                    reader.cache = Some(PrefixCache {
+                        file,
+                        limit: BUDGET,
+                        valid: 0,
+                    });
+                    if failure == "write" {
+                        reader.cache.as_mut().unwrap().file =
+                            File::options().write(true).open("/dev/full").unwrap();
+                    }
+                }
+            }
+            for at in [91111, 177, BUDGET - 153, 80123, 12345] {
+                player.seek(at).unwrap();
+                let mut got = [0; 9973];
+                assert_eq!(player.read(&mut got).unwrap(), got.len());
+                assert_eq!(
+                    &got,
+                    &pcm[at as usize..at as usize + got.len()],
+                    "{failure} at {at}"
+                );
+                let mut reader = player.reader.lock().unwrap();
+                if failure == "read" && at == 91111 {
+                    reader.cache.as_mut().unwrap().file.set_len(0).unwrap();
+                } else if failure == "none" {
+                    let cache = reader.cache.as_ref().unwrap();
+                    assert_eq!(cache.file.metadata().unwrap().len(), BUDGET);
+                    assert_eq!(cache.valid, BUDGET);
+                } else {
+                    assert!(reader.cache.is_none());
+                }
+            }
         }
     }
 
@@ -636,16 +798,14 @@ pub(crate) mod tests {
 
     #[test]
     fn cancel_and_player_drop_interrupt_in_flight_catchup() {
-        use std::os::unix::fs::MetadataExt;
         use std::time::{Duration, Instant};
         for drop_player in [false, true] {
             let player = Arc::new(stream(&dense_song()));
-            let cache = player.renderer.lock().unwrap().cache.try_clone().unwrap();
             player.seek(player.size() - 8).unwrap();
             let worker = player.clone();
             let done = std::thread::spawn(move || worker.read(&mut [0; 8]));
             let start = Instant::now();
-            while cache.metadata().unwrap().blocks() == 0 {
+            while player.reader.try_lock().is_ok() {
                 assert!(start.elapsed() < Duration::from_secs(2));
                 std::thread::yield_now();
             }
@@ -688,6 +848,51 @@ pub(crate) mod tests {
             "10 min, 64 voices, 60k controllers: cold seek {cold:?}, backward seek + 1 MiB read {rewind:?}"
         );
         assert!(rewind < Duration::from_millis(100));
+    }
+
+    /// Fresh reader for each seek. Render to memory only, including the first
+    /// output block at the target, with the production disk-cache settings.
+    #[test]
+    #[ignore]
+    fn sixteen_voice_cold_seek_timing() {
+        let mut track = Vec::new();
+        // Four instrumental sections, each with a four-note chord. Revoice
+        // every two seconds at 120 BPM instead of sustaining a single chord.
+        for (ch, program) in [0, 24, 48, 73].into_iter().enumerate() {
+            track.extend([0, 0xc0 + ch as u8, program]);
+        }
+        for bar in 0..1800 {
+            let root = [48, 53, 55, 50][bar % 4];
+            for edge in [0x90, 0x80] {
+                for ch in 0..4 {
+                    for (i, interval) in [0, 4, 7, 12].into_iter().enumerate() {
+                        track.extend(delta(if edge == 0x80 && ch == 0 && i == 0 {
+                            384
+                        } else {
+                            0
+                        }));
+                        track.extend([edge + ch, root + ch * 5 + interval, 80]);
+                    }
+                }
+            }
+        }
+        track.extend([0, 0xff, 0x2f, 0]);
+        let data = smf(0, 96, &[&track]);
+        for minutes in [10, 30, 60] {
+            let player = stream(&data);
+            assert!(
+                player.reader.lock().unwrap().cache.is_some(),
+                "benchmark requires a disk cache"
+            );
+            let start = std::time::Instant::now();
+            player
+                .seek(minutes * 60 * SAMPLE_RATE as u64 * FRAME_BYTES)
+                .unwrap();
+            let mut pcm = [0; BLOCK_BYTES];
+            assert_eq!(player.read(&mut pcm).unwrap(), pcm.len());
+            assert!(pcm.iter().any(|&b| b != 0));
+            eprintln!("{minutes} min, 16 voices: {:?}", start.elapsed());
+        }
     }
 
     #[test]
@@ -756,7 +961,7 @@ pub(crate) mod tests {
             assert_eq!(parse(&data).err().as_deref(), Some(DAMAGED));
         }
         let long = smf(0, 1, &[&[0xff, 0xff, 0xff, 0x7f, 0xff, 0x2f, 0]]);
-        assert!(parse(&long).err().unwrap().contains("ten-minute"));
+        assert!(parse(&long).err().unwrap().contains("60-minute"));
         let file = tempfile::tempfile().unwrap();
         file.set_len(MAX_FILE + 1).unwrap();
         assert!(
