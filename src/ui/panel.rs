@@ -9,7 +9,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::NewFolderView;
 use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
-use crate::ui::views::{self, DropOp, ViewEnv};
+use crate::ui::views::{self, ViewEnv};
 use crate::ui::{FileDrag, Shared, TabDrag, Theme, context_menu, icons};
 use crate::workspace::{Destination, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
@@ -28,6 +28,8 @@ const LOC_H: f32 = chrome::TOOLBAR_H;
 const FOOTER_H: f32 = 38.0;
 /// Height of a tab in the strip.
 const TAB_H: f32 = 34.0;
+/// Seconds a file drag must rest on a background tab before that tab opens.
+const TAB_SPRING_SECS: f64 = 0.7;
 
 /// What a panel contributes to the window header (see `workspace_view::header_role`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -174,7 +176,7 @@ pub fn show(
         );
     }
     footer_bar(&mut ui, tab, sh, controls, focused);
-    views::paint_drag_preview(ui.ctx(), theme, pid);
+    views::paint_drag_preview(ui.ctx(), theme, sh.cfg.drop_action, pid);
     drop(ui);
     drop(base);
     outer.advance_cursor_after_rect(rect);
@@ -305,6 +307,53 @@ fn body_font(ui: &Ui) -> FontId {
 // ================================================================================== tab strip
 
 #[allow(clippy::too_many_arguments)]
+/// A tab chip `r` showing `t` as a drop target. Files dragged inside Cockpit drop into its
+/// folder (same handling as the sidebar: a Trash tab trashes restorably); every visible chip
+/// is also recorded for drops from other apps ([`crate::ui::drop_tab_id`]). Returns whether a
+/// drag is over the chip.
+fn tab_drop_target(
+    ui: &Ui,
+    sh: &mut Shared,
+    pid: crate::workspace::PanelId,
+    t: &Tab,
+    r: Rect,
+    drag: Option<&FileDrag>,
+    mods: &Modifiers,
+) -> bool {
+    // every visible chip is recorded, so a drop from another app can be hit-tested at
+    // release even when the pointer reached the chip within the same frame
+    let visible = r.intersect(ui.clip_rect());
+    if visible.is_positive() {
+        ui.ctx().data_mut(|d| d.get_temp_mut_or_default::<Vec<(crate::workspace::PanelId, crate::workspace::TabId, Rect)>>(crate::ui::drop_tab_id()).push((pid, t.id, visible)));
+    }
+    if !ui.rect_contains_pointer(r) {
+        return false;
+    }
+    let external = ui.input(|i| !i.raw.hovered_files.is_empty());
+    if drag.is_none() && !external {
+        return false;
+    }
+    let virtual_dir = crate::fs::starred::is_virtual(&t.location)
+        || (external && crate::fs::trash::is_trash_dir(&t.location));
+    if !virtual_dir && drag.is_none_or(|d| views::can_drop(&d.paths, &t.location)) {
+        let accent = sh.theme.accent;
+        ui.painter().rect(
+            r,
+            8.0,
+            accent.gamma_multiply(0.25),
+            Stroke::new(1.0, accent),
+            StrokeKind::Inside,
+        );
+        if let Some(d) = drag
+            && ui.input(|i| i.pointer.any_released())
+        {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            crate::ui::sidebar::drop_files_into(sh, d, &t.location, mods);
+        }
+    }
+    true
+}
+
 fn tab_strip(
     ui: &mut Ui,
     panel: &mut Panel,
@@ -393,6 +442,8 @@ fn tab_strip(
     let mut actions: Vec<Action> = Vec::new();
     let avail = (right - left).max(40.0);
 
+    let file_drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
+    let mods = ui.input(|i| i.modifiers);
     if n == 1 {
         // a single tab reads as the window title (like an autohiding AdwTabBar)
         let t = &panel.tabs[0];
@@ -424,6 +475,8 @@ fn tab_strip(
         if focused && !role.window {
             p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
         }
+        tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods);
+        let p = ui.painter();
         let fg = if focused || !role.window {
             theme.text
         } else {
@@ -479,6 +532,10 @@ fn tab_strip(
         let scroll_active = ui.ctx().data(|d| d.get_temp::<usize>(last_active_id)) != Some(active);
         ui.ctx().data_mut(|d| d.insert_temp(last_active_id, active));
 
+        let now = ui.input(|i| i.time);
+        let spring_id = Id::new(("tab_spring", pid));
+        let mut spring_target = None;
+
         let mut sui = ui.new_child(UiBuilder::new().max_rect(tabs_rect).id_salt("tabs"));
         sui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal()
@@ -501,6 +558,10 @@ fn tab_strip(
                     let t = &panel.tabs[i];
                     let is_active = i == active;
                     let resp = ui.interact(r, Id::new(("tab", pid, t.id)), Sense::click_and_drag());
+                    // geometric hover: `resp.hovered()` turns false once the pointer is over the close
+                    // button (a separate widget on top), which would hide the button under the pointer
+                    let tab_hovered = ui.rect_contains_pointer(r)
+                        && egui::DragAndDrop::payload::<TabDrag>(ui.ctx()).is_none();
                     if is_active && scroll_active {
                         ui.scroll_to_rect(r, None);
                     }
@@ -511,7 +572,7 @@ fn tab_strip(
                             8.0,
                             theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }),
                         );
-                    } else if resp.hovered() {
+                    } else if tab_hovered {
                         p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(
@@ -519,6 +580,28 @@ fn tab_strip(
                             r.y_range().shrink(9.0),
                             Stroke::new(1.0, theme.separator),
                         );
+                    }
+                    // files dragged onto a tab drop into its folder; hovering an inactive tab a
+                    // moment opens it (and it stays a drop target once active)
+                    if tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods) && !is_active
+                    {
+                        spring_target = Some(i);
+                        let opens_at = ui.ctx().data_mut(|m| {
+                            *m.get_temp_mut_or_insert_with(spring_id, || (t.id, now))
+                        });
+                        if opens_at.0 != t.id {
+                            ui.ctx().data_mut(|m| m.insert_temp(spring_id, (t.id, now)));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(100));
+                        } else if now - opens_at.1 > TAB_SPRING_SECS {
+                            actions.push(Action::ActivateTab {
+                                panel: pid,
+                                index: i,
+                            });
+                        } else {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(100));
+                        }
                     }
                     let fg = if is_active {
                         theme.text
@@ -537,7 +620,7 @@ fn tab_strip(
                         },
                     );
                     let mut right = r.right() - 8.0;
-                    let show_close = resp.hovered() || is_active;
+                    let show_close = tab_hovered || is_active;
                     let close_r = Rect::from_center_size(
                         pos2(r.right() - 19.0, r.center().y),
                         vec2(24.0, 24.0),
@@ -621,6 +704,10 @@ fn tab_strip(
                     resp.context_menu(|ui| context_menu::tab_menu_for(ui, sh, pid, i, n, Some(t)));
                 }
             });
+        if spring_target.is_none() {
+            ui.ctx()
+                .data_mut(|m| m.remove::<(crate::workspace::TabId, f64)>(spring_id));
+        }
     }
 
     // dragging a tab over this strip: show the insertion point; drop → move
@@ -1173,7 +1260,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 StrokeKind::Inside,
             );
             if let Some(d) = resp.dnd_release_payload::<FileDrag>() {
-                sh.act(DropOp::from_modifiers(&mods).action(d.paths.clone(), s.path.clone()));
+                sh.drop_paths(d.paths.clone(), s.path.clone(), &mods);
             }
         } else if last {
             painter.rect_filled(
@@ -1740,6 +1827,9 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
     if !tab.visible.order.is_empty() {
         return false;
     }
+    // no view runs its keyboard handling: forget the previous listing's neighbors
+    tab.nav_neighbors.entries.clear();
+    tab.nav_neighbors.key = 0;
     let theme = sh.theme;
     let has_entries = !tab.listing.entries.is_empty();
     enum Kind {

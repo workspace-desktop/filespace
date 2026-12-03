@@ -492,6 +492,23 @@ impl Shared<'_> {
     pub fn run(&mut self, id: CommandId) {
         self.actions.push(Action::Run(id));
     }
+    /// Drop files dragged inside Cockpit into `dest_dir`: modifiers or the "When dropping files"
+    /// option pick the operation, otherwise a Move / Copy / Link menu opens at the pointer.
+    pub fn drop_paths(
+        &mut self,
+        sources: Vec<std::path::PathBuf>,
+        dest_dir: std::path::PathBuf,
+        mods: &egui::Modifiers,
+    ) {
+        match views::DropOp::chosen(mods, self.cfg.drop_action) {
+            Some(op) => self.act(op.action(sources, dest_dir)),
+            None => self.act(Action::AskDrop {
+                sources,
+                dest_dir,
+                offer: None,
+            }),
+        }
+    }
     /// Display text of the first key binding of a command ("" if unbound).
     pub fn shortcut(&self, id: CommandId) -> String {
         shortcut_text(self.cfg, id)
@@ -516,6 +533,13 @@ pub enum Popup {
 pub struct FileDrag {
     pub paths: Vec<PathBuf>,
     pub from_panel: PanelId,
+}
+
+/// The visible tab chips as `Vec<(PanelId, TabId, Rect)>`, written by the tab strips every
+/// frame and taken by the app: files dropped from other apps land in the folder of the chip
+/// under the drop position.
+pub fn drop_tab_id() -> egui::Id {
+    egui::Id::new("cockpit_tab_under_pointer")
 }
 
 /// egui temp-memory key holding a panel's on-screen rect (set by `workspace_view`).

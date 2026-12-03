@@ -1209,6 +1209,7 @@ dependencies = [
  "parking_lot",
  "png 0.18.1",
  "quick-xml 0.42.0",
+ "raw-window-handle",
  "rayon",
  "resvg 0.48.1",
  "ruststep",
@@ -1219,6 +1220,8 @@ dependencies = [
  "truck-stepio",
  "ttf-parser 0.25.1",
  "walkdir",
+ "wayland-backend",
+ "wayland-client",
  "zip",
  "zstd",
 ]

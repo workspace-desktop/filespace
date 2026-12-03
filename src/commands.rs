@@ -250,6 +250,16 @@ pub enum Action {
     AddBookmark(PathBuf),
     RemoveBookmark(PathBuf),
     HidePlace(PathBuf),
+    SetShowRecentLocations(bool),
+    /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
+    /// `offer`: the source app's drop, held open until an operation is picked.
+    AskDrop {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        offer: Option<crate::native_dnd::DropOffer>,
+    },
+    /// Set the execute bit on the AppImage that was confirmed (unchanged since), then run it.
+    RunAppImage(PathBuf, crate::fs::launch::FileStamp),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),
