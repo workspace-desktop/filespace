@@ -6,7 +6,7 @@ use crate::config::{self, Config, FolderRule, Session, UserData};
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
-use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, UndoRecord};
+use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, SelectedSources, UndoRecord};
 use crate::fs::templates::TemplateNode;
 use crate::fs::{launch, mounts, templates};
 use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
@@ -76,6 +76,8 @@ pub struct CockpitApp {
     pub popup: Option<Popup>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
+    /// Incoming copy offers awaiting their operation's final result.
+    drop_jobs: std::collections::HashMap<JobId, crate::native_dnd::DropOffer>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
     queued_menus: std::collections::VecDeque<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
@@ -177,6 +179,7 @@ impl CockpitApp {
             },
             popup: None,
             drop_menu: None,
+            drop_jobs: Default::default(),
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
             actions: Vec::new(),
@@ -572,6 +575,16 @@ impl CockpitApp {
         let id = self.ops.submit(req);
         self.job_tabs.insert(id, (tab, rename));
         id
+    }
+
+    fn submit_selected(
+        &mut self,
+        selected: SelectedSources,
+        request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
+    ) -> JobId {
+        let job = self.ops.submit_selected(selected, request);
+        self.job_tabs.insert(job, (self.ws.tab().id, false));
+        job
     }
 
     fn current_dir(&self) -> PathBuf {
@@ -1010,10 +1023,10 @@ impl CockpitApp {
                     self.actions.push(Action::Confirm {
                         title: "Move to Trash".into(),
                         message: format!("Move {n} item{} to the trash?", plural(n)),
-                        then: Box::new(Action::TrashPaths(targets)),
+                        then: Box::new(Action::TrashPaths(SelectedSources::capture(targets))),
                     });
                 } else {
-                    self.actions.push(Action::TrashPaths(targets));
+                    self.actions.push(Action::TrashPaths(SelectedSources::capture(targets)));
                 }
             }
             DeletePermanently => {
@@ -1377,8 +1390,8 @@ impl CockpitApp {
                 self.submit(OpRequest::Link { sources, dest_dir });
             }
             Action::TrashPaths(paths) => {
-                self.move_cursor_off(&paths);
-                self.submit(OpRequest::Trash { paths });
+                self.move_cursor_off(paths.paths());
+                self.submit_selected(paths, |paths| OpRequest::Trash { paths });
             }
             Action::DeletePaths(paths) => {
                 self.move_cursor_off(&paths);
@@ -1484,7 +1497,7 @@ impl CockpitApp {
                     .pointer_latest_pos()
                     .unwrap_or_else(|| ctx.content_rect().center());
                 let menu = DropMenu {
-                    sources,
+                    sources: SelectedSources::capture(sources),
                     dest_dir,
                     pos,
                     offer,
@@ -1717,6 +1730,11 @@ impl CockpitApp {
                 if self.undo_stack.len() > 50 {
                     self.undo_stack.remove(0);
                 }
+            }
+            if let Some(offer) = self.drop_jobs.remove(&id)
+                && let Some(dnd) = &self.native_dnd
+            {
+                dnd.settle_drop(offer, state == JobState::Completed);
             }
             if let Some(clip_gen) = self.cut_jobs.remove(&id)
                 && state == JobState::Completed
@@ -2242,95 +2260,79 @@ impl CockpitApp {
         ui::chrome::window_frame(ui, &self.theme);
     }
 
-    /// Folder for files dropped from another app at the pointer: the tab chip under it (if the
-    /// pointer is still on it), else the panel under it, else the current folder. `Err((is
-    /// error, message))` when the drop can't land there.
+    /// Resolve the tab or panel under the release position. On X11 the pointer position
+    /// can be unavailable, in which case the focused panel receives the drop.
     fn external_drop_target(
         &self,
         ctx: &egui::Context,
         chips: &[(PanelId, TabId, egui::Rect)],
         at: Option<egui::Pos2>,
-    ) -> Result<PathBuf, (bool, String)> {
-        // where the drop was released (else the pointer now)
-        let pointer = at.or_else(|| ctx.input(|i| i.pointer.latest_pos()));
-        // the chips were recorded last frame: hit-test the drop position against all of them
-        let on_tab = pointer
-            .and_then(|p| chips.iter().find(|(_, _, r)| r.contains(p)))
-            .and_then(|&(pid, tid, _)| {
-                self.ws
-                    .panels
-                    .iter()
-                    .find(|p| p.id == pid)?
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| t.location.clone())
-            });
-        let target = pointer.and_then(|pos| {
-            self.ws.panels.iter().find(|p| {
-                ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id)))
-                    .is_some_and(|r| r.contains(pos))
-            })
-        });
-        let dest_dir = on_tab
-            .clone()
-            .or_else(|| target.map(|p| p.tab().location.clone()))
-            .unwrap_or_else(|| self.current_dir());
-        if pointer.is_some() && target.is_none() && on_tab.is_none() {
-            // over the sidebar or inspector: don't guess a destination
-            Err((
-                false,
-                "Drop files onto a folder view to copy them there".into(),
-            ))
-        } else if crate::fs::trash::is_trash_dir(&dest_dir) {
-            Err((
-                false,
-                "Files from other apps can't be dropped into the Trash".into(),
-            ))
-        } else if !dest_dir.is_dir() {
-            Err((true, format!("Cannot drop into {}", dest_dir.display())))
-        } else {
-            Ok(dest_dir)
+    ) -> Option<PathBuf> {
+        let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) else {
+            return Some(self.current_dir());
+        };
+        if let Some((pid, tid, _)) = chips.iter().find(|(_, _, rect)| rect.contains(pos)) {
+            // A chip that disappeared since it was painted has no destination.
+            return self
+                .ws
+                .panel(*pid)?
+                .tabs
+                .iter()
+                .find(|t| t.id == *tid)
+                .map(|t| t.location.clone());
         }
+        self.ws
+            .panels
+            .iter()
+            .find(|p| {
+                ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id)))
+                    .is_some_and(|rect| rect.contains(pos))
+            })
+            .map(|p| p.tab().location.clone())
     }
 
     /// Files dropped from another app onto `target`. The other app names the paths, so
     /// Cockpit doesn't act on them silently: unless "When dropping files" is Copy, the Move /
     /// Copy / Link menu (which shows where they come from) decides; Alt links. A move
     /// (`move_`: Shift, or the source negotiated Move) always asks. A held `offer` is finished
-    /// once an operation starts, or abandoned.
-    fn external_drop(
+    /// after a successful copy, or abandoned.
+    pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
-        target: Result<PathBuf, (bool, String)>,
+        target: Option<PathBuf>,
         move_: bool,
         alt: bool,
         offer: Option<crate::native_dnd::DropOffer>,
     ) {
-        let settle = |app: &Self, done: bool| {
+        let cancel = |app: &Self| {
             if let (Some(o), Some(d)) = (offer, &app.native_dnd) {
-                d.settle_drop(o, done);
+                d.settle_drop(o, false);
             }
         };
         match target {
-            Err((false, msg)) => {
-                settle(self, false);
-                self.toast(msg);
+            None => {
+                cancel(self);
+                self.toast("Drop files onto a folder view to copy them there");
             }
-            Err((true, msg)) => {
-                settle(self, false);
-                self.toast_err(msg);
+            Some(dest_dir)
+                if crate::fs::trash::is_trash_dir(&dest_dir)
+                    || crate::fs::starred::is_virtual(&dest_dir) =>
+            {
+                cancel(self);
+                self.toast("Drop files from other apps onto a regular folder");
             }
-            Ok(dest_dir) if alt => {
+            Some(dest_dir) if alt => {
                 self.submit(OpRequest::Link { sources, dest_dir });
                 // the offer was negotiated as a copy: a link isn't one, so it ends as cancelled
-                settle(self, false);
+                cancel(self);
             }
-            Ok(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
-                settle(self, true);
+            Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
+                let job = self.submit(OpRequest::Copy { sources, dest_dir });
+                if let Some(offer) = offer {
+                    self.drop_jobs.insert(job, offer);
+                }
             }
-            Ok(dest_dir) => self.actions.push(Action::AskDrop {
+            Some(dest_dir) => self.actions.push(Action::AskDrop {
                 sources,
                 dest_dir,
                 offer,
@@ -2343,7 +2345,8 @@ impl CockpitApp {
         let Some(m) = &self.drop_menu else { return };
         let t = &self.theme;
         let mut pick: Option<Option<DropOp>> = None;
-        let what = match m.sources.as_slice() {
+        let sources = m.sources.paths();
+        let what = match sources {
             [one] => format!(
                 "“{}”",
                 one.file_name()
@@ -2375,10 +2378,8 @@ impl CockpitApp {
                         .truncate(),
                     );
                     // where the files come from (drops from other apps name arbitrary paths)
-                    let from = match m.sources.first().and_then(|p| p.parent()) {
-                        Some(dir) if m.sources.iter().all(|p| p.parent() == Some(dir)) => {
-                            tilde(dir)
-                        }
+                    let from = match sources.first().and_then(|p| p.parent()) {
+                        Some(dir) if sources.iter().all(|p| p.parent() == Some(dir)) => tilde(dir),
                         _ => "several folders".into(),
                     };
                     ui.add(
@@ -2391,16 +2392,13 @@ impl CockpitApp {
                     )
                     .on_hover_ui(|ui| {
                         const SHOWN: usize = 12;
-                        for p in m.sources.iter().take(SHOWN) {
+                        for p in sources.iter().take(SHOWN) {
                             ui.label(p.display().to_string());
                         }
-                        if m.sources.len() > SHOWN {
+                        if sources.len() > SHOWN {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "and {} more",
-                                    m.sources.len() - SHOWN
-                                ))
-                                .color(t.text_dim),
+                                egui::RichText::new(format!("and {} more", sources.len() - SHOWN))
+                                    .color(t.text_dim),
                             );
                         }
                     });
@@ -2442,28 +2440,41 @@ impl CockpitApp {
             pick.get_or_insert(None);
         }
         if let Some(op) = pick {
-            if let Some(op) = op
-                && let Some(m) = &self.drop_menu
-            {
-                self.actions
-                    .push(op.action(m.sources.clone(), m.dest_dir.clone()));
-            }
-            // a held offer was negotiated as a copy: only a copy finishes it, anything else
-            // (move, link, cancel) ends as cancelled for the source
-            self.close_drop_menu(op == Some(DropOp::Copy));
+            self.close_drop_menu(op);
         }
     }
 
-    /// Close the drop menu; a held drop from another app is finished when the operation it
-    /// was negotiated for (a copy) was picked (`done`), else it ends as cancelled.
-    fn close_drop_menu(&mut self, done: bool) {
-        if let Some(m) = self.drop_menu.take()
-            && let (Some(offer), Some(dnd)) = (m.offer, &self.native_dnd)
-        {
-            dnd.settle_drop(offer, done);
-        }
-        // the next drop waiting for a decision
+    #[cfg(feature = "gpui-ui")]
+    #[allow(dead_code)] // consumed by the optional GPUI binary
+    pub(crate) fn drop_menu_paths(&self) -> Option<(&[PathBuf], &Path)> {
+        self.drop_menu
+            .as_ref()
+            .map(|m| (m.sources.paths(), m.dest_dir.as_path()))
+    }
+
+    pub(crate) fn close_drop_menu(&mut self, op: Option<ui::views::DropOp>) {
+        use ui::views::DropOp;
+        let Some(m) = self.drop_menu.take() else {
+            return;
+        };
         self.drop_menu = self.queued_menus.pop_front();
+        if let Some(op) = op {
+            let dest_dir = m.dest_dir;
+            let job = self.submit_selected(m.sources, |sources| match op {
+                DropOp::Copy => OpRequest::Copy { sources, dest_dir },
+                DropOp::Move => OpRequest::Move { sources, dest_dir },
+                DropOp::Link => OpRequest::Link { sources, dest_dir },
+            });
+            if op == DropOp::Copy
+                && let Some(offer) = m.offer
+            {
+                self.drop_jobs.insert(job, offer);
+                return;
+            }
+        }
+        if let (Some(offer), Some(dnd)) = (m.offer, &self.native_dnd) {
+            dnd.settle_drop(offer, false);
+        }
     }
 
     fn draw_toasts(&mut self, ctx: &egui::Context) {
@@ -2611,28 +2622,22 @@ impl eframe::App for CockpitApp {
                     target,
                     shift,
                     alt,
-                    at: Instant::now(),
                 });
             }
-            self.pending_drops
-                .retain(|p| p.at.elapsed() < Duration::from_secs(15));
             for d in drops {
                 // target and modifiers as they were at release
-                let (target, shift, alt) =
-                    match self.pending_drops.iter().position(|p| p.id == d.id) {
-                        Some(i) => {
-                            let p = self.pending_drops.remove(i);
-                            (p.target, p.shift, p.alt)
-                        }
-                        None => (self.external_drop_target(&ctx, &chips, None), shift, alt),
-                    };
-                if d.paths.is_empty() {
+                let pending = self
+                    .pending_drops
+                    .iter()
+                    .position(|p| p.id == d.id)
+                    .map(|i| self.pending_drops.swap_remove(i));
+                let Some(p) = pending.filter(|_| !d.paths.is_empty()) else {
                     if let (Some(o), Some(dnd)) = (d.offer, &self.native_dnd) {
                         dnd.settle_drop(o, false);
                     }
                     continue;
-                }
-                self.external_drop(d.paths, target, d.moved || shift, alt, d.offer);
+                };
+                self.external_drop(d.paths, p.target, d.moved || p.shift, p.alt, d.offer);
             }
         }
         // drops delivered by winit (X11)
@@ -2652,7 +2657,7 @@ impl eframe::App for CockpitApp {
         // reaches the views or the shortcuts underneath
         if self.drop_menu.is_some() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.close_drop_menu(false);
+                self.close_drop_menu(None);
             }
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
@@ -2769,18 +2774,17 @@ fn tilde(path: &Path) -> String {
 /// A drop from another app released but not read yet: its target and modifiers at release.
 struct PendingDrop {
     id: u64,
-    target: Result<PathBuf, (bool, String)>,
+    target: Option<PathBuf>,
     shift: bool,
     alt: bool,
-    at: Instant,
 }
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
 struct DropMenu {
-    sources: Vec<PathBuf>,
+    sources: SelectedSources,
     dest_dir: PathBuf,
     pos: egui::Pos2,
-    /// Drop from another app, finished only when an operation is picked.
+    /// Drop from another app, finished only once the copy succeeds.
     offer: Option<crate::native_dnd::DropOffer>,
 }
 

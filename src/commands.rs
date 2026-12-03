@@ -211,7 +211,7 @@ pub enum Action {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
     },
-    TrashPaths(Vec<PathBuf>),
+    TrashPaths(crate::fs::ops::SelectedSources),
     DeletePaths(Vec<PathBuf>),
     /// Commit an inline/batch rename: (old path, new file name).
     RenameMany(Vec<(PathBuf, String)>),

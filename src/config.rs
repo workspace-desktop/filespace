@@ -426,6 +426,8 @@ mod tests {
     fn partial_config_loads_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
+        assert_eq!(c.drop_action, DropChoice::Ask);
+        assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
     }

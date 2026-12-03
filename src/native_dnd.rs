@@ -41,12 +41,14 @@ use wayland_client::{
 
 const URI_LIST: &str = "text/uri-list";
 /// Marks drags that Cockpit itself started; when one comes back over the window it turns
-/// into the internal drag again (folder, tab and sidebar targets, Move by default).
+/// into the internal drag again (folder, tab and sidebar targets).
 const OWN_MIME: &str = "application/x-cockpit-drag";
 const BTN_LEFT: u32 = 0x110;
 /// Outgoing data transfers running at once (see `wl_data_source::Event::Send`).
 static SENDS: AtomicUsize = AtomicUsize::new(0);
 const MAX_SENDS: usize = 8;
+/// Concurrent readers of incoming URI lists, each of which can buffer MAX_OFFER_BYTES.
+const MAX_READERS: usize = 4;
 /// Most files taken from one incoming drop.
 const MAX_DROP_PATHS: usize = 10_000;
 /// Upper bound for an incoming uri list; larger offers keep only their complete lines.
@@ -120,7 +122,7 @@ enum Incoming {
     Leave,
     /// Drop `id` released at (x, y); the app fixes its target now, before the list is read.
     DropBegin(f64, f64, u64),
-    Drop(f64, f64, NativeDrop),
+    Drop(NativeDrop),
     /// Our own drag entered (with its files, which may be gone from `Inner` by the time
     /// this is injected), left or was dropped onto the window.
     OwnEnter(f64, f64, Option<FileDrag>),
@@ -133,11 +135,8 @@ impl Shared {
         if let Ok(mut i) = self.inner.lock() {
             match e {
                 Incoming::Motion(..) => i.hovering = !i.own_hover,
-                Incoming::Leave | Incoming::Drop(..) => i.hovering = false,
-                Incoming::DropBegin(x, y, id) => {
-                    i.hovering = false;
-                    i.drops_begun.push((id, x, y));
-                }
+                Incoming::Leave | Incoming::DropBegin(..) => i.hovering = false,
+                Incoming::Drop(_) => {}
                 Incoming::OwnEnter(..) => (i.own_hover, i.hovering) = (true, false),
                 Incoming::OwnLeave | Incoming::OwnDrop(..) => i.own_hover = false,
             }
@@ -264,7 +263,7 @@ impl NativeDnd {
             .unwrap_or_default()
     }
 
-    /// Finish (`done`: an operation was started) or abandon a held copy offer. Finishing
+    /// Finish (`done`: the copy succeeded) or abandon a held copy offer. Finishing
     /// tells the source the drop succeeded; abandoning shows it as cancelled.
     pub fn settle_drop(&self, offer: DropOffer, done: bool) {
         let held = self.shared.inner.lock().ok().and_then(|mut i| {
@@ -305,7 +304,7 @@ impl NativeDnd {
             source.offer(mime.into());
         }
         source.offer(OWN_MIME.into());
-        source.set_actions(DndAction::Copy | DndAction::Move);
+        source.set_actions(DndAction::Copy);
         // recorded before the drag starts: a compositor that cancels at once clears it again
         if let Ok(mut i) = self.shared.inner.lock() {
             i.release_pending = true;
@@ -348,12 +347,12 @@ impl NativeDnd {
             match e {
                 Incoming::Motion(x, y) => raw.events.push(egui::Event::PointerMoved(to_pos(x, y))),
                 Incoming::Leave => raw.events.push(egui::Event::PointerGone),
-                Incoming::DropBegin(x, y, _) => {
+                Incoming::DropBegin(x, y, id) => {
+                    inner.drops_begun.push((id, x, y));
                     raw.events.push(egui::Event::PointerMoved(to_pos(x, y)))
                 }
-                Incoming::Drop(x, y, drop) => {
-                    raw.events.push(egui::Event::PointerMoved(to_pos(x, y)));
-                    raw.hovered_files.clear();
+                Incoming::Drop(drop) => {
+                    // A late read must not move the pointer or end a newer drag.
                     // not egui's `dropped_files`: that would merge overlapping drops
                     inner.drops.push(drop);
                 }
@@ -393,17 +392,6 @@ impl Drop for NativeDnd {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.shared.closing.store(true, Ordering::Release);
-        // drops still waiting for the user end as cancelled
-        let held = self
-            .shared
-            .inner
-            .lock()
-            .map(|mut i| std::mem::take(&mut i.held_offers))
-            .unwrap_or_default();
-        for (_, o) in held {
-            o.destroy();
-        }
-        let _ = self.conn.flush();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -417,6 +405,17 @@ impl Drop for NativeDnd {
         for w in workers {
             let _ = w.join();
         }
+        // drops still waiting for the user end as cancelled
+        let held = self
+            .shared
+            .inner
+            .lock()
+            .map(|mut i| std::mem::take(&mut i.held_offers))
+            .unwrap_or_default();
+        for (_, o) in held {
+            o.destroy();
+        }
+        let _ = self.conn.flush();
     }
 }
 
@@ -519,7 +518,7 @@ fn write_pipe(fd: OwnedFd, data: &[u8]) {
         return;
     }
     let (mut rest, deadline) = (data, Instant::now() + Duration::from_secs(10));
-    while !rest.is_empty() {
+    while !rest.is_empty() && Instant::now() < deadline {
         match f.write(rest) {
             Ok(0) => break,
             Ok(n) => rest = &rest[n..],
@@ -545,6 +544,9 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
         Instant::now() + Duration::from_secs(10),
     );
     loop {
+        if closing.load(Ordering::Acquire) || Instant::now() >= deadline {
+            return None;
+        }
         match r.read(&mut chunk) {
             Ok(0) => return Some(buf),
             Ok(n) => {
@@ -556,7 +558,7 @@ fn read_pipe(r: &mut std::io::PipeReader, limit: u64, closing: &AtomicBool) -> O
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if closing.load(Ordering::Acquire) || !wait_fd(r, libc::POLLIN, deadline) {
+                if !wait_fd(r, libc::POLLIN, deadline) {
                     return None;
                 }
             }
@@ -675,8 +677,14 @@ fn run(conn: &Connection, queue: &mut EventQueue<State>, state: &mut State, stop
         // SAFETY: `fds` is a valid array of one initialized pollfd for the duration of the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), 1, 100) };
         if n > 0 {
-            if guard.read().is_err() {
-                return;
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return,
             }
         } else if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
         {
@@ -907,7 +915,7 @@ impl Dispatch<WlDataDevice, ()> for State {
                     };
                     if let Some(drag) = own_drag {
                         offer.accept(serial, Some(OWN_MIME.into()));
-                        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Move);
+                        offer.set_actions(DndAction::Copy, DndAction::Copy);
                         state.offer = Some((offer, true));
                         state.own = true;
                         state.shared.push(Incoming::OwnEnter(x, y, Some(drag)));
@@ -976,9 +984,6 @@ impl Dispatch<WlDataDevice, ()> for State {
                     i.next_drop
                 });
                 let id = id.unwrap_or_default();
-                state
-                    .shared
-                    .push(Incoming::DropBegin(state.pos.0, state.pos.1, id));
                 receive_drop(conn.clone(), offer, state.pos, id, state.shared.clone());
             }
             wl_data_device::Event::Selection { id: Some(offer) } => offer.destroy(),
@@ -997,64 +1002,80 @@ fn receive_drop(
     id: u64,
     shared: Arc<Shared>,
 ) {
+    let mut workers = shared.workers.lock().unwrap();
+    workers.retain(|t| !t.is_finished());
+    if workers.len() >= MAX_READERS {
+        offer.destroy();
+        shared.push(Incoming::Leave);
+        return;
+    }
     let Ok((mut reader, writer)) = std::io::pipe() else {
         offer.destroy();
+        shared.push(Incoming::Leave);
         return;
     };
     offer.receive(URI_LIST.into(), writer.as_fd());
     let _ = conn.flush();
     drop(writer);
+    shared.push(Incoming::DropBegin(x, y, id));
     let sh = shared.clone();
-    let worker = std::thread::spawn(move || {
-        let read = read_pipe(&mut reader, MAX_OFFER_BYTES, &shared.closing);
-        let ok = read.is_some();
-        let buf = read.unwrap_or_default();
-        let action = offer
-            .data::<OfferData>()
-            .map_or(0, |d| d.action.load(Ordering::Acquire));
-        let moved = action == DndAction::Move.bits();
-        // no negotiated action is a cancelled drop: nothing to copy
-        let paths = if action == 0 || !ok {
-            Vec::new()
-        } else {
-            parse_uri_list(&buf)
-        };
-        // A copy is finished only once the app starts an operation (the drop menu may still be
-        // cancelled), so it is held. Finishing is a protocol error without an action, and a
-        // finished move lets the source delete its data before Cockpit's own move has run:
-        // moves are never finished (the source sees a cancel and keeps its files).
-        let held = if !paths.is_empty()
-            && action == DndAction::Copy.bits()
-            && !shared.closing.load(Ordering::Acquire)
-        {
-            shared.inner.lock().ok().map(|mut i| {
-                i.next_offer += 1;
-                let id = i.next_offer;
-                i.held_offers.push((id, offer.clone()));
-                DropOffer(id)
-            })
-        } else {
-            None
-        };
-        if held.is_none() {
-            offer.destroy();
-            let _ = conn.flush();
-        }
-        // an empty drop still ends the hover state
-        shared.push(Incoming::Drop(
-            x,
-            y,
-            NativeDrop {
+    let worker_offer = offer.clone();
+    let worker = std::thread::Builder::new()
+        .name("cockpit-dnd-read".into())
+        .spawn(move || {
+            let offer = worker_offer;
+            let read = read_pipe(&mut reader, MAX_OFFER_BYTES, &sh.closing);
+            let ok = read.is_some();
+            let buf = read.unwrap_or_default();
+            let action = offer
+                .data::<OfferData>()
+                .map_or(0, |d| d.action.load(Ordering::Acquire));
+            let moved = action == DndAction::Move.bits();
+            // no negotiated action is a cancelled drop: nothing to copy
+            let paths = if action == 0 || !ok {
+                Vec::new()
+            } else {
+                parse_uri_list(&buf)
+            };
+            // A copy is finished only once the copy succeeds (the drop menu may still be
+            // cancelled), so it is held. Finishing is a protocol error without an action, and a
+            // finished move lets the source delete its data before Cockpit's own move has run:
+            // moves are never finished (the source sees a cancel and keeps its files).
+            let held = if !paths.is_empty()
+                && action == DndAction::Copy.bits()
+                && !sh.closing.load(Ordering::Acquire)
+            {
+                sh.inner.lock().ok().map(|mut i| {
+                    i.next_offer += 1;
+                    let id = i.next_offer;
+                    i.held_offers.push((id, offer.clone()));
+                    DropOffer(id)
+                })
+            } else {
+                None
+            };
+            if held.is_none() {
+                offer.destroy();
+                let _ = conn.flush();
+            }
+            sh.push(Incoming::Drop(NativeDrop {
                 id,
                 paths,
                 moved,
                 offer: held,
-            },
-        ));
-    });
-    if let Ok(mut w) = sh.workers.lock() {
-        w.retain(|t| !t.is_finished());
-        w.push(worker);
+            }));
+        });
+    match worker {
+        Ok(worker) => workers.push(worker),
+        Err(_) => {
+            offer.destroy();
+            shared.push(Incoming::Drop(NativeDrop {
+                id,
+                paths: Vec::new(),
+                moved: false,
+                offer: None,
+            }));
+        }
     }
 }
 
@@ -1093,35 +1114,19 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
         None if rest.starts_with('/') => rest,
         None => return None,
     };
-    let b = path.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        match (
-            b[i],
-            b.get(i + 1).copied().and_then(hex),
-            b.get(i + 2).copied().and_then(hex),
-        ) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (c, ..) => {
-                out.push(c);
-                i += 1;
-            }
-        }
+    let bytes = crate::fs::clipboard::percent_decode(path);
+    if bytes.contains(&0) {
+        return None;
     }
-    Some(PathBuf::from(OsString::from_vec(out)))
+    Some(PathBuf::from(OsString::from_vec(bytes)))
 }
 
 /// Local paths of a `text/uri-list` body (RFC 2483: CRLF lines, `#` comments).
 pub fn parse_uri_list(data: &[u8]) -> Vec<PathBuf> {
     // a source could pack millions of tiny lines into the size limit: dedupe and cap
     let mut seen = std::collections::HashSet::new();
-    String::from_utf8_lossy(data)
-        .lines()
+    data.split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .filter_map(uri_to_path)
@@ -1208,6 +1213,8 @@ mod tests {
             vec![PathBuf::from("/a b"), "/c".into(), "/d#e".into()]
         );
         assert!(parse_uri_list(b"").is_empty());
+        // Malformed input must not be rewritten into another local filename.
+        assert!(parse_uri_list(b"file:///bad\xffname\nfile:///bad%00name").is_empty());
     }
 
     #[test]
