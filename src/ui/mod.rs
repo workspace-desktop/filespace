@@ -530,9 +530,40 @@ pub struct FileDrag {
     pub from_panel: PanelId,
 }
 
-/// The visible tab chips as `Vec<(PanelId, TabId, Rect)>`, written by the tab strips every
-/// frame and taken by the app: files dropped from other apps land in the folder of the chip
-/// under the drop position.
+/// Destination and bounds of a tab chip at paint time.
+#[derive(Clone)]
+pub struct DropTab {
+    pub panel: PanelId,
+    pub tab: crate::workspace::TabId,
+    pub rect: egui::Rect,
+    pub location: PathBuf,
+}
+
+impl DropTab {
+    pub fn destination(&self, ws: &crate::workspace::Workspace) -> Option<PathBuf> {
+        ws.panel(self.panel)?
+            .tabs
+            .iter()
+            .find(|t| t.id == self.tab && t.location == self.location)
+            .map(|t| t.location.clone())
+    }
+}
+
+#[test]
+fn navigated_tab_rejects_drop_on_old_chip() {
+    let mut ws = crate::workspace::Workspace::new("/a".into(), Default::default());
+    let chip = DropTab {
+        panel: ws.focused,
+        tab: ws.tab().id,
+        rect: egui::Rect::ZERO,
+        location: ws.tab().location.clone(),
+    };
+    assert_eq!(chip.destination(&ws), Some("/a".into()));
+    ws.tab_mut().location = "/b".into();
+    assert_eq!(chip.destination(&ws), None);
+}
+
+/// Visible tab chips recorded by the last paint pass.
 pub fn drop_tab_id() -> egui::Id {
     egui::Id::new("cockpit_tab_under_pointer")
 }
