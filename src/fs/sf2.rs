@@ -54,6 +54,14 @@ pub(crate) fn write(
     {
         return Err("Invalid SoundFont table size".into());
     }
+    // Bound the PCM before constructing the nested RIFF buffers. Include the
+    // interpolation guard appended to each instrument in the sample offsets.
+    let points = instruments
+        .iter()
+        .try_fold(0usize, |n, s| n.checked_add(s.pcm.len())?.checked_add(46));
+    if points.is_none_or(|n| n > 8 * 1024 * 1024) {
+        return Err("Generated SoundFont exceeds 16 MiB of sample data".into());
+    }
     let mut phdr = Vec::new();
     let mut pbag = Vec::new();
     let mut pgen = Vec::new();

@@ -8,6 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 const MAX_FONT: u64 = 384 * 1024 * 1024;
+// Peak pairs in FluidR3 GM and GeneralUser GS are 720 and 1,153 respectively.
+const MAX_NOTE_PAIRS: usize = 4096;
+const MAX_REGIONS: usize = 32_768;
 const BASIC: &str = "built-in basic synth (choose a SoundFont in Options for real instruments)";
 
 pub(super) fn basic_bank() -> Result<Vec<u8>, String> {
@@ -134,6 +137,17 @@ fn valid_layout(mut data: &[u8]) -> Option<()> {
                     if !field.len().is_multiple_of(width) || field.len() / width > 65536 {
                         return None;
                     }
+                    // A global zone's generators are reapplied to every local zone.
+                    // SF2 defines fewer than 64 generator operators per zone.
+                    if matches!(id, b"ibag" | b"pbag")
+                        && field.windows(8).step_by(4).any(|r| {
+                            let a = u16::from_le_bytes([r[0], r[1]]);
+                            let b = u16::from_le_bytes([r[4], r[5]]);
+                            b.saturating_sub(a) > 64
+                        })
+                    {
+                        return None;
+                    }
                     if let Some(i) = index
                         && !field
                             .chunks_exact(width)
@@ -148,6 +162,36 @@ fn valid_layout(mut data: &[u8]) -> Option<()> {
         }
     }
     Some(())
+}
+
+fn validate_regions(font: &SoundFont) -> Result<(), String> {
+    let instruments = font.get_instruments();
+    let presets = font.get_presets();
+    let regions = instruments
+        .iter()
+        .map(|i| i.get_regions().len())
+        .sum::<usize>()
+        + presets.iter().map(|p| p.get_regions().len()).sum::<usize>();
+    if regions > MAX_REGIONS {
+        return Err(format!("SoundFont exceeds {MAX_REGIONS} total regions"));
+    }
+    for preset in presets {
+        let mut pairs = 0;
+        for region in preset.get_regions() {
+            // Even an instrument with zero local regions costs one outer-loop visit.
+            pairs += instruments[region.get_instrument_id()]
+                .get_regions()
+                .len()
+                .max(1);
+            if pairs > MAX_NOTE_PAIRS {
+                return Err(format!(
+                    "SoundFont preset {} exceeds {MAX_NOTE_PAIRS} region pairs per note",
+                    preset.get_name()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Cache {
@@ -179,6 +223,7 @@ impl Cache {
         let font = std::panic::catch_unwind(|| SoundFont::new(&mut bytes.as_slice()))
             .map_err(|_| "Damaged SoundFont tables")?
             .map_err(|e| e.to_string())?;
+        validate_regions(&font)?;
         let font = Arc::new(font);
         self.0 = Some((key, font.clone()));
         Ok(font)
@@ -189,6 +234,7 @@ impl Cache {
         }
         let font =
             Arc::new(SoundFont::new(&mut basic_bank()?.as_slice()).map_err(|e| e.to_string())?);
+        validate_regions(&font)?;
         self.0 = Some((Key::Basic, font.clone()));
         Ok(font)
     }
@@ -370,6 +416,65 @@ mod tests {
             assert_eq!(load().label, "valid.sf2");
             fs::remove_dir_all(place).unwrap();
         }
+    }
+
+    /// Fold the one-zone writer's headers into a single layered preset and
+    /// instrument, keeping the original bags, generators and sample guards.
+    fn layered_bank(layers: usize, samples: usize) -> Vec<u8> {
+        let instruments: Vec<_> = (0..samples)
+            .map(|_| Instrument {
+                name: "layer",
+                pcm: vec![0; 128],
+                rate: 48_000,
+                root_key: 60,
+                sustain_loop: None,
+                envelope: [0; 4],
+            })
+            .collect();
+        let presets: Vec<_> = (0..layers)
+            .map(|_| Preset {
+                name: "ensemble",
+                bank: 0,
+                program: 0,
+                instrument: 0,
+            })
+            .collect();
+        let mut bytes = sf2::write(&instruments, &presets).unwrap();
+        let pdta = bytes.windows(4).position(|w| w == b"pdta").unwrap();
+        for (id, width, count) in [(b"phdr", 38, layers), (b"inst", 22, samples)] {
+            let at = pdta + bytes[pdta..].windows(4).position(|w| w == id).unwrap();
+            bytes.drain(at + 8 + width..at + 8 + width * count);
+            bytes[at + 4..at + 8].copy_from_slice(&(2 * width as u32).to_le_bytes());
+        }
+        let size = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&(size - 8).to_le_bytes());
+        bytes[pdta - 4..pdta].copy_from_slice(&(size - pdta as u32).to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn layered_neighbor_is_checked_before_playback_and_falls_back_with_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("ensemble.mid");
+        let path = song.with_extension("sf2");
+        fs::write(&path, layered_bank(4, 8)).unwrap();
+        let load = || resolve(Path::new(""), &song, &[], &mut Cache::default()).unwrap();
+        let ok = load();
+        assert_eq!(ok.label, "ensemble.sf2");
+        assert_eq!(ok.font.get_presets()[0].get_regions().len(), 4);
+        assert_eq!(ok.font.get_instruments()[0].get_regions().len(), 8);
+
+        fs::write(&path, layered_bank(65, 64)).unwrap();
+        let started = std::time::Instant::now();
+        let fallback = load();
+        assert_eq!(fallback.label, BASIC);
+        assert!(
+            fallback
+                .warning
+                .unwrap()
+                .contains("4096 region pairs per note")
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
     }
 
     #[test]
