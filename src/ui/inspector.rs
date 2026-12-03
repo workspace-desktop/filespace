@@ -1978,6 +1978,7 @@ fn player_view(
             playback.playing,
             volume,
             4,
+            video,
         )
     });
     let status = player.status();

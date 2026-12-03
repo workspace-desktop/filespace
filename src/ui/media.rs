@@ -32,7 +32,7 @@ pub struct Player {
 impl Player {
     #[allow(dead_code)] // GPUI and integration tests use automatic decoder threading.
     pub fn new(ctx: &egui::Context, path: PathBuf, playing: bool, volume: f64) -> Self {
-        Self::with_decoder_threads(ctx, path, playing, volume, 0)
+        Self::with_decoder_threads(ctx, path, playing, volume, 0, true)
     }
     /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
     /// Measure both active and retained RAM: a smaller decode queue does not guarantee
@@ -43,6 +43,7 @@ impl Player {
         playing: bool,
         volume: f64,
         decoder_threads: usize,
+        video: bool,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(Status::default()));
@@ -64,6 +65,7 @@ impl Player {
                         playing,
                         volume,
                         decoder_threads,
+                        video,
                     },
                     rx,
                     &out,
@@ -228,7 +230,7 @@ impl Drop for Engine {
     }
 }
 impl Engine {
-    fn new(paused: bool, volume: f64, decoder_threads: usize) -> Result<Self, String> {
+    fn new(options: StartOptions) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -243,17 +245,18 @@ impl Engine {
             ("config", "no"),
             ("terminal", "no"),
             ("vo", "libmpv"),
+            ("vid", if options.video { "auto" } else { "no" }),
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("audio-display", "no"),
             // Frame threading retains full-resolution surfaces despite the smaller
             // rendered preview. Let each frontend choose its measured memory budget.
-            ("vd-lavc-threads", &decoder_threads.to_string()),
+            ("vd-lavc-threads", &options.decoder_threads.to_string()),
             ("ytdl", "no"),
             ("load-scripts", "no"),
             ("input-default-bindings", "no"),
-            ("pause", if paused { "yes" } else { "no" }),
-            ("volume", &volume.to_string()),
+            ("pause", if options.playing { "no" } else { "yes" }),
+            ("volume", &options.volume.to_string()),
         ] {
             let (name, value) = (CString::new(name).unwrap(), CString::new(value).unwrap());
             let result = unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
@@ -285,8 +288,10 @@ impl Engine {
                 data: std::ptr::null_mut(),
             },
         ];
-        if unsafe { (engine.api.render_create)(&mut engine.renderer, handle, params.as_mut_ptr()) }
-            < 0
+        if options.video
+            && unsafe {
+                (engine.api.render_create)(&mut engine.renderer, handle, params.as_mut_ptr())
+            } < 0
         {
             return Err("This libmpv build cannot render embedded video".into());
         }
@@ -315,6 +320,7 @@ impl Engine {
 }
 
 struct StartOptions {
+    video: bool,
     playing: bool,
     volume: f64,
     decoder_threads: usize,
@@ -333,7 +339,7 @@ fn run(
     // file replacement races and prevents opening a FIFO disguised as a media file.
     let file = crate::fs::launch::open_regular_file(&path)
         .map_err(|e| format!("Cannot open media: {e}"))?;
-    let engine = Engine::new(!options.playing, options.volume, options.decoder_threads)?;
+    let engine = Engine::new(options)?;
     let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
     engine.command(&[c"loadfile", &input])?;
     let mut status = Status::default();
@@ -398,7 +404,9 @@ fn run(
                 _ => {}
             }
         }
-        if unsafe { (engine.api.render_update)(engine.renderer) } & 1 != 0 {
+        if !engine.renderer.is_null()
+            && unsafe { (engine.api.render_update)(engine.renderer) } & 1 != 0
+        {
             // Bound software conversion and upload cost independently of source resolution.
             let width = (640.0_f64 * aspect).min(960.0).round() as usize;
             let height = (width as f64 / aspect).round().max(1.0) as usize;
@@ -532,7 +540,7 @@ mod tests {
             .parse()
             .unwrap();
         let ctx = egui::Context::default();
-        let player = Player::with_decoder_threads(&ctx, path, true, 0., 4);
+        let player = Player::with_decoder_threads(&ctx, path, true, 0., 4, true);
         wait(&player, |status| {
             status.position > 0.3 && status.texture.is_some()
         });
