@@ -2149,6 +2149,7 @@ fn player_view(
                     if playback.playing
                         && playback.zoom.zoomed()
                         && playback.playhead_visible
+                        && playback.zoom_changed != now
                         && pf > playback.zoom.end
                     {
                         playback
@@ -2236,7 +2237,8 @@ fn player_view(
                             egui::Stroke::new(2., Color32::WHITE),
                         );
                     }
-                    if (hit.clicked() || hit.dragged())
+                    if !hit.double_clicked()
+                        && (hit.clicked() || hit.dragged())
                         && dur > 0.0
                         && let Some(pos) = hit.interact_pointer_pos()
                     {
@@ -2293,6 +2295,8 @@ fn player_view(
                                 .pan(start.clamp(0.0, span) - playback.zoom.start);
                         }
                         if playback.zoom != z {
+                            playback.playhead_visible =
+                                (playback.zoom.start..=playback.zoom.end).contains(&pf);
                             playback.zoom_changed = now;
                             ui.ctx().request_repaint();
                         }
