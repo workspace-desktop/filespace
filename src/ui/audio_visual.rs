@@ -34,6 +34,16 @@ pub const TOO_LONG: &str =
     "Audio visualization is limited to tracks up to 30 minutes. Playback is still available.";
 const H: usize = 320;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;
+type Pixels = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
+
+fn upload(ctx: &egui::Context, name: &str, width: usize, rgba: &[u8]) -> egui::TextureHandle {
+    ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied([width, H], rgba),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
 /// Single picture without caching (the GPUI frontend).
 #[derive(Default)]
 #[allow(dead_code)]
@@ -96,15 +106,65 @@ pub struct VisualKey {
     pub mode: AudioView,
 }
 
-/// Total whole-track slots, including the current file, hover and four arrow neighbors.
-const CACHE_LIMIT: usize = 6;
-/// Neighbor pictures rendered at the same time (the current file always starts at once).
+/// Three views of the selected track plus the hover target and four arrow neighbors.
+const NEIGHBOR_LIMIT: usize = 5;
+const CACHE_LIMIT: usize = 3 + NEIGHBOR_LIMIT;
 const PREFETCH_PARALLEL: usize = 2;
+const DEBOUNCE: Duration = Duration::from_millis(100);
+
+fn tracker_module(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "mod"
+                    | "xm"
+                    | "s3m"
+                    | "it"
+                    | "mptm"
+                    | "mtm"
+                    | "stm"
+                    | "669"
+                    | "far"
+                    | "ult"
+                    | "amf"
+                    | "okt"
+                    | "med"
+                    | "umx"
+            )
+        })
+}
+
+/// The first key is the foreground request when there is a selection. The remaining
+/// keys are considered in order once the foreground has produced a picture or error.
+fn load_order(current: Option<&VisualKey>, neighbors: &[VisualKey]) -> Vec<VisualKey> {
+    let mut keys = Vec::with_capacity(CACHE_LIMIT);
+    if let Some(key) = current {
+        keys.push(key.clone());
+        for mode in [AudioView::Waveform, AudioView::Spectrogram, AudioView::None] {
+            if mode != key.mode && !tracker_module(&key.path) {
+                keys.push(VisualKey {
+                    mode,
+                    ..key.clone()
+                });
+            }
+        }
+    }
+    for key in neighbors.iter().take(NEIGHBOR_LIMIT) {
+        if !tracker_module(&key.path) && !keys.contains(key) {
+            keys.push(key.clone());
+        }
+    }
+    keys
+}
 
 struct Slot {
     key: VisualKey,
     cancel: Arc<AtomicBool>,
-    result: ResultSlot,
+    result: Option<Result<egui::TextureHandle, String>>,
+    pixels: Pixels,
+    created: Instant,
     started: bool,
     /// Shown at least once (kept in the visited LRU once finished).
     visited: bool,
@@ -112,29 +172,56 @@ struct Slot {
 }
 impl Slot {
     fn done(&self) -> bool {
-        self.result.lock().map(|r| r.is_some()).unwrap_or(true)
+        self.result.is_some()
     }
     fn ok(&self) -> bool {
-        self.result.lock().is_ok_and(|r| matches!(*r, Some(Ok(_))))
+        matches!(self.result, Some(Ok(_)))
     }
-    fn start(&mut self, delay: Duration, ctx: &egui::Context) {
+    fn poll(
+        &mut self,
+        ctx: &egui::Context,
+        cover: &mut impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
+    ) {
+        if let Some(result) = self.pixels.lock().unwrap().take() {
+            self.result = Some(result.map(|rgba| upload(ctx, "audio-visual", W, &rgba)));
+        }
+        if self.done() || (self.started && self.key.mode != AudioView::None) {
+            return;
+        }
+        let delay = DEBOUNCE.saturating_sub(self.created.elapsed());
+        if !delay.is_zero() {
+            ctx.request_repaint_after(delay);
+        }
+        if self.key.mode == AudioView::None {
+            use super::assets::Asset;
+            // A shared image cache clear or invalidation cancels its original job.
+            if self.cancel.load(Ordering::Relaxed) {
+                self.cancel = Default::default();
+            }
+            let result = match cover(&self.key, &self.cancel, delay.is_zero()) {
+                Asset::Ready { tex, .. } => Ok(tex),
+                Asset::None | Asset::Failed(_) => Err("No cover art".into()),
+                Asset::Loading => {
+                    self.started = delay.is_zero();
+                    return;
+                }
+            };
+            self.result = Some(result);
+            self.started = true;
+            return;
+        }
+        if !delay.is_zero() {
+            return;
+        }
         self.started = true;
         let (key, cancel, out, ctx) = (
             self.key.clone(),
             self.cancel.clone(),
-            self.result.clone(),
+            self.pixels.clone(),
             ctx.clone(),
         );
         std::thread::spawn(move || {
-            // debounce: holding an arrow key passes through many files
-            std::thread::sleep(delay);
-            let result = render(&key.path, key.mode, None, W, &cancel).map(|rgba| {
-                ctx.load_texture(
-                    "audio-visual",
-                    egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba),
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+            let result = render(&key.path, key.mode, None, W, &cancel);
             if !cancel.load(Ordering::Relaxed) {
                 *out.lock().unwrap() = Some(result);
                 crate::ui::wake::request(&ctx);
@@ -155,116 +242,91 @@ pub struct AudioCache {
     clock: u64,
 }
 impl AudioCache {
-    /// Make `current` the shown picture and keep `neighbors` warm. Call every frame the
-    /// picture is visible; returns the current result once it is ready.
-    pub fn sync(
-        &mut self,
-        current: &VisualKey,
-        neighbors: &[VisualKey],
-        ctx: &egui::Context,
-    ) -> Option<Result<egui::TextureHandle, String>> {
-        self.update(Some(current), neighbors, ctx)
-    }
-    /// Stop unfinished renders (the inspector closed); finished pictures stay cached.
+    /// Stop unfinished renders when the Inspector closes.
     pub fn cancel_unfinished(&mut self) {
-        self.slots.retain(|s| s.visited && s.ok());
+        self.slots
+            .retain(|s| s.visited && s.key.mode != AudioView::None && s.ok());
     }
-    /// Keep `wanted` warm while no audio file is shown (e.g. a hovered file next to a folder
-    /// or text selection).
-    pub fn prefetch(&mut self, wanted: &[VisualKey], ctx: &egui::Context) {
-        self.update(None, wanted, ctx);
-    }
-    pub fn prefetch_loading(
-        &mut self,
-        loading: Option<VisualKey>,
-        mut wanted: Vec<VisualKey>,
-        ctx: &egui::Context,
-    ) {
-        if let Some(key) = loading {
-            wanted.insert(0, key);
-        }
-        self.prefetch(&wanted, ctx);
-    }
-    fn update(
+
+    pub fn update(
         &mut self,
         current: Option<&VisualKey>,
         neighbors: &[VisualKey],
         ctx: &egui::Context,
+        mut cover: impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
     ) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
-        let budget = CACHE_LIMIT - usize::from(current.is_some());
-        let neighbors = &neighbors[..neighbors.len().min(budget)];
-        let wanted = |k: &VisualKey| current == Some(k) || neighbors.contains(k);
-        // unfinished, failed or never-shown pictures that are no longer adjacent are dropped
-        // (cancelled; failures are retried on the next visit)
+        let wanted = load_order(current, neighbors);
         self.slots.retain(|s| {
             let revisiting_failure =
                 current == Some(&s.key) && s.visited && s.used != clock - 1 && s.done() && !s.ok();
-            !revisiting_failure && (wanted(&s.key) || (s.visited && s.ok()))
+            !revisiting_failure
+                && (wanted.contains(&s.key)
+                    || (s.visited && s.key.mode != AudioView::None && s.ok()))
         });
-        for k in current.into_iter().chain(neighbors) {
-            if !self.slots.iter().any(|s| &s.key == k) {
-                let slot = Slot {
-                    key: k.clone(),
-                    cancel: Default::default(),
-                    result: Default::default(),
-                    started: false,
-                    visited: false,
-                    used: clock,
-                };
-                self.slots.push(slot);
-            }
-        }
-        let current_done = match current {
-            Some(current) => {
-                let i = self.slots.iter().position(|s| &s.key == current)?;
-                let cur = &mut self.slots[i];
-                (cur.visited, cur.used) = (true, clock);
-                if !cur.started {
-                    cur.start(Duration::from_millis(100), ctx);
-                }
-                cur.done()
-            }
-            None => true,
-        };
-        while self.slots.len() > CACHE_LIMIT {
-            let Some(oldest) = self
+        // Make room before admitting new keys. Only finished, previously shown LRU
+        // entries outside this frame's working set are eviction candidates.
+        let missing = wanted
+            .iter()
+            .filter(|k| !self.slots.iter().any(|s| &s.key == *k))
+            .count();
+        while self.slots.len() + missing > CACHE_LIMIT {
+            let oldest = self
                 .slots
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !wanted(&s.key))
+                .filter(|(_, s)| !wanted.contains(&s.key))
                 .min_by_key(|(_, s)| s.used)
-                .map(|(i, _)| i)
-            else {
-                break;
-            };
+                .unwrap()
+                .0;
             self.slots.remove(oldest);
         }
-        if current_done {
-            let mut running = self
-                .slots
-                .iter()
-                .filter(|s| current != Some(&s.key) && s.started && !s.done())
-                .count();
-            for n in neighbors {
-                if running >= PREFETCH_PARALLEL {
-                    break;
-                }
-                if let Some(s) = self.slots.iter_mut().find(|s| &s.key == n && !s.started) {
-                    s.start(Duration::ZERO, ctx);
+        for key in &wanted {
+            if !self.slots.iter().any(|s| &s.key == key) {
+                self.slots.push(Slot {
+                    key: key.clone(),
+                    cancel: Default::default(),
+                    result: Default::default(),
+                    pixels: Default::default(),
+                    created: Instant::now(),
+                    started: false,
+                    visited: false,
+                    used: clock,
+                });
+            }
+        }
+        for slot in &mut self.slots {
+            if slot.started && !slot.done() {
+                slot.poll(ctx, &mut cover);
+            }
+        }
+        let mut running = self
+            .slots
+            .iter()
+            .filter(|s| current != Some(&s.key) && s.started && !s.done())
+            .count();
+        let mut foreground_ready = true;
+        let mut picture = None;
+        for key in &wanted {
+            let slot = self.slots.iter_mut().find(|s| &s.key == key).unwrap();
+            let foreground = current == Some(key);
+            if !slot.started && (foreground || (foreground_ready && running < PREFETCH_PARALLEL)) {
+                slot.poll(ctx, &mut cover);
+                if !foreground && slot.started && !slot.done() {
                     running += 1;
                 }
             }
+            if current.is_some_and(|c| c.path == key.path && c.version == key.version) {
+                slot.used = clock;
+            }
+            if foreground {
+                slot.visited = true;
+                picture = slot.result.clone();
+                foreground_ready = picture.is_some();
+            }
         }
-        let current = current?;
-        self.slots
-            .iter()
-            .find(|s| &s.key == current)?
-            .result
-            .lock()
-            .ok()?
-            .clone()
+        picture
     }
     /// Pictures held (finished or in progress).
     #[cfg(test)]
@@ -297,7 +359,7 @@ pub struct DetailVisual {
     failed: bool,
     retried: bool,
     cancel: Arc<AtomicBool>,
-    result: Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>,
+    result: Pixels,
     shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
 }
 impl Drop for DetailVisual {
@@ -346,14 +408,7 @@ impl DetailVisual {
                 Some((start, end - start)),
                 width,
                 &cancel,
-            )
-            .map(|rgba| {
-                ctx.load_texture(
-                    "audio-detail",
-                    egui::ColorImage::from_rgba_unmultiplied([width, H], &rgba),
-                    egui::TextureOptions::LINEAR,
-                )
-            });
+            );
             if !cancel.load(Ordering::Relaxed) {
                 *out.lock().unwrap() = Some(result);
                 crate::ui::wake::request(&ctx);
@@ -373,7 +428,7 @@ impl DetailVisual {
     /// Choose a detail span only when the previous request no longer covers the view and
     /// its look-ahead at sufficient resolution. Keep an overlapping in-flight follow render.
     pub fn next_window(
-        &self,
+        &mut self,
         key: &VisualKey,
         view: std::ops::Range<f64>,
         duration: f64,
@@ -386,28 +441,60 @@ impl DetailVisual {
         // floor limits steady playback to two new spans per second even at maximum zoom.
         let ahead = if following { len.max(0.5) } else { 0.0 };
         let width = |s, e| detail_width(px, len, s, e, texture_limit);
+        let covers = |s: f64, e: f64, w: usize| {
+            w as f64 >= width(s, e) as f64 * 0.9
+                && s <= view.start + 1e-6
+                && e >= (view.end + ahead).min(duration) - 1e-6
+        };
         if let Some((_, s, e, w)) = self.request.as_ref().filter(|r| &r.0 == key) {
             let sharp = *w as f64 >= width(*s, *e) as f64 * 0.9;
-            if sharp && *s <= view.start + 1e-6 && *e >= (view.end + ahead).min(duration) - 1e-6 {
+            if covers(*s, *e, *w) {
                 return (self.failed && !self.retried).then_some((*s, *e, *w));
             }
             if following && sharp && self.pending && *e > view.start && *s < view.end {
                 return None;
             }
         }
+        if let Some((shown, start, end, tex)) = &self.shown
+            && shown == key
+            && covers(*start, *end, tex.size()[0])
+        {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.request = Some((key.clone(), *start, *end, tex.size()[0]));
+            self.result = Default::default();
+            self.pending = false;
+            self.failed = false;
+            self.retried = false;
+            return None;
+        }
         let start = (view.start - len * 0.25).max(0.0);
         let end = (view.end + (2.0 * ahead).max(len * 0.25)).min(duration);
         Some((start, end, width(start, end)))
     }
     /// The newest finished picture for `key` and its window.
-    pub fn ready(&mut self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
-        if let Some((k, start, end, _)) = &self.request
+    pub fn ready(
+        &mut self,
+        key: &VisualKey,
+        view: std::ops::Range<f64>,
+        ctx: &egui::Context,
+    ) -> Option<(f64, f64, egui::TextureHandle)> {
+        if let Some((k, start, end, width)) = &self.request
+            && k == key
+            && *end > view.start
+            && *start < view.end
             && let Ok(mut r) = self.result.lock()
             && let Some(result) = r.take()
         {
             self.pending = false;
             match result {
-                Ok(tex) => self.shown = Some((k.clone(), *start, *end, tex)),
+                Ok(rgba) => {
+                    self.shown = Some((
+                        k.clone(),
+                        *start,
+                        *end,
+                        upload(ctx, "audio-detail", *width, &rgba),
+                    ))
+                }
                 Err(_) => self.failed = true,
             }
         }
@@ -841,6 +928,24 @@ mod tests {
         }
     }
 
+    impl AudioCache {
+        fn sync(
+            &mut self,
+            key: &VisualKey,
+            neighbors: &[VisualKey],
+            ctx: &egui::Context,
+        ) -> Option<Result<egui::TextureHandle, String>> {
+            self.update(Some(key), neighbors, ctx, |_, _, _| {
+                super::super::assets::Asset::None
+            })
+        }
+        fn prefetch(&mut self, neighbors: &[VisualKey], ctx: &egui::Context) {
+            self.update(None, neighbors, ctx, |_, _, _| {
+                super::super::assets::Asset::None
+            });
+        }
+    }
+
     #[test]
     fn prefetched_neighbor_survives_inspector_loading_pass() {
         let ctx = egui::Context::default();
@@ -858,24 +963,27 @@ mod tests {
             .iter()
             .find(|s| s.key == b)
             .unwrap()
-            .result
+            .cancel
             .clone();
         // Finish A so the normal scheduler starts B's render.
-        *cache.slots[0].result.lock().unwrap() = Some(Err("fixture".into()));
+        cache.slots[0].result = Some(Err("fixture".into()));
+        for slot in &mut cache.slots {
+            slot.created -= DEBOUNCE;
+        }
         cache.sync(&a, std::slice::from_ref(&b), &ctx);
         assert!(cache.slots.iter().any(|s| s.key == b && s.started));
         // The views moved the cursor to B after drawing the Inspector. Its
         // inspection is pending, and its freshly computed neighbors exclude B.
-        cache.prefetch_loading(Some(b.clone()), vec![a.clone(), c.clone()], &ctx);
+        // The same foreground update now runs during inspection and after metadata arrives.
         cache.sync(&b, &[a, c], &ctx);
         let selected = cache.slots.iter().find(|s| s.key == b).unwrap();
         assert!(
-            Arc::ptr_eq(&prefetched, &selected.result),
+            Arc::ptr_eq(&prefetched, &selected.cancel),
             "render was replaced"
         );
     }
     #[test]
-    fn cache_keeps_six_visited_and_drops_unvisited_neighbors() {
+    fn cache_bounds_visited_and_drops_unvisited_neighbors() {
         if crate::fs::launch::find_in_path("ffmpeg").is_none()
             || crate::fs::launch::find_in_path("ffprobe").is_none()
         {
@@ -900,7 +1008,7 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        for n in (0..10).chain(20..23).chain([30]) {
+        for n in (0..10).chain(20..26).chain([30]) {
             std::fs::copy(&tone, dir.join(format!("{n}.wav"))).unwrap();
         }
         let ctx = egui::Context::default();
@@ -922,7 +1030,11 @@ mod tests {
         }
         assert_eq!(cache.len(), CACHE_LIMIT);
         // neighbors are added; unvisited ones vanish once they are no longer adjacent
-        wait(&mut cache, &key(20), &[key(21), key(22)]);
+        let neighbors: Vec<_> = (21..=25).map(key).collect();
+        wait(&mut cache, &key(20), &neighbors);
+        for wanted in load_order(Some(&key(20)), &neighbors) {
+            assert!(cache.slots.iter().any(|s| s.key == wanted));
+        }
         assert_eq!(cache.len(), CACHE_LIMIT);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         wait(&mut cache, &key(30), &[]);
@@ -942,12 +1054,47 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let hovered = cache.slots.iter().find(|s| s.key == key(22)).unwrap();
-        let cached = hovered.result.lock().unwrap().clone().unwrap().unwrap();
-        cache.prefetch_loading(Some(key(22)), vec![key(21)], &ctx);
+        let cached = hovered.result.clone().unwrap().unwrap();
         assert_eq!(
             cache.sync(&key(22), &[], &ctx).unwrap().unwrap().id(),
             cached.id()
         );
+        let alternate = VisualKey {
+            mode: AudioView::Spectrogram,
+            ..key(22)
+        };
+        let start = Instant::now();
+        while !cache.slots.iter().any(|s| s.key == alternate && s.ok()) {
+            cache.sync(&key(22), &[], &ctx);
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tex = cache
+            .slots
+            .iter()
+            .find(|s| s.key == alternate)
+            .unwrap()
+            .result
+            .clone()
+            .unwrap()
+            .unwrap();
+        ctx.tex_manager().write().take_delta().clear();
+        for _ in 0..4 {
+            assert_eq!(
+                cache.sync(&alternate, &[], &ctx).unwrap().unwrap().id(),
+                tex.id()
+            );
+            assert_eq!(
+                cache.sync(&key(22), &[], &ctx).unwrap().unwrap().id(),
+                cached.id()
+            );
+        }
+        let mut delta = ctx.tex_manager().write().take_delta();
+        assert!(
+            delta.set.is_empty(),
+            "warm view switches uploaded a texture"
+        );
+        delta.clear();
         cache.prefetch(&[key(21)], &ctx);
         assert!(cache.slots.iter().any(|s| s.key == key(21)));
         cache.prefetch(&[], &ctx);
@@ -979,15 +1126,24 @@ mod tests {
         };
         let mut cache = AudioCache::default();
         cache.sync(&a, &[], &ctx);
-        let first = cache.slots[0].result.clone();
-        *first.lock().unwrap() = Some(Err("fixture".into()));
+        let first = cache.slots[0].cancel.clone();
+        cache.slots[0].result = Some(Err("fixture".into()));
         cache.sync(&b, std::slice::from_ref(&a), &ctx);
         cache.sync(&a, &[], &ctx);
-        let second = cache.slots[0].result.clone();
+        let second = cache
+            .slots
+            .iter()
+            .find(|s| s.key == a)
+            .unwrap()
+            .cancel
+            .clone();
         assert!(!Arc::ptr_eq(&first, &second));
-        *second.lock().unwrap() = Some(Err("fixture".into()));
+        cache.slots.iter_mut().find(|s| s.key == a).unwrap().result = Some(Err("fixture".into()));
         assert!(cache.sync(&a, &[], &ctx).unwrap().is_err());
-        assert!(Arc::ptr_eq(&second, &cache.slots[0].result));
+        assert!(Arc::ptr_eq(
+            &second,
+            &cache.slots.iter().find(|s| s.key == a).unwrap().cancel
+        ));
     }
 
     #[test]
@@ -1005,7 +1161,7 @@ mod tests {
         for retried in [false, true] {
             let previous = detail.result.clone();
             *previous.lock().unwrap() = Some(Err("fixture".into()));
-            detail.ready(&key);
+            detail.ready(&key, 0.0..1.0, &ctx);
             assert!(detail.failed);
             detail.request(&key, 0., 1., width, &ctx);
             assert_eq!(Arc::ptr_eq(&previous, &detail.result), retried);
