@@ -4,9 +4,9 @@ mod bank;
 
 use crate::fs::tracker::{FRAME_BYTES, SAMPLE_RATE};
 use midly::{Format, MetaMessage, Timing, TrackEventKind};
-use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use rustysynth::{Synthesizer, SynthesizerSettings};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::{
@@ -33,11 +33,54 @@ pub fn is_midi_name(path: &Path) -> bool {
 
 /// Probe the open descriptor without changing the offset used by the decoder.
 pub fn has_header(file: &File) -> bool {
-    let mut head = [0; 12];
-    file.read_at(&mut head, 0).is_ok_and(|n| {
-        head[..n].starts_with(b"MThd")
-            || (n == 12 && &head[..4] == b"RIFF" && &head[8..] == b"RMID")
-    })
+    let mut head = [0; 14];
+    let Ok(n) = file.read_at(&mut head, 0) else {
+        return false;
+    };
+    if n >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"RMID" {
+        return true;
+    }
+    if n != 14 || &head[..8] != b"MThd\0\0\0\x06" {
+        return false;
+    }
+    let format = u16::from_be_bytes([head[8], head[9]]);
+    let tracks = u16::from_be_bytes([head[10], head[11]]);
+    let division = u16::from_be_bytes([head[12], head[13]]);
+    let valid_division = if division & 0x8000 == 0 {
+        division != 0
+    } else {
+        matches!(head[12] as i8, -24 | -25 | -29 | -30) && head[13] != 0
+    };
+    matches!((format, tracks), (0, 1) | (1 | 2, 1..)) && valid_division
+}
+
+/// Both preview workers use the same classification, including the parse fallback.
+/// A module title can even contain the entire 14-byte SMF header.
+pub(crate) enum Sequence {
+    Midi(Song),
+    Module,
+    Other,
+}
+
+pub(crate) fn classify(file: &File, path: &Path, cancel: &AtomicBool) -> Result<Sequence, String> {
+    let named_midi = is_midi_name(path);
+    let error = if has_header(file) {
+        match Song::load(file, cancel) {
+            Ok(song) => return Ok(Sequence::Midi(song)),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+    if (named_midi || crate::fs::tracker::is_module_name(path))
+        && crate::fs::tracker::has_header(file)
+    {
+        Ok(Sequence::Module)
+    } else if named_midi {
+        Err(error.unwrap_or_else(|| DAMAGED.into()))
+    } else {
+        Ok(Sequence::Other)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -48,18 +91,18 @@ enum Message {
     Release,
 }
 
-struct Song {
+pub(crate) struct Song {
     // Absolute PCM frame positions, including tempo and SMPTE timing.
     events: Vec<(u64, Message)>,
     frames: u64,
 }
 
 impl Song {
-    fn parse(data: &[u8]) -> Result<Self, String> {
-        std::panic::catch_unwind(|| Self::score(data)).map_err(|_| DAMAGED.to_owned())?
+    fn parse(data: &[u8], cancel: &AtomicBool) -> Result<Self, String> {
+        std::panic::catch_unwind(|| Self::score(data, cancel)).map_err(|_| DAMAGED.to_owned())?
     }
 
-    fn score(data: &[u8]) -> Result<Self, String> {
+    fn score(data: &[u8], cancel: &AtomicBool) -> Result<Self, String> {
         let (header, tracks) = midly::parse(data).map_err(|_| DAMAGED)?;
         let expected = tracks.size_hint().0;
         if expected == 0 || (header.format == Format::SingleTrack && expected != 1) {
@@ -67,7 +110,7 @@ impl Song {
         }
         let mut events = Vec::new();
         let mut end_tick = 0;
-        let mut count = 0;
+        let mut count = 0usize;
         let mut track_count = 0;
         for track in tracks {
             let mut tick = if header.format == Format::Sequential {
@@ -82,6 +125,9 @@ impl Song {
             let mut ended = false;
             let mut same_tick = 0;
             for event in track.map_err(|_| DAMAGED)? {
+                if count.is_multiple_of(1024) && cancel.load(Ordering::Acquire) {
+                    return Err("Cancelled".into());
+                }
                 count += 1;
                 if count > MAX_EVENTS {
                     return Err("MIDI exceeds one million events".into());
@@ -168,19 +214,15 @@ impl Song {
         Ok(Self { events, frames })
     }
 
-    fn load(file: &File) -> Result<Self, String> {
-        let limit = "MIDI exceeds the 16 MiB file limit";
-        if file.metadata().map_err(|e| e.to_string())?.len() > MAX_FILE {
-            return Err(limit.into());
+    fn load(file: &File, cancel: &AtomicBool) -> Result<Self, String> {
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if size > MAX_FILE {
+            return Err("MIDI exceeds the 16 MiB file limit".into());
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE + 1)
-            .read_to_end(&mut bytes)
+        let mut bytes = vec![0; size as usize];
+        file.read_exact_at(&mut bytes, 0)
             .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(limit.into());
-        }
-        Self::parse(&bytes)
+        Self::parse(&bytes, cancel)
     }
 }
 
@@ -298,16 +340,12 @@ pub struct Stream {
 
 impl Stream {
     pub fn open(
-        file: &File,
+        song: Song,
         path: &Path,
         preferred: &Path,
         stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        Self::new(
-            Song::load(file)?,
-            bank::for_song(preferred, path, &stop)?,
-            stop,
-        )
+        Self::new(song, bank::for_song(preferred, path, &stop)?, stop)
     }
 
     fn new(song: Song, bank: bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
@@ -408,7 +446,12 @@ impl Stream {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use rustysynth::SoundFont;
     use std::io::Write;
+
+    fn parse(data: &[u8]) -> Result<Song, String> {
+        Song::parse(data, &AtomicBool::new(false))
+    }
 
     fn smf(format: u16, division: u16, tracks: &[&[u8]]) -> Vec<u8> {
         let mut bytes = b"MThd\0\0\0\x06".to_vec();
@@ -438,7 +481,7 @@ pub(crate) mod tests {
             label: String::new(),
             warning: None,
         };
-        Stream::new(Song::parse(data).unwrap(), bank, Arc::default()).unwrap()
+        Stream::new(parse(data).unwrap(), bank, Arc::default()).unwrap()
     }
 
     #[test]
@@ -531,14 +574,14 @@ pub(crate) mod tests {
         track.extend([0, 0xff, 0x2f, 0]);
         let data = smf(0, 96, &[&track]);
         let start = std::time::Instant::now();
-        assert_eq!(Song::parse(&data).err().as_deref(), Some(DENSE));
+        assert_eq!(parse(&data).err().as_deref(), Some(DENSE));
         eprintln!("Dense score rejected in {:?}", start.elapsed());
         assert!(start.elapsed() < std::time::Duration::from_millis(500));
 
         let mut small = [0, 0xb0, 7, 100].repeat(MAX_BLOCK_EVENTS / 2);
         small.extend([1, 0xff, 0x2f, 0]);
         assert_eq!(
-            Song::parse(&smf(1, 96, &[&small, &small, &small]))
+            parse(&smf(1, 96, &[&small, &small, &small]))
                 .err()
                 .as_deref(),
             Some(DENSE)
@@ -652,14 +695,14 @@ pub(crate) mod tests {
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&riff).unwrap();
         assert!(has_header(&file));
-        assert_eq!(Song::parse(&riff).unwrap().frames, 36000 + TAIL);
+        assert_eq!(parse(&riff).unwrap().frames, 36000 + TAIL);
         assert_eq!(
-            Song::parse(&smf(2, 96, &[NOTES, NOTES])).unwrap().frames,
+            parse(&smf(2, 96, &[NOTES, NOTES])).unwrap().frames,
             48000 + TAIL
         );
         // 24 fps and 4 ticks/frame: 96 ticks is exactly one second.
         assert_eq!(
-            Song::parse(&smf(0, 0xe804, &[NOTES])).unwrap().frames,
+            parse(&smf(0, 0xe804, &[NOTES])).unwrap().frames,
             48000 + TAIL
         );
     }
@@ -676,12 +719,17 @@ pub(crate) mod tests {
             smf(0, 96, &[&NOTES[..8]]),
             smf(0, 96, &[&[0, 0xff, 0x51, 3, 0, 0, 0, 0, 0xff, 0x2f, 0]]),
         ] {
-            assert_eq!(Song::parse(&data).err().as_deref(), Some(DAMAGED));
+            assert_eq!(parse(&data).err().as_deref(), Some(DAMAGED));
         }
         let long = smf(0, 1, &[&[0xff, 0xff, 0xff, 0x7f, 0xff, 0x2f, 0]]);
-        assert!(Song::parse(&long).err().unwrap().contains("ten-minute"));
+        assert!(parse(&long).err().unwrap().contains("ten-minute"));
         let file = tempfile::tempfile().unwrap();
         file.set_len(MAX_FILE + 1).unwrap();
-        assert!(Song::load(&file).err().unwrap().contains("16 MiB"));
+        assert!(
+            Song::load(&file, &AtomicBool::new(false))
+                .err()
+                .unwrap()
+                .contains("16 MiB")
+        );
     }
 }

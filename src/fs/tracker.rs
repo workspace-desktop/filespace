@@ -73,14 +73,20 @@ pub fn is_module_file(path: &Path) -> bool {
     let Ok(file) = crate::fs::launch::open_regular_file(path) else {
         return false;
     };
+    has_header(&file)
+}
+
+pub(crate) fn has_header(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::FileExt;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut head = Vec::with_capacity(2048);
-    if file.take(2048).read_to_end(&mut head).is_err() {
+    let mut head = [0; 2048];
+    let head = &mut head[..size.min(2048) as usize];
+    if file.read_exact_at(head, 0).is_err() {
         return false;
     }
     match api() {
-        Ok(api) => api.probe_header(&head, size),
-        Err(_) => known_signature(&head),
+        Ok(api) => api.probe_header(head, size),
+        Err(_) => known_signature(head),
     }
 }
 

@@ -467,6 +467,37 @@ struct StartOptions {
     decoder_threads: usize,
 }
 
+fn open_pcm(
+    file: &std::fs::File,
+    path: &std::path::Path,
+    soundfont: &std::path::Path,
+    stop: &Arc<AtomicBool>,
+    status: &mut Status,
+) -> Result<Option<Arc<PcmStream>>, String> {
+    match midi::classify(file, path, stop)? {
+        midi::Sequence::Midi(song) => match midi::Stream::open(song, path, soundfont, stop.clone())
+        {
+            Ok(stream) => {
+                let (label, warning) = stream.instruments();
+                status.instruments = Some((label.into(), warning.map(str::to_owned)));
+                return Ok(Some(Arc::new(PcmStream::Midi(Box::new(stream)))));
+            }
+            Err(e) if midi::is_midi_name(path) => return Err(e),
+            Err(_) if !tracker::is_module_name(path) => return Ok(None),
+            Err(_) => {}
+        },
+        midi::Sequence::Module => {}
+        midi::Sequence::Other => return Ok(None),
+    }
+    match tracker::Stream::open(file) {
+        Ok(stream) => Ok(Some(Arc::new(PcmStream::Module(Arc::new(stream))))),
+        Err(_) => {
+            status.tracker_note = tracker::unavailable();
+            Ok(None)
+        }
+    }
+}
+
 fn run(
     ctx: &egui::Context,
     path: PathBuf,
@@ -482,23 +513,7 @@ fn run(
         .map_err(|e| format!("Cannot open media: {e}"))?;
     let mut status = Status::default();
     // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
-    let pcm = if midi::has_header(&file) || midi::is_midi_name(&path) {
-        let stream = midi::Stream::open(&file, &path, &options.soundfont, Arc::clone(stop))?;
-        let (label, warning) = stream.instruments();
-        status.instruments = Some((label.into(), warning.map(str::to_owned)));
-        Some(Arc::new(PcmStream::Midi(Box::new(stream))))
-    } else if tracker::is_module_file(&path) {
-        match tracker::Stream::open(&file) {
-            Ok(stream) => Some(Arc::new(PcmStream::Module(Arc::new(stream)))),
-            Err(_) => {
-                // Without libopenmpt, mpv may still play it.
-                status.tracker_note = tracker::unavailable();
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let pcm = open_pcm(&file, &path, &options.soundfont, stop, &mut status)?;
     let module = match pcm.as_deref() {
         Some(PcmStream::Module(s)) => Some(s),
         _ => None,
@@ -865,14 +880,66 @@ mod tests {
         );
     }
     #[test]
+    fn sequence_stream_selection_and_fallback_without_a_player() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = midi::tests::write_song_and_bank(dir.path());
+        let bytes = std::fs::read(song).unwrap();
+        let open = |name: &str, data: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, data).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            open_pcm(
+                &file,
+                &path,
+                std::path::Path::new(""),
+                &Arc::default(),
+                &mut Status::default(),
+            )
+        };
+        for name in ["real.mod", "real.bin"] {
+            assert!(matches!(
+                open(name, &bytes).unwrap().as_deref(),
+                Some(PcmStream::Midi(_))
+            ));
+        }
+        let mut module = tracker::test_module("MThd from Amiga", 4);
+        for name in ["title.mod", "title.mid", "header.mod"] {
+            if name == "header.mod" {
+                module[..14].copy_from_slice(&bytes[..14]);
+            }
+            let stream = open(name, &module).unwrap();
+            if tracker::unavailable().is_none() {
+                let Some(PcmStream::Module(stream)) = stream.as_deref() else {
+                    panic!("expected tracker for {name}");
+                };
+                assert_eq!(stream.read(&mut [0; 1024]), 1024);
+            } else {
+                assert!(stream.is_none()); // libmpv fallback
+            }
+        }
+        assert_eq!(
+            open("broken.mid", &bytes[..14]).err().as_deref(),
+            Some(midi::DAMAGED)
+        );
+        assert!(open("other.wav", &bytes[..14]).unwrap().is_none());
+    }
+
+    #[test]
     fn midi_stream_callbacks_read_seek_and_release_without_a_device() {
         let dir = tempfile::tempdir().unwrap();
         let path = midi::tests::write_song_and_bank(dir.path());
         let file = crate::fs::launch::open_regular_file(&path).unwrap();
-        let stream =
-            midi::Stream::open(&file, &path, std::path::Path::new(""), Arc::default()).unwrap();
-        assert_eq!(stream.instruments(), ("preview.sf2", None));
-        let pcm = Arc::new(PcmStream::Midi(Box::new(stream)));
+        let mut status = Status::default();
+        let pcm = open_pcm(
+            &file,
+            &path,
+            std::path::Path::new(""),
+            &Arc::default(),
+            &mut status,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.instruments, Some(("preview.sf2".into(), None)));
         let mut info = StreamInfo {
             cookie: std::ptr::null_mut(),
             read: None,

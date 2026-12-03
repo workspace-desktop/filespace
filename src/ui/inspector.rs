@@ -649,13 +649,18 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if crate::fs::launch::open_regular_file(path).is_ok_and(|f| crate::fs::midi::has_header(&f)) {
-        return Some(Content::Media(MediaKind::Midi));
-    }
-    if crate::fs::midi::is_midi_name(path) {
-        return Some(Content::Unsupported {
-            reason: Some(crate::fs::midi::DAMAGED.into()),
-        });
+    if let Ok(file) = crate::fs::launch::open_regular_file(path) {
+        use crate::fs::midi::{self, Sequence};
+        match midi::classify(&file, path, cancel) {
+            Ok(Sequence::Midi(_)) => return Some(Content::Media(MediaKind::Midi)),
+            Ok(Sequence::Module) => return Some(Content::Media(MediaKind::Module)),
+            Err(reason) => {
+                return Some(Content::Unsupported {
+                    reason: Some(reason),
+                });
+            }
+            Ok(Sequence::Other) => {}
+        }
     }
     if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
         return Some(match crate::fs::font::load(path, cancel) {
@@ -664,10 +669,6 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
                 reason: Some(reason),
             },
         });
-    }
-    // Before the MIME checks: the shared MIME database calls `.mod` a video.
-    if crate::fs::tracker::is_module_file(path) {
-        return Some(Content::Media(MediaKind::Module));
     }
     // `go.mod` shares its extension with tracker modules and MPEG video, so desktop
     // thumbnailers claim it; it is text.
@@ -3300,15 +3301,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut tab = crate::workspace::Tab::new(dir.path().into(), Default::default());
         let cancel = AtomicBool::new(false);
+        let song = crate::fs::midi::tests::write_song_and_bank(dir.path());
         for name in [
             "song.MID",
+            "mislabeled.mod",
             "song.midi",
             "song.KAR",
             "song.rmi",
             "unknown.bin",
         ] {
             let path = dir.path().join(name);
-            std::fs::write(&path, b"MThd").unwrap();
+            std::fs::copy(&song, &path).unwrap();
             let inspection = inspect(&path, false, false, &cancel);
             assert!(matches!(
                 inspection.content,
@@ -3321,6 +3324,16 @@ mod tests {
                 std::slice::from_ref(&path)
             ));
         }
+        let module = dir.path().join("title.mod");
+        std::fs::write(
+            &module,
+            crate::fs::tracker::test_module("MThd from Amiga", 4),
+        )
+        .unwrap();
+        assert!(matches!(
+            inspect(&module, false, false, &cancel).content,
+            Content::Media(MediaKind::Module)
+        ));
         let damaged = dir.path().join("broken.mid");
         std::fs::write(&damaged, b"broken header").unwrap();
         assert!(matches!(inspect(&damaged, false, false, &cancel).content,
