@@ -168,6 +168,23 @@ struct StreamInfo {
 }
 type StreamOpen = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut StreamInfo) -> c_int;
 
+enum PcmSource {
+    Module(Arc<tracker::Stream>),
+    Midi(midi::Source),
+}
+
+impl PcmSource {
+    fn reader(&self) -> Result<PcmStream, String> {
+        match self {
+            Self::Module(s) => {
+                s.seek(0);
+                Ok(PcmStream::Module(s.clone()))
+            }
+            Self::Midi(s) => s.reader().map(PcmStream::Midi),
+        }
+    }
+}
+
 enum PcmStream {
     Module(Arc<tracker::Stream>),
     Midi(Box<midi::Stream>),
@@ -194,28 +211,24 @@ impl PcmStream {
     }
 }
 
-// The player holds the source until after the engine is destroyed. Each open
-// stream also owns a reference, released in stream_close.
+// The player keeps the source alive until engine destruction. Each cookie owns
+// its reader, so cancelling a demuxer cannot cancel a later open of the URI.
 unsafe extern "C" fn stream_open(
     user: *mut c_void,
     _uri: *mut c_char,
     info: *mut StreamInfo,
 ) -> c_int {
-    let stream = user.cast_const().cast::<PcmStream>();
-    if std::panic::catch_unwind(|| unsafe { (*stream).seek(0) }).unwrap_or(-1) < 0 {
+    let source = unsafe { &*user.cast::<PcmSource>() };
+    let Ok(Ok(stream)) = std::panic::catch_unwind(|| source.reader()) else {
         return -13; // MPV_ERROR_LOADING_FAILED
-    }
+    };
     unsafe {
-        // Released by `stream_close`.
-        Arc::increment_strong_count(stream);
-        (*info).cookie = user;
+        (*info).cancel = matches!(stream, PcmStream::Midi(_)).then_some(stream_cancel);
+        (*info).cookie = Box::into_raw(Box::new(stream)).cast();
         (*info).read = Some(stream_read);
         (*info).seek = Some(stream_seek);
         (*info).size = Some(stream_size);
         (*info).close = Some(stream_close);
-        if matches!(&*stream, PcmStream::Midi(_)) {
-            (*info).cancel = Some(stream_cancel);
-        }
     }
     0
 }
@@ -241,7 +254,7 @@ unsafe extern "C" fn stream_cancel(cookie: *mut c_void) {
     }
 }
 unsafe extern "C" fn stream_close(cookie: *mut c_void) {
-    unsafe { Arc::decrement_strong_count(cookie.cast_const().cast::<PcmStream>()) };
+    unsafe { drop(Box::from_raw(cookie.cast::<PcmStream>())) };
 }
 
 type Handle = *mut c_void;
@@ -473,14 +486,14 @@ fn open_pcm(
     soundfont: &std::path::Path,
     stop: &Arc<AtomicBool>,
     status: &mut Status,
-) -> Result<Option<Arc<PcmStream>>, String> {
+) -> Result<Option<Box<PcmSource>>, String> {
     match midi::classify(file, path, stop)? {
-        midi::Sequence::Midi(song) => match midi::Stream::open(song, path, soundfont, stop.clone())
+        midi::Sequence::Midi(song) => match midi::Source::open(song, path, soundfont, stop.clone())
         {
             Ok(stream) => {
                 let (label, warning) = stream.instruments();
                 status.instruments = Some((label.into(), warning.map(str::to_owned)));
-                return Ok(Some(Arc::new(PcmStream::Midi(Box::new(stream)))));
+                return Ok(Some(Box::new(PcmSource::Midi(stream))));
             }
             Err(e) if midi::is_midi_name(path) => return Err(e),
             Err(_) if !tracker::is_module_name(path) => return Ok(None),
@@ -490,7 +503,7 @@ fn open_pcm(
         midi::Sequence::Other => return Ok(None),
     }
     match tracker::Stream::open(file) {
-        Ok(stream) => Ok(Some(Arc::new(PcmStream::Module(Arc::new(stream))))),
+        Ok(stream) => Ok(Some(Box::new(PcmSource::Module(Arc::new(stream))))),
         Err(_) => {
             status.tracker_note = tracker::unavailable();
             Ok(None)
@@ -515,7 +528,7 @@ fn run(
     // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
     let pcm = open_pcm(&file, &path, &options.soundfont, stop, &mut status)?;
     let module = match pcm.as_deref() {
-        Some(PcmStream::Module(s)) => Some(s),
+        Some(PcmSource::Module(s)) => Some(s),
         _ => None,
     };
     if stop.load(Ordering::Acquire) {
@@ -532,7 +545,7 @@ fn run(
             (engine.api.stream_add)(
                 engine.handle,
                 c"cockpit-pcm".as_ptr(),
-                Arc::as_ptr(stream).cast_mut().cast(),
+                std::ptr::from_ref(stream.as_ref()).cast_mut().cast(),
                 stream_open,
             )
         };
@@ -899,7 +912,7 @@ mod tests {
         for name in ["real.mod", "real.bin"] {
             assert!(matches!(
                 open(name, &bytes).unwrap().as_deref(),
-                Some(PcmStream::Midi(_))
+                Some(PcmSource::Midi(_))
             ));
         }
         let mut module = tracker::test_module("MThd from Amiga", 4);
@@ -909,7 +922,7 @@ mod tests {
             }
             let stream = open(name, &module).unwrap();
             if tracker::unavailable().is_none() {
-                let Some(PcmStream::Module(stream)) = stream.as_deref() else {
+                let Some(PcmSource::Module(stream)) = stream.as_deref() else {
                     panic!("expected tracker for {name}");
                 };
                 assert_eq!(stream.read(&mut [0; 1024]), 1024);
@@ -951,14 +964,13 @@ mod tests {
         unsafe {
             assert_eq!(
                 stream_open(
-                    Arc::as_ptr(&pcm).cast_mut().cast(),
+                    std::ptr::from_ref(pcm.as_ref()).cast_mut().cast(),
                     std::ptr::null_mut(),
                     &mut info
                 ),
                 0
             );
             let cookie = info.cookie;
-            assert_eq!(Arc::strong_count(&pcm), 2);
             let size = info.size.unwrap()(cookie);
             assert_eq!(size, 960_000); // half a second and a two-second tail
             let mut first = [0u8; 16384];
@@ -985,9 +997,24 @@ mod tests {
                 info.read.unwrap()(cookie, again.as_mut_ptr().cast(), 200),
                 -1
             );
+            // libmpv may reopen the registered URI while the old cookie still exists.
+            assert_eq!(
+                stream_open(
+                    std::ptr::from_ref(pcm.as_ref()).cast_mut().cast(),
+                    std::ptr::null_mut(),
+                    &mut info
+                ),
+                0
+            );
+            assert_ne!(info.cookie, cookie);
+            assert_eq!(
+                info.read.unwrap()(info.cookie, again.as_mut_ptr().cast(), 200),
+                200
+            );
+            assert_eq!(again, first[..200]);
+            info.close.unwrap()(info.cookie);
             info.close.unwrap()(cookie);
         }
-        assert_eq!(Arc::strong_count(&pcm), 1);
     }
 
     /// Plays a generated module through libmpv and libopenmpt with the volume at zero.

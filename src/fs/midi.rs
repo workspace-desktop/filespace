@@ -329,9 +329,46 @@ impl Renderer {
     }
 }
 
-pub struct Stream {
-    song: Song,
+pub struct Source {
+    song: Arc<Song>,
     bank: bank::Bank,
+    stop: Arc<AtomicBool>,
+    // Prepare the first reader here so decoder selection can fall back if it fails.
+    first: Mutex<Option<Box<Stream>>>,
+}
+
+impl Source {
+    pub fn open(
+        song: Song,
+        path: &Path,
+        preferred: &Path,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let bank = bank::for_song(preferred, path, &stop)?;
+        let song = Arc::new(song);
+        let first = Stream::new(song.clone(), &bank, stop.clone())?;
+        Ok(Self {
+            song,
+            bank,
+            stop,
+            first: Mutex::new(Some(Box::new(first))),
+        })
+    }
+
+    pub fn reader(&self) -> Result<Box<Stream>, String> {
+        if let Some(first) = self.first.lock().unwrap().take() {
+            return Ok(first);
+        }
+        Stream::new(self.song.clone(), &self.bank, self.stop.clone()).map(Box::new)
+    }
+
+    pub fn instruments(&self) -> (&str, Option<&str>) {
+        (&self.bank.label, self.bank.warning.as_deref())
+    }
+}
+
+pub struct Stream {
+    song: Arc<Song>,
     renderer: Mutex<Renderer>,
     offset: Mutex<u64>,
     stop: Arc<AtomicBool>,
@@ -339,16 +376,7 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn open(
-        song: Song,
-        path: &Path,
-        preferred: &Path,
-        stop: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        Self::new(song, bank::for_song(preferred, path, &stop)?, stop)
-    }
-
-    fn new(song: Song, bank: bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
+    fn new(song: Arc<Song>, bank: &bank::Bank, stop: Arc<AtomicBool>) -> Result<Self, String> {
         let cache =
             tempfile::tempfile().map_err(|e| format!("Cannot create MIDI seek cache: {e}"))?;
         cache
@@ -368,16 +396,11 @@ impl Stream {
         };
         Ok(Self {
             song,
-            bank,
             renderer: Mutex::new(renderer),
             offset: Mutex::new(0),
             stop,
             cancelled: AtomicBool::new(false),
         })
-    }
-
-    pub fn instruments(&self) -> (&str, Option<&str>) {
-        (&self.bank.label, self.bank.warning.as_deref())
     }
 
     pub fn size(&self) -> u64 {
@@ -481,7 +504,7 @@ pub(crate) mod tests {
             label: String::new(),
             warning: None,
         };
-        Stream::new(parse(data).unwrap(), bank, Arc::default()).unwrap()
+        Stream::new(Arc::new(parse(data).unwrap()), &bank, Arc::default()).unwrap()
     }
 
     #[test]
@@ -547,8 +570,19 @@ pub(crate) mod tests {
             let mut track = prefix;
             track.extend(delta(39_000_000));
             track.extend([0xff, 0x2f, 0]);
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_song_and_bank(dir.path());
+            std::fs::write(&path, smf(0, 32767, &[&track])).unwrap();
             let start = std::time::Instant::now();
-            let player = stream(&smf(0, 32767, &[&track]));
+            let file = File::open(&path).unwrap();
+            let stop = AtomicBool::new(false);
+            let Sequence::Midi(song) = classify(&file, &path, &stop).unwrap() else {
+                panic!("expected MIDI");
+            };
+            let player = Source::open(song, &path, Path::new(""), Arc::new(stop))
+                .unwrap()
+                .reader()
+                .unwrap();
             player.seek(player.size() - 8).unwrap();
             let mut last = [1; 8];
             assert_eq!(player.read(&mut last).unwrap(), 8);
