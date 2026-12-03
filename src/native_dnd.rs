@@ -1312,6 +1312,31 @@ mod tests {
     }
 
     #[test]
+    fn full_size_offer_requires_eof_at_the_byte_limit() {
+        for extra in [0, 1] {
+            let (mut reader, mut writer) = std::io::pipe().unwrap();
+            let sender = std::thread::spawn(move || {
+                std::io::copy(
+                    &mut std::io::repeat(b'x').take(MAX_OFFER_BYTES + extra),
+                    &mut writer,
+                )
+                .unwrap();
+            });
+            let result = read_pipe(&mut reader, MAX_OFFER_BYTES, &AtomicBool::new(false));
+            drop(reader);
+            sender.join().unwrap();
+            assert_eq!(
+                result.map(|bytes| bytes.len() as u64),
+                if extra == 0 {
+                    Ok(MAX_OFFER_BYTES)
+                } else {
+                    Err("Dropped file list exceeds the byte limit")
+                }
+            );
+        }
+    }
+
+    #[test]
     fn uri_round_trip() {
         let odd = PathBuf::from(OsString::from_vec(b"/tmp/bad\xff\xfe name".to_vec()));
         for p in [
