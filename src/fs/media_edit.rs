@@ -80,6 +80,9 @@ pub(crate) fn probe_cancel(path: &Path, cancel: &AtomicBool) -> Result<MediaInfo
     probe_file(input, cancel)
 }
 fn probe_file(input: File, cancel: &AtomicBool) -> Result<MediaInfo, String> {
+    if crate::fs::midi::has_header(&input) {
+        return Err("MIDI files cannot be converted or trimmed".into());
+    }
     let size = input.metadata().map_err(|e| e.to_string())?.len();
     let bytes = helper::capture(
         tool("ffprobe")?.args([

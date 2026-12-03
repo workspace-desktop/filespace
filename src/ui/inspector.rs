@@ -72,6 +72,7 @@ pub struct Playback {
     /// The playhead was inside the zoomed window last frame (the window then follows it).
     playhead_visible: bool,
     player: Option<crate::ui::media::Player>,
+    midi_soundfont: String,
     playing: bool,
     volume: Option<f64>,
     seek: Option<f64>,
@@ -274,6 +275,7 @@ pub(crate) struct Inspection {
 pub(crate) enum MediaKind {
     Audio,
     Module,
+    Midi,
     Video,
 }
 
@@ -300,7 +302,7 @@ impl MediaKind {
         audio: AudioView,
     ) -> Option<ModuleView> {
         match self {
-            Self::Video => None,
+            Self::Video | Self::Midi => None,
             Self::Module if !loaded => None,
             Self::Module if has_tracker => Some(match (configured, audio) {
                 (ModuleView::Audio, AudioView::None) => ModuleView::Pattern,
@@ -625,7 +627,7 @@ fn is_audio_ext(ext: &str) -> bool {
 
 /// Only ordinary audio is rendered speculatively. Use names alone on the UI thread.
 fn prefetchable_audio(path: &Path) -> bool {
-    if crate::fs::tracker::is_module_name(path) {
+    if crate::fs::tracker::is_module_name(path) || crate::fs::midi::is_midi_name(path) {
         return false;
     }
     let ext = path
@@ -647,6 +649,14 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    if crate::fs::launch::open_regular_file(path).is_ok_and(|f| crate::fs::midi::has_header(&f)) {
+        return Some(Content::Media(MediaKind::Midi));
+    }
+    if crate::fs::midi::is_midi_name(path) {
+        return Some(Content::Unsupported {
+            reason: Some(crate::fs::midi::DAMAGED.into()),
+        });
+    }
     if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
         return Some(match crate::fs::font::load(path, cancel) {
             Ok(font) => Content::Font(font),
@@ -2121,6 +2131,10 @@ fn player_view(
     kind: MediaKind,
 ) {
     let volume = *playback.volume.get_or_insert(70.0);
+    if kind == MediaKind::Midi && playback.midi_soundfont != sh.cfg.midi_soundfont {
+        playback.player = None;
+        playback.midi_soundfont.clone_from(&sh.cfg.midi_soundfont);
+    }
     let player = playback.player.get_or_insert_with(|| {
         crate::ui::media::Player::with_decoder_threads(
             ui.ctx(),
@@ -2128,6 +2142,7 @@ fn player_view(
             playback.playing,
             volume,
             4,
+            sh.cfg.midi_soundfont.as_str().into(),
         )
     });
     let status = player.status();
@@ -2223,6 +2238,26 @@ fn player_view(
     let rect = ui.available_rect_before_wrap();
     if let Some(error) = &status.error {
         message(ui, t, rect, ph::WARNING_CIRCLE, error);
+    } else if kind == MediaKind::Midi {
+        if let Some((label, warning)) = &status.instruments {
+            let line = ui.label(
+                RichText::new(format!("Instruments: {label}"))
+                    .small()
+                    .color(t.text_dim),
+            );
+            if let Some(warning) = warning {
+                line.on_hover_text(warning);
+            }
+            message(
+                ui,
+                t,
+                ui.available_rect_before_wrap(),
+                ph::MUSIC_NOTES,
+                "MIDI",
+            );
+        } else {
+            loading(ui, t, rect);
+        }
     } else if kind == MediaKind::Video {
         if let Some(tex) = &status.texture {
             let size = tex.size_vec2();
@@ -3243,6 +3278,10 @@ mod tests {
     #[test]
     fn prefetch_skips_tracker_names_even_with_an_audio_extension() {
         for name in [
+            "song.MID",
+            "song.midi",
+            "song.KAR",
+            "song.rmi",
             "song.XM",
             "song.it",
             "mod.demo.mp3",
@@ -3254,6 +3293,42 @@ mod tests {
         for name in ["song.FLAC", "song.mp3", "song.aiff"] {
             assert!(prefetchable_audio(Path::new(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn midi_uses_the_player_without_ffmpeg_edit_or_visuals() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = crate::workspace::Tab::new(dir.path().into(), Default::default());
+        let cancel = AtomicBool::new(false);
+        for name in [
+            "song.MID",
+            "song.midi",
+            "song.KAR",
+            "song.rmi",
+            "unknown.bin",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"MThd").unwrap();
+            let inspection = inspect(&path, false, false, &cancel);
+            assert!(matches!(
+                inspection.content,
+                Content::Media(MediaKind::Midi)
+            ));
+            assert!(!inspection.editable_media());
+            Arc::make_mut(&mut tab.listing.entries).push(inspection.entry.unwrap());
+            assert!(!crate::ui::convert::eligible(
+                &tab,
+                std::slice::from_ref(&path)
+            ));
+        }
+        let damaged = dir.path().join("broken.mid");
+        std::fs::write(&damaged, b"broken header").unwrap();
+        assert!(matches!(inspect(&damaged, false, false, &cancel).content,
+            Content::Unsupported { reason: Some(e) } if e == crate::fs::midi::DAMAGED));
+        assert_eq!(
+            MediaKind::Midi.ready_view(true, false, ModuleView::Audio, AudioView::Waveform),
+            None
+        );
     }
 
     #[test]

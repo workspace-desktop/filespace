@@ -200,7 +200,14 @@ impl Preview {
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
                 if matches!(data.content, Content::Media(_)) {
-                    self.player = Some(Player::new(bridge, path, self.playing, self.volume));
+                    self.player = Some(Player::with_decoder_threads(
+                        bridge,
+                        path,
+                        self.playing,
+                        self.volume,
+                        0,
+                        core.cfg.midi_soundfont.as_str().into(),
+                    ));
                 }
                 self.lines = Arc::new(match &data.content {
                     Content::Text(doc) => doc
@@ -584,6 +591,13 @@ impl Cockpit {
                                 self.seek_slider
                                     .update(cx, |s, cx| s.set_value(value, window, cx));
                             }
+                        }
+                        if let Some((label, _)) = status.instruments {
+                            content = content.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(format!("Instruments: {label}")),
+                            );
                         }
                         if let Some(error) = status.error {
                             content = content

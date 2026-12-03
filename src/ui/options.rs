@@ -518,6 +518,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "MIDI SoundFont",
+            "Path to an SF2 instrument bank for MIDI playback. Leave empty to use a nearby or installed SoundFont, or the built-in synth.",
+            Kind::Text {
+                field: |c| &mut c.midi_soundfont,
+                hint: "/path/to/instruments.sf2",
+            },
+        ),
+        s(
+            Layout,
             "Compact tracker patterns",
             "Show only notes and instruments in the pattern view of tracker modules (MOD, XM, S3M, IT), so that more channels fit.",
             Kind::Bool(

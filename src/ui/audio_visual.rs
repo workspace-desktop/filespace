@@ -467,6 +467,10 @@ fn render(
     let tool = crate::fs::launch::find_in_path("ffmpeg")
         .ok_or("Install ffmpeg to enable audio visualizations")?;
     let input = crate::fs::launch::open_regular_file(path).map_err(|e| e.to_string())?;
+    // A neighbor may contain MIDI under an ordinary audio extension.
+    if crate::fs::midi::has_header(&input) {
+        return Err("MIDI has no audio visualization".into());
+    }
     // never decode more than MAX_SECONDS only to discard the picture of a longer track; a
     // length that can't be read is treated the same way (the decode would be unbounded)
     crate::fs::launch::find_in_path("ffprobe")

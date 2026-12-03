@@ -95,6 +95,7 @@ pub struct Config {
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    pub midi_soundfont: String,
     #[serde(default)]
     pub media_convert: crate::ui::convert::Settings,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
@@ -180,6 +181,7 @@ impl Default for Config {
             scroll_speed: 1.0,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
+            midi_soundfont: String::new(),
             inspector_audio_view: Default::default(),
             inspector_module_view: Default::default(),
             inspector_module_compact: true,

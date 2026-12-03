@@ -24,6 +24,7 @@ pub(super) fn eligible(tab: &Tab, paths: &[PathBuf]) -> bool {
                 !e.is_symlink
                     && e.kind == crate::model::EntryKind::File
                     && !crate::fs::tracker::is_module_name(p)
+                    && !crate::fs::midi::is_midi_name(p)
                     && (mime_guess::from_path(p)
                         .first_raw()
                         .is_some_and(|m| m.starts_with("audio/") || m.starts_with("video/"))

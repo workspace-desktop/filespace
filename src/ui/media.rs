@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::fs::tracker;
+use crate::fs::{midi, tracker};
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -22,6 +22,8 @@ pub struct Status {
     pub tracker: Option<TrackerStatus>,
     /// Why a file named like a tracker module has no pattern view.
     pub tracker_note: Option<String>,
+    /// SoundFont label and any lookup failure (shown on hover).
+    pub instruments: Option<(String, Option<String>)>,
 }
 
 /// The audible position of a tracker module and the patterns around it.
@@ -50,9 +52,9 @@ pub struct Player {
 }
 
 impl Player {
-    #[allow(dead_code)] // GPUI and integration tests use automatic decoder threading.
+    #[cfg(test)]
     pub fn new(ctx: &egui::Context, path: PathBuf, playing: bool, volume: f64) -> Self {
-        Self::with_decoder_threads(ctx, path, playing, volume, 0)
+        Self::with_decoder_threads(ctx, path, playing, volume, 0, PathBuf::new())
     }
     /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
     /// Measure both active and retained RAM: a smaller decode queue does not guarantee
@@ -63,6 +65,7 @@ impl Player {
         playing: bool,
         volume: f64,
         decoder_threads: usize,
+        soundfont: PathBuf,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(Status::default()));
@@ -84,6 +87,7 @@ impl Player {
                         playing,
                         volume,
                         decoder_threads,
+                        soundfont,
                     },
                     rx,
                     &out,
@@ -164,15 +168,40 @@ struct StreamInfo {
 }
 type StreamOpen = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut StreamInfo) -> c_int;
 
-// libmpv reads a tracker module as raw PCM through these callbacks. `user` and every cookie
-// point at the `tracker::Stream` that `run` keeps alive until after the engine is destroyed;
-// each open stream also holds its own reference.
+enum PcmStream {
+    Module(Arc<tracker::Stream>),
+    Midi(Box<midi::Stream>),
+}
+
+impl PcmStream {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Module(s) => s.size(),
+            Self::Midi(s) => s.size(),
+        }
+    }
+    fn read(&self, out: &mut [u8]) -> usize {
+        match self {
+            Self::Module(s) => s.read(out),
+            Self::Midi(s) => s.read(out),
+        }
+    }
+    fn seek(&self, offset: u64) -> u64 {
+        match self {
+            Self::Module(s) => s.seek(offset),
+            Self::Midi(s) => s.seek(offset),
+        }
+    }
+}
+
+// The player holds the source until after the engine is destroyed. Each open
+// stream also owns a reference, released in stream_close.
 unsafe extern "C" fn stream_open(
     user: *mut c_void,
     _uri: *mut c_char,
     info: *mut StreamInfo,
 ) -> c_int {
-    let stream = user.cast_const().cast::<tracker::Stream>();
+    let stream = user.cast_const().cast::<PcmStream>();
     if std::panic::catch_unwind(|| unsafe { (*stream).seek(0) }).is_err() {
         return -13; // MPV_ERROR_LOADING_FAILED
     }
@@ -188,7 +217,7 @@ unsafe extern "C" fn stream_open(
     0
 }
 unsafe extern "C" fn stream_read(cookie: *mut c_void, buffer: *mut c_char, bytes: u64) -> i64 {
-    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    let stream = cookie.cast_const().cast::<PcmStream>();
     let len = bytes.min(1 << 20) as usize;
     std::panic::catch_unwind(|| unsafe {
         (*stream).read(std::slice::from_raw_parts_mut(buffer.cast::<u8>(), len)) as i64
@@ -196,16 +225,16 @@ unsafe extern "C" fn stream_read(cookie: *mut c_void, buffer: *mut c_char, bytes
     .unwrap_or(-1)
 }
 unsafe extern "C" fn stream_seek(cookie: *mut c_void, offset: i64) -> i64 {
-    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    let stream = cookie.cast_const().cast::<PcmStream>();
     std::panic::catch_unwind(|| unsafe { (*stream).seek(offset.max(0) as u64) as i64 })
         .unwrap_or(-1)
 }
 unsafe extern "C" fn stream_size(cookie: *mut c_void) -> i64 {
-    let stream = cookie.cast_const().cast::<tracker::Stream>();
+    let stream = cookie.cast_const().cast::<PcmStream>();
     unsafe { (*stream).size() as i64 }
 }
 unsafe extern "C" fn stream_close(cookie: *mut c_void) {
-    unsafe { Arc::decrement_strong_count(cookie.cast_const().cast::<tracker::Stream>()) };
+    unsafe { Arc::decrement_strong_count(cookie.cast_const().cast::<PcmStream>()) };
 }
 
 type Handle = *mut c_void;
@@ -315,7 +344,7 @@ impl Drop for Engine {
     }
 }
 impl Engine {
-    /// `raw_pcm` configures the engine for the PCM that a tracker module is rendered to.
+    /// `raw_pcm` configures the engine for synthesized stereo PCM.
     fn new(
         paused: bool,
         volume: f64,
@@ -425,6 +454,7 @@ impl Engine {
 }
 
 struct StartOptions {
+    soundfont: PathBuf,
     playing: bool,
     volume: f64,
     decoder_threads: usize,
@@ -436,7 +466,7 @@ fn run(
     options: StartOptions,
     rx: crossbeam_channel::Receiver<Command>,
     output: &Mutex<Status>,
-    stop: &AtomicBool,
+    stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
@@ -445,41 +475,54 @@ fn run(
         .map_err(|e| format!("Cannot open media: {e}"))?;
     let mut status = Status::default();
     // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
-    let mut module: Option<Arc<tracker::Stream>> = None;
-    // The header decides, as in the inspector: a camcorder `.mod` stays with libmpv.
-    if tracker::is_module_file(&path) {
+    let pcm = if midi::has_header(&file) || midi::is_midi_name(&path) {
+        let stream = midi::Stream::open(&file, &path, &options.soundfont, Arc::clone(stop))?;
+        let (label, warning) = stream.instruments();
+        status.instruments = Some((label.into(), warning.map(str::to_owned)));
+        Some(Arc::new(PcmStream::Midi(Box::new(stream))))
+    } else if tracker::is_module_file(&path) {
         match tracker::Stream::open(&file) {
-            Ok(stream) => module = Some(Arc::new(stream)),
-            // Without libopenmpt, or for a file it cannot read, mpv may still play it.
-            Err(_) => status.tracker_note = tracker::unavailable(),
+            Ok(stream) => Some(Arc::new(PcmStream::Module(Arc::new(stream)))),
+            Err(_) => {
+                // Without libopenmpt, mpv may still play it.
+                status.tracker_note = tracker::unavailable();
+                None
+            }
         }
+    } else {
+        None
+    };
+    let module = match pcm.as_deref() {
+        Some(PcmStream::Module(s)) => Some(s),
+        _ => None,
+    };
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
     }
     let engine = Engine::new(
         !options.playing,
         options.volume,
         options.decoder_threads,
-        module.is_some(),
+        pcm.is_some(),
     )?;
-    if let Some(stream) = &module {
+    if let Some(stream) = &pcm {
         let added = unsafe {
             (engine.api.stream_add)(
                 engine.handle,
-                c"cockpit-module".as_ptr(),
+                c"cockpit-pcm".as_ptr(),
                 Arc::as_ptr(stream).cast_mut().cast(),
                 stream_open,
             )
         };
         if added < 0 {
-            return Err("Could not connect the module player".into());
+            return Err("Could not connect the PCM stream".into());
         }
-        engine.command(&[c"loadfile", c"cockpit-module://song"])?;
+        engine.command(&[c"loadfile", c"cockpit-pcm://song"])?;
     } else {
         let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
         engine.command(&[c"loadfile", &input])?;
     }
-    let mut follow = module
-        .as_ref()
-        .map(|stream| Follow::new(stream, !options.playing));
+    let mut follow = module.map(|stream| Follow::new(stream, !options.playing));
     let mut aspect = 16.0 / 9.0;
     let mut texture: Option<egui::TextureHandle> = None;
     while !stop.load(Ordering::Acquire) {
@@ -495,7 +538,7 @@ fn run(
                     }
                 }
                 Command::Mute(channel, muted) => {
-                    if let Some(stream) = &module {
+                    if let Some(stream) = module {
                         stream.set_muted(channel, muted);
                         follow.iter_mut().for_each(|follow| follow.shown = None);
                     }
@@ -533,8 +576,14 @@ fn run(
                 7 if !event.data.is_null() => {
                     let end = unsafe { &*event.data.cast::<EndFile>() };
                     if end.reason == 4 {
-                        status.error =
-                            Some("Cannot play this file (unsupported or damaged media)".into());
+                        status.error = Some(
+                            if status.instruments.is_some() {
+                                "Cannot play the synthesized MIDI stream"
+                            } else {
+                                "Cannot play this file (unsupported or damaged media)"
+                            }
+                            .into(),
+                        );
                     }
                 }
                 22 if !event.data.is_null() => {
@@ -781,7 +830,7 @@ mod tests {
             .parse()
             .unwrap();
         let ctx = egui::Context::default();
-        let player = Player::with_decoder_threads(&ctx, path, true, 0., 4);
+        let player = Player::with_decoder_threads(&ctx, path, true, 0., 4, PathBuf::new());
         wait(&player, |status| {
             status.position > 0.3 && status.texture.is_some()
         });
@@ -808,6 +857,59 @@ mod tests {
             "Preview frames fell below the requested rate"
         );
     }
+    #[test]
+    fn midi_stream_callbacks_read_seek_and_release_without_a_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = midi::tests::write_song_and_bank(dir.path());
+        let file = crate::fs::launch::open_regular_file(&path).unwrap();
+        let stream =
+            midi::Stream::open(&file, &path, std::path::Path::new(""), Arc::default()).unwrap();
+        assert_eq!(stream.instruments(), ("preview.sf2", None));
+        let pcm = Arc::new(PcmStream::Midi(Box::new(stream)));
+        let mut info = StreamInfo {
+            cookie: std::ptr::null_mut(),
+            read: None,
+            seek: None,
+            size: None,
+            close: None,
+            cancel: None,
+        };
+        unsafe {
+            assert_eq!(
+                stream_open(
+                    Arc::as_ptr(&pcm).cast_mut().cast(),
+                    std::ptr::null_mut(),
+                    &mut info
+                ),
+                0
+            );
+            let cookie = info.cookie;
+            assert_eq!(Arc::strong_count(&pcm), 2);
+            let size = info.size.unwrap()(cookie);
+            assert_eq!(size, 960_000); // half a second and a two-second tail
+            let mut first = [0u8; 16384];
+            assert_eq!(
+                info.read.unwrap()(cookie, first.as_mut_ptr().cast(), 16384),
+                16384
+            );
+            assert!(first.iter().any(|&v| v != 0));
+            assert_eq!(info.seek.unwrap()(cookie, 31), 31);
+            let mut again = [0u8; 200];
+            assert_eq!(
+                info.read.unwrap()(cookie, again.as_mut_ptr().cast(), 200),
+                200
+            );
+            assert_eq!(first[31..231], again);
+            assert_eq!(info.seek.unwrap()(cookie, size), size);
+            assert_eq!(
+                info.read.unwrap()(cookie, again.as_mut_ptr().cast(), 200),
+                0
+            );
+            info.close.unwrap()(cookie);
+        }
+        assert_eq!(Arc::strong_count(&pcm), 1);
+    }
+
     /// Plays a generated module through libmpv and libopenmpt with the volume at zero.
     /// Needs both libraries and an audio device: cargo test real_module_player -- --ignored
     #[test]
