@@ -347,6 +347,7 @@ pub struct ViewEnv {
     pub show_ext: bool,
     pub drag: Option<Arc<FileDrag>>,
     pub modifiers: Modifiers,
+    pub manual_drag: bool,
 }
 
 impl ViewEnv {
@@ -358,7 +359,22 @@ impl ViewEnv {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let small = FontId::proportional((font.size * 0.9).round());
         let pattern = tab.query.text.trim().to_string();
+        let drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
+        let manual_drag = tab.prefs.sort.key == crate::model::SortKey::Manual
+            && matches!(
+                tab.prefs.mode,
+                crate::model::ViewMode::Details
+                    | crate::model::ViewMode::List
+                    | crate::model::ViewMode::Grid
+            )
+            && drag.as_ref().is_some_and(|d| {
+                d.from_tab == tab.id
+                    && d.from_panel == panel
+                    && d.paths.first().and_then(|p| p.parent()) == Some(&tab.location)
+            })
+            && crate::fs::arrangements::unavailable(tab).is_none();
         ViewEnv {
+            manual_drag,
             panel,
             focused,
             cut,
@@ -372,7 +388,7 @@ impl ViewEnv {
             small,
             row_h: row_height(sh),
             show_ext: sh.cfg.show_extensions,
-            drag: egui::DragAndDrop::payload::<FileDrag>(ui.ctx()),
+            drag,
             modifiers: ui.input(|i| i.modifiers),
         }
     }
@@ -881,6 +897,7 @@ pub fn item_interact(
                 FileDrag {
                     paths,
                     from_panel: env.panel,
+                    from_tab: tab.id,
                 },
             );
         } else {
@@ -892,7 +909,21 @@ pub fn item_interact(
         && resp.contains_pointer()
         && let Some(d) = &env.drag
     {
-        out.drop_ok = can_drop(&d.paths, &e.path);
+        let mut target = resp.rect;
+        if env.manual_drag {
+            let margin = if tab.prefs.mode == crate::model::ViewMode::Grid {
+                vec2(target.width() * 0.22, 0.)
+            } else {
+                vec2(0., target.height() * 0.22)
+            };
+            target = target.shrink2(margin);
+        }
+        out.drop_ok = (!env.manual_drag
+            || ui
+                .ctx()
+                .pointer_latest_pos()
+                .is_some_and(|p| target.contains(p)))
+            && can_drop(&d.paths, &e.path);
     }
 
     {
@@ -999,6 +1030,97 @@ pub fn hovered_file(ctx: &egui::Context, dwell: f64) -> Option<Entry> {
     Some(h.entry)
 }
 
+/// The first tile, stride and wrap count describe all three flowing views.
+/// List flows down then right, Grid flows right then down. Details is one long column.
+struct Flow {
+    first: Rect,
+    stride: Vec2,
+    wrap: usize,
+    horizontal: bool,
+}
+
+impl Flow {
+    fn insertion(&self, p: Pos2, n: usize) -> Option<(usize, [Pos2; 2])> {
+        if n == 0 {
+            return None;
+        }
+        let delta = p - self.first.min;
+        let col = (delta.x / self.stride.x).floor().max(0.) as usize;
+        let row = (delta.y / self.stride.y).floor().max(0.) as usize;
+        let (major, minor) = if self.horizontal {
+            (row, col)
+        } else {
+            (col, row)
+        };
+        let idx = (major
+            .saturating_mul(self.wrap)
+            .saturating_add(minor.min(self.wrap - 1)))
+        .min(n - 1);
+        let (major, minor) = (idx / self.wrap, idx % self.wrap);
+        let (col, row) = if self.horizontal {
+            (minor, major)
+        } else {
+            (major, minor)
+        };
+        let r = self
+            .first
+            .translate(vec2(col as f32 * self.stride.x, row as f32 * self.stride.y));
+        let after = if self.horizontal {
+            p.y >= r.top() + self.stride.y || p.x >= r.center().x
+        } else {
+            p.x >= r.left() + self.stride.x || p.y >= r.center().y
+        };
+        let line = match (self.horizontal, after) {
+            (true, false) => [r.left_top(), r.left_bottom()],
+            (true, true) => [r.right_top(), r.right_bottom()],
+            (false, false) => [r.left_top(), r.right_top()],
+            (false, true) => [r.left_bottom(), r.right_bottom()],
+        };
+        Some((idx + usize::from(after), line))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flow_drop(
+    ui: &Ui,
+    sh: &mut Shared,
+    tab: &Tab,
+    env: &ViewEnv,
+    clip: Rect,
+    folder: Option<&Path>,
+    flow: Flow,
+    items: &[&Entry],
+) {
+    if !env.manual_drag || folder.is_some() {
+        drop_logic(ui, sh, tab, env, clip, folder);
+        return;
+    }
+    let Some(p) = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|&p| clip.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+    else {
+        return;
+    };
+    let Some((gap, line)) = flow.insertion(p, items.len()) else {
+        return;
+    };
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new("arrange_preview"), (pass, "Reorder")));
+    ui.painter()
+        .line_segment(line, Stroke::new(3., sh.theme.accent));
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+    {
+        sh.act(Action::Reorder {
+            tab: tab.id,
+            paths: d.paths.clone(),
+            before: items.get(gap).map(|e| e.path.clone()),
+        });
+    }
+}
+
 /// File drops into the view: onto `hovered_dir` when it accepts, else into the current folder.
 /// Paints the background highlight. Call after the rows were interacted.
 pub fn drop_logic(
@@ -1046,7 +1168,13 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, default: DropChoic
         return;
     };
     let mods = ctx.input(|i| i.modifiers);
-    let op = DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label);
+    let op = ctx
+        .data(|d| d.get_temp::<(u64, &'static str)>(Id::new("arrange_preview")))
+        .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
+        .map_or_else(
+            || DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label),
+            |(_, label)| label,
+        );
     let what = if d.paths.len() == 1 {
         d.paths[0]
             .file_name()
@@ -1311,6 +1439,130 @@ mod tests {
             .iter()
             .map(|s| p(s))
             .collect()
+    }
+
+    #[test]
+    fn manual_drag_through_flowing_views_distinguishes_gap_from_folder() {
+        use crate::config::{Config, UserData};
+        use crate::model::{ScanState, SortKey, ViewMode};
+        use egui::{Event, PointerButton, RawInput};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let folder = dir.join("a");
+        std::fs::create_dir(&folder).unwrap();
+        let file = dir.join("b.txt");
+        std::fs::write(&file, "").unwrap();
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = Config {
+            drop_action: DropChoice::Move,
+            show_thumbnails: false,
+            ..Default::default()
+        };
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let panel = PanelId(1);
+        for mode in [ViewMode::Details, ViewMode::List, ViewMode::Grid] {
+            let mut tab = Tab::new(dir.into(), Default::default());
+            tab.prefs.mode = mode;
+            tab.prefs.sort.key = SortKey::Manual;
+            tab.listing.entries = Arc::new(vec![
+                Entry::from_path(&folder).unwrap(),
+                Entry::from_path(&file).unwrap(),
+            ]);
+            tab.listing.state = ScanState::Done;
+            tab.visible.order = vec![0, 1];
+            let mut actions = Vec::new();
+            let id = tab.id;
+            let mut frame = |events: Vec<Event>, actions: &mut Vec<Action>| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 620.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut sh = Shared {
+                        cfg: &cfg,
+                        user: &UserData::default(),
+                        theme: &theme,
+                        dirs: &dirs,
+                        clipboard: &Default::default(),
+                        templates: &[],
+                        mounts: &[],
+                        places: &[],
+                        assets: &mut assets,
+                        actions,
+                        open_popup: &mut None,
+                        focused_panel: panel,
+                    };
+                    egui::CentralPanel::default().show(ui, |ui| match mode {
+                        ViewMode::Details => details::show(ui, &mut tab, &mut sh, true),
+                        ViewMode::List => list::show(ui, &mut tab, &mut sh, true),
+                        ViewMode::Grid => grid::show(ui, &mut tab, &mut sh, true),
+                        _ => unreachable!(),
+                    });
+                });
+                out.textures_delta.clear();
+            };
+            for _ in 0..3 {
+                frame(vec![], &mut actions);
+            }
+            let row = |path: &Path| ctx.read_response(Id::new(("row", id, path))).unwrap().rect;
+            let source = row(&file);
+            let start = egui::pos2(source.left() + 16., source.center().y);
+            let rect = row(&folder);
+            let gap = if mode == ViewMode::Grid {
+                egui::pos2(rect.left() + 1., rect.center().y)
+            } else {
+                egui::pos2(rect.left() + 16., rect.top() + 1.)
+            };
+            for (p, reorder) in [(gap, true), (rect.center(), false)] {
+                let press = |pos, pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                };
+                actions.clear();
+                for events in [
+                    vec![Event::PointerMoved(start)],
+                    vec![press(start, true)],
+                    vec![Event::PointerMoved(start + vec2(9., 0.))],
+                    vec![Event::PointerMoved(p)],
+                    vec![],
+                    vec![press(p, false)],
+                ] {
+                    frame(events, &mut actions);
+                }
+                if reorder {
+                    assert!(actions.iter().any(|a| matches!(a,Action::Reorder {tab,paths,before:Some(next)} if *tab == id && paths == std::slice::from_ref(&file) && next == &folder)),"{mode:?}: {actions:?}");
+                } else {
+                    assert!(actions.iter().any(|a| matches!(a,Action::Move {sources,dest_dir} if sources == std::slice::from_ref(&file) && dest_dir == &folder)),"{mode:?}: {actions:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn insertion_geometry_wraps_in_reading_order_and_accepts_the_trailing_gap() {
+        let mut flow = Flow {
+            first: Rect::from_min_size(Pos2::ZERO, vec2(80., 30.)),
+            stride: vec2(90., 40.),
+            wrap: 3,
+            horizontal: true,
+        };
+        let gap = |flow: &Flow, x, y| flow.insertion(egui::pos2(x, y), 5).unwrap().0;
+        assert_eq!(gap(&flow, 1., 1.), 0);
+        assert_eq!(gap(&flow, 70., 1.), 1);
+        assert_eq!(gap(&flow, 2., 43.), 3);
+        assert_eq!(gap(&flow, 200., 43.), 5);
+        assert_eq!(gap(&flow, 5., 120.), 5);
+        flow.horizontal = false;
+        assert_eq!(gap(&flow, 100., 2.), 3);
+        assert_eq!(gap(&flow, 100., 65.), 5);
+        assert_eq!(gap(&flow, 190., 5.), 5);
+        assert!(flow.insertion(Pos2::ZERO, 0).is_none());
     }
 
     #[test]

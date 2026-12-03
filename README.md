@@ -36,6 +36,12 @@ a release requirement.
 - **Views**: Details (sortable columns plus background-computed folder sizes), List,
   Icons with thumbnails, an inline Tree, and Finder-style Columns (Ctrl+5). Grouping by type, date, or size. Zoom. Each
   folder or folder hierarchy can remember its own view preferences.
+- **Manual order** in View & Sort lets you drag between items in Details, List and Icons.
+  Drop on the middle of a folder to put files inside it. Ctrl+Shift+Up and Ctrl+Shift+Down
+  move the selection earlier or later. Tree and Columns display each folder’s saved order.
+  Manual turns grouping off and ignores Folders first. Choosing a group restores Name sort.
+  Filtered and virtual listings use name order. A folder starts in natural name order and
+  gets a saved arrangement after its first reorder. New names appear at the end.
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
@@ -208,6 +214,11 @@ Configuration lives in `~/.config/cockpit/`:
 | `session.json` | Last workspace |
 
 Saves are atomic, and a `.bak` copy of the previous version is kept.
+
+Manual arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
+`~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with
+up to 20,000 items each. The oldest arrangements expire first under the overall budget
+of 200,000 names and 12 MiB of encoded names and folder paths.
 
 ## Safety
 

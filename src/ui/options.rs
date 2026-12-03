@@ -425,6 +425,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     SortKey::Created => 3,
                     SortKey::Type => 4,
                     SortKey::Activity => 5,
+                    SortKey::Manual => 6,
                 },
                 |c, v| {
                     c.default_view.sort.key = [
@@ -434,7 +435,11 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         SortKey::Created,
                         SortKey::Type,
                         SortKey::Activity,
-                    ][v]
+                        SortKey::Manual,
+                    ][v];
+                    if c.default_view.sort.key == SortKey::Manual {
+                        c.default_view.group = GroupBy::None;
+                    }
                 },
                 &[
                     "Name",
@@ -443,6 +448,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     "Date created",
                     "Type",
                     "Recent activity",
+                    "Manual",
                 ],
             ),
         ),
@@ -472,7 +478,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         GroupBy::Type,
                         GroupBy::Modified,
                         GroupBy::Size,
-                    ][v]
+                    ][v];
+                    if c.default_view.group != GroupBy::None
+                        && c.default_view.sort.key == SortKey::Manual
+                    {
+                        c.default_view.sort = Default::default();
+                    }
                 },
                 &["None", "Type", "Date modified", "Size"],
             ),

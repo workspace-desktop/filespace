@@ -164,6 +164,7 @@ pub enum SortKey {
     Activity,
     Created,
     Type,
+    Manual,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

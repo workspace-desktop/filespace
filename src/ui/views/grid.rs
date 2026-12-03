@@ -194,7 +194,21 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
             rename_housekeeping(ui, sh, tab, &items);
 
-            drop_logic(ui, sh, tab, env, clip, hovered_dir.as_deref());
+            flow_drop(
+                ui,
+                sh,
+                tab,
+                env,
+                clip,
+                hovered_dir.as_deref(),
+                Flow {
+                    first: rect_of(0).translate(origin.to_vec2()),
+                    stride: vec2(tile_w, tile_h),
+                    wrap: cols,
+                    horizontal: true,
+                },
+                &items,
+            );
             let hit = |r: Rect| -> Vec<usize> {
                 if n == 0 {
                     return Vec::new();
@@ -215,4 +229,76 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             band_update(ui, tab, &items, origin, clip, theme, &hit);
             drag_autoscroll(ui, env, clip);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Run with `cargo test grid_frame_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "20,000-item headless frame timing"]
+    fn grid_frame_time() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = crate::config::Config {
+            show_thumbnails: false,
+            ..Default::default()
+        };
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let mut tab = Tab::new("/demo".into(), Default::default());
+        tab.prefs.mode = crate::model::ViewMode::Grid;
+        tab.prefs.sort.key = crate::model::SortKey::Manual;
+        let mut sample = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        tab.listing.entries = Arc::new(
+            (0..20_000)
+                .map(|i| {
+                    sample.name = format!("File {i}.txt");
+                    sample.path = tab.location.join(&sample.name);
+                    sample.clone()
+                })
+                .collect(),
+        );
+        tab.listing.state = ScanState::Done;
+        tab.visible.order = (0..20_000).rev().collect();
+        let mut times = Vec::new();
+        for frame in 0..110 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 700.))),
+                ..Default::default()
+            };
+            let started = Instant::now();
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &Default::default(),
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &Default::default(),
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions: &mut vec![],
+                    open_popup: &mut None,
+                    focused_panel: PanelId(1),
+                };
+                egui::CentralPanel::default().show(ui, |ui| show(ui, &mut tab, &mut sh, true));
+            });
+            assert!(output.shapes.len() < 2000, "offscreen tiles emitted shapes");
+            output.textures_delta.clear();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            if frame >= 10 {
+                times.push(started.elapsed());
+            }
+        }
+        times.sort();
+        eprintln!(
+            "20,000-item grid, 100 warm CPU frames including tessellation: median {:?}, p95 {:?}",
+            times[50], times[94]
+        );
+    }
 }

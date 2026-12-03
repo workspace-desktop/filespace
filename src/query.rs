@@ -2,6 +2,7 @@
 //! grouping over a tab's listing. Pure function of its inputs, so views never touch I/O.
 
 use crate::config::Config;
+use crate::fs::arrangements::{self, Arrangements};
 use crate::fs::search::Fuzzy;
 use crate::model::{DirStats, Entry, GroupBy, SortKey, SortSpec, ViewMode};
 use crate::workspace::{Query, Tab, VisibleItems};
@@ -39,6 +40,7 @@ pub fn compute_visible(
     tab: &Tab,
     cfg: &Config,
     stats: &dyn Fn(&Path) -> Option<DirStats>,
+    arrangements: &Arrangements,
 ) -> VisibleItems {
     let entries: &[Entry] = &tab.listing.entries;
     let q = &tab.query;
@@ -102,7 +104,12 @@ pub fn compute_visible(
     let n_files = matched.len() - n_dirs;
 
     // 4. group assignment
-    let grouper = Grouper::new(tab.prefs.group);
+    let manual = tab.prefs.sort.key == SortKey::Manual;
+    let grouper = Grouper::new(if manual {
+        GroupBy::None
+    } else {
+        tab.prefs.group
+    });
     let mut labels: Vec<(u32, String)> = Vec::new();
     let mut label_ids: HashMap<(u32, String), usize> = HashMap::new();
     let need_sizes = tab.prefs.sort.key == SortKey::Size;
@@ -158,7 +165,9 @@ pub fn compute_visible(
     };
     let cacheable =
         !by_score && labels.is_empty() && spec.key != SortKey::Size && items.len() > PAR_THRESHOLD;
-    if cacheable {
+    if manual {
+        manual_sort(&mut items, entries, &tab.location, tab, arrangements);
+    } else if cacheable {
         // Big folder, plain sort: reuse the full sorted order of this listing (cached per
         // listing + sort spec) and keep only the matching items — a linear pass instead of
         // a 100k-element sort on every filter keystroke.
@@ -207,6 +216,29 @@ pub fn compute_visible(
     }
 }
 
+fn manual_sort(items: &mut [Item], entries: &[Entry], dir: &Path, tab: &Tab, store: &Arrangements) {
+    let ranks =
+        if arrangements::unavailable(tab).is_none() && entries.len() <= arrangements::MAX_ITEMS {
+            store.ranks(dir)
+        } else {
+            HashMap::new()
+        };
+    for item in items.iter_mut() {
+        item.score = entries[item.idx]
+            .path
+            .file_name()
+            .and_then(|n| ranks.get(Path::new(n)))
+            .copied()
+            .map_or(u32::MAX, |v| v as u32);
+    }
+    items.sort_unstable_by(|a, b| {
+        a.score
+            .cmp(&b.score)
+            .then_with(|| natural_cmp(&entries[a.idx].name, &entries[b.idx].name))
+            .then_with(|| entries[a.idx].path.cmp(&entries[b.idx].path))
+    });
+}
+
 /// Rows of the inline Tree view (design doc 6.3), as `(depth, entry)` in display order: the
 /// depth-first flattening of the root listing plus `tab.tree_children` for every folder in
 /// `tab.tree_expanded`. Each level is sorted with the same comparator as `compute_visible`
@@ -218,9 +250,10 @@ pub fn tree_rows(
     tab: &Tab,
     cfg: &Config,
     stats: &dyn Fn(&Path) -> Option<DirStats>,
+    arrangements: &Arrangements,
 ) -> Vec<(usize, Entry)> {
     if tab.query.flatten || tab.prefs.mode != ViewMode::Tree {
-        let v = compute_visible(tab, cfg, stats);
+        let v = compute_visible(tab, cfg, stats, arrangements);
         return v
             .order
             .iter()
@@ -228,6 +261,7 @@ pub fn tree_rows(
             .collect();
     }
     let mut ctx = TreeCtx {
+        arrangements,
         tab,
         cfg,
         stats,
@@ -235,11 +269,12 @@ pub fn tree_rows(
         text: tab.query.text.trim().to_string(),
         out: Vec::new(),
     };
-    ctx.level(&tab.listing.entries, 0);
+    ctx.level(&tab.location, &tab.listing.entries, 0);
     ctx.out
 }
 
 struct TreeCtx<'a> {
+    arrangements: &'a Arrangements,
     tab: &'a Tab,
     cfg: &'a Config,
     stats: &'a dyn Fn(&Path) -> Option<DirStats>,
@@ -263,7 +298,7 @@ impl TreeCtx<'_> {
     }
 
     /// Emit rows for one level; returns whether anything was emitted.
-    fn level(&mut self, entries: &[Entry], depth: usize) -> bool {
+    fn level(&mut self, dir: &Path, entries: &[Entry], depth: usize) -> bool {
         if depth > 256 {
             return false;
         }
@@ -285,7 +320,11 @@ impl TreeCtx<'_> {
             .collect();
         let spec = self.tab.prefs.sort;
         let ff = self.cfg.folders_first;
-        items.sort_unstable_by(|a, b| compare(entries, a, b, spec, ff, false));
+        if spec.key == SortKey::Manual {
+            manual_sort(&mut items, entries, dir, self.tab, self.arrangements);
+        } else {
+            items.sort_unstable_by(|a, b| compare(entries, a, b, spec, ff, false));
+        }
         let mut any = false;
         for it in items {
             let e = &entries[it.idx];
@@ -298,7 +337,7 @@ impl TreeCtx<'_> {
                     && let Some(l) = self.tab.tree_children.get(&e.path)
                 {
                     let children = l.entries.clone();
-                    child_visible = self.level(&children, depth + 1);
+                    child_visible = self.level(&e.path, &children, depth + 1);
                 }
                 if passes || child_visible {
                     any = true;
@@ -537,7 +576,7 @@ fn compare(
         b.score.cmp(&a.score)
     } else {
         match spec.key {
-            SortKey::Name => dir(natural_cmp(&ea.name, &eb.name)),
+            SortKey::Name | SortKey::Manual => dir(natural_cmp(&ea.name, &eb.name)),
             SortKey::Size => opt_cmp(a.size, b.size, asc),
             SortKey::Activity => opt_cmp(
                 crate::fs::recent::activity(ea),
@@ -704,7 +743,40 @@ mod tests {
     }
 
     fn run(t: &Tab, cfg: &Config) -> Vec<String> {
-        names(t, &compute_visible(t, cfg, &no_stats))
+        names(t, &compute_visible(t, cfg, &no_stats, &Default::default()))
+    }
+
+    #[test]
+    fn manual_order_respects_folder_slots_and_survives_filtered_fallback() {
+        let mut tab = tab_with(vec![dir("zinc"), file("zebra", 1), file("zoom", 2)]);
+        tab.prefs.sort = SortSpec {
+            key: SortKey::Manual,
+            ascending: false,
+        };
+        tab.prefs.group = GroupBy::Type;
+        let mut store = Arrangements::default();
+        let cfg = Config {
+            folders_first: true,
+            ..Default::default()
+        };
+        let visible = |tab: &Tab, store: &Arrangements| {
+            names(tab, &compute_visible(tab, &cfg, &no_stats, store))
+        };
+        assert_eq!(visible(&tab, &store), ["zebra", "zinc", "zoom"]);
+        store.reorder(
+            &tab.location,
+            &tab.listing.entries,
+            &[tab.location.join("zoom")],
+            Some(&tab.location.join("zebra")),
+        );
+        assert_eq!(visible(&tab, &store), ["zoom", "zebra", "zinc"]);
+        tab.query.text = "z".into();
+        assert_eq!(visible(&tab, &store), ["zebra", "zinc", "zoom"]);
+        tab.query.text.clear();
+        assert_eq!(visible(&tab, &store), ["zoom", "zebra", "zinc"]);
+        tab.location = crate::fs::starred::location();
+        assert!(arrangements::unavailable(&tab).is_some());
+        assert_eq!(visible(&tab, &store), ["zebra", "zinc", "zoom"]);
     }
 
     #[test]
@@ -800,11 +872,11 @@ mod tests {
                 _ => None,
             }
         };
-        let v = compute_visible(&t, &cfg, &stats);
+        let v = compute_visible(&t, &cfg, &stats, &Default::default());
         // pending folder (d2) sorts last among folders; equal sizes tie-break by name
         assert_eq!(names(&t, &v), vec!["d3", "d1", "d2", "b", "a", "c"]);
         t.prefs.sort.ascending = true;
-        let v = compute_visible(&t, &cfg, &stats);
+        let v = compute_visible(&t, &cfg, &stats, &Default::default());
         assert_eq!(names(&t, &v), vec!["d1", "d3", "d2", "a", "c", "b"]);
     }
 
@@ -858,7 +930,7 @@ mod tests {
             file(".x.png", 0),
         ]);
         let cfg = Config::default();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.n_dirs, 1);
         assert_eq!(v.n_files, 4);
         assert_eq!(
@@ -872,7 +944,7 @@ mod tests {
         );
         // type filter does not change counts
         t.query.types = Some(BTreeSet::from(["png".to_string(), "/".to_string()]));
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(names(&t, &v), vec!["src", "a.png", "b.PNG"]);
         assert_eq!(v.type_counts.len(), 4);
         t.query.types = None;
@@ -880,7 +952,7 @@ mod tests {
         assert_eq!(run(&t, &cfg), vec!["a.png", "b.PNG", "c.txt", "Makefile"]);
         t.query.show_folders = true;
         t.query.show_files = false;
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(names(&t, &v), vec!["src"]);
         assert_eq!(v.type_counts, vec![("/".to_string(), 1)]);
     }
@@ -923,19 +995,28 @@ mod tests {
         let mut t = tab_with(vec![a, b, c]);
         t.query.flatten = true;
         let mut cfg = Config::default();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 2);
         t.query.text = "cockpit notes".into();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 1);
         assert_eq!(
             t.listing.entries[v.order[0]].path,
             PathBuf::from("/r/projects/cockpit/notes.txt")
         );
         t.query.text = "config".into();
-        assert!(compute_visible(&t, &cfg, &no_stats).order.is_empty());
+        assert!(
+            compute_visible(&t, &cfg, &no_stats, &Default::default())
+                .order
+                .is_empty()
+        );
         cfg.show_hidden = true;
-        assert_eq!(compute_visible(&t, &cfg, &no_stats).order.len(), 1);
+        assert_eq!(
+            compute_visible(&t, &cfg, &no_stats, &Default::default())
+                .order
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -949,7 +1030,7 @@ mod tests {
         ]);
         t.prefs.group = GroupBy::Type;
         let cfg = Config::default();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         let labels: Vec<_> = v.groups.iter().map(|g| (g.0.as_str(), g.1, g.2)).collect();
         assert_eq!(
             labels,
@@ -965,7 +1046,7 @@ mod tests {
             vec!["d", "b.png", "c.png", "a.txt", "README"]
         );
         t.collapsed_groups.insert("PNG".into());
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         let labels: Vec<_> = v.groups.iter().map(|g| (g.0.as_str(), g.1, g.2)).collect();
         assert_eq!(
             labels,
@@ -992,7 +1073,7 @@ mod tests {
             dir("dir"),
         ]);
         t.prefs.group = GroupBy::Size;
-        let v = compute_visible(&t, &Config::default(), &no_stats);
+        let v = compute_visible(&t, &Config::default(), &no_stats, &Default::default());
         let labels: Vec<_> = v.groups.iter().map(|g| g.0.as_str()).collect();
         assert_eq!(
             labels,
@@ -1042,7 +1123,7 @@ mod tests {
         entries[0].modified = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(86400));
         entries[1].modified = Some(SystemTime::now());
         t.prefs.group = GroupBy::Modified;
-        let v = compute_visible(&t, &Config::default(), &no_stats);
+        let v = compute_visible(&t, &Config::default(), &no_stats, &Default::default());
         let labels: Vec<_> = v.groups.iter().map(|g| g.0.as_str()).collect();
         assert_eq!(labels, vec!["Today", "Older"]);
     }
@@ -1055,12 +1136,12 @@ mod tests {
             .collect();
         let mut t = tab_with(entries);
         let cfg = Config::default();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 20_000);
         assert_eq!(t.listing.entries[v.order[0]].name, "f0.dat");
         assert_eq!(t.listing.entries[v.order[19_999]].name, "f19999.dat");
         t.query.text = "f1999".into();
-        let v = compute_visible(&t, &cfg, &no_stats);
+        let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert!(v.order.len() >= 11);
     }
 
@@ -1085,7 +1166,7 @@ mod tests {
             .insert("/r/a".into(), l(vec![a_file, a_child]));
         t.tree_children.insert("/r/a/inner".into(), l(vec![deep]));
         let cfg = Config::default();
-        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats)
+        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats, &Default::default())
             .into_iter()
             .map(|(d, e)| (d, e.name))
             .collect();
@@ -1101,7 +1182,7 @@ mod tests {
             ]
         );
         t.query.text = "needle".into();
-        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats)
+        let rows: Vec<(usize, String)> = tree_rows(&t, &cfg, &no_stats, &Default::default())
             .into_iter()
             .map(|(d, e)| (d, e.name))
             .collect();
@@ -1135,7 +1216,7 @@ mod tests {
         for text in ["", "f12", "file 99"] {
             t.query.text = text.into();
             let t0 = std::time::Instant::now();
-            let v = compute_visible(&t, &cfg, &no_stats);
+            let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
             eprintln!("{text:?}: {} items in {:?}", v.order.len(), t0.elapsed());
         }
     }

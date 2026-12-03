@@ -4,6 +4,7 @@
 use crate::commands::{Action, Chord, CommandId};
 use crate::config::{self, Config, FolderRule, Session, UserData};
 use crate::fs::archive::{self, ArchiveFormat};
+use crate::fs::arrangements::{self, Arrangements};
 use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
 use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, SelectedSources, UndoRecord};
@@ -63,6 +64,7 @@ pub struct Toast {
 }
 
 pub struct CockpitApp {
+    arrangements: Arrangements,
     pub ws: Workspace,
     pub cfg: Config,
     pub user: UserData,
@@ -161,6 +163,9 @@ impl CockpitApp {
 
         let bg_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
+            arrangements: arrangements::path()
+                .map(|p| Arrangements::load(&p))
+                .unwrap_or_default(),
             dirs: DirService::new(ctx.clone()),
             ops: OpService::new(ctx.clone()),
             diagnostics: Default::default(),
@@ -501,9 +506,17 @@ impl CockpitApp {
         if crate::fs::recent::is_recent(path) {
             let mut prefs = self.cfg.default_view.clone();
             prefs.mode = ViewMode::Grid;
+            let manual = from
+                .and_then(|id| self.ws.all_tabs().find(|t| t.id == id))
+                .map_or(prefs.sort.key, |t| t.prefs.sort.key)
+                == SortKey::Manual;
             prefs.sort = crate::model::SortSpec {
-                key: SortKey::Activity,
-                ascending: false,
+                key: if manual {
+                    SortKey::Manual
+                } else {
+                    SortKey::Activity
+                },
+                ascending: manual,
             };
             return prefs;
         }
@@ -597,7 +610,14 @@ impl CockpitApp {
     fn set_view(&mut self, f: impl FnOnce(&mut crate::model::ViewPrefs)) {
         let t = self.ws.tab_mut();
         let before = t.prefs.mode;
+        let group = t.prefs.group;
         f(&mut t.prefs);
+        if t.prefs.sort.key == SortKey::Manual
+            && t.prefs.group != GroupBy::None
+            && t.prefs.group != group
+        {
+            t.prefs.sort = Default::default();
+        }
         t.prefs_dirty = true;
         t.visible_dirty = true;
         t.scroll_to_cursor = true;
@@ -605,6 +625,66 @@ impl CockpitApp {
         let id = t.id;
         if reload {
             self.load_tab(id);
+        }
+    }
+
+    fn reorder(&mut self, id: TabId, paths: Vec<PathBuf>, before: Option<PathBuf>) {
+        let Some(t) = self.ws.find_tab_mut(id) else {
+            return;
+        };
+        if t.prefs.sort.key != SortKey::Manual || arrangements::unavailable(t).is_some() {
+            return;
+        }
+        if self
+            .arrangements
+            .reorder(&t.location, &t.listing.entries, &paths, before.as_deref())
+        {
+            t.scroll_to_cursor = true;
+            for t in self.ws.all_tabs_mut() {
+                t.visible_dirty = true;
+            }
+        }
+    }
+
+    fn move_selection(&mut self, earlier: bool) {
+        let t = self.ws.tab();
+        if t.prefs.sort.key != SortKey::Manual {
+            self.toast("Choose Manual order first.");
+            return;
+        }
+        if let Some(reason) = arrangements::unavailable(t) {
+            self.toast(reason);
+            return;
+        }
+        if !matches!(
+            t.prefs.mode,
+            ViewMode::Details | ViewMode::List | ViewMode::Grid
+        ) {
+            self.toast("Use Details, List or Icons to reorder items.");
+            return;
+        }
+        let paths = t.targets();
+        let selected: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+        let order: Vec<_> = t
+            .visible
+            .order
+            .iter()
+            .map(|&i| t.listing.entries[i].path.as_path())
+            .collect();
+        let gap = if earlier {
+            order
+                .iter()
+                .position(|p| selected.contains(p))
+                .and_then(|i| i.checked_sub(1))
+        } else {
+            order
+                .iter()
+                .rposition(|p| selected.contains(p))
+                .filter(|&i| i + 1 < order.len())
+                .map(|i| i + 2)
+        };
+        if let Some(gap) = gap {
+            self.reorder(t.id, paths, order.get(gap).map(|p| p.to_path_buf()));
         }
     }
 
@@ -819,6 +899,11 @@ impl CockpitApp {
                 let z = self.cfg.default_view.zoom;
                 self.set_view(|p| p.zoom = z)
             }
+            SortManual => {
+                if let Some(reason) = arrangements::unavailable(self.ws.tab()) { self.toast(reason); }
+                else { self.set_view(|p| { p.group = GroupBy::None; p.sort = crate::model::SortSpec { key: SortKey::Manual, ascending: true }; }); }
+            }
+            MoveEarlier | MoveLater => self.move_selection(id == MoveEarlier),
             SortByName => self.toggle_sort(SortKey::Name),
             SortBySize => self.toggle_sort(SortKey::Size),
             SortByModified => self.toggle_sort(SortKey::Modified),
@@ -1130,7 +1215,8 @@ impl CockpitApp {
             }
             Undo => match self.undo_stack.pop() {
                 Some(rec) => {
-                    self.ops.undo(rec);
+                    let job = self.ops.undo(rec);
+                    self.job_tabs.insert(job, (self.ws.tab().id, false));
                 }
                 None => self.toast("Nothing to undo"),
             },
@@ -1278,6 +1364,7 @@ impl CockpitApp {
             return;
         }
         match action {
+            Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::Navigate { tab, path, dest } => {
                 self.navigate(tab, path, dest);
@@ -1614,6 +1701,9 @@ impl CockpitApp {
                             .position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
                     });
                     t.listing = listing;
+                    if self.job_tabs.is_empty() && arrangements::unavailable(t).is_none() {
+                        self.arrangements.reconcile(&t.location, &t.listing.entries);
+                    }
                     t.visible_dirty = true;
                     if !finished {
                         continue;
@@ -1676,6 +1766,13 @@ impl CockpitApp {
                             && t.tree_expanded.contains(&dir)
                             && dir.starts_with(&t.location)
                         {
+                            if self.job_tabs.is_empty()
+                                && arrangements::unavailable(t).is_none()
+                                && listing.state == ScanState::Done
+                                && listing.error_count == 0
+                            {
+                                self.arrangements.reconcile(&dir, &listing.entries);
+                            }
                             t.tree_children.insert(dir, listing);
                             t.visible_dirty = true;
                         }
@@ -1721,8 +1818,10 @@ impl CockpitApp {
                 state,
                 touched_dirs,
                 created,
+                remapped,
                 undo,
             } = ev;
+            self.arrangements.remap(&remapped);
             if let Some(u) = undo {
                 let moves = match &u {
                     UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
@@ -1893,10 +1992,10 @@ impl CockpitApp {
         for t in self.ws.all_tabs_mut() {
             let changed = t.visible_dirty;
             if t.visible_dirty {
-                t.visible = crate::query::compute_visible(t, cfg, &stats);
+                t.visible = crate::query::compute_visible(t, cfg, &stats, &self.arrangements);
                 t.visible_gen += 1;
                 t.tree_rows = if t.tree_active() {
-                    std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats))
+                    std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats, &self.arrangements))
                 } else {
                     Default::default()
                 };
@@ -1909,7 +2008,7 @@ impl CockpitApp {
                     t.cursor = Some(t.listing.entries[idx].path.clone());
                 }
             }
-            crate::ui::views::columns::prepare(t, cfg, dirs, changed);
+            crate::ui::views::columns::prepare(t, cfg, dirs, changed, &self.arrangements);
         }
     }
 
@@ -2056,9 +2155,20 @@ impl CockpitApp {
 
     fn save_state(&mut self, force: bool) {
         if !force && self.last_save.elapsed() < Duration::from_secs(5) {
+            if self.arrangements.dirty {
+                self.egui_ctx.request_repaint_after(
+                    Duration::from_secs(5).saturating_sub(self.last_save.elapsed()),
+                );
+            }
             return;
         }
         self.last_save = Instant::now();
+        if self.arrangements.dirty
+            && let Some(path) = arrangements::path()
+            && let Err(e) = self.arrangements.save(&path)
+        {
+            self.toast_err(format!("Could not save arrangements: {e}"));
+        }
         // dirty flags are only cleared after a successful write, so failures are retried
         if self.cfg_dirty {
             match config::save_json(&config::config_path(), &self.cfg) {

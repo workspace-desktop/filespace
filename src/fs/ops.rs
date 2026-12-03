@@ -196,6 +196,7 @@ pub enum OpEvent {
         touched_dirs: Vec<PathBuf>,
         /// Newly created paths (cursor/select them after a refresh).
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     },
 }
@@ -342,6 +343,7 @@ impl OpService {
                             state,
                             touched_dirs: Vec::new(),
                             created: Vec::new(),
+                            remapped: Vec::new(),
                             undo: None,
                         });
                         crate::ui::wake::request(&ctx);
@@ -826,6 +828,7 @@ impl<'a> Runner<'a> {
             state,
             touched_dirs: touched,
             created,
+            remapped: r.undo_moves.into_iter().chain(r.undo_renames).collect(),
             undo,
         });
         crate::ui::wake::request(ctx);
@@ -2808,6 +2811,7 @@ mod tests {
                         touched_dirs,
                         created,
                         undo,
+                        ..
                     } = ev;
                     if eid == id {
                         return Done {

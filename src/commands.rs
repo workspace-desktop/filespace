@@ -67,6 +67,9 @@ commands! {
     ZoomIn => ("View", "Zoom In", "Increase icon size", ["Ctrl+Plus", "Ctrl+Equals"]),
     ZoomOut => ("View", "Zoom Out", "Decrease icon size", ["Ctrl+Minus"]),
     ZoomReset => ("View", "Reset Zoom", "Reset icon size", ["Ctrl+0"]),
+    SortManual => ("View", "Manual order", "Arrange this folder by hand", []),
+    MoveEarlier => ("View", "Move item earlier", "Move the selection earlier in manual order", ["Ctrl+Shift+Up"]),
+    MoveLater => ("View", "Move item later", "Move the selection later in manual order", ["Ctrl+Shift+Down"]),
     SortByName => ("View", "Sort By Name", "Sort by name (toggle direction)", []),
     SortBySize => ("View", "Sort By Size", "Sort by size (toggle direction)", []),
     SortByModified => ("View", "Sort By Date Modified", "Sort by modification date (toggle direction)", []),
@@ -145,6 +148,11 @@ commands! {
 #[derive(Clone, Debug)]
 pub enum Action {
     Run(CommandId),
+    Reorder {
+        tab: TabId,
+        paths: Vec<PathBuf>,
+        before: Option<PathBuf>,
+    },
     /// Navigate the given tab (or the focused tab when `None`).
     Navigate {
         tab: Option<TabId>,

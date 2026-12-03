@@ -138,10 +138,12 @@ impl Tab {
     pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
         if crate::fs::recent::is_recent(&location) {
             prefs.mode = crate::model::ViewMode::Grid;
-            prefs.sort = crate::model::SortSpec {
-                key: crate::model::SortKey::Activity,
-                ascending: false,
-            };
+            if prefs.sort.key != crate::model::SortKey::Manual {
+                prefs.sort = crate::model::SortSpec {
+                    key: crate::model::SortKey::Activity,
+                    ascending: false,
+                };
+            }
         }
         Tab {
             id: TabId(next_id()),

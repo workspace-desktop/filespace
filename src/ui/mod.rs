@@ -526,6 +526,7 @@ pub enum Popup {
 /// Payload for internal drag-and-drop of files (egui `dnd_set_drag_payload`).
 #[derive(Clone, Debug)]
 pub struct FileDrag {
+    pub from_tab: crate::workspace::TabId,
     pub paths: Vec<PathBuf>,
     pub from_panel: PanelId,
 }
