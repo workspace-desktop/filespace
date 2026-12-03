@@ -223,7 +223,8 @@ The inspector previews images, UTF-8 and BOM-marked UTF-16 text/source files, fo
 unknown binary files (hex), and these additional formats:
 
 - **Video and audio**: an embedded player with Play/Pause, seeking, elapsed time and volume.
-  Files load paused by default.
+  Files load paused by default. With the audio view set to **None**, the cover stored in
+  the file is shown, if the desktop has an audio thumbnailer (such as ffmpegthumbnailer).
 - **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
   pattern, sample and instrument views (see below).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).

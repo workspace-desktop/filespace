@@ -20,6 +20,8 @@ First public version (0.1.0), not yet tagged.
   scrolling pattern view, per-channel level meters and mute, a clickable order list, and
   sample and instrument names. The pattern is compact by default (notes and instruments),
   and a Fit switch squeezes all channels into the Inspector.
+- The Inspector shows an audio file's embedded cover art when no waveform or spectrogram
+  is selected.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.

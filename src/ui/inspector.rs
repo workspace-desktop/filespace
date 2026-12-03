@@ -1172,7 +1172,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             ),
             Some(i) => match &i.content {
                 Content::Media { video } => {
-                    player_view(ui2, &mut state.playback, sh, &path, *video)
+                    let modified = entry.as_ref().and_then(|e| e.modified);
+                    player_view(ui2, &mut state.playback, sh, &path, modified, *video)
                 }
                 Content::Preview {
                     title,
@@ -1831,6 +1832,7 @@ fn player_view(
     playback: &mut Playback,
     sh: &mut Shared,
     path: &Path,
+    modified: Option<std::time::SystemTime>,
     video: bool,
 ) {
     let volume = *playback.volume.get_or_insert(70.0);
@@ -2040,7 +2042,24 @@ fn player_view(
         }
         let area = ui.available_rect_before_wrap().shrink2(vec2(16., 28.));
         if sh.cfg.inspector_audio_view == AudioView::None {
-            message(ui, t, area, ph::MUSIC_NOTES, "Audio");
+            // The cover stored in the file, as the desktop's audio thumbnailer extracts it
+            // (the same picture the file list shows). No spinner: most files have none.
+            let cover = match module {
+                Some(_) => Asset::None,
+                None => sh.assets.image(path, modified, 1024),
+            };
+            if let Asset::Ready { tex, .. } = cover {
+                let size = tex.size_vec2();
+                let scale = (area.width() / size.x)
+                    .min(area.height() / size.y)
+                    .clamp(0.0, 1.0);
+                let dest = Rect::from_center_size(area.center(), size * scale);
+                egui::Image::new((tex.id(), dest.size()))
+                    .corner_radius(6)
+                    .paint_at(ui, dest);
+            } else {
+                message(ui, t, area, ph::MUSIC_NOTES, "Audio");
+            }
         } else {
             match playback.audio.result() {
                 Some(Ok(texture)) => {
