@@ -2335,6 +2335,7 @@ impl CockpitApp {
     }
 
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
+        use ui::menu::{self, Row};
         use ui::views::DropOp;
         let Some(m) = &self.drop_menu else { return };
         let t = &self.theme;
@@ -2362,6 +2363,7 @@ impl CockpitApp {
             .constrain(true);
         ctx.memory_mut(|m| m.set_modal_layer(menu.layer()));
         let area = menu.show(ctx, |ui| {
+            menu::style(ui.style_mut());
             egui::Frame::menu(ui.style()).show(ui, |ui| {
                 ui.set_width(220.0);
                 ui.add(
@@ -2407,24 +2409,13 @@ impl CockpitApp {
                     (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
                     (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
                 ] {
-                    if ui
-                        .add(
-                            egui::Button::new(format!("{icon}  {text}"))
-                                .frame(false)
-                                .min_size(egui::vec2(ui.available_width(), 0.0)),
-                        )
-                        .clicked()
-                    {
+                    if ui.add(Row::new(icon, text)).clicked() {
                         pick = Some(Some(op));
                     }
                 }
-                ui.separator();
+                menu::separator(ui);
                 if ui
-                    .add(
-                        egui::Button::new(format!("{}  Cancel", egui_phosphor::regular::X))
-                            .frame(false)
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
-                    )
+                    .add(Row::new(egui_phosphor::regular::X, "Cancel"))
                     .clicked()
                 {
                     pick = Some(None);
