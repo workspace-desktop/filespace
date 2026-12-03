@@ -147,8 +147,7 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
 
 /// Make the AppImage the user confirmed executable and run exactly that file: the opened
 /// descriptor must still match `expected` (same file, unchanged); it is then chmodded
-/// (fchmod) and executed through `/proc/self/fd`, so swapping or rewriting the file after
-/// the prompt has no effect.
+/// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
 pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
@@ -158,7 +157,8 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
         return Err("the file changed after you confirmed, so it was not run".into());
     }
     let mode = m.permissions().mode();
-    let new = mode | (mode & 0o444) >> 2;
+    // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
+    let new = (mode & !0o6000) | (mode & 0o444) >> 2;
     if new & 0o111 == 0 {
         return Err("the file is not readable".into());
     }
@@ -1827,13 +1827,13 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched\n",
         )
         .unwrap();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         assert!(open_default(&app).unwrap_err().contains("not executable"));
         // the confirmed file runs through its descriptor, with its own path and folder
         let id = file_id(&app).unwrap();
         run_appimage(&app, id).unwrap();
         assert_eq!(
-            std::fs::metadata(&app).unwrap().permissions().mode() & 0o777,
+            std::fs::metadata(&app).unwrap().permissions().mode() & 0o7777,
             0o755
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(3);

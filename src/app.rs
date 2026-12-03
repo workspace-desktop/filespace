@@ -1222,10 +1222,11 @@ impl CockpitApp {
 
     fn open_file(&mut self, p: &Path) {
         // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
-        if launch::is_appimage(p)
-            && !launch::is_executable(p)
-            && let Some(id) = launch::file_id(p)
-        {
+        if launch::is_appimage(p) && !launch::is_executable(p) {
+            let Some(id) = launch::file_id(p) else {
+                self.toast_err(format!("Could not open {} as a regular file", p.display()));
+                return;
+            };
             let name = p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
