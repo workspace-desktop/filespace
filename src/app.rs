@@ -2048,11 +2048,12 @@ impl CockpitApp {
                                 && (c.shift == modifiers.shift || shift_insensitive(*key))
                                 && key_matches(&c.key, *key)
                         });
+                        let widget_activation = trim_widget_focused
+                            && !ctrl
+                            && !modifiers.alt
+                            && matches!(key, egui::Key::Enter | egui::Key::Space);
                         if let Some((_, id)) = hit
-                            && !(trim_widget_focused
-                                && !ctrl
-                                && !modifiers.alt
-                                && matches!(key, egui::Key::Enter | egui::Key::Space))
+                            && !widget_activation
                             && (!restricted || allowed_while_typing(*id))
                         {
                             consumed = true;

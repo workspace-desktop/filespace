@@ -107,6 +107,30 @@ pub fn open_regular_file(path: &Path) -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
+/// Lower the address-space limit to `bytes`, never above an inherited hard limit (raising
+/// it would fail). For `pre_exec`: getrlimit/setrlimit are async-signal-safe.
+pub(crate) fn cap_address_space(bytes: u64) -> std::io::Result<()> {
+    let mut cur = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid out-pointer
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let cap = (bytes as libc::rlim_t).min(cur.rlim_max);
+    // never loosen either limit: a lower inherited soft limit stays
+    let limit = libc::rlimit {
+        rlim_cur: cap.min(cur.rlim_cur),
+        rlim_max: cap,
+    };
+    // SAFETY: valid pointer to an initialized rlimit
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Is the head of the (regular) file valid UTF-8 without NUL bytes?
 fn sniff_text(path: &Path) -> bool {
     let Ok(f) = open_regular_file(path) else {

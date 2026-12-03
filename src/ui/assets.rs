@@ -999,14 +999,19 @@ fn load_external(
         return Err("Cancelled".into());
     };
     let registry = thumbnailer::registry();
-    let (t, mime) = registry
-        .for_path(path)
-        .or_else(|| {
-            cover?;
-            Some((thumbnailer::cover_thumbnailer()?, registry.mime_for(path)?))
-        })
-        .ok_or("No thumbnailer for this type")?;
-    let rgba = cache.generate(t, path, &mime, size, cancel)?;
+    use thumbnailer::ThumbnailSource;
+    let (source, mime) = match registry.for_path(path) {
+        Some((t, mime)) if cover.is_some() || mime.starts_with("audio/") => {
+            (ThumbnailSource::EmbeddedCover(Some(t)), mime)
+        }
+        Some((t, mime)) => (ThumbnailSource::Desktop(t), mime),
+        None if cover.is_some() => (
+            ThumbnailSource::EmbeddedCover(None),
+            registry.mime_for(path).ok_or("Unknown file type")?,
+        ),
+        None => return Err("No thumbnailer for this type".into()),
+    };
+    let rgba = cache.generate(source, path, &mime, size, cancel)?;
     Ok((to_color_image(&fit(rgba, key.bucket)), None))
 }
 

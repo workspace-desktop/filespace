@@ -1439,15 +1439,42 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     };
     let near: Vec<_> = neighbors
         .iter()
+        .filter(|e| e.path != path)
         .map(|e| VisualKey {
             path: e.path.clone(),
             version: entry_version(e),
             mode,
         })
         .collect();
+    let status = media.map(|kind| {
+        if kind == MediaKind::Midi && state.playback.midi_soundfont != sh.cfg.midi_soundfont {
+            state.playback.player = None;
+            state
+                .playback
+                .midi_soundfont
+                .clone_from(&sh.cfg.midi_soundfont);
+        }
+        let volume = *state.playback.volume.get_or_insert(70.);
+        state
+            .playback
+            .player
+            .get_or_insert_with(|| {
+                crate::ui::media::Player::with_decoder_threads(
+                    &ctx,
+                    path.clone(),
+                    state.playback.playing,
+                    volume,
+                    4,
+                    sh.cfg.midi_soundfont.as_str().into(),
+                    kind == MediaKind::Video,
+                )
+            })
+            .status()
+    });
     let prefetch_modes = !state.trimming();
     let picture = state.playback.audio.update_with_prefetch(
         current.as_ref(),
+        status.as_ref().map_or(0., |s| s.duration),
         &near,
         prefetch_modes,
         &ctx,
@@ -1504,12 +1531,12 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     {
         note(ui2, sh.theme, &[notice.to_string()]);
     }
-    if let Some(kind) = media {
+    if let Some((kind, status)) = media.zip(status) {
         player_view(
             ui2,
             &mut state.playback,
             sh,
-            &path,
+            &status,
             kind,
             current.as_ref(),
             picture,
@@ -2273,37 +2300,22 @@ fn player_view(
     ui: &mut egui::Ui,
     playback: &mut Playback,
     sh: &mut Shared,
-    path: &Path,
+    status: &crate::ui::media::Status,
     kind: MediaKind,
     key: Option<&VisualKey>,
     visual: Option<Result<egui::TextureHandle, String>>,
     trim_cover: Option<egui::TextureHandle>,
 ) {
     let video = kind == MediaKind::Video;
-    let volume = *playback.volume.get_or_insert(70.0);
-    if kind == MediaKind::Midi && playback.midi_soundfont != sh.cfg.midi_soundfont {
-        playback.player = None;
-        playback.midi_soundfont.clone_from(&sh.cfg.midi_soundfont);
-    }
-    let player = playback.player.get_or_insert_with(|| {
-        crate::ui::media::Player::with_decoder_threads(
-            ui.ctx(),
-            path.to_path_buf(),
-            playback.playing,
-            volume,
-            4,
-            sh.cfg.midi_soundfont.as_str().into(),
-            video,
-        )
-    });
-    let status = player.status();
+    let volume = playback.volume.unwrap_or(70.);
+    let player = playback.player.as_ref().expect("media has a player");
     let t = sh.theme;
     if let Some(trim) = &mut playback.trim {
         if !trim.show(
             ui,
             sh,
             player,
-            &status,
+            status,
             kind,
             key,
             visual,
@@ -2744,7 +2756,7 @@ fn player_view(
         );
         ui.painter().rect_filled(plot, 0., t.surface);
         let mut status_line = status.error.as_deref();
-        if mode == AudioView::None || !playback.zoom.zoomed() {
+        if mode == AudioView::None || !playback.zoom.zoomed() || !matches!(visual, Some(Ok(_))) {
             playback.detail.cancel();
         }
         match visual {
@@ -3734,13 +3746,14 @@ mod tests {
                          cfg: &crate::config::Config,
                          assets: &mut AssetCache,
                          duration,
-                         picture: Option<&egui::TextureHandle>,
-                         drawn: &egui::TextureHandle| {
-                playback.player = Some(Player::with_test_status(Status {
+                         picture: Option<Result<&egui::TextureHandle, &str>>,
+                         expected: Result<&egui::TextureHandle, &str>| {
+                let status = Status {
                     loaded: duration > 0.,
                     duration,
                     ..Default::default()
-                }));
+                };
+                playback.player = Some(Player::with_test_status(status.clone()));
                 let key = VisualKey {
                     path: "track".into(),
                     version: 1,
@@ -3770,10 +3783,10 @@ mod tests {
                             ui,
                             playback,
                             &mut sh,
-                            &key.path,
+                            &status,
                             MediaKind::Audio,
                             Some(&key),
-                            picture.cloned().map(Ok),
+                            picture.map(|r| r.cloned().map_err(str::to_owned)),
                             None,
                         );
                     },
@@ -3781,10 +3794,12 @@ mod tests {
                 let mut toolbar = Vec::new();
                 let mut label_y = Vec::new();
                 let mut plot = None;
+                let mut message = false;
                 for shape in &out.shapes {
                     match &shape.shape {
                         egui::Shape::Text(t) => {
                             let text = t.galley.text();
+                            message |= expected.err() == Some(text);
                             if [
                                 "None",
                                 "Waveform",
@@ -3804,8 +3819,23 @@ mod tests {
                                 label_y.push(t.pos.y);
                             }
                         }
-                        egui::Shape::Mesh(m) if m.texture_id == drawn.id() => {
-                            plot = Some(m.calc_bounds())
+                        egui::Shape::Mesh(m)
+                            if [first.id(), second.id()].contains(&m.texture_id) =>
+                        {
+                            assert_eq!(
+                                Some(m.texture_id),
+                                expected.ok().map(|t| t.id()),
+                                "stale picture"
+                            );
+                            assert_eq!(
+                                m.vertices[0].color,
+                                if picture.is_none() {
+                                    Color32::from_white_alpha(145)
+                                } else {
+                                    Color32::WHITE
+                                }
+                            );
+                            plot = Some(m.calc_bounds());
                         }
                         _ => {}
                     }
@@ -3813,19 +3843,46 @@ mod tests {
                 out.textures_delta.clear();
                 assert_eq!(toolbar.len(), 7);
                 assert_eq!(label_y.len(), 2);
-                (
-                    toolbar,
-                    label_y,
-                    plot.expect("expected texture on this frame"),
-                )
+                assert_eq!(plot.is_some(), expected.is_ok());
+                assert_eq!(message, expected.is_err());
+                (toolbar, label_y, plot)
             };
             cfg.inspector_audio_view = AudioView::Waveform;
-            let ready = frame(&mut playback, &cfg, &mut assets, 90., Some(&first), &first);
+            let ready = frame(
+                &mut playback,
+                &cfg,
+                &mut assets,
+                90.,
+                Some(Ok(&first)),
+                Ok(&first),
+            );
             playback.switch_file(false);
             cfg.inspector_audio_view = AudioView::Spectrogram;
-            let pending = frame(&mut playback, &cfg, &mut assets, 0., None, &first);
+            let pending = frame(&mut playback, &cfg, &mut assets, 0., None, Ok(&first));
             assert_eq!(pending, ready);
-            let cached = frame(&mut playback, &cfg, &mut assets, 0., Some(&second), &second);
+            for (duration, error) in [
+                (1801., crate::ui::audio_visual::TOO_LONG),
+                (0., "Could not read the length of this track"),
+            ] {
+                let terminal = frame(
+                    &mut playback,
+                    &cfg,
+                    &mut assets,
+                    duration,
+                    Some(Err(error)),
+                    Err(error),
+                );
+                assert_eq!((&terminal.0, &terminal.1), (&ready.0, &ready.1));
+                assert!(playback.picture.held.is_none() && playback.picture.waiting.is_none());
+            }
+            let cached = frame(
+                &mut playback,
+                &cfg,
+                &mut assets,
+                0.,
+                Some(Ok(&second)),
+                Ok(&second),
+            );
             assert_eq!(cached, ready);
             playback.zoom.zoom(2., 0.5, 0.01);
             let zoomed = frame(
@@ -3833,8 +3890,8 @@ mod tests {
                 &cfg,
                 &mut assets,
                 90.,
-                Some(&second),
-                &second,
+                Some(Ok(&second)),
+                Ok(&second),
             );
             assert_eq!(zoomed, ready);
             playback.switch_file(false);
