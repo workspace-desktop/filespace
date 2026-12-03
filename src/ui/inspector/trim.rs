@@ -816,6 +816,7 @@ impl Edit {
 }
 
 pub(super) struct Trim {
+    widget_id: egui::Id,
     inputs: convert::MediaInputs,
     edit: Option<Result<Edit, String>>,
     cover_cancel: Arc<AtomicBool>,
@@ -832,6 +833,8 @@ impl Drop for Trim {
 impl Trim {
     pub fn new(path: &Path, ctx: &egui::Context) -> Self {
         Self {
+            // A reopened editor gets fresh text undo stacks, focus IDs and drawer scroll state.
+            widget_id: egui::Id::new(("trim-editor", path, ctx.cumulative_pass_nr())),
             inputs: convert::MediaInputs::new(vec![path.into()], ctx.clone()),
             edit: None,
             cover_cancel: Arc::new(AtomicBool::new(false)),
@@ -949,7 +952,7 @@ impl Trim {
             if stage_rect.width() > 2.0 && stage_rect.height() > 2.0 {
                 let mut body_ui = ui.new_child(
                     egui::UiBuilder::new()
-                        .id_salt("trim-loading-body")
+                        .id_salt(self.widget_id.with("trim-loading-body"))
                         .max_rect(stage_rect),
                 );
                 body_ui.set_clip_rect(body_rect.intersect(ui.clip_rect()));
@@ -972,7 +975,7 @@ impl Trim {
             };
             let mut foot_ui = ui.new_child(
                 egui::UiBuilder::new()
-                    .id_salt("trim-footer-loading")
+                    .id_salt(self.widget_id.with("trim-footer-loading"))
                     .max_rect(foot_rect.shrink2(vec2(12.0, 9.0))),
             );
             let (clicked_cancel, _) = draw_footer(
@@ -1016,7 +1019,7 @@ impl Trim {
 
         let mut body_ui = ui.new_child(
             egui::UiBuilder::new()
-                .id_salt("trim-body")
+                .id_salt(self.widget_id.with("trim-body"))
                 .ui_stack_info(
                     egui::UiStackInfo::default().with_tag(crate::ui::panel::TRIM_OPTIONS),
                 )
@@ -1147,7 +1150,7 @@ impl Trim {
         };
         let mut foot_ui = ui.new_child(
             egui::UiBuilder::new()
-                .id_salt("trim-footer")
+                .id_salt(self.widget_id.with("trim-footer"))
                 .max_rect(foot_rect.shrink2(vec2(12.0, 9.0))),
         );
         let (clicked_cancel, clicked_save) = draw_footer(

@@ -155,6 +155,7 @@ impl Playback {
 
     fn switch_file(&mut self, keep_playing: bool) {
         if self.trim.take().is_some() {
+            self.audio.cancel_unfinished();
             self.playing = false;
         }
         self.follow_suspended = false;
