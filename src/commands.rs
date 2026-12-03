@@ -84,6 +84,7 @@ commands! {
     AudioViewNone => ("View", "Audio: No visualization", "Hide the audio visualization", []),
     AudioViewWaveform => ("View", "Audio: Waveform", "Show track amplitude and playhead", []),
     AudioViewSpectrogram => ("View", "Audio: Spectrogram", "Show track frequencies and playhead", []),
+    ToggleInspectorFollowPlayhead => ("View", "Inspector: Follow playhead", "Center the zoomed audio picture on the playhead", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),

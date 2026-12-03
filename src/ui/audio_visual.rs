@@ -293,6 +293,7 @@ pub fn detail_width(px: f32, view: f64, start: f64, end: f64, texture_limit: usi
 #[derive(Default)]
 pub struct DetailVisual {
     request: Option<(VisualKey, f64, f64, usize)>,
+    pending: bool,
     failed: bool,
     retried: bool,
     cancel: Arc<AtomicBool>,
@@ -327,6 +328,7 @@ impl DetailVisual {
         }
         self.retried = same;
         self.failed = false;
+        self.pending = true;
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
@@ -368,12 +370,34 @@ impl DetailVisual {
         self.shown = None;
         self.result = Default::default();
     }
-    /// The requested window (start, end seconds, width) for `key`, if one was requested.
-    pub fn requested(&self, key: &VisualKey) -> Option<(f64, f64, usize)> {
-        self.request
-            .as_ref()
-            .filter(|r| !self.failed && &r.0 == key)
-            .map(|r| (r.1, r.2, r.3))
+    /// Choose a detail span only when the previous request no longer covers the view and
+    /// its look-ahead at sufficient resolution. Keep an overlapping in-flight follow render.
+    pub fn next_window(
+        &self,
+        key: &VisualKey,
+        view: std::ops::Range<f64>,
+        duration: f64,
+        px: f32,
+        following: bool,
+        texture_limit: usize,
+    ) -> Option<(f64, f64, usize)> {
+        let len = view.end - view.start;
+        // Render two look-ahead intervals, renew with one still in reserve. The half-second
+        // floor limits steady playback to two new spans per second even at maximum zoom.
+        let ahead = if following { len.max(0.5) } else { 0.0 };
+        let width = |s, e| detail_width(px, len, s, e, texture_limit);
+        if let Some((_, s, e, w)) = self.request.as_ref().filter(|r| &r.0 == key) {
+            let sharp = *w as f64 >= width(*s, *e) as f64 * 0.9;
+            if sharp && *s <= view.start + 1e-6 && *e >= (view.end + ahead).min(duration) - 1e-6 {
+                return (self.failed && !self.retried).then_some((*s, *e, *w));
+            }
+            if following && sharp && self.pending && *e > view.start && *s < view.end {
+                return None;
+            }
+        }
+        let start = (view.start - len * 0.25).max(0.0);
+        let end = (view.end + (2.0 * ahead).max(len * 0.25)).min(duration);
+        Some((start, end, width(start, end)))
     }
     /// The newest finished picture for `key` and its window.
     pub fn ready(&mut self, key: &VisualKey) -> Option<(f64, f64, egui::TextureHandle)> {
@@ -381,6 +405,7 @@ impl DetailVisual {
             && let Ok(mut r) = self.result.lock()
             && let Some(result) = r.take()
         {
+            self.pending = false;
             match result {
                 Ok(tex) => self.shown = Some((k.clone(), *start, *end, tex)),
                 Err(_) => self.failed = true,
@@ -411,6 +436,34 @@ impl TimeZoom {
     pub fn zoomed(&self) -> bool {
         self.len() < 0.999
     }
+    /// Place the window directly from the playback clock, preserving its width at both ends.
+    pub fn following(self, playhead: f64, enabled: bool, moving: bool) -> Self {
+        if !enabled || !moving || !self.zoomed() {
+            return self;
+        }
+        let len = self.len();
+        let start = (playhead - len * 0.5).clamp(0., 1. - len);
+        Self {
+            start,
+            end: start + len,
+        }
+    }
+
+    /// Keep the playhead at its screen coordinate when changing scale. A seek or a paused
+    /// toggle can leave it outside the old window, in which case bring it back into view.
+    pub fn zoom_at(&mut self, factor: f64, x: f64, min_len: f64, playhead: Option<f64>) {
+        let Some(p) = playhead else {
+            self.zoom(factor, x, min_len);
+            return;
+        };
+        if (self.start..=self.end).contains(&p) {
+            self.zoom(factor, (p - self.start) / self.len(), min_len);
+        } else {
+            self.zoom(factor, 0.5, min_len);
+            *self = self.following(p, true, true);
+        }
+    }
+
     /// Track fraction at `x` ∈ [0, 1] across the visible window.
     pub fn at(&self, x: f64) -> f64 {
         self.start + x.clamp(0., 1.) * self.len()
@@ -721,6 +774,74 @@ mod tests {
         assert_eq!(z, TimeZoom::default());
     }
     #[test]
+    fn follow_centers_clamps_and_stands_still() {
+        let view = TimeZoom {
+            start: 0.25,
+            end: 0.5,
+        };
+        assert_eq!(
+            view.following(0.625, true, true),
+            TimeZoom {
+                start: 0.5,
+                end: 0.75
+            }
+        );
+        assert_eq!(
+            view.following(0.01, true, true),
+            TimeZoom {
+                start: 0.,
+                end: 0.25
+            }
+        );
+        assert_eq!(
+            view.following(0.99, true, true),
+            TimeZoom {
+                start: 0.75,
+                end: 1.
+            }
+        );
+        assert_eq!(view.following(0.9, true, false), view); // paused
+        assert_eq!(view.following(0.9, false, true), view); // off or suspended
+        let full = TimeZoom::default();
+        assert_eq!(full.following(0.8, true, true), full);
+    }
+
+    #[test]
+    fn follow_zoom_anchors_at_playhead_even_with_pointer_elsewhere() {
+        let mut view = TimeZoom::default();
+        for factor in [4.0, 0.5] {
+            view.zoom_at(factor, 0.1, 0.001, Some(0.75));
+            assert_eq!(view.at(0.75), 0.75);
+        }
+        view.zoom_at(2.0, 0.1, 0.001, Some(0.25));
+        assert_eq!(view.at(0.5), 0.25); // playhead was outside the paused window
+    }
+
+    #[test]
+    fn scrolling_detail_requests_follow_distance_instead_of_frame_rate() {
+        let key = VisualKey {
+            path: "track".into(),
+            version: 1,
+            mode: AudioView::Spectrogram,
+        };
+        for len in [0.25_f64, 2.0] {
+            let mut detail = DetailVisual::default();
+            let mut requests = Vec::new();
+            for frame in 0..600 {
+                let s = frame as f64 / 60.0;
+                if let Some((a, b, w)) =
+                    detail.next_window(&key, s..s + len, 100., 500., true, 4096)
+                {
+                    detail.request = Some((key.clone(), a, b, w));
+                    requests.push(s);
+                }
+            }
+            assert!(requests.len() >= 2);
+            assert!(requests.windows(2).all(|p| p[1] - p[0] >= len.max(0.5)));
+        }
+    }
+
+    #[test]
     fn prefetched_neighbor_survives_inspector_loading_pass() {
         let ctx = egui::Context::default();
         let key = |name: &str| VisualKey {
@@ -885,7 +1006,7 @@ mod tests {
             let previous = detail.result.clone();
             *previous.lock().unwrap() = Some(Err("fixture".into()));
             detail.ready(&key);
-            assert!(detail.requested(&key).is_none());
+            assert!(detail.failed);
             detail.request(&key, 0., 1., width, &ctx);
             assert_eq!(Arc::ptr_eq(&previous, &detail.result), retried);
         }

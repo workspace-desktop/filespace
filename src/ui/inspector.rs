@@ -13,6 +13,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
+use crate::ui::audio_visual::TimeZoom;
 use crate::ui::{Shared, Theme, chrome};
 use crate::workspace::{Destination, Workspace};
 use egui::{
@@ -61,20 +62,64 @@ pub struct InspectorState {
 pub struct Playback {
     /// Survives file switches: recently shown and neighboring audio pictures.
     audio: crate::ui::audio_visual::AudioCache,
-    zoom: crate::ui::audio_visual::TimeZoom,
+    zoom: TimeZoom,
     detail: crate::ui::audio_visual::DetailVisual,
     /// `ctx.input().time` of the last zoom/pan; the sharp window renders once it settles.
     zoom_changed: f64,
-    /// The playhead was inside the zoomed window last frame (the window then follows it).
-    playhead_visible: bool,
+    follow_suspended: bool,
+    visual_seek: Option<VisualSeek>,
     player: Option<crate::ui::media::Player>,
     playing: bool,
     volume: Option<f64>,
     seek: Option<f64>,
 }
 
+/// Bridge the asynchronous player seek. A picture click also retains the window the user
+/// clicked in for a short, finite transition to the normal centered position.
+#[derive(Clone, Copy)]
+struct VisualSeek {
+    awaiting_from: Option<f64>,
+    target: f64,
+    issued: f64,
+    origin: Option<TimeZoom>,
+}
+
+impl VisualSeek {
+    fn position(&mut self, reported: f64, now: f64) -> f64 {
+        // Until mpv catches up, keep showing the chosen time instead of bouncing back to
+        // the old position. Fall back to the real clock if a decoder cannot seek exactly.
+        let distance = (reported - self.target).abs();
+        if self.awaiting_from.is_some_and(|from| {
+            reported == from || (distance > now - self.issued && (reported - from).abs() < distance)
+        }) {
+            self.target
+        } else {
+            self.awaiting_from = None;
+            reported
+        }
+    }
+
+    fn glide(self, centered: TimeZoom, now: f64) -> Option<TimeZoom> {
+        let origin = self.origin?;
+        let t = ((now - self.issued) / 0.3).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return None;
+        }
+        let mut window = centered;
+        window.pan((origin.start - centered.start) * (1.0 - t * t * (3.0 - 2.0 * t)));
+        Some(window)
+    }
+}
+
 impl Playback {
+    /// Return whether the command resumed a manual pan, so the preference stays enabled.
+    pub fn resume_follow(&mut self) -> bool {
+        std::mem::take(&mut self.follow_suspended)
+    }
+
     fn switch_file(&mut self, keep_playing: bool) {
+        self.follow_suspended = false;
+        self.visual_seek = None;
         self.zoom = Default::default();
         self.detail = Default::default();
         self.player = None;
@@ -1957,6 +2002,15 @@ fn player_view(
             .collect();
         Some(playback.audio.sync(&key, &near, ui.ctx()))
     };
+    let now = ui.input(|i| i.time);
+    playback.visual_seek = playback.visual_seek.filter(|seek| now - seek.issued < 1.0);
+    let mut position = playback.seek.unwrap_or_else(|| {
+        playback
+            .visual_seek
+            .as_mut()
+            .map_or(status.position, |s| s.position(status.position, now))
+    });
+    let mut slider_seek = false;
     egui::Panel::bottom("inspector-player-controls")
         .frame(egui::Frame::new().fill(t.surface).inner_margin(8.0))
         .show(ui, |ui| {
@@ -1984,18 +2038,21 @@ fn player_view(
                 });
             });
             ui.spacing_mut().slider_width = ui.available_width();
-            let mut position = playback.seek.unwrap_or(status.position);
             let seek = ui.add_enabled(status.duration > 0.0 && status.error.is_none(),
                 egui::Slider::new(&mut position, 0.0..=status.duration.max(0.01)).show_value(false))
                 .on_hover_text("Seek");
-            if seek.changed() {
-                playback.seek = Some(position);
-                if !seek.dragged() { player.seek(position); playback.seek = None; }
-            }
-            if seek.drag_stopped() {
-                seek.surrender_focus();
-                player.seek(position);
-                playback.seek = None;
+            if seek.changed() || seek.drag_stopped() {
+                slider_seek = true;
+                playback.follow_suspended = false;
+                playback.visual_seek = None;
+                if seek.dragged() {
+                    playback.seek = Some(position);
+                } else {
+                    seek.surrender_focus();
+                    player.seek(position);
+                    playback.seek = None;
+                    playback.visual_seek = Some(VisualSeek { awaiting_from: Some(status.position), target: position, issued: now, origin: None });
+                }
             }
             let mut keep = sh.cfg.inspector_keep_playing;
             let follow = ui.checkbox(&mut keep, "Keep playing when switching files")
@@ -2030,6 +2087,14 @@ fn player_view(
         } else {
             1.0
         };
+        let mut pf = crate::ui::audio_visual::fraction(position, dur) as f64;
+        let enabled = sh.cfg.inspector_follow_playhead;
+        let playing = playback.playing && !status.eof;
+        if slider_seek {
+            // The seek bar also works while a newly selected visualization is still rendering.
+            playback.zoom = playback.zoom.following(pf, enabled, true);
+            playback.zoom_changed = now;
+        }
         ui.horizontal_wrapped(|ui| {
             for (mode, command) in [
                 (AudioView::None, CommandId::AudioViewNone),
@@ -2047,6 +2112,26 @@ fn player_view(
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_space(12.0);
                     let zoomed = playback.zoom.zoomed();
+                    let (glyph, color) = match (enabled, playback.follow_suspended) {
+                        (false, _) => (ph::CROSSHAIR_SIMPLE, t.text_dim),
+                        (true, true) => (ph::CROSSHAIR, t.accent.gamma_multiply(0.55)),
+                        (true, false) => (ph::CROSSHAIR, t.accent),
+                    };
+                    let follow = ui
+                        .add(
+                            egui::Button::new(RichText::new(glyph).color(color))
+                                .frame(false)
+                                .selected(enabled),
+                        )
+                        .on_hover_text(if enabled && playback.follow_suspended {
+                            "Follow playhead (suspended by panning — click to resume)"
+                        } else {
+                            "Follow playhead"
+                        });
+                    if follow.clicked() {
+                        sh.run(CommandId::ToggleInspectorFollowPlayhead);
+                    }
+                    let anchor = (enabled && !playback.follow_suspended).then_some(pf);
                     let reset = ui
                         .add_enabled(
                             zoomed,
@@ -2070,18 +2155,21 @@ fn player_view(
                         playback.zoom = Default::default();
                     }
                     if zin.clicked() {
-                        playback.zoom.zoom(2.0, 0.5, min_len);
+                        playback.zoom.zoom_at(2.0, 0.5, min_len, anchor);
                     }
                     if zout.clicked() {
-                        playback.zoom.zoom(0.5, 0.5, min_len);
+                        playback.zoom.zoom_at(0.5, 0.5, min_len, anchor);
                     }
-                    for r in [reset, zin, zout] {
+                    for r in [follow, reset, zin, zout] {
                         if r.clicked() {
                             r.surrender_focus();
                         }
                     }
                     if playback.zoom != before {
-                        playback.zoom_changed = ui.input(|i| i.time);
+                        playback.zoom_changed = now;
+                        if let Some(seek) = &mut playback.visual_seek {
+                            seek.origin = None;
+                        }
                     }
                     if zoomed && ui.available_width() > 48.0 {
                         ui.label(
@@ -2115,7 +2203,6 @@ fn player_view(
                     );
                     let hit = ui.allocate_rect(plot, Sense::click_and_drag())
                         .on_hover_text("Click to seek · Scroll to zoom · Shift+scroll to pan · Double-click for the whole track");
-                    let now = ui.input(|i| i.time);
                     let before = playback.zoom;
                     if dur > 0.0 && hit.hovered() {
                         let (scroll, pinch, pointer) = ui.input(|i| {
@@ -2126,9 +2213,14 @@ fn player_view(
                             .unwrap_or(0.5);
                         let factor = pinch as f64 * (scroll.y as f64 * 0.004).exp();
                         if (factor - 1.0).abs() > 1e-6 {
-                            playback.zoom.zoom(factor, x, min_len);
+                            let anchor = (enabled && !playback.follow_suspended).then_some(pf);
+                            playback.zoom.zoom_at(factor, x, min_len, anchor);
+                            if let Some(seek) = &mut playback.visual_seek {
+                                seek.origin = None;
+                            }
                         }
-                        if scroll.x != 0.0 {
+                        if scroll.x != 0.0 && playback.zoom.zoomed() {
+                            playback.follow_suspended = enabled;
                             playback
                                 .zoom
                                 .pan(-(scroll.x / plot.width()) as f64 * playback.zoom.len());
@@ -2144,21 +2236,46 @@ fn player_view(
                     if playback.zoom != before {
                         playback.zoom_changed = now;
                     }
-                    let pf = crate::ui::audio_visual::fraction(status.position, dur) as f64;
-                    // while playing, page the window along with the playhead (unless panned away from it)
-                    if playback.playing
-                        && playback.zoom.zoomed()
-                        && playback.playhead_visible
-                        && playback.zoom_changed != now
-                        && pf > playback.zoom.end
-                    {
-                        playback
+                    // Map the gesture through the picture actually under the pointer. Hold
+                    // that window throughout a drag so a stationary pointer cannot seek again
+                    // just because playback advanced.
+                    let scrubbing = hit.is_pointer_button_down_on() || hit.dragged();
+                    let picture_seek = !hit.double_clicked()
+                        && (hit.clicked() || hit.dragged() || hit.drag_stopped())
+                        && dur > 0.0;
+                    if picture_seek && let Some(pos) = hit.interact_pointer_pos() {
+                        pf = playback
                             .zoom
-                            .pan(pf - playback.zoom.start - playback.zoom.len() * 0.05);
+                            .at(((pos.x - plot.left()) / plot.width()) as f64);
+                        let target = pf * dur;
+                        player.seek(target);
+                        playback.follow_suspended = false;
+                        playback.visual_seek = Some(VisualSeek {
+                            awaiting_from: Some(status.position),
+                            target,
+                            issued: now,
+                            origin: playing.then_some(playback.zoom),
+                        });
+                        playback.zoom_changed = now;
+                    }
+                    let following = enabled && !playback.follow_suspended;
+                    if !scrubbing {
+                        playback.zoom =
+                            playback
+                                .zoom
+                                .following(pf, following, playing || picture_seek);
+                        if playing
+                            && following
+                            && playback.zoom.zoomed()
+                            && let Some(window) = playback
+                                .visual_seek
+                                .and_then(|seek| seek.glide(playback.zoom, now))
+                        {
+                            playback.zoom = window;
+                            ui.ctx().request_repaint();
+                        }
                     }
                     let z = playback.zoom;
-                    playback.playhead_visible = (z.start..=z.end).contains(&pf);
-
                     let painter = ui.painter_at(plot);
                     painter.rect_filled(plot, 0., Color32::from_rgb(20, 20, 24));
                     // the whole-track picture stretched, then the sharp window on top once rendered
@@ -2188,41 +2305,21 @@ fn player_view(
                                 );
                             }
                         }
-                        // a sharper window at the plot's pixel width, with margin for small pans; while
-                        // playing it also covers the next page, so following the playhead stays sharp
-                        use crate::ui::audio_visual::detail_width;
-                        let texture_limit = ui.input(|i| i.max_texture_side);
-                        let (len, px) = (e - s, plot.width() * ui.ctx().pixels_per_point());
-                        let ahead = if playback.playing { len } else { 0.0 };
-                        let fits = |(ds, de, w): (f64, f64, usize), until: f64| {
-                            ds <= s + 1e-6
-                                && de >= until.min(dur) - 1e-6
-                                && w as f64
-                                    >= detail_width(px, len, ds, de, texture_limit) as f64 * 0.9
-                        };
-                        let requested = playback.detail.requested(&key);
-                        if !requested.is_some_and(|r| fits(r, e + ahead)) {
-                            // only the look-ahead is missing (the view itself is covered): no need to wait
-                            if requested.is_some_and(|r| fits(r, e))
-                                || now - playback.zoom_changed > 0.25
-                            {
-                                let (ds, de) = if playback.playing {
-                                    (s - len * 0.1, e + len * 1.5)
-                                } else {
-                                    (s - len * 0.25, e + len * 0.25)
-                                };
-                                let (ds, de) = (ds.max(0.0), de.min(dur));
-                                playback.detail.request(
-                                    &key,
-                                    ds,
-                                    de,
-                                    detail_width(px, len, ds, de, texture_limit),
-                                    ui.ctx(),
-                                );
-                            } else {
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_millis(260));
+                        let remaining = playback.zoom_changed + 0.25 - now;
+                        if remaining <= 0.0 {
+                            if let Some((start, end, width)) = playback.detail.next_window(
+                                &key,
+                                s..e,
+                                dur,
+                                plot.width() * ui.ctx().pixels_per_point(),
+                                playing && following,
+                                ui.input(|i| i.max_texture_side),
+                            ) {
+                                playback.detail.request(&key, start, end, width, ui.ctx());
                             }
+                        } else {
+                            ui.ctx()
+                                .request_repaint_after(Duration::from_secs_f64(remaining));
                         }
                     } else {
                         // back to the whole track: stop a running detail render, drop the picture
@@ -2238,13 +2335,6 @@ fn player_view(
                             [pos2(x, plot.top()), pos2(x, plot.bottom())],
                             egui::Stroke::new(2., Color32::WHITE),
                         );
-                    }
-                    if !hit.double_clicked()
-                        && (hit.clicked() || hit.dragged())
-                        && dur > 0.0
-                        && let Some(pos) = hit.interact_pointer_pos()
-                    {
-                        player.seek(z.at(((pos.x - plot.left()) / plot.width()) as f64) * dur);
                     }
                     let precise = z.zoomed() && z.len() * dur < 60.0;
                     let mut label_y = plot.bottom() + 8.0;
@@ -2266,9 +2356,7 @@ fn player_view(
                         // the thumb keeps a minimum width: map positions through the free track length
                         let free = (strip.width() - thumb_w).max(1.0);
                         let span = (1.0 - z.len()).max(1e-9);
-                        let thumb_x = |z: &crate::ui::audio_visual::TimeZoom| {
-                            strip.left() + free * (z.start / span) as f32
-                        };
+                        let thumb_x = |z: &TimeZoom| strip.left() + free * (z.start / span) as f32;
                         let thumb = Rect::from_x_y_ranges(
                             thumb_x(&z)..=thumb_x(&z) + thumb_w,
                             strip.y_range(),
@@ -2297,8 +2385,7 @@ fn player_view(
                                 .pan(start.clamp(0.0, span) - playback.zoom.start);
                         }
                         if playback.zoom != z {
-                            playback.playhead_visible =
-                                (playback.zoom.start..=playback.zoom.end).contains(&pf);
+                            playback.follow_suspended = enabled;
                             playback.zoom_changed = now;
                             ui.ctx().request_repaint();
                         }
@@ -3022,6 +3109,43 @@ mod tests {
         assert_eq!(group_digits(0), "0");
         assert_eq!(group_digits(1234), "1,234");
         assert_eq!(group_digits(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn click_seek_glides_from_the_clicked_window_then_tracks_the_clock() {
+        let origin = TimeZoom {
+            start: 0.25,
+            end: 0.5,
+        };
+        let centered = origin.following(0.4375, true, true);
+        let mut seek = VisualSeek {
+            awaiting_from: Some(44.),
+            target: 43.75,
+            issued: 0.,
+            origin: Some(origin),
+        };
+        assert_eq!(seek.position(44., 0.01), 43.75);
+        assert_eq!(seek.position(43.76, 0.02), 43.76);
+        assert_eq!(seek.position(43.99, 0.25), 43.99); // passing the old clock after a backward seek
+        assert_eq!(seek.glide(centered, 0.), Some(origin));
+        assert_eq!(
+            seek.glide(centered, 0.15).unwrap().start,
+            (origin.start + centered.start) * 0.5
+        );
+        assert_eq!(seek.glide(centered, 0.3), None);
+    }
+
+    #[test]
+    fn manual_pan_can_resume_and_is_reset_on_file_switch() {
+        let mut playback = Playback {
+            follow_suspended: true,
+            ..Default::default()
+        };
+        assert!(playback.resume_follow());
+        assert!(!playback.resume_follow());
+        playback.follow_suspended = true;
+        playback.switch_file(true);
+        assert!(!playback.follow_suspended);
     }
 
     #[test]

@@ -95,6 +95,7 @@ pub struct Config {
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    pub inspector_follow_playhead: bool,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
@@ -171,6 +172,7 @@ impl Default for Config {
             scroll_speed: 1.0,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
+            inspector_follow_playhead: true,
             inspector_audio_view: Default::default(),
             density: 1,
             rounded_corners: true,
@@ -426,10 +428,25 @@ mod tests {
     fn partial_config_loads_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
+        assert!(c.inspector_follow_playhead);
         assert_eq!(c.drop_action, DropChoice::Ask);
         assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn disabling_follow_playhead_survives_reload() {
+        let config = Config {
+            inspector_follow_playhead: false,
+            ..Config::default()
+        };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(
+            !serde_json::from_str::<Config>(&saved)
+                .unwrap()
+                .inspector_follow_playhead
+        );
     }
 
     #[test]
