@@ -1637,6 +1637,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                         model,
                         &mut state.model_view,
                         &mut show_model,
+                        sh.cfg.show_orientation_gizmo,
                         sh.theme,
                     );
                     state.model_source = !show_model;

@@ -1035,6 +1035,10 @@ impl CockpitApp {
                 self.cfg.inspector_module_fit = !self.cfg.inspector_module_fit;
                 self.cfg_dirty = true;
             }
+            ToggleOrientationGizmo => {
+                self.cfg.show_orientation_gizmo = !self.cfg.show_orientation_gizmo;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorFollowPlayhead => {
                 let resumed = self.inspector.playback.resume_follow();
                 self.cfg.inspector_follow_playhead = resumed || !self.cfg.inspector_follow_playhead;

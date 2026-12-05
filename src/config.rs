@@ -106,6 +106,7 @@ pub struct Config {
     #[serde(default)]
     pub media_convert: crate::ui::convert::Settings,
     pub inspector_follow_playhead: bool,
+    pub show_orientation_gizmo: bool,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
     /// View for tracker modules (MOD, XM, S3M, IT, …).
     pub inspector_module_view: crate::ui::audio_visual::ModuleView,
@@ -196,6 +197,7 @@ impl Default for Config {
             inspector_keep_playing: false,
             midi_soundfont: String::new(),
             inspector_follow_playhead: true,
+            show_orientation_gizmo: true,
             inspector_audio_view: Default::default(),
             inspector_module_view: Default::default(),
             inspector_module_compact: true,
@@ -460,6 +462,7 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
         assert!(c.inspector_follow_playhead);
+        assert!(c.show_orientation_gizmo);
         assert_eq!(c.drop_action, DropChoice::Ask);
         assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());

@@ -603,6 +603,15 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "Show orientation gizmo",
+            "Show the axis sphere for rotating, rolling and snapping the 3D model preview.",
+            Kind::Bool(
+                |c| c.show_orientation_gizmo,
+                |c, v| c.show_orientation_gizmo = v,
+            ),
+        ),
+        s(
+            Layout,
             "Follow playhead",
             "Center the zoomed waveform or spectrogram during playback. Pan to suspend following until the next seek or file selection.",
             Kind::Bool(

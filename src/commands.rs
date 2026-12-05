@@ -100,6 +100,7 @@ commands! {
     ModuleViewAudio => ("View", "Module: Audio visualization", "Show the waveform or spectrogram of a tracker module", []),
     ToggleModuleCompact => ("View", "Module: Compact pattern columns", "Show only notes and instruments, to fit more channels", []),
     ToggleModuleFit => ("View", "Module: Fit all channels", "Squeeze every channel of a tracker pattern into the Inspector, dropping detail when they do not fit", []),
+    ToggleOrientationGizmo => ("View", "Inspector: Show orientation gizmo", "Show or hide the navigation sphere in the 3D model preview", []),
     ToggleInspectorFollowPlayhead => ("View", "Inspector: Follow playhead", "Center the zoomed audio picture on the playhead", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
     ToggleInspectorTrim => ("View", "Inspector: Trim or convert", "Edit the previewed audio or video file", []),
