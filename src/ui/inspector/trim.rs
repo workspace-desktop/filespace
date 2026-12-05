@@ -577,6 +577,8 @@ struct Edit {
     replace: bool,
     settings: convert::Settings,
     drag: Option<Handle>,
+    // Playback intent at the first scrub, and the last position in case pointer capture is lost.
+    scrub: Option<(bool, f64)>,
     grab_offset: f32,
     overview_grab: Option<f32>,
     pending_seek: Option<(f64, f64)>,
@@ -610,6 +612,7 @@ impl Edit {
             replace: false,
             settings: Default::default(),
             drag: None,
+            scrub: None,
             grab_offset: 0.,
             overview_grab: None,
             pending_seek: None,
@@ -671,6 +674,34 @@ impl Edit {
         self.pending_seek = None;
         pause(player);
         player.seek(target);
+    }
+
+    fn drag_seek(&mut self, player: &Player, target: f64, playing: bool, released: bool) {
+        let (resume, last) = self.scrub.get_or_insert_with(|| {
+            pause(player);
+            (playing, target)
+        });
+        *last = target;
+        let resume = *resume;
+        self.follow_suspended = false;
+        self.pending_seek = None;
+        if released {
+            self.scrub = None;
+        }
+        if released && resume {
+            // The out-point is exclusive. Audition its last second so there is
+            // something to play before mpv reaches the new cut.
+            let position = if target >= self.range.end {
+                (self.range.end - 1.0).max(self.range.start)
+            } else {
+                target.max(self.range.start)
+            };
+            player.seek(position);
+            player.end(Some(self.range.end));
+            player.pause(false);
+        } else {
+            player.seek(target);
+        }
     }
 
     fn play(&mut self, player: &Player, status: &Status) {
@@ -934,14 +965,6 @@ impl Trim {
         let foot_top = (available.bottom() - FOOTER_HEIGHT).max(available.top());
         let body_rect = Rect::from_min_max(available.min, pos2(available.right(), foot_top));
         let foot_rect = Rect::from_min_max(pos2(available.left(), foot_top), available.max);
-
-        // Paint pinned footer surface & 1 pt top border.
-        ui.painter().rect_filled(foot_rect, 0.0, theme.surface);
-        ui.painter().hline(
-            foot_rect.x_range(),
-            foot_rect.top(),
-            Stroke::new(1.0, theme.separator),
-        );
 
         let mut open = true;
         let mut save = std::mem::take(&mut self.save_requested);
@@ -1704,7 +1727,6 @@ fn draw_timeline_section(
                 }
             }
         }
-        if !ui.input(|i| i.pointer.primary_down()) { edit.drag = None; }
 
         let scrubbing = track_resp.dragged_by(primary) || track_resp.drag_stopped_by(primary);
         let panning = track_resp.dragged_by(egui::PointerButton::Middle);
@@ -1739,8 +1761,19 @@ fn draw_timeline_section(
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
             }
         }
+        let released = !ui.input(|i| i.pointer.primary_down());
+        if released {
+            edit.drag = None;
+            if let Some((_, last)) = edit.scrub {
+                seek.get_or_insert(last);
+            }
+        }
         if let Some(target) = seek {
-            edit.seek_paused(player, target);
+            if handle_active || scrubbing || edit.scrub.is_some() {
+                edit.drag_seek(player, target, playing, released);
+            } else {
+                edit.seek_paused(player, target);
+            }
             edit.last_seek = now;
         }
 
@@ -2216,13 +2249,33 @@ fn measure_time_field_width(ui: &Ui, duration: f64) -> f32 {
     (measure_text(ui, &format_time(duration), font) + 18.0).max(58.0)
 }
 
+fn transport_button_size(ui: &Ui) -> Vec2 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = measure_text(ui, &format!("{} Pause", ph::PAUSE), font);
+    vec2(
+        (width + 2. * ui.spacing().button_padding.x + 4.).ceil(),
+        30.0_f32.max(ui.spacing().interact_size.y),
+    )
+}
+
+fn transport_clock_width(ui: &Ui, duration: f64) -> f32 {
+    measure_text(
+        ui,
+        &format_time(duration),
+        egui::TextStyle::Monospace.resolve(ui.style()),
+    )
+    .ceil()
+}
+
 fn measure_transport_single_row_width(ui: &Ui, duration: f64, field_w: f32) -> f32 {
     let body = egui::TextStyle::Body.resolve(ui.style());
     let small = egui::TextStyle::Small.resolve(ui.style());
     let sample_t = format_time(duration);
     let total_t = total_time(duration);
-    let play_w = measure_text(ui, &format!("{} Pause", ph::PAUSE), body.clone()) + 22.0;
-    let clock_w = measure_text(ui, &format!("{sample_t} / {total_t}"), body.clone()) + 4.0;
+    let play_w = transport_button_size(ui).x;
+    let clock_w = transport_clock_width(ui, duration)
+        + measure_text(ui, &format!("/ {total_t}"), body.clone())
+        + 3.;
     let marks_w = measure_text(ui, "Set start", body.clone())
         + 18.0
         + field_w
@@ -2255,14 +2308,13 @@ fn draw_transport_row(
             format!("{} Play", ph::PLAY)
         };
         let can_play = status.loaded && status.error.is_none();
-        let btn = ui.add_enabled(
-            can_play,
-            egui::Button::new(RichText::new(label).color(theme.text))
-                .fill(theme.surface)
-                .stroke(Stroke::new(1.0, theme.separator))
-                .corner_radius(6.0)
-                .min_size(vec2(66.0, 30.0)),
-        );
+        let size = transport_button_size(ui);
+        let button = egui::Button::new(RichText::new(label).color(theme.text))
+            .fill(theme.surface)
+            .stroke(Stroke::new(1.0, theme.separator))
+            .corner_radius(6.0)
+            .truncate();
+        let btn = ui.add_enabled(can_play, |ui: &mut Ui| ui.add_sized(size, button));
         btn.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -2282,10 +2334,19 @@ fn draw_transport_row(
     let draw_clock = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            ui.label(
-                RichText::new(format_time(status.position))
-                    .strong()
-                    .color(theme.text),
+            let size = vec2(
+                transport_clock_width(ui, duration),
+                ui.text_style_height(&egui::TextStyle::Monospace),
+            );
+            ui.add_sized(
+                size,
+                egui::Label::new(
+                    RichText::new(format_time(status.position))
+                        .monospace()
+                        .color(theme.text),
+                )
+                .halign(egui::Align::Min)
+                .truncate(),
             );
             ui.label(RichText::new(format!("/ {}", total_time(duration))).color(theme.text_dim));
         });
@@ -2434,8 +2495,11 @@ fn draw_options_card(
     let mut measured_body_h = None;
 
     egui::Frame::new()
-        .fill(theme.surface)
-        .stroke(Stroke::new(1.0, theme.separator))
+        .fill(if *options_open {
+            theme.surface
+        } else {
+            Color32::TRANSPARENT
+        })
         .corner_radius(CornerRadius::same(CARD_RADIUS as u8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -3018,6 +3082,86 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn releasing_each_drag_restores_transport_and_the_edited_out_point() {
+        use crate::ui::media::Command::{End, Pause, Seek};
+        let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
+        edit.set(Handle::Start, 3.);
+        edit.set(Handle::End, 12.);
+        for playing in [true, false] {
+            for (target, resume_at) in [(3., 3.), (6., 6.), (12., 11.)] {
+                let (player, commands) = Player::test_channel(Status::default());
+                edit.drag_seek(&player, target, playing, false);
+                assert_eq!(
+                    commands.try_iter().collect::<Vec<_>>(),
+                    [Pause(true), End(None), Seek(target)]
+                );
+                edit.drag_seek(&player, target, false, false);
+                assert_eq!(commands.try_iter().collect::<Vec<_>>(), [Seek(target)]);
+                edit.drag_seek(&player, target, false, true);
+                let expected = if playing {
+                    vec![Seek(resume_at), End(Some(12.)), Pause(false)]
+                } else {
+                    vec![Seek(target)]
+                };
+                assert_eq!(commands.try_iter().collect::<Vec<_>>(), expected);
+                assert!(edit.scrub.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn transport_geometry_is_independent_of_playback_state() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = Theme::cockpit_dark();
+        let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
+        for width in [340., 750.] {
+            let mut draw = |paused| {
+                let status = Status {
+                    loaded: true,
+                    paused,
+                    position: if paused { 1. } else { 23.9 },
+                    ..Default::default()
+                };
+                let player = Player::with_test_status(status.clone());
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 120.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let field = measure_time_field_width(ui, edit.range.duration);
+                        let single = transport_single_row(
+                            width,
+                            measure_transport_single_row_width(ui, edit.range.duration, field),
+                        );
+                        draw_transport_row(ui, &theme, &mut edit, &player, &status, field, single);
+                        ui.label("Options");
+                    },
+                );
+                output.textures_delta.clear();
+                let mut rects = Vec::new();
+                let mut labels = Vec::new();
+                for shape in output.shapes {
+                    match shape.shape {
+                        egui::Shape::Rect(r) => rects.push(r.rect),
+                        egui::Shape::Text(t)
+                            if !t.galley.text().contains("Play")
+                                && !t.galley.text().contains("Pause") =>
+                        {
+                            labels.push(t.pos)
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!rects.is_empty() && !labels.is_empty());
+                (rects, labels)
+            };
+            assert_eq!(draw(true), draw(false));
         }
     }
 

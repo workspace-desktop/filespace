@@ -1357,7 +1357,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties && !state.trimming() {
         let frame = egui::Frame::new()
-            .fill(sh.theme.surface)
+            .fill(sh.theme.bg)
             .inner_margin(egui::Margin::symmetric(8, 6))
             // docked at the window's bottom-right corner (rounded with client-side decorations)
             .corner_radius(crate::ui::chrome::corners_at(
@@ -1665,6 +1665,8 @@ fn audio_prefetch(ctx: &egui::Context, tab: &crate::workspace::Tab) -> Vec<Entry
     out
 }
 
+const TOOL_BUTTON_SIZE: f32 = 30.0;
+
 fn tool_button(
     ui: &mut egui::Ui,
     t: &Theme,
@@ -1672,7 +1674,8 @@ fn tool_button(
     selected: bool,
     tip: &str,
 ) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(vec2(chrome::BUTTON, chrome::BUTTON), Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE), Sense::hover());
     chrome::header_button(ui, rect, ui.id().with(tip), glyph, true, selected, t).on_hover_text(tip)
 }
 
@@ -1683,7 +1686,7 @@ fn tool_text_button(
     selected: bool,
     tip: &str,
 ) -> egui::Response {
-    let s = chrome::BUTTON;
+    let s = TOOL_BUTTON_SIZE;
     let font = FontId::proportional((s * 0.5).round());
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, t.text);
     let (rect, resp) =
@@ -1725,14 +1728,19 @@ fn toolbar(
         rect.bottom() - 0.5,
         Stroke::new(1.0, t.separator),
     );
+    let (inset, gap) = if rect.width() < 285.0 {
+        (10.0, 5.0)
+    } else {
+        (16.0, 11.0)
+    };
     let mut bar = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(rect.shrink2(vec2(10.0, 6.0)))
+            .max_rect(rect.shrink2(vec2(inset, (h - TOOL_BUTTON_SIZE) * 0.5)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     bar.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui = &mut bar;
-    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().item_spacing.x = gap;
 
     if tool_button(
         ui,
@@ -1859,7 +1867,7 @@ fn toolbar(
     if !collection {
         // Keep Edit and Open in the same positions while the editor occupies the properties pane.
         let enabled = !state.trimming();
-        let size = vec2(chrome::BUTTON, chrome::BUTTON);
+        let size = vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let info = chrome::header_button(
             ui,
@@ -1882,7 +1890,7 @@ fn toolbar(
     }
     if editable {
         let missing = crate::fs::media_edit::tools_missing();
-        let size = vec2(chrome::BUTTON, chrome::BUTTON);
+        let size = vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         let edit = chrome::header_button(
             ui,
@@ -2359,7 +2367,6 @@ fn player_view(
     // Anchor the transport at the bottom using this frame's widget sizes. A bottom
     // Panel uses the preceding frame's height and moves the plot after the first pass.
     let available = ui.available_rect_before_wrap();
-    let background = ui.painter().add(egui::Shape::Noop);
     let mut controls = ui.new_child(
         egui::UiBuilder::new()
             .id_salt("inspector-player-controls")
@@ -2453,11 +2460,6 @@ fn player_view(
         });
     }
     let top = (controls.min_rect().top() - 8.).max(available.top());
-    let transport = Rect::from_min_max(pos2(available.left(), top), available.max);
-    ui.painter().set(
-        background,
-        egui::Shape::rect_filled(transport, 0., t.surface),
-    );
     let rect = Rect::from_min_max(available.min, pos2(available.right(), top));
     let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     body.set_clip_rect(rect.intersect(ui.clip_rect()));
@@ -2641,9 +2643,23 @@ fn player_view(
         } else {
             1.0
         };
-        let mut pf = crate::ui::audio_visual::fraction(position, dur) as f64;
         let enabled = sh.cfg.inspector_follow_playhead;
         let playing = playback.playing && !status.eof;
+        let following_clock = enabled
+            && !playback.follow_suspended
+            && playing
+            && playback.zoom.zoomed()
+            && playback.seek.is_none()
+            && !slider_seek
+            && playback
+                .visual_seek
+                .is_none_or(|seek| seek.awaiting_from.is_none());
+        let shown_time = if following_clock {
+            status.display_position(std::time::Instant::now())
+        } else {
+            position
+        };
+        let mut pf = f64::from(crate::ui::audio_visual::fraction(shown_time, dur));
         if slider_seek {
             // The seek bar also works while a newly selected visualization is still rendering.
             playback.zoom = playback.zoom.following(pf, enabled, true);
@@ -2654,7 +2670,8 @@ fn player_view(
             && dur > 0.0
             && dur <= crate::ui::audio_visual::MAX_SECONDS;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.;
+            ui.spacing_mut().item_spacing.x = 3.;
+            ui.spacing_mut().button_padding.x = ui.spacing().button_padding.x.min(6.);
             if kind == MediaKind::Audio {
                 for (mode, command) in [
                     (AudioView::None, CommandId::AudioViewNone),
@@ -2672,12 +2689,15 @@ fn player_view(
             // Keep the entire cluster together, wrapping only when the actual tabs leave
             // too little width. The fixed control widths are independent of their state.
             let button_width = ui.spacing().interact_size.y;
-            let cluster = 4. * button_width + 52. + 5. * ui.spacing().item_spacing.x + 4.;
-            let width = if ui.available_width() >= cluster {
-                ui.available_width()
+            let gap = ui.spacing().item_spacing.x;
+            let buttons = 4. * button_width + 3. * gap + 4.;
+            let remaining = ui.available_size_before_wrap().x;
+            let width = if remaining >= buttons {
+                remaining
             } else {
                 ui.max_rect().width()
             };
+            let show_factor = width >= buttons + 52. + gap;
             ui.allocate_ui_with_layout(
                 vec2(width, button_width),
                 egui::Layout::right_to_left(egui::Align::Center),
@@ -2753,15 +2773,17 @@ fn player_view(
                             seek.origin = None;
                         }
                     }
-                    ui.add_sized(
-                        [52., ui.spacing().interact_size.y],
-                        egui::Label::new(
-                            RichText::new(format!("{:.1}×", 1.0 / playback.zoom.len()))
-                                .small()
-                                .color(t.text_dim),
-                        )
-                        .truncate(),
-                    );
+                    if show_factor {
+                        ui.add_sized(
+                            [52., ui.spacing().interact_size.y],
+                            egui::Label::new(
+                                RichText::new(format!("{:.1}×", 1.0 / playback.zoom.len()))
+                                    .small()
+                                    .color(t.text_dim),
+                            )
+                            .truncate(),
+                        );
+                    }
                 },
             );
         });
@@ -2850,14 +2872,13 @@ fn player_view(
                     playback.zoom = playback
                         .zoom
                         .following(pf, following, playing || picture_seek);
-                    if playing
-                        && following
-                        && playback.zoom.zoomed()
-                        && let Some(window) = playback
+                    if playing && following && playback.zoom.zoomed() && !status.paused {
+                        if let Some(window) = playback
                             .visual_seek
                             .and_then(|seek| seek.glide(playback.zoom, now))
-                    {
-                        playback.zoom = window;
+                        {
+                            playback.zoom = window;
+                        }
                         ui.ctx().request_repaint();
                     }
                 }
@@ -3757,7 +3778,7 @@ mod tests {
         };
         let first = texture("track A waveform");
         let second = texture("track B spectrogram");
-        for width in [240., 340., 750.] {
+        for width in [240., 340., 405., 750.] {
             let frame = |playback: &mut Playback,
                          cfg: &crate::config::Config,
                          assets: &mut AssetCache,
@@ -3858,6 +3879,18 @@ mod tests {
                 }
                 out.textures_delta.clear();
                 assert_eq!(toolbar.len(), 7);
+                for (_, pos) in &toolbar {
+                    assert!(
+                        (0.0..width).contains(&pos.x),
+                        "clipped audio controls at {width} pt"
+                    );
+                    if width >= 405. {
+                        assert!(
+                            (pos.y - toolbar[0].1.y).abs() < 4.,
+                            "wrapped audio controls at {width} pt"
+                        );
+                    }
+                }
                 assert_eq!(label_y.len(), 2);
                 assert_eq!(plot.is_some(), expected.is_ok());
                 assert_eq!(message, expected.is_err());

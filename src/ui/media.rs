@@ -13,6 +13,7 @@ use crate::fs::{midi, tracker};
 pub struct Status {
     pub texture: Option<egui::TextureHandle>,
     pub position: f64,
+    pub(super) clock: Option<PositionSample>,
     pub duration: f64,
     pub loaded: bool,
     pub seeking: bool,
@@ -27,6 +28,60 @@ pub struct Status {
     pub instruments: Option<(String, Option<String>)>,
 }
 
+/// Keep animation continuous when mpv notifications arrive a few milliseconds early or late.
+#[derive(Clone, Copy)]
+pub(super) struct PositionSample {
+    at: Instant,
+    seconds: f64,
+    rate: f64,
+}
+
+impl PositionSample {
+    fn position(self, now: Instant) -> f64 {
+        // A stalled decoder must not let the picture run indefinitely ahead of the sound.
+        self.seconds
+            + now
+                .saturating_duration_since(self.at)
+                .as_secs_f64()
+                .min(0.35)
+                * self.rate
+    }
+}
+
+impl Status {
+    fn sample_position(&mut self, seconds: f64, now: Instant) {
+        self.position = seconds;
+        let previous = self
+            .clock
+            .filter(|_| !self.paused && !self.seeking && !self.eof);
+        let predicted = previous.map_or(seconds, |sample| sample.position(now));
+        let error = seconds - predicted;
+        self.clock = Some(if error.abs() < 0.1 {
+            PositionSample {
+                at: now,
+                seconds: predicted,
+                rate: 1.0 + (error / 0.25).clamp(-0.1, 0.1),
+            }
+        } else {
+            PositionSample {
+                at: now,
+                seconds,
+                rate: 1.0,
+            }
+        });
+    }
+
+    pub(super) fn display_position(&self, now: Instant) -> f64 {
+        if self.loaded && !self.paused && !self.seeking && !self.eof && self.duration > 0.0 {
+            self.clock.map_or(self.position, |sample| {
+                sample.position(now).min(self.duration)
+            })
+        } else {
+            self.position
+        }
+    }
+}
+
 /// The audible position of a tracker module and the patterns around it.
 #[derive(Clone)]
 pub struct TrackerStatus {
@@ -38,7 +93,8 @@ pub struct TrackerStatus {
     pub can_mute: bool,
 }
 
-enum Command {
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(super) enum Command {
     Pause(bool),
     Seek(f64),
     End(Option<f64>),
@@ -107,11 +163,20 @@ impl Player {
     }
     #[cfg(test)]
     pub(super) fn with_test_status(status: Status) -> Self {
-        Self {
-            tx: crossbeam_channel::unbounded().0,
-            status: Arc::new(Mutex::new(status)),
-            stop: Default::default(),
-        }
+        Self::test_channel(status).0
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_channel(status: Status) -> (Self, crossbeam_channel::Receiver<Command>) {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        (
+            Self {
+                tx,
+                status: Arc::new(Mutex::new(status)),
+                stop: Default::default(),
+            },
+            rx,
+        )
     }
 
     pub fn status(&self) -> Status {
@@ -585,6 +650,7 @@ fn run(
                     }
                 }
                 Command::Seek(seconds) => {
+                    status.clock = None;
                     let seconds = seconds.max(0.0);
                     if let Some(follow) = &mut follow {
                         follow.heard(seconds);
@@ -638,7 +704,7 @@ fn run(
                         if value.is_finite() {
                             match event.userdata {
                                 1 => {
-                                    status.position = value.max(0.0);
+                                    status.sample_position(value.max(0.0), Instant::now());
                                     if let Some(follow) = &mut follow {
                                         follow.heard(status.position);
                                     }
@@ -649,10 +715,13 @@ fn run(
                             }
                         }
                     } else if p.format == 3 && event.userdata == 3 {
+                        status.clock = None;
                         status.eof = unsafe { *p.data.cast::<c_int>() != 0 };
                     } else if p.format == 3 && event.userdata == 5 {
+                        status.clock = None;
                         status.paused = unsafe { *p.data.cast::<c_int>() != 0 };
                     } else if p.format == 3 && event.userdata == 6 {
+                        status.clock = None;
                         status.seeking = unsafe { *p.data.cast::<c_int>() != 0 };
                     }
                 }
@@ -804,6 +873,46 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_clock_advances_between_reports_and_resets_on_discontinuities() {
+        let mut status = Status {
+            loaded: true,
+            duration: 30.,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        status.sample_position(10., start);
+        let window = crate::ui::audio_visual::TimeZoom {
+            start: 0.,
+            end: 0.02,
+        };
+        let mut previous = 0.;
+        for frame in 1..=12 {
+            let time = at(frame * 8);
+            let before = status.display_position(time);
+            if frame == 6 {
+                // A slightly late report must not shift the texture backward.
+                status.sample_position(10.04, time);
+                assert_eq!(before, status.display_position(time));
+            }
+            let left = window.following(before / status.duration, true, true).start;
+            assert!(left > previous);
+            previous = left;
+        }
+        status.sample_position(2., at(100));
+        assert_eq!(status.display_position(at(100)), 2.);
+        assert_eq!(
+            status.display_position(at(800)),
+            status.display_position(at(900))
+        );
+        status.paused = true;
+        assert_eq!(status.display_position(at(900)), 2.);
+        status.paused = false;
+        status.sample_position(29.95, at(1000));
+        assert_eq!(status.display_position(at(1150)), 30.);
+    }
 
     fn wait(player: &Player, condition: impl Fn(&Status) -> bool) -> Status {
         let start = Instant::now();
