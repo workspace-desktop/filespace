@@ -1,4 +1,5 @@
-//! Low-frequency diagnostics. RSS is measured; content is an explicitly labeled estimate.
+//! Low-frequency diagnostics. RSS is measured per process (main app + preload/media helpers);
+//! content cache is an explicitly labeled estimate.
 use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct Diagnostics {
@@ -6,6 +7,8 @@ pub struct Diagnostics {
     frames: u64,
     pub fps: f64,
     pub rss: Option<u64>,
+    pub preload_rss: Option<u64>,
+    pub media_rss: Option<u64>,
     pub content: u64,
 }
 impl Default for Diagnostics {
@@ -15,6 +18,8 @@ impl Default for Diagnostics {
             frames: 0,
             fps: 0.,
             rss: None,
+            preload_rss: None,
+            media_rss: None,
             content: 0,
         }
     }
@@ -35,21 +40,37 @@ impl Diagnostics {
         };
         self.frames = 0;
         self.since = Instant::now();
-        self.rss = std::fs::read_to_string("/proc/self/statm")
-            .ok()
-            .and_then(|text| rss_from_statm(&text, unsafe { libc::sysconf(libc::_SC_PAGESIZE) }));
-        self.content = content;
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        self.rss = read_proc_rss("/proc/self/statm", page_size);
+        self.preload_rss = crate::ui::preload::helper_pid()
+            .and_then(|pid| read_proc_rss(&format!("/proc/{pid}/statm"), page_size));
+        let media_sum: u64 = crate::ui::media::helper_pids()
+            .into_iter()
+            .filter_map(|pid| read_proc_rss(&format!("/proc/{pid}/statm"), page_size))
+            .sum();
+        self.media_rss = (media_sum > 0).then_some(media_sum);
+        self.content = content.saturating_add(crate::ui::preload::cached_bytes());
     }
-    pub fn lines(&self) -> [String; 3] {
-        [
-            format!(
-                "RAM (RSS)  {}",
-                self.rss.map(mib).unwrap_or_else(|| "unavailable".into())
-            ),
-            format!("Content/cache ≈ {}", mib(self.content)),
-            format!("FPS (rendered)  {:.1}", self.fps),
-        ]
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(5);
+        out.push(format!(
+            "RAM (cockpit)  {}",
+            self.rss.map(mib).unwrap_or_else(|| "unavailable".into())
+        ));
+        if let Some(rss) = self.preload_rss {
+            out.push(format!("cockpit-preload  {}", mib(rss)));
+        }
+        if let Some(rss) = self.media_rss {
+            out.push(format!("cockpit-media  {}", mib(rss)));
+        }
+        out.push(format!("Content/cache ≈ {}", mib(self.content)));
+        out.push(format!("FPS (rendered)  {:.1}", self.fps));
+        out
     }
+}
+fn read_proc_rss(path: &str, page_size: i64) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    rss_from_statm(&text, page_size)
 }
 fn mib(bytes: u64) -> String {
     format!("{:.1} MiB", bytes as f64 / 1048576.)
@@ -61,7 +82,7 @@ fn rss_from_statm(text: &str, page_size: i64) -> Option<u64> {
     }
     pages.checked_mul(page_size as u64)
 }
-pub const EXPLANATION: &str = "RSS is resident process RAM. Content/cache estimates decoded textures, file metadata and preview text, including cached off-screen content. It is not a separate RSS measurement; GPU/decoder overhead and helpers are excluded. Idle FPS is deliberately low.";
+pub const EXPLANATION: &str = "RAM (cockpit) is the file manager's own resident RAM. cockpit-preload holds decoded thumbnails, previews and audio visuals; cockpit-media runs active media playback. Content/cache estimates cached textures, helper-cached previews, file metadata and preview text. Idle FPS is deliberately low.";
 pub fn entries_bytes(entries: &[crate::model::Entry]) -> u64 {
     entries
         .iter()

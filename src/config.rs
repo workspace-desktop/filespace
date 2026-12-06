@@ -149,8 +149,18 @@ pub struct Config {
     pub show_recent_locations: bool,
     /// Plain drops inside Cockpit: ask, move or copy.
     pub drop_action: DropChoice,
-    /// Asset (thumbnail/preview) cache budget in megabytes.
+    /// Asset (thumbnail/preview/audio visual) content RAM budget in megabytes.
     pub asset_cache_mb: u32,
+    /// Preload alternate audio views (waveform, spectrogram, cover) for the current song.
+    pub preload_audio_views: bool,
+    /// Preload waveforms, spectrograms, and covers for neighboring audio files.
+    pub preload_audio_neighbors: bool,
+    /// Preload previews for the item under the pointer after a brief hover pause.
+    pub preload_on_hover: bool,
+    /// Preload previews for files adjacent to the keyboard cursor (up/down/left/right).
+    pub preload_around_cursor: bool,
+    /// Generate 4-thumbnail collage previews for folders in Icons view.
+    pub preload_folder_previews: bool,
     pub default_view: ViewPrefs,
     /// "Display newly opened folders as": keep the current view or always use one mode.
     pub new_folder_view: NewFolderView,
@@ -233,6 +243,11 @@ impl Default for Config {
             show_recent_locations: false,
             drop_action: DropChoice::Ask,
             asset_cache_mb: 256,
+            preload_audio_views: true,
+            preload_audio_neighbors: true,
+            preload_on_hover: true,
+            preload_around_cursor: true,
+            preload_folder_previews: true,
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,
             show_sidebar: true,
@@ -261,6 +276,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// `(max_cached_audio_pictures, max_neighbor_prefetches)` scaled from `asset_cache_mb`.
+    pub fn audio_preload_limits(&self) -> (usize, usize) {
+        let mb = self.asset_cache_mb.clamp(16, 4096);
+        match mb {
+            0..=64 => (6, 1),
+            65..=192 => (12, 3),
+            193..=512 => (20, 6),
+            513..=1024 => (36, 10),
+            _ => (64, 16),
+        }
+    }
+
     /// One-time upgrade of configs saved before the native-look defaults: the old default
     /// schemes become "System" and the old default font size (13) follows the desktop.
     /// Returns true if anything changed.
@@ -468,7 +495,29 @@ mod tests {
         assert_eq!(c.drop_action, DropChoice::Ask);
         assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());
+        assert!(c.preload_audio_views);
+        assert!(c.preload_audio_neighbors);
+        assert!(c.preload_on_hover);
+        assert!(c.preload_around_cursor);
+        assert!(c.preload_folder_previews);
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn audio_preload_limits_scale_with_ram_allowance() {
+        let mut c = Config {
+            asset_cache_mb: 32,
+            ..Default::default()
+        };
+        let low = c.audio_preload_limits();
+        c.asset_cache_mb = 256;
+        let mid = c.audio_preload_limits();
+        c.asset_cache_mb = 1000;
+        let high = c.audio_preload_limits();
+        c.asset_cache_mb = 2048;
+        let max = c.audio_preload_limits();
+        assert!(low.0 < mid.0 && mid.0 < high.0 && high.0 < max.0);
+        assert!(low.1 < mid.1 && mid.1 < high.1 && high.1 < max.1);
     }
 
     #[test]

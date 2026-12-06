@@ -1,13 +1,52 @@
-//! Embedded libmpv player. The engine and software renderer live entirely on a worker;
-//! only bounded egui textures and status cross into the UI. libmpv is loaded at runtime
-//! so machines without it retain all other inspector functionality.
+//! Embedded libmpv player. In normal runs the engine, libmpv, libopenmpt, and software
+//! video renderer live in a dedicated `cockpit-media` helper process so media libraries and
+//! decoder buffers never bloat the main `cockpit` process in system monitors and are fully
+//! reclaimed by the OS when playback stops. libmpv is loaded at runtime so machines without
+//! it retain all other inspector functionality.
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::fs::{midi, tracker};
+
+/// First argument that turns the `cockpit` binary into the `cockpit-media` playback helper.
+pub const HELPER_ARG: &str = "--cockpit-media-helper";
+
+static ACTIVE_MEDIA_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// PIDs of currently active `cockpit-media` helper processes (for the Diagnostics overlay).
+pub fn helper_pids() -> Vec<u32> {
+    ACTIVE_MEDIA_PIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn register_helper_pid(pid: u32) {
+    let mut pids = ACTIVE_MEDIA_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !pids.contains(&pid) {
+        pids.push(pid);
+    }
+}
+
+fn unregister_helper_pid(pid: u32) {
+    let mut pids = ACTIVE_MEDIA_PIDS.lock().unwrap_or_else(|e| e.into_inner());
+    pids.retain(|&p| p != pid);
+}
+
+fn use_helper_process() -> bool {
+    if std::env::var_os("COCKPIT_MEDIA_IN_PROCESS").is_some() {
+        return false;
+    }
+    if std::env::var_os("COCKPIT_MEDIA_HELPER").is_some() {
+        return true;
+    }
+    !cfg!(test)
+}
 
 #[derive(Clone, Default)]
 pub struct Status {
@@ -93,6 +132,7 @@ pub struct TrackerStatus {
     pub can_mute: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(super) enum Command {
     Pause(bool),
@@ -138,20 +178,19 @@ impl Player {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                if let Err(error) = run(
-                    &ctx,
-                    path,
-                    StartOptions {
-                        playing,
-                        volume,
-                        decoder_threads,
-                        soundfont,
-                        video,
-                    },
-                    rx,
-                    &out,
-                    &cancelled,
-                ) {
+                let opts = StartOptions {
+                    playing,
+                    volume,
+                    decoder_threads,
+                    soundfont,
+                    video,
+                };
+                let res = if use_helper_process() {
+                    run_via_helper(&ctx, path, opts, rx, &out, &cancelled)
+                } else {
+                    run(&ctx, path, opts, rx, &out, &cancelled)
+                };
+                if let Err(error) = res {
                     out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
                     crate::ui::wake::request(&ctx);
                 }
@@ -494,6 +533,27 @@ impl Engine {
                 ));
             }
         }
+        // Best-effort lean defaults: disable mpv's built-in Lua scripts (OSC, console, stats,
+        // select, etc.) and cap demuxer buffers so playback uses minimal RAM and threads.
+        let lean: &[(&str, &str)] = &[
+            ("osc", "no"),
+            ("osd-bar", "no"),
+            ("load-stats-overlay", "no"),
+            ("load-console", "no"),
+            ("load-auto-profiles", "no"),
+            ("load-commands", "no"),
+            ("load-select", "no"),
+            ("load-positioning", "no"),
+            ("load-context-menu", "no"),
+            ("cache", "no"),
+            ("demuxer-max-bytes", "8MiB"),
+            ("demuxer-max-back-bytes", "2MiB"),
+        ];
+        for (name, value) in lean.iter().copied() {
+            if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
+                unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
+            }
+        }
         // headless tests and automation: COCKPIT_MPV_AO=null plays silently on a running clock
         if let Some(ao) = std::env::var("COCKPIT_MPV_AO")
             .ok()
@@ -548,12 +608,461 @@ impl Engine {
     }
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StartOptions {
     soundfont: PathBuf,
     video: bool,
     playing: bool,
     volume: f64,
     decoder_threads: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StartRequest {
+    path: PathBuf,
+    options: StartOptions,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct WireMark {
+    offset: u64,
+    order: usize,
+    pattern: u32,
+    row: usize,
+    speed: u32,
+    bpm: f32,
+    levels: Vec<u8>,
+}
+
+impl From<&tracker::Mark> for WireMark {
+    fn from(m: &tracker::Mark) -> Self {
+        Self {
+            offset: m.offset,
+            order: m.order,
+            pattern: m.pattern,
+            row: m.row,
+            speed: m.speed,
+            bpm: m.bpm,
+            levels: m.levels.to_vec(),
+        }
+    }
+}
+
+impl From<WireMark> for tracker::Mark {
+    fn from(m: WireMark) -> Self {
+        Self {
+            offset: m.offset,
+            order: m.order,
+            pattern: m.pattern,
+            row: m.row,
+            speed: m.speed,
+            bpm: m.bpm,
+            levels: Arc::from(m.levels),
+        }
+    }
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct WireTrackerTick {
+    mark: WireMark,
+    pattern_ids: [Option<u32>; 3],
+    muted: Vec<bool>,
+    can_mute: bool,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct WireStatus {
+    position: f64,
+    position_seq: u64,
+    clock_reset_seq: u64,
+    duration: f64,
+    loaded: bool,
+    seeking: bool,
+    eof: bool,
+    paused: bool,
+    error: Option<String>,
+    tracker_note: Option<String>,
+    instruments: Option<(String, Option<String>)>,
+    tracker_tick: Option<WireTrackerTick>,
+}
+
+const FRAME_STATUS: u8 = 1;
+const FRAME_TRACKER_INFO: u8 = 2;
+const FRAME_TRACKER_PATTERN: u8 = 3;
+const FRAME_VIDEO: u8 = 4;
+const FRAME_FATAL: u8 = 5;
+const MAX_IPC_FRAME: usize = 32 * 1024 * 1024;
+
+fn write_ipc_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "frame too large"))?;
+    w.write_all(&[tag])?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(payload)?;
+    w.flush()
+}
+
+fn read_ipc_frame(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 5];
+    match r.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let tag = hdr[0];
+    let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len > MAX_IPC_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "media IPC frame exceeds limit",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    r.read_exact(&mut payload)?;
+    Ok(Some((tag, payload)))
+}
+
+fn write_video_frame(
+    w: &mut impl Write,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> std::io::Result<()> {
+    let payload_len = 8usize
+        .checked_add(pixels.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "video too large"))?;
+    w.write_all(&[FRAME_VIDEO])?;
+    w.write_all(&payload_len.to_le_bytes())?;
+    w.write_all(&(width as u32).to_le_bytes())?;
+    w.write_all(&(height as u32).to_le_bytes())?;
+    w.write_all(pixels)?;
+    w.flush()
+}
+
+fn parse_video_frame(payload: &[u8]) -> Option<(usize, usize, &[u8])> {
+    if payload.len() < 8 {
+        return None;
+    }
+    let width = u32::from_le_bytes(payload[0..4].try_into().ok()?) as usize;
+    let height = u32::from_le_bytes(payload[4..8].try_into().ok()?) as usize;
+    let expected = width.checked_mul(height)?.checked_mul(4)?;
+    let pixels = &payload[8..];
+    (pixels.len() == expected).then_some((width, height, pixels))
+}
+
+fn write_json_msg<T: serde::Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    write_ipc_frame(w, 0, &bytes)
+}
+
+fn read_json_msg<T: serde::de::DeserializeOwned>(r: &mut impl Read) -> std::io::Result<Option<T>> {
+    let Some((_, payload)) = read_ipc_frame(r)? else {
+        return Ok(None);
+    };
+    let val = serde_json::from_slice(&payload)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
+}
+
+/// Entry point of the `cockpit-media` child process.
+pub fn helper_main() -> i32 {
+    use std::os::fd::FromRawFd;
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, c"cockpit-media".as_ptr(), 0, 0, 0);
+    }
+    // Move our IPC output off fd 1 and point stdout at /dev/null so stray logs from
+    // libmpv / libopenmpt / PipeWire can never corrupt the binary protocol.
+    let ipc_fd = unsafe { libc::dup(1) };
+    if ipc_fd < 0 {
+        return 1;
+    }
+    unsafe {
+        let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+        if devnull >= 0 {
+            libc::dup2(devnull, 1);
+            libc::close(devnull);
+        }
+    }
+    let ipc_file = unsafe { std::fs::File::from_raw_fd(ipc_fd) };
+    let mut writer = BufWriter::with_capacity(64 * 1024, ipc_file);
+
+    let mut stdin_reader = BufReader::new(std::io::stdin());
+    let req: StartRequest = match read_json_msg(&mut stdin_reader) {
+        Ok(Some(r)) => r,
+        Ok(None) => return 0,
+        Err(e) => {
+            let _ = write_ipc_frame(&mut writer, FRAME_FATAL, e.to_string().as_bytes());
+            return 1;
+        }
+    };
+
+    let (tx, rx) = crossbeam_channel::unbounded::<Command>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_reader = stop.clone();
+    std::thread::spawn(move || {
+        while let Ok(Some(cmd)) = read_json_msg::<Command>(&mut stdin_reader) {
+            if tx.send(cmd).is_err() {
+                break;
+            }
+        }
+        stop_reader.store(true, Ordering::Release);
+    });
+
+    let mut info_sent = false;
+    let mut sent_patterns: HashSet<u32> = HashSet::new();
+    let mut sink_broken = false;
+
+    let res = run_engine(
+        req.path,
+        req.options,
+        rx,
+        &stop,
+        |wire, tracker_status, video| {
+            if sink_broken {
+                return;
+            }
+            if let Some(ts) = tracker_status {
+                if !info_sent {
+                    if let Ok(bytes) = serde_json::to_vec(&*ts.info)
+                        && write_ipc_frame(&mut writer, FRAME_TRACKER_INFO, &bytes).is_err()
+                    {
+                        sink_broken = true;
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                    info_sent = true;
+                }
+                let pat_ids = [
+                    ts.mark
+                        .order
+                        .checked_sub(1)
+                        .and_then(|o| ts.info.orders.get(o).copied().flatten()),
+                    Some(ts.mark.pattern),
+                    ts.mark
+                        .order
+                        .checked_add(1)
+                        .and_then(|o| ts.info.orders.get(o).copied().flatten()),
+                ];
+                for (pid, pat) in pat_ids.into_iter().zip(ts.patterns.iter()) {
+                    if let (Some(pid), Some(pat)) = (pid, pat)
+                        && sent_patterns.insert(pid)
+                        && let Ok(bytes) = serde_json::to_vec(&(pid, pat.as_ref()))
+                        && write_ipc_frame(&mut writer, FRAME_TRACKER_PATTERN, &bytes).is_err()
+                    {
+                        sink_broken = true;
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            if let Some((w, h, pixels)) = video
+                && write_video_frame(&mut writer, w, h, pixels).is_err()
+            {
+                sink_broken = true;
+                stop.store(true, Ordering::Release);
+                return;
+            }
+            if let Ok(bytes) = serde_json::to_vec(wire)
+                && write_ipc_frame(&mut writer, FRAME_STATUS, &bytes).is_err()
+            {
+                sink_broken = true;
+                stop.store(true, Ordering::Release);
+            }
+        },
+    );
+    if let Err(err) = res {
+        let _ = write_ipc_frame(&mut writer, FRAME_FATAL, err.as_bytes());
+    }
+    0
+}
+
+fn run_via_helper(
+    ctx: &egui::Context,
+    path: PathBuf,
+    options: StartOptions,
+    rx: crossbeam_channel::Receiver<Command>,
+    output: &Mutex<Status>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as ProcCommand, Stdio};
+
+    let parent_pid = unsafe { libc::getpid() };
+    let mut cmd = ProcCommand::new("/proc/self/exe");
+    cmd.arg0("cockpit-media")
+        .arg(HELPER_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env("MALLOC_ARENA_MAX", "2");
+    // SAFETY: only async-signal-safe syscalls between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            // Fall back to in-process playback if spawning the helper fails.
+            return run(ctx, path, options, rx, output, stop);
+        }
+    };
+    let pid = child.id();
+    register_helper_pid(pid);
+    struct PidGuard(u32);
+    impl Drop for PidGuard {
+        fn drop(&mut self) {
+            unregister_helper_pid(self.0);
+        }
+    }
+    let _pid_guard = PidGuard(pid);
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Could not connect to media helper".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Could not connect to media helper".to_string())?;
+
+    let req = StartRequest { path, options };
+    if let Err(e) = write_json_msg(&mut stdin, &req) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("Could not start media helper: {e}"));
+    }
+
+    let exited = Arc::new(AtomicBool::new(false));
+    let exited_fwd = exited.clone();
+    let stop_fwd = stop.clone();
+    let _fwd = std::thread::Builder::new()
+        .name("media-cmd".into())
+        .spawn(move || {
+            let mut writer = BufWriter::new(stdin);
+            while let Ok(cmd) = rx.recv() {
+                if stop_fwd.load(Ordering::Acquire) || write_json_msg(&mut writer, &cmd).is_err() {
+                    break;
+                }
+            }
+            drop(writer);
+            // Give the helper a brief window to shut down libmpv cleanly, then force-kill if stuck.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !exited_fwd.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+
+    let mut reader = BufReader::with_capacity(64 * 1024, stdout);
+    let mut local = Status::default();
+    let mut texture: Option<egui::TextureHandle> = None;
+    let mut tracker_info: Option<Arc<tracker::Info>> = None;
+    let mut tracker_patterns: HashMap<u32, Arc<tracker::Pattern>> = HashMap::new();
+    let mut last_pos_seq = 0u64;
+    let mut last_clock_reset_seq = 0u64;
+    let mut fatal: Option<String> = None;
+
+    while !stop.load(Ordering::Acquire) {
+        match read_ipc_frame(&mut reader) {
+            Ok(Some((FRAME_TRACKER_INFO, payload))) => {
+                if let Ok(info) = serde_json::from_slice::<tracker::Info>(&payload) {
+                    tracker_info = Some(Arc::new(info));
+                }
+            }
+            Ok(Some((FRAME_TRACKER_PATTERN, payload))) => {
+                if let Ok((id, pat)) = serde_json::from_slice::<(u32, tracker::Pattern)>(&payload) {
+                    tracker_patterns.insert(id, Arc::new(pat));
+                }
+            }
+            Ok(Some((FRAME_VIDEO, payload))) => {
+                if let Some((width, height, pixels)) = parse_video_frame(&payload) {
+                    let image = egui::ColorImage::from_rgba_unmultiplied([width, height], pixels);
+                    if let Some(t) = &mut texture {
+                        t.set(image, egui::TextureOptions::LINEAR);
+                    } else {
+                        texture = Some(ctx.load_texture(
+                            "inspector-player",
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    local.texture = texture.clone();
+                }
+            }
+            Ok(Some((FRAME_STATUS, payload))) => {
+                if let Ok(wire) = serde_json::from_slice::<WireStatus>(&payload) {
+                    local.duration = wire.duration;
+                    local.loaded = wire.loaded;
+                    local.seeking = wire.seeking;
+                    local.eof = wire.eof;
+                    local.paused = wire.paused;
+                    local.error = wire.error;
+                    local.tracker_note = wire.tracker_note;
+                    local.instruments = wire.instruments;
+                    if wire.clock_reset_seq != last_clock_reset_seq {
+                        last_clock_reset_seq = wire.clock_reset_seq;
+                        local.clock = None;
+                    }
+                    if wire.position_seq != last_pos_seq {
+                        last_pos_seq = wire.position_seq;
+                        local.sample_position(wire.position, Instant::now());
+                    }
+                    if let (Some(tick), Some(info)) = (wire.tracker_tick, &tracker_info) {
+                        local.tracker = Some(TrackerStatus {
+                            info: info.clone(),
+                            mark: tick.mark.into(),
+                            patterns: [
+                                tick.pattern_ids[0]
+                                    .and_then(|id| tracker_patterns.get(&id).cloned()),
+                                tick.pattern_ids[1]
+                                    .and_then(|id| tracker_patterns.get(&id).cloned()),
+                                tick.pattern_ids[2]
+                                    .and_then(|id| tracker_patterns.get(&id).cloned()),
+                            ],
+                            muted: tick.muted,
+                            can_mute: tick.can_mute,
+                        });
+                    }
+                    *output.lock().unwrap_or_else(|e| e.into_inner()) = local.clone();
+                    crate::ui::wake::request(ctx);
+                }
+            }
+            Ok(Some((FRAME_FATAL, payload))) => {
+                fatal = Some(String::from_utf8_lossy(&payload).into_owned());
+                break;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    if stop.load(Ordering::Acquire) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    exited.store(true, Ordering::Release);
+
+    if let Some(err) = fatal
+        && !stop.load(Ordering::Acquire)
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn open_pcm(
@@ -595,6 +1104,52 @@ fn run(
     output: &Mutex<Status>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    let mut local = Status::default();
+    let mut texture: Option<egui::TextureHandle> = None;
+    let mut last_pos_seq = 0u64;
+    let mut last_clock_reset_seq = 0u64;
+    run_engine(path, options, rx, stop, |wire, tracker_status, video| {
+        if let Some((width, height, pixels)) = video {
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], pixels);
+            if let Some(t) = &mut texture {
+                t.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                texture =
+                    Some(ctx.load_texture("inspector-player", image, egui::TextureOptions::LINEAR));
+            }
+            local.texture = texture.clone();
+        }
+        local.duration = wire.duration;
+        local.loaded = wire.loaded;
+        local.seeking = wire.seeking;
+        local.eof = wire.eof;
+        local.paused = wire.paused;
+        local.error = wire.error.clone();
+        local.tracker_note = wire.tracker_note.clone();
+        local.instruments = wire.instruments.clone();
+        if wire.clock_reset_seq != last_clock_reset_seq {
+            last_clock_reset_seq = wire.clock_reset_seq;
+            local.clock = None;
+        }
+        if wire.position_seq != last_pos_seq {
+            last_pos_seq = wire.position_seq;
+            local.sample_position(wire.position, Instant::now());
+        }
+        if let Some(ts) = tracker_status {
+            local.tracker = Some(ts.clone());
+        }
+        *output.lock().unwrap_or_else(|e| e.into_inner()) = local.clone();
+        crate::ui::wake::request(ctx);
+    })
+}
+
+fn run_engine(
+    path: PathBuf,
+    options: StartOptions,
+    rx: crossbeam_channel::Receiver<Command>,
+    stop: &Arc<AtomicBool>,
+    mut emit: impl FnMut(&WireStatus, Option<&TrackerStatus>, Option<(usize, usize, &[u8])>),
+) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
     // file replacement races and prevents opening a FIFO disguised as a media file.
@@ -630,7 +1185,12 @@ fn run(
     }
     let mut follow = module.map(|stream| Follow::new(stream, !options.playing));
     let mut aspect = 16.0 / 9.0;
-    let mut texture: Option<egui::TextureHandle> = None;
+    let mut wire = WireStatus {
+        tracker_note: status.tracker_note.clone(),
+        instruments: status.instruments.clone(),
+        ..Default::default()
+    };
+    let mut pixels: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         for command in rx.try_iter() {
             match command {
@@ -638,7 +1198,7 @@ fn run(
                     engine.command(&[c"set", c"pause", if paused { c"yes" } else { c"no" }])?;
                     if let Some(follow) = &mut follow {
                         // Keep the row that was showing until libmpv reports again.
-                        let seconds = follow.seconds(status.loaded && !status.eof);
+                        let seconds = follow.seconds(wire.loaded && !wire.eof);
                         follow.heard(seconds);
                         follow.paused = paused;
                     }
@@ -650,7 +1210,7 @@ fn run(
                     }
                 }
                 Command::Seek(seconds) => {
-                    status.clock = None;
+                    wire.clock_reset_seq += 1;
                     let seconds = seconds.max(0.0);
                     if let Some(follow) = &mut follow {
                         follow.heard(seconds);
@@ -679,12 +1239,12 @@ fn run(
             }
             changed = true;
             match event.id {
-                8 => status.loaded = true, // MPV_EVENT_FILE_LOADED
+                8 => wire.loaded = true, // MPV_EVENT_FILE_LOADED
                 7 if !event.data.is_null() => {
                     let end = unsafe { &*event.data.cast::<EndFile>() };
                     if end.reason == 4 {
-                        status.error = Some(
-                            if status.instruments.is_some() {
+                        wire.error = Some(
+                            if wire.instruments.is_some() {
                                 "Cannot play the synthesized MIDI stream"
                             } else {
                                 "Cannot play this file (unsupported or damaged media)"
@@ -704,33 +1264,35 @@ fn run(
                         if value.is_finite() {
                             match event.userdata {
                                 1 => {
-                                    status.sample_position(value.max(0.0), Instant::now());
+                                    wire.position = value.max(0.0);
+                                    wire.position_seq += 1;
                                     if let Some(follow) = &mut follow {
-                                        follow.heard(status.position);
+                                        follow.heard(wire.position);
                                     }
                                 }
-                                2 => status.duration = value.max(0.0),
+                                2 => wire.duration = value.max(0.0),
                                 4 if value > 0.0 => aspect = value.clamp(0.1, 10.0),
                                 _ => {}
                             }
                         }
                     } else if p.format == 3 && event.userdata == 3 {
-                        status.clock = None;
-                        status.eof = unsafe { *p.data.cast::<c_int>() != 0 };
+                        wire.clock_reset_seq += 1;
+                        wire.eof = unsafe { *p.data.cast::<c_int>() != 0 };
                     } else if p.format == 3 && event.userdata == 5 {
-                        status.clock = None;
-                        status.paused = unsafe { *p.data.cast::<c_int>() != 0 };
+                        wire.clock_reset_seq += 1;
+                        wire.paused = unsafe { *p.data.cast::<c_int>() != 0 };
                     } else if p.format == 3 && event.userdata == 6 {
-                        status.clock = None;
-                        status.seeking = unsafe { *p.data.cast::<c_int>() != 0 };
+                        wire.clock_reset_seq += 1;
+                        wire.seeking = unsafe { *p.data.cast::<c_int>() != 0 };
                     }
                 }
                 _ if event.error < 0 => {
-                    status.error = Some("The player could not complete that action".into())
+                    wire.error = Some("The player could not complete that action".into())
                 }
                 _ => {}
             }
         }
+        let mut video_dims: Option<(usize, usize)> = None;
         if !engine.renderer.is_null()
             && unsafe { (engine.api.render_update)(engine.renderer) } & 1 != 0
         {
@@ -739,7 +1301,7 @@ fn run(
             let height = (width as f64 / aspect).round().max(1.0) as usize;
             let mut size = [width as c_int, height as c_int];
             let mut stride = width * 4;
-            let mut pixels = vec![0u8; stride * height];
+            pixels.resize(stride * height, 0);
             let mut timing: c_int = 0;
             let mut params = [
                 Param {
@@ -773,25 +1335,38 @@ fn run(
             for p in pixels.chunks_exact_mut(4) {
                 p[3] = 255;
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
-            if let Some(t) = &mut texture {
-                t.set(image, egui::TextureOptions::LINEAR);
-            } else {
-                texture =
-                    Some(ctx.load_texture("inspector-player", image, egui::TextureOptions::LINEAR));
-            }
-            status.texture = texture.clone();
+            video_dims = Some((width, height));
             changed = true;
         }
+        let mut tracker_update: Option<TrackerStatus> = None;
         if let Some(follow) = &mut follow
-            && let Some(tracker) = follow.update(status.loaded && !status.eof)
+            && let Some(tracker) = follow.update(wire.loaded && !wire.eof)
         {
-            status.tracker = Some(tracker);
+            let pattern_ids = [
+                tracker
+                    .mark
+                    .order
+                    .checked_sub(1)
+                    .and_then(|o| tracker.info.orders.get(o).copied().flatten()),
+                Some(tracker.mark.pattern),
+                tracker
+                    .mark
+                    .order
+                    .checked_add(1)
+                    .and_then(|o| tracker.info.orders.get(o).copied().flatten()),
+            ];
+            wire.tracker_tick = Some(WireTrackerTick {
+                mark: WireMark::from(&tracker.mark),
+                pattern_ids,
+                muted: tracker.muted.clone(),
+                can_mute: tracker.can_mute,
+            });
+            tracker_update = Some(tracker);
             changed = true;
         }
         if changed {
-            *output.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
-            crate::ui::wake::request(ctx);
+            let video = video_dims.map(|(w, h)| (w, h, pixels.as_slice()));
+            emit(&wire, tracker_update.as_ref(), video);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -873,6 +1448,42 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_ipc_protocol_roundtrip() {
+        let mut buf = Vec::new();
+        let cmd = Command::Seek(12.5);
+        write_json_msg(&mut buf, &cmd).unwrap();
+        let pixels = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        write_video_frame(&mut buf, 2, 1, &pixels).unwrap();
+        let wire = WireStatus {
+            position: 12.5,
+            position_seq: 3,
+            clock_reset_seq: 1,
+            duration: 99.0,
+            loaded: true,
+            paused: false,
+            ..Default::default()
+        };
+        write_ipc_frame(&mut buf, FRAME_STATUS, &serde_json::to_vec(&wire).unwrap()).unwrap();
+
+        let mut cursor = std::io::Cursor::new(buf);
+        let decoded_cmd: Command = read_json_msg(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded_cmd, cmd);
+        let (tag, video_payload) = read_ipc_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(tag, FRAME_VIDEO);
+        assert_eq!(
+            parse_video_frame(&video_payload),
+            Some((2, 1, pixels.as_slice()))
+        );
+        let (tag, status_payload) = read_ipc_frame(&mut cursor).unwrap().unwrap();
+        assert_eq!(tag, FRAME_STATUS);
+        let decoded_wire: WireStatus = serde_json::from_slice(&status_payload).unwrap();
+        assert_eq!(decoded_wire.position, 12.5);
+        assert_eq!(decoded_wire.duration, 99.0);
+        assert!(decoded_wire.loaded);
+        assert!(read_ipc_frame(&mut cursor).unwrap().is_none());
+    }
 
     #[test]
     fn follow_clock_advances_between_reports_and_resets_on_discontinuities() {

@@ -323,7 +323,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 if !drew {
                     icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
                     // folders show a peek of what's inside (thumbnails of their first images/videos)
-                    if thumbs && e.is_dir() && zoom >= 48.0 {
+                    if thumbs && sh.cfg.preload_folder_previews && e.is_dir() && zoom >= 48.0 {
                         let preview = sh.assets.folder_preview(&e.path, e.modified);
                         let folder_tex = sh.assets.icons.for_entry(e, zoom);
                         crate::ui::folder_preview::paint_folder_preview(

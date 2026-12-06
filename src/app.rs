@@ -1052,6 +1052,26 @@ impl CockpitApp {
                 self.cfg.inspector_keep_view = !self.cfg.inspector_keep_view;
                 self.cfg_dirty = true;
             }
+            TogglePreloadAudioViews => {
+                self.cfg.preload_audio_views = !self.cfg.preload_audio_views;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadAudioNeighbors => {
+                self.cfg.preload_audio_neighbors = !self.cfg.preload_audio_neighbors;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadOnHover => {
+                self.cfg.preload_on_hover = !self.cfg.preload_on_hover;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadAroundCursor => {
+                self.cfg.preload_around_cursor = !self.cfg.preload_around_cursor;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadFolderPreviews => {
+                self.cfg.preload_folder_previews = !self.cfg.preload_folder_previews;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorTrim => { if self.cfg.show_inspector {self.inspector.toggle_trim(ctx);} }
             ToggleInspectorDock => {
                 self.cfg.inspector_dock = match self.cfg.inspector_dock {
@@ -1856,6 +1876,15 @@ impl CockpitApp {
                     if !finished {
                         continue;
                     }
+                    if self.egui_fonts {
+                        let loc = t.location.to_string_lossy();
+                        ui::ensure_fonts_for_iter(
+                            &self.egui_ctx,
+                            std::iter::once(loc.as_ref())
+                                .chain(t.listing.entries.iter().map(|e| e.name.as_str())),
+                        );
+                    }
+                    ui::trim_heap();
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
@@ -3077,7 +3106,10 @@ impl eframe::App for CockpitApp {
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {
-                                ui.monospace(line);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(line).monospace())
+                                        .extend(),
+                                );
                             }
                         })
                         .response

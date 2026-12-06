@@ -27,9 +27,19 @@ mod ui;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {
-    // The shared Inspector loader meshes STEP files in a child process running this binary.
-    if std::env::args_os().nth(1).as_deref() == Some(fs::mesh::step::HELPER_ARG.as_ref()) {
-        std::process::exit(fs::mesh::step::helper_main());
+    ui::configure_allocator();
+    // The shared Inspector loader meshes STEP files and plays media in child processes.
+    match std::env::args_os().nth(1).as_deref() {
+        Some(a) if a == std::ffi::OsStr::new(fs::mesh::step::HELPER_ARG) => {
+            std::process::exit(fs::mesh::step::helper_main());
+        }
+        Some(a) if a == std::ffi::OsStr::new(ui::media::HELPER_ARG) => {
+            std::process::exit(ui::media::helper_main());
+        }
+        Some(a) if a == std::ffi::OsStr::new(ui::preload::HELPER_ARG) => {
+            std::process::exit(ui::preload::helper_main());
+        }
+        _ => {}
     }
     gpui_ui::run();
 }

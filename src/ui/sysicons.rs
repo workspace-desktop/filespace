@@ -28,12 +28,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Upper bound of cached icon textures (LRU).
-const MAX_TEXTURES: usize = 400;
+const MAX_TEXTURES: usize = 160;
 /// Physical pixel sizes icons are rasterized at (requests round up to the next one).
 const BUCKETS: [u32; 15] = [
     16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 192, 256, 384, 512, 768,
 ];
-const WORKERS: usize = 2;
+const WORKERS: usize = 1;
 /// Icon files larger than this are not loaded.
 const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -168,6 +168,8 @@ impl ThemeIndex {
                 }
             }
         }
+        px.shrink_to_fit();
+        themes.shrink_to_fit();
         ThemeIndex {
             name,
             themes,
@@ -393,6 +395,11 @@ fn load_theme(name: &str, bases: &[PathBuf]) -> Option<(ThemeData, Vec<String>)>
             }
         }
     }
+    for files in t.icons.values_mut() {
+        files.shrink_to_fit();
+    }
+    t.icons.shrink_to_fit();
+    t.dirs.shrink_to_fit();
     Some((t, inherits))
 }
 
@@ -428,6 +435,11 @@ impl MimeDb {
                 add_pairs(&mut db.aliases, &t, ' ');
             }
         }
+        db.ext.shrink_to_fit();
+        db.names.shrink_to_fit();
+        db.icons.shrink_to_fit();
+        db.generic.shrink_to_fit();
+        db.aliases.shrink_to_fit();
         db
     }
 
@@ -941,6 +953,7 @@ impl SystemIcons {
                     (MimeDb::load(), specials)
                 });
                 let index = ThemeIndex::build(&name);
+                crate::ui::trim_heap();
                 if tx
                     .send(Loaded {
                         epoch,

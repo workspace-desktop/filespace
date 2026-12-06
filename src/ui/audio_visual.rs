@@ -14,7 +14,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AudioView {
     None,
     #[default]
@@ -45,8 +45,16 @@ pub const MAX_SECONDS: f64 = 1800.;
 pub const TOO_LONG: &str =
     "Audio visualization is limited to tracks up to 30 minutes. Playback is still available.";
 const H: usize = 320;
+pub(crate) const VISUAL_H: usize = H;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;
 type Pixels = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
+
+enum SlotOutput {
+    Pixels(Vec<u8>),
+    Prefetched,
+    Err(String),
+}
+type SlotPixels = Arc<Mutex<Option<SlotOutput>>>;
 
 fn upload(ctx: &egui::Context, name: &str, width: usize, rgba: &[u8]) -> egui::TextureHandle {
     ctx.load_texture(
@@ -62,11 +70,17 @@ fn upload(ctx: &egui::Context, name: &str, width: usize, rgba: &[u8]) -> egui::T
 pub struct AudioVisual {
     key: Option<(PathBuf, AudioView)>,
     cancel: Arc<AtomicBool>,
+    job_id: Option<u64>,
     result: ResultSlot,
 }
 impl Drop for AudioVisual {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
     }
 }
 #[allow(dead_code)]
@@ -80,6 +94,11 @@ impl AudioVisual {
             return;
         }
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
         self.key = Some(key.clone());
@@ -91,20 +110,52 @@ impl AudioVisual {
             return;
         }
         let (cancel, out, ctx) = (self.cancel.clone(), self.result.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            let result = render(&key.0, mode, None, W, &cancel).map(|rgba| {
-                ctx.load_texture(
-                    "audio-visual",
-                    egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba),
-                    egui::TextureOptions::LINEAR,
-                )
+        if let Some(client) = crate::ui::preload::shared() {
+            let id = client.render_audio(
+                crate::ui::preload::AudioRenderRequest {
+                    path: key.0,
+                    version: 0,
+                    mode,
+                    window: None,
+                    width: W,
+                    prefetch_only: false,
+                },
+                move |reply| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = match reply {
+                        crate::ui::preload::AudioReply::Rendered(rgba) => Ok(ctx.load_texture(
+                            "audio-visual",
+                            egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba),
+                            egui::TextureOptions::LINEAR,
+                        )),
+                        crate::ui::preload::AudioReply::Prefetched => {
+                            Err("Unexpected prefetch reply".into())
+                        }
+                        crate::ui::preload::AudioReply::Failed(e) => Err(e),
+                    };
+                    *out.lock().unwrap() = Some(res);
+                    crate::ui::wake::request(&ctx);
+                },
+            );
+            self.job_id = Some(id);
+        } else {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let result = render(&key.0, mode, None, W, &cancel).map(|rgba| {
+                    ctx.load_texture(
+                        "audio-visual",
+                        egui::ColorImage::from_rgba_unmultiplied([W, H], &rgba),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                if !cancel.load(Ordering::Relaxed) {
+                    *out.lock().unwrap() = Some(result);
+                    crate::ui::wake::request(&ctx);
+                }
             });
-            if !cancel.load(Ordering::Relaxed) {
-                *out.lock().unwrap() = Some(result);
-                crate::ui::wake::request(&ctx);
-            }
-        });
+        }
     }
     pub fn result(&self) -> Option<Result<egui::TextureHandle, String>> {
         self.result.lock().ok()?.clone()
@@ -127,6 +178,10 @@ impl VisualKey {
 /// Three views of the selected track plus the hover target and four arrow neighbors.
 const NEIGHBOR_LIMIT: usize = 5;
 const CACHE_LIMIT: usize = 3 + NEIGHBOR_LIMIT;
+/// Maximum GPU textures kept alive in the main process when `cockpit-preload` holds the
+/// full RAM cache. Older visited visuals drop their local GPU texture while staying warm
+/// in `cockpit-preload`.
+const MAIN_AUDIO_GPU_LIMIT: usize = 4;
 const PREFETCH_PARALLEL: usize = 2;
 const DEBOUNCE: Duration = Duration::from_millis(100);
 
@@ -134,15 +189,33 @@ const DEBOUNCE: Duration = Duration::from_millis(100);
 /// keys are considered in order once the foreground has produced a picture or error.
 #[cfg(test)]
 fn load_order(current: Option<&VisualKey>, neighbors: &[VisualKey]) -> Vec<VisualKey> {
-    load_order_with_prefetch(current, neighbors, true)
+    load_order_with_limits(current, neighbors, true, NEIGHBOR_LIMIT)
 }
 
-fn load_order_with_prefetch(
+#[derive(Clone, Copy, Debug)]
+pub struct PrefetchPolicy {
+    pub modes: bool,
+    pub max_slots: usize,
+    pub max_neighbors: usize,
+}
+
+impl Default for PrefetchPolicy {
+    fn default() -> Self {
+        Self {
+            modes: true,
+            max_slots: CACHE_LIMIT,
+            max_neighbors: NEIGHBOR_LIMIT,
+        }
+    }
+}
+
+fn load_order_with_limits(
     current: Option<&VisualKey>,
     neighbors: &[VisualKey],
     prefetch_modes: bool,
+    max_neighbors: usize,
 ) -> Vec<VisualKey> {
-    let mut keys = Vec::with_capacity(CACHE_LIMIT);
+    let mut keys = Vec::with_capacity(3 + max_neighbors);
     if let Some(key) = current {
         keys.push(key.clone());
         if prefetch_modes {
@@ -159,7 +232,7 @@ fn load_order_with_prefetch(
             }
         }
     }
-    for key in neighbors.iter().take(NEIGHBOR_LIMIT) {
+    for key in neighbors.iter().take(max_neighbors) {
         if !crate::fs::tracker::is_module_name(&key.path)
             && !crate::fs::midi::is_midi_name(&key.path)
             && !keys.contains(key)
@@ -174,9 +247,15 @@ struct Slot {
     key: VisualKey,
     cancel: Arc<AtomicBool>,
     result: Option<Result<egui::TextureHandle, String>>,
-    pixels: Pixels,
+    pixels: SlotPixels,
     created: Instant,
     started: bool,
+    /// True once a foreground pixel fetch was launched (distinguished from `prefetch_only`).
+    started_fg: bool,
+    /// True once `cockpit-preload` confirmed this visual is rendered & cached in its RAM.
+    prefetched: bool,
+    /// Active helper job id (cancelled when the slot is dropped).
+    job_id: Option<u64>,
     /// Shown at least once (kept in the visited LRU once finished).
     visited: bool,
     used: u64,
@@ -185,27 +264,101 @@ impl Slot {
     fn done(&self) -> bool {
         self.result.is_some()
     }
+    fn bg_done(&self) -> bool {
+        self.result.is_some() || self.prefetched
+    }
     fn ok(&self) -> bool {
         matches!(self.result, Some(Ok(_)))
     }
     fn poll(
         &mut self,
         ctx: &egui::Context,
+        foreground: bool,
+        preload: Option<&Arc<crate::ui::preload::PreloadClient>>,
         cover: &mut impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
     ) {
         // A dropped request never uploads unused pixels. The scheduler collects errors
         // separately so they can exclude both plot modes before starting more work.
-        if let Some(Ok(rgba)) = self.pixels.lock().unwrap().take_if(|r| r.is_ok()) {
-            self.result = Some(Ok(upload(ctx, "audio-visual", W, &rgba)));
+        let taken = self
+            .pixels
+            .lock()
+            .unwrap()
+            .take_if(|r| !matches!(r, SlotOutput::Err(_)));
+        match taken {
+            Some(SlotOutput::Pixels(rgba)) => {
+                self.result = Some(Ok(upload(ctx, "audio-visual", W, &rgba)));
+                self.prefetched = true;
+                self.job_id = None;
+            }
+            Some(SlotOutput::Prefetched) => {
+                self.prefetched = true;
+                self.job_id = None;
+            }
+            Some(SlotOutput::Err(_)) | None => {}
         }
-        if self.done() || (self.started && self.key.mode != AudioView::None) {
+        if self.done() {
             return;
         }
-        let delay = DEBOUNCE.saturating_sub(self.created.elapsed());
+        // Background prefetch finished and cached in `cockpit-preload`; nothing left until shown.
+        if !foreground && self.prefetched {
+            return;
+        }
+        // In-flight render: wait for it to finish (if a background prefetch finishes while
+        // foreground is waiting, the next wake grabs the warm cache hit with zero debounce).
+        if self.started
+            && self.key.mode != AudioView::None
+            && !(foreground && self.prefetched && !self.started_fg)
+        {
+            return;
+        }
+        // Background cover prefetch already started via `cockpit-preload`: wait for it.
+        if !foreground && self.started && self.key.mode == AudioView::None && preload.is_some() {
+            return;
+        }
+
+        let warm_hit = foreground && self.prefetched && !self.started_fg;
+        let delay = if warm_hit {
+            Duration::ZERO
+        } else {
+            DEBOUNCE.saturating_sub(self.created.elapsed())
+        };
         if !delay.is_zero() {
             ctx.request_repaint_after(delay);
         }
         if self.key.mode == AudioView::None {
+            if !foreground && let Some(client) = preload {
+                if !delay.is_zero() {
+                    return;
+                }
+                self.started = true;
+                let (cancel, out, ctx) = (self.cancel.clone(), self.pixels.clone(), ctx.clone());
+                let id = client.decode_asset(
+                    self.key.path.clone(),
+                    None,
+                    1024,
+                    true,
+                    true,
+                    move |reply| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let val = match reply {
+                            crate::ui::preload::AssetReply::Prefetched
+                            | crate::ui::preload::AssetReply::Decoded { .. } => {
+                                SlotOutput::Prefetched
+                            }
+                            crate::ui::preload::AssetReply::Failed(_)
+                            | crate::ui::preload::AssetReply::Dropped => {
+                                SlotOutput::Err("No cover art".into())
+                            }
+                        };
+                        *out.lock().unwrap() = Some(val);
+                        crate::ui::wake::request(&ctx);
+                    },
+                );
+                self.job_id = Some(id);
+                return;
+            }
             use super::assets::Asset;
             // A shared image cache clear or invalidation cancels its original job.
             if self.cancel.load(Ordering::Relaxed) {
@@ -216,35 +369,73 @@ impl Slot {
                 Asset::None | Asset::Failed(_) => Err("No cover art".into()),
                 Asset::Loading => {
                     self.started = delay.is_zero();
+                    self.started_fg = foreground && delay.is_zero();
                     return;
                 }
             };
             self.result = Some(result);
             self.started = true;
+            self.started_fg = foreground;
             return;
         }
         if !delay.is_zero() {
             return;
         }
         self.started = true;
+        self.started_fg = foreground;
         let (key, cancel, out, ctx) = (
             self.key.clone(),
             self.cancel.clone(),
             self.pixels.clone(),
             ctx.clone(),
         );
-        std::thread::spawn(move || {
-            let result = render(&key.path, key.mode, None, W, &cancel);
-            if !cancel.load(Ordering::Relaxed) {
-                *out.lock().unwrap() = Some(result);
-                crate::ui::wake::request(&ctx);
-            }
-        });
+        if let Some(client) = preload {
+            let prefetch_only = !foreground;
+            let id = client.render_audio(
+                crate::ui::preload::AudioRenderRequest {
+                    path: key.path,
+                    version: key.version,
+                    mode: key.mode,
+                    window: None,
+                    width: W,
+                    prefetch_only,
+                },
+                move |reply| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let val = match reply {
+                        crate::ui::preload::AudioReply::Rendered(rgba) => SlotOutput::Pixels(rgba),
+                        crate::ui::preload::AudioReply::Prefetched => SlotOutput::Prefetched,
+                        crate::ui::preload::AudioReply::Failed(e) => SlotOutput::Err(e),
+                    };
+                    *out.lock().unwrap() = Some(val);
+                    crate::ui::wake::request(&ctx);
+                },
+            );
+            self.job_id = Some(id);
+        } else {
+            std::thread::spawn(move || {
+                let result = match render(&key.path, key.mode, None, W, &cancel) {
+                    Ok(rgba) => SlotOutput::Pixels(rgba),
+                    Err(e) => SlotOutput::Err(e),
+                };
+                if !cancel.load(Ordering::Relaxed) {
+                    *out.lock().unwrap() = Some(result);
+                    crate::ui::wake::request(&ctx);
+                }
+            });
+        }
     }
 }
 impl Drop for Slot {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
     }
 }
 
@@ -259,14 +450,17 @@ impl AnalysisFailures {
         self.0.push_front((key.clone(), reason));
     }
 
-    fn trim(&mut self, wanted: &[VisualKey]) {
+    fn trim(&mut self, wanted: &[VisualKey], limit: usize) {
+        let cap = limit.max(wanted.len()).max(CACHE_LIMIT);
         // Hovering more broken files must not evict the selected track's terminal state.
-        while self.0.len() > CACHE_LIMIT {
-            let oldest = self
+        while self.0.len() > cap {
+            let Some(oldest) = self
                 .0
                 .iter()
                 .rposition(|(key, _)| !wanted.iter().any(|w| w.same_track(key)))
-                .expect("at most CACHE_LIMIT tracks are wanted");
+            else {
+                break;
+            };
             self.0.remove(oldest);
         }
     }
@@ -279,7 +473,7 @@ impl AnalysisFailures {
     }
 }
 
-/// Up to [`CACHE_LIMIT`] whole-track pictures, prioritizing the current file and prefetches.
+/// Whole-track pictures, prioritizing the current file and prefetches.
 #[derive(Default)]
 pub struct AudioCache {
     slots: Vec<Slot>,
@@ -302,20 +496,29 @@ impl AudioCache {
         ctx: &egui::Context,
         cover: impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
     ) -> Option<Result<egui::TextureHandle, String>> {
-        self.update_with_prefetch(current, duration, neighbors, true, ctx, cover)
+        self.update_configured(
+            current,
+            duration,
+            neighbors,
+            PrefetchPolicy::default(),
+            ctx,
+            cover,
+        )
     }
 
-    pub fn update_with_prefetch(
+    pub fn update_configured(
         &mut self,
         current: Option<&VisualKey>,
         duration: f64,
         neighbors: &[VisualKey],
-        prefetch_modes: bool,
+        policy: PrefetchPolicy,
         ctx: &egui::Context,
         mut cover: impl FnMut(&VisualKey, &Arc<AtomicBool>, bool) -> super::assets::Asset,
     ) -> Option<Result<egui::TextureHandle, String>> {
         self.clock += 1;
         let clock = self.clock;
+        let preload = crate::ui::preload::shared();
+        let (max_slots, max_neighbors) = (policy.max_slots.max(4), policy.max_neighbors);
         // Collect completions before admitting any alternate view or neighbor.
         if let Some(key) = current
             && duration > MAX_SECONDS
@@ -323,15 +526,24 @@ impl AudioCache {
         {
             self.failures.record(key, TOO_LONG.into());
         }
-        for slot in &self.slots {
-            if let Some(Err(reason)) = slot.pixels.lock().unwrap().take_if(|r| r.is_err())
-                && self.failures.get(&slot.key).is_none()
+        for slot in &mut self.slots {
+            if let Some(SlotOutput::Err(reason)) = slot
+                .pixels
+                .lock()
+                .unwrap()
+                .take_if(|r| matches!(r, SlotOutput::Err(_)))
             {
-                self.failures.record(&slot.key, reason);
+                slot.job_id = None;
+                if slot.key.mode == AudioView::None {
+                    // Cover failure does not invalidate waveform/spectrogram analysis.
+                    slot.result = Some(Err(reason));
+                } else if self.failures.get(&slot.key).is_none() {
+                    self.failures.record(&slot.key, reason);
+                }
             }
         }
-        let mut wanted = load_order_with_prefetch(current, neighbors, prefetch_modes);
-        self.failures.trim(&wanted);
+        let mut wanted = load_order_with_limits(current, neighbors, policy.modes, max_neighbors);
+        self.failures.trim(&wanted, max_slots);
         wanted.retain(|key| {
             self.failures.get(key).is_none()
                 || (key.mode == AudioView::None && current == Some(key))
@@ -343,24 +555,27 @@ impl AudioCache {
                 && (wanted.contains(&s.key)
                     || (s.visited
                         && s.key.mode != AudioView::None
-                        && s.ok()
+                        && (s.ok() || (preload.is_some() && s.prefetched))
                         && self.failures.get(&s.key).is_none()))
         });
+        let slot_limit = max_slots.max(wanted.len());
         // Make room before admitting new keys. Only finished, previously shown LRU
         // entries outside this frame's working set are eviction candidates.
         let missing = wanted
             .iter()
             .filter(|k| !self.slots.iter().any(|s| &s.key == *k))
             .count();
-        while self.slots.len() + missing > CACHE_LIMIT {
-            let oldest = self
+        while self.slots.len() + missing > slot_limit {
+            let Some(oldest) = self
                 .slots
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| !wanted.contains(&s.key))
                 .min_by_key(|(_, s)| s.used)
-                .unwrap()
-                .0;
+                .map(|(i, _)| i)
+            else {
+                break;
+            };
             self.slots.remove(oldest);
         }
         for key in &wanted {
@@ -372,20 +587,24 @@ impl AudioCache {
                     pixels: Default::default(),
                     created: Instant::now(),
                     started: false,
+                    started_fg: false,
+                    prefetched: false,
+                    job_id: None,
                     visited: false,
                     used: clock,
                 });
             }
         }
         for slot in &mut self.slots {
+            let foreground = current == Some(&slot.key);
             if slot.started && !slot.done() {
-                slot.poll(ctx, &mut cover);
+                slot.poll(ctx, foreground, preload.as_ref(), &mut cover);
             }
         }
         let mut running = self
             .slots
             .iter()
-            .filter(|s| current != Some(&s.key) && s.started && !s.done())
+            .filter(|s| current != Some(&s.key) && s.started && !s.bg_done())
             .count();
         let mut foreground_ready = true;
         let mut picture = current
@@ -395,9 +614,11 @@ impl AudioCache {
         for key in &wanted {
             let slot = self.slots.iter_mut().find(|s| &s.key == key).unwrap();
             let foreground = current == Some(key);
-            if !slot.started && (foreground || (foreground_ready && running < PREFETCH_PARALLEL)) {
-                slot.poll(ctx, &mut cover);
-                if !foreground && slot.started && !slot.done() {
+            let needs_poll = (!slot.started || (foreground && slot.prefetched && !slot.started_fg))
+                && (foreground || (foreground_ready && running < PREFETCH_PARALLEL));
+            if needs_poll {
+                slot.poll(ctx, foreground, preload.as_ref(), &mut cover);
+                if !foreground && slot.started && !slot.bg_done() {
                     running += 1;
                 }
             }
@@ -408,6 +629,29 @@ impl AudioCache {
                 slot.visited = true;
                 picture = slot.result.clone();
                 foreground_ready = picture.is_some();
+            }
+        }
+        // When `cockpit-preload` holds the full RAM cache, cap the number of live GPU
+        // textures kept in the main `cockpit` process while leaving them warm in the helper.
+        if preload.is_some() {
+            let mut held: Vec<(u64, usize)> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| current != Some(&s.key) && s.result.is_some())
+                .map(|(i, s)| (s.used, i))
+                .collect();
+            if held.len() > MAIN_AUDIO_GPU_LIMIT {
+                held.sort_by_key(|(u, _)| *u);
+                let drop_n = held.len() - MAIN_AUDIO_GPU_LIMIT;
+                for (_, idx) in held.into_iter().take(drop_n) {
+                    let s = &mut self.slots[idx];
+                    if s.ok() {
+                        s.result = None;
+                        s.prefetched = true;
+                        s.started_fg = false;
+                    }
+                }
             }
         }
         picture
@@ -443,12 +687,18 @@ pub struct DetailVisual {
     failed: bool,
     retried: bool,
     cancel: Arc<AtomicBool>,
+    job_id: Option<u64>,
     result: Pixels,
     shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
 }
 impl Drop for DetailVisual {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
     }
 }
 impl DetailVisual {
@@ -476,6 +726,11 @@ impl DetailVisual {
         self.failed = false;
         self.pending = true;
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
         self.cancel = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
         self.request = Some(request);
@@ -485,19 +740,47 @@ impl DetailVisual {
             self.result.clone(),
             ctx.clone(),
         );
-        std::thread::spawn(move || {
-            let result = render(
-                &key.path,
-                key.mode,
-                Some((start, end - start)),
-                width,
-                &cancel,
+        if let Some(client) = crate::ui::preload::shared() {
+            let id = client.render_audio(
+                crate::ui::preload::AudioRenderRequest {
+                    path: key.path,
+                    version: key.version,
+                    mode: key.mode,
+                    window: Some((start, end - start)),
+                    width,
+                    prefetch_only: false,
+                },
+                move |reply| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let res = match reply {
+                        crate::ui::preload::AudioReply::Rendered(rgba) => Ok(rgba),
+                        crate::ui::preload::AudioReply::Prefetched => {
+                            Err("Unexpected prefetch reply".into())
+                        }
+                        crate::ui::preload::AudioReply::Failed(e) => Err(e),
+                    };
+                    *out.lock().unwrap() = Some(res);
+                    crate::ui::wake::request(&ctx);
+                },
             );
-            if !cancel.load(Ordering::Relaxed) {
-                *out.lock().unwrap() = Some(result);
-                crate::ui::wake::request(&ctx);
-            }
-        });
+            self.job_id = Some(id);
+        } else {
+            std::thread::spawn(move || {
+                let result = render(
+                    &key.path,
+                    key.mode,
+                    Some((start, end - start)),
+                    width,
+                    &cancel,
+                );
+                if !cancel.load(Ordering::Relaxed) {
+                    *out.lock().unwrap() = Some(result);
+                    crate::ui::wake::request(&ctx);
+                }
+            });
+        }
     }
     /// Stop a running render and forget the pictures.
     pub fn cancel(&mut self) {
@@ -505,6 +788,11 @@ impl DetailVisual {
             return;
         }
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(id) = self.job_id.take()
+            && let Some(client) = crate::ui::preload::shared()
+        {
+            client.cancel(id);
+        }
         self.request = None;
         self.shown = None;
         self.result = Default::default();
@@ -681,6 +969,18 @@ impl TimeZoom {
         self.start = self.start.clamp(0., 1. - len);
         self.end = self.start + len;
     }
+}
+
+/// Render `mode` for the whole track, or for `window` (start, length in seconds), as a
+/// `width` × `H` RGBA picture. Exposed for the `cockpit-preload` helper process.
+pub(crate) fn render_rgba(
+    path: &Path,
+    mode: AudioView,
+    window: Option<(f64, f64)>,
+    width: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    render(path, mode, window, width, cancel)
 }
 
 /// Render `mode` for the whole track, or for `window` (start, length in seconds), as a

@@ -333,7 +333,7 @@ pub enum Part {
     Effect,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     /// `"C-5 01 v64 A04"`-style text, always [`CELL_CHARS`] ASCII characters.
     pub text: [u8; CELL_CHARS],
@@ -360,6 +360,7 @@ impl Cell {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Pattern {
     pub rows: usize,
     pub channels: usize,
@@ -377,7 +378,7 @@ impl Pattern {
 }
 
 /// Facts about a module that do not change while it plays.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Info {
     pub title: String,
     /// Long format name, such as "ProTracker MOD (M.K.)".

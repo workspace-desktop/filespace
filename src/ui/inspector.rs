@@ -293,6 +293,9 @@ impl InspectorState {
         self.playback.picture = Default::default();
         self.playback.switch_file(false, false, false);
         self.playback.audio.cancel_unfinished();
+        self.rt.last_image = None;
+        self.rt.font_texture = None;
+        crate::ui::trim_heap();
     }
 
     /// The current preview request has produced a result.
@@ -321,6 +324,10 @@ pub struct InspectorRuntime {
     last_image: Option<(PathBuf, egui::TextureHandle)>,
     checker: Option<egui::TextureHandle>,
     font_texture: Option<egui::TextureHandle>,
+    /// Key whose loaded preview text was already scanned for lazy fallback fonts.
+    fonts_checked_for: Option<LoadKey>,
+    /// Nearby images already submitted for background `cockpit-preload` prefetching.
+    prefetched_images: Vec<(PathBuf, Option<SystemTime>, u32)>,
 }
 
 // ---------------------------------------------------------------------- background loading
@@ -1331,7 +1338,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             state.rt.forget_stale_models(|p| listed.get(p).copied());
         }
     }
-    if state.rt.select(&ctx, key, is_image) == Selected::OtherFile {
+    if state.rt.select(&ctx, key.clone(), is_image) == Selected::OtherFile {
         state.playback.switch_file(
             sh.cfg.inspector_keep_playing,
             sh.cfg.inspector_keep_view,
@@ -1341,6 +1348,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     if state.rt.view_path.as_ref() != Some(&path) {
         let first = state.rt.view_path.is_none();
         state.rt.view_path = Some(path.clone());
+        state.rt.font_texture = None;
         if first || !sh.cfg.inspector_keep_view {
             state.model_view = Default::default();
             state.fit = true;
@@ -1362,6 +1370,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             .and_then(|i| i.entry.as_ref())
             .is_none_or(|e| e.kind == EntryKind::File);
     let showing_image = is_image || matches!(insp.map(|i| &i.content), Some(Content::Image));
+    if !showing_image {
+        state.rt.last_image = None;
+    }
+    if let Some(i) = insp
+        && state.rt.fonts_checked_for.as_ref() != Some(&key)
+    {
+        state.rt.fonts_checked_for = Some(key.clone());
+        match &i.content {
+            Content::Text(doc) => {
+                let end = doc.text.floor_char_boundary(doc.text.len().min(32 * 1024));
+                crate::ui::ensure_fonts_for_text(&ctx, &doc.text[..end]);
+            }
+            Content::Preview { title, text, .. } => {
+                crate::ui::ensure_fonts_for_iter(&ctx, [*title, text.as_str()]);
+            }
+            _ => {}
+        }
+    }
 
     // ---- toolbar
     toolbar(
@@ -1458,7 +1484,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         mode,
     });
     let neighbors = if state.pinned.is_none() && !state.trimming() {
-        audio_prefetch(&ctx, tab)
+        audio_prefetch(&ctx, tab, sh.cfg)
     } else {
         Vec::new()
     };
@@ -1489,19 +1515,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     path.clone(),
                     state.playback.playing,
                     volume,
-                    4,
+                    2,
                     sh.cfg.midi_soundfont.as_str().into(),
                     kind == MediaKind::Video,
                 )
             })
             .status()
     });
-    let prefetch_modes = !state.trimming();
-    let picture = state.playback.audio.update_with_prefetch(
+    let (max_slots, max_neighbors) = sh.cfg.audio_preload_limits();
+    let policy = crate::ui::audio_visual::PrefetchPolicy {
+        modes: !state.trimming() && sh.cfg.preload_audio_views,
+        max_slots,
+        max_neighbors,
+    };
+    let picture = state.playback.audio.update_configured(
         current.as_ref(),
         status.as_ref().map_or(0., |s| s.duration),
         &near,
-        prefetch_modes,
+        policy,
         &ctx,
         |key, cancel, start| {
             let mtime = if key.path == path {
@@ -1571,6 +1602,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         let mtime = entry.as_ref().and_then(|e| e.modified);
         drop(guard);
         image_view(ui2, state, sh, &path, mtime, rect);
+        if state.pinned.is_none() {
+            prefetch_neighbor_images(&ctx, tab, state, sh.cfg, &path, rect);
+        }
         if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("blend"))
@@ -1669,21 +1703,125 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     ui.advance_cursor_after_rect(rect);
 }
 
-/// Audio files whose pictures are rendered ahead: the one under the pointer (after a short
-/// rest) first, then the files one arrow-key press away.
-fn audio_prefetch(ctx: &egui::Context, tab: &crate::workspace::Tab) -> Vec<Entry> {
-    let hovered =
-        crate::ui::views::hovered_file(ctx, crate::ui::views::HOVER_DWELL_MS as f64 / 1000.0);
-    let mut out: Vec<Entry> = Vec::new();
-    for e in hovered.iter().chain(&tab.nav_neighbors.entries) {
-        if e.kind == EntryKind::File
+/// Audio files whose pictures are rendered ahead, respecting Cache & Preloading settings:
+/// hovered file first (when `preload_on_hover` is on), then arrow-key neighbors and
+/// surrounding tracks in order (when `preload_around_cursor` is on), capped by the
+/// configured RAM allowance.
+fn audio_prefetch(
+    ctx: &egui::Context,
+    tab: &crate::workspace::Tab,
+    cfg: &crate::config::Config,
+) -> Vec<Entry> {
+    if !cfg.preload_audio_neighbors {
+        return Vec::new();
+    }
+    fn push_audio(out: &mut Vec<Entry>, e: &Entry, max_neighbors: usize) {
+        if out.len() < max_neighbors
+            && e.kind == EntryKind::File
             && prefetchable_audio(&e.path)
             && !out.iter().any(|other| other.path == e.path)
         {
             out.push(e.clone());
         }
     }
+    let (_, max_neighbors) = cfg.audio_preload_limits();
+    let mut out: Vec<Entry> = Vec::with_capacity(max_neighbors);
+    if cfg.preload_on_hover
+        && let Some(hovered) =
+            crate::ui::views::hovered_file(ctx, crate::ui::views::HOVER_DWELL_MS as f64 / 1000.0)
+    {
+        push_audio(&mut out, &hovered, max_neighbors);
+    }
+    if cfg.preload_around_cursor {
+        for e in &tab.nav_neighbors.entries {
+            push_audio(&mut out, e, max_neighbors);
+        }
+        // When the RAM allowance permits more than the 4 immediate arrow-key neighbors,
+        // expand outward along the visible order around the cursor.
+        if out.len() < max_neighbors
+            && let Some(cursor) = &tab.cursor
+            && let Some(pos) = tab.visible.order.iter().position(|&i| {
+                tab.listing
+                    .entries
+                    .get(i)
+                    .is_some_and(|e| &e.path == cursor)
+            })
+        {
+            let len = tab.visible.order.len();
+            for dist in 1..len {
+                if out.len() >= max_neighbors {
+                    break;
+                }
+                if let Some(&idx) = tab.visible.order.get(pos + dist)
+                    && let Some(e) = tab.listing.entries.get(idx)
+                {
+                    push_audio(&mut out, e, max_neighbors);
+                }
+                if let Some(prev) = pos.checked_sub(dist)
+                    && let Some(&idx) = tab.visible.order.get(prev)
+                    && let Some(e) = tab.listing.entries.get(idx)
+                {
+                    push_audio(&mut out, e, max_neighbors);
+                }
+            }
+        }
+    }
     out
+}
+
+/// Pre-decode hovered and cursor-adjacent images into `cockpit-preload`'s RAM cache without
+/// allocating GPU textures in the main `cockpit` process.
+fn prefetch_neighbor_images(
+    ctx: &egui::Context,
+    tab: &crate::workspace::Tab,
+    state: &mut InspectorState,
+    cfg: &crate::config::Config,
+    current: &Path,
+    rect: Rect,
+) {
+    if !cfg.preload_on_hover && !cfg.preload_around_cursor {
+        return;
+    }
+    let Some(client) = crate::ui::preload::shared() else {
+        return;
+    };
+    let ppp = ctx.pixels_per_point();
+    let bucket = decode_bucket(rect.width().max(rect.height()) * ppp).min(2048);
+    let (_, max_neighbors) = cfg.audio_preload_limits();
+    let limit = max_neighbors.min(6);
+    let mut cands: Vec<Entry> = Vec::with_capacity(limit);
+    let mut push = |e: &Entry| {
+        if cands.len() < limit
+            && e.kind == EntryKind::File
+            && e.path != current
+            && AssetCache::is_image(&e.path)
+            && !cands.iter().any(|o| o.path == e.path)
+        {
+            cands.push(e.clone());
+        }
+    };
+    if cfg.preload_on_hover
+        && let Some(hovered) =
+            crate::ui::views::hovered_file(ctx, crate::ui::views::HOVER_DWELL_MS as f64 / 1000.0)
+    {
+        push(&hovered);
+    }
+    if cfg.preload_around_cursor {
+        for e in &tab.nav_neighbors.entries {
+            push(e);
+        }
+    }
+    for e in cands {
+        let key = (e.path.clone(), e.modified, bucket);
+        if state.rt.prefetched_images.contains(&key) {
+            continue;
+        }
+        if state.rt.prefetched_images.len() >= 64 {
+            state.rt.prefetched_images.remove(0);
+        }
+        state.rt.prefetched_images.push(key);
+        client.decode_asset(e.path, e.modified, bucket, false, true, |_| {});
+    }
 }
 
 const TOOL_BUTTON_SIZE: f32 = 30.0;
@@ -4675,5 +4813,55 @@ mod tests {
     fn tabs_expand() {
         assert_eq!(expand_tabs("a\tb"), "a   b");
         assert_eq!(expand_tabs("\tx"), "    x");
+    }
+
+    #[test]
+    fn audio_prefetch_honors_settings_and_ram_allowance() {
+        let ctx = egui::Context::default();
+        let mut ws = Workspace::new(PathBuf::from("/music"), Default::default());
+        let tab = ws.tab_mut();
+        let mut entries = Vec::new();
+        for i in 0..20 {
+            let name = format!("track_{i:02}.flac");
+            entries.push(Entry {
+                path: PathBuf::from("/music").join(&name),
+                name,
+                kind: EntryKind::File,
+                size: Some(1024),
+                modified: None,
+                created: None,
+                accessed: None,
+                mode: 0o644,
+                uid: 0,
+                gid: 0,
+                dev_ino: (0, i as u64),
+                hidden: false,
+                is_symlink: false,
+                link_target: None,
+                rel_parent: None,
+            });
+        }
+        tab.cursor = Some(entries[10].path.clone());
+        tab.visible.order = (0..entries.len()).collect();
+        tab.nav_neighbors.entries = vec![entries[11].clone(), entries[9].clone()];
+        tab.listing.entries = Arc::new(entries);
+
+        let mut cfg = crate::config::Config {
+            preload_audio_neighbors: false,
+            ..Default::default()
+        };
+        assert!(audio_prefetch(&ctx, tab, &cfg).is_empty());
+
+        cfg.preload_audio_neighbors = true;
+        cfg.preload_around_cursor = false;
+        assert!(audio_prefetch(&ctx, tab, &cfg).is_empty());
+
+        cfg.preload_around_cursor = true;
+        cfg.asset_cache_mb = 32;
+        assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), 1);
+        cfg.asset_cache_mb = 256;
+        assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), 6);
+        cfg.asset_cache_mb = 1000;
+        assert_eq!(audio_prefetch(&ctx, tab, &cfg).len(), 10);
     }
 }

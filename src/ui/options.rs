@@ -18,15 +18,17 @@ use std::sync::LazyLock;
 pub enum Category {
     Appearance,
     Files,
+    Cache,
     Layout,
     Integration,
     KeyBindings,
 }
 
 impl Category {
-    pub const ALL: [Category; 5] = [
+    pub const ALL: [Category; 6] = [
         Category::Appearance,
         Category::Files,
+        Category::Cache,
         Category::Layout,
         Category::Integration,
         Category::KeyBindings,
@@ -35,6 +37,7 @@ impl Category {
         match self {
             Category::Appearance => "Appearance",
             Category::Files => "Files & Folders",
+            Category::Cache => "Cache & Preloading",
             Category::Layout => "Layout",
             Category::Integration => "Integration",
             Category::KeyBindings => "Key Bindings",
@@ -44,6 +47,7 @@ impl Category {
         match self {
             Category::Appearance => ph::PALETTE,
             Category::Files => ph::FOLDERS,
+            Category::Cache => ph::HARD_DRIVES,
             Category::Layout => ph::SQUARES_FOUR,
             Category::Integration => ph::TERMINAL_WINDOW,
             Category::KeyBindings => ph::KEYBOARD,
@@ -231,12 +235,6 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         // ---------------- files
         s(
             Files,
-            "Performance overlay",
-            "Process RAM, tracked content memory, and rendered FPS",
-            Kind::Bool(|c| c.show_diagnostics, |c, v| c.show_diagnostics = v),
-        ),
-        s(
-            Files,
             "Show hidden files",
             "Show dotfiles and other hidden items",
             Kind::Bool(|c| c.show_hidden, |c, v| c.show_hidden = v),
@@ -411,18 +409,57 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 |c, v| c.show_recent_locations = v,
             ),
         ),
+        // ---------------- cache & preloading
         s(
-            Files,
-            "Asset cache size",
-            "Memory budget for thumbnails and previews",
-            Kind::Slider {
-                get: |c| c.asset_cache_mb as f32,
-                set: |c, v| c.asset_cache_mb = v.round() as u32,
-                min: 32.0,
-                max: 4096.0,
-                step: 32.0,
-                suffix: " MB",
-            },
+            Cache,
+            "Keep max content in RAM",
+            "Memory allowance for cached thumbnails, previews, and audio visuals in the cockpit-preload process. Larger budgets preload more surrounding files automatically.",
+            Kind::Custom(content_ram_control),
+        ),
+        s(
+            Cache,
+            "Preload alternate audio views",
+            "Render the other audio view (waveform, spectrogram, or cover art) for the selected song ahead of switching tabs",
+            Kind::Bool(|c| c.preload_audio_views, |c, v| c.preload_audio_views = v),
+        ),
+        s(
+            Cache,
+            "Preload neighboring audio files",
+            "Pre-render waveforms, spectrograms, and covers for nearby audio files so stepping through a music folder feels instant",
+            Kind::Bool(
+                |c| c.preload_audio_neighbors,
+                |c, v| c.preload_audio_neighbors = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Preload on hover",
+            "Start preloading an item's preview after the pointer rests on it briefly",
+            Kind::Bool(|c| c.preload_on_hover, |c, v| c.preload_on_hover = v),
+        ),
+        s(
+            Cache,
+            "Preload around cursor",
+            "Preload previews for files around the selected item (up, down, left, right, and nearby items scaled by the RAM allowance)",
+            Kind::Bool(
+                |c| c.preload_around_cursor,
+                |c, v| c.preload_around_cursor = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Preload folder previews",
+            "Build 4-thumbnail collage previews for folders in Icons view",
+            Kind::Bool(
+                |c| c.preload_folder_previews,
+                |c, v| c.preload_folder_previews = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Performance overlay",
+            "Show app RAM, helper process RAM (preload & media), tracked content cache, and rendered FPS",
+            Kind::Bool(|c| c.show_diagnostics, |c, v| c.show_diagnostics = v),
         ),
         s(
             Files,
@@ -758,6 +795,36 @@ fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
     }
 }
 
+fn content_ram_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
+    let mut mb = c.asset_cache_mb.clamp(16, 4096);
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            let slider = ui.add(
+                egui::Slider::new(&mut mb, 16..=4096)
+                    .logarithmic(true)
+                    .show_value(false),
+            );
+            let drag = ui.add(
+                egui::DragValue::new(&mut mb)
+                    .range(16..=4096)
+                    .speed(16.0)
+                    .suffix(" MB"),
+            );
+            if slider.changed() || drag.changed() {
+                c.asset_cache_mb = mb;
+            }
+        });
+        let (audio_slots, neighbors) = c.audio_preload_limits();
+        ui.label(
+            RichText::new(format!(
+                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in cockpit-preload"
+            ))
+            .small()
+            .color(theme.text_dim),
+        );
+    });
+}
+
 fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
     ui.vertical(|ui| {
         ui.add(
@@ -1063,10 +1130,10 @@ pub fn show(
         ui.horizontal_top(|ui| {
             // ---- category list
             ui.allocate_ui_with_layout(
-                vec2(170.0, body_h),
+                vec2(190.0, body_h),
                 egui::Layout::top_down_justified(egui::Align::Min),
                 |ui| {
-                    ui.set_width(170.0);
+                    ui.set_width(190.0);
                     for cat in Category::ALL {
                         let count = if q.is_empty() {
                             None
