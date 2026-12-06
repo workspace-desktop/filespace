@@ -2927,7 +2927,15 @@ fn player_view(
             area.center() - vec2(0., 11.),
             vec2(area.width().max(1.), (area.height() - 22.).clamp(1., 320.)),
         );
-        ui.painter().rect_filled(plot, 0., t.surface);
+        let show_surface = mode != AudioView::None
+            || (visual.is_none()
+                && matches!(
+                    &playback.picture.held,
+                    Some((_, previous, _)) if *previous != AudioView::None
+                ));
+        if show_surface {
+            ui.painter().rect_filled(plot, 0., t.surface);
+        }
         let mut status_line = status.error.as_deref();
         if mode == AudioView::None || !playback.zoom.zoomed() || !matches!(visual, Some(Ok(_))) {
             playback.detail.cancel();
@@ -4084,6 +4092,80 @@ mod tests {
             assert_eq!(zoomed, ready);
             playback.switch_file(false, false, false);
         }
+    }
+
+    #[test]
+    fn audio_cover_view_has_no_surface_backdrop() {
+        use crate::ui::media::{Player, Status};
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = Theme::cockpit_dark();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = AssetCache::with_cache(ctx.clone(), 16, None);
+        let status = Status {
+            loaded: true,
+            duration: 90.,
+            ..Default::default()
+        };
+        let mut playback = Playback {
+            player: Some(Player::with_test_status(status.clone())),
+            ..Default::default()
+        };
+        let cfg = crate::config::Config {
+            inspector_audio_view: AudioView::None,
+            ..Default::default()
+        };
+        let cover = ctx.load_texture(
+            "cover",
+            egui::ColorImage::filled([64, 64], Color32::RED),
+            Default::default(),
+        );
+        let key = VisualKey {
+            path: "track.mp3".into(),
+            version: 1,
+            mode: AudioView::None,
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &Default::default(),
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &Default::default(),
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions: &mut Vec::new(),
+                    open_popup: &mut None,
+                    focused_panel: crate::workspace::PanelId(1),
+                };
+                player_view(
+                    ui,
+                    &mut playback,
+                    &mut sh,
+                    &status,
+                    MediaKind::Audio,
+                    Some(&key),
+                    Some(Ok(cover.clone())),
+                    None,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let has_surface_box = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => r.fill == theme.surface && r.rect.height() > 100.,
+            _ => false,
+        });
+        assert!(
+            !has_surface_box,
+            "AudioView::None must not paint a light surface backdrop behind cover art"
+        );
     }
 
     #[test]
