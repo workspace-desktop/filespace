@@ -153,14 +153,21 @@ impl Playback {
         }
     }
 
-    fn switch_file(&mut self, keep_playing: bool) {
+    fn switch_file(&mut self, keep_playing: bool, keep_view: bool, follow_playhead: bool) {
         if self.trim.take().is_some() {
             self.audio.cancel_unfinished();
             self.playing = false;
         }
-        self.follow_suspended = false;
         self.visual_seek = None;
-        self.zoom = Default::default();
+        if keep_view {
+            if follow_playhead && !self.follow_suspended && self.zoom.zoomed() {
+                self.zoom.reset_to_start();
+            }
+            self.zoom_changed = 0.0;
+        } else {
+            self.follow_suspended = false;
+            self.zoom = Default::default();
+        }
         self.detail = Default::default();
         self.player = None;
         self.seek = None;
@@ -284,7 +291,7 @@ impl InspectorState {
     /// The inspector closed: stop playback and any audio analysis still running.
     pub fn stop_playback(&mut self) {
         self.playback.picture = Default::default();
-        self.playback.switch_file(false);
+        self.playback.switch_file(false, false, false);
         self.playback.audio.cancel_unfinished();
     }
 
@@ -1265,7 +1272,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     if crate::fs::starred::is_virtual(&path) {
         state.playback.picture = Default::default();
         state.playback.audio.cancel_unfinished();
-        state.playback.switch_file(sh.cfg.inspector_keep_playing);
+        state.playback.switch_file(
+            sh.cfg.inspector_keep_playing,
+            sh.cfg.inspector_keep_view,
+            sh.cfg.inspector_follow_playhead,
+        );
         state.rt.load = None;
         state.rt.alt_load = None;
         state.rt.last_image = None;
@@ -1321,13 +1332,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         }
     }
     if state.rt.select(&ctx, key, is_image) == Selected::OtherFile {
-        state.playback.switch_file(sh.cfg.inspector_keep_playing);
+        state.playback.switch_file(
+            sh.cfg.inspector_keep_playing,
+            sh.cfg.inspector_keep_view,
+            sh.cfg.inspector_follow_playhead,
+        );
     }
     if state.rt.view_path.as_ref() != Some(&path) {
+        let first = state.rt.view_path.is_none();
         state.rt.view_path = Some(path.clone());
-        state.model_view = Default::default();
-        state.fit = true;
-        state.pan = Vec2::ZERO;
+        if first || !sh.cfg.inspector_keep_view {
+            state.model_view = Default::default();
+            state.fit = true;
+            state.pan = Vec2::ZERO;
+        } else {
+            state.model_view.clear_interaction();
+        }
     }
 
     let slot = state.rt.load.as_ref().map(|l| l.slot.clone());
@@ -2417,7 +2437,21 @@ fn player_view(
             } else {
                 format!("{} Play", ph::PLAY)
             };
-            let play = ui.add_enabled(status.error.is_none(), egui::Button::new(label));
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let max_label_w = [format!("{} Pause", ph::PAUSE), format!("{} Play", ph::PLAY)]
+                .into_iter()
+                .map(|text| {
+                    ui.painter()
+                        .layout_no_wrap(text, font.clone(), t.text)
+                        .size()
+                        .x
+                })
+                .fold(0.0f32, f32::max);
+            let min_w = (max_label_w + 2.0 * ui.spacing().button_padding.x + 2.0).ceil();
+            let play = ui.add_enabled(
+                status.error.is_none(),
+                egui::Button::new(label).min_size(vec2(min_w, 0.0)),
+            );
             if play.clicked() {
                 if play.contains_pointer() {
                     play.surrender_focus();
@@ -2472,14 +2506,22 @@ fn player_view(
         return;
     } else if kind == MediaKind::Midi {
         if let Some((label, warning)) = &status.instruments {
-            let line = ui.label(
-                RichText::new(format!("Instruments: {label}"))
-                    .small()
-                    .color(t.text_dim),
-            );
-            if let Some(warning) = warning {
-                line.on_hover_text(warning);
-            }
+            let margin = egui::Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 2,
+            };
+            egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+                let line = ui.label(
+                    RichText::new(format!("Instruments: {label}"))
+                        .small()
+                        .color(t.text_dim),
+                );
+                if let Some(warning) = warning {
+                    line.on_hover_text(warning);
+                }
+            });
             let rect = ui.available_rect_before_wrap();
             if status.seeking {
                 loading(ui, t, rect);
@@ -2492,6 +2534,166 @@ fn player_view(
 
         return;
     }
+    // Keep view tabs and right-hand controls clear of the panel's edges and toolbar divider.
+    let tab_margin = egui::Margin {
+        left: 10,
+        right: 10,
+        top: 8,
+        bottom: 2,
+    };
+    let mut audio_plot_state = None;
+    if !video && let Some(key) = key {
+        let mode = key.mode;
+        let dur = if status.loaded { status.duration } else { 0.0 };
+        // smallest window: a quarter second (or the whole track if shorter)
+        let min_len = if dur > 0.0 {
+            (0.25 / dur).min(1.0)
+        } else {
+            1.0
+        };
+        if dur > 0.0 {
+            playback.zoom.clamp_min_len(min_len);
+        }
+        let enabled = sh.cfg.inspector_follow_playhead;
+        let playing = playback.playing && !status.eof;
+        let following_clock = enabled
+            && !playback.follow_suspended
+            && playing
+            && playback.zoom.zoomed()
+            && playback.seek.is_none()
+            && !slider_seek
+            && playback
+                .visual_seek
+                .is_none_or(|seek| seek.awaiting_from.is_none());
+        let shown_time = if following_clock {
+            status.display_position(std::time::Instant::now())
+        } else {
+            position
+        };
+        let pf = f64::from(crate::ui::audio_visual::fraction(shown_time, dur));
+        if slider_seek {
+            // The seek bar also works while a newly selected visualization is still rendering.
+            playback.zoom = playback.zoom.following(pf, enabled, true);
+            playback.zoom_changed = now;
+        }
+        let can_zoom = mode != AudioView::None
+            && matches!(visual, Some(Ok(_)))
+            && dur > 0.0
+            && dur <= crate::ui::audio_visual::MAX_SECONDS;
+        audio_plot_state = Some((key, mode, dur, min_len, enabled, playing, pf, can_zoom));
+    }
+    let draw_zoom_cluster = |ui: &mut egui::Ui,
+                             zoom: &mut TimeZoom,
+                             zoom_changed: &mut f64,
+                             visual_seek: &mut Option<VisualSeek>,
+                             follow_suspended: bool,
+                             sh: &mut Shared,
+                             can_zoom: bool,
+                             enabled: bool,
+                             min_len: f64,
+                             pf: f64| {
+        // Keep the entire cluster together, wrapping only when the actual tabs leave
+        // too little width. The fixed control widths are independent of their state.
+        let row_h = ui.spacing().interact_size.y;
+        let button_width = row_h.min(26.0);
+        let gap = 4.0;
+        let buttons = 4. * button_width + 3. * gap;
+        let remaining = ui.available_size_before_wrap().x;
+        let width = if remaining >= buttons {
+            remaining
+        } else {
+            ui.max_rect().width()
+        };
+        let show_factor = width >= buttons + 52. + gap;
+        ui.allocate_ui_with_layout(
+            vec2(width, row_h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                if !can_zoom {
+                    ui.disable();
+                }
+                let zoomed = zoom.zoomed();
+                let (glyph, color) = match (enabled, follow_suspended) {
+                    (false, _) => (ph::CROSSHAIR_SIMPLE, t.text_dim),
+                    (true, true) => (ph::CROSSHAIR, t.accent.gamma_multiply(0.55)),
+                    (true, false) => (ph::CROSSHAIR, t.accent),
+                };
+                let follow = ui
+                    .add(
+                        egui::Button::new(RichText::new(glyph).color(color))
+                            .frame(false)
+                            .min_size(vec2(button_width, row_h))
+                            .selected(enabled),
+                    )
+                    .on_hover_text(if enabled && follow_suspended {
+                        "Follow playhead (suspended by panning — click to resume)"
+                    } else {
+                        "Follow playhead"
+                    });
+                if follow.clicked() {
+                    sh.run(CommandId::ToggleInspectorFollowPlayhead);
+                }
+                let anchor = (enabled && !follow_suspended).then_some(pf);
+                let reset = ui
+                    .add_enabled(
+                        zoomed,
+                        egui::Button::new(ph::ARROWS_OUT_LINE_HORIZONTAL)
+                            .frame(false)
+                            .min_size(vec2(button_width, row_h)),
+                    )
+                    .on_hover_text("Show the whole track (double-click)");
+                let zin = ui
+                    .add_enabled(
+                        zoom.len() > min_len + 1e-9,
+                        egui::Button::new(ph::MAGNIFYING_GLASS_PLUS)
+                            .frame(false)
+                            .min_size(vec2(button_width, row_h)),
+                    )
+                    .on_hover_text("Zoom in (scroll over the picture)");
+                let zout = ui
+                    .add_enabled(
+                        zoomed,
+                        egui::Button::new(ph::MAGNIFYING_GLASS_MINUS)
+                            .frame(false)
+                            .min_size(vec2(button_width, row_h)),
+                    )
+                    .on_hover_text("Zoom out");
+                let before = *zoom;
+                if reset.clicked() {
+                    *zoom = Default::default();
+                }
+                if zin.clicked() {
+                    zoom.zoom_at(2.0, 0.5, min_len, anchor);
+                }
+                if zout.clicked() {
+                    zoom.zoom_at(0.5, 0.5, min_len, anchor);
+                }
+                for r in [follow, reset, zin, zout] {
+                    if r.clicked() {
+                        r.surrender_focus();
+                    }
+                }
+                if *zoom != before {
+                    *zoom_changed = now;
+                    if let Some(seek) = visual_seek {
+                        seek.origin = None;
+                    }
+                }
+                if show_factor {
+                    ui.add_sized(
+                        [52., row_h],
+                        egui::Label::new(
+                            RichText::new(format!("{:.1}×", 1.0 / zoom.len()))
+                                .small()
+                                .color(t.text_dim),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
+    };
     if kind == MediaKind::Module {
         let module = status.tracker.as_ref();
         let mode = sh.cfg.inspector_audio_view;
@@ -2529,34 +2731,29 @@ fn player_view(
                 tabs.push((selected, mode.label(), command));
             }
         }
-        // Keep the tabs clear of the panel's edges and of the toolbar above them.
-        let margin = egui::Margin {
-            left: 10,
-            right: 10,
-            top: 8,
-            bottom: 2,
-        };
-        egui::Frame::new().inner_margin(margin).show(ui, |ui| {
+        let show_pattern_switches = module.is_some() && module_view == ModuleView::Pattern;
+        egui::Frame::new().inner_margin(tab_margin).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 // Slightly smaller text keeps four tabs on one line in a narrow Inspector.
                 let mut font = egui::TextStyle::Button.resolve(ui.style());
                 let smallest = (font.size * 0.85).max(9.0);
                 let padding = ui.spacing().button_padding.x;
+                let gap = ui.spacing().item_spacing.x;
                 let room = ui.available_width();
+                let measure_tab = |ui: &egui::Ui, label: &str, font: &FontId| {
+                    ui.painter()
+                        .layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                        + 2.0 * padding
+                };
                 loop {
                     let text: f32 = tabs
                         .iter()
-                        .map(|(_, label, _)| {
-                            let galley = ui.painter().layout_no_wrap(
-                                (*label).to_owned(),
-                                font.clone(),
-                                Color32::WHITE,
-                            );
-                            galley.size().x + 2.0 * padding
-                        })
+                        .map(|(_, label, _)| measure_tab(ui, label, &font))
                         .sum();
-                    let gaps = 4.0 * tabs.len().saturating_sub(1) as f32;
+                    let gaps = gap * tabs.len().saturating_sub(1) as f32;
                     if text + gaps <= room || font.size <= smallest {
                         break;
                     }
@@ -2579,6 +2776,64 @@ fn player_view(
                         }
                     }
                 }
+                if show_pattern_switches {
+                    let row_h = ui.spacing().interact_size.y;
+                    let switches_w = measure_tab(ui, "Compact", &font)
+                        + measure_tab(ui, "Fit", &font)
+                        + gap;
+                    let remaining = ui.available_size_before_wrap().x;
+                    let width = if remaining >= switches_w {
+                        remaining
+                    } else {
+                        ui.max_rect().width()
+                    };
+                    ui.allocate_ui_with_layout(
+                        vec2(width, row_h),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let fit = ui
+                                .selectable_label(
+                                    sh.cfg.inspector_module_fit,
+                                    RichText::new("Fit").font(font.clone()),
+                                )
+                                .on_hover_text(
+                                    "Squeeze all channels into the panel, dropping detail when they do not fit",
+                                );
+                            if fit.clicked() {
+                                fit.surrender_focus();
+                                sh.run(CommandId::ToggleModuleFit);
+                            }
+                            let compact = ui
+                                .selectable_label(
+                                    sh.cfg.inspector_module_compact,
+                                    RichText::new("Compact").font(font.clone()),
+                                )
+                                .on_hover_text(
+                                    "Show only notes and instruments, to fit more channels",
+                                );
+                            if compact.clicked() {
+                                compact.surrender_focus();
+                                sh.run(CommandId::ToggleModuleCompact);
+                            }
+                        },
+                    );
+                } else if module_view == ModuleView::Audio
+                    && let Some((_, _, _, min_len, enabled, _, pf, can_zoom)) = audio_plot_state
+                {
+                    draw_zoom_cluster(
+                        ui,
+                        &mut playback.zoom,
+                        &mut playback.zoom_changed,
+                        &mut playback.visual_seek,
+                        playback.follow_suspended,
+                        sh,
+                        can_zoom,
+                        enabled,
+                        min_len,
+                        pf,
+                    );
+                }
             });
         });
         if let Some(module) = module
@@ -2600,16 +2855,14 @@ fn player_view(
             if let Some((channel, muted)) = actions.mute {
                 player.mute(channel, muted);
             }
-            if actions.toggle_compact {
-                sh.run(CommandId::ToggleModuleCompact);
-            }
-            if actions.toggle_fit {
-                sh.run(CommandId::ToggleModuleFit);
-            }
             return;
         }
         if let Some(note) = &status.tracker_note {
-            ui.label(RichText::new(note).small().color(t.text_dim));
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(10, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(note).small().color(t.text_dim));
+                });
         }
         if mode == AudioView::None {
             message(
@@ -2635,159 +2888,40 @@ fn player_view(
         } else {
             loading(ui, t, rect);
         }
-    } else if let Some(key) = key {
-        let mode = key.mode;
-        let dur = if status.loaded { status.duration } else { 0.0 };
-        // smallest window: a quarter second (or the whole track if shorter)
-        let min_len = if dur > 0.0 {
-            (0.25 / dur).min(1.0)
-        } else {
-            1.0
-        };
-        let enabled = sh.cfg.inspector_follow_playhead;
-        let playing = playback.playing && !status.eof;
-        let following_clock = enabled
-            && !playback.follow_suspended
-            && playing
-            && playback.zoom.zoomed()
-            && playback.seek.is_none()
-            && !slider_seek
-            && playback
-                .visual_seek
-                .is_none_or(|seek| seek.awaiting_from.is_none());
-        let shown_time = if following_clock {
-            status.display_position(std::time::Instant::now())
-        } else {
-            position
-        };
-        let mut pf = f64::from(crate::ui::audio_visual::fraction(shown_time, dur));
-        if slider_seek {
-            // The seek bar also works while a newly selected visualization is still rendering.
-            playback.zoom = playback.zoom.following(pf, enabled, true);
-            playback.zoom_changed = now;
+    } else if let Some((key, mode, dur, min_len, enabled, playing, mut pf, can_zoom)) =
+        audio_plot_state
+    {
+        if kind == MediaKind::Audio {
+            egui::Frame::new().inner_margin(tab_margin).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    for (mode, command) in [
+                        (AudioView::None, CommandId::AudioViewNone),
+                        (AudioView::Waveform, CommandId::AudioViewWaveform),
+                        (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
+                    ] {
+                        let response =
+                            ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
+                        if response.clicked() {
+                            response.surrender_focus();
+                            sh.run(command);
+                        }
+                    }
+                    draw_zoom_cluster(
+                        ui,
+                        &mut playback.zoom,
+                        &mut playback.zoom_changed,
+                        &mut playback.visual_seek,
+                        playback.follow_suspended,
+                        sh,
+                        can_zoom,
+                        enabled,
+                        min_len,
+                        pf,
+                    );
+                });
+            });
         }
-        let can_zoom = mode != AudioView::None
-            && matches!(visual, Some(Ok(_)))
-            && dur > 0.0
-            && dur <= crate::ui::audio_visual::MAX_SECONDS;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            ui.spacing_mut().button_padding.x = ui.spacing().button_padding.x.min(6.);
-            if kind == MediaKind::Audio {
-                for (mode, command) in [
-                    (AudioView::None, CommandId::AudioViewNone),
-                    (AudioView::Waveform, CommandId::AudioViewWaveform),
-                    (AudioView::Spectrogram, CommandId::AudioViewSpectrogram),
-                ] {
-                    let response =
-                        ui.selectable_label(sh.cfg.inspector_audio_view == mode, mode.label());
-                    if response.clicked() {
-                        response.surrender_focus();
-                        sh.run(command);
-                    }
-                }
-            }
-            // Keep the entire cluster together, wrapping only when the actual tabs leave
-            // too little width. The fixed control widths are independent of their state.
-            let button_width = ui.spacing().interact_size.y;
-            let gap = ui.spacing().item_spacing.x;
-            let buttons = 4. * button_width + 3. * gap + 4.;
-            let remaining = ui.available_size_before_wrap().x;
-            let width = if remaining >= buttons {
-                remaining
-            } else {
-                ui.max_rect().width()
-            };
-            let show_factor = width >= buttons + 52. + gap;
-            ui.allocate_ui_with_layout(
-                vec2(width, button_width),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if !can_zoom {
-                        ui.disable();
-                    }
-                    ui.add_space(4.0);
-                    let zoomed = playback.zoom.zoomed();
-                    let (glyph, color) = match (enabled, playback.follow_suspended) {
-                        (false, _) => (ph::CROSSHAIR_SIMPLE, t.text_dim),
-                        (true, true) => (ph::CROSSHAIR, t.accent.gamma_multiply(0.55)),
-                        (true, false) => (ph::CROSSHAIR, t.accent),
-                    };
-                    let follow = ui
-                        .add(
-                            egui::Button::new(RichText::new(glyph).color(color))
-                                .frame(false)
-                                .min_size(vec2(button_width, button_width))
-                                .selected(enabled),
-                        )
-                        .on_hover_text(if enabled && playback.follow_suspended {
-                            "Follow playhead (suspended by panning — click to resume)"
-                        } else {
-                            "Follow playhead"
-                        });
-                    if follow.clicked() {
-                        sh.run(CommandId::ToggleInspectorFollowPlayhead);
-                    }
-                    let anchor = (enabled && !playback.follow_suspended).then_some(pf);
-                    let reset = ui
-                        .add_enabled(
-                            zoomed,
-                            egui::Button::new(ph::ARROWS_OUT_LINE_HORIZONTAL)
-                                .frame(false)
-                                .min_size(vec2(button_width, button_width)),
-                        )
-                        .on_hover_text("Show the whole track (double-click)");
-                    let zin = ui
-                        .add_enabled(
-                            playback.zoom.len() > min_len + 1e-9,
-                            egui::Button::new(ph::MAGNIFYING_GLASS_PLUS)
-                                .frame(false)
-                                .min_size(vec2(button_width, button_width)),
-                        )
-                        .on_hover_text("Zoom in (scroll over the picture)");
-                    let zout = ui
-                        .add_enabled(
-                            zoomed,
-                            egui::Button::new(ph::MAGNIFYING_GLASS_MINUS)
-                                .frame(false)
-                                .min_size(vec2(button_width, button_width)),
-                        )
-                        .on_hover_text("Zoom out");
-                    let before = playback.zoom;
-                    if reset.clicked() {
-                        playback.zoom = Default::default();
-                    }
-                    if zin.clicked() {
-                        playback.zoom.zoom_at(2.0, 0.5, min_len, anchor);
-                    }
-                    if zout.clicked() {
-                        playback.zoom.zoom_at(0.5, 0.5, min_len, anchor);
-                    }
-                    for r in [follow, reset, zin, zout] {
-                        if r.clicked() {
-                            r.surrender_focus();
-                        }
-                    }
-                    if playback.zoom != before {
-                        playback.zoom_changed = now;
-                        if let Some(seek) = &mut playback.visual_seek {
-                            seek.origin = None;
-                        }
-                    }
-                    if show_factor {
-                        ui.add_sized(
-                            [52., ui.spacing().interact_size.y],
-                            egui::Label::new(
-                                RichText::new(format!("{:.1}×", 1.0 / playback.zoom.len()))
-                                    .small()
-                                    .color(t.text_dim),
-                            )
-                            .truncate(),
-                        );
-                    }
-                },
-            );
-        });
         let area = ui.available_rect_before_wrap().shrink2(vec2(16., 28.));
         let plot = Rect::from_center_size(
             area.center() - vec2(0., 11.),
@@ -3880,10 +4014,14 @@ mod tests {
                 }
                 out.textures_delta.clear();
                 assert_eq!(toolbar.len(), 7);
-                for (_, pos) in &toolbar {
+                for (name, pos) in &toolbar {
                     assert!(
-                        (0.0..width).contains(&pos.x),
-                        "clipped audio controls at {width} pt"
+                        (10.0..width).contains(&pos.x),
+                        "clipped or flush-left audio control {name:?} at {width} pt: {pos:?}"
+                    );
+                    assert!(
+                        pos.y >= 8.0,
+                        "flush-top audio control {name:?} at {width} pt: {pos:?}"
                     );
                     if width >= 405. {
                         assert!(
@@ -3906,7 +4044,7 @@ mod tests {
                 Some(Ok(&first)),
                 Ok(&first),
             );
-            playback.switch_file(false);
+            playback.switch_file(false, false, false);
             cfg.inspector_audio_view = AudioView::Spectrogram;
             let pending = frame(&mut playback, &cfg, &mut assets, 0., None, Ok(&first));
             assert_eq!(pending, ready);
@@ -3944,7 +4082,7 @@ mod tests {
                 Ok(&second),
             );
             assert_eq!(zoomed, ready);
-            playback.switch_file(false);
+            playback.switch_file(false, false, false);
         }
     }
 
@@ -4091,37 +4229,70 @@ mod tests {
     }
 
     #[test]
-    fn manual_pan_can_resume_and_is_reset_on_file_switch() {
+    fn manual_pan_can_resume_and_respects_keep_view_setting_on_file_switch() {
         let mut playback = Playback {
             follow_suspended: true,
+            zoom: TimeZoom {
+                start: 0.4,
+                end: 0.65,
+            },
             ..Default::default()
         };
         assert!(playback.resume_follow());
         assert!(!playback.resume_follow());
-        playback.follow_suspended = true;
-        playback.switch_file(true);
+
+        // Keeping view with follow active preserves zoom factor and anchors at track start.
+        playback.switch_file(true, true, true);
         assert!(!playback.follow_suspended);
+        assert_eq!(
+            playback.zoom,
+            TimeZoom {
+                start: 0.0,
+                end: 0.25
+            }
+        );
+
+        // Keeping view while follow is suspended preserves both suspension and zoom window.
+        playback.follow_suspended = true;
+        playback.zoom = TimeZoom {
+            start: 0.3,
+            end: 0.55,
+        };
+        playback.switch_file(true, true, true);
+        assert!(playback.follow_suspended);
+        assert_eq!(
+            playback.zoom,
+            TimeZoom {
+                start: 0.3,
+                end: 0.55
+            }
+        );
+
+        // Resetting view on switch clears both zoom and follow suspension.
+        playback.switch_file(true, false, true);
+        assert!(!playback.follow_suspended);
+        assert_eq!(playback.zoom, TimeZoom::default());
     }
 
     #[test]
     fn playback_intent_follows_selection_only_when_enabled() {
         let mut playback = Playback::default();
-        playback.switch_file(true);
+        playback.switch_file(true, false, true);
         assert!(
             !playback.playing,
             "enabling the setting must not autoplay before Play"
         );
         playback.playing = true;
-        playback.switch_file(true);
+        playback.switch_file(true, false, true);
         assert!(
             playback.playing,
             "keep playing across media and non-media selections"
         );
         playback.playing = false;
-        playback.switch_file(true);
+        playback.switch_file(true, false, true);
         assert!(!playback.playing, "Pause must stick across selections");
         playback.playing = true;
-        playback.switch_file(false);
+        playback.switch_file(false, false, true);
         assert!(
             !playback.playing,
             "without the setting, every selection starts paused"
@@ -4135,10 +4306,13 @@ mod tests {
         );
         let mut cfg = crate::config::Config::default();
         assert!(!cfg.inspector_keep_playing);
+        assert!(cfg.inspector_keep_view);
         cfg.inspector_keep_playing = true;
+        cfg.inspector_keep_view = false;
         let restored: crate::config::Config =
             serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(restored.inspector_keep_playing);
+        assert!(!restored.inspector_keep_view);
     }
 
     #[test]

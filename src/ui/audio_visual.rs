@@ -660,6 +660,22 @@ impl TimeZoom {
             self.clamp();
         }
     }
+    /// Keep the current zoom factor, anchored at the start of a newly selected track.
+    pub fn reset_to_start(&mut self) {
+        let len = self.len().clamp(0., 1.);
+        self.start = 0.;
+        self.end = len;
+    }
+    /// Widen the window around its center if a shorter track cannot zoom this far in.
+    pub fn clamp_min_len(&mut self, min_len: f64) {
+        let min_len = min_len.clamp(0., 1.);
+        if self.len() < min_len {
+            let center = (self.start + self.end) * 0.5;
+            self.start = center - min_len * 0.5;
+            self.end = self.start + min_len;
+            self.clamp();
+        }
+    }
     fn clamp(&mut self) {
         let len = self.len().clamp(0., 1.);
         self.start = self.start.clamp(0., 1. - len);

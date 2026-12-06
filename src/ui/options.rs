@@ -613,7 +613,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Layout,
             "Follow playhead",
-            "Center the zoomed waveform or spectrogram during playback. Pan to suspend following until the next seek or file selection.",
+            "Center the zoomed waveform or spectrogram during playback. Pan to suspend following until the next seek, or until selecting another file when views reset.",
             Kind::Bool(
                 |c| c.inspector_follow_playhead,
                 |c, v| c.inspector_follow_playhead = v,
@@ -627,6 +627,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 |c| c.inspector_keep_playing,
                 |c, v| c.inspector_keep_playing = v,
             ),
+        ),
+        s(
+            Layout,
+            "Keep view when switching files",
+            "Preserve audio zoom and follow state, image zoom and pan, and 3D camera and wireframe when selecting another file.",
+            Kind::Bool(|c| c.inspector_keep_view, |c, v| c.inspector_keep_view = v),
         ),
         s(
             Layout,

@@ -103,6 +103,7 @@ commands! {
     ToggleOrientationGizmo => ("View", "Inspector: Show orientation gizmo", "Show or hide the navigation sphere in the 3D model preview", []),
     ToggleInspectorFollowPlayhead => ("View", "Inspector: Follow playhead", "Center the zoomed audio picture on the playhead", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
+    ToggleInspectorKeepView => ("View", "Inspector: Keep view when switching files", "Preserve zoom, pan, follow state, and 3D view when selecting another file", []),
     ToggleInspectorTrim => ("View", "Inspector: Trim or convert", "Edit the previewed audio or video file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),

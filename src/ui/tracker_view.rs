@@ -14,8 +14,6 @@ pub struct Actions {
     pub seek: Option<f64>,
     /// Silence or restore a channel.
     pub mute: Option<(usize, bool)>,
-    pub toggle_compact: bool,
-    pub toggle_fit: bool,
 }
 
 /// How the pattern is shown.
@@ -129,46 +127,11 @@ fn squeeze(chosen: Vec<usize>, channels: usize, digits: usize, room: f32, size: 
     unreachable!("the last step always returns")
 }
 
-fn switch(ui: &mut egui::Ui, on: bool, label: &str, hint: &str) -> bool {
-    let switch = ui
-        .selectable_label(on, RichText::new(label).small())
-        .on_hover_text(hint);
-    if switch.clicked() {
-        switch.surrender_focus();
-    }
-    switch.clicked()
-}
-
-/// The switches at the right of the song header.
-fn view_switches(ui: &mut egui::Ui, view: View, actions: &mut Actions) {
-    ui.spacing_mut().item_spacing.x = 4.0;
-    actions.toggle_fit |= switch(
-        ui,
-        view.fit,
-        "Fit",
-        "Squeeze all channels into the panel, dropping detail when they do not fit",
-    );
-    actions.toggle_compact |= switch(
-        ui,
-        view.compact,
-        "Compact",
-        "Show only notes and instruments, to fit more channels",
-    );
-}
-
 /// Title, format and the live position of the song; only the position when the panel is
-/// short (`roomy` is false). The pattern's switches are offered when `view` is given, and
-/// their clicks are returned.
-fn song_header(
-    ui: &mut egui::Ui,
-    t: &Theme,
-    status: &TrackerStatus,
-    view: Option<View>,
-    roomy: bool,
-) -> Actions {
+/// short (`roomy` is false).
+fn song_header(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, roomy: bool) {
     let info = &status.info;
     let mark = &status.mark;
-    let mut actions = Actions::default();
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(10, if roomy { 6 } else { 3 }))
         .show(ui, |ui| {
@@ -181,18 +144,7 @@ fn song_header(
                     &info.title
                 };
                 let title = RichText::new(title).strong().size(15.0).color(t.text);
-                // A fixed-height row: a bare right-to-left layout would take all the
-                // height that is left.
-                let row = vec2(ui.available_width(), 20.0);
-                let layout = egui::Layout::right_to_left(egui::Align::Center);
-                ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if let Some(view) = view {
-                        view_switches(ui, view, &mut actions);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(title).truncate());
-                    });
-                });
+                ui.add(egui::Label::new(title).truncate());
                 let (voices, names) = info.voices();
                 let mut facts = vec![
                     info.format.clone(),
@@ -258,21 +210,14 @@ fn song_header(
             if roomy {
                 ui.horizontal_wrapped(stats);
             } else {
-                // One line: the switch on the right, the position clipped beside it.
                 let row = vec2(ui.available_width(), 20.0);
-                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                let layout = egui::Layout::left_to_right(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if let Some(view) = view {
-                        view_switches(ui, view, &mut actions);
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        stats(ui);
-                    });
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    stats(ui);
                 });
             }
         });
-    actions
 }
 
 /// The row shown `delta` rows from the playing one: its pattern, its row number and whether
@@ -359,7 +304,8 @@ pub fn pattern(
 ) -> Actions {
     // A short panel keeps its rows for the pattern.
     let roomy = ui.available_height() >= 320.0;
-    let mut actions = song_header(ui, t, status, Some(view), roomy);
+    song_header(ui, t, status, roomy);
+    let mut actions = Actions::default();
     let info = &status.info;
     let mark = &status.mark;
     let palette = Palette::new(t);
@@ -708,10 +654,24 @@ fn sounding(status: &TrackerStatus) -> Vec<usize> {
     found
 }
 
+/// How many rows fit per column and how many columns are needed to display `count` entries
+/// flowing top-to-bottom without vertical scrolling.
+fn sample_columns(count: usize, available_height: f32, row_h: f32) -> (usize, usize) {
+    let rows_per_col = if row_h > 0.0 && available_height > 0.0 {
+        (available_height / row_h).floor().max(1.0) as usize
+    } else {
+        1
+    };
+    let cols = count.div_ceil(rows_per_col).max(1);
+    (rows_per_col, cols)
+}
+
 /// The song message and the sample or instrument names, with a dot beside those sounding.
+/// Names flow top-to-bottom into columns so the panel's full width is used instead of a
+/// single vertical scrolling list.
 pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: f32) -> Actions {
     let roomy = ui.available_height() >= 320.0;
-    let _ = song_header(ui, t, status, None, roomy);
+    song_header(ui, t, status, roomy);
     let info = &status.info;
     let (_, names) = info.voices();
     let playing = sounding(status);
@@ -731,21 +691,29 @@ pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: 
         area.top() + 0.5,
         Stroke::new(1.0, t.separator),
     );
-    egui::ScrollArea::vertical()
-        .id_salt("module-samples")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(4.0);
-            if !info.tracker.is_empty() {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(12, 2))
-                    .show(ui, |ui| {
-                        let made = format!("Made with {}", info.tracker);
-                        ui.label(RichText::new(made).small().color(t.text_dim));
-                    });
-            }
-            if !info.message.is_empty() {
+    let mut body = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("module-samples-body")
+            .max_rect(area),
+    );
+    body.set_clip_rect(area.intersect(ui.clip_rect()));
+    body.spacing_mut().item_spacing.y = 0.0;
+    body.add_space(4.0);
+    if !info.tracker.is_empty() {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(12, 2))
+            .show(&mut body, |ui| {
+                let made = format!("Made with {}", info.tracker);
+                ui.add(egui::Label::new(RichText::new(made).small().color(t.text_dim)).truncate());
+            });
+    }
+    if !info.message.is_empty() {
+        let max_msg_h = (area.height() * 0.35).max(48.0);
+        egui::ScrollArea::vertical()
+            .id_salt("module-samples-message")
+            .max_height(max_msg_h)
+            .auto_shrink([false, true])
+            .show(&mut body, |ui| {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(12, 4))
                     .show(ui, |ui| {
@@ -756,41 +724,89 @@ pub fn samples(ui: &mut egui::Ui, t: &Theme, status: &TrackerStatus, font_size: 
                                 .color(t.text),
                         );
                     });
-                ui.add_space(6.0);
+            });
+        body.add_space(4.0);
+    }
+
+    let list_area = body.available_rect_before_wrap();
+    let pad_y = 4.0;
+    let usable_h = (list_area.height() - 2.0 * pad_y).max(row_h);
+    let (rows_per_col, col_count) = sample_columns(names.len(), usable_h, row_h);
+    let num_prefix_w = 20.0 + (digits as f32 + 2.0) * char_w;
+    let min_col_w = num_prefix_w + 10.0 * char_w + 18.0;
+    let mut col_widths = Vec::with_capacity(col_count);
+    for col in 0..col_count {
+        let start = col * rows_per_col;
+        let end = (start + rows_per_col).min(names.len());
+        let mut widest = 0.0f32;
+        for name in &names[start..end] {
+            let w = if name.is_ascii() {
+                name.len() as f32 * char_w
+            } else {
+                body.painter()
+                    .layout_no_wrap(name.clone(), font.clone(), t.text)
+                    .size()
+                    .x
+            };
+            widest = widest.max(w);
+        }
+        col_widths.push((num_prefix_w + widest + 20.0).max(min_col_w));
+    }
+    let total_w: f32 = col_widths.iter().sum();
+
+    let paint_columns = |ui: &mut egui::Ui, rect: Rect| {
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        let mut col_x = rect.left();
+        for (col, &col_w) in col_widths.iter().enumerate() {
+            if col > 0 {
+                painter.vline(
+                    col_x + 0.5,
+                    (rect.top() + pad_y)..=(rect.bottom() - pad_y),
+                    Stroke::new(1.0, t.separator.gamma_multiply(0.55)),
+                );
             }
-            for (index, name) in names.iter().enumerate() {
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
-                let number = index + 1;
+            let start = col * rows_per_col;
+            let end = (start + rows_per_col).min(names.len());
+            for (row_idx, name) in names[start..end].iter().enumerate() {
+                let y = rect.top() + pad_y + row_idx as f32 * row_h;
+                let number = start + row_idx + 1;
                 let active = playing.contains(&number);
-                let y = rect.top() + 1.0;
                 if active {
-                    ui.painter().circle_filled(
-                        pos2(rect.left() + 10.0, rect.center().y),
-                        3.0,
-                        t.accent,
-                    );
+                    painter.circle_filled(pos2(col_x + 10.0, y + row_h * 0.5), 3.0, t.accent);
                 }
-                ui.painter().text(
-                    pos2(rect.left() + 20.0, y),
+                painter.text(
+                    pos2(col_x + 20.0, y + 1.0),
                     Align2::LEFT_TOP,
                     format!("{number:0digits$}"),
                     font.clone(),
                     palette.instrument,
                 );
-                ui.painter().text(
-                    pos2(rect.left() + 20.0 + (digits as f32 + 2.0) * char_w, y),
+                painter.text(
+                    pos2(col_x + num_prefix_w, y + 1.0),
                     Align2::LEFT_TOP,
                     name,
                     font.clone(),
                     if active { t.text } else { t.text_dim },
                 );
             }
-            ui.add_space(4.0);
-        });
+            col_x += col_w;
+        }
+    };
+
+    if total_w <= list_area.width() {
+        let (rect, _) = body.allocate_exact_size(list_area.size(), Sense::hover());
+        paint_columns(&mut body, rect);
+    } else {
+        egui::ScrollArea::horizontal()
+            .id_salt("module-samples")
+            .auto_shrink([false, false])
+            .show(&mut body, |ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(total_w, list_area.height()), Sense::hover());
+                paint_columns(ui, rect);
+            });
+    }
+    ui.advance_cursor_after_rect(area);
     Actions::default()
 }
 
@@ -899,6 +915,15 @@ mod tests {
         playing.muted[0] = false;
         playing.mark.levels = Arc::from(vec![0u8; 4]);
         assert!(sounding(&playing).is_empty());
+    }
+
+    #[test]
+    fn sample_list_flows_into_multiple_columns_without_vertical_scroll() {
+        assert_eq!(sample_columns(31, 400.0, 16.0), (25, 2));
+        assert_eq!(sample_columns(31, 200.0, 16.0), (12, 3));
+        assert_eq!(sample_columns(10, 400.0, 16.0), (25, 1));
+        assert_eq!(sample_columns(0, 400.0, 16.0), (25, 1));
+        assert_eq!(sample_columns(5, 8.0, 16.0), (1, 5));
     }
 
     /// The views draw without panicking in a narrow and a wide panel, compact or not.

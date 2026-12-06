@@ -36,6 +36,12 @@ impl Default for ViewState {
 }
 
 impl ViewState {
+    /// Drop transient drag/snap animations while preserving orientation, zoom, pan, and wireframe.
+    pub fn clear_interaction(&mut self) {
+        self.snap = None;
+        self.drag_origin = None;
+    }
+
     fn orbit_gizmo(&mut self, delta: Vec2) {
         let turn = Quaternion::from_angle_x(Rad(delta.y * 0.007))
             * Quaternion::from_angle_y(Rad(delta.x * 0.007));

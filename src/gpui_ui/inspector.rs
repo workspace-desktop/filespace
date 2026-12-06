@@ -187,10 +187,12 @@ impl Preview {
             if !core.cfg.inspector_keep_playing || path.is_none() {
                 self.playing = false;
             }
-            self.fit = true;
-            self.zoom = 1.;
-            self.image_pan = egui::Vec2::ZERO;
-            self.image_scroll.set_offset(point(px(0.), px(0.)));
+            if !core.cfg.inspector_keep_view || path.is_none() || self.path.is_none() {
+                self.fit = true;
+                self.zoom = 1.;
+                self.image_pan = egui::Vec2::ZERO;
+                self.image_scroll.set_offset(point(px(0.), px(0.)));
+            }
             self.path = path.clone();
             if let Some(path) = path {
                 let _ = self.tx.send((path, self.cancel.clone()));

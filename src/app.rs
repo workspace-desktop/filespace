@@ -1048,6 +1048,10 @@ impl CockpitApp {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;
             }
+            ToggleInspectorKeepView => {
+                self.cfg.inspector_keep_view = !self.cfg.inspector_keep_view;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorTrim => { if self.cfg.show_inspector {self.inspector.toggle_trim(ctx);} }
             ToggleInspectorDock => {
                 self.cfg.inspector_dock = match self.cfg.inspector_dock {

@@ -8,12 +8,15 @@
 use super::{MediaKind, timestamp};
 use crate::{
     commands::Action,
-    fs::media_edit::{self as media, Container, Job, MediaInfo, Mode, Save},
+    fs::media_edit::{
+        self as media, Audio, AudioCodec, Container, Job, MediaInfo, Mode, Save, VideoCodec,
+    },
     ui::{
         Shared,
         audio_visual::{DetailVisual, MAX_SECONDS, TimeZoom, VisualKey, fraction},
         convert,
         media::{Player, Status},
+        menu::{self, Row},
         theme::Theme,
     },
 };
@@ -174,19 +177,179 @@ fn fast_unavailable_note(source_has_video: bool) -> &'static str {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct SizeEstimate {
+    bytes: u64,
+    original_bytes: u64,
+    detail: String,
+    rough: bool,
+}
+
+fn audio_codec_label(codec: AudioCodec) -> &'static str {
+    match codec {
+        AudioCodec::Aac => "AAC",
+        AudioCodec::Mp3 => "MP3",
+        AudioCodec::Opus => "Opus",
+        AudioCodec::Flac => "FLAC",
+        AudioCodec::Wav => "WAV",
+    }
+}
+
+fn estimate_output_size(info: &MediaInfo, job: &Job) -> Option<SizeEstimate> {
+    let kept = job.trim.map_or(info.duration, |(s, e)| (e - s).max(0.0));
+    if !kept.is_finite() || kept <= 0.0 {
+        return None;
+    }
+    match job.mode {
+        Mode::Copy { .. } => {
+            if info.duration <= 0.0 || info.size == 0 {
+                return None;
+            }
+            let frac = (kept / info.duration).clamp(0.0, 1.0);
+            let bytes = ((info.size as f64) * frac).round().max(1.0) as u64;
+            Some(SizeEstimate {
+                bytes,
+                original_bytes: info.size,
+                detail: format!(
+                    "Stream copy · {} of {}",
+                    format_time(kept),
+                    total_time(info.duration)
+                ),
+                rough: false,
+            })
+        }
+        Mode::Encode {
+            video,
+            audio,
+            container,
+        } => {
+            let (video_bytes, video_note) = match (video, info.video()) {
+                (Some(v), Some(vs)) => {
+                    let src_w = f64::from(vs.width.max(1));
+                    let src_h = f64::from(vs.height.max(1));
+                    let (out_w, out_h) = match v.max_height {
+                        Some(mh) if vs.height > mh && vs.height > 0 => {
+                            let scale = f64::from(mh) / src_h;
+                            ((src_w * scale).round().max(2.0), f64::from(mh))
+                        }
+                        _ => (src_w, src_h),
+                    };
+                    let fps = vs.frame_rate.unwrap_or(30.0).clamp(1.0, 120.0);
+                    let pixel_scale =
+                        ((out_w * out_h) / (1920.0 * 1080.0)).powf(0.85) * (fps / 30.0).powf(0.65);
+                    let crf = f64::from(v.crf());
+                    let (ref_crf, base_bps, cname) = match v.codec {
+                        VideoCodec::H264 => (23.0, 4_500_000.0, "H.264"),
+                        VideoCodec::Hevc => (26.0, 2_800_000.0, "HEVC"),
+                        VideoCodec::Av1 => (30.0, 2_000_000.0, "AV1"),
+                    };
+                    let crf_scale = 2.0_f64.powf((ref_crf - crf) / 6.0);
+                    let vbps = (base_bps * pixel_scale * crf_scale).max(64_000.0);
+                    (
+                        vbps / 8.0 * kept,
+                        Some(format!(
+                            "{cname} CRF {} · {}p",
+                            v.crf(),
+                            out_h.round() as u32
+                        )),
+                    )
+                }
+                _ => (0.0, None),
+            };
+            let (audio_bytes, audio_note) = match (audio, info.audio()) {
+                (Audio::Remove, _) => (0.0, Some("no audio".into())),
+                (Audio::Keep, Some(a)) => {
+                    let bps = a.bit_rate.map(|b| b as f64).unwrap_or_else(|| {
+                        if info.video().is_none() && info.duration > 0.0 && info.size > 0 {
+                            (info.size as f64 * 8.0 / info.duration).max(64_000.0)
+                        } else {
+                            160_000.0
+                        }
+                    });
+                    (bps / 8.0 * kept, Some("original audio".into()))
+                }
+                (Audio::Encode { codec, kbps }, Some(a)) => match codec {
+                    AudioCodec::Aac | AudioCodec::Mp3 | AudioCodec::Opus => {
+                        let k = kbps.unwrap_or(160);
+                        (
+                            f64::from(k) * 1000.0 / 8.0 * kept,
+                            Some(format!("{} {k} kbps", audio_codec_label(codec))),
+                        )
+                    }
+                    AudioCodec::Wav => {
+                        let sr = a.sample_rate.unwrap_or(44_100).max(8_000);
+                        let ch = a.channels.unwrap_or(2).clamp(1, 8);
+                        (
+                            f64::from(sr) * f64::from(ch) * 2.0 * kept + 44.0,
+                            Some(format!("PCM 16-bit · {} Hz", sr)),
+                        )
+                    }
+                    AudioCodec::Flac => {
+                        if info.video().is_none()
+                            && a.codec == "flac"
+                            && info.duration > 0.0
+                            && info.size > 0
+                        {
+                            (
+                                info.size as f64 * (kept / info.duration).clamp(0.0, 1.0),
+                                Some("Lossless FLAC".into()),
+                            )
+                        } else {
+                            let sr = a.sample_rate.unwrap_or(44_100).max(8_000);
+                            let ch = a.channels.unwrap_or(2).clamp(1, 8);
+                            (
+                                f64::from(sr) * f64::from(ch) * 2.0 * 0.58 * kept,
+                                Some("Lossless FLAC (~58% of PCM)".into()),
+                            )
+                        }
+                    }
+                },
+                (_, None) => (0.0, None),
+            };
+            let raw = video_bytes + audio_bytes;
+            if raw <= 0.0 {
+                return None;
+            }
+            let overhead = match container {
+                Container::Wav => 0.0,
+                _ => (raw * 0.01).max(4096.0),
+            };
+            let bytes = (raw + overhead).round().max(1.0) as u64;
+            let mut parts = Vec::new();
+            if let Some(v) = video_note {
+                parts.push(v);
+            }
+            if let Some(a) = audio_note {
+                parts.push(a);
+            }
+            let rough = video.is_some()
+                || matches!(
+                    audio,
+                    Audio::Encode {
+                        codec: AudioCodec::Flac,
+                        ..
+                    }
+                );
+            Some(SizeEstimate {
+                bytes,
+                original_bytes: info.size,
+                detail: parts.join(" · "),
+                rough,
+            })
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OptionsSummary {
     lead: String,
-    save_copy: Option<&'static str>,
-    replace_pill: Option<&'static str>,
+    size_note: Option<String>,
 }
 
 impl OptionsSummary {
     fn plain_text(&self) -> String {
-        if let Some(pill) = self.replace_pill {
-            format!("{} · {pill}", self.lead)
-        } else if let Some(copy) = self.save_copy {
-            format!("{} · {copy}", self.lead)
+        if let Some(size) = &self.size_note {
+            format!("{} · {size}", self.lead)
         } else {
             self.lead.clone()
         }
@@ -197,7 +360,7 @@ fn options_summary(
     exact: bool,
     settings: convert::Settings,
     source_has_video: bool,
-    replace: bool,
+    estimate: Option<&SizeEstimate>,
     compact: bool,
 ) -> OptionsSummary {
     let lead = if !exact {
@@ -209,30 +372,8 @@ fn options_summary(
     } else {
         format!("Exact cut · {}", settings.exact_summary(source_has_video))
     };
-    let (save_copy, replace_pill) = if replace {
-        (
-            None,
-            Some(if compact {
-                "Replaces original"
-            } else {
-                "Replaces original (goes to Trash)"
-            }),
-        )
-    } else {
-        (
-            Some(if compact {
-                "New copy"
-            } else {
-                "New copy next to the file"
-            }),
-            None,
-        )
-    };
-    OptionsSummary {
-        lead,
-        save_copy,
-        replace_pill,
-    }
+    let size_note = estimate.map(|e| format!("~{}", crate::query::format_size(e.bytes)));
+    OptionsSummary { lead, size_note }
 }
 
 /// Middle-elide `text` to fit within `max_width`, preserving the trailing suffix and extension.
@@ -752,33 +893,81 @@ impl Edit {
         }
     }
 
-    fn save_as_control(&mut self, ui: &mut Ui, theme: &Theme) {
-        if let Some(i) = convert::segmented_row(
-            ui,
-            theme,
-            "Save as",
-            &[("", "New copy"), ("", "Replace original")],
-            usize::from(self.replace),
-            &[],
-        ) {
-            self.replace = i == 1;
-        }
-        if self.replace {
-            ui.label(
-                RichText::new("Moves the original to the Trash. Undo brings it back.")
-                    .small()
-                    .color(theme.warning),
-            );
+    fn estimated_size_control(&self, ui: &mut Ui, theme: &Theme, estimate: Option<&SizeEstimate>) {
+        ui.add_space(if ui.min_rect().height() < 1.0 {
+            2.0
         } else {
+            6.0
+        });
+        ui.label(
+            RichText::new("Estimated size")
+                .small()
+                .strong()
+                .color(theme.text_dim),
+        );
+        let Some(est) = estimate else {
             ui.label(
-                RichText::new("Saves next to the original file.")
+                RichText::new("Size unavailable for this selection.")
                     .small()
                     .color(theme.text_dim),
+            );
+            return;
+        };
+        let est_text = format!("~{}", crate::query::format_size(est.bytes));
+        let orig_text = crate::query::format_size(est.original_bytes);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new(&est_text).strong().color(theme.text));
+            if est.original_bytes > 0 {
+                let pct = ((est.bytes as f64 - est.original_bytes as f64)
+                    / est.original_bytes as f64
+                    * 100.0)
+                    .round() as i64;
+                let (delta, color) = if pct <= -2 {
+                    (format!("−{}%", pct.unsigned_abs()), theme.success)
+                } else if pct >= 2 {
+                    (format!("+{pct}%"), theme.warning)
+                } else {
+                    ("same size".to_string(), theme.text_dim)
+                };
+                ui.label(RichText::new(delta).small().strong().color(color));
+                ui.label(
+                    RichText::new(format!("of {orig_text}"))
+                        .small()
+                        .color(theme.text_dim),
+                );
+            }
+        });
+        if est.original_bytes > 0 {
+            let ratio = (est.bytes as f32 / est.original_bytes as f32).clamp(0.0, 1.0);
+            let larger = est.bytes > est.original_bytes;
+            let bar_w = ui.available_width().clamp(60.0, 260.0);
+            let (bar, _) = ui.allocate_exact_size(vec2(bar_w, 6.0), Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(bar, 3.0, theme.text.gamma_multiply(0.10));
+            let fill_w = (bar.width() * ratio.max(0.03)).min(bar.width());
+            let fill = Rect::from_min_size(bar.min, vec2(fill_w, bar.height()));
+            painter.rect_filled(fill, 3.0, if larger { theme.warning } else { theme.accent });
+        }
+        if !est.detail.is_empty() {
+            ui.label(RichText::new(&est.detail).small().color(theme.text_dim));
+        }
+        if est.rough {
+            ui.label(
+                RichText::new("Approximate — actual size varies with scene complexity.")
+                    .small()
+                    .color(theme.text_dim.gamma_multiply(0.8)),
             );
         }
     }
 
-    fn options_body(&mut self, ui: &mut Ui, theme: &Theme, two_columns: bool) {
+    fn options_body(
+        &mut self,
+        ui: &mut Ui,
+        theme: &Theme,
+        two_columns: bool,
+        estimate: Option<&SizeEstimate>,
+    ) {
         let enc = media::encoders();
         let has_video = self.info.video().is_some();
 
@@ -824,7 +1013,7 @@ impl Edit {
                                 convert::quality_control(ui, theme, &mut self.settings, has_video);
                             }
                         }
-                        self.save_as_control(ui, theme);
+                        self.estimated_size_control(ui, theme, estimate);
                     },
                 );
             });
@@ -841,7 +1030,7 @@ impl Edit {
                     enc,
                 );
             }
-            self.save_as_control(ui, theme);
+            self.estimated_size_control(ui, theme, estimate);
         }
     }
 }
@@ -1025,7 +1214,12 @@ impl Trim {
         let field_w = measure_time_field_width(ui, edit.range.duration);
         let transport_needed = measure_transport_single_row_width(ui, edit.range.duration, field_w);
         let single_row_transport = transport_single_row(body_inner.width(), transport_needed);
-        let transport_h = if single_row_transport { 30.0 } else { 64.0 };
+        let row_h = transport_row_height(ui);
+        let transport_h = if single_row_transport {
+            row_h
+        } else {
+            row_h + 4.0 + row_h
+        };
 
         let zoomed = edit.zoom.zoomed();
         let minimap_extra = if zoomed { TL_GAP + MINIMAP_HEIGHT } else { 0.0 };
@@ -1140,7 +1334,9 @@ impl Trim {
             single_row_transport,
         );
 
-        // 4. Collapsible Options card
+        // 4. Collapsible Options card (with live estimated output size)
+        let preview_job = edit.job(&path);
+        let size_estimate = estimate_output_size(&edit.info, &preview_job);
         let measured_body_h = draw_options_card(
             &mut body_ui,
             theme,
@@ -1151,32 +1347,34 @@ impl Trim {
             opts_drawer_max_h,
             options_open,
             &path,
+            size_estimate.as_ref(),
         );
         if let Some(h) = measured_body_h {
             self.last_options_body_h = h;
         }
 
         // 5. Pinned action footer
-        let job = edit.job(&path);
-        let validation_err = edit.validation(&job);
-        let footer_content = if edit.replace {
-            FooterContent::Replace(format!(
-                "Replaces {}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-        } else {
-            FooterContent::NewCopy {
-                name: self.inputs.names.preview(&job),
-                is_video,
-                hint: (!edit.exact).then_some(validation_err.as_deref()).flatten(),
-            }
+        let mut copy_job = edit.job(&path);
+        copy_job.save = Save::NewCopy;
+        let validation_err = edit.validation(&copy_job);
+        let copy_name = self.inputs.names.preview(&copy_job);
+        let orig_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let footer_content = FooterContent::Output {
+            copy_name,
+            orig_name,
+            is_video,
+            hint: (!edit.exact).then_some(validation_err.as_deref()).flatten(),
         };
         let mut foot_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(self.widget_id.with("trim-footer"))
                 .max_rect(foot_rect.shrink2(vec2(12.0, 9.0))),
         );
-        let (clicked_cancel, clicked_save) = draw_footer(
+        let (clicked_cancel, save_choice) = draw_footer(
             &mut foot_ui,
             theme,
             footer_content,
@@ -1186,11 +1384,13 @@ impl Trim {
         if clicked_cancel {
             open = false;
         }
-        if clicked_save {
+        if let Some(choice) = save_choice {
+            edit.replace = choice == SaveChoice::Replace;
             save = true;
         }
 
         if save && validation_err.is_none() {
+            let job = edit.job(&path);
             sh.act(Action::ConvertMedia {
                 selected: self.inputs.selected.clone(),
                 jobs: vec![job],
@@ -2249,12 +2449,20 @@ fn measure_time_field_width(ui: &Ui, duration: f64) -> f32 {
     (measure_text(ui, &format_time(duration), font) + 18.0).max(58.0)
 }
 
+fn transport_row_height(ui: &Ui) -> f32 {
+    30.0_f32.max(ui.spacing().interact_size.y)
+}
+
 fn transport_button_size(ui: &Ui) -> Vec2 {
     let font = egui::TextStyle::Button.resolve(ui.style());
-    let width = measure_text(ui, &format!("{} Pause", ph::PAUSE), font);
+    let width = measure_text(ui, &format!("{} Pause", ph::PAUSE), font.clone()).max(measure_text(
+        ui,
+        &format!("{} Play", ph::PLAY),
+        font,
+    ));
     vec2(
         (width + 2. * ui.spacing().button_padding.x + 4.).ceil(),
-        30.0_f32.max(ui.spacing().interact_size.y),
+        transport_row_height(ui),
     )
 }
 
@@ -2269,24 +2477,25 @@ fn transport_clock_width(ui: &Ui, duration: f64) -> f32 {
 
 fn measure_transport_single_row_width(ui: &Ui, duration: f64, field_w: f32) -> f32 {
     let body = egui::TextStyle::Body.resolve(ui.style());
+    let mark_font = FontId::proportional(12.0);
     let small = egui::TextStyle::Small.resolve(ui.style());
+    let pad = 2.0 * ui.spacing().button_padding.x;
     let sample_t = format_time(duration);
     let total_t = total_time(duration);
     let play_w = transport_button_size(ui).x;
-    let clock_w = transport_clock_width(ui, duration)
-        + measure_text(ui, &format!("/ {total_t}"), body.clone())
-        + 3.;
-    let marks_w = measure_text(ui, "Set start", body.clone())
-        + 18.0
+    let clock_w =
+        transport_clock_width(ui, duration) + measure_text(ui, &format!("/ {total_t}"), body) + 3.;
+    let marks_w = measure_text(ui, "Set start", mark_font.clone())
+        + pad
         + field_w
         + 4.0
         + 10.0
-        + measure_text(ui, "Set end", body)
-        + 18.0
+        + measure_text(ui, "Set end", mark_font)
+        + pad
         + field_w
         + 4.0;
-    let keeps_w = measure_text(ui, &format!("Keeps {sample_t} of {total_t}"), small) + 12.0;
-    play_w + clock_w + marks_w + keeps_w + 42.0
+    let keeps_w = measure_text(ui, &format!("Keeps {sample_t} of {total_t}"), small) + 16.0;
+    play_w + clock_w + marks_w + keeps_w + 46.0
 }
 
 fn draw_transport_row(
@@ -2300,6 +2509,7 @@ fn draw_transport_row(
 ) {
     let duration = edit.range.duration;
     let playing = status.loaded && !status.paused && !status.eof;
+    let row_h = transport_row_height(ui);
 
     let draw_play = |ui: &mut Ui, edit: &mut Edit| {
         let label = if playing {
@@ -2309,12 +2519,40 @@ fn draw_transport_row(
         };
         let can_play = status.loaded && status.error.is_none();
         let size = transport_button_size(ui);
-        let button = egui::Button::new(RichText::new(label).color(theme.text))
-            .fill(theme.surface)
-            .stroke(Stroke::new(1.0, theme.separator))
-            .corner_radius(6.0)
-            .truncate();
-        let btn = ui.add_enabled(can_play, |ui: &mut Ui| ui.add_sized(size, button));
+        // Fixed-size custom paint avoids egui's stroke/padding delta between inactive and active
+        // button states, so pressing Play/Pause never shifts the rows below by 2 pt.
+        let btn = ui
+            .add_enabled_ui(can_play, |ui| {
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                if ui.is_rect_visible(rect) {
+                    let pressed = response.is_pointer_button_down_on();
+                    let fill = if !can_play {
+                        theme.surface.gamma_multiply(0.75)
+                    } else if pressed {
+                        theme.accent.gamma_multiply(0.32)
+                    } else if response.hovered() {
+                        theme.hover
+                    } else {
+                        theme.surface
+                    };
+                    let stroke = if response.has_focus() {
+                        Stroke::new(1.5, theme.cursor)
+                    } else if pressed {
+                        Stroke::new(1.0, theme.accent.gamma_multiply(0.6))
+                    } else {
+                        Stroke::new(1.0, theme.separator)
+                    };
+                    let text_color = if can_play { theme.text } else { theme.text_dim };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 6.0, fill);
+                    painter.rect_stroke(rect, 6.0, stroke, StrokeKind::Inside);
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let galley = painter.layout_no_wrap(label, font, text_color);
+                    painter.galley(rect.center() - galley.size() * 0.5, galley, text_color);
+                }
+                response
+            })
+            .inner;
         btn.widget_info(|| {
             WidgetInfo::labeled(
                 WidgetType::Button,
@@ -2348,7 +2586,12 @@ fn draw_transport_row(
                 .halign(egui::Align::Min)
                 .truncate(),
             );
-            ui.label(RichText::new(format!("/ {}", total_time(duration))).color(theme.text_dim));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("/ {}", total_time(duration))).color(theme.text_dim),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
     };
 
@@ -2415,7 +2658,7 @@ fn draw_transport_row(
 
     if single_row {
         ui.horizontal(|ui| {
-            ui.set_min_height(30.0);
+            ui.set_min_height(row_h);
             ui.spacing_mut().item_spacing.x = 8.0;
             draw_play(ui, edit);
             draw_clock(ui);
@@ -2433,13 +2676,22 @@ fn draw_transport_row(
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
-                ui.label(
-                    RichText::new(format!("of {total_text}"))
-                        .small()
-                        .color(theme.text_dim),
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("of {total_text}"))
+                            .small()
+                            .color(theme.text_dim),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
                 );
-                ui.label(RichText::new(&kept_text).small().strong().color(theme.text));
-                ui.label(RichText::new("Keeps").small().color(theme.text_dim));
+                ui.add(
+                    egui::Label::new(RichText::new(&kept_text).small().strong().color(theme.text))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new("Keeps").small().color(theme.text_dim))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
             });
         });
     } else {
@@ -2447,18 +2699,26 @@ fn draw_transport_row(
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.horizontal(|ui| {
-                ui.set_min_height(30.0);
+                ui.set_min_height(row_h);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 draw_play(ui, edit);
                 draw_clock(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(RichText::new(&kept_text).small().strong().color(theme.text));
-                    ui.label(RichText::new("Keeps").small().color(theme.text_dim));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&kept_text).small().strong().color(theme.text),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new("Keeps").small().color(theme.text_dim))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
                 });
             });
             ui.horizontal(|ui| {
-                ui.set_min_height(28.0);
+                ui.set_min_height(row_h);
                 draw_mark(ui, edit, Handle::Start);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     draw_mark(ui, edit, Handle::End);
@@ -2490,8 +2750,9 @@ fn draw_options_card(
     drawer_max_h: f32,
     options_open: &mut bool,
     path: &Path,
+    estimate: Option<&SizeEstimate>,
 ) -> Option<f32> {
-    let summary = options_summary(edit.exact, edit.settings, is_video, edit.replace, compact);
+    let summary = options_summary(edit.exact, edit.settings, is_video, estimate, compact);
     let mut measured_body_h = None;
 
     egui::Frame::new()
@@ -2584,7 +2845,7 @@ fn draw_options_card(
                 theme.text,
             );
 
-            // Middle summary text (and warning pill when Replace original is active)
+            // Middle summary text (mode + estimated output size)
             let sum_left = inner.left() + 23.0;
             let sum_right = (opts_x - 10.0).max(sum_left + 1.0);
             let sum_rect =
@@ -2593,71 +2854,30 @@ fn draw_options_card(
             let sum_font = FontId::proportional(12.5);
             let mut x = sum_left;
 
-            if let Some(pill) = summary.replace_pill {
-                // Measure pill first so it stays visible even when summary gets tight!
-                let pill_font = FontId::proportional(11.5);
-                let pill_text = format!("{} {pill}", ph::WARNING);
-                let pill_galley = sum_painter.layout_no_wrap(pill_text, pill_font, theme.warning);
-                let pill_w = pill_galley.size().x + 14.0;
-                let pill_h = (pill_galley.size().y + 5.0).min(24.0);
-                let sep_galley =
-                    sum_painter.layout_no_wrap(" · ".into(), sum_font.clone(), theme.text_dim);
-                let max_lead_w = (sum_right - x - pill_w - sep_galley.size().x).max(0.0);
-                if max_lead_w > 24.0 {
-                    let lead = middle_elide(&summary.lead, max_lead_w, |s| {
-                        sum_painter
-                            .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
-                            .size()
-                            .x
-                    });
-                    let lg = sum_painter.layout_no_wrap(lead, sum_font.clone(), theme.text);
-                    let lw = lg.size().x;
-                    sum_painter.galley(pos2(x, cy - lg.size().y * 0.5), lg, theme.text);
-                    x += lw;
-                    let sw = sep_galley.size().x;
-                    sum_painter.galley(
-                        pos2(x, cy - sep_galley.size().y * 0.5),
-                        sep_galley,
-                        theme.text_dim,
-                    );
-                    x += sw;
-                }
-                let pill_rect = Rect::from_min_size(
-                    pos2(x, cy - pill_h * 0.5),
-                    vec2(pill_w.min((sum_right - x).max(1.0)), pill_h),
-                );
-                sum_painter.rect_filled(pill_rect, 5.0, theme.warning.linear_multiply(0.16));
-                sum_painter.galley(
-                    pos2(pill_rect.left() + 7.0, cy - pill_galley.size().y * 0.5),
-                    pill_galley,
-                    theme.warning,
-                );
+            let lead_g =
+                sum_painter.layout_no_wrap(summary.lead.clone(), sum_font.clone(), theme.text);
+            let size_str = summary
+                .size_note
+                .as_deref()
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default();
+            let size_g = sum_painter.layout_no_wrap(size_str, sum_font.clone(), theme.text_dim);
+            let avail = sum_right - x;
+            if lead_g.size().x + size_g.size().x <= avail {
+                let lw = lead_g.size().x;
+                sum_painter.galley(pos2(x, cy - lead_g.size().y * 0.5), lead_g, theme.text);
+                x += lw;
+                sum_painter.galley(pos2(x, cy - size_g.size().y * 0.5), size_g, theme.text_dim);
             } else {
-                let lead_g =
-                    sum_painter.layout_no_wrap(summary.lead.clone(), sum_font.clone(), theme.text);
-                let save_str = summary
-                    .save_copy
-                    .map(|c| format!(" · {c}"))
-                    .unwrap_or_default();
-                let save_g =
-                    sum_painter.layout_no_wrap(save_str.clone(), sum_font.clone(), theme.text_dim);
-                let avail = sum_right - x;
-                if lead_g.size().x + save_g.size().x <= avail {
-                    let lw = lead_g.size().x;
-                    sum_painter.galley(pos2(x, cy - lead_g.size().y * 0.5), lead_g, theme.text);
-                    x += lw;
-                    sum_painter.galley(pos2(x, cy - save_g.size().y * 0.5), save_g, theme.text_dim);
-                } else {
-                    let combined = summary.plain_text();
-                    let elided = middle_elide(&combined, avail, |s| {
-                        sum_painter
-                            .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
-                            .size()
-                            .x
-                    });
-                    let g = sum_painter.layout_no_wrap(elided, sum_font, theme.text);
-                    sum_painter.galley(pos2(x, cy - g.size().y * 0.5), g, theme.text);
-                }
+                let combined = summary.plain_text();
+                let elided = middle_elide(&combined, avail, |s| {
+                    sum_painter
+                        .layout_no_wrap(s.to_string(), sum_font.clone(), theme.text)
+                        .size()
+                        .x
+                });
+                let g = sum_painter.layout_no_wrap(elided, sum_font, theme.text);
+                sum_painter.galley(pos2(x, cy - g.size().y * 0.5), g, theme.text);
             }
 
             // Expanded options drawer
@@ -2680,7 +2900,7 @@ fn draw_options_card(
                             })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                edit.options_body(ui, theme, two_cols);
+                                edit.options_body(ui, theme, two_cols, estimate);
                                 if edit.exact
                                     && let Some(err) = edit.validation(&edit.job(path))
                                 {
@@ -2696,14 +2916,20 @@ fn draw_options_card(
     measured_body_h
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveChoice {
+    Replace,
+    Copy,
+}
+
 enum FooterContent<'a> {
     Loading(&'a str),
-    NewCopy {
-        name: String,
+    Output {
+        copy_name: String,
+        orig_name: String,
         is_video: bool,
         hint: Option<&'a str>,
     },
-    Replace(String),
 }
 
 fn draw_footer(
@@ -2712,13 +2938,15 @@ fn draw_footer(
     content: FooterContent<'_>,
     can_save: bool,
     disabled_reason: Option<&str>,
-) -> (bool, bool) {
+) -> (bool, Option<SaveChoice>) {
     let mut cancel = false;
-    let mut save = false;
+    let mut save_choice = None;
     let row_rect = ui.max_rect();
 
-    // Right-aligned Cancel and Save buttons (30 pt high)
-    let btns_w = 72.0 + 8.0 + 72.0;
+    // Right-aligned Cancel and Save ⌄ buttons (30 pt high)
+    let cancel_w = 72.0;
+    let save_w = 88.0;
+    let btns_w = cancel_w + 8.0 + save_w;
     let btns_rect = Rect::from_min_max(
         pos2(
             (row_rect.right() - btns_w).max(row_rect.left()),
@@ -2738,7 +2966,7 @@ fn draw_footer(
         egui::Button::new(RichText::new("Cancel").color(theme.text))
             .fill(theme.text.gamma_multiply(0.08))
             .corner_radius(6.0)
-            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
+            .min_size(vec2(cancel_w, FOOTER_BTN_HEIGHT)),
     );
     if clicked(back) {
         cancel = true;
@@ -2756,16 +2984,53 @@ fn draw_footer(
     };
     let mut go = btns_ui.add_enabled(
         can_save,
-        egui::Button::new(RichText::new("Save").strong().color(save_fg))
-            .fill(save_fill)
-            .corner_radius(6.0)
-            .min_size(vec2(72.0, FOOTER_BTN_HEIGHT)),
+        egui::Button::new(
+            RichText::new(format!("Save  {}", ph::CARET_DOWN))
+                .strong()
+                .color(save_fg),
+        )
+        .fill(save_fill)
+        .corner_radius(6.0)
+        .min_size(vec2(save_w, FOOTER_BTN_HEIGHT)),
     );
+    go.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can_save, "Save"));
     if let Some(reason) = disabled_reason {
         go = go.on_disabled_hover_text(reason);
     }
-    if clicked(go) {
-        save = true;
+    if can_save {
+        let (replace_tip, copy_tip) = match &content {
+            FooterContent::Output {
+                copy_name,
+                orig_name,
+                ..
+            } => (
+                format!("Replace {orig_name} (original moves to Trash; Undo restores it)"),
+                format!("Save a new copy as {copy_name}"),
+            ),
+            FooterContent::Loading(_) => (
+                "Replace original (moves original to Trash; Undo restores it)".to_string(),
+                "Save a new copy next to the original file".to_string(),
+            ),
+        };
+        menu::popup(
+            egui::Popup::menu(&go).align(egui::RectAlign::TOP_END),
+            |ui| {
+                let save_orig = ui
+                    .add(Row::new(ph::FLOPPY_DISK, "Save").trailing("Replace"))
+                    .on_hover_text(replace_tip);
+                if save_orig.clicked() {
+                    save_choice = Some(SaveChoice::Replace);
+                    ui.close();
+                }
+                let save_copy = ui
+                    .add(Row::new(ph::COPY, "Save as copy").trailing("New file"))
+                    .on_hover_text(copy_tip);
+                if save_copy.clicked() {
+                    save_choice = Some(SaveChoice::Copy);
+                    ui.close();
+                }
+            },
+        );
     }
 
     // Left-aligned single-line middle-elided output filename
@@ -2792,31 +3057,11 @@ fn draw_footer(
                 );
             }
         }
-        FooterContent::Replace(full) => {
-            painter.text(
-                pos2(left_rect.left(), cy),
-                Align2::LEFT_CENTER,
-                ph::WARNING,
-                FontId::proportional(14.0),
-                theme.warning,
-            );
-            let text_left = left_rect.left() + 20.0;
-            let avail = (left_rect.right() - text_left).max(1.0);
-            let elided = middle_elide(&full, avail, |s| measure_text(ui, s, font.clone()));
-            painter.text(
-                pos2(text_left, cy),
-                Align2::LEFT_CENTER,
-                &elided,
-                font,
-                theme.warning,
-            );
-            ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
-                .on_hover_text(full);
-        }
-        FooterContent::NewCopy {
-            name,
+        FooterContent::Output {
+            copy_name,
             is_video,
             hint,
+            ..
         } => {
             let icon = if is_video {
                 ph::FILE_VIDEO
@@ -2833,14 +3078,14 @@ fn draw_footer(
             let text_left = left_rect.left() + 20.0;
             let avail = (left_rect.right() - text_left).max(1.0);
             let display_full = if let Some(hint) = hint {
-                let with_hint = format!("{name} · {hint}");
+                let with_hint = format!("{copy_name} · {hint}");
                 if measure_text(ui, &with_hint, font.clone()) <= avail {
                     with_hint
                 } else {
-                    name.clone()
+                    copy_name.clone()
                 }
             } else {
-                name.clone()
+                copy_name.clone()
             };
             let elided = middle_elide(&display_full, avail, |s| measure_text(ui, s, font.clone()));
             painter.text(
@@ -2851,15 +3096,15 @@ fn draw_footer(
                 theme.text.linear_multiply(0.88),
             );
             let tip = match hint {
-                Some(h) => format!("{name}\n{h}"),
-                None => name,
+                Some(h) => format!("{copy_name}\n{h}"),
+                None => copy_name,
             };
             ui.interact(left_rect, ui.id().with("trim-footer-name"), Sense::hover())
                 .on_hover_text(tip);
         }
     }
 
-    (cancel, save)
+    (cancel, save_choice)
 }
 
 pub(super) fn pause(player: &Player) {
@@ -3115,53 +3360,116 @@ mod tests {
 
     #[test]
     fn transport_geometry_is_independent_of_playback_state() {
-        let ctx = egui::Context::default();
-        crate::ui::install_fonts(&ctx);
-        let theme = Theme::cockpit_dark();
-        let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
-        for width in [340., 750.] {
-            let mut draw = |paused| {
-                let status = Status {
-                    loaded: true,
-                    paused,
-                    position: if paused { 1. } else { 23.9 },
-                    ..Default::default()
-                };
-                let player = Player::with_test_status(status.clone());
-                let mut output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 120.))),
+        let desktop = crate::desktop::DesktopSettings::default();
+        for (density, fs, ppp) in [
+            (0u8, 13.0f32, 1.0f32),
+            (1, 14.7, 1.0),
+            (1, 14.7, 1.25),
+            (1, 16.0, 1.25),
+            (2, 14.7, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            crate::ui::install_fonts(&ctx);
+            let cfg = crate::config::Config {
+                density,
+                ui_font_size: fs,
+                ui_font_follow_system: false,
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &cfg, &desktop);
+            ctx.set_pixels_per_point(ppp);
+            let mut edit = Edit::new(sample_video_info(), Path::new("clip.mp4")).unwrap();
+            for width in (320..=820).step_by(20) {
+                let width = width as f32;
+                let mut draw = |paused: bool, pos: f64, pointer: Option<(egui::Pos2, bool)>| {
+                    let status = Status {
+                        loaded: true,
+                        paused,
+                        position: pos,
                         ..Default::default()
-                    },
-                    |ui| {
-                        let field = measure_time_field_width(ui, edit.range.duration);
-                        let single = transport_single_row(
-                            width,
-                            measure_transport_single_row_width(ui, edit.range.duration, field),
-                        );
-                        draw_transport_row(ui, &theme, &mut edit, &player, &status, field, single);
-                        ui.label("Options");
-                    },
-                );
-                output.textures_delta.clear();
-                let mut rects = Vec::new();
-                let mut labels = Vec::new();
-                for shape in output.shapes {
-                    match shape.shape {
-                        egui::Shape::Rect(r) => rects.push(r.rect),
-                        egui::Shape::Text(t)
-                            if !t.galley.text().contains("Play")
-                                && !t.galley.text().contains("Pause") =>
-                        {
-                            labels.push(t.pos)
+                    };
+                    let player = Player::with_test_status(status.clone());
+                    let mut events = Vec::new();
+                    if let Some((p, down)) = pointer {
+                        events.push(egui::Event::PointerMoved(p));
+                        if down {
+                            events.push(egui::Event::PointerButton {
+                                pos: p,
+                                button: egui::PointerButton::Primary,
+                                pressed: true,
+                                modifiers: Default::default(),
+                            });
                         }
-                        _ => {}
+                    }
+                    let mut opts_y = None;
+                    let mut play_rect = None;
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                vec2(width, 200.),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_max_width(width);
+                            let field = measure_time_field_width(ui, edit.range.duration);
+                            let single = transport_single_row(
+                                width,
+                                measure_transport_single_row_width(ui, edit.range.duration, field),
+                            );
+                            let top = ui.cursor().top();
+                            draw_transport_row(
+                                ui, &theme, &mut edit, &player, &status, field, single,
+                            );
+                            play_rect =
+                                Some(Rect::from_min_size(pos2(20., top + 10.), vec2(40., 20.)));
+                            opts_y = Some(ui.cursor().top());
+                            ui.label("Options");
+                        },
+                    );
+                    output.textures_delta.clear();
+                    let mut rects = Vec::new();
+                    let mut labels = Vec::new();
+                    for shape in output.shapes {
+                        match shape.shape {
+                            egui::Shape::Rect(r) => rects.push(r.rect),
+                            egui::Shape::Text(t)
+                                if !t.galley.text().contains("Play")
+                                    && !t.galley.text().contains("Pause")
+                                    && !t.galley.text().contains(':') =>
+                            {
+                                labels.push((t.galley.text().to_owned(), t.pos))
+                            }
+                            _ => {}
+                        }
+                    }
+                    (opts_y.unwrap(), rects, labels, play_rect.unwrap().center())
+                };
+                // Warmup frame so egui stabilizes child widths
+                let _ = draw(true, 14.8, None);
+                let base = draw(true, 14.8, None);
+                let hover = draw(true, 14.8, Some((base.3, false)));
+                let press = draw(true, 14.8, Some((base.3, true)));
+                let playing = draw(false, 23.9, None);
+                let playing_hover = draw(false, 23.9, Some((base.3, false)));
+                let playing_start = draw(false, 0.0, None);
+                for (tag, other) in [
+                    ("hover", hover),
+                    ("press", press),
+                    ("playing", playing),
+                    ("playing_hover", playing_hover),
+                    ("playing_start", playing_start),
+                ] {
+                    if base.0 != other.0 || base.1 != other.1 || base.2 != other.2 {
+                        panic!(
+                            "MISMATCH ({tag}) at density={density} fs={fs} ppp={ppp} width={width}\n  base opts_y={} rects={:?} labels={:?}\n  {tag} opts_y={} rects={:?} labels={:?}",
+                            base.0, base.1, base.2, other.0, other.1, other.2
+                        );
                     }
                 }
-                assert!(!rects.is_empty() && !labels.is_empty());
-                (rects, labels)
-            };
-            assert_eq!(draw(true), draw(false));
+            }
         }
     }
 
@@ -3339,7 +3647,7 @@ mod tests {
                         error.is_none(),
                         error.as_deref(),
                     );
-                    saved |= save;
+                    saved |= save.is_some();
                 },
             )
             .textures_delta
@@ -3453,31 +3761,42 @@ mod tests {
     }
 
     #[test]
-    fn options_summary_covers_all_modes_and_replace_warning() {
+    fn options_summary_covers_all_modes_and_size_estimates() {
         let s = convert::Settings::default();
+        let est = SizeEstimate {
+            bytes: 4_200_000,
+            original_bytes: 10_000_000,
+            detail: "Stream copy".into(),
+            rough: false,
+        };
         assert_eq!(
-            options_summary(false, s, true, false, false).plain_text(),
-            "Fast cut, no quality loss · New copy next to the file"
+            options_summary(false, s, true, Some(&est), false).plain_text(),
+            format!(
+                "Fast cut, no quality loss · ~{}",
+                crate::query::format_size(est.bytes)
+            )
         );
         assert_eq!(
-            options_summary(false, s, true, false, true).plain_text(),
-            "Fast cut · New copy"
+            options_summary(false, s, true, Some(&est), true).plain_text(),
+            format!("Fast cut · ~{}", crate::query::format_size(est.bytes))
         );
         assert_eq!(
-            options_summary(false, s, true, true, false).plain_text(),
-            "Fast cut, no quality loss · Replaces original (goes to Trash)"
+            options_summary(false, s, true, None, false).plain_text(),
+            "Fast cut, no quality loss"
         );
         assert_eq!(
-            options_summary(false, s, true, true, true).plain_text(),
-            "Fast cut · Replaces original"
+            options_summary(true, s, true, Some(&est), false).plain_text(),
+            format!(
+                "Exact cut · MP4 (H.264), Good · ~{}",
+                crate::query::format_size(est.bytes)
+            )
         );
         assert_eq!(
-            options_summary(true, s, true, false, false).plain_text(),
-            "Exact cut · MP4 (H.264), Good · New copy next to the file"
-        );
-        assert_eq!(
-            options_summary(true, s, false, false, false).plain_text(),
-            "Exact cut · MP3, Good · New copy next to the file"
+            options_summary(true, s, false, Some(&est), false).plain_text(),
+            format!(
+                "Exact cut · MP3, Good · ~{}",
+                crate::query::format_size(est.bytes)
+            )
         );
         assert_eq!(
             fast_unavailable_note(true),
@@ -3487,6 +3806,185 @@ mod tests {
             fast_unavailable_note(false),
             "This audio format can't be cut without re-encoding."
         );
+    }
+
+    #[test]
+    fn estimated_size_scales_monotonically_with_trim_codec_quality_and_resolution() {
+        let video = sample_video_info();
+        let half_copy = Job {
+            source: "clip.mp4".into(),
+            trim: Some((0.0, video.duration * 0.5)),
+            mode: Mode::Copy {
+                container: Container::Mp4,
+            },
+            save: Save::NewCopy,
+        };
+        let copy_est = estimate_output_size(&video, &half_copy).unwrap();
+        assert_eq!(copy_est.bytes, video.size / 2);
+        assert!(!copy_est.rough);
+
+        let enc_job = |codec, quality, max_height, audio| Job {
+            source: "clip.mp4".into(),
+            trim: Some((0.0, 20.0)),
+            mode: Mode::Encode {
+                video: Some(media::Video {
+                    codec,
+                    quality,
+                    max_height,
+                }),
+                audio,
+                container: if codec == VideoCodec::Av1 {
+                    Container::Webm
+                } else {
+                    Container::Mp4
+                },
+            },
+            save: Save::NewCopy,
+        };
+        let aac = Audio::Encode {
+            codec: AudioCodec::Aac,
+            kbps: Some(160),
+        };
+        let h264_hi = estimate_output_size(&video, &enc_job(VideoCodec::H264, 90, None, aac))
+            .unwrap()
+            .bytes;
+        let h264_mid = estimate_output_size(&video, &enc_job(VideoCodec::H264, 65, None, aac))
+            .unwrap()
+            .bytes;
+        let h264_lo = estimate_output_size(&video, &enc_job(VideoCodec::H264, 25, None, aac))
+            .unwrap()
+            .bytes;
+        let h264_720 = estimate_output_size(&video, &enc_job(VideoCodec::H264, 65, Some(720), aac))
+            .unwrap()
+            .bytes;
+        let h264_no_audio =
+            estimate_output_size(&video, &enc_job(VideoCodec::H264, 65, None, Audio::Remove))
+                .unwrap()
+                .bytes;
+        let hevc_mid = estimate_output_size(&video, &enc_job(VideoCodec::Hevc, 65, None, aac))
+            .unwrap()
+            .bytes;
+        let av1_mid = estimate_output_size(&video, &enc_job(VideoCodec::Av1, 65, None, aac))
+            .unwrap()
+            .bytes;
+        assert!(h264_hi > h264_mid && h264_mid > h264_lo);
+        assert!(h264_mid > h264_720);
+        assert!(h264_mid > h264_no_audio);
+        assert!(h264_mid > hevc_mid && hevc_mid > av1_mid);
+
+        let audio = sample_audio_info();
+        let wav = estimate_output_size(
+            &audio,
+            &Job {
+                source: "track.flac".into(),
+                trim: Some((0.0, 10.0)),
+                mode: Mode::Encode {
+                    video: None,
+                    audio: Audio::Encode {
+                        codec: AudioCodec::Wav,
+                        kbps: None,
+                    },
+                    container: Container::Wav,
+                },
+                save: Save::NewCopy,
+            },
+        )
+        .unwrap();
+        assert_eq!(wav.bytes, 48_000 * 2 * 2 * 10 + 44);
+        assert!(!wav.rough);
+    }
+
+    #[test]
+    fn save_dropdown_exposes_save_and_save_as_copy() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = Theme::cockpit_dark();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 240.0));
+        let run = |events: Vec<egui::Event>| {
+            let mut choice = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let foot = Rect::from_min_max(pos2(12.0, 190.0), pos2(408.0, 230.0));
+                    let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(foot));
+                    let (_, picked) = draw_footer(
+                        &mut foot_ui,
+                        &theme,
+                        FooterContent::Output {
+                            copy_name: "clip (trimmed).mp4".into(),
+                            orig_name: "clip.mp4".into(),
+                            is_video: true,
+                            hint: None,
+                        },
+                        true,
+                        None,
+                    );
+                    choice = picked;
+                },
+            );
+            output.textures_delta.clear();
+            let texts: Vec<(String, egui::Pos2)> = output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                    _ => None,
+                })
+                .collect();
+            (choice, texts)
+        };
+        let click = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        // Initial frame: Save dropdown button present, menu closed.
+        let (c0, texts0) = run(vec![]);
+        assert_eq!(c0, None);
+        let save_pos = texts0
+            .iter()
+            .find(|(t, _)| t.starts_with("Save"))
+            .expect("Save button label")
+            .1;
+        // Click Save ⌄ to open menu; both "Save" and "Save as copy" appear.
+        let (c1, _) = run(click(save_pos + vec2(10.0, 6.0)));
+        assert_eq!(c1, None);
+        let (_, texts_open) = run(vec![]);
+        let copy_pos = texts_open
+            .iter()
+            .find(|(t, _)| t == "Save as copy")
+            .expect("Save as copy menu row")
+            .1;
+        let replace_pos = texts_open
+            .iter()
+            .find(|(t, _)| t == "Save")
+            .expect("Save menu row")
+            .1;
+        // Click "Save as copy"
+        let (c_copy, _) = run(click(copy_pos + vec2(10.0, 6.0)));
+        assert_eq!(c_copy, Some(SaveChoice::Copy));
+        // Let the popup finish closing, then re-open and click "Save" (replace original)
+        let _ = run(vec![]);
+        let _ = run(click(save_pos + vec2(10.0, 6.0)));
+        let _ = run(vec![]);
+        let (c_replace, _) = run(click(replace_pos + vec2(10.0, 6.0)));
+        assert_eq!(c_replace, Some(SaveChoice::Replace));
     }
 
     #[test]
