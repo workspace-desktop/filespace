@@ -183,12 +183,14 @@ pub enum UndoRecord {
     /// Exact trash entries created by the op (trash jobs); undo restores exactly these,
     /// never merely the newest entry with the same original path.
     TrashEntries(Vec<TrashRef>),
-    /// A copy/move that overwrote existing items (whose old versions went to the Trash).
-    /// Undo moves `moves` back and trashes `created` first, then restores `replaced`.
+    /// A copy/move/replacement that overwrote or replaced existing items (whose old versions
+    /// went to the Trash). Undo moves `moves` back and trashes `created` first, then restores
+    /// `replaced`. `remapped` holds `(new, old)` path changes for replacements whose path changed.
     Replaced {
         moves: Vec<(PathBuf, PathBuf)>,
         created: Vec<(PathBuf, Ident)>,
         replaced: Vec<TrashRef>,
+        remapped: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -222,11 +224,12 @@ enum Task {
     MoveBack(Vec<(PathBuf, PathBuf)>),
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
-    /// Undo of an overwriting copy/move (see `UndoRecord::Replaced`).
+    /// Undo of an overwriting copy/move/replacement (see `UndoRecord::Replaced`).
     UndoReplaced {
         moves: Vec<(PathBuf, PathBuf)>,
         created: Vec<PathBuf>,
         replaced: Vec<TrashRef>,
+        remapped: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -466,6 +469,7 @@ impl OpService {
                 moves,
                 created,
                 replaced,
+                remapped,
             } => {
                 let paths = created.iter().map(|(path, _)| path.clone()).collect();
                 pinned = created;
@@ -473,6 +477,7 @@ impl OpService {
                     moves,
                     created: paths,
                     replaced,
+                    remapped,
                 }
             }
         };
@@ -776,6 +781,8 @@ struct Runner<'a> {
     undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
+    /// Non-move path remappings `(new, old)` (e.g. replacement conversions changing extension).
+    remapped: Vec<(PathBuf, PathBuf)>,
     /// Old destinations that an overwrite moved to the trash.
     undo_replaced: Vec<TrashRef>,
     trashed: Vec<TrashRef>,
@@ -805,6 +812,7 @@ impl<'a> Runner<'a> {
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
             undo_renames: Vec::new(),
+            remapped: Vec::new(),
             undo_replaced: Vec::new(),
             trashed: Vec::new(),
             progressed: false,
@@ -861,7 +869,12 @@ impl<'a> Runner<'a> {
             state,
             touched_dirs: touched,
             created,
-            remapped: r.undo_moves.into_iter().chain(r.undo_renames).collect(),
+            remapped: r
+                .undo_moves
+                .into_iter()
+                .chain(r.undo_renames)
+                .chain(r.remapped)
+                .collect(),
             undo,
         });
         crate::ui::wake::request(ctx);
@@ -994,6 +1007,7 @@ impl<'a> Runner<'a> {
             moves: self.undo_moves.clone(),
             created: self.undo_created.clone(),
             replaced: self.undo_replaced.clone(),
+            remapped: self.remapped.clone(),
         };
         let rec = match task {
             Task::Req(OpRequest::Copy { .. })
@@ -1034,6 +1048,7 @@ impl<'a> Runner<'a> {
                 moves,
                 created,
                 replaced,
+                ..
             } => moves.is_empty() && created.is_empty() && replaced.is_empty(),
         };
         (!empty).then_some(rec)
@@ -1112,6 +1127,7 @@ impl<'a> Runner<'a> {
                 moves,
                 created,
                 replaced,
+                remapped,
             } => {
                 // vacate the destinations first, then bring the replaced items back
                 self.move_back(&moves);
@@ -1121,6 +1137,11 @@ impl<'a> Runner<'a> {
                 if !self.canceled() {
                     let rev: Vec<TrashRef> = replaced.into_iter().rev().collect();
                     self.restore_exact(&rev);
+                }
+                for (new, old) in remapped {
+                    if !exists_nofollow(&new) && exists_nofollow(&old) {
+                        self.remapped.push((old, new));
+                    }
                 }
                 None
             }
@@ -2383,6 +2404,14 @@ impl<'a> Runner<'a> {
                 Ok(receipt) => {
                     self.progressed = true;
                     self.touch(job.source.parent());
+                    if let Err(e) = stage.restore_source_permissions()
+                        && !ident::lacks_unix_perms(stage.path())
+                    {
+                        self.err(
+                            &dest,
+                            format!("Permissions could not be preserved: {}", io_msg(&e)),
+                        );
+                    }
                     let published = stage.publish(&dest);
                     if let Some(r) = receipt {
                         if published.is_ok() || self.restore_ref(&r).is_err() {
@@ -2392,11 +2421,19 @@ impl<'a> Runner<'a> {
                         self.err(&job.source,"Original is in the Trash; restore it manually because its entry could not be identified");
                     }
                     match published {
-                        Ok(()) => return Ok((dest, output_id)),
-                        Err(e) => self.err(
-                            &dest,
-                            format!("Could not publish replacement ({e}); saving a new copy"),
-                        ),
+                        Ok(()) => {
+                            if dest != job.source {
+                                self.remapped.push((dest.clone(), job.source.clone()));
+                            }
+                            return Ok((dest, output_id));
+                        }
+                        Err(e) => {
+                            let _ = stage.make_private();
+                            self.err(
+                                &dest,
+                                format!("Could not publish replacement ({e}); saving a new copy"),
+                            );
+                        }
                     }
                 }
                 Err(e) => self.err(
@@ -3309,6 +3346,7 @@ mod tests {
             moves,
             created,
             replaced,
+            ..
         }) = d.undo.clone()
         else {
             panic!("{:?}", d.undo)
@@ -4133,6 +4171,7 @@ mod tests {
             moves,
             created,
             replaced,
+            ..
         }) = d.undo.clone()
         else {
             panic!("{:?}", d.undo)

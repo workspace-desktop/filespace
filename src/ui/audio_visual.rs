@@ -47,12 +47,19 @@ pub const TOO_LONG: &str =
 const H: usize = 320;
 pub(crate) const VISUAL_H: usize = H;
 type ResultSlot = Arc<Mutex<Option<Result<egui::TextureHandle, String>>>>;
-type Pixels = Arc<Mutex<Option<Result<Vec<u8>, String>>>>;
+
+enum DetailOutput {
+    Pixels(Vec<u8>),
+    Err,
+    Dropped,
+}
+type DetailPixels = Arc<Mutex<Option<DetailOutput>>>;
 
 enum SlotOutput {
     Pixels(Vec<u8>),
     Prefetched,
     Err(String),
+    Dropped,
 }
 type SlotPixels = Arc<Mutex<Option<SlotOutput>>>;
 
@@ -70,6 +77,7 @@ fn upload(ctx: &egui::Context, name: &str, width: usize, rgba: &[u8]) -> egui::T
 pub struct AudioVisual {
     key: Option<(PathBuf, AudioView)>,
     cancel: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
     job_id: Option<u64>,
     result: ResultSlot,
 }
@@ -89,6 +97,9 @@ impl AudioVisual {
         if mode != AudioView::None && duration <= 0. {
             return;
         }
+        if self.dropped.swap(false, Ordering::Relaxed) {
+            self.key = None;
+        }
         let key = (path.to_path_buf(), mode);
         if self.key.as_ref() == Some(&key) {
             return;
@@ -100,6 +111,7 @@ impl AudioVisual {
             client.cancel(id);
         }
         self.cancel = Arc::new(AtomicBool::new(false));
+        self.dropped = Arc::new(AtomicBool::new(false));
         self.result = Arc::new(Mutex::new(None));
         self.key = Some(key.clone());
         if mode == AudioView::None {
@@ -109,7 +121,12 @@ impl AudioVisual {
             *self.result.lock().unwrap() = Some(Err(TOO_LONG.into()));
             return;
         }
-        let (cancel, out, ctx) = (self.cancel.clone(), self.result.clone(), ctx.clone());
+        let (cancel, dropped, out, ctx) = (
+            self.cancel.clone(),
+            self.dropped.clone(),
+            self.result.clone(),
+            ctx.clone(),
+        );
         if let Some(client) = crate::ui::preload::shared() {
             let id = client.render_audio(
                 crate::ui::preload::AudioRenderRequest {
@@ -134,6 +151,11 @@ impl AudioVisual {
                             Err("Unexpected prefetch reply".into())
                         }
                         crate::ui::preload::AudioReply::Failed(e) => Err(e),
+                        crate::ui::preload::AudioReply::Dropped => {
+                            dropped.store(true, Ordering::Relaxed);
+                            crate::ui::wake::request(&ctx);
+                            return;
+                        }
                     };
                     *out.lock().unwrap() = Some(res);
                     crate::ui::wake::request(&ctx);
@@ -283,7 +305,7 @@ impl Slot {
             .pixels
             .lock()
             .unwrap()
-            .take_if(|r| !matches!(r, SlotOutput::Err(_)));
+            .take_if(|r| !matches!(r, SlotOutput::Err(_) | SlotOutput::Dropped));
         match taken {
             Some(SlotOutput::Pixels(rgba)) => {
                 self.result = Some(Ok(upload(ctx, "audio-visual", W, &rgba)));
@@ -294,7 +316,7 @@ impl Slot {
                 self.prefetched = true;
                 self.job_id = None;
             }
-            Some(SlotOutput::Err(_)) | None => {}
+            Some(SlotOutput::Err(_) | SlotOutput::Dropped) | None => {}
         }
         if self.done() {
             return;
@@ -347,10 +369,10 @@ impl Slot {
                             | crate::ui::preload::AssetReply::Decoded { .. } => {
                                 SlotOutput::Prefetched
                             }
-                            crate::ui::preload::AssetReply::Failed(_)
-                            | crate::ui::preload::AssetReply::Dropped => {
+                            crate::ui::preload::AssetReply::Failed(_) => {
                                 SlotOutput::Err("No cover art".into())
                             }
+                            crate::ui::preload::AssetReply::Dropped => SlotOutput::Dropped,
                         };
                         *out.lock().unwrap() = Some(val);
                         crate::ui::wake::request(&ctx);
@@ -408,6 +430,7 @@ impl Slot {
                         crate::ui::preload::AudioReply::Rendered(rgba) => SlotOutput::Pixels(rgba),
                         crate::ui::preload::AudioReply::Prefetched => SlotOutput::Prefetched,
                         crate::ui::preload::AudioReply::Failed(e) => SlotOutput::Err(e),
+                        crate::ui::preload::AudioReply::Dropped => SlotOutput::Dropped,
                     };
                     *out.lock().unwrap() = Some(val);
                     crate::ui::wake::request(&ctx);
@@ -527,19 +550,29 @@ impl AudioCache {
             self.failures.record(key, TOO_LONG.into());
         }
         for slot in &mut self.slots {
-            if let Some(SlotOutput::Err(reason)) = slot
+            match slot
                 .pixels
                 .lock()
                 .unwrap()
-                .take_if(|r| matches!(r, SlotOutput::Err(_)))
+                .take_if(|r| matches!(r, SlotOutput::Err(_) | SlotOutput::Dropped))
             {
-                slot.job_id = None;
-                if slot.key.mode == AudioView::None {
-                    // Cover failure does not invalidate waveform/spectrogram analysis.
-                    slot.result = Some(Err(reason));
-                } else if self.failures.get(&slot.key).is_none() {
-                    self.failures.record(&slot.key, reason);
+                Some(SlotOutput::Err(reason)) => {
+                    slot.job_id = None;
+                    if slot.key.mode == AudioView::None {
+                        // Cover failure does not invalidate waveform/spectrogram analysis.
+                        slot.result = Some(Err(reason));
+                    } else if self.failures.get(&slot.key).is_none() {
+                        self.failures.record(&slot.key, reason);
+                    }
                 }
+                Some(SlotOutput::Dropped) => {
+                    // Canceled or dropped by refresh/helper restart: allow resubmission
+                    // instead of recording a permanent failure for this track version.
+                    slot.job_id = None;
+                    slot.started = false;
+                    slot.started_fg = false;
+                }
+                _ => {}
             }
         }
         let mut wanted = load_order_with_limits(current, neighbors, policy.modes, max_neighbors);
@@ -688,7 +721,7 @@ pub struct DetailVisual {
     retried: bool,
     cancel: Arc<AtomicBool>,
     job_id: Option<u64>,
-    result: Pixels,
+    result: DetailPixels,
     shown: Option<(VisualKey, f64, f64, egui::TextureHandle)>,
 }
 impl Drop for DetailVisual {
@@ -755,11 +788,12 @@ impl DetailVisual {
                         return;
                     }
                     let res = match reply {
-                        crate::ui::preload::AudioReply::Rendered(rgba) => Ok(rgba),
-                        crate::ui::preload::AudioReply::Prefetched => {
-                            Err("Unexpected prefetch reply".into())
+                        crate::ui::preload::AudioReply::Rendered(rgba) => {
+                            DetailOutput::Pixels(rgba)
                         }
-                        crate::ui::preload::AudioReply::Failed(e) => Err(e),
+                        crate::ui::preload::AudioReply::Prefetched
+                        | crate::ui::preload::AudioReply::Failed(_) => DetailOutput::Err,
+                        crate::ui::preload::AudioReply::Dropped => DetailOutput::Dropped,
                     };
                     *out.lock().unwrap() = Some(res);
                     crate::ui::wake::request(&ctx);
@@ -768,13 +802,16 @@ impl DetailVisual {
             self.job_id = Some(id);
         } else {
             std::thread::spawn(move || {
-                let result = render(
+                let result = match render(
                     &key.path,
                     key.mode,
                     Some((start, end - start)),
                     width,
                     &cancel,
-                );
+                ) {
+                    Ok(rgba) => DetailOutput::Pixels(rgba),
+                    Err(_) => DetailOutput::Err,
+                };
                 if !cancel.load(Ordering::Relaxed) {
                     *out.lock().unwrap() = Some(result);
                     crate::ui::wake::request(&ctx);
@@ -850,24 +887,26 @@ impl DetailVisual {
         view: std::ops::Range<f64>,
         ctx: &egui::Context,
     ) -> Option<(f64, f64, egui::TextureHandle)> {
-        if let Some((k, start, end, width)) = &self.request
-            && k == key
-            && *end > view.start
-            && *start < view.end
+        if let Some((k, start, end, width)) = self.request.clone()
+            && k == *key
             && let Ok(mut r) = self.result.lock()
-            && let Some(result) = r.take()
+            && let Some(result) = r.take_if(|out| {
+                (end > view.start && start < view.end) || matches!(out, DetailOutput::Dropped)
+            })
         {
+            drop(r);
             self.pending = false;
             match result {
-                Ok(rgba) => {
-                    self.shown = Some((
-                        k.clone(),
-                        *start,
-                        *end,
-                        upload(ctx, "audio-detail", *width, &rgba),
-                    ))
+                DetailOutput::Pixels(rgba) => {
+                    self.shown = Some((k, start, end, upload(ctx, "audio-detail", width, &rgba)));
                 }
-                Err(_) => self.failed = true,
+                DetailOutput::Err => self.failed = true,
+                DetailOutput::Dropped => {
+                    self.request = None;
+                    self.job_id = None;
+                    self.failed = false;
+                    self.retried = false;
+                }
             }
         }
         self.shown
@@ -1891,7 +1930,7 @@ mod tests {
         detail.shown = Some((key.clone(), 0., 2., shown));
         detail.request = Some((key.clone(), 4., 6., 512));
         detail.pending = true;
-        *detail.result.lock().unwrap() = Some(Ok(vec![0; 512 * H * 4]));
+        *detail.result.lock().unwrap() = Some(DetailOutput::Pixels(vec![0; 512 * H * 4]));
         let view = 0.5..1.5;
         assert_eq!(detail.ready(&key, view.clone(), &ctx).unwrap().2.id(), id);
         assert!(
@@ -1917,12 +1956,61 @@ mod tests {
         detail.request(&key, 0., 1., width, &ctx);
         for retried in [false, true] {
             let previous = detail.result.clone();
-            *previous.lock().unwrap() = Some(Err("fixture".into()));
+            *previous.lock().unwrap() = Some(DetailOutput::Err);
             detail.ready(&key, 0.0..1.0, &ctx);
             assert!(detail.failed);
             detail.request(&key, 0., 1., width, &ctx);
             assert_eq!(Arc::ptr_eq(&previous, &detail.result), retried);
         }
+    }
+
+    #[test]
+    fn canceled_audio_analysis_retries_instead_of_recording_failure() {
+        let ctx = egui::Context::default();
+        let key = VisualKey {
+            path: "refresh.wav".into(),
+            version: 1,
+            mode: AudioView::Waveform,
+        };
+        let mut cache = AudioCache::default();
+        assert!(cache.sync(&key, &[], &ctx).is_none());
+        let slot = cache.slots.iter_mut().find(|s| s.key == key).unwrap();
+        // Simulate an in-flight helper job cancelled by F5 (ClearUnfinished).
+        slot.started = true;
+        slot.started_fg = true;
+        slot.job_id = Some(42);
+        *slot.pixels.lock().unwrap() = Some(SlotOutput::Dropped);
+
+        assert!(cache.sync(&key, &[], &ctx).is_none());
+        assert!(
+            cache.failures.get(&key).is_none(),
+            "canceled analysis must not poison AnalysisFailures"
+        );
+        let slot = cache.slots.iter().find(|s| s.key == key).unwrap();
+        assert!(slot.job_id.is_none());
+        assert!(!slot.started);
+
+        // Switching to the alternate mode must also remain unblocked.
+        let alternate = VisualKey {
+            mode: AudioView::Spectrogram,
+            ..key.clone()
+        };
+        assert!(cache.sync(&alternate, &[], &ctx).is_none());
+        assert!(cache.slots.iter().any(|s| s.key == alternate));
+
+        // DetailVisual must similarly allow resubmission without burning its retry budget.
+        let mut detail = DetailVisual::default();
+        detail.request(&key, 0.0, 1.0, 512, &ctx);
+        *detail.result.lock().unwrap() = Some(DetailOutput::Dropped);
+        assert!(detail.ready(&key, 0.0..1.0, &ctx).is_none());
+        assert!(!detail.failed);
+        assert!(!detail.retried);
+        assert!(detail.request.is_none());
+        assert!(
+            detail
+                .next_window(&key, 0.0..1.0, 10.0, 256.0, false, 4096)
+                .is_some()
+        );
     }
 
     #[test]

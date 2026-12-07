@@ -114,16 +114,39 @@ fn media_roundtrips_and_undo() {
         assert!(probe(&only).unwrap().video().is_none());
     }
     if enc.audio(AudioCodec::Flac).is_ok() {
+        fs::set_permissions(&wav, fs::Permissions::from_mode(0o640)).unwrap();
         let before = fs::read(&wav).unwrap();
+        let mut starred = vec![wav.clone()];
         let mut replace = job(&wav, audio(AudioCodec::Flac, Container::Flac));
         replace.save = Save::ReplaceOriginal;
         let d = run(replace);
+        let flac = wav.with_extension("flac");
         assert!(!wav.exists());
-        assert_eq!(d.created, [wav.with_extension("flac")]);
+        assert_eq!(d.created.as_slice(), std::slice::from_ref(&flac));
+        assert_eq!(
+            fs::metadata(&flac).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "replacement must preserve source permissions"
+        );
+        assert_eq!(d.remapped, vec![(flac.clone(), wav.clone())]);
+        assert!(crate::fs::starred::remap(&mut starred, &d.remapped));
+        assert_eq!(starred, vec![flac.clone()]);
         assert_eq!(probe(&d.created[0]).unwrap().audio().unwrap().codec, "flac");
-        assert!(matches!(d.undo,Some(UndoRecord::Replaced {ref replaced,..}) if replaced.len()==1));
+        assert!(matches!(
+            d.undo,
+            Some(UndoRecord::Replaced {
+                ref moves,
+                ref replaced,
+                ref remapped,
+                ..
+            }) if moves.is_empty() && replaced.len() == 1 && remapped == &[(flac.clone(), wav.clone())]
+        ));
         let id = s.undo(d.undo.unwrap());
-        assert_eq!(wait_with(&mut s, id, &[]).state, JobState::Completed);
+        let undo_d = wait_with(&mut s, id, &[]);
+        assert_eq!(undo_d.state, JobState::Completed);
+        assert_eq!(undo_d.remapped, vec![(wav.clone(), flac.clone())]);
+        assert!(crate::fs::starred::remap(&mut starred, &undo_d.remapped));
+        assert_eq!(starred, vec![wav.clone()]);
         assert_eq!(fs::read(wav).unwrap(), before);
         assert!(!d.created[0].exists());
     }
@@ -308,6 +331,7 @@ fn media_same_name_replacement_never_upscales_and_undo_restores_bytes() {
             "2",
         ],
     );
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
     let original = fs::read(&source).unwrap();
     let mut j = job(&source, h264());
     j.save = Save::ReplaceOriginal;
@@ -316,6 +340,11 @@ fn media_same_name_replacement_never_upscales_and_undo_restores_bytes() {
     let d = wait_with(&mut s, id, &[]);
     assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
     assert_eq!(d.created.as_slice(), std::slice::from_ref(&source));
+    assert!(d.remapped.is_empty());
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
     let info = probe(&source).unwrap();
     let v = info.video().unwrap();
     assert_eq!((v.width, v.height), (160, 240));

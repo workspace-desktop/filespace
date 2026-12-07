@@ -610,6 +610,7 @@ impl Engine {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct StartOptions {
+    #[serde(with = "crate::ui::preload::wire_path")]
     soundfont: PathBuf,
     video: bool,
     playing: bool,
@@ -619,6 +620,7 @@ struct StartOptions {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct StartRequest {
+    #[serde(with = "crate::ui::preload::wire_path")]
     path: PathBuf,
     options: StartOptions,
 }
@@ -1448,6 +1450,37 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_request_roundtrips_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let media_path = PathBuf::from(OsString::from_vec(vec![
+            b'/', b'm', b'e', b'd', b'i', b'a', b'/', 0x80, 0xff, b'.', b'm', b'p', b'3',
+        ]));
+        let sf_path = PathBuf::from(OsString::from_vec(vec![
+            b'/', b's', b'f', b'/', 0xfe, b'.', b's', b'f', b'2',
+        ]));
+        let req = StartRequest {
+            path: media_path.clone(),
+            options: StartOptions {
+                soundfont: sf_path.clone(),
+                video: false,
+                playing: true,
+                volume: 0.5,
+                decoder_threads: 2,
+            },
+        };
+        let mut buf = Vec::new();
+        write_json_msg(&mut buf, &req).unwrap();
+        let mut cursor = std::io::Cursor::new(buf);
+        let decoded: StartRequest = read_json_msg(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded.path, media_path);
+        assert_eq!(decoded.options.soundfont, sf_path);
+        assert!(decoded.options.playing);
+        assert!(!decoded.options.video);
+    }
 
     #[test]
     fn media_ipc_protocol_roundtrip() {

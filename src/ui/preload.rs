@@ -110,6 +110,38 @@ pub fn decode_time(t: Option<TimeStamp>) -> Option<SystemTime> {
     })
 }
 
+// ---------------------------------------------------------------------- lossless wire paths
+
+/// Losslessly serialize `PathBuf` over JSON even when Unix filenames contain non-UTF-8 bytes.
+pub(crate) mod wire_path {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::path::{Path, PathBuf};
+
+    #[cfg(unix)]
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().serialize(serializer)
+    }
+
+    #[cfg(unix)]
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+
+    #[cfg(not(unix))]
+    pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        path.serialize(serializer)
+    }
+
+    #[cfg(not(unix))]
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PathBuf, D::Error> {
+        PathBuf::deserialize(deserializer)
+    }
+}
+
 // ---------------------------------------------------------------------- wire protocol
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +151,7 @@ enum Request {
     },
     DecodeAsset {
         id: u64,
+        #[serde(with = "wire_path")]
         path: PathBuf,
         mtime: Option<TimeStamp>,
         bucket: u32,
@@ -127,11 +160,13 @@ enum Request {
     },
     ListFolder {
         id: u64,
+        #[serde(with = "wire_path")]
         dir: PathBuf,
         mtime: Option<TimeStamp>,
     },
     RenderAudio {
         id: u64,
+        #[serde(with = "wire_path")]
         path: PathBuf,
         version: u64,
         mode: AudioView,
@@ -143,6 +178,7 @@ enum Request {
         id: u64,
     },
     Invalidate {
+        #[serde(with = "wire_path")]
         path: PathBuf,
     },
     ClearUnfinished,
@@ -156,10 +192,17 @@ struct AssetErrWire {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct FolderItemWire {
+    #[serde(with = "wire_path")]
+    path: PathBuf,
+    mtime: Option<TimeStamp>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct FolderOkWire {
     id: u64,
     count: usize,
-    items: Vec<(PathBuf, Option<TimeStamp>)>,
+    items: Vec<FolderItemWire>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -172,6 +215,7 @@ struct FolderErrWire {
 struct AudioErrWire {
     id: u64,
     msg: String,
+    dropped: bool,
 }
 
 fn write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> std::io::Result<()> {
@@ -327,6 +371,7 @@ pub enum AudioReply {
     Rendered(Vec<u8>),
     Prefetched,
     Failed(String),
+    Dropped,
 }
 
 enum PendingCallback {
@@ -340,7 +385,7 @@ impl PendingCallback {
         match self {
             Self::Asset(cb) => cb(AssetReply::Dropped),
             Self::Folder(cb) => cb(FolderListReply::Dropped),
-            Self::Audio(cb) => cb(AudioReply::Failed("Preload helper restarted".into())),
+            Self::Audio(cb) => cb(AudioReply::Dropped),
         }
     }
 }
@@ -652,7 +697,7 @@ fn dispatch_reply(tag: u8, payload: &[u8], pending: &Mutex<HashMap<u64, PendingC
                 let items = ok
                     .items
                     .into_iter()
-                    .map(|(p, t)| (p, decode_time(t)))
+                    .map(|item| (item.path, decode_time(item.mtime)))
                     .collect();
                 cb(FolderListReply::Ok {
                     count: ok.count,
@@ -703,7 +748,11 @@ fn dispatch_reply(tag: u8, payload: &[u8], pending: &Mutex<HashMap<u64, PendingC
             if let Ok(err) = serde_json::from_slice::<AudioErrWire>(payload)
                 && let Some(PendingCallback::Audio(cb)) = pending.lock().remove(&err.id)
             {
-                cb(AudioReply::Failed(err.msg));
+                if err.dropped {
+                    cb(AudioReply::Dropped);
+                } else {
+                    cb(AudioReply::Failed(err.msg));
+                }
             }
         }
         TAG_STATS if payload.len() >= 8 => {
@@ -1067,8 +1116,8 @@ impl HelperState {
         }
     }
 
-    fn send_audio_err(&self, id: u64, msg: String) {
-        if let Ok(bytes) = serde_json::to_vec(&AudioErrWire { id, msg }) {
+    fn send_audio_err(&self, id: u64, msg: String, dropped: bool) {
+        if let Ok(bytes) = serde_json::to_vec(&AudioErrWire { id, msg, dropped }) {
             let mut out = self.out.lock();
             let _ = write_frame(&mut *out, TAG_AUDIO_ERR, &bytes);
         }
@@ -1256,7 +1305,7 @@ pub fn helper_main() -> i32 {
                 };
                 if let Some(dropped) = state.audio_q.push(job, prefetch_only) {
                     state.finish_cancel(dropped.id);
-                    state.send_audio_err(dropped.id, "Cancelled".into());
+                    state.send_audio_err(dropped.id, String::new(), true);
                 }
             }
             Request::Cancel { id } => {
@@ -1283,7 +1332,7 @@ pub fn helper_main() -> i32 {
                 }
                 for job in state.audio_q.clear() {
                     state.finish_cancel(job.id);
-                    state.send_audio_err(job.id, "Cancelled".into());
+                    state.send_audio_err(job.id, String::new(), true);
                 }
                 for flag in state.cancels.lock().values() {
                     flag.store(true, Ordering::Relaxed);
@@ -1361,7 +1410,10 @@ fn decode_worker(state: Arc<HelperState>) {
                             count,
                             items: items
                                 .into_iter()
-                                .map(|(p, t)| (p, encode_time(t)))
+                                .map(|(path, t)| FolderItemWire {
+                                    path,
+                                    mtime: encode_time(t),
+                                })
                                 .collect(),
                         };
                         if let Ok(bytes) = serde_json::to_vec(&wire) {
@@ -1451,7 +1503,7 @@ fn audio_worker(state: Arc<HelperState>) {
     while let Some(job) = state.audio_q.pop() {
         if job.cancel.load(Ordering::Relaxed) {
             state.finish_cancel(job.id);
-            state.send_audio_err(job.id, "Cancelled".into());
+            state.send_audio_err(job.id, String::new(), true);
             continue;
         }
         let res = audio_visual::render_rgba(
@@ -1463,7 +1515,7 @@ fn audio_worker(state: Arc<HelperState>) {
         );
         state.finish_cancel(job.id);
         if job.cancel.load(Ordering::Relaxed) {
-            state.send_audio_err(job.id, "Cancelled".into());
+            state.send_audio_err(job.id, String::new(), true);
             continue;
         }
         match res {
@@ -1490,7 +1542,7 @@ fn audio_worker(state: Arc<HelperState>) {
                     crate::ui::trim_heap();
                 }
             }
-            Err(msg) => state.send_audio_err(job.id, msg),
+            Err(msg) => state.send_audio_err(job.id, msg, false),
         }
     }
 }
@@ -1584,5 +1636,133 @@ mod tests {
         assert_eq!(*got_asset.lock(), Some(([2, 1], Some([200, 100]))));
         assert!(got_audio.load(Ordering::Relaxed));
         assert_eq!(cached_bytes(), 5678);
+    }
+
+    #[test]
+    fn preload_wire_protocol_preserves_non_utf8_paths_and_dropped_audio() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = PathBuf::from(OsString::from_vec(vec![
+            b'/', b't', b'm', b'p', b'/', 0xff, 0xfe, b'.', b'p', b'n', b'g',
+        ]));
+        for req in [
+            Request::DecodeAsset {
+                id: 1,
+                path: raw.clone(),
+                mtime: None,
+                bucket: 128,
+                cover: false,
+                prefetch_only: false,
+            },
+            Request::ListFolder {
+                id: 2,
+                dir: raw.clone(),
+                mtime: None,
+            },
+            Request::RenderAudio {
+                id: 3,
+                path: raw.clone(),
+                version: 7,
+                mode: AudioView::Waveform,
+                window: None,
+                width: 1200,
+                prefetch_only: true,
+            },
+            Request::Invalidate { path: raw.clone() },
+        ] {
+            let mut buf = Vec::new();
+            send_request(&mut buf, &req).unwrap();
+            let mut cursor = std::io::Cursor::new(buf);
+            let (tag, payload) = read_frame(&mut cursor).unwrap().unwrap();
+            assert_eq!(tag, TAG_REQ);
+            let decoded: Request = serde_json::from_slice(&payload).unwrap();
+            let got = match decoded {
+                Request::DecodeAsset { path, .. }
+                | Request::RenderAudio { path, .. }
+                | Request::Invalidate { path } => path,
+                Request::ListFolder { dir, .. } => dir,
+                _ => unreachable!(),
+            };
+            assert_eq!(got, raw);
+        }
+
+        let mut buf = Vec::new();
+        let folder = FolderOkWire {
+            id: 10,
+            count: 1,
+            items: vec![FolderItemWire {
+                path: raw.clone(),
+                mtime: None,
+            }],
+        };
+        write_frame(
+            &mut buf,
+            TAG_FOLDER_OK,
+            &serde_json::to_vec(&folder).unwrap(),
+        )
+        .unwrap();
+        let dropped = AudioErrWire {
+            id: 11,
+            msg: String::new(),
+            dropped: true,
+        };
+        write_frame(
+            &mut buf,
+            TAG_AUDIO_ERR,
+            &serde_json::to_vec(&dropped).unwrap(),
+        )
+        .unwrap();
+        let failed = AudioErrWire {
+            id: 12,
+            msg: "decode error".into(),
+            dropped: false,
+        };
+        write_frame(
+            &mut buf,
+            TAG_AUDIO_ERR,
+            &serde_json::to_vec(&failed).unwrap(),
+        )
+        .unwrap();
+
+        let pending: Mutex<HashMap<u64, PendingCallback>> = Mutex::new(HashMap::new());
+        let got_folder = Arc::new(Mutex::new(None));
+        let gf = got_folder.clone();
+        pending.lock().insert(
+            10,
+            PendingCallback::Folder(Box::new(move |r| {
+                if let FolderListReply::Ok { items, .. } = r {
+                    *gf.lock() = items.into_iter().next().map(|(p, _)| p);
+                }
+            })),
+        );
+        let got_dropped = Arc::new(AtomicBool::new(false));
+        let gd = got_dropped.clone();
+        pending.lock().insert(
+            11,
+            PendingCallback::Audio(Box::new(move |r| {
+                if matches!(r, AudioReply::Dropped) {
+                    gd.store(true, Ordering::Relaxed);
+                }
+            })),
+        );
+        let got_failed = Arc::new(Mutex::new(None));
+        let gfail = got_failed.clone();
+        pending.lock().insert(
+            12,
+            PendingCallback::Audio(Box::new(move |r| {
+                if let AudioReply::Failed(msg) = r {
+                    *gfail.lock() = Some(msg);
+                }
+            })),
+        );
+
+        let mut cursor = std::io::Cursor::new(buf);
+        while let Ok(Some((tag, payload))) = read_frame(&mut cursor) {
+            dispatch_reply(tag, &payload, &pending);
+        }
+        assert_eq!(*got_folder.lock(), Some(raw));
+        assert!(got_dropped.load(Ordering::Relaxed));
+        assert_eq!(got_failed.lock().as_deref(), Some("decode error"));
     }
 }

@@ -2019,6 +2019,9 @@ impl CockpitApp {
                 self.inspector.refresh_pin();
             }
             self.arrangements.remap(&remapped);
+            if crate::fs::starred::remap(&mut self.user.starred, &remapped) {
+                self.user_dirty = true;
+            }
             if let Some(p) = self.landing_jobs.remove(&id)
                 && created.iter().any(|o| o.parent() == Some(&p.dir))
             {
@@ -2031,14 +2034,6 @@ impl CockpitApp {
                 self.arrangements.set_canvas(&p.dir, canvas);
             }
             if let Some(u) = undo {
-                let moves = match &u {
-                    UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
-                    UndoRecord::Replaced { moves, .. } => moves.as_slice(),
-                    _ => &[],
-                };
-                if crate::fs::starred::remap(&mut self.user.starred, moves) {
-                    self.user_dirty = true;
-                }
                 if let UndoRecord::Renames(pairs) = &u {
                     let renamed: std::collections::HashMap<_, _> =
                         pairs.iter().map(|(new, old)| (old, new)).collect();
