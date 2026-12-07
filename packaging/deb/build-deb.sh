@@ -1,0 +1,57 @@
+#!/bin/sh
+# Build a Debian/Ubuntu .deb package from a compiled release binary.
+# Usage: ./packaging/deb/build-deb.sh <version> <binary> <output-dir> [arch]
+set -eu
+
+VERSION="${1:?usage: build-deb.sh <version> <binary> <output-dir> [arch]}"
+BIN="${2:?binary path required}"
+OUT_DIR="${3:?output directory required}"
+ARCH="${4:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
+
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+PKG="cockpit-file-manager"
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+ROOT="$STAGE/${PKG}_${VERSION}_${ARCH}"
+mkdir -p "$ROOT/DEBIAN" \
+    "$ROOT/usr/bin" \
+    "$ROOT/usr/share/applications" \
+    "$ROOT/usr/share/icons/hicolor/scalable/apps" \
+    "$ROOT/usr/share/metainfo" \
+    "$ROOT/usr/share/doc/$PKG"
+
+install -m755 "$BIN" "$ROOT/usr/bin/cockpit"
+install -m644 "$REPO/packaging/cockpit.desktop" "$ROOT/usr/share/applications/cockpit.desktop"
+install -m644 "$REPO/packaging/cockpit.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+install -m644 "$REPO/packaging/cockpit.metainfo.xml" \
+    "$ROOT/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
+install -m644 "$REPO/LICENSE" "$ROOT/usr/share/doc/$PKG/copyright"
+install -m644 "$REPO/README.md" "$ROOT/usr/share/doc/$PKG/README.md"
+
+INSTALLED_KB="$(du -sk "$ROOT/usr" | cut -f1)"
+
+cat > "$ROOT/DEBIAN/control" <<EOF
+Package: $PKG
+Version: $VERSION
+Section: utils
+Priority: optional
+Architecture: $ARCH
+Installed-Size: $INSTALLED_KB
+Maintainer: Silas Vogt <45214305+SilasVogt@users.noreply.github.com>
+Homepage: https://github.com/Silas-Vogt-Softwaresystem/Cockpit
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0
+Recommends: libmpv2 | libmpv1, libopenmpt0t64 | libopenmpt0, ffmpeg, poppler-utils, libarchive-tools
+Suggests: p7zip-full, zip, unzip, git
+Description: Fast, keyboard- and mouse-friendly file manager for Linux
+ Cockpit is a file manager written in Rust with split panels, tabs,
+ GoTo, a command palette, flattened search, batch rename, manual folder
+ ordering, and a built-in Inspector for images, audio/video playback,
+ trimming and conversion, tracker modules, MIDI, 3D models, fonts,
+ archives, and source code.
+EOF
+
+mkdir -p "$OUT_DIR"
+OUT_DEB="$OUT_DIR/${PKG}_${VERSION}_${ARCH}.deb"
+dpkg-deb --root-owner-group --build "$ROOT" "$OUT_DEB"
+echo "Built $OUT_DEB"

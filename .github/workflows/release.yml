@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version without leading v (e.g. 0.1.0); dry-run artifacts only unless triggered by a tag'
+        required: true
+        default: '0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  package-linux-x86_64:
+    name: Package Linux x86_64 (.tar.gz, .deb, .rpm, .AppImage)
+    # Build on Ubuntu 22.04 so the binary requires glibc >= 2.35 and runs across
+    # Ubuntu 22.04+, Debian 12+, Fedora 38+, Arch, openSUSE, and derivatives.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install build and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential rpm desktop-file-utils appstream file
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.96.0'
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Validate desktop entry and AppStream metainfo
+        run: |
+          desktop-file-validate packaging/cockpit.desktop
+          appstreamcli validate --no-net packaging/cockpit.metainfo.xml
+
+      - name: Build release binary (egui)
+        run: cargo build --locked --release --bin cockpit
+
+      - name: Verify ELF dependencies and glibc floor
+        run: |
+          readelf -d target/release/cockpit | grep NEEDED
+          objdump -T target/release/cockpit | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 5
+
+      - name: Build tarball, .deb, .rpm, and .AppImage
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          mkdir -p dist
+
+          # 1. Portable tarball
+          STAGE="dist/cockpit-file-manager-${VERSION}-linux-x86_64"
+          mkdir -p "$STAGE"
+          install -m755 target/release/cockpit "$STAGE/cockpit"
+          install -m644 packaging/cockpit.desktop "$STAGE/cockpit.desktop"
+          install -m644 packaging/cockpit.svg "$STAGE/cockpit.svg"
+          install -m644 packaging/cockpit.metainfo.xml "$STAGE/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
+          install -m644 LICENSE "$STAGE/LICENSE"
+          install -m644 README.md "$STAGE/README.md"
+          tar -C dist -czf "dist/cockpit-file-manager-${VERSION}-linux-x86_64.tar.gz" \
+            "cockpit-file-manager-${VERSION}-linux-x86_64"
+          rm -rf "$STAGE"
+
+          # 2. Debian / Ubuntu .deb
+          ./packaging/deb/build-deb.sh "$VERSION" target/release/cockpit dist amd64
+          dpkg-deb -I "dist/cockpit-file-manager_${VERSION}_amd64.deb"
+
+          # 3. Fedora / openSUSE .rpm
+          ./packaging/rpm/build-rpm.sh "$VERSION" target/release/cockpit dist x86_64
+          rpm -qip dist/cockpit-file-manager-*.rpm
+
+          # 4. Portable AppImage (run without FUSE on CI)
+          curl -fsSL -o /tmp/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL=/tmp/appimagetool \
+            ./packaging/appimage/build-appimage.sh "$VERSION" target/release/cockpit dist x86_64
+
+          (cd dist && sha256sum *.tar.gz *.deb *.rpm *.AppImage > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-file-manager-${{ steps.ver.outputs.version }}-linux-x86_64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/* \
+            --title "Cockpit ${{ github.ref_name }}" \
+            --generate-notes

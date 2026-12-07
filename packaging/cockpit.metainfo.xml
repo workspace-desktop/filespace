@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.silas_vogt_softwaresystem.Cockpit</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <name>Cockpit</name>
+  <summary>Fast, keyboard- and mouse-friendly file manager for Linux</summary>
+
+  <description>
+    <p>
+      Cockpit is a fast, keyboard-first file manager for Linux written in Rust.
+      Split your workspace into side-by-side or stacked panels with tabs, jump
+      anywhere with GoTo and the command palette, flatten folder trees for
+      instant search, and inspect files without opening another application.
+    </p>
+    <ul>
+      <li>Split panels, tabs, saved layouts, and five views (Details, List, Icons, Tree, Columns)</li>
+      <li>Manual per-folder ordering, free icon placement, smart long-name shortening, and new-file highlights</li>
+      <li>Built-in Inspector for images, SVGs, audio/video playback, waveforms, spectrograms, tracker modules, MIDI, 3D models (OBJ, STL, PLY, glTF, 3MF, STEP), fonts, PDFs, archives, code, and hex</li>
+      <li>Inline audio/video trim editor and multi-file Convert / Compress with trash-backed Undo</li>
+      <li>Isolated content preloader and media playback helper processes with configurable RAM caching</li>
+      <li>Nautilus-compatible clipboard, templates, scripts, and opt-in Git, Jujutsu, Breezy, and Mercurial status</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">cockpit.desktop</launchable>
+
+  <url type="homepage">https://github.com/Silas-Vogt-Softwaresystem/Cockpit</url>
+  <url type="bugtracker">https://github.com/Silas-Vogt-Softwaresystem/Cockpit/issues</url>
+  <url type="vcs-browser">https://github.com/Silas-Vogt-Softwaresystem/Cockpit</url>
+
+  <developer id="io.github.silas_vogt_softwaresystem">
+    <name>Silas Vogt</name>
+  </developer>
+
+  <categories>
+    <category>System</category>
+    <category>FileManager</category>
+    <category>Utility</category>
+  </categories>
+
+  <keywords>
+    <keyword>files</keyword>
+    <keyword>file manager</keyword>
+    <keyword>explorer</keyword>
+    <keyword>inspector</keyword>
+    <keyword>tabs</keyword>
+    <keyword>split</keyword>
+  </keywords>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">800</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-07">
+      <description>
+        <p>First public preview release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

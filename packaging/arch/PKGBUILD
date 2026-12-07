@@ -1,0 +1,55 @@
+# Maintainer: Silas Vogt <45214305+SilasVogt@users.noreply.github.com>
+# AUR source package. Named cockpit-file-manager to avoid conflicting with
+# Arch's official `cockpit` / `cockpit-files` web console packages.
+pkgname=cockpit-file-manager
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Fast, keyboard- and mouse-friendly file manager for Linux'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Silas-Vogt-Softwaresystem/Cockpit'
+license=('Apache-2.0')
+depends=('gcc-libs' 'glibc' 'libxkbcommon')
+makedepends=('cargo')
+optdepends=(
+  'mpv: embedded audio and video playback in the Inspector'
+  'libopenmpt: tracker module playback with pattern view'
+  'ffmpeg: waveforms, spectrograms, video thumbnails, and media trim/convert'
+  'poppler: PDF text preview'
+  'libarchive: archive listings and extraction (bsdtar)'
+  '7zip: 7z archive support'
+  'zip: zip archive creation'
+  'unzip: zip archive extraction'
+  'git: opt-in Git status in folder footer and Inspector'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "Cockpit-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "Cockpit-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --bin cockpit
+}
+
+check() {
+  cd "Cockpit-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --bin cockpit
+}
+
+package() {
+  cd "Cockpit-$pkgver"
+  install -Dm755 target/release/cockpit "$pkgdir/usr/bin/cockpit"
+  install -Dm644 packaging/cockpit.desktop "$pkgdir/usr/share/applications/cockpit.desktop"
+  install -Dm644 packaging/cockpit.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+  install -Dm644 packaging/cockpit.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
