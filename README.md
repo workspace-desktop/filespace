@@ -67,7 +67,8 @@ a release requirement.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
   are supported; external linked assets are not loaded. 3D models (OBJ, ASCII/binary STL,
-  PLY, glTF/GLB, 3MF and STEP) support drag-to-rotate, wheel zoom, Shift-drag pan, reset
+  PLY, glTF/GLB, 3MF and STEP) support drag-to-rotate, wheel zoom, Shift-drag pan, an
+  interactive orientation gizmo for view-space orbit/roll and axis snaps, reset
   and wireframe. A "Show 3D model" checkbox (on by default, also in the toolbar) switches
   between the 3D preview and the file's contents. Previews show geometry without
   materials/textures (32 MiB, 100,000 vertices, 20,000 triangles maximum; polygons use
@@ -134,10 +135,15 @@ a release requirement.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle.
 
-Enable **Performance overlay** in the main menu or Options to see process RAM (RSS),
-estimated content/cache memory, and rendered FPS. The content estimate includes decoded
-textures, file metadata, and preview text; it excludes GPU/decoder overhead and helper
-processes. FPS measures actual redraws, so it is deliberately low while idle.
+Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
+separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus
+estimated content/cache memory and rendered FPS. Decoding, thumbnailing, and audio visual
+preloading run in the dedicated `cockpit-preload` helper process bounded by **Keep max
+content in RAM** (16–4096 MB), while active media playback runs in an on-demand
+`cockpit-media` process that exits when playback stops. Individual toggles under **Options
+→ Cache & Preloading** control preloading alternate audio views, neighboring audio files,
+hover previews, cursor-adjacent items, and folder preview collages. FPS measures actual
+redraws, so it is deliberately low while idle.
 
 ### File name display
 
@@ -339,9 +345,14 @@ either handle, enter a time such as `1:23.4`, or seek and click **Set start** or
 waveform while editing, including when another audio view is selected. **Play**
 previews the kept range and pauses at its end.
 
-**Save** queues a copy such as `clip (trimmed).mp4` beside the source. **Replace
-the original** sends the original to the Trash and lets Undo restore it. Cancel,
-Esc, closing the Inspector or changing the previewed file discards the edit.
+**Save ⌄** saves in place or via **Save as copy** (`clip (trimmed).mp4` beside the source).
+Replacing the original moves the previous file to the Trash and lets Undo restore it. The
+options drawer shows a live estimated output size before encoding. Cancel, Esc, closing the
+Inspector or changing the previewed file discards the edit.
+
+Turn on **Keep view when switching files** in **Options → Layout** (on by default) to
+preserve audio zoom and playhead-follow state, image zoom and pan, and 3D camera settings
+when moving between files.
 
 Turn on **Keep playing when switching files** below the player or in Preferences →
 Layout to audition a folder with arrow keys or clicks. Press Play once: each selected
@@ -364,12 +375,14 @@ Closing the stream releases its cache.
 
 Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
 runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows
-exactly the row you hear, through tempo changes and pattern jumps. The **Pattern** tab
-shows note and instrument for every channel; switch **Compact** off to add the volume and
-effect columns (the volume column stays hidden for songs that never use it). **Fit**
-squeezes every channel into the panel instead of scrolling sideways: it drops the
+exactly the row you hear, through tempo changes and pattern jumps. The **Pattern** tab shows note and instrument for every channel; **Compact** and **Fit**
+sit on the right of the top tab row alongside the view tabs. Switch **Compact** off to add
+the volume and effect columns (the volume column stays hidden for songs that never use it).
+**Fit** squeezes every channel into the panel instead of scrolling sideways: it drops the
 instruments, then shrinks the text, and songs with very many channels show their notes as
-ticks. Row, order, pattern and instrument numbers are decimal, as in OpenMPT.
+ticks. The **Samples** / **Instruments** tab flows into multiple columns automatically
+without a vertical scrollbar. Row, order, pattern and instrument numbers are decimal, as in
+OpenMPT.
 Waveform and Spectrogram remain available as tabs. Modules are recognized by their file
 header, so `go.mod` opens as text and a camcorder `.mod` stays a video. Files up to 64 MiB
 are loaded; without libopenmpt, mpv plays the formats its FFmpeg build supports and the

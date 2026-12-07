@@ -32,8 +32,19 @@ First public version (0.1.0), not yet tagged.
 - Convert / Compress audio and video in the egui edition, with multi-file jobs,
   format, quality and resolution controls, audio extraction, live output names,
   cancellation, and trash-backed replacement with Undo.
-- Trim ordinary audio and video in the egui Inspector. Drag the handles or enter
-  times, preview the kept range, and save a fast stream copy or an exact re-encode.
+- 3D Inspector orientation gizmo with animated axis snaps, view-space orbit/roll, and a
+  visibility toggle in Options and the Command Palette.
+- Trim ordinary audio and video in the egui Inspector with a zoomable waveform timeline,
+  Save ⌄ dropdown (Save / Save as copy), live estimated file size, and fast stream copy or
+  exact re-encode.
+- **Keep view when switching files** setting (Options → Layout) preserving audio zoom/follow,
+  image zoom/pan, and 3D camera state across file switches.
+- Isolated `cockpit-preload` and `cockpit-media` helper processes for content decoding,
+  preloading, and active media playback, keeping the main `cockpit` process lean and making
+  memory attribution clear in system monitors and the Performance overlay.
+- **Options → Cache & Preloading** tab with an editable **Keep max content in RAM** budget
+  (dynamically scaling preload depth) and toggles for alternate audio views, neighboring
+  audio files, hover preloading, cursor-neighbor preloading, and folder previews.
 - The egui audio Inspector keeps zoom controls in place when switching files, holds the
   previous picture while loading, and preloads cover art, waveform and spectrogram for
   the selected track. Neighboring tracks preload only the selected view.
@@ -47,3 +58,7 @@ First public version (0.1.0), not yet tagged.
 ### Fixed
 
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
+- Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
+  steady-state RAM usage.
+- `packaging/install.sh` writes the installed binary's absolute path into user-local
+  `.desktop` files so desktop launchers do not pick up an older system-wide binary.

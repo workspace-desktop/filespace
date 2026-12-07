@@ -6,7 +6,9 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0197", reason = "cgmath 0.18.0 is required transitively by truck-base 0.5.0 with no patched release; Cockpit never calls Matrix::swap_columns and STEP meshing runs in an isolated helper process." },
+]
 
 [licenses]
 version = 2

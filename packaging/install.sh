@@ -8,6 +8,12 @@ cargo build --release --bin cockpit
 PREFIX="${PREFIX:-$HOME/.local}"
 install -Dm755 target/release/cockpit "$PREFIX/bin/cockpit"
 install -Dm644 packaging/cockpit.desktop "$PREFIX/share/applications/cockpit.desktop"
+case "$PREFIX" in
+    /usr|/usr/local) ;;
+    *)
+        sed -i "s|^Exec=cockpit|Exec=$PREFIX/bin/cockpit|" "$PREFIX/share/applications/cockpit.desktop"
+        ;;
+esac
 command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX/share/applications" || true
 if [ "${1:-}" = "--default" ]; then
     xdg-mime default cockpit.desktop inode/directory
