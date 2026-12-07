@@ -36,6 +36,7 @@ modules:
       - sed -i 's|^Icon=cockpit|Icon=io.github.silas_vogt_softwaresystem.Cockpit|' /app/share/applications/io.github.silas_vogt_softwaresystem.Cockpit.desktop
       - install -Dm644 packaging/cockpit.svg /app/share/icons/hicolor/scalable/apps/io.github.silas_vogt_softwaresystem.Cockpit.svg
       - install -Dm644 packaging/cockpit.metainfo.xml /app/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
+      - sed -i 's|<launchable type="desktop-id">cockpit.desktop</launchable>|<launchable type="desktop-id">io.github.silas_vogt_softwaresystem.Cockpit.desktop</launchable>|' /app/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
     sources:
       - type: dir
         path: ../..

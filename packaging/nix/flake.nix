@@ -43,6 +43,10 @@
               makeWrapper
             ];
 
+            nativeCheckInputs = with pkgs; [
+              git
+            ];
+
             postInstall = ''
               install -Dm644 packaging/cockpit.desktop $out/share/applications/cockpit.desktop
               install -Dm644 packaging/cockpit.svg $out/share/icons/hicolor/scalable/apps/cockpit.svg

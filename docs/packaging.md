@@ -34,7 +34,7 @@ Everything in Cockpit works without these; installing them enables optional prev
 
 | Feature | Debian / Ubuntu | Fedora / RPM | Arch Linux |
 |---|---|---|---|
-| Audio/video playback | `libmpv2 \| libmpv1` | `mpv-libs` | `mpv` |
+| Audio/video playback (`libmpv.so.2`) | `libmpv2` (Debian 12+, Ubuntu 24.04+) | `mpv-libs` | `mpv` |
 | Tracker modules (MOD/XM/S3M/IT) | `libopenmpt0t64 \| libopenmpt0` | `libopenmpt` | `libopenmpt` |
 | Waveforms, spectrograms, trim/convert | `ffmpeg` | `ffmpeg-free` | `ffmpeg` |
 | PDF text preview | `poppler-utils` | `poppler-utils` | `poppler` |
