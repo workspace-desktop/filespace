@@ -144,7 +144,7 @@ kbd + kbd { margin-left: 0.25em; }
 .tab[aria-selected="true"] { color: var(--text); background: var(--panel); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.05); }
 .tab[aria-selected="true"]::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 0.55rem; border-radius: 50%; background: var(--accent); vertical-align: 0.15em; }
 .stage { margin-top: 1.5rem; }
-.panel img { border-radius: var(--radius); box-shadow: 0 30px 70px -30px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.06); }
+.panel img { width: 100%; border-radius: var(--radius); box-shadow: 0 30px 70px -30px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(255, 255, 255, 0.06); }
 .panel figcaption { margin-top: 1.1rem; color: var(--text-2); }
 .panel.is-entering img { animation: swap 0.5s var(--ease-out) both; }
 @keyframes swap { from { opacity: 0.35; filter: blur(6px); transform: translateY(6px); } }

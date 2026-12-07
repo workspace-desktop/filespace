@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Cockpit: a fast, keyboard-first file manager for Linux</title>
-  <meta name="description" content="Split panels and tabs, a command palette, and an Inspector that previews images, audio, 3D models, fonts and code. Free and open source, written in Rust.">
+  <meta name="description" content="Split panels and tabs, a command palette, and an Inspector that previews and trims images, audio, tracker modules, MIDI, 3D models, fonts and code. Free and open source, written in Rust.">
   <meta property="og:title" content="Cockpit: a fast, keyboard-first file manager for Linux">
-  <meta property="og:description" content="Split panels and tabs, a command palette, and an Inspector that previews almost anything.">
+  <meta property="og:description" content="Split panels and tabs, a command palette, and an Inspector that previews and trims almost anything.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="img/hero.webp">
   <meta name="theme-color" content="#0f1012">
-  <link rel="icon" href="data:,">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="preload" href="fonts/mona-sans-latin-400-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="fonts/mona-sans-latin-600-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
@@ -39,7 +39,7 @@
     <section class="hero" id="top">
       <div class="wrap hero__copy">
         <h1>The fast, keyboard&#8209;first file manager for Linux.</h1>
-        <p class="hero__lede">Split your workspace into panels and tabs, jump anywhere with GoTo and the command palette, and preview images, audio, 3D models, fonts and code without leaving the window.</p>
+        <p class="hero__lede">Split your workspace into panels and tabs, jump anywhere with GoTo and the command palette, and preview — or trim — images, audio, tracker modules, MIDI, 3D models, fonts and code without leaving the window.</p>
         <div class="hero__actions">
           <a class="btn btn--primary" href="#install">Install</a>
           <a class="btn btn--ghost" href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit">View on GitHub</a>
@@ -62,6 +62,8 @@
           <div class="tabs" role="tablist" aria-label="Preview types">
             <button class="tab" role="tab" id="tab-image" aria-controls="panel-image" aria-selected="true">Images</button>
             <button class="tab" role="tab" id="tab-audio" aria-controls="panel-audio" aria-selected="false" tabindex="-1">Audio</button>
+            <button class="tab" role="tab" id="tab-trim" aria-controls="panel-trim" aria-selected="false" tabindex="-1">Trim &amp; Convert</button>
+            <button class="tab" role="tab" id="tab-tracker" aria-controls="panel-tracker" aria-selected="false" tabindex="-1">Tracker &amp; MIDI</button>
             <button class="tab" role="tab" id="tab-3d" aria-controls="panel-3d" aria-selected="false" tabindex="-1">3D models</button>
             <button class="tab" role="tab" id="tab-font" aria-controls="panel-font" aria-selected="false" tabindex="-1">Fonts</button>
             <button class="tab" role="tab" id="tab-code" aria-controls="panel-code" aria-selected="false" tabindex="-1">Code</button>
@@ -70,15 +72,23 @@
           <div class="stage">
             <figure class="panel" role="tabpanel" id="panel-image" aria-labelledby="tab-image">
               <img src="img/inspect-image.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a landscape photo next to a grid of photo thumbnails.">
-              <figcaption>Fit, 1:1, zoom and pan with EXIF orientation. SVGs sharpen as you zoom.</figcaption>
+              <figcaption>Fit, 1:1, zoom and pan with EXIF orientation. SVGs sharpen as you zoom, and view zoom can persist across files.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-audio" aria-labelledby="tab-audio" hidden>
-              <img src="img/inspect-audio.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing an audio file's waveform with play, seek and volume controls.">
-              <figcaption>An embedded player with a waveform or spectrogram. Click the picture to seek.</figcaption>
+              <img src="img/inspect-audio.webp" width="1080" height="760" loading="lazy" alt="Inspector showing an audio file's waveform with zoom, follow-playhead, trim, play, seek and volume controls.">
+              <figcaption>An embedded player with zoomable waveform and spectrogram views, playhead following, embedded cover art, and background preloading.</figcaption>
+            </figure>
+            <figure class="panel" role="tabpanel" id="panel-trim" aria-labelledby="tab-trim" hidden>
+              <img src="img/inspect-trim.webp" width="1080" height="760" loading="lazy" alt="Inspector trim editor showing a zoomable waveform timeline with start and end handles, fast cut estimated size, and Save dropdown.">
+              <figcaption>Trim audio and video right in the Inspector with a zoomable waveform timeline, live estimated file size, fast stream copy or exact re-encode, and trash-backed Undo.</figcaption>
+            </figure>
+            <figure class="panel" role="tabpanel" id="panel-tracker" aria-labelledby="tab-tracker" hidden>
+              <img src="img/inspect-tracker.webp" width="1080" height="760" loading="lazy" alt="Inspector showing a ProTracker MOD file with a live scrolling pattern view, Compact and Fit controls, and clickable order list.">
+              <figcaption>MOD, XM, S3M, IT and other tracker modules with a live scrolling pattern view, channel meters and mute, Compact/Fit layouts, and multi-column sample lists. Standard MIDI plays with SoundFonts or a built-in synth.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-3d" aria-labelledby="tab-3d" hidden>
-              <img src="img/inspect-3d.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a shaded 3D torus from an OBJ file, with Reset view and Wireframe controls.">
-              <figcaption>OBJ and STL meshes you can rotate, zoom and switch to wireframe. Blender files show their saved thumbnail.</figcaption>
+              <img src="img/inspect-3d.webp" width="1080" height="760" loading="lazy" alt="Inspector showing a shaded 3D torus from an OBJ file with the interactive orientation gizmo, Reset view and Wireframe controls.">
+              <figcaption>OBJ, STL, PLY, glTF/GLB, 3MF and STEP meshes with an interactive orientation gizmo, orbit, zoom, wireframe, and a source toggle. Blender files show their saved preview.</figcaption>
             </figure>
             <figure class="panel" role="tabpanel" id="panel-font" aria-labelledby="tab-font" hidden>
               <img src="img/inspect-font.webp" width="1600" height="1013" loading="lazy" alt="Inspector showing a font specimen with family name, glyph count, alphabet and sample sentences.">
@@ -142,14 +152,18 @@
       <div class="wrap">
         <h2 id="more-title" class="section__title">And the rest of the toolbox.</h2>
         <dl class="facts">
-          <div><dt>Careful file operations</dt><dd>Copy, move and delete run in the background with progress, conflict handling and undo. Overwritten files go to the trash.</dd></div>
+          <div><dt>Careful file operations</dt><dd>Copy, move, link and delete run in the background with progress, conflict handling, identity checks and undo. Overwritten files go to the trash.</dd></div>
+          <div><dt>Convert &amp; trim media</dt><dd>Batch convert or compress audio and video (H.264, HEVC, AV1, MP3, Opus, FLAC, WAV), or trim a clip inline with stream copy or exact re-encoding.</dd></div>
+          <div><dt>Manual order &amp; free placement</dt><dd>Reorder items per folder by dragging or keyboard shortcuts, or place icons freely on a grid with snap and clean-up.</dd></div>
+          <div><dt>Smart long file names</dt><dd>Automatically collapses repeated prefixes in overflowing lists and lets you choose end or middle elision while keeping extensions visible.</dd></div>
+          <div><dt>Lean, transparent memory</dt><dd>Decoding, preloading and media playback run in isolated <code>cockpit-preload</code> and <code>cockpit-media</code> processes with configurable RAM limits and preload toggles.</dd></div>
+          <div><dt>Five views &amp; live highlights</dt><dd>Details, List, Icons, Tree and Columns, with grouping, folder sizes, per-folder view rules, and subtle highlights when new files arrive.</dd></div>
           <div><dt>Batch rename</dt><dd>Find and replace, numbering, case and dates, with a live preview before anything touches the disk.</dd></div>
-          <div><dt>Fits your desktop</dt><dd>Copy and paste between Cockpit, Nautilus and Dolphin. Open With uses your installed apps; templates and Nautilus scripts just work.</dd></div>
-          <div><dt>Five views</dt><dd>Details, List, Icons, Tree and Columns, with grouping, folder sizes and per-folder view settings.</dd></div>
-          <div><dt>Source control status</dt><dd>Opt in to Git, Jujutsu, Breezy or Mercurial status in the footer and the Inspector. It never fetches.</dd></div>
+          <div><dt>Fits your desktop</dt><dd>Copy and paste between Cockpit, Nautilus and Dolphin. Open With uses installed apps; templates, AppImages and Nautilus scripts just work.</dd></div>
+          <div><dt>Source control status</dt><dd>Opt in to Git, Jujutsu, Breezy or Mercurial status in the footer and the Inspector. It never fetches or runs repository-defined commands.</dd></div>
           <div><dt>Archives</dt><dd>Extract Here and Compress to zip, tar.gz, tar.xz, tar.zst or 7z, as cancellable background jobs.</dd></div>
           <div><dt>Recent and Starred</dt><dd>Files you touched in the last 30 days, and stars that follow renames and moves made in Cockpit.</dd></div>
-          <div><dt>Themes</dt><dd>Dark, light, or follow the system, plus your own color schemes in JSON.</dd></div>
+          <div><dt>Themes &amp; customization</dt><dd>Dark, light, or follow the system, custom JSON color schemes, rebindable shortcuts, and view-persistence controls.</dd></div>
         </dl>
       </div>
     </section>
@@ -158,7 +172,7 @@
       <div class="wrap install__inner">
         <div class="install__intro">
           <h2 id="install-title">Install</h2>
-          <p>Cockpit is an early preview. There are no packaged releases yet, so you build it from source with <a href="https://rustup.rs">Rust</a> 1.95 or newer (see the <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit#requirements">build requirements</a>). The installer builds a release binary and puts it in <code>~/.local</code> with a desktop entry.</p>
+          <p>Cockpit is an early preview. Build from source with <a href="https://rustup.rs">Rust</a> 1.95 or newer (see the <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit#requirements">build requirements</a>), or use the Linux packaging recipes (<code>.deb</code>, <code>.rpm</code>, AppImage, Arch AUR, and Nix) on <a href="https://github.com/Silas-Vogt-Softwaresystem/Cockpit/releases">GitHub Releases</a>.</p>
         </div>
 
         <ol class="steps">
@@ -170,19 +184,20 @@ cd Cockpit</code></pre><button class="cmd__copy" type="button" data-copy>Copy</b
           <li>
             <p>Build and install</p>
             <div class="cmd"><pre><code>./packaging/install.sh</code></pre><button class="cmd__copy" type="button" data-copy>Copy</button></div>
-            <p class="steps__note">Add <code>--default</code> to make Cockpit your default file manager for folders. To try it without installing, run <code>cargo run --release</code>.</p>
+            <p class="steps__note">Installs the release binary, icon and desktop entry to <code>~/.local</code>. Add <code>--default</code> to make Cockpit your default folder handler, or run <code>cargo run --release</code> to try it without installing.</p>
           </li>
         </ol>
 
         <div class="helpers">
           <h3>Optional helpers</h3>
-          <p>Everything works without these; they unlock extra previews.</p>
+          <p>Everything works without these; they unlock extra previews and media editing.</p>
           <dl>
             <div><dt>libmpv</dt><dd>Audio and video playback</dd></div>
             <div><dt>libopenmpt</dt><dd>Tracker modules with pattern view</dd></div>
-            <div><dt>ffmpeg</dt><dd>Waveforms and spectrograms</dd></div>
+            <div><dt>ffmpeg / ffprobe</dt><dd>Waveforms, spectrograms, trim &amp; convert</dd></div>
+            <div><dt>SoundFont (.sf2)</dt><dd>Custom MIDI instruments (built-in synth included)</dd></div>
             <div><dt>pdftotext</dt><dd>PDF text (Poppler)</dd></div>
-            <div><dt>bsdtar</dt><dd>Archive listings (libarchive)</dd></div>
+            <div><dt>bsdtar</dt><dd>Archive listings and extraction (libarchive)</dd></div>
           </dl>
         </div>
       </div>
