@@ -79,7 +79,7 @@ impl Widths {
 }
 
 /// Where the columns were when a drag began.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Lines(std::sync::Arc<[(Col, f32, f32)]>);
 
 const MIN_NAME: f32 = 140.0;
@@ -317,16 +317,19 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             if h.hovered() || h.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
-            if let Some(moved) = h.total_drag_delta() {
-                // From the start of the drag, so going back undoes it.
-                let start: Lines = ui.ctx().data_mut(|d| {
-                    let start = d.get_temp_mut_or_insert_with(h.id, || Lines(lay.clone().into()));
-                    start.clone()
-                });
-                widths = drag_line(&start.0, i, moved.x, widths);
+            // From the start of the drag, so going back undoes it.
+            let start_id = Id::new("details_drag_start");
+            if h.drag_started() {
+                let start = Lines(lay.clone().into());
+                ui.ctx().data_mut(|d| d.insert_temp(start_id, start));
+            }
+            if let Some(moved) = h.total_drag_delta()
+                && let Some(Lines(start)) = ui.ctx().data(|d| d.get_temp(start_id))
+                // A shortcut can add or remove Folder in the middle of a drag, which ends it.
+                && start.iter().map(|(c, ..)| c).eq(&cols)
+            {
+                widths = drag_line(&start, i, moved.x, widths);
                 ui.ctx().data_mut(|d| d.insert_temp(widths_id, widths));
-            } else if h.drag_stopped() {
-                ui.ctx().data_mut(|d| d.remove_temp::<Lines>(h.id));
             }
         }
     }
@@ -802,7 +805,7 @@ mod tests {
         let mut actions = vec![];
         let mut tabs = [0, 1].map(|_| Tab::new("/".into(), Default::default()));
         let ids = [tabs[0].id, tabs[1].id];
-        let mut frame = |events: Vec<egui::Event>| {
+        let mut frame = |tabs: &mut [Tab; 2], events: Vec<egui::Event>| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 300.0))),
                 events,
@@ -844,8 +847,8 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        frame(vec![]);
-        frame(vec![]);
+        frame(&mut tabs, vec![]);
+        frame(&mut tabs, vec![]);
         for (pane, col, dx) in [
             (0, Col::Modified, 25.0),
             (0, Col::Modified, 15.0),
@@ -858,16 +861,34 @@ mod tests {
         ] {
             let from = line(pane, col);
             let to = from + vec2(dx, 0.0);
-            frame(vec![egui::Event::PointerMoved(from)]);
-            frame(vec![press(from, true)]);
+            frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+            frame(&mut tabs, vec![press(from, true)]);
             // Too far and back again, which must not count.
             for x in [dx / 2.0, dx * 1.5, dx] {
-                frame(vec![egui::Event::PointerMoved(from + vec2(x, 0.0))]);
+                frame(
+                    &mut tabs,
+                    vec![egui::Event::PointerMoved(from + vec2(x, 0.0))],
+                );
             }
-            frame(vec![press(to, false)]);
-            frame(vec![]);
+            frame(&mut tabs, vec![press(to, false)]);
+            frame(&mut tabs, vec![]);
             let moved = line(pane, col).x - from.x;
             assert!((moved - dx).abs() <= 1.0, "{pane} {col:?} {dx}: {moved}");
         }
+
+        // Folder appears while the line of Size is held, which must not move anything else.
+        let from = line(0, Col::Size);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut tabs, vec![press(from, true)]);
+        tabs[0].query.flatten = true;
+        frame(&mut tabs, vec![]);
+        frame(&mut tabs, vec![]);
+        let before = [Col::Folder, Col::Modified, Col::Size].map(|col| line(0, col));
+        let to = from - vec2(30.0, 0.0);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut tabs, vec![press(to, false)]);
+        frame(&mut tabs, vec![]);
+        let after = [Col::Folder, Col::Modified, Col::Size].map(|col| line(0, col));
+        assert_eq!(after, before);
     }
 }
