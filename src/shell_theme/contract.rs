@@ -149,6 +149,18 @@ impl Look {
         self.at(0.5, 0.5, 1.0)
     }
 
+    /// The border that goes all around, of which an edge may have more. None if the sides have
+    /// too little in common for that.
+    pub fn border_around(&self) -> (f32, Rgba) {
+        let [top, right, bottom, left] = self.border;
+        let has_it = |(width, color): (f32, Rgba)| width >= left.0 && color.0[3] >= left.1.0[3];
+        if left == right && has_it(top) && has_it(bottom) {
+            left
+        } else {
+            NO_BORDER
+        }
+    }
+
     /// Its colors from edge to edge.
     pub fn colors(&self) -> impl Iterator<Item = Rgba> {
         const STEPS: usize = 16;

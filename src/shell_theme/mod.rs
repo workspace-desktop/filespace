@@ -90,14 +90,14 @@ pub struct Part {
     /// The color that widgets draw it in, which no other part has. [`crate::ui::glass`] finds
     /// it by that and gives it its light.
     pub flat: Color32,
-    /// Its border on the left and the right.
+    /// The border that goes all around.
     pub border: Stroke,
     pub look: Look,
 }
 
 impl Part {
     fn new(flat: Color32, look: Look) -> Self {
-        let (width, color) = look.border[3];
+        let (width, color) = look.border_around();
         Self {
             flat,
             border: Stroke::new(width, color32(color)),

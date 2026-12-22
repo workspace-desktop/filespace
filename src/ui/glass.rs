@@ -76,10 +76,17 @@ impl Coat {
     }
 }
 
-/// A line along the upper or the lower edge.
+/// Places in [`Look::border`].
+const TOP: usize = 0;
+const RIGHT: usize = 1;
+const BOTTOM: usize = 2;
+const LEFT: usize = 3;
+
+/// A line along an edge.
 #[derive(Debug, PartialEq)]
 struct Line {
-    upper: bool,
+    /// In the order of [`Look::border`].
+    side: usize,
     /// From the edge to the middle of the line, inward.
     inset: f32,
     stroke: Stroke,
@@ -87,9 +94,9 @@ struct Line {
 
 impl Line {
     /// Nothing if it can not be seen.
-    fn new(upper: bool, inset: f32, stroke: Stroke) -> Option<Self> {
+    fn new(side: usize, inset: f32, stroke: Stroke) -> Option<Self> {
         (!stroke.is_empty() && stroke.color.a() > 1).then_some(Self {
-            upper,
+            side,
             inset,
             stroke,
         })
@@ -108,7 +115,8 @@ struct Fill {
     border: Option<Stroke>,
     /// The border that the rectangle has if it is the theme's.
     usual: Stroke,
-    /// The same for each side, as [`Look::border`].
+    around: (f32, Rgba),
+    /// Those of the theme for each side.
     borders: [(f32, Rgba); 4],
     lines: Vec<Line>,
     /// A border inside of the border.
@@ -127,32 +135,36 @@ impl Fill {
             coats,
             border: None,
             usual: part.border,
+            around: part.look.border_around(),
             borders: part.look.border,
             lines: Vec::new(),
             ring: Stroke::NONE,
             glow: None,
         };
-        let side = part.look.border[3].0;
         for shadow in &part.look.shadows {
             let color = |part: f32| {
                 let mut color = shadow.color;
                 color.0[3] *= part;
                 color32(color)
             };
-            let upper = shadow.y > 0.0;
+            let (near, far) = if shadow.y > 0.0 {
+                (TOP, BOTTOM)
+            } else {
+                (BOTTOM, TOP)
+            };
             let deep = shadow.y.abs() + shadow.spread;
             if shadow.inset && shadow.y == 0.0 {
                 new.ring = Stroke::new(shadow.spread.max(0.0), color(1.0));
             } else if shadow.inset {
                 for line in 0..(deep + shadow.blur).clamp(0.0, 8.0).ceil() as usize {
                     let at = line as f32 + 0.5;
-                    let part = faded(deep, shadow.blur, at);
-                    let stroke = Stroke::new(1.0, color(part));
-                    new.lines.extend(Line::new(upper, side + at, stroke));
+                    let stroke = Stroke::new(1.0, color(faded(deep, shadow.blur, at)));
+                    let within = part.look.border[near].0;
+                    new.lines.extend(Line::new(near, within + at, stroke));
                 }
             } else if shadow.blur == 0.0 {
                 let stroke = Stroke::new(deep.max(0.0), color(1.0));
-                new.lines.extend(Line::new(!upper, -deep / 2.0, stroke));
+                new.lines.extend(Line::new(far, -deep / 2.0, stroke));
             } else if part.look.flat().0[3] == 1.0 {
                 // CSS has no shadow under a see-through part, and egui would draw it.
                 let glow = Shadow {
@@ -167,17 +179,16 @@ impl Fill {
         new
     }
 
-    /// What the upper and the lower border have beyond the one that goes all around. An edge
-    /// that has less than the sides keeps theirs.
+    /// What the sides have beyond the border that goes all around.
     fn edges(&self, around: Stroke) -> Vec<Line> {
         // Another border says something, such as where the keyboard is.
         if !around.is_empty() && around != self.usual {
             return Vec::new();
         }
-        let [top, _, bottom, (within, below)] = self.borders;
-        let edges = [(true, top), (false, bottom)].into_iter();
-        let edges = edges.filter(|(_, edge)| *edge != (within, below));
-        let lines = edges.flat_map(|(upper, (width, color))| {
+        let (within, below) = self.around;
+        let edges = self.borders.into_iter().enumerate();
+        let edges = edges.filter(|(_, edge)| *edge != self.around);
+        let lines = edges.flat_map(|(side, (width, color))| {
             let on_it = color.on_top_of(below);
             // One line if it can be, as two would show where they meet.
             let within = if on_it == color {
@@ -187,7 +198,7 @@ impl Fill {
             };
             [(0.0, within, on_it), (within, width, color)].map(|(from, to, color)| {
                 let stroke = Stroke::new(to - from, color32(color));
-                Line::new(upper, (from + to) / 2.0, stroke)
+                Line::new(side, (from + to) / 2.0, stroke)
             })
         });
         lines.flatten().collect()
@@ -233,17 +244,31 @@ fn faded(deep: f32, blur: f32, at: f32) -> f32 {
     part * part * (3.0 - 2.0 * part)
 }
 
-/// A line along the upper or lower edge that thins out around the corners, as the light on a
-/// raised pane does.
+/// A line along an edge that thins out around the corners, as the light on a raised pane does.
 fn edge(rect: Rect, corners: CornerRadius, line: &Line) -> Shape {
     const STEPS: usize = 6;
     let (inset, color) = (line.inset, line.stroke.color);
     let most = rect.size().min_elem() / 2.0;
-    let rect = rect.shrink(inset);
-    let (left, right, y, down) = if line.upper {
-        (corners.nw, corners.ne, rect.top(), 1.0)
+    // The edges at the sides are the upper and the lower one with x and y swapped.
+    let sideways = matches!(line.side, RIGHT | LEFT);
+    let turned = move |point: Pos2| {
+        if sideways {
+            pos2(point.y, point.x)
+        } else {
+            point
+        }
+    };
+    let rect = Rect::from_min_max(turned(rect.min), turned(rect.max)).shrink(inset);
+    let (left, right) = match line.side {
+        TOP => (corners.nw, corners.ne),
+        RIGHT => (corners.ne, corners.se),
+        BOTTOM => (corners.sw, corners.se),
+        _ => (corners.nw, corners.sw),
+    };
+    let (y, down) = if matches!(line.side, TOP | LEFT) {
+        (rect.top(), 1.0)
     } else {
-        (corners.sw, corners.se, rect.bottom(), -1.0)
+        (rect.bottom(), -1.0)
     };
     let radius = |corner: u8| (f32::from(corner).min(most) - inset).max(0.0);
     let (left, right) = (radius(left), radius(right));
@@ -260,9 +285,10 @@ fn edge(rect: Rect, corners: CornerRadius, line: &Line) -> Shape {
     let mut points: Vec<_> = corner(rect.left(), left, -1.0).collect();
     points.reverse();
     points.extend(corner(rect.right(), right, 1.0));
+    let points = points.into_iter().map(turned).collect();
     let deepest = left.max(right).max(1.0);
     let stroke = PathStroke::new_uv(line.stroke.width, move |_, point| {
-        color.gamma_multiply((1.0 - (point.y - y).abs() / deepest).clamp(0.0, 1.0))
+        color.gamma_multiply((1.0 - (turned(point).y - y).abs() / deepest).clamp(0.0, 1.0))
     });
     PathShape::line(points, stroke).into()
 }
@@ -374,6 +400,7 @@ impl Glass {
             Fill::new(&parts.window, vec![window.clone()]),
             Fill {
                 // It is as wide as the window, so nothing is drawn at its sides.
+                around: NO_BORDER,
                 borders: {
                     let [top, _, bottom, _] = parts.title.look.border;
                     [top, NO_BORDER, bottom, NO_BORDER]
@@ -579,27 +606,36 @@ mod tests {
             let parts = theme(&css, true, Color32::BLUE).parts.unwrap();
             (Fill::new(&parts.card, Vec::new()), parts.card.border)
         };
-        let line = |upper, width: f32, color| {
-            Line::new(upper, width / 2.0, Stroke::new(width, color)).unwrap()
+        let line = |side, width: f32, color| {
+            Line::new(side, width / 2.0, Stroke::new(width, color)).unwrap()
         };
         let (white, black) = (Color32::WHITE, Color32::BLACK);
         let (card, border) = fill("border: 1px solid #000; border-top: 3px solid #fff;");
         assert_eq!(border, Stroke::new(1.0, black));
-        assert_eq!(card.edges(border), [line(true, 3.0, white)]);
+        assert_eq!(card.edges(border), [line(TOP, 3.0, white)]);
         assert_eq!(card.edges(Stroke::new(2.0, Color32::BLUE)), []);
         let (card, border) = fill("border: 1px solid #ffffff20;");
         for border in [border, Stroke::NONE] {
             assert_eq!(card.edges(border), []);
         }
+        // Sides that differ are drawn one by one.
+        let red = Color32::RED;
+        let (card, border) = fill("border: none; border-left: 3px solid #ff0000;");
+        assert!(border.is_empty());
+        assert_eq!(card.edges(border), [line(LEFT, 3.0, red)]);
+        let (card, border) = fill("border: 1px solid #000; border-top: none;");
+        assert!(border.is_empty());
+        let three = [RIGHT, BOTTOM, LEFT].map(|side| line(side, 1.0, black));
+        assert_eq!(card.edges(border), three);
         // The part of a wide one that is beyond the sides has nothing below it.
         let (card, border) =
             fill("border: 1px solid #ffffff20; border-bottom: 3px solid #ffffff40;");
         let edges = card.edges(border);
         let places: Vec<_> = edges
             .iter()
-            .map(|l| (l.upper, l.inset, l.stroke.width))
+            .map(|l| (l.side, l.inset, l.stroke.width))
             .collect();
-        assert_eq!(places, [(false, 0.5, 1.0), (false, 2.0, 2.0)]);
+        assert_eq!(places, [(BOTTOM, 0.5, 1.0), (BOTTOM, 2.0, 2.0)]);
         assert!(edges[0].stroke.color.a() < 0x40 && edges[1].stroke.color.a() == 0x40);
     }
 
@@ -613,8 +649,8 @@ mod tests {
         let glass = glass.lock();
         let fill = |color| glass.fills.iter().find(|fill| fill.color == color).unwrap();
         let title = fill(theme.parts.as_ref().unwrap().title.flat);
-        let line = |upper| Line::new(upper, 0.5, Stroke::new(1.0, Color32::RED)).unwrap();
-        assert_eq!(title.edges(Stroke::NONE), [line(true), line(false)]);
+        let line = |side| Line::new(side, 0.5, Stroke::new(1.0, Color32::RED)).unwrap();
+        assert_eq!(title.edges(Stroke::NONE), [line(TOP), line(BOTTOM)]);
         // That of the window would be around everything inside of it.
         let window = fill(theme.bg);
         assert_eq!(window.edges(Stroke::NONE), []);
@@ -648,19 +684,28 @@ mod tests {
             nw: 10,
             ..CornerRadius::ZERO
         };
-        let line = Line {
-            upper: true,
-            inset: 1.5,
-            stroke: Stroke::new(1.0, Color32::WHITE),
+        let path = |side| {
+            let line = Line::new(side, 1.5, Stroke::new(1.0, Color32::WHITE)).unwrap();
+            match edge(rect, corners, &line) {
+                Shape::Path(path) => path,
+                _ => panic!("not a line"),
+            }
         };
-        let Shape::Path(path) = edge(rect, corners, &line) else {
-            panic!("not a line");
+        let ends = |side| {
+            let points = path(side).points;
+            [points[0], points[points.len() - 1]]
         };
+        assert_eq!(ends(RIGHT), [pos2(98.5, 1.5), pos2(98.5, 38.5)]);
+        assert_eq!(ends(BOTTOM), [pos2(1.5, 38.5), pos2(98.5, 38.5)]);
+        let path = path(TOP);
         let points = &path.points;
         let near = |a: Pos2, b: Pos2| assert!((a - b).length() < 1e-3, "{a:?} {b:?}");
         near(points[0], pos2(1.5, 10.0));
         near(points[points.len() - 2], pos2(10.0, 1.5));
         near(points[points.len() - 1], pos2(98.5, 1.5));
+        let [start, end] = ends(LEFT);
+        near(start, pos2(10.0, 1.5));
+        near(end, pos2(1.5, 38.5));
         let egui::epaint::ColorMode::UV(color) = &path.stroke.color else {
             panic!("one color");
         };
