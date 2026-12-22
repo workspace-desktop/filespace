@@ -331,6 +331,10 @@ unknown binary files (hex), and these additional formats:
   and volume controls. The Inspector names the active instrument bank.
 - **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
   pattern, sample and instrument views (see below).
+- **Playlists**: `.m3u8` (HLS), `.m3u` and `.pls` play in the same player. A channel list
+  starts with its first entry.
+- **Markdown**: headings, lists and tables, with a toolbar button for the source text.
+  Pictures in the document are shown as their description and never loaded.
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
 - **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
   APK and EPUB where supported by `bsdtar`.
@@ -395,6 +399,24 @@ Document thumbnails use installed desktop thumbnailers. Missing helpers and unre
 files show an explanation; **Open externally** remains available in the toolbar.
 Text helpers run in the background, cancel on selection changes, time out within ten
 seconds, and limit output to 512 KB.
+
+### Media from the web
+
+Type an `http://` or `https://` address in the location bar (Ctrl+L), or start
+`cockpit https://…`, to show it in the Inspector: live and recorded HLS streams, internet
+radio, video, audio, pictures, text and Markdown. There is no browser engine; a web page
+gets an **Open in browser** button instead.
+
+Cockpit asks before it connects, and names the server. The same question appears when a
+playlist file on your computer points to the web. Tick **Never ask again** or change
+**Options → Layout → Media from the web** (Ask first, Always connect, Off). With *Always
+connect*, selecting such a playlist connects right away. While something from the web is
+on show, a globe in the Inspector toolbar says so.
+
+Without your permission the playback process cannot open network connections, so a file
+cannot make it connect. (The exception is a `PULSE_SERVER` on another computer, where sound
+itself needs the network; addresses in files stay blocked there too.) Pictures and text are limited to 64 MB, checked against the
+system certificates, and kept in a temporary folder only while they are shown.
 
 ## Templates
 

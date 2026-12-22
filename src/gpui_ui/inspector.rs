@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::{
     assets::{Asset, AssetCache},
     inspector::{Content, Inspection, MediaKind},
-    media::Player,
+    media::{Player, StartOptions},
 };
 use gpui_component::{checkbox::Checkbox, slider::Slider};
 use std::sync::mpsc;
@@ -202,15 +202,14 @@ impl Preview {
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
                 if let Content::Media(kind) = data.content {
-                    self.player = Some(Player::with_decoder_threads(
-                        bridge,
-                        path,
-                        self.playing,
-                        self.volume,
-                        0,
-                        core.cfg.midi_soundfont.as_str().into(),
-                        kind == MediaKind::Video,
-                    ));
+                    let options = StartOptions {
+                        soundfont: core.cfg.midi_soundfont.as_str().into(),
+                        video: kind == MediaKind::Video,
+                        playing: self.playing,
+                        volume: self.volume,
+                        ..Default::default()
+                    };
+                    self.player = Some(Player::start(bridge, path, options));
                 }
                 self.lines = Arc::new(match &data.content {
                     Content::Text(doc) => doc

@@ -133,6 +133,11 @@ pub struct CockpitApp {
 }
 
 impl CockpitApp {
+    /// Show a web address given on the command line.
+    pub fn open_web(&mut self, address: crate::fs::web::Address) {
+        self.actions.push(Action::OpenWeb(address));
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
         let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
         app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
@@ -1048,6 +1053,10 @@ impl CockpitApp {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;
             }
+            ToggleInspectorMarkdown => {
+                self.cfg.inspector_markdown = !self.cfg.inspector_markdown;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorKeepView => {
                 self.cfg.inspector_keep_view = !self.cfg.inspector_keep_view;
                 self.cfg_dirty = true;
@@ -1549,6 +1558,20 @@ impl CockpitApp {
                     t.pending_cursor = Some(path.clone());
                     set_cursor_if_present(t, &path);
                 }
+            }
+            Action::OpenWeb(address) => {
+                self.cfg_dirty |= !self.cfg.show_inspector;
+                self.cfg.show_inspector = true;
+                self.inspector.open_web(address);
+            }
+            Action::OpenInBrowser(address) => {
+                if let Err(e) = crate::fs::launch::open_default(Path::new(address.as_str())) {
+                    self.toast_err(e);
+                }
+            }
+            Action::SetWebAccess(access) => {
+                self.cfg.web_access = access;
+                self.cfg_dirty = true;
             }
             Action::SetNewFolderView(v) => {
                 self.cfg.new_folder_view = v;

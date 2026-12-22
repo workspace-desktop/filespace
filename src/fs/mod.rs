@@ -21,6 +21,8 @@ pub mod recent;
 
 pub mod vcs;
 
+pub mod web;
+
 pub mod starred;
 
 pub mod blend;

@@ -30,6 +30,7 @@ pub mod sysicons;
 pub mod theme;
 pub mod views;
 pub mod wake;
+pub mod web_media;
 pub mod workspace_view;
 
 use crate::commands::{Action, CommandId};

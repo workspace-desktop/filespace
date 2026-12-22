@@ -11,6 +11,8 @@ command: cockpit
 
 finish-args:
   - --share=ipc
+  # Media from the web in the Inspector, which asks before it connects.
+  - --share=network
   - --socket=fallback-x11
   - --socket=wayland
   - --socket=pulseaudio

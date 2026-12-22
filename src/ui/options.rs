@@ -5,6 +5,7 @@
 use crate::commands::{Chord, CommandId};
 use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
+use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
 use crate::ui::folder_icon::FolderIcons;
 use crate::ui::menu;
@@ -674,6 +675,26 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             Kind::Bool(
                 |c| c.inspector_keep_playing,
                 |c, v| c.inspector_keep_playing = v,
+            ),
+        ),
+        s(
+            Layout,
+            "Format Markdown",
+            "Show Markdown files in the Inspector with headings, lists and tables instead of as source text. Pictures in them are not loaded.",
+            Kind::Bool(|c| c.inspector_markdown, |c, v| c.inspector_markdown = v),
+        ),
+        s(
+            Layout,
+            "Media from the web",
+            "Play streams and show pictures and text from web addresses (type one in the location bar) and from playlists that point to the web. “Always connect” also connects when you just select such a playlist.",
+            Kind::Choice(
+                |c| match c.web_access {
+                    WebAccess::Ask => 0,
+                    WebAccess::Allow => 1,
+                    WebAccess::Off => 2,
+                },
+                |c, v| c.web_access = [WebAccess::Ask, WebAccess::Allow, WebAccess::Off][v],
+                &["Ask first", "Always connect", "Off"],
             ),
         ),
         s(

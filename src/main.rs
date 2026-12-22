@@ -31,8 +31,12 @@ fn main() -> eframe::Result {
         }
         _ => {}
     }
+    let address = std::env::args_os()
+        .nth(1)
+        .and_then(|a| fs::web::Address::parse(&a.to_string_lossy()));
     let start: Option<PathBuf> = std::env::args_os()
         .nth(1)
+        .filter(|_| address.is_none())
         .map(launch_args::arg_to_path)
         .map(|p| {
             let p = if p.is_relative() {
@@ -60,7 +64,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::CockpitApp::new(cc, start)))
+            let mut app = app::CockpitApp::new(cc, start);
+            if let Some(address) = address {
+                app.open_web(address);
+            }
+            Ok(Box::new(app))
         }),
     )
 }

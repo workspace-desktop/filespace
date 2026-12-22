@@ -1035,6 +1035,10 @@ impl Registry {
 
     /// The thumbnailer for this file name and its MIME type.
     pub fn for_path(&self, path: &Path) -> Option<(&Thumbnailer, String)> {
+        // A thumbnailer would follow a playlist onto the web without asking.
+        if crate::fs::web::is_playlist_name(path) {
+            return None;
+        }
         let mime = self.mime_for(path)?;
         self.for_mime(&mime)
             .or_else(|| mime.starts_with("video/").then(video_thumbnailer).flatten())
