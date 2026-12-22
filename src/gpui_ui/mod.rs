@@ -778,7 +778,7 @@ impl Cockpit {
                 self.core.assets.folder_preview(&e.path, e.modified)
             {
                 let has_thumbs = !thumbs.is_empty();
-                for (index, texture) in thumbs.into_iter().take(3).enumerate() {
+                for (index, (texture, _)) in thumbs.into_iter().take(3).enumerate() {
                     if let Some(image) = self.images.get(&texture.id()).cloned() {
                         icon = icon.child(
                             div()

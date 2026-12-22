@@ -42,10 +42,11 @@ pub enum FolderPreview {
     /// The folder could not be listed.
     None,
     Loading,
-    /// `thumbs`: up to 4 thumbnails of previewable children (may be empty);
+    /// `thumbs`: up to 4 thumbnails of previewable children (may be empty), each with the
+    /// [`tilt`](crate::ui::folder_preview::tilt) of its name;
     /// `count`: number of non-hidden children.
     Ready {
-        thumbs: Vec<egui::TextureHandle>,
+        thumbs: Vec<(egui::TextureHandle, f32)>,
         count: usize,
     },
 }
@@ -712,7 +713,9 @@ impl AssetCache {
                 break;
             }
             match self.thumbnail(p, *m, FOLDER_THUMB_PX) {
-                Asset::Ready { tex, .. } => thumbs.push(tex),
+                Asset::Ready { tex, .. } => {
+                    thumbs.push((tex, crate::ui::folder_preview::tilt(p)));
+                }
                 Asset::Loading => loading = true,
                 Asset::None | Asset::Failed(_) => {}
             }

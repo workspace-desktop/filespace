@@ -12,12 +12,17 @@ use crate::ui::Theme;
 use crate::ui::assets::FolderPreview;
 use egui::emath::Rot2;
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 
 /// Below this icon size (points) no previews are drawn: they would be unreadable.
 #[allow(dead_code)]
 pub const MIN_PREVIEW_ICON: f32 = 48.0;
 /// At most this many cards are fanned out.
 const MAX_CARDS: usize = 3;
+
+/// Widest card, as width by height. Wider pictures are cropped.
+const WIDEST: f32 = 1.34;
 
 /// The folder icon the cards go into. Its front is drawn again over them, so they appear to
 /// sit inside the folder.
@@ -38,9 +43,38 @@ impl Front<'_> {
         match self {
             // The gap above the panel spans 48..56 of the drawing's 128 units.
             Self::Own(_) => (52.0 / 128.0, 0.30),
-            _ => (0.60, 0.44),
+            _ => (0.60, 0.46),
         }
     }
+}
+
+/// How crooked the card of a file lies, from -1 to 1 and never quite straight. It comes from
+/// the file's name, so a picture keeps its angle.
+pub fn tilt(path: &Path) -> f32 {
+    let mut hasher = DefaultHasher::new();
+    path.file_name().hash(&mut hasher);
+    let part = (hasher.finish() % 1024) as f32 / 1023.0;
+    let turn = 2.0 * part - 1.0;
+    turn.signum() * (0.25 + 0.75 * turn.abs())
+}
+
+/// Where each of `n` cards lies: offset in icon fractions, base angle and how far its tilt
+/// turns it, in degrees. The front card is last.
+fn layout(n: usize) -> &'static [(f32, f32, f32, f32)] {
+    match n {
+        1 => &[(0.0, 0.0, 0.0, 8.0)],
+        2 => &[(0.09, 0.01, 8.0, 4.0), (-0.09, 0.0, 0.0, 7.0)],
+        _ => &[
+            (0.16, 0.03, 10.0, 4.0),
+            (-0.16, 0.03, -10.0, 4.0),
+            (0.0, 0.0, 0.0, 6.0),
+        ],
+    }
+}
+
+/// Longest side of a card, in icon fractions.
+fn card_side(n: usize) -> f32 {
+    if n == 1 { 0.50 } else { 0.44 }
 }
 
 /// Draw `preview` over a folder icon that the caller already painted into `rect` (pass the
@@ -63,20 +97,15 @@ pub fn paint_folder_preview(
     }
     let n = thumbs.len().min(MAX_CARDS);
     let (w, h) = (rect.width(), rect.height());
-    let card = w * if n == 1 { 0.50 } else { 0.44 };
-    // (dx, dy) in icon fractions, rotation in degrees; the front card is last
-    let layout: &[(f32, f32, f32)] = match n {
-        1 => &[(0.0, 0.0, 0.0)],
-        2 => &[(0.09, 0.01, 7.0), (-0.09, 0.0, -4.0)],
-        _ => &[(0.16, 0.03, 10.0), (-0.16, 0.03, -10.0), (0.0, 0.0, 0.0)],
-    };
+    let card = w * card_side(n);
     let (top, cards) = front.layout();
     let anchor = pos2(rect.center().x, rect.top() + h * cards);
     // thumbs[0] is the most relevant item: draw it in front (last)
-    for (i, (dx, dy, deg)) in layout.iter().enumerate() {
-        let tex = &thumbs[n - 1 - i];
+    for (i, (dx, dy, base, turn)) in layout(n).iter().enumerate() {
+        let (tex, tilt) = &thumbs[n - 1 - i];
         let center = anchor + vec2(dx * w, dy * h);
-        paint_card(painter, tex, center, card, deg.to_radians(), w, theme);
+        let angle = (base + turn * tilt).to_radians();
+        paint_card(painter, tex, center, card, angle, w, theme);
     }
     paint_pocket(painter, rect, front, top, theme);
     true
@@ -94,7 +123,7 @@ fn paint_card(
     theme: &Theme,
 ) {
     let [tw, th] = tex.size();
-    let aspect = (tw.max(1) as f32 / th.max(1) as f32).clamp(0.75, 1.34);
+    let aspect = (tw.max(1) as f32 / th.max(1) as f32).clamp(0.75, WIDEST);
     // crop the texture to `aspect`
     let tex_aspect = tw.max(1) as f32 / th.max(1) as f32;
     let uv = if tex_aspect > aspect {
@@ -227,6 +256,48 @@ mod tests {
     }
 
     #[test]
+    fn a_name_always_lies_at_the_same_crooked_angle() {
+        let tilts: Vec<f32> = (0..500)
+            .map(|i| tilt(Path::new(&format!("/a/IMG_{i}.jpg"))))
+            .collect();
+        assert!(tilts.iter().all(|t| (0.25..=1.0).contains(&t.abs())));
+        let left = tilts.iter().filter(|t| **t < 0.0).count();
+        assert!((150..350).contains(&left), "{left} of 500 lean left");
+        // The folder does not matter: moving it leaves its pictures as they are.
+        assert_eq!(
+            tilt(Path::new("/a/cat.png")),
+            tilt(Path::new("/b/c/cat.png"))
+        );
+        assert_ne!(tilt(Path::new("cat.png")), tilt(Path::new("dog.png")));
+    }
+
+    #[test]
+    fn a_tilted_card_stays_tucked_in() {
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "t",
+            egui::ColorImage::filled([4, 4], Color32::RED),
+            Default::default(),
+        );
+        for front in [Front::Glyph, Front::Own(&tex), Front::Theme(&tex)] {
+            let (pocket, cards) = front.layout();
+            for n in 1..=MAX_CARDS {
+                // The widest card has the shallowest bottom corners.
+                let half = vec2(card_side(n), card_side(n) / WIDEST) / 2.0;
+                for (_, dy, base, turn) in layout(n) {
+                    for tilt in [-1.0, 1.0] {
+                        let rot = Rot2::from_angle((base + turn * tilt).to_radians());
+                        for x in [-half.x, half.x] {
+                            let corner = cards + dy + (rot * vec2(x, half.y)).y;
+                            assert!(corner > pocket - 0.022, "{n} cards: {corner} < {pocket}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn skips_small_or_empty_previews() {
         let ctx = egui::Context::default();
         let theme = Theme::cockpit_dark();
@@ -240,7 +311,7 @@ mod tests {
             let big = Rect::from_min_size(Pos2::ZERO, vec2(96.0, 96.0));
             let small = Rect::from_min_size(Pos2::ZERO, vec2(32.0, 32.0));
             let ready = FolderPreview::Ready {
-                thumbs: vec![tex.clone(); 4],
+                thumbs: vec![(tex.clone(), 0.5); 4],
                 count: 9,
             };
             assert!(!paint_folder_preview(
