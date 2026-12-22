@@ -138,6 +138,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Appearance,
+            "Match the Workspace theme",
+            "On the Workspace desktop, the System color scheme takes the colors, corners and light of its theme",
+            Kind::Bool(|c| c.match_workspace, |c, v| c.match_workspace = v),
+        ),
+        s(
+            Appearance,
             "Folder icons",
             "Color of Cockpit's folder icon in the file views. “Desktop icon theme” uses your desktop's folders instead.",
             Kind::Choice(

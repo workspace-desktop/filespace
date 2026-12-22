@@ -12,12 +12,14 @@
 //!    - KDE Plasma: `~/.config/kdeglobals` and `~/.config/kwinrc`;
 //!    - XFCE: `xfconf-query -c xsettings` and `-c xfwm4`;
 //!    - LXQt: `~/.config/lxqt/lxqt.conf`;
+//!    - Workspace: GNOME keys, then its theme file (see [`ShellTheme`]);
 //! 4. xdg-desktop-portal `org.freedesktop.appearance` (color-scheme, accent-color), the
 //!    cross-desktop baseline for dark mode and accent.
 //!
 //! Every subprocess runs with a short timeout. Reading runs external commands, so call
 //! [`read`] off the UI thread (see [`DesktopWatcher`]).
 
+use crate::shell_theme::{self, ShellTheme};
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -47,6 +49,8 @@ pub struct DesktopSettings {
     /// From GNOME `button-layout` ("appmenu:close" → left [], right ["close"]).
     pub buttons_left: Vec<String>,
     pub buttons_right: Vec<String>,
+    /// The theme of the Workspace desktop, when it is the one running.
+    pub shell_theme: Option<ShellTheme>,
 }
 
 impl Default for DesktopSettings {
@@ -62,6 +66,7 @@ impl Default for DesktopSettings {
             prefer_dark: None,
             buttons_left: vec![],
             buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
+            shell_theme: None,
         }
     }
 }
@@ -174,6 +179,7 @@ pub enum Desktop {
     Cinnamon,
     Mate,
     Lxqt,
+    Workspace,
     Other,
 }
 
@@ -195,6 +201,8 @@ pub fn parse_desktop(s: &str) -> Desktop {
         Desktop::Mate
     } else if has(&["lxqt"]) {
         Desktop::Lxqt
+    } else if has(&["workspace"]) {
+        Desktop::Workspace
     } else if has(&[
         "gnome",
         "gnome-classic",
@@ -415,6 +423,7 @@ fn watched_files(desktop: Desktop) -> Vec<PathBuf> {
     match desktop {
         Desktop::Kde => v.extend([c.join("kdeglobals"), c.join("kwinrc")]),
         Desktop::Lxqt => v.push(c.join("lxqt/lxqt.conf")),
+        Desktop::Workspace => v.push(shell_theme::path(&c)),
         Desktop::Xfce => v.extend([
             c.join("xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"),
             c.join("xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"),
@@ -695,6 +704,11 @@ pub fn read() -> DesktopSettings {
                 apply_lxqt(&mut s, &t);
             }
         }
+        Desktop::Workspace => {
+            apply_gnome(&mut s, false);
+            let css = read_file(&shell_theme::path(&c)).unwrap_or_default();
+            s.shell_theme = Some(ShellTheme::parse(&css));
+        }
         Desktop::Other => {
             // window managers without a settings daemon: GTK apps still read gsettings
             apply_gnome(&mut s, false);
@@ -797,7 +811,7 @@ fn watch_loop(
     let (ntx, nrx) = crossbeam_channel::unbounded::<()>();
     let mut children: Vec<Child> = Vec::new();
     let schemas: &[&str] = match desktop {
-        Desktop::Gnome | Desktop::Other => &[
+        Desktop::Gnome | Desktop::Workspace | Desktop::Other => &[
             "org.gnome.desktop.interface",
             "org.gnome.desktop.wm.preferences",
         ],
@@ -1065,6 +1079,7 @@ mod tests {
         assert_eq!(parse_desktop("MATE:mate"), Desktop::Mate);
         assert_eq!(parse_desktop("LXQt:lxqt"), Desktop::Lxqt);
         assert_eq!(parse_desktop("Budgie:GNOME"), Desktop::Gnome);
+        assert_eq!(parse_desktop("Workspace"), Desktop::Workspace);
         assert_eq!(parse_desktop("sway:"), Desktop::Other);
     }
 

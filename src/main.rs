@@ -11,6 +11,7 @@ mod model;
 mod native_dnd;
 mod new_files;
 mod query;
+mod shell_theme;
 mod ui;
 mod workspace;
 

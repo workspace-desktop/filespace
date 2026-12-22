@@ -41,6 +41,10 @@ pub struct Theme {
     /// Storage usage bar fill (and >90% warning uses `warning`).
     pub usage: Color32,
     pub corner_radius: u8,
+    /// Of menus, popups and windows inside the app.
+    pub menu_radius: u8,
+    /// Draw the light of [`crate::ui::glass`].
+    pub glass: bool,
     /// Row height for Details/List/Tree in points.
     pub row_height: f32,
     /// Window controls from the desktop's button layout (e.g. GNOME "appmenu:close" →
@@ -72,6 +76,8 @@ impl Theme {
             success: Color32::from_rgb(0x5f, 0xbf, 0x77),
             usage: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             corner_radius: 4,
+            menu_radius: 12,
+            glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -100,6 +106,8 @@ impl Theme {
             success: Color32::from_rgb(0x2f, 0x9e, 0x4f),
             usage: Color32::from_rgb(0x0f, 0x7f, 0xa8),
             corner_radius: 4,
+            menu_radius: 12,
+            glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -129,6 +137,8 @@ impl Theme {
             success: Color32::from_rgb(0x67, 0xc5, 0x8f),
             usage: Color32::from_rgb(0x6c, 0x8e, 0xf5),
             corner_radius: 4,
+            menu_radius: 12,
+            glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -158,6 +168,8 @@ impl Theme {
             success: Color32::from_rgb(0x7c, 0xb8, 0x82),
             usage: Color32::from_rgb(0x8f, 0xa8, 0xc8),
             corner_radius: 4,
+            menu_radius: 12,
+            glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -187,6 +199,8 @@ impl Theme {
             success: Color32::from_rgb(0x3d, 0x8a, 0x4a),
             usage: Color32::from_rgb(0xb4, 0x55, 0x2c),
             corner_radius: 4,
+            menu_radius: 12,
+            glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -225,6 +239,8 @@ impl Theme {
                 success: rgb(0x78, 0xe9, 0xab),
                 usage: accent,
                 corner_radius: 6,
+                menu_radius: 12,
+                glass: false,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -253,6 +269,8 @@ impl Theme {
                 success: rgb(0x1b, 0x85, 0x53),
                 usage: accent,
                 corner_radius: 6,
+                menu_radius: 12,
+                glass: false,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -548,13 +566,12 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     };
     let rounded = cfg.rounded_corners;
     let r = if rounded {
-        CornerRadius::same(t.corner_radius.max(3))
+        CornerRadius::same(t.corner_radius)
     } else {
         CornerRadius::ZERO
     };
-    // libadwaita: popovers and windows 12, buttons 6
     let big_r = if rounded {
-        CornerRadius::same(12)
+        CornerRadius::same(t.menu_radius)
     } else {
         CornerRadius::ZERO
     };
@@ -642,6 +659,32 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0, t.text);
     w.open.corner_radius = r;
+    if t.glass {
+        // Workspace's buttons are a brighter patch of the window with a thin rim.
+        let light = if t.dark {
+            Color32::from_rgb(0xe6, 0xeb, 0xff)
+        } else {
+            Color32::WHITE
+        };
+        let more = if t.dark { 1.0 } else { 3.0 };
+        let rim = Stroke::new(1.0, tint(fg, 0.13));
+        for (state, part) in [
+            (&mut w.inactive, 0.15),
+            (&mut w.hovered, 0.24),
+            (&mut w.active, 0.30),
+            (&mut w.open, 0.20),
+        ] {
+            state.weak_bg_fill = tint(light, part * more);
+            state.bg_stroke = rim;
+        }
+        v.window_stroke = rim;
+        let hole = if t.dark {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        v.text_edit_bg_color = Some(tint(hole, 0.26));
+    }
     v
 }
 
@@ -713,13 +756,15 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
 fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) -> Theme {
     if t.name == SYSTEM_SCHEME {
         let [r, g, b] = desktop.accent;
-        t = Theme::system(t.dark, Color32::from_rgb(r, g, b));
+        let accent = Color32::from_rgb(r, g, b);
+        t = match &desktop.shell_theme {
+            Some(shell) if cfg.match_workspace => shell.theme(t.dark, accent),
+            _ => Theme::system(t.dark, accent),
+        };
     }
-    t.corner_radius = if cfg.rounded_corners {
-        t.corner_radius.max(3)
-    } else {
-        0
-    };
+    if !cfg.rounded_corners {
+        t.corner_radius = 0;
+    }
     t.row_height = row_height_for(cfg.density, fs);
     t.window_buttons_left = desktop.buttons_left.clone();
     t.window_buttons_right = desktop.buttons_right.clone();
@@ -745,7 +790,8 @@ pub fn resolve_dark(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings
 /// egui keeps separate dark and light styles: the dark one receives `cfg.dark_scheme`, the
 /// light one `cfg.light_scheme`, and the active egui theme is set to the resolved choice so
 /// popups/menus and the main window always agree. The "System" scheme takes the desktop's
-/// accent color; every scheme takes the desktop's window-button layout.
+/// accent color, and on Workspace its whole theme; every scheme takes the desktop's
+/// window-button layout.
 pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Theme {
     let dark = resolve_dark(ctx, cfg, desktop);
     let fs = effective_font_size(cfg, desktop);
@@ -769,6 +815,7 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
         egui::Theme::Light
     });
     let t = if dark { dark_t } else { light_t };
+    crate::ui::glass::apply(ctx, &t);
     let step = wheel_step(t.row_height, cfg.scroll_speed);
     ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
     t
