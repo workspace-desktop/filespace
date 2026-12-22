@@ -149,6 +149,14 @@ impl Look {
         self.at(0.5, 0.5, 1.0)
     }
 
+    /// Its colors from edge to edge.
+    pub fn colors(&self) -> impl Iterator<Item = Rgba> {
+        const STEPS: usize = 16;
+        let steps = if self.is_flat() { 0 } else { STEPS };
+        let at = |step| step as f32 / STEPS as f32;
+        (0..=steps).flat_map(move |x| (0..=steps).map(move |y| self.at(at(x), at(y), 1.0)))
+    }
+
     pub fn is_flat(&self) -> bool {
         self.images.is_empty()
     }

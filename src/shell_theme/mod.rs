@@ -243,7 +243,9 @@ impl ShellTheme {
         // A theme for the other mode has no window to offer.
         let window = themed.look(WINDOW);
         let (back, front) = (on(window.flat(), view), color32(window.color));
-        let fits = is_dark(back) == dark && contrast(front, back) >= 7.0;
+        let fits = is_dark(back) == dark
+            && contrast(front, back) >= 7.0
+            && contrast(front, hardest(front, &window, view)) >= 4.5;
         let windows = if fits { &themed } else { &stock };
         // The desktop is not to be seen through the window, nor the window through a menu.
         let mut window = windows.look(WINDOW).over(rgba(view));
@@ -251,10 +253,11 @@ impl ShellTheme {
         window.border = [NO_BORDER; 4];
         window.shadows.clear();
         let (back, text) = (color32(window.flat()), color32(window.color));
+        let hard = hardest(text, &window, view);
         // Cockpit has one color of text for all, so a part that hides it stays as it was.
         let look = |theme: &Contract, part: &str, below: Color32| {
             let look = theme.look(part);
-            if contrast(text, on(look.flat(), below)) >= 4.5 {
+            if contrast(text, hardest(text, &look, below)) >= 4.5 {
                 look
             } else {
                 stock.look(part)
@@ -267,9 +270,9 @@ impl ShellTheme {
             Part::new(unlike(flat, &mut taken), look)
         };
         let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
-        let color = |theme: &Contract, part: &str| color32(look(theme, part, back).flat());
+        let color = |theme: &Contract, part: &str| color32(look(theme, part, hard).flat());
         let menu = look(&themed, MENU, base).over(rgba(base));
-        let menu_back = color32(menu.flat());
+        let menu_back = hardest(text, &menu, base);
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
             let main = button("button.text-button.suggested-action");
@@ -283,7 +286,7 @@ impl ShellTheme {
                 let label = [own, Color32::WHITE, Color32::BLACK]
                     .into_iter()
                     .find(|&label| {
-                        let on_it = |look: &Look| contrast(label, on(look.flat(), back)) >= 3.0;
+                        let on_it = |look| contrast(label, hardest(label, look, hard)) >= 3.0;
                         looks.iter().all(on_it)
                     })?;
                 Some((looks, label))
@@ -332,13 +335,15 @@ impl ShellTheme {
             *border = unlike(border.blend(faint), &mut vec![*border]);
         }
 
+        let field_border = parts.field.border.color;
         let mut theme = Theme::system(dark, accent);
         theme.bg = parts.window.flat;
         theme.surface = parts.sidebar.flat;
         theme.popup = parts.menu.flat;
         theme.text = text;
-        theme.selection_text = text;
-        theme.text_dim = readable(mix(text, back, 0.45), back, text);
+        // It is also the border of the field that has the keyboard, which tells it from others.
+        theme.selection_text = unlike(text, &mut vec![field_border]);
+        theme.text_dim = readable(mix(text, back, 0.45), hard, text);
         theme.hover = color(&themed, LAUNCHER_ROW);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
@@ -387,6 +392,13 @@ fn unlike(color: Color32, taken: &mut Vec<Color32>) -> Color32 {
     let color = color.expect("there are more colors than parts");
     taken.push(color);
     color
+}
+
+/// The color of `look` on `below` where `text` is the hardest to read.
+fn hardest(text: Color32, look: &Look, below: Color32) -> Color32 {
+    let colors = look.colors().map(|color| on(color, below));
+    let hardest = colors.min_by(|a, b| contrast(text, *a).total_cmp(&contrast(text, *b)));
+    hardest.unwrap_or(below)
 }
 
 fn hex(color: Color32) -> String {
@@ -539,6 +551,20 @@ mod tests {
         let menu = |theme: &Theme| theme.parts.as_ref().unwrap().menu.look.flat();
         assert_eq!(menu(&light), menu(&stock.theme(false, BLUE)));
         assert_ne!(hex(light.parts.unwrap().card.flat), "#101010");
+        // Dark in the middle, but not everywhere.
+        let half = "background: linear-gradient(#ffffff 40%, #000000 45%); color: #ffffff;";
+        for part in [".theshell-settings", ".theshell-menu", ".settings-card"] {
+            let theme = ShellTheme::parse(&format!("{part} {{ {half} }}"));
+            let [parts, stock] = [&theme, &stock].map(|t| t.theme(true, BLUE).parts.unwrap());
+            for (part, stock) in [
+                (&parts.window, &stock.window),
+                (&parts.menu, &stock.menu),
+                (&parts.card, &stock.card),
+            ] {
+                assert_eq!(part.look, stock.look, "{css}");
+            }
+        }
+        let theme = ShellTheme::parse(css);
         // This window is for light mode only.
         let dark = theme.theme(true, BLUE);
         assert_eq!(dark.bg, stock.theme(true, BLUE).bg);
@@ -560,6 +586,17 @@ mod tests {
                 }
                 assert_eq!(part.flat.a(), 255);
             }
+        }
+    }
+
+    #[test]
+    fn a_field_with_the_keyboard_is_told_from_others() {
+        let theme = ShellTheme::parse("entry { border: 1px solid currentColor; }");
+        for dark in [true, false] {
+            let theme = theme.theme(dark, BLUE);
+            let border = theme.parts.unwrap().field.border.color;
+            assert_eq!(border, theme.text);
+            assert_ne!(border, theme.selection_text);
         }
     }
 
