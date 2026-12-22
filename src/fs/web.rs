@@ -163,6 +163,8 @@ pub enum Fetched {
     /// A picture or text, downloaded into a folder that is removed with this value.
     File {
         path: PathBuf,
+        /// Where it was after redirects. Names in it are relative to that.
+        origin: Address,
         folder: tempfile::TempDir,
     },
     /// A page for a browser.
@@ -214,8 +216,8 @@ impl Client {
             Shown::Playlist => playlist::SIZE_LIMIT,
             Shown::File(_) => limit,
         };
-        // After redirects: names in a playlist are relative to where it really is.
         let origin = Address::parse(&response.get_uri().to_string());
+        let origin = origin.unwrap_or_else(|| address.clone());
         let mut body = response.body_mut().as_reader();
         let mut data = Vec::new();
         let mut chunk = vec![0; 64 * 1024];
@@ -238,8 +240,7 @@ impl Client {
             data.extend_from_slice(&chunk[..n]);
         }
         let Shown::File(ext) = shown else {
-            let origin = Origin::Web(origin.as_ref().unwrap_or(address));
-            return Ok(match playlist::parse(&data, origin) {
+            return Ok(match playlist::parse(&data, Origin::Web(&origin)) {
                 Some(Playlist::List(list)) => Fetched::List(list),
                 // The player reads a stream itself, again and again while it runs.
                 _ => Fetched::Media,
@@ -249,7 +250,11 @@ impl Client {
             let folder = tempfile::Builder::new().prefix("cockpit-web-").tempdir()?;
             let path = folder.path().join(file_name(&address.name(), &ext));
             std::fs::write(&path, data)?;
-            Ok(Fetched::File { path, folder })
+            Ok(Fetched::File {
+                path,
+                origin,
+                folder,
+            })
         };
         save().map_err(|e| format!("Could not keep the download: {e}"))
     }
@@ -612,10 +617,12 @@ mod tests {
                 b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n0.ts\n",
             ),
             b"ICY 200 OK\r\nicy-name: Radio\r\n\r\nxx".to_vec(),
+            response("302 Found\r\nLocation: /docs/README.md", b""),
+            response("200 OK\r\nContent-Type: text/markdown", b"![](a.png)"),
         ]);
         let client = Client::new().unwrap();
         let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &go);
-        let Ok(Fetched::File { path, folder }) = get("/README.md") else {
+        let Ok(Fetched::File { path, folder, .. }) = get("/README.md") else {
             panic!("markdown should be downloaded");
         };
         assert_eq!(path.file_name().unwrap(), "README.md");
@@ -633,7 +640,11 @@ mod tests {
         assert_eq!(list.entries[0].source, live);
         assert!(matches!(get("/a.m3u8"), Ok(Fetched::Media)));
         assert!(matches!(get("/radio"), Ok(Fetched::Media)));
-        assert_eq!(server.join().unwrap(), 7);
+        let Ok(Fetched::File { origin, .. }) = get("/latest") else {
+            panic!("a redirect should be followed");
+        };
+        assert_eq!(origin.as_str(), format!("{base}/docs/README.md"));
+        assert_eq!(server.join().unwrap(), 9);
         // A media name goes straight to the player, without a request.
         assert!(matches!(get("/a.mp4"), Ok(Fetched::Media)));
     }

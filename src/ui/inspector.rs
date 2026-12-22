@@ -1948,7 +1948,7 @@ fn markdown_view(
     text: &str,
 ) {
     let ctx = ui.ctx().clone();
-    let address = state.web.item.as_ref().map(|item| item.address.clone());
+    let address = state.web.item.as_ref().map(|item| item.origin().clone());
     let origin = match &address {
         Some(address) => Origin::Web(address),
         None => Origin::Folder(key.path.parent().unwrap_or(Path::new("/"))),
@@ -1962,7 +1962,9 @@ fn markdown_view(
         Document::new(&ctx, loader, text, origin)
     });
     let mut hosts = document.hosts(false);
-    if let Some(address) = &address {
+    if let Some(address) = &address
+        && sh.cfg.web_access != WebAccess::Off
+    {
         let own = address.host();
         if sh.cfg.web_access == WebAccess::Allow {
             document.load_from(&ctx, text, origin, &hosts);
@@ -2009,7 +2011,12 @@ fn playlist_view(
         false => web.gate(path, hosts, sh.cfg),
     };
     if let Some((target, hosts)) = view.chosen() {
-        let gate = gate(&state.web, sh, &hosts);
+        let mut gate = gate(&state.web, sh, &hosts);
+        // Choosing an entry starts it where that is allowed already.
+        if std::mem::take(&mut view.pressed) && gate == Gate::Press {
+            state.web.start(path, &hosts);
+            gate = Gate::Open;
+        }
         let space = ui.available_rect_before_wrap();
         // A picture gets its shape, sound one line, and the question all it says.
         let wanted = match (gate, view.picture) {
@@ -2050,15 +2057,9 @@ fn playlist_view(
     }
     let playback = &mut state.playback;
     let ended = playback.playing && playback.player.as_ref().is_some_and(|p| p.status().eof);
-    if view.show(ui, sh.theme) || (ended && view.advance()) {
+    if view.show(ui, sh.theme) || (ended && view.advance(&ctx)) {
         playback.stop();
         playback.playing = true;
-        // Choosing an entry starts it where that is allowed already.
-        if let Some((_, hosts)) = view.chosen()
-            && gate(&state.web, sh, &hosts) == Gate::Press
-        {
-            state.web.start(path, &hosts);
-        }
         ctx.request_repaint();
     }
     playback.list = Some(view);
@@ -4384,9 +4385,23 @@ mod tests {
         let (news, hosts) = view.chosen().unwrap();
         assert_eq!(news, Path::new("https://news.test/a"));
         assert_eq!(hosts, ["news.test"]);
-        assert!(view.advance());
+        assert!(view.advance(&ctx));
         assert_eq!(view.chosen(), Some((dir.path().join("b.mp3"), Vec::new())));
-        assert!(!view.advance(), "that was the last one");
+        assert!(!view.advance(&ctx), "that was the last one");
+
+        // A stream in a file of its own says where it connects to before it plays.
+        let songs = dir.path().join("list.m3u");
+        std::fs::write(&songs, "stream.m3u8\n").unwrap();
+        std::fs::write(&path, format!("{head}https://cdn.test/0.ts\n")).unwrap();
+        let Content::Playlist(list) = inspect(&songs, false, false, &go).content else {
+            panic!("a list with one stream");
+        };
+        let view = ListView::new(&ctx, list, false);
+        let hosts = (0..500).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            view.chosen().map(|(_, hosts)| hosts)
+        });
+        assert_eq!(hosts.unwrap(), ["cdn.test"]);
 
         std::fs::write(&path, "").unwrap();
         assert!(!matches!(

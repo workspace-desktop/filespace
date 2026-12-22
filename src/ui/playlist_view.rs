@@ -1,11 +1,11 @@
 //! The songs or channels of a playlist in the Inspector, and which of them plays.
-use crate::fs::playlist::{Entry, List, Source};
+use crate::fs::playlist::{self, Entry, List, Playlist, Source};
 use crate::fs::web::Address;
 use crate::ui::Theme;
 use egui::{Sense, TextStyle, TextWrapMode, WidgetText, pos2, vec2};
 use egui_phosphor::regular as ph;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// Lists longer than this can be searched.
 const SEARCH_FROM: usize = 12;
@@ -13,6 +13,10 @@ const SEARCH_FROM: usize = 12;
 pub struct ListView {
     list: Arc<List>,
     chosen: Option<usize>,
+    /// The hosts of the chosen entry if it is a stream in a file of its own, once that is read.
+    stream: Option<Arc<OnceLock<Vec<String>>>>,
+    /// An entry was chosen and [`Self::chosen`] has not been acted on.
+    pub pressed: bool,
     /// The last entry that played had a picture, so the next one probably has, too.
     pub picture: bool,
     filter: String,
@@ -29,23 +33,44 @@ impl ListView {
             .flat_map(|e| [Some(&*e.title), e.group.as_deref()]);
         crate::ui::ensure_fonts_for_iter(ctx, texts.flatten());
         let first = play || list.entries.len() == 1;
-        Self {
-            chosen: first.then(|| playable(&list, 0)).flatten(),
+        let first = first.then(|| playable(&list, 0)).flatten();
+        let mut view = Self {
             list,
+            chosen: None,
+            stream: None,
+            pressed: false,
             picture: false,
             filter: String::new(),
             found: None,
+        };
+        if let Some(first) = first {
+            view.choose(ctx, first);
         }
+        view
+    }
+
+    fn choose(&mut self, ctx: &egui::Context, at: usize) {
+        self.chosen = Some(at);
+        self.stream = match &self.list.entries[at].source {
+            Source::File(path) if playlist::is_playlist_name(path) => Some(read_hosts(ctx, path)),
+            _ => None,
+        };
     }
 
     pub fn is_for(&self, list: &Arc<List>) -> bool {
         Arc::ptr_eq(&self.list, list)
     }
 
-    /// The path or address that plays, and the host it connects to if it is on the web.
+    /// The path or address that plays, and the hosts it connects to if it is on the web.
     pub fn chosen(&self) -> Option<(PathBuf, Vec<String>)> {
         match &self.list.entries[self.chosen?].source {
-            Source::File(path) => Some((path.to_path_buf(), Vec::new())),
+            Source::File(path) => {
+                let hosts = match &self.stream {
+                    Some(hosts) => hosts.get()?.clone(),
+                    None => Vec::new(),
+                };
+                Some((path.to_path_buf(), hosts))
+            }
             Source::Web(address) => {
                 Some(((&**address).into(), vec![Address::parse(address)?.host()]))
             }
@@ -58,9 +83,12 @@ impl ListView {
     }
 
     /// Move on to the entry after this one, if there is one.
-    pub fn advance(&mut self) -> bool {
+    pub fn advance(&mut self, ctx: &egui::Context) -> bool {
         let next = self.chosen.and_then(|at| playable(&self.list, at + 1));
-        self.chosen = next.or(self.chosen);
+        if let Some(next) = next {
+            self.choose(ctx, next);
+            self.pressed = true;
+        }
         next.is_some()
     }
 
@@ -119,7 +147,10 @@ impl ListView {
                     }
                 }
             });
-        self.chosen = clicked.or(self.chosen);
+        if let Some(at) = clicked {
+            self.choose(ui.ctx(), at);
+            self.pressed = true;
+        }
         clicked.is_some()
     }
 
@@ -186,6 +217,27 @@ impl ListView {
         }
         clicked
     }
+}
+
+/// Read on another thread, because the file may be on a drive that does not answer.
+fn read_hosts(ctx: &egui::Context, path: &Path) -> Arc<OnceLock<Vec<String>>> {
+    let hosts = Arc::new(OnceLock::new());
+    let (answer, ctx, path) = (hosts.clone(), ctx.clone(), path.to_path_buf());
+    let started = std::thread::Builder::new()
+        .name("cockpit-playlist".into())
+        .spawn(move || {
+            let hosts = match playlist::read(&path) {
+                Some(Playlist::Stream(hosts)) => hosts,
+                // The player says what is wrong with anything else.
+                _ => Vec::new(),
+            };
+            let _ = answer.set(hosts);
+            crate::ui::wake::request(&ctx);
+        });
+    if started.is_err() {
+        let _ = hosts.set(Vec::new());
+    }
+    hosts
 }
 
 /// The first entry from `from` on that the player can open.

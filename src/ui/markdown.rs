@@ -350,7 +350,7 @@ fn get(
         Source::Web(address) => {
             let limit = left.load(Ordering::Relaxed).min(DOWNLOAD_LIMIT);
             match client?.fetch(&address, limit, stop).ok()? {
-                Fetched::File { path, folder } => (path, Some(folder)),
+                Fetched::File { path, folder, .. } => (path, Some(folder)),
                 _ => return None,
             }
         }
@@ -545,13 +545,12 @@ impl Image {
 
     /// From an `<img>` tag.
     fn from_tag(tag: &str) -> Option<Self> {
-        let name = tag.get(..5)?;
-        if !name[..4].eq_ignore_ascii_case("<img") || name.ends_with(|c: char| c.is_alphanumeric())
-        {
+        let (name, rest) = tag.split_at_checked(4)?;
+        if !name.eq_ignore_ascii_case("<img") || rest.starts_with(char::is_alphanumeric) {
             return None;
         }
         let mut image = Self::default();
-        for (name, value) in attributes(&tag[4..]) {
+        for (name, value) in attributes(rest) {
             let number = || {
                 let value = value.trim().trim_end_matches("px").parse::<f32>().ok();
                 value.filter(|v| (1.0..=10_000.0).contains(v))
@@ -683,6 +682,8 @@ mod tests {
                 "<div align=\"center\">\n    <h1>Title</h1>\n    <!-- a\n > b -->\n</div>\n\nx<br>y",
                 "\nTitle\n\n\n\nxy".to_owned(),
             ),
+            // A letter of two bytes where `<img` would end.
+            ("<div>\n<ab\u{e9}>x</div>", "\nx\n".to_owned()),
         ] {
             assert_eq!(rewrite(text, |_| None), shown);
         }

@@ -40,6 +40,14 @@ impl Drop for StopOnDrop {
 }
 
 impl Item {
+    /// Where what is shown really came from, after redirects.
+    pub fn origin(&self) -> &Address {
+        match &self.step {
+            Step::Ready(Ok(Fetched::File { origin, .. })) => origin,
+            _ => &self.address,
+        }
+    }
+
     fn connect(&mut self, ctx: &egui::Context) {
         let answer = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
