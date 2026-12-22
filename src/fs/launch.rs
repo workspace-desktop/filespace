@@ -250,7 +250,12 @@ pub fn open_default(path: &Path) -> Result<(), String> {
         }
         return spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()));
     }
-    let p = path.to_string_lossy().into_owned();
+    open_with_desktop(&path.to_string_lossy())
+}
+
+/// Open a file or web address with the desktop's default application.
+pub fn open_with_desktop(target: &str) -> Result<(), String> {
+    let p = target.to_owned();
     match spawn_detached(&["xdg-open".to_string(), p.clone()], None) {
         Ok(()) => Ok(()),
         Err(e1) => spawn_detached(&["gio".to_string(), "open".to_string(), p], None)

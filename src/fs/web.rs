@@ -12,6 +12,10 @@ use std::time::Duration;
 /// Playlists are plain text. An address past this point is not offered for consent, so the
 /// player's network guard refuses it.
 const PLAYLIST_LIMIT: u64 = 1024 * 1024;
+/// Hosts read from a playlist. The question only names the first ones.
+pub const HOST_LIMIT: usize = 32;
+/// Longest `name:password@host:port` read from a playlist.
+const AUTHORITY_LIMIT: usize = 512;
 /// Largest picture or text file downloaded for the Inspector.
 const DOWNLOAD_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -135,7 +139,8 @@ pub fn is_playlist_name(path: &Path) -> bool {
 /// A playlist file and the places it plays from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Playlist {
-    /// Hosts it connects to, in order of appearance. Empty when everything is local.
+    /// Hosts it connects to, in order of appearance, up to [`HOST_LIMIT`]. Empty when
+    /// everything is local.
     pub hosts: Vec<String>,
 }
 
@@ -156,7 +161,11 @@ pub fn playlist(path: &Path) -> Option<Playlist> {
 fn parse_playlist(text: &str) -> Option<Playlist> {
     let mut out = Playlist::default();
     let mut entries = false;
-    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+    // FFmpeg also ends a line at a lone carriage return or a zero byte.
+    let lines = text
+        .trim_start_matches('\u{feff}')
+        .split(['\n', '\r', '\0']);
+    for line in lines.map(str::trim) {
         // Channel lists carry logo and guide addresses in `#EXTINF`, which are never loaded.
         // `#EXT-X-` tags name keys, headers and alternate tracks, which are.
         let tag = line.starts_with('#');
@@ -168,34 +177,55 @@ fn parse_playlist(text: &str) -> Option<Playlist> {
             entries = true;
             if !out.hosts.contains(&host) {
                 out.hosts.push(host);
+                if out.hosts.len() == HOST_LIMIT {
+                    return Some(out);
+                }
             }
         }
     }
     entries.then_some(out)
 }
 
-/// Every `scheme://host` in a line, except `file://`.
-fn remote_hosts(line: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
-    for (at, _) in line.match_indices("://") {
+/// The host of every address in a line, except `file://`. Read the way FFmpeg does, which is
+/// looser than the URL standard: slashes are optional, and all before the last `@` is a name.
+fn remote_hosts(line: &str) -> impl Iterator<Item = String> + '_ {
+    line.match_indices(':').filter_map(|(at, _)| {
         let scheme = line[..at]
             .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
             .next()
             .unwrap_or_default();
         if scheme.is_empty() || scheme.eq_ignore_ascii_case("file") {
-            continue;
+            return None;
         }
-        let rest = &line[at + 3..];
-        let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
-            .unwrap_or(rest.len());
-        let host = match Address::parse(&format!("http://{}", &rest[..end])) {
-            Some(address) => address.host(),
-            None => "an unknown address".to_owned(),
+        // `crypto+http:` opens the web too.
+        let inner = scheme.rsplit('+').next().unwrap_or_default();
+        let web = ["http", "https"]
+            .iter()
+            .any(|s| inner.eq_ignore_ascii_case(s));
+        let rest = &line[at + 1..];
+        let rest = match rest.strip_prefix("//") {
+            Some(rest) => rest,
+            None if web => rest.strip_prefix('/').unwrap_or(rest),
+            None => return None,
         };
-        hosts.push(host);
+        Some(host_in(rest).unwrap_or_else(|| "an unknown address".to_owned()))
+    })
+}
+
+/// The host at the start of what follows a scheme. `None` for anything unusual, where the
+/// player could see another host than the one named here.
+fn host_in(rest: &str) -> Option<String> {
+    let end = rest
+        .bytes()
+        .take(AUTHORITY_LIMIT)
+        .position(|b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '\'' | ',');
+    if end > AUTHORITY_LIMIT || rest[..end].contains(odd) {
+        return None;
     }
-    hosts
+    let host = rest[..end].rsplit('@').next()?;
+    Address::parse(&format!("http://{host}")).map(|address| address.host())
 }
 
 /// How an address turned out once it answered.
@@ -446,14 +476,18 @@ pub fn block_network() -> std::io::Result<()> {
     const ARCH: u32 = 0xC000_00B7;
     const LOAD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     const EQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    const AT_LEAST: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
+    /// Set in the numbers of the x32 system calls, a second way to reach each call.
+    const X32: u32 = 0x4000_0000;
     const RETURN: u16 = (libc::BPF_RET | libc::BPF_K) as u16;
     const DENY: u32 = libc::SECCOMP_RET_ERRNO | libc::EACCES as u32;
     let op = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
     // seccomp_data: nr at 0, arch at 4, low half of the first argument at 16.
     let mut filter = [
         op(LOAD, 4, 0, 0),
-        op(EQ, ARCH, 0, 6),
+        op(EQ, ARCH, 0, 7),
         op(LOAD, 0, 0, 0),
+        op(AT_LEAST, X32, 5, 0),
         op(EQ, libc::SYS_socket as u32, 0, 3),
         op(LOAD, 16, 0, 0),
         op(EQ, libc::AF_UNIX as u32, 1, 0),
@@ -550,6 +584,51 @@ mod tests {
         );
         assert_eq!(hosts("rtsp://cam.test/1"), Some(vec!["cam.test".into()]));
         assert_eq!(hosts("#EXTM3U\n\n# nothing\n"), None);
+    }
+
+    #[test]
+    fn a_playlist_cannot_hide_where_it_connects() {
+        let hosts = |text: &str| parse_playlist(text).unwrap().hosts;
+        let unknown = "an unknown address";
+        for (line, host) in [
+            ("http://bank.test@evil.test/a", "evil.test"),
+            ("http://a@b@evil.test/a", "evil.test"),
+            ("http:evil.test/a", "evil.test"),
+            ("HTTPS:/evil.test/a", "evil.test"),
+            ("crypto+http:evil.test/a", "evil.test"),
+            ("http://bank.test,@evil.test/a", unknown),
+            ("http://bank.test'@evil.test/a", unknown),
+            ("http://bank.test\"@evil.test/a", unknown),
+            ("http://bank.test\\@evil.test/a", unknown),
+            ("http://bank.test @evil.test/a", unknown),
+            ("http:///evil.test/a", unknown),
+            (
+                "#EXT-X-MAP:URI=\"http://bank.test\\\"@evil.test/a\"",
+                unknown,
+            ),
+            ("# note\rhttp://evil.test/a", "evil.test"),
+            ("# note\0http://evil.test/a", "evil.test"),
+        ] {
+            assert_eq!(hosts(line), [host], "{line}");
+        }
+        let long = format!("http://{}@evil.test/a", "a".repeat(AUTHORITY_LIMIT));
+        assert_eq!(hosts(&long), [unknown]);
+    }
+
+    #[test]
+    fn huge_playlists_are_read_quickly() {
+        let many: String = (0..80_000).map(|i| format!("http://h{i}.test\n")).collect();
+        let size = PLAYLIST_LIMIT as usize;
+        for text in [
+            many,
+            "a://".repeat(size / 4),
+            "http:".repeat(size / 5),
+            "http://a.test,".repeat(size / 14),
+        ] {
+            let started = std::time::Instant::now();
+            assert!(parse_playlist(&text).unwrap().hosts.len() <= HOST_LIMIT);
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
     }
 
     #[test]

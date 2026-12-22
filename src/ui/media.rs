@@ -927,6 +927,15 @@ pub fn helper_main() -> i32 {
     0
 }
 
+/// Whether a `PULSE_SERVER` list names anything but sockets on this computer.
+fn sound_over_network(servers: &str) -> bool {
+    servers.split_whitespace().any(|server| {
+        // An entry can start with the `{machine}` it is meant for.
+        let server = server.rsplit('}').next().unwrap_or_default();
+        !(server.starts_with('/') || server.starts_with("unix:"))
+    })
+}
+
 fn run_via_helper(
     ctx: &egui::Context,
     path: PathBuf,
@@ -941,7 +950,7 @@ fn run_via_helper(
     let parent_pid = unsafe { libc::getpid() };
     // Sound sent to another computer needs the network even for local files.
     let network =
-        options.web || std::env::var("PULSE_SERVER").is_ok_and(|server| server.contains("tcp"));
+        options.web || std::env::var("PULSE_SERVER").is_ok_and(|s| sound_over_network(&s));
     let mut cmd = ProcCommand::new("/proc/self/exe");
     cmd.arg0("cockpit-media")
         .arg(HELPER_ARG)
@@ -1585,6 +1594,21 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sound_on_another_computer_needs_the_network() {
+        for local in ["", "/run/pulse", "unix:/run/pulse", "{ab12}unix:/run/pulse"] {
+            assert!(!sound_over_network(local), "{local}");
+        }
+        for remote in [
+            "tcp:nas:4713",
+            "nas",
+            "{ab12}tcp6:nas",
+            "unix:/run/pulse nas",
+        ] {
+            assert!(sound_over_network(remote), "{remote}");
+        }
+    }
 
     #[test]
     fn start_request_roundtrips_non_utf8_paths() {

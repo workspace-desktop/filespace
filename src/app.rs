@@ -1565,7 +1565,7 @@ impl CockpitApp {
                 self.inspector.open_web(address);
             }
             Action::OpenInBrowser(address) => {
-                if let Err(e) = crate::fs::launch::open_default(Path::new(address.as_str())) {
+                if let Err(e) = crate::fs::launch::open_with_desktop(address.as_str()) {
                     self.toast_err(e);
                 }
             }

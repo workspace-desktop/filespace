@@ -208,12 +208,13 @@ pub enum Choice {
     Close,
 }
 
-/// "example.com", "a and b", or "a and 3 others".
+/// "example.com", "a and b", "a and 3 others", or "a and many others".
 pub fn place(hosts: &[String]) -> String {
     match hosts {
         [] => "the web".into(),
         [one] => one.clone(),
         [one, two] => format!("{one} and {two}"),
+        [first, ..] if hosts.len() >= web::HOST_LIMIT => format!("{first} and many others"),
         [first, rest @ ..] => format!("{first} and {} others", rest.len()),
     }
 }
@@ -299,5 +300,6 @@ mod tests {
         assert_eq!(place(&hosts(1)), "h0");
         assert_eq!(place(&hosts(2)), "h0 and h1");
         assert_eq!(place(&hosts(4)), "h0 and 3 others");
+        assert_eq!(place(&hosts(web::HOST_LIMIT)), "h0 and many others");
     }
 }

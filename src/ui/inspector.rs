@@ -2468,14 +2468,47 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
+/// What the Markdown viewer understands. Reading a file any other way could miss a picture
+/// that the viewer then loads.
+const MARKDOWN_SYNTAX: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
+    .union(pulldown_cmark::Options::ENABLE_TASKLISTS)
+    .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
+    .union(pulldown_cmark::Options::ENABLE_FOOTNOTES)
+    .union(pulldown_cmark::Options::ENABLE_DEFINITION_LIST);
+
 /// The text to lay out: pictures become their description, because loading them could reach
 /// the web unasked, and HTML tags go, keeping what is between them.
 fn readable_markdown(text: &str) -> String {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut shown = without_pictures(text);
+    // Taking a tag out can join what is around it into a new picture.
+    for _ in 0..3 {
+        if !has_pictures(&shown) {
+            return shown;
+        }
+        shown = without_pictures(&shown);
+    }
+    if !has_pictures(&shown) {
+        return shown;
+    }
+    // Built to get around this: show the source, as a code block.
+    text.replace('\r', "\n")
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect()
+}
+
+fn has_pictures(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag};
+    Parser::new_ext(text, MARKDOWN_SYNTAX)
+        .any(|event| matches!(event, Event::Start(Tag::Image { .. })))
+}
+
+fn without_pictures(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut picture = None;
-    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, MARKDOWN_SYNTAX).into_offset_iter() {
         match event {
             Event::Start(Tag::Image { .. }) if picture.is_none() => {
                 out.push_str(&text[copied..range.start]);
@@ -2547,6 +2580,7 @@ fn markdown_view(
     key: &LoadKey,
     cache: &mut egui_commonmark::CommonMarkCache,
 ) {
+    let before = ui.output(|o| o.commands.len());
     egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
         egui_commonmark::CommonMarkViewer::new().show_scrollable(
             (&key.path, key.version),
@@ -2558,13 +2592,12 @@ fn markdown_view(
     // Links go to the browser. Anything but a web address (a file, a script) stays put.
     let mut links = Vec::new();
     ui.output_mut(|o| {
-        o.commands.retain(|command| match command {
-            egui::OutputCommand::OpenUrl(open) => {
-                links.extend(Address::parse(&open.url));
-                false
+        for command in o.commands.split_off(before) {
+            match command {
+                egui::OutputCommand::OpenUrl(open) => links.extend(Address::parse(&open.url)),
+                other => o.commands.push(other),
             }
-            _ => true,
-        });
+        }
     });
     for address in links {
         sh.act(Action::OpenInBrowser(address));
@@ -4332,6 +4365,22 @@ mod tests {
             ),
         ] {
             assert_eq!(readable_markdown(text), shown);
+        }
+    }
+
+    #[test]
+    fn markdown_never_ends_up_with_a_picture() {
+        let nested = (0..6).fold("!".to_owned(), |s, _| format!("{s}<b<b></b>></b>"));
+        for text in [
+            "!<b></b>[x](https://t.test/p.png)",
+            "<div>\n![x](https://t.test/p.png)\n</div>",
+            "<div>\n!<b>[x](https://t.test/p.png)</b>\n</div>",
+            "$![x](https://t.test/p.png)$",
+            "---\n![x](https://t.test/p.png)\n---\n",
+            "<p>\n<<b>p>\n!<<b>b>[x](https://t.test/p.png)\n</p>",
+            &format!("{nested}[x](https://t.test/p.png)"),
+        ] {
+            assert!(!has_pictures(&readable_markdown(text)), "{text}");
         }
     }
 
