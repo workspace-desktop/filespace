@@ -2164,6 +2164,7 @@ fn toolbar(
     {
         if web.is_some() {
             state.close_web();
+            state.pinned = None;
         } else if pinned {
             state.pinned = None;
         } else {
