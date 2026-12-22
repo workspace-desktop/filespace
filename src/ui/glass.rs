@@ -5,10 +5,13 @@
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
 use crate::shell_theme::{Look, NO_BORDER, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
-use egui::epaint::{Brush, ClippedShape, PathShape, PathStroke, RectShape};
+use egui::epaint::{
+    Brush, ClippedShape, PathShape, PathStroke, RectShape, shape_transform::adjust_colors,
+};
+use egui::layers::{GraphicLayers, ShapeIdx};
 use egui::{
     Color32, ColorImage, CornerRadius, Frame, Pos2, Rect, Shadow, Shape, Stroke, TextureHandle,
-    TextureOptions, pos2,
+    TextureOptions, Ui, pos2,
 };
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
@@ -235,6 +238,48 @@ impl Fill {
     }
 }
 
+/// Dims a part of the window, as [`Ui::multiply_opacity`] does. That changes each color before it
+/// is painted, and so the one that tells a part of the theme. This gives the parts their light first.
+pub struct Dimmed {
+    opacity: f32,
+    /// The first shape in the layer that is still to be dimmed.
+    from: Option<ShapeIdx>,
+}
+
+impl Dimmed {
+    pub fn start(ui: &mut Ui, opacity: f32) -> Self {
+        let from = parts(ui.ctx()).map(|_| {
+            let layer = ui.layer_id();
+            let list = |layers: &mut GraphicLayers| layers.entry(layer).next_idx();
+            ui.ctx().graphics_mut(list)
+        });
+        if from.is_none() {
+            ui.multiply_opacity(opacity);
+        }
+        Self { opacity, from }
+    }
+
+    pub fn finish(self, ui: &Ui) {
+        let (Some(from), Some(glass)) = (self.from, ui.ctx().plugin_opt::<Glass>()) else {
+            return;
+        };
+        let (glass, window, opacity) = (glass.lock(), ui.ctx().content_rect(), self.opacity);
+        ui.ctx().graphics_mut(|layers| {
+            let list = layers.entry(ui.layer_id());
+            for shape in from.0..list.next_idx().0 {
+                list.mutate_shape(ShapeIdx(shape), |ClippedShape { shape, .. }| {
+                    glass.light(shape, window);
+                    adjust_colors(shape, move |color| {
+                        if *color != Color32::PLACEHOLDER {
+                            *color = color.gamma_multiply(opacity);
+                        }
+                    });
+                });
+            }
+        });
+    }
+}
+
 /// How much of a shadow that ends `deep` inside is left at a distance from the edge.
 fn faded(deep: f32, blur: f32, at: f32) -> f32 {
     if blur == 0.0 {
@@ -425,7 +470,6 @@ impl Glass {
             ]
             .map(|(part, aspect)| Fill::new(part, vec![coat(&part.look, aspect)])),
         );
-        fills.retain(|fill| fill.color != Color32::TRANSPARENT);
         Self {
             fills,
             track: (theme.selection, parts.slider),
@@ -555,6 +599,57 @@ mod tests {
         assert_eq!(brushes(&theme), lit);
         theme.parts = None;
         assert_eq!(brushes(&theme), flat);
+    }
+
+    #[test]
+    fn a_dimmed_part_keeps_its_light() {
+        let ctx = egui::Context::default();
+        let theme = theme(LIT, true, Color32::BLUE);
+        let button = theme.parts.as_ref().unwrap().button.flat;
+        let drawn = |glass: bool, opacity: Option<f32>| {
+            let mut theme = theme.clone();
+            theme.parts = theme.parts.filter(|_| glass);
+            apply(&ctx, &theme);
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(50.0, 20.0));
+                ui.scope(|ui| {
+                    let dimmed = opacity.map(|opacity| Dimmed::start(ui, opacity));
+                    ui.painter().rect_filled(rect, 0.0, button);
+                    if let Some(dimmed) = dimmed {
+                        dimmed.finish(ui);
+                    }
+                });
+                // This one is not a part of it.
+                ui.painter().rect_filled(rect, 0.0, Color32::RED);
+            });
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+            let red = |shape: &Shape| matches!(shape, Shape::Rect(r) if r.fill == Color32::RED);
+            let after = shapes.iter().position(red).unwrap();
+            shapes[after - 1].clone()
+        };
+        let half = |color: &mut Color32| *color = color.gamma_multiply(0.5);
+        for glass in [true, false] {
+            let mut expected = drawn(glass, None);
+            assert_eq!(matches!(expected, Shape::Vec(_)), glass);
+            adjust_colors(&mut expected, half);
+            let dimmed = drawn(glass, Some(0.5));
+            let [dimmed, expected] = [dimmed, expected].map(|shape| {
+                let mut shapes = match shape {
+                    Shape::Vec(shapes) => shapes,
+                    shape => vec![shape],
+                };
+                // Lines have a function for their color, which is never the same.
+                shapes.retain(|shape| matches!(shape, Shape::Rect(_)));
+                shapes
+            });
+            assert!(!dimmed.is_empty());
+            assert_eq!(dimmed, expected);
+        }
     }
 
     /// Also where a theme gives all of them the same one, or none.

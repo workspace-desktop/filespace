@@ -13,7 +13,7 @@ use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
     FileDrag, Shared, TabDrag, Theme, context_menu,
     dialogs::accent_button,
-    icons,
+    glass, icons,
     menu::{self, Row},
 };
 use crate::workspace::{Destination, Panel, Tab};
@@ -118,9 +118,10 @@ pub fn show(
     let tabs_area = header_edges(&mut base, sh, role, strip);
 
     let mut ui = base.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", pid)));
-    if !focused {
-        ui.multiply_opacity(sh.cfg.inactive_panel_opacity.clamp(0.25, 1.0));
-    }
+    let dimmed = (!focused).then(|| {
+        let opacity = sh.cfg.inactive_panel_opacity.clamp(0.25, 1.0);
+        glass::Dimmed::start(&mut ui, opacity)
+    });
 
     tab_strip(&mut ui, panel, sh, focused, role, strip, tabs_area);
 
@@ -184,6 +185,9 @@ pub fn show(
         );
     }
     footer_bar(&mut ui, tab, sh, controls, focused);
+    if let Some(dimmed) = dimmed {
+        dimmed.finish(&ui);
+    }
     views::paint_drag_preview(ui.ctx(), theme, sh.cfg.drop_action, pid);
     drop(ui);
     drop(base);

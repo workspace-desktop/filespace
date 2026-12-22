@@ -240,12 +240,23 @@ impl ShellTheme {
             dark,
         };
 
+        // Text has to be read on a surface, and on a button of the stock look that is on it.
+        let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
+        let stock_button = stock.look(&button("button.text-button")).flat();
+        let stock_card = stock.look(CARD).flat();
+        let carries = |text, surface: Color32| {
+            let both = [surface, on(stock_button, surface)];
+            both.iter().all(|color| contrast(text, *color) >= 4.5)
+        };
+
         // A theme for the other mode has no window to offer.
         let window = themed.look(WINDOW);
         let (back, front) = (on(window.flat(), view), color32(window.color));
+        let hard = hardest(front, &window, view);
         let fits = is_dark(back) == dark
             && contrast(front, back) >= 7.0
-            && contrast(front, hardest(front, &window, view)) >= 4.5;
+            && carries(front, hard)
+            && carries(front, on(stock_card, hard));
         let windows = if fits { &themed } else { &stock };
         // The desktop is not to be seen through the window, nor the window through a menu.
         let mut window = windows.look(WINDOW).over(rgba(view));
@@ -254,25 +265,44 @@ impl ShellTheme {
         window.shadows.clear();
         let (back, text) = (color32(window.flat()), color32(window.color));
         let hard = hardest(text, &window, view);
+
         // Cockpit has one color of text for all, so a part that hides it stays as it was.
-        let look = |theme: &Contract, part: &str, below: Color32| {
+        let surface = |theme: &Contract, part: &str, below: Color32| {
             let look = theme.look(part);
-            if contrast(text, hardest(text, &look, below)) >= 4.5 {
+            if carries(text, hardest(text, &look, below)) {
                 look
             } else {
                 stock.look(part)
             }
         };
+        let title = surface(windows, TITLE, hard);
+        let sidebar = surface(windows, SIDEBAR, hard);
+        let card = surface(windows, CARD, hard);
+        let menu = surface(&themed, MENU, base).over(rgba(base));
+        let sidebar_back = hardest(text, &sidebar, hard);
+        let menu_back = hardest(text, &menu, base);
+        // All that a button or a field can be on.
+        let surfaces = [hard, hardest(text, &card, hard), menu_back];
+        let look = |theme: &Contract, part: &str, below: &[Color32]| {
+            let look = theme.look(part);
+            let on_it = |below| contrast(text, hardest(text, &look, below)) >= 4.5;
+            if below.iter().all(|below| on_it(*below)) {
+                look
+            } else {
+                stock.look(part)
+            }
+        };
+        let control = |name: &str| look(windows, &button(name), &surfaces);
         let mut taken = vec![accent];
         let mut part = |look: Look, below: Option<Color32>| {
             let flat = look.flat();
             let flat = below.map_or_else(|| color32(flat), |below| on(flat, below));
             Part::new(unlike(flat, &mut taken), look)
         };
-        let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
-        let color = |theme: &Contract, part: &str| color32(look(theme, part, hard).flat());
-        let menu = look(&themed, MENU, base).over(rgba(base));
-        let menu_back = hardest(text, &menu, base);
+        let row = |theme: &Contract, part: &str, below| {
+            let look = look(theme, part, &[below]);
+            color32(look.flat())
+        };
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
             let main = button("button.text-button.suggested-action");
@@ -286,8 +316,10 @@ impl ShellTheme {
                 let label = [own, Color32::WHITE, Color32::BLACK]
                     .into_iter()
                     .find(|&label| {
-                        let on_it = |look| contrast(label, hardest(label, look, hard)) >= 3.0;
-                        looks.iter().all(on_it)
+                        looks.iter().all(|look| {
+                            let on_it = |below| contrast(label, hardest(label, look, below));
+                            surfaces.iter().all(|below| on_it(*below) >= 3.0)
+                        })
                     })?;
                 Some((looks, label))
             })
@@ -295,35 +327,34 @@ impl ShellTheme {
         let [main, main_hovered] = main.map(|look| Part::new(accent, look));
         let mut parts = Parts {
             window: part(window, None),
-            sidebar: part(look(windows, SIDEBAR, back), Some(back)),
-            title: part(look(windows, TITLE, back), Some(back)),
-            card: part(look(windows, CARD, back), Some(back)),
-            field: part(look(windows, &button("entry"), back), None),
-            button: part(look(windows, &button("button.text-button"), back), None),
-            button_hovered: part(
-                look(windows, &button("button.text-button:hover"), back),
-                None,
-            ),
-            button_pressed: part(
-                look(windows, &button("button.text-button:hover:active"), back),
-                None,
-            ),
+            sidebar: part(sidebar, Some(back)),
+            title: part(title, Some(back)),
+            card: part(card, Some(back)),
+            field: part(control("entry"), None),
+            button: part(control("button.text-button"), None),
+            button_hovered: part(control("button.text-button:hover"), None),
+            button_pressed: part(control("button.text-button:hover:active"), None),
             main,
             main_hovered,
-            switch: part(look(windows, &button("switch"), back), None),
+            switch: part(windows.look(&button("switch")), None),
             switch_on: part(windows.look(&button("switch:checked")), Some(back)),
             switch_thumb: color32(windows.look(&button("switch > slider.switch-thumb")).flat()),
             slider: color32(windows.look(&button("scale > highlight.scale-fill")).flat()),
             slider_thumb: color32(windows.look(&button("scale > slider.scale-thumb")).flat()),
-            sidebar_row_hovered: color(windows, &format!("{SIDEBAR} > list > row:hover")),
-            sidebar_row_chosen: color(windows, &format!("{SIDEBAR} > list > row:selected")),
-            menu_row_hovered: color32(
-                look(
-                    &themed,
-                    &format!("{MENU} > button.menu-item:hover"),
-                    menu_back,
-                )
-                .flat(),
+            sidebar_row_hovered: row(
+                windows,
+                &format!("{SIDEBAR} > list > row:hover"),
+                sidebar_back,
+            ),
+            sidebar_row_chosen: row(
+                windows,
+                &format!("{SIDEBAR} > list > row:selected"),
+                sidebar_back,
+            ),
+            menu_row_hovered: row(
+                &themed,
+                &format!("{MENU} > button.menu-item:hover"),
+                menu_back,
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
             menu: part(menu, None),
@@ -344,7 +375,7 @@ impl ShellTheme {
         // It is also the border of the field that has the keyboard, which tells it from others.
         theme.selection_text = unlike(text, &mut vec![field_border]);
         theme.text_dim = readable(mix(text, back, 0.45), hard, text);
-        theme.hover = color(&themed, LAUNCHER_ROW);
+        theme.hover = row(&themed, LAUNCHER_ROW, hard);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
@@ -378,10 +409,9 @@ fn on(color: Rgba, below: Color32) -> Color32 {
 
 /// `color`, or one close to it that is not taken.
 fn unlike(color: Color32, taken: &mut Vec<Color32>) -> Color32 {
-    if color == Color32::TRANSPARENT {
-        return color;
-    }
     let [r, g, b, a] = color.to_array();
+    // A part that has no color still can have a border.
+    let a = a.max(1);
     // Blue is seen the least. There is little of it in a color that can hardly be seen, so that
     // may have to become stronger.
     let near = (a..=255).flat_map(|a| {
@@ -571,6 +601,24 @@ mod tests {
         assert_eq!(hex(dark.popup), "#101010");
     }
 
+    /// The window alone would be dark enough for it.
+    #[test]
+    fn a_field_has_to_be_readable_on_cards_too() {
+        let field = |card: &str| {
+            let css = format!(
+                ".theshell-settings {{ background: #000000; color: #ffffff; }}
+                .theshell-menu {{ background: #000000; }}
+                .settings-card {{ background: {card}; }}
+                entry {{ background: alpha(#ffffff, 0.4); }}"
+            );
+            let parts = ShellTheme::parse(&css).theme(true, BLUE).parts.unwrap();
+            assert_eq!(parts.card.look.flat(), rgba(parse_hex(card).unwrap()));
+            parts.field.look.flat().0[3]
+        };
+        assert_eq!(field("#101010"), 0.4);
+        assert!(field("#505050") < 0.1);
+    }
+
     #[test]
     fn nothing_is_seen_through_a_window_or_a_menu() {
         for css in [
@@ -602,7 +650,7 @@ mod tests {
 
     #[test]
     fn there_is_a_color_for_every_part() {
-        for [level, alpha] in [[0, 1], [255, 1], [0, 2], [0, 255], [255, 255]] {
+        for [level, alpha] in [[0, 0], [0, 1], [255, 1], [0, 2], [0, 255], [255, 255]] {
             let start = Color32::from_rgba_unmultiplied(level, level, level, alpha);
             let mut taken = Vec::new();
             for _ in 0..30 {
