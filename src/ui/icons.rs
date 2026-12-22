@@ -219,28 +219,22 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
     (g, shade(c, theme))
 }
 
-/// Small glyph drawn inside the folder icon for well-known XDG folders in the home directory.
-pub fn special_folder_badge(entry: &Entry) -> Option<&'static str> {
+/// Small glyph drawn inside the folder icon for home and the XDG folders (Downloads, Music …),
+/// wherever they are and whatever they are called.
+fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
     if !entry.is_dir() {
         return None;
     }
-    static HOME: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let home = HOME.get_or_init(dirs::home_dir).as_deref()?;
-    if entry.path == home {
-        return Some(ph::HOUSE);
-    }
-    if entry.path.parent() != Some(home) {
-        return None;
-    }
-    Some(match entry.name.as_str() {
-        "Desktop" => ph::DESKTOP,
-        "Downloads" => ph::DOWNLOAD_SIMPLE,
-        "Documents" => ph::FILE_TEXT,
-        "Pictures" => ph::IMAGE,
-        "Music" => ph::MUSIC_NOTES,
-        "Videos" => ph::FILM_STRIP,
-        "Templates" => ph::FILE_PLUS,
-        "Public" => ph::USERS,
+    Some(match sh.assets.icons.special_folder(&entry.path)? {
+        "user-home" => ph::HOUSE,
+        "user-desktop" => ph::DESKTOP,
+        "folder-download" => ph::DOWNLOAD_SIMPLE,
+        "folder-documents" => ph::FILE_TEXT,
+        "folder-pictures" => ph::IMAGE,
+        "folder-music" => ph::MUSIC_NOTES,
+        "folder-videos" => ph::FILM_STRIP,
+        "folder-templates" => ph::FILE_PLUS,
+        "folder-publicshare" => ph::USERS,
         _ => return None,
     })
 }
@@ -292,7 +286,7 @@ pub fn paint_entry_shape(
             Front::Theme(ic.tex.id()),
         ),
         None => {
-            paint_glyph(painter, rect, entry, theme, size);
+            paint_glyph(painter, rect, entry, sh, size);
             let drawn = Rect::from_center_size(rect.center(), vec2(size, size));
             (drawn, Front::Glyph)
         }
@@ -317,7 +311,7 @@ pub fn paint_entry_marks(
         let badge = if is_remote(entry, sh) {
             Some(ph::NETWORK)
         } else {
-            special_folder_badge(entry)
+            special_folder_badge(entry, sh)
         };
         if let Some(badge) = badge {
             painter.text(
@@ -367,8 +361,8 @@ fn paint_texture(
 
 /// Phosphor glyph for an entry (no link badge): fill-variant folders with a badge for XDG
 /// folders, category glyphs for files.
-fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size: f32) {
-    let (glyph, color) = icon_for(entry, theme);
+fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, sh: &Shared, size: f32) {
+    let (glyph, color) = icon_for(entry, sh.theme);
     let c = rect.center();
     if entry.is_dir() {
         painter.text(
@@ -378,7 +372,7 @@ fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size
             FontId::new(size, fill_family()),
             color,
         );
-        if let Some(badge) = special_folder_badge(entry) {
+        if let Some(badge) = special_folder_badge(entry, sh) {
             let dark = Color32::from_black_alpha(150);
             painter.text(
                 c + vec2(0.0, size * 0.08),

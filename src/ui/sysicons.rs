@@ -1013,13 +1013,18 @@ impl SystemIcons {
         self.index.as_ref().map(|i| i.name.as_str())
     }
 
+    /// Theme icon name (`folder-download` …) when `path` is home or one of the user's XDG folders.
+    pub fn special_folder(&self, path: &Path) -> Option<&'static str> {
+        self.specials.get(path).copied()
+    }
+
     /// Icon for a file or folder at `px` logical pixels (rendered at px × pixels_per_point).
     /// `None` while loading or when the theme has no icon: draw a fallback glyph.
     /// `remote` marks a network mount point (`folder-remote`).
     pub fn entry_icon(&mut self, entry: &Entry, px: f32, remote: bool) -> Option<SysIcon> {
         self.index.as_ref()?;
         let special = if entry.is_dir() {
-            self.specials.get(&entry.path).copied()
+            self.special_folder(&entry.path)
         } else {
             None
         };
