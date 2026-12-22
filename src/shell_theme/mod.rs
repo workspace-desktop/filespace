@@ -190,7 +190,7 @@ impl ShellTheme {
         let text = text.unwrap_or(plain);
         let mut accent = token("--theshell-accent").unwrap_or(accent);
         if contrast(accent, base) < 2.0 {
-            accent = readable(accent, base, text);
+            accent = readable(accent, &[base], text);
         }
         let (view, surface, popup) = if dark {
             (
@@ -279,6 +279,7 @@ impl ShellTheme {
         let sidebar = surface(windows, SIDEBAR, hard);
         let card = surface(windows, CARD, hard);
         let menu = surface(&themed, MENU, base).over(rgba(base));
+        let title_back = hardest(text, &title, hard);
         let sidebar_back = hardest(text, &sidebar, hard);
         let menu_back = hardest(text, &menu, base);
         // All that a button or a field can be on.
@@ -293,6 +294,8 @@ impl ShellTheme {
             }
         };
         let control = |name: &str| look(windows, &button(name), &surfaces);
+        let field = control("entry");
+        let field_back = hardest(text, &field, hard);
         let mut taken = vec![accent];
         let mut part = |look: Look, below: Option<Color32>| {
             let flat = look.flat();
@@ -330,7 +333,7 @@ impl ShellTheme {
             sidebar: part(sidebar, Some(back)),
             title: part(title, Some(back)),
             card: part(card, Some(back)),
-            field: part(control("entry"), None),
+            field: part(field, None),
             button: part(control("button.text-button"), None),
             button_hovered: part(control("button.text-button:hover"), None),
             button_pressed: part(control("button.text-button:hover:active"), None),
@@ -374,7 +377,8 @@ impl ShellTheme {
         theme.text = text;
         // It is also the border of the field that has the keyboard, which tells it from others.
         theme.selection_text = unlike(text, &mut vec![field_border]);
-        theme.text_dim = readable(mix(text, back, 0.45), hard, text);
+        let below = [&surfaces[..], &[sidebar_back, title_back, field_back]].concat();
+        theme.text_dim = readable(mix(text, back, 0.45), &below, text);
         theme.hover = row(&themed, LAUNCHER_ROW, hard);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
@@ -459,11 +463,11 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-/// `color` moved toward `text` until it can be read on `background`.
-fn readable(color: Color32, background: Color32, text: Color32) -> Color32 {
+/// `color` moved toward `text` until it can be read on all of `below`.
+fn readable(color: Color32, below: &[Color32], text: Color32) -> Color32 {
     (0..10)
         .map(|step| mix(color, text, step as f32 / 10.0))
-        .find(|color| contrast(*color, background) >= 4.5)
+        .find(|color| below.iter().all(|below| contrast(*color, *below) >= 4.5))
         .unwrap_or(text)
 }
 
@@ -611,8 +615,11 @@ mod tests {
                 .settings-card {{ background: {card}; }}
                 entry {{ background: alpha(#ffffff, 0.4); }}"
             );
-            let parts = ShellTheme::parse(&css).theme(true, BLUE).parts.unwrap();
-            assert_eq!(parts.card.look.flat(), rgba(parse_hex(card).unwrap()));
+            let theme = ShellTheme::parse(&css).theme(true, BLUE);
+            let (parts, card) = (theme.parts.unwrap(), parse_hex(card).unwrap());
+            assert_eq!(parts.card.look.flat(), rgba(card));
+            // The descriptions of settings are there.
+            assert!(contrast(theme.text_dim, card) >= 4.5);
             parts.field.look.flat().0[3]
         };
         assert_eq!(field("#101010"), 0.4);

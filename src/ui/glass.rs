@@ -238,6 +238,9 @@ impl Fill {
     }
 }
 
+/// The first one of shapes that are not to get their light again.
+const HAS_LIGHT: Shape = Shape::Noop;
+
 /// Dims a part of the window, as [`Ui::multiply_opacity`] does. That changes each color before it
 /// is painted, and so the one that tells a part of the theme. This gives the parts their light first.
 pub struct Dimmed {
@@ -253,6 +256,7 @@ impl Dimmed {
             let list = |layers: &mut GraphicLayers| layers.entry(layer).next_idx();
             ui.ctx().graphics_mut(list)
         });
+        let from = from.filter(|_| opacity < 1.0);
         if from.is_none() {
             ui.multiply_opacity(opacity);
         }
@@ -274,6 +278,9 @@ impl Dimmed {
                             *color = color.gamma_multiply(opacity);
                         }
                     });
+                    if matches!(shape, Shape::Rect(_) | Shape::Circle(_) | Shape::Vec(_)) {
+                        *shape = Shape::Vec(vec![HAS_LIGHT, std::mem::replace(shape, HAS_LIGHT)]);
+                    }
                 });
             }
         });
@@ -486,6 +493,7 @@ impl Glass {
 
     fn light(&self, shape: &mut Shape, window: Rect) {
         match shape {
+            Shape::Vec(shapes) if shapes.first() == Some(&HAS_LIGHT) => {}
             Shape::Vec(shapes) => shapes
                 .iter_mut()
                 .for_each(|shape| self.light(shape, window)),
@@ -640,6 +648,12 @@ mod tests {
             let dimmed = drawn(glass, Some(0.5));
             let [dimmed, expected] = [dimmed, expected].map(|shape| {
                 let mut shapes = match shape {
+                    Shape::Vec(mut shapes) if shapes.first() == Some(&HAS_LIGHT) => {
+                        match shapes.remove(1) {
+                            Shape::Vec(shapes) => shapes,
+                            shape => vec![shape],
+                        }
+                    }
                     Shape::Vec(shapes) => shapes,
                     shape => vec![shape],
                 };
@@ -649,6 +663,35 @@ mod tests {
             });
             assert!(!dimmed.is_empty());
             assert_eq!(dimmed, expected);
+        }
+    }
+
+    /// The color of its background may be the one that tells another part.
+    #[test]
+    fn a_part_gets_its_light_once() {
+        let css = "entry, .settings-card button { background: #303030; } entry { border-bottom: 3px solid #ff0000; }";
+        let theme = theme(css, true, Color32::BLUE);
+        let parts = theme.parts.as_ref().unwrap();
+        assert_eq!(parts.field.flat, color32(parts.button.look.flat()));
+        let ctx = egui::Context::default();
+        apply(&ctx, &theme);
+        for opacity in [1.0, 0.999, 0.5] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let dimmed = Dimmed::start(ui, opacity);
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(50.0, 20.0));
+                ui.painter().rect_filled(rect, 0.0, parts.button.flat);
+                dimmed.finish(ui);
+            });
+            output.textures_delta.clear();
+            fn lines(shape: &Shape) -> usize {
+                match shape {
+                    Shape::Vec(shapes) => shapes.iter().map(lines).sum(),
+                    Shape::Path(_) => 1,
+                    _ => 0,
+                }
+            }
+            let lines: usize = output.shapes.iter().map(|s| lines(&s.shape)).sum();
+            assert_eq!(lines, 0, "{opacity}");
         }
     }
 
