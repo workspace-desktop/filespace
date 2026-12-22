@@ -205,6 +205,9 @@ impl Client {
         let mut origin = address.clone();
         let mut redirects = 0;
         let mut response = loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".to_owned());
+            }
             let response = match self.0.get(origin.as_str()).call() {
                 Ok(response) => response,
                 // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows
@@ -759,6 +762,8 @@ mod tests {
         assert!(get("/a.txt").is_ok());
         assert!(get("/b.txt").is_err_and(|e| e.contains("Too large")));
         assert_eq!(server.join().unwrap(), 10);
+        go.store(true, Ordering::Relaxed);
+        assert!(get("/c.txt").is_err_and(|e| e == "Cancelled"), "no request");
 
         let site = |a: &str, b: &str| address(a).same_site(&address(b));
         assert!(site("http://a.test/x", "https://www.a.test/y"));
