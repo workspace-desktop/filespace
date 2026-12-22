@@ -242,11 +242,11 @@ fn icon_btn(
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
-        p.rect_filled(rect, 6.0, theme.accent.gamma_multiply(0.18));
+        p.rect_filled(rect, theme.round(6.0), theme.accent.gamma_multiply(0.18));
     } else if let Some(c) =
         chrome::button_fill(theme, enabled && resp.hovered(), enabled && pressed)
     {
-        p.rect_filled(rect, 6.0, c);
+        p.rect_filled(rect, theme.round(6.0), c);
     }
     let color = if !enabled {
         theme.text_dim.gamma_multiply(0.45)
@@ -472,7 +472,7 @@ fn tab_strip(
         }
         let p = ui.painter();
         if focused && !role.window {
-            p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
+            p.rect_filled(r, theme.round(8.0), theme.text.gamma_multiply(0.06));
         }
         tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods);
         let p = ui.painter();
@@ -578,11 +578,11 @@ fn tab_strip(
                     if is_active {
                         p.rect_filled(
                             r,
-                            8.0,
+                            theme.round(8.0),
                             theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }),
                         );
                     } else if tab_hovered {
-                        p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
+                        p.rect_filled(r, theme.round(8.0), theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(
                             r.right() + 2.0,
@@ -784,7 +784,7 @@ fn tab_strip(
             let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size() + vec2(20.0, 12.0));
             painter.rect(
                 r,
-                8.0,
+                theme.round(8.0),
                 theme.popup,
                 Stroke::new(1.0, theme.accent),
                 StrokeKind::Inside,
@@ -974,7 +974,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         } else {
             0.09
         };
-        p.rect_filled(view_r, 8.0, theme.text.gamma_multiply(k));
+        p.rect_filled(view_r, theme.round(8.0), theme.text.gamma_multiply(k));
         p.text(
             pos2(view_r.left() + 20.0, cy),
             Align2::CENTER_CENTER,
@@ -1005,7 +1005,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     {
         let p = ui.painter();
         if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
-            p.rect_filled(star_r, 6.0, c);
+            p.rect_filled(star_r, theme.round(6.0), c);
         }
         let (font, color) = if bookmarked {
             (FontId::new(16.0, icons::fill_family()), theme.accent)
@@ -1138,7 +1138,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
     ui.painter().rect_filled(
         area,
-        8.0,
+        theme.round(8.0),
         theme
             .text
             .gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }),
@@ -1232,7 +1232,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 let er = Rect::from_min_size(pos2(x, inner.top()), vec2(30.0, inner.height()));
                 let resp = ui.interact(er, Id::new(("crumb_ell", tid)), Sense::click());
                 if resp.hovered() {
-                    painter.rect_filled(er, 6.0, theme.text.gamma_multiply(0.10));
+                    painter.rect_filled(er, theme.round(6.0), theme.text.gamma_multiply(0.10));
                 }
                 painter.text(
                     er.center(),
@@ -1270,7 +1270,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         if drop_ok {
             painter.rect(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme.accent.gamma_multiply(0.25),
                 Stroke::new(1.0, theme.accent),
                 StrokeKind::Inside,
@@ -1281,7 +1281,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         } else if last {
             painter.rect_filled(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme
                     .text
                     .gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }),
@@ -1289,7 +1289,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         } else if resp.hovered() {
             painter.rect_filled(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme
                     .text
                     .gamma_multiply(if resp.is_pointer_button_down_on() {
@@ -1482,7 +1482,11 @@ pub(crate) fn segmented(
     let radius = if compact { 6. } else { 7. };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, radius + 2., theme.text.gamma_multiply(0.07));
+    p.rect_filled(
+        rect,
+        theme.round(radius + 2.0),
+        theme.text.gamma_multiply(0.07),
+    );
     let n = items.len().max(1) as f32;
     let w = ((rect.width() - 6.0) / n).max(1.0);
     let font = body_font(ui);
@@ -1513,14 +1517,14 @@ pub(crate) fn segmented(
             resp
         };
         if sel && enabled {
-            p.rect_filled(r, radius, theme.accent);
+            p.rect_filled(r, theme.round(radius), theme.accent);
         } else if enabled && resp.hovered() {
-            p.rect_filled(r, radius, theme.text.gamma_multiply(0.08));
+            p.rect_filled(r, theme.round(radius), theme.text.gamma_multiply(0.08));
         }
         if enabled && resp.has_focus() {
             p.rect_stroke(
                 r,
-                6.0,
+                theme.round(6.0),
                 Stroke::new(1.5, theme.cursor),
                 egui::StrokeKind::Inside,
             );
@@ -1583,7 +1587,7 @@ fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool
     let resp = ui.interact(r, id, Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.07));
+        p.rect_filled(r, theme.round(6.0), theme.text.gamma_multiply(0.07));
     }
     p.text(
         pos2(r.left() + 8.0, r.center().y),
@@ -1616,7 +1620,7 @@ fn small_button(ui: &mut Ui, theme: &Theme, rect: Rect, id: Id, glyph: &str) -> 
         0.07
     };
     ui.painter()
-        .rect_filled(rect, 6.0, theme.text.gamma_multiply(k));
+        .rect_filled(rect, theme.round(6.0), theme.text.gamma_multiply(k));
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1917,7 +1921,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
             0.07
         };
         ui.painter()
-            .rect_filled(r, 6.0, theme.text.gamma_multiply(k));
+            .rect_filled(r, theme.round(6.0), theme.text.gamma_multiply(k));
         let g = ui.painter().layout_job(views::details::plain_job(
             label,
             theme.text,
@@ -2089,7 +2093,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
         } else {
             theme.accent.gamma_multiply(0.8)
         };
-        ui.painter().rect_filled(br, 5.0, fill);
+        ui.painter().rect_filled(br, theme.round(5.0), fill);
         ui.painter().text(
             br.center(),
             Align2::CENTER_CENTER,

@@ -200,7 +200,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             ui,
                                             tab,
                                             entry,
-                                            (rect, 4.0),
+                                            (rect, sh.theme.round(4.0)),
                                             Look {
                                                 selected,
                                                 hovered: response.hovered(),

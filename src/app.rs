@@ -2927,7 +2927,7 @@ impl CockpitApp {
                                 theme.separator
                             },
                         ))
-                        .corner_radius(6)
+                        .corner_radius(theme.round(6.0))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
@@ -3128,7 +3128,7 @@ impl eframe::App for CockpitApp {
                     egui::Frame::new()
                         .fill(self.theme.popup)
                         .stroke(egui::Stroke::new(1., self.theme.separator))
-                        .corner_radius(6)
+                        .corner_radius(self.theme.round(6.0))
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {

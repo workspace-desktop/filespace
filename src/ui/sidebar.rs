@@ -339,7 +339,7 @@ fn paint_row_bg(
     drag_over: bool,
 ) {
     let r = rect.shrink2(vec2(6.0, 1.0));
-    let radius = t.corner_radius.max(6);
+    let radius = t.round(6.0);
     if active {
         ui.painter().rect_filled(r, radius, t.selection);
     } else if hovered {

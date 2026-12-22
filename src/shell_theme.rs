@@ -8,7 +8,7 @@ use egui::Color32;
 use std::path::{Path, PathBuf};
 
 /// What Cockpit takes from a theme file. Colors are for light and for dark mode.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellTheme {
     background: [Option<Color32>; 2],
     text: [Option<Color32>; 2],
@@ -31,8 +31,8 @@ impl ShellTheme {
         // Themes start with a comment that starts with their name. Workspace was called
         // Bouncepad until December 2026.
         let name = css.trim_start().strip_prefix("/*").unwrap_or_default();
-        let name = name.trim_start().split(|c: char| !c.is_alphanumeric());
-        let (radius, glass) = match name.into_iter().next() {
+        let mut words = name.trim_start().split(|c: char| !c.is_alphanumeric());
+        let (radius, glass) = match words.next() {
             Some("Garden") => (Some(18), false),
             Some("Workspace" | "Bouncepad") => (Some(9), true),
             _ => (None, false),
@@ -100,6 +100,7 @@ impl ShellTheme {
         theme.selection_text = text;
         theme.text_dim = readable(mix(text, window, 0.45), window, text);
         theme.separator = mix(theme.bg, text, 0.12);
+        let usual = f32::from(theme.corner_radius);
         if let Some(menu) = self.menu_radius {
             theme.menu_radius = menu;
             theme.corner_radius = theme.corner_radius.min(menu);
@@ -107,6 +108,7 @@ impl ShellTheme {
         if let Some(radius) = self.radius {
             theme.corner_radius = radius;
         }
+        theme.rounding = f32::from(theme.corner_radius) / usual;
         theme
     }
 }
@@ -122,21 +124,17 @@ fn without_comments(css: &str) -> String {
 }
 
 /// The value of `--theshell-<token>`, or of `theshell_<token>` in older themes. Like
-/// Workspace, this takes only `#rrggbb` and `light-dark(#rrggbb, #rrggbb)`.
+/// Workspace for other apps, this takes the first `#rrggbb` or `light-dark(#rrggbb, #rrggbb)`.
 fn color(css: &str, token: &str, dark: bool) -> Option<Color32> {
-    let old = format!("@define-color theshell_{}", token.replace('-', "_"));
-    let new = format!("--theshell-{token}");
-    let values = |name: &str| -> Vec<&str> {
-        let ends = css.match_indices(name).map(|(at, name)| at + name.len());
-        ends.map(|end| &css[end..]).collect()
-    };
-    let new = values(&new)
-        .into_iter()
-        .filter_map(|rest| rest.trim_start().strip_prefix(':'));
-    let old = values(&old)
-        .into_iter()
-        .filter(|rest| rest.starts_with(char::is_whitespace));
-    new.chain(old).find_map(|value| {
+    let old_token = token.replace('-', "_");
+    css.split("theshell").skip(1).find_map(|rest| {
+        let value = match rest.strip_prefix('-') {
+            Some(rest) => rest.strip_prefix(token)?.trim_start().strip_prefix(':')?,
+            None => rest
+                .strip_prefix('_')?
+                .strip_prefix(&*old_token)?
+                .strip_prefix(char::is_whitespace)?,
+        };
         let value = value.split([';', '}']).next()?.trim();
         let value = match value.strip_prefix("light-dark(") {
             Some(pair) => pair
@@ -154,13 +152,14 @@ fn menu_radius(css: &str) -> Option<u8> {
     let rules = css.split('}').filter_map(|rule| rule.rsplit_once('{'));
     rules
         .filter(|(selectors, _)| {
-            // Statements such as `@define-color` can stand before the rule.
-            let selectors = selectors.rsplit(';').next().unwrap_or_default();
+            // Statements such as `@define-color` can stand before the rule, or it is in a block.
+            let selectors = selectors.rsplit([';', '{']).next().unwrap_or_default();
             selectors.split(',').any(|s| s.trim() == ".theshell-menu")
         })
         .filter_map(|(_, body)| {
-            let value = body.rsplit_once("border-radius:")?.1.trim_start();
-            let digits = value.split(|c: char| !c.is_ascii_digit()).next()?;
+            let mut declarations = body.rsplit(';').filter_map(|line| line.split_once(':'));
+            let (_, value) = declarations.find(|(name, _)| name.trim() == "border-radius")?;
+            let digits = value.trim().split(|c: char| !c.is_ascii_digit()).next()?;
             digits.parse::<u8>().ok()
         })
         .last()
@@ -209,6 +208,7 @@ mod tests {
         assert_eq!(hex(dark.popup), "#434853");
         assert_eq!(hex(dark.text_dim), "#a1a4a9");
         assert_eq!((dark.corner_radius, dark.menu_radius), (6, 14));
+        assert_eq!(dark.round(8.0), 8.0);
         // Too dark for light mode, which keeps a light background.
         let light = nord.theme(false, BLUE);
         assert_eq!(hex(light.bg), "#fefefe");
@@ -226,17 +226,20 @@ mod tests {
               --theshell-accent-fg: #123456;
             }
             .qs-pill { border-radius: 99px; }
-            .magic .sheet, .theshell-menu { border: 0; border-radius: 20px; }",
+            @media all { .magic .sheet, .theshell-menu { --x-border-radius: 3px; border-radius : 20px; } }",
         );
         let light = garden.theme(false, BLUE);
         assert_eq!(hex(light.text), "#191919");
         assert_eq!(light.accent, BLUE);
         assert_eq!((light.corner_radius, light.menu_radius), (18, 20));
+        assert_eq!(light.round(8.0), 24.0);
 
         let old = ShellTheme::parse(
             "@define-color theshell_accent_fg #000000;
             /* @define-color theshell_accent #111111; */
             @define-color theshell_accent #ff8800;
+            :root { --theshell-accent: #222222; }
+            .link { color: @theshell_accent ; }
             @define-color theshell_surface_tint #101114;
             .theshell-menu { border-radius: 0; }",
         );
@@ -244,6 +247,7 @@ mod tests {
         assert_eq!(hex(dark.accent), "#ff8800");
         assert_eq!(hex(dark.bg), "#0d0e10");
         assert_eq!((dark.corner_radius, dark.menu_radius), (0, 0));
+        assert_eq!(dark.round(8.0), 0.0);
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct Theme {
     pub corner_radius: u8,
     /// Of menus, popups and windows inside the app.
     pub menu_radius: u8,
+    /// How round everything else is, next to its usual shape. 0 is square. See [`Self::round`].
+    pub rounding: f32,
     /// Draw the light of [`crate::ui::glass`].
     pub glass: bool,
     /// Row height for Details/List/Tree in points.
@@ -54,6 +56,11 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The corner radius of something that usually has `radius`.
+    pub fn round(&self, radius: f32) -> f32 {
+        radius * self.rounding
+    }
+
     pub fn cockpit_dark() -> Theme {
         Theme {
             name: "Cockpit Dark".into(),
@@ -77,6 +84,7 @@ impl Theme {
             usage: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             corner_radius: 4,
             menu_radius: 12,
+            rounding: 1.0,
             glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
@@ -107,6 +115,7 @@ impl Theme {
             usage: Color32::from_rgb(0x0f, 0x7f, 0xa8),
             corner_radius: 4,
             menu_radius: 12,
+            rounding: 1.0,
             glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
@@ -138,6 +147,7 @@ impl Theme {
             usage: Color32::from_rgb(0x6c, 0x8e, 0xf5),
             corner_radius: 4,
             menu_radius: 12,
+            rounding: 1.0,
             glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
@@ -169,6 +179,7 @@ impl Theme {
             usage: Color32::from_rgb(0x8f, 0xa8, 0xc8),
             corner_radius: 4,
             menu_radius: 12,
+            rounding: 1.0,
             glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
@@ -200,6 +211,7 @@ impl Theme {
             usage: Color32::from_rgb(0xb4, 0x55, 0x2c),
             corner_radius: 4,
             menu_radius: 12,
+            rounding: 1.0,
             glass: false,
             row_height: 22.0,
             window_buttons_left: vec![],
@@ -240,6 +252,7 @@ impl Theme {
                 usage: accent,
                 corner_radius: 6,
                 menu_radius: 12,
+                rounding: 1.0,
                 glass: false,
                 row_height: 36.0,
                 window_buttons_left: vec![],
@@ -270,6 +283,7 @@ impl Theme {
                 usage: accent,
                 corner_radius: 6,
                 menu_radius: 12,
+                rounding: 1.0,
                 glass: false,
                 row_height: 36.0,
                 window_buttons_left: vec![],
@@ -564,17 +578,8 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-    let rounded = cfg.rounded_corners;
-    let r = if rounded {
-        CornerRadius::same(t.corner_radius)
-    } else {
-        CornerRadius::ZERO
-    };
-    let big_r = if rounded {
-        CornerRadius::same(t.menu_radius)
-    } else {
-        CornerRadius::ZERO
-    };
+    let r = CornerRadius::same(t.corner_radius);
+    let big_r = CornerRadius::same(t.menu_radius);
     let shade = if t.dark {
         Color32::BLACK
     } else {
@@ -763,7 +768,7 @@ fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) 
         };
     }
     if !cfg.rounded_corners {
-        t.corner_radius = 0;
+        (t.corner_radius, t.menu_radius, t.rounding) = (0, 0, 0.0);
     }
     t.row_height = row_height_for(cfg.density, fs);
     t.window_buttons_left = desktop.buttons_left.clone();

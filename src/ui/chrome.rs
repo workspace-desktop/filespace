@@ -352,9 +352,9 @@ pub fn header_button(
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
-        p.rect_filled(rect, 8.0, theme.text.gamma_multiply(0.12));
+        p.rect_filled(rect, theme.round(8.0), theme.text.gamma_multiply(0.12));
     } else if let Some(c) = button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
-        p.rect_filled(rect, 8.0, c);
+        p.rect_filled(rect, theme.round(8.0), c);
     }
     let color = if !enabled {
         theme.text_dim.gamma_multiply(0.45)
