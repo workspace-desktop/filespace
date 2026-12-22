@@ -214,6 +214,9 @@ fn watched_and_owned_changes_preserve_open_views() {
     until(&mut app, |a| {
         a.ws.all_tabs().all(|t| t.listing.state == ScanState::Done)
     });
+    // The column of `dir` may still be loading, and what a first load finds is not new. A
+    // refresh replaces that load, so both files below count as arrivals however late it is.
+    app.refresh_tab(first);
     let in_root = dir.join("from-cockpit.txt");
     app.execute(
         &ctx,
