@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{Look, Part, Parts, color32};
+use crate::shell_theme::{Look, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
 use egui::epaint::{Brush, ClippedShape, PathShape, PathStroke, RectShape};
 use egui::{
@@ -77,11 +77,23 @@ impl Coat {
 }
 
 /// A line along the upper or the lower edge.
+#[derive(Debug, PartialEq)]
 struct Line {
     upper: bool,
     /// From the edge to the middle of the line, inward.
     inset: f32,
     stroke: Stroke,
+}
+
+impl Line {
+    /// Nothing if it can not be seen.
+    fn new(upper: bool, inset: f32, stroke: Stroke) -> Option<Self> {
+        (!stroke.is_empty() && stroke.color.a() > 1).then_some(Self {
+            upper,
+            inset,
+            stroke,
+        })
+    }
 }
 
 struct Fill {
@@ -94,6 +106,10 @@ struct Fill {
     coats: Vec<Coat>,
     /// Instead of the border that the rectangle has.
     border: Option<Stroke>,
+    /// The border that the rectangle has if it is the theme's.
+    usual: Stroke,
+    /// The same for each side, as [`Look::border`].
+    borders: [(f32, Rgba); 4],
     lines: Vec<Line>,
     /// A border inside of the border.
     ring: Stroke,
@@ -110,19 +126,13 @@ impl Fill {
             thinnest: 2.0,
             coats,
             border: None,
+            usual: part.border,
+            borders: part.look.border,
             lines: Vec::new(),
             ring: Stroke::NONE,
             glow: None,
         };
-        let [top, _, bottom, side] = part.look.border;
-        for (upper, (width, color)) in [(true, top), (false, bottom)] {
-            // The rectangle has the border of the sides all around already.
-            let mut color = color;
-            if side.0 > 0.0 {
-                color.0[3] = (color.0[3] - side.1.0[3]).max(0.0);
-            }
-            new.line(upper, width / 2.0, Stroke::new(width, color32(color)));
-        }
+        let side = part.look.border[3].0;
         for shadow in &part.look.shadows {
             let color = |part: f32| {
                 let mut color = shadow.color;
@@ -137,10 +147,12 @@ impl Fill {
                 for line in 0..(deep + shadow.blur).clamp(0.0, 8.0).ceil() as usize {
                     let at = line as f32 + 0.5;
                     let part = faded(deep, shadow.blur, at);
-                    new.line(upper, side.0 + at, Stroke::new(1.0, color(part)));
+                    let stroke = Stroke::new(1.0, color(part));
+                    new.lines.extend(Line::new(upper, side + at, stroke));
                 }
             } else if shadow.blur == 0.0 {
-                new.line(!upper, -deep / 2.0, Stroke::new(deep.max(0.0), color(1.0)));
+                let stroke = Stroke::new(deep.max(0.0), color(1.0));
+                new.lines.extend(Line::new(!upper, -deep / 2.0, stroke));
             } else if part.look.flat().0[3] == 1.0 {
                 // CSS has no shadow under a see-through part, and egui would draw it.
                 let glow = Shadow {
@@ -155,14 +167,34 @@ impl Fill {
         new
     }
 
-    fn line(&mut self, upper: bool, inset: f32, stroke: Stroke) {
-        if !stroke.is_empty() && stroke.color.a() > 1 {
-            self.lines.push(Line {
-                upper,
-                inset,
-                stroke,
-            });
-        }
+    /// What the upper and the lower border need on top of the one that goes all around. An edge
+    /// that has less of a border than the sides keeps theirs.
+    fn edges(&self, around: Stroke) -> Vec<Line> {
+        let [top, _, bottom, side] = self.borders;
+        let (within, below) = if around.is_empty() {
+            (0.0, Rgba::CLEAR)
+        } else if around == self.usual {
+            side
+        } else {
+            // Another border says something, such as where the keyboard is.
+            return Vec::new();
+        };
+        let edges = [(true, top), (false, bottom)].into_iter();
+        let edges = edges.filter(|(_, edge)| *edge != (within, below));
+        let lines = edges.flat_map(|(upper, (width, color))| {
+            let on_it = color.on_top_of(below);
+            // One line if it can be, as two would show where they meet.
+            let within = if on_it == color {
+                0.0
+            } else {
+                within.min(width)
+            };
+            [(0.0, within, on_it), (within, width, color)].map(|(from, to, color)| {
+                let stroke = Stroke::new(to - from, color32(color));
+                Line::new(upper, (from + to) / 2.0, stroke)
+            })
+        });
+        lines.flatten().collect()
     }
 
     fn light(&self, rect: &RectShape, window: Rect) -> Shape {
@@ -185,8 +217,9 @@ impl Fill {
                 shapes.push(border.into());
             }
         }
-        let lines = self.lines.iter();
-        shapes.extend(lines.map(|line| edge(rect.rect, rect.corner_radius, line)));
+        for line in self.edges(stroke).iter().chain(&self.lines) {
+            shapes.push(edge(rect.rect, rect.corner_radius, line));
+        }
         if shapes.len() == 1 {
             shapes.remove(0)
         } else {
@@ -534,6 +567,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn each_edge_has_its_own_border() {
+        let fill = |css: &str| {
+            let css = format!(".settings-card {{ {css} }}");
+            let parts = theme(&css, true, Color32::BLUE).parts.unwrap();
+            (Fill::new(&parts.card, Vec::new()), parts.card.border)
+        };
+        let line = |upper, width: f32, color| {
+            Line::new(upper, width / 2.0, Stroke::new(width, color)).unwrap()
+        };
+        let (white, black) = (Color32::WHITE, Color32::BLACK);
+        let (card, border) = fill("border: 1px solid #000; border-top: 3px solid #fff;");
+        assert_eq!(border, Stroke::new(1.0, black));
+        assert_eq!(card.edges(border), [line(true, 3.0, white)]);
+        // Without a border around it, both have to be drawn.
+        let both = [line(true, 3.0, white), line(false, 1.0, black)];
+        assert_eq!(card.edges(Stroke::NONE), both);
+        assert_eq!(card.edges(Stroke::new(2.0, Color32::BLUE)), []);
+        let (card, border) = fill("border: 1px solid #ffffff20;");
+        assert_eq!(card.edges(border), []);
+        // The part of a wide one that is beyond the sides has nothing below it.
+        let (card, border) =
+            fill("border: 1px solid #ffffff20; border-bottom: 3px solid #ffffff40;");
+        let edges = card.edges(border);
+        let places: Vec<_> = edges
+            .iter()
+            .map(|l| (l.upper, l.inset, l.stroke.width))
+            .collect();
+        assert_eq!(places, [(false, 0.5, 1.0), (false, 2.0, 2.0)]);
+        assert!(edges[0].stroke.color.a() < 0x40 && edges[1].stroke.color.a() == 0x40);
     }
 
     #[test]

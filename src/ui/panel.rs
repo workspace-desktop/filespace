@@ -1530,6 +1530,9 @@ pub(crate) fn segmented(
             theme
                 .text_dim
                 .gamma_multiply(if compact { 0.55 } else { 0.7 })
+        } else if sel && compact && theme.parts.is_none() {
+            // Color schemes from a file name a color for this, but none for labels on the accent.
+            theme.selection_text
         } else if sel {
             theme.on_accent
         } else {

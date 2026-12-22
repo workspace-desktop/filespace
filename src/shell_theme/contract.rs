@@ -28,6 +28,25 @@ impl Rgba {
         Self([part(r, br), part(g, bg), part(b, bb), alpha])
     }
 
+    /// What to put on `below` for this color to be seen there, as near as something on top can.
+    pub fn on_top_of(self, below: Self) -> Self {
+        let [r, g, b, a] = self.0;
+        if a >= 1.0 {
+            return self;
+        }
+        let multiplied = |Self([r, g, b, a]): Self| [r * a, g * a, b * a, a];
+        let (wanted, has) = (multiplied(Self([r, g, b, a])), multiplied(below));
+        // The least that is enough to make every channel as bright, or as dark.
+        let least = (0..4).map(|i| (wanted[i] - has[i]) / (1.0 - has[i]));
+        let least = least.chain((0..3).map(|i| 1.0 - wanted[i] / has[i]));
+        let alpha = least.fold(0.0, f32::max).min(a);
+        if alpha == 0.0 {
+            return Self::CLEAR;
+        }
+        let channel = |i: usize| ((wanted[i] - has[i] * (1.0 - alpha)) / alpha).clamp(0.0, 1.0);
+        Self([channel(0), channel(1), channel(2), alpha])
+    }
+
     /// Moved toward `other` with the alpha multiplied in, as gradients are.
     fn toward(self, other: Self, part: f32) -> Self {
         let [a, b] = [self.0[3], other.0[3]];
@@ -115,6 +134,12 @@ impl Look {
             }
         });
         colors.fold(self.background, |below, color| color.over(below))
+    }
+
+    /// This with a color below, for a part that nothing may be seen through.
+    pub fn over(mut self, below: Rgba) -> Self {
+        self.background = self.background.over(below);
+        self
     }
 
     /// The one color that stands for all of it.
@@ -869,6 +894,31 @@ mod tests {
         assert_eq!(look.border[0].1, Rgba([1.0; 4]));
         assert_eq!(look.border[2].1, Rgba([0.0, 0.0, 0.0, 1.0]));
         assert_eq!(look.radius, 9.0);
+    }
+
+    #[test]
+    fn one_color_can_be_made_from_another() {
+        let color = |hex: u32| Rgba(hex.to_be_bytes().map(|channel| f32::from(channel) / 255.0));
+        for (wanted, below) in [
+            (0xffffff42, 0xededed21),
+            (0xffffff42, 0x00000000),
+            (0x20406080, 0x20406010),
+            (0xff0000ff, 0x000000ff),
+            (0x112233ff, 0xffffff80),
+        ] {
+            let (wanted, below) = (color(wanted), color(below));
+            let made = wanted.on_top_of(below).over(below);
+            for behind in [0x000000ff, 0x808080ff, 0xffffffff].map(color) {
+                let (made, wanted) = (made.over(behind).0, wanted.over(behind).0);
+                let far = (0..4).map(|i| (made[i] - wanted[i]).abs());
+                assert!(far.fold(0.0, f32::max) < 0.01, "{made:?} {wanted:?}");
+            }
+        }
+        for same in [0x00000000, 0xffffff42, 0x20406080] {
+            assert_eq!(color(same).on_top_of(color(same)), Rgba::CLEAR);
+        }
+        // Nothing takes away what is there.
+        assert_eq!(Rgba::CLEAR.on_top_of(color(0xffffffff)), Rgba::CLEAR);
     }
 
     #[test]

@@ -8,8 +8,8 @@ mod contract;
 
 use crate::ui::Theme;
 use crate::ui::theme::mix;
-pub use contract::Look;
-use contract::{Contract, Rgba, Sheet};
+use contract::{Contract, Sheet};
+pub use contract::{Look, Rgba};
 use egui::{Color32, Stroke};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -245,8 +245,9 @@ impl ShellTheme {
         let (back, front) = (on(window.flat(), view), color32(window.color));
         let fits = is_dark(back) == dark && contrast(front, back) >= 7.0;
         let windows = if fits { &themed } else { &stock };
-        let window = windows.look(WINDOW);
-        let (back, text) = (on(window.flat(), view), color32(window.color));
+        // The desktop is not to be seen through the window, nor the window through a menu.
+        let window = windows.look(WINDOW).over(rgba(view));
+        let (back, text) = (color32(window.flat()), color32(window.color));
         // Cockpit has one color of text for all, so a part that hides it stays as it was.
         let look = |theme: &Contract, part: &str, below: Color32| {
             let look = theme.look(part);
@@ -264,8 +265,8 @@ impl ShellTheme {
         };
         let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
         let color = |theme: &Contract, part: &str| color32(look(theme, part, back).flat());
-        let menu = look(&themed, MENU, base);
-        let menu_back = on(menu.flat(), base);
+        let menu = look(&themed, MENU, base).over(rgba(base));
+        let menu_back = color32(menu.flat());
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
             let main = button("button.text-button.suggested-action");
@@ -287,7 +288,7 @@ impl ShellTheme {
             .unwrap_or_else(|| (main(&stock), label(accent, 3.0)));
         let [main, main_hovered] = main.map(|look| Part::new(accent, look));
         let mut parts = Parts {
-            window: part(window, Some(view)),
+            window: part(window, None),
             sidebar: part(look(windows, SIDEBAR, back), Some(back)),
             title: part(look(windows, TITLE, back), Some(back)),
             card: part(look(windows, CARD, back), Some(back)),
@@ -319,7 +320,7 @@ impl ShellTheme {
                 .flat(),
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
-            menu: part(menu, Some(base)),
+            menu: part(menu, None),
         };
         // Its border tells a button in the accent color that the pointer is on it.
         let border = &mut parts.button_hovered.border.color;
@@ -357,11 +358,14 @@ pub fn color32(Rgba([r, g, b, a]): Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
+fn rgba(color: Color32) -> Rgba {
+    let channels = color.to_srgba_unmultiplied();
+    Rgba(channels.map(|channel| f32::from(channel) / 255.0))
+}
+
 /// `color` on top of an opaque one.
 fn on(color: Rgba, below: Color32) -> Color32 {
-    let [r, g, b, a] = below.to_srgba_unmultiplied();
-    let below = Rgba([r, g, b, a].map(|channel| f32::from(channel) / 255.0));
-    color32(color.over(below))
+    color32(color.over(rgba(below)))
 }
 
 /// `color`, or one close to it that is not taken.
@@ -536,6 +540,24 @@ mod tests {
         let dark = theme.theme(true, BLUE);
         assert_eq!(dark.bg, stock.theme(true, BLUE).bg);
         assert_eq!(hex(dark.popup), "#101010");
+    }
+
+    #[test]
+    fn nothing_is_seen_through_a_window_or_a_menu() {
+        for css in [
+            ".theshell-settings, .theshell-menu { background: alpha(#202020, 0.5); }",
+            ".theshell-settings, .theshell-menu { background: linear-gradient(transparent, #202020); }",
+            ".theshell-settings, .theshell-menu { background: none; }",
+        ] {
+            let theme = ShellTheme::parse(css).theme(true, BLUE);
+            let parts = theme.parts.unwrap();
+            for part in [&parts.window, &parts.menu] {
+                for at in [0.0, 0.5, 1.0] {
+                    assert_eq!(part.look.at(at, at, 1.0).0[3], 1.0, "{css}");
+                }
+                assert_eq!(part.flat.a(), 255);
+            }
+        }
     }
 
     #[test]
