@@ -942,7 +942,7 @@ impl SystemIcons {
         }
         let (loaded_tx, loaded_rx) = crossbeam_channel::unbounded();
         let ppp = ctx.pixels_per_point();
-        let mut s = SystemIcons {
+        let s = SystemIcons {
             ctx,
             requested: theme_name.to_string(),
             epoch: 0,

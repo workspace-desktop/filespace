@@ -50,12 +50,23 @@ impl FileIcon {
         let target = target.and_then(Path::file_name).and_then(OsStr::to_str);
         let mut names = target.into_iter().chain([entry.name.as_str()]);
         Some(names.find_map(Self::of_name).unwrap_or_else(|| {
-            let program = entry.mode & 0o111 != 0 && !entry.name.contains('.');
-            if program { Self::App } else { Self::File }
+            // As in `Entry::ext`, a leading dot only hides the file.
+            let parts = entry.name.rsplit_once('.');
+            let plain = parts.is_none_or(|(stem, _)| stem.is_empty());
+            if plain && entry.mode & 0o111 != 0 {
+                Self::App
+            } else {
+                Self::File
+            }
         }))
     }
 
     fn of_name(name: &str) -> Option<Self> {
+        let ends_with = |end: &str| {
+            let start = name.len().checked_sub(end.len());
+            let tail = start.and_then(|at| name.get(at..));
+            tail.is_some_and(|tail| tail.eq_ignore_ascii_case(end))
+        };
         let mut buffer = [0; 24];
         let icon = match lower(name, &mut buffer) {
             "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt"
@@ -64,8 +75,8 @@ impl FileIcon {
             | "todo" => Self::Text,
             ".gitignore" | ".gitattributes" | ".gitmodules" | ".dockerignore" | ".editorconfig"
             | ".env" => Self::Config,
-            hidden if hidden.starts_with('.') && hidden.ends_with("rc") => Self::Config,
-            hidden if hidden.starts_with('.') && hidden.ends_with("profile") => Self::Config,
+            // `name`, as a long one does not fit the buffer
+            _ if name.starts_with('.') && (ends_with("rc") || ends_with("profile")) => Self::Config,
             _ => {
                 let (stem, ext) = name.rsplit_once('.')?;
                 if stem.is_empty() {
@@ -179,12 +190,28 @@ impl FileIcon {
     /// Whether files of this type are text, for icon themes that do not know them.
     pub fn is_text(self) -> bool {
         use FileIcon::*;
-        match self {
-            App | Archive | Audio | Database | Disk | Document | Ebook | File | Font | Image
-            | Key | Mail | Model | Package | Pdf | Playlist | Presentation | Spreadsheet
-            | Video | Wasm => false,
-            _ => true,
-        }
+        !matches!(
+            self,
+            App | Archive
+                | Audio
+                | Database
+                | Disk
+                | Document
+                | Ebook
+                | File
+                | Font
+                | Image
+                | Key
+                | Mail
+                | Model
+                | Package
+                | Pdf
+                | Playlist
+                | Presentation
+                | Spreadsheet
+                | Video
+                | Wasm
+        )
     }
 
     /// A small symbol of one color, for text lines in dialogs and menus.
@@ -275,6 +302,9 @@ mod tests {
             (".bashrc", FileIcon::Config),
             (".gitignore", FileIcon::Config),
             (".hidden", FileIcon::File),
+            (".Zprofile", FileIcon::Config),
+            (".very-long-application-settingsRC", FileIcon::Config),
+            (".ein-sehr-langer-name-für-ö", FileIcon::File),
             ("CMakeLists.txt", FileIcon::Code),
             ("server.key", FileIcon::Key),
             ("a name that is longer than the buffer.PY", FileIcon::Py),
@@ -302,6 +332,10 @@ mod tests {
         let mut entry = crate::ui::goto::fake_entry("tool".as_ref(), false);
         entry.mode = 0o755;
         assert_eq!(FileIcon::of(&entry), Some(FileIcon::App));
+        for (name, expected) in [(".tool", FileIcon::App), ("tool.odd", FileIcon::File)] {
+            entry.name = name.into();
+            assert_eq!(FileIcon::of(&entry), Some(expected), "{name}");
+        }
         entry.is_symlink = true;
         entry.link_target = Some("../src/tool.py".into());
         assert_eq!(FileIcon::of(&entry), Some(FileIcon::Py));
