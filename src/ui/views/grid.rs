@@ -3,7 +3,7 @@
 use super::*;
 use crate::fs::canvas::{Canvas, MovePlan, Point, SpatialIndex, UNIT};
 use crate::ui::assets::Asset;
-use crate::ui::folder_preview::{Front, paint_folder_preview};
+use crate::ui::folder_preview::{MIN_PREVIEW_ICON, paint_folder_preview, picture_px};
 use crate::ui::icons;
 
 /// Margin around the grid.
@@ -317,28 +317,23 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         Color32::WHITE,
                     );
                     if e.is_symlink {
-                        icons::paint_link_overlay(&ip, r.left_bottom(), zoom.min(32.0), theme);
+                        icons::paint_link_badge(&ip, r, zoom.min(32.0), theme);
                     }
                     drew = true;
                 }
                 if !drew {
-                    let drawn = icons::paint_entry_shape(&ip, icon_rect, e, sh, zoom);
+                    let (drawn, front) = icons::paint_entry_shape(&ip, icon_rect, e, sh, zoom);
                     // folders show a peek of what's inside (thumbnails of their first images/videos)
-                    if thumbs && sh.cfg.preload_folder_previews && e.is_dir() && zoom >= 48.0 {
-                        let preview = sh.assets.folder_preview(&e.path, e.modified);
-                        let own = icons::folder_icon(e, sh, zoom).map(|icon| icon.tex);
-                        let desktop = match own {
-                            Some(_) => None,
-                            None => sh.assets.icons.for_entry(e, zoom),
-                        };
-                        let front = match (&own, &desktop) {
-                            (Some(tex), _) => Front::Own(tex),
-                            (None, Some(tex)) => Front::Theme(tex),
-                            (None, None) => Front::Glyph,
-                        };
+                    if thumbs
+                        && sh.cfg.preload_folder_previews
+                        && e.is_dir()
+                        && zoom >= MIN_PREVIEW_ICON
+                    {
+                        let px = picture_px(zoom * ppp);
+                        let preview = sh.assets.folder_preview(&e.path, e.modified, px);
                         paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
-                    icons::paint_entry_marks(&ip, drawn, e, sh, zoom);
+                    icons::paint_entry_marks(&ip, drawn, front, e, sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(

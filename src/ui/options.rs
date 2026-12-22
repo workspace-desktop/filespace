@@ -460,7 +460,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Cache,
             "Preload folder previews",
-            "Build 4-thumbnail collage previews for folders in Icons view",
+            "Show up to three of a folder's files in its icon in Icons view",
             Kind::Bool(
                 |c| c.preload_folder_previews,
                 |c, v| c.preload_folder_previews = v,

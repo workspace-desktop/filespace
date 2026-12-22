@@ -12,6 +12,7 @@
 //! drop requests that were not re-requested within [`STALE_AFTER`] (scrolled out of view).
 
 use crate::fs::thumbnailer::{self, FileStamp, ThumbCache, ThumbSize};
+use crate::ui::folder_preview::{MAX_CARDS, tilt};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
@@ -42,7 +43,7 @@ pub enum FolderPreview {
     /// The folder could not be listed.
     None,
     Loading,
-    /// `thumbs`: up to 4 thumbnails of previewable children (may be empty), each with the
+    /// `thumbs`: up to [`MAX_CARDS`] thumbnails of previewable children (may be empty), each with the
     /// [`tilt`](crate::ui::folder_preview::tilt) of its name;
     /// `count`: number of non-hidden children.
     Ready {
@@ -68,11 +69,9 @@ const WORKERS: usize = 3;
 const EXTERNAL_WORKERS: usize = 2;
 const THUMB_BUCKETS: [u32; 4] = [64, 128, 256, 512];
 const MAX_FAILED: usize = 4096;
-/// Folder previews: thumbnail size, children scanned, candidates kept, thumbnails shown.
-const FOLDER_THUMB_PX: u32 = 128;
+/// Folder previews: children scanned, candidates kept.
 const FOLDER_SCAN_LIMIT: usize = 100_000;
 const FOLDER_CANDIDATES: usize = 8;
-const FOLDER_THUMBS: usize = 4;
 const MAX_FOLDERS: usize = 4096;
 /// Cap on GPU textures retained in the main `cockpit` process when `cockpit-preload` holds
 /// the full configured RAM cache. Active on-screen textures are never evicted.
@@ -100,7 +99,8 @@ enum Slot {
     Failed(String),
 }
 
-type Children = Arc<[(PathBuf, Option<SystemTime>)]>;
+/// Path, modification time and tilt.
+type Children = Arc<[(PathBuf, Option<SystemTime>, f32)]>;
 
 enum FolderSlot {
     Listing {
@@ -617,11 +617,15 @@ impl AssetCache {
     }
 
     /// Content preview of folder `dir` whose mtime is `mtime` (from its `Entry`): the folder is
-    /// listed on a worker (non-recursive, hidden entries skipped) and up to 4 previewable
-    /// children (images first, then videos, documents, …) are thumbnailed at 128 px through
-    /// the same pipeline. Cached per (dir, mtime); a new mtime starts over. Never blocks.
-    #[allow(dead_code)] // consumed by the views
-    pub fn folder_preview(&mut self, dir: &Path, mtime: Option<SystemTime>) -> FolderPreview {
+    /// listed on a worker (non-recursive, hidden entries skipped) and up to
+    /// [`MAX_CARDS`] previewable children (images first, then videos, documents, …) are
+    /// thumbnailed for `px` physical pixels through the same pipeline. Cached per (dir, mtime); a new mtime starts over. Never blocks.
+    pub fn folder_preview(
+        &mut self,
+        dir: &Path,
+        mtime: Option<SystemTime>,
+        px: u32,
+    ) -> FolderPreview {
         let tick = self.tick;
         let now = self.queue.now_ms();
         let (count, items) = match self.folders.get_mut(dir) {
@@ -706,21 +710,19 @@ impl AssetCache {
                 return FolderPreview::Loading;
             }
         };
-        let mut thumbs = Vec::new();
+        let mut thumbs = Vec::with_capacity(MAX_CARDS.min(items.len()));
         let mut loading = false;
-        for (p, m) in items.iter() {
-            if thumbs.len() >= FOLDER_THUMBS {
+        for (p, m, tilt) in items.iter() {
+            if thumbs.len() >= MAX_CARDS {
                 break;
             }
-            match self.thumbnail(p, *m, FOLDER_THUMB_PX) {
-                Asset::Ready { tex, .. } => {
-                    thumbs.push((tex, crate::ui::folder_preview::tilt(p)));
-                }
+            match self.thumbnail(p, *m, px) {
+                Asset::Ready { tex, .. } => thumbs.push((tex, *tilt)),
                 Asset::Loading => loading = true,
                 Asset::None | Asset::Failed(_) => {}
             }
         }
-        if loading && thumbs.len() < FOLDER_THUMBS {
+        if loading && thumbs.len() < MAX_CARDS {
             return FolderPreview::Loading;
         }
         FolderPreview::Ready { thumbs, count }
@@ -869,7 +871,14 @@ impl AssetCache {
                             let slot = FolderSlot::Listed {
                                 mtime,
                                 count: l.count,
-                                items: l.items.into(),
+                                items: l
+                                    .items
+                                    .into_iter()
+                                    .map(|(path, mtime)| {
+                                        let tilt = tilt(&path);
+                                        (path, mtime, tilt)
+                                    })
+                                    .collect(),
                                 last_used,
                             };
                             self.folders.insert(dir, slot);
@@ -1871,7 +1880,7 @@ mod tests {
                 let m = std::fs::metadata(f).unwrap().modified().ok();
                 let _ = assets.thumbnail(f, m, 256);
             }
-            let p = assets.folder_preview(&media, mtime);
+            let p = assets.folder_preview(&media, mtime, 128);
             if let FolderPreview::Ready { .. } = p
                 && !assets
                     .slots

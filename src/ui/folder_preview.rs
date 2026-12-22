@@ -4,22 +4,22 @@
 //!
 //! Usage from a view, after drawing the normal folder icon into `icon_rect`:
 //! ```ignore
-//! let preview = sh.assets.folder_preview(&e.path, e.modified);
-//! folder_preview::paint_folder_preview(&painter, icon_rect, &preview, Front::Own(&tex), theme);
+//! let preview = sh.assets.folder_preview(&e.path, e.modified, folder_preview::picture_px(size));
+//! folder_preview::paint_folder_preview(&painter, icon_rect, &preview, front, theme);
 //! ```
 
 use crate::ui::Theme;
 use crate::ui::assets::FolderPreview;
-use egui::emath::Rot2;
-use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2};
+use egui::emath::{RectTransform, Rot2};
+use egui::epaint::{RectShape, Vertex};
+use egui::{Color32, Mesh, Pos2, Rect, Stroke, StrokeKind, TextureHandle, TextureId, pos2, vec2};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 /// Below this icon size (points) no previews are drawn: they would be unreadable.
-#[allow(dead_code)]
 pub const MIN_PREVIEW_ICON: f32 = 48.0;
 /// At most this many cards are fanned out.
-const MAX_CARDS: usize = 3;
+pub const MAX_CARDS: usize = 3;
 
 /// Widest card, as width by height. Wider pictures are cropped.
 const WIDEST: f32 = 1.34;
@@ -27,17 +27,17 @@ const WIDEST: f32 = 1.34;
 /// The folder icon the cards go into. Its front is drawn again over them, so they appear to
 /// sit inside the folder.
 #[derive(Clone, Copy)]
-pub enum Front<'a> {
+pub enum Front {
     /// Cockpit's own icon: the cards stand behind its front panel.
-    Own(&'a TextureHandle),
+    Own(TextureId),
     /// An icon of the desktop theme, whose shape is unknown: the cards go into a slit below
     /// its middle.
-    Theme(&'a TextureHandle),
+    Theme(TextureId),
     /// A glyph, which gets a front panel in `theme.folder`.
     Glyph,
 }
 
-impl Front<'_> {
+impl Front {
     /// Where the front starts and where the cards are centered, in fractions of the height.
     fn layout(self) -> (f32, f32) {
         match self {
@@ -77,11 +77,15 @@ fn card_side(n: usize) -> f32 {
     if n == 1 { 0.50 } else { 0.44 }
 }
 
+/// Pixels that the pictures need in a folder icon of `icon` pixels.
+pub fn picture_px(icon: f32) -> u32 {
+    (icon * card_side(1)).ceil() as u32
+}
+
 /// Draw `preview` over a folder icon that the caller already painted into `rect` (pass the
 /// exact rect the icon was drawn into). Draws nothing — and returns `false` —
 /// when the preview is not ready, has no thumbnails, or `rect` is smaller than
 /// [`MIN_PREVIEW_ICON`].
-#[allow(dead_code)] // consumed by the views
 pub fn paint_folder_preview(
     painter: &egui::Painter,
     rect: Rect,
@@ -141,62 +145,66 @@ fn paint_card(
     let border = (icon_w * 0.022).clamp(1.5, 5.0);
     let radius = (icon_w * 0.03).clamp(1.5, 6.0);
     let outer = Rect::from_center_size(center, size + vec2(2.0 * border, 2.0 * border));
-    let rot = Rot2::from_angle(angle);
 
-    let shadow_off = vec2(0.0, (icon_w * 0.012).max(1.0));
-    let shadow = rounded_rect_points(
-        outer.expand(0.5).translate(shadow_off),
-        radius + 0.5,
-        rot,
-        center + shadow_off,
-    );
-    let shadow_alpha = if theme.dark { 110 } else { 60 };
-    painter.add(Shape::convex_polygon(
-        shadow,
-        Color32::from_black_alpha(shadow_alpha),
-        Stroke::NONE,
-    ));
+    let turned = |rect: Rect, fill: Color32, radius: f32| {
+        RectShape::filled(rect, radius, fill)
+            .with_round_to_pixels(false)
+            .with_angle(angle)
+    };
+    let drop = vec2(0.0, (icon_w * 0.012).max(1.0));
+    let shadow = Color32::from_black_alpha(if theme.dark { 110 } else { 60 });
+    painter.add(turned(outer.expand(0.5).translate(drop), shadow, radius));
 
     let frame = if theme.dark {
         Color32::from_gray(236)
     } else {
         Color32::WHITE
     };
-    let edge = Stroke::new(
-        0.6,
-        Color32::from_black_alpha(if theme.dark { 90 } else { 45 }),
-    );
-    painter.add(Shape::convex_polygon(
-        rounded_rect_points(outer, radius, rot, center),
-        frame,
-        edge,
-    ));
+    let edge = Color32::from_black_alpha(if theme.dark { 90 } else { 45 });
+    painter.add(RectShape {
+        stroke: Stroke::new(0.6, edge),
+        stroke_kind: StrokeKind::Middle,
+        ..turned(outer, frame, radius)
+    });
 
-    let mut mesh = Mesh::with_texture(tex.id());
-    mesh.add_rect_with_uv(Rect::from_center_size(center, size), uv, Color32::WHITE);
-    mesh.rotate(rot, center);
-    painter.add(Shape::mesh(mesh));
+    let pixel = 1.0 / painter.pixels_per_point();
+    let picture = Rect::from_center_size(center, size);
+    painter.add(picture_mesh(tex.id(), picture, uv, angle, pixel));
 }
 
-/// Outline of a rounded rectangle (clockwise), rotated by `rot` around `origin`.
-fn rounded_rect_points(r: Rect, radius: f32, rot: Rot2, origin: Pos2) -> Vec<Pos2> {
-    let radius = radius.min(r.width() / 2.0).min(r.height() / 2.0).max(0.0);
-    const SEGS: usize = 4;
-    let corners = [
-        (pos2(r.right() - radius, r.top() + radius), -90.0f32),
-        (pos2(r.right() - radius, r.bottom() - radius), 0.0),
-        (pos2(r.left() + radius, r.bottom() - radius), 90.0),
-        (pos2(r.left() + radius, r.top() + radius), 180.0),
-    ];
-    let mut pts = Vec::with_capacity(4 * (SEGS + 1));
-    for (c, start) in corners {
-        for s in 0..=SEGS {
-            let a = (start + 90.0 * s as f32 / SEGS as f32).to_radians();
-            let p = c + vec2(a.cos(), a.sin()) * radius;
-            pts.push(origin + rot * (p - origin));
+/// A picture turned by `angle` whose edges fade out over one physical `pixel`, as those of
+/// egui's own shapes do. A plain mesh has stair steps there, and a textured [`RectShape`] turns
+/// its outline but not the picture in it.
+fn picture_mesh(tex: TextureId, rect: Rect, uv: Rect, angle: f32, pixel: f32) -> Mesh {
+    let mut mesh = Mesh::with_texture(tex);
+    let rot = Rot2::from_angle(angle);
+    let center = rect.center();
+    let to_uv = RectTransform::from_to(rect, uv);
+    for (ring, color) in [
+        (rect.shrink(pixel / 2.0), Color32::WHITE),
+        (rect.expand(pixel / 2.0), Color32::TRANSPARENT),
+    ] {
+        for corner in [
+            ring.left_top(),
+            ring.right_top(),
+            ring.right_bottom(),
+            ring.left_bottom(),
+        ] {
+            mesh.vertices.push(Vertex {
+                pos: center + rot * (corner - center),
+                uv: to_uv * corner,
+                color,
+            });
         }
     }
-    pts
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        mesh.add_triangle(i, next, next + 4);
+        mesh.add_triangle(i, next + 4, i + 4);
+    }
+    mesh
 }
 
 /// The folder's front, drawn over the lower part of the cards.
@@ -208,7 +216,7 @@ fn paint_pocket(painter: &egui::Painter, rect: Rect, front: Front, from: f32, th
             // except where it covers the cards
             let screen = Rect::from_min_max(pos2(rect.left(), top), rect.max);
             let uv = Rect::from_min_max(pos2(0.0, from), pos2(1.0, 1.0));
-            painter.image(tex.id(), screen, uv, Color32::WHITE);
+            painter.image(tex, screen, uv, Color32::WHITE);
         }
         Front::Glyph => {
             let w = rect.width();
@@ -235,24 +243,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rounded_rect_outline_is_closed_and_rotated() {
-        let r = Rect::from_center_size(pos2(50.0, 50.0), vec2(40.0, 20.0));
-        let pts = rounded_rect_points(r, 4.0, Rot2::IDENTITY, r.center());
-        assert_eq!(pts.len(), 20);
-        for p in &pts {
-            assert!(r.expand(0.01).contains(*p), "{p:?}");
-        }
-        let rot = rounded_rect_points(
-            r,
-            4.0,
-            Rot2::from_angle(std::f32::consts::FRAC_PI_2),
-            r.center(),
-        );
-        // rotated 90°: the outline becomes tall instead of wide
-        let (min_x, max_x) = rot
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
-        assert!((max_x - min_x - 20.0).abs() < 0.01);
+    fn a_turned_picture_fades_out_at_its_edges() {
+        let rect = Rect::from_center_size(pos2(50.0, 50.0), vec2(40.0, 20.0));
+        let uv = Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0));
+        let quarter = std::f32::consts::FRAC_PI_2;
+        let mesh = picture_mesh(TextureId::default(), rect, uv, quarter, 1.0);
+        assert!(mesh.is_valid());
+        // Two rings of four corners each, one pixel apart, that are now tall instead of wide.
+        let ring = |of: std::ops::Range<usize>| {
+            let mut size = Rect::NOTHING;
+            mesh.vertices[of]
+                .iter()
+                .for_each(|v| size.extend_with(v.pos));
+            size.size()
+        };
+        assert!((ring(0..4) - vec2(19.0, 39.0)).length() < 0.01);
+        assert!((ring(4..8) - vec2(21.0, 41.0)).length() < 0.01);
+        let colors: Vec<Color32> = mesh.vertices.iter().map(|v| v.color).collect();
+        assert_eq!(colors[..4], [Color32::WHITE; 4]);
+        assert_eq!(colors[4..], [Color32::TRANSPARENT; 4]);
+        // The picture turns along: its top left corner is at the top right.
+        let v = mesh.vertices[0];
+        assert!(v.pos.x > 59.0 && v.pos.y < 31.0, "{:?}", v.pos);
+        assert!(v.uv.x < 0.3 && v.uv.y < 0.05, "{:?}", v.uv);
     }
 
     #[test]
@@ -279,7 +292,7 @@ mod tests {
             egui::ColorImage::filled([4, 4], Color32::RED),
             Default::default(),
         );
-        for front in [Front::Glyph, Front::Own(&tex), Front::Theme(&tex)] {
+        for front in [Front::Glyph, Front::Own(tex.id()), Front::Theme(tex.id())] {
             let (pocket, cards) = front.layout();
             for n in 1..=MAX_CARDS {
                 // The widest card has the shallowest bottom corners.
@@ -333,7 +346,7 @@ mod tests {
             ));
             let glyph = Front::Glyph;
             assert!(!paint_folder_preview(p, small, &ready, glyph, &theme));
-            for front in [glyph, Front::Own(&tex), Front::Theme(&tex)] {
+            for front in [glyph, Front::Own(tex.id()), Front::Theme(tex.id())] {
                 assert!(paint_folder_preview(p, big, &ready, front, &theme));
             }
         });

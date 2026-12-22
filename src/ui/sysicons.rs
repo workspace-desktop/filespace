@@ -20,9 +20,10 @@
 //! them (`SysIcon::symbolic`); themes without a symbolic variant fall back to the colored icon.
 
 use crate::model::{Entry, EntryKind};
+use crate::ui::folder_icon::Colors;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -884,8 +885,9 @@ pub struct SystemIcons {
     tick: u64,
     palette: Option<Palette>,
     palette_ver: u64,
-    /// Cockpit's own folder by gradient and physical size.
-    folders: HashMap<(crate::ui::folder_icon::Colors, u32), SysIcon>,
+    /// Cockpit's own folder in `folder_colors`, with the tick of its last use, by physical size.
+    folders: HashMap<u32, (egui::TextureHandle, u64)>,
+    folder_colors: Colors,
 }
 
 impl Drop for SystemIcons {
@@ -935,6 +937,7 @@ impl SystemIcons {
             palette: None,
             palette_ver: 0,
             folders: HashMap::new(),
+            folder_colors: Colors::default(),
         };
         s.spawn_index(true);
         s
@@ -1012,12 +1015,7 @@ impl SystemIcons {
 
     /// Icon for a file or folder at `px` logical pixels (rendered at px × pixels_per_point).
     /// `None` while loading or when the theme has no icon: draw a fallback glyph.
-    #[allow(dead_code)]
-    pub fn for_entry(&mut self, entry: &Entry, px: f32) -> Option<egui::TextureHandle> {
-        self.entry_icon(entry, px, false).map(|i| i.tex)
-    }
-
-    /// Like [`Self::for_entry`]; `remote` marks a network mount point (`folder-remote`).
+    /// `remote` marks a network mount point (`folder-remote`).
     pub fn entry_icon(&mut self, entry: &Entry, px: f32, remote: bool) -> Option<SysIcon> {
         self.index.as_ref()?;
         let special = if entry.is_dir() {
@@ -1030,25 +1028,24 @@ impl SystemIcons {
     }
 
     /// Cockpit's own folder in the given gradient. Drawn at once: it is one small SVG per size.
-    pub fn folder(&mut self, colors: crate::ui::folder_icon::Colors, px: f32) -> Option<SysIcon> {
-        let px = bucket_for(px * self.ppp);
-        if let Some(icon) = self.folders.get(&(colors, px)) {
-            return Some(icon.clone());
-        }
-        let svg = crate::ui::folder_icon::svg(colors);
-        let image = render_svg(svg.as_bytes(), px).ok()?;
-        // Zooming and trying colors in Options leave sizes behind that nothing shows anymore.
-        if self.folders.len() >= 2 * BUCKETS.len() {
+    pub fn folder(&mut self, colors: Colors, px: f32) -> Option<&egui::TextureHandle> {
+        if self.folder_colors != colors {
+            self.folder_colors = colors;
             self.folders.clear();
         }
-        let icon = SysIcon {
-            tex: self
-                .ctx
-                .load_texture("cockpit-folder", image, egui::TextureOptions::LINEAR),
-            symbolic: false,
+        let px = bucket_for(px * self.ppp);
+        let (tex, last_used) = match self.folders.entry(px) {
+            hash_map::Entry::Occupied(e) => e.into_mut(),
+            hash_map::Entry::Vacant(e) => {
+                let svg = crate::ui::folder_icon::svg(colors);
+                let image = render_svg(svg.as_bytes(), px).ok()?;
+                let linear = egui::TextureOptions::LINEAR;
+                let tex = self.ctx.load_texture("cockpit-folder", image, linear);
+                e.insert((tex, 0))
+            }
         };
-        self.folders.insert((colors, px), icon.clone());
-        Some(icon)
+        *last_used = self.tick;
+        Some(tex)
     }
 
     /// Icon by freedesktop name (e.g. "user-home-symbolic", "folder-download").
@@ -1204,6 +1201,11 @@ impl SystemIcons {
 
     /// LRU: keep at most [`MAX_TEXTURES`] ready textures (never ones used in the last frame).
     fn evict(&mut self) {
+        // Zooming leaves sizes of the folder icon behind.
+        if self.folders.len() > 4 {
+            let last_frame = self.tick.saturating_sub(1);
+            self.folders.retain(|_, (_, used)| *used >= last_frame);
+        }
         if self.ready <= MAX_TEXTURES {
             return;
         }

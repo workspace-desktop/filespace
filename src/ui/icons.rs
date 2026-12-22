@@ -1,8 +1,9 @@
 //! File-type icons using Phosphor glyphs and per-category colors.
 
 use crate::model::{Entry, EntryKind};
+use crate::ui::folder_preview::Front;
 use crate::ui::{Shared, Theme};
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
 
 /// Broad file category (drives glyph and color).
@@ -244,27 +245,15 @@ pub fn special_folder_badge(entry: &Entry) -> Option<&'static str> {
     })
 }
 
-/// Cockpit's folder for a folder entry, unless the desktop's icons are chosen for them.
-pub fn folder_icon(
-    entry: &Entry,
-    sh: &mut Shared,
-    size: f32,
-) -> Option<crate::ui::sysicons::SysIcon> {
-    let colors = entry
-        .is_dir()
-        .then(|| sh.cfg.folder_icons.colors(sh.theme.accent))??;
-    sh.assets.icons.folder(colors, size)
-}
-
 /// Paint `entry`'s icon from the desktop icon theme (Adwaita, Breeze, Papirus, …) fitted into a
 /// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
 /// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
-/// Symlinks get the theme's `emblem-symbolic-link` emblem (or the arrow overlay); network mount
-/// points get `folder-remote`. No file I/O: lookups and rasterization run in the background.
-/// Folders are drawn with [`folder_icon`] by default, with a badge for XDG and network folders.
+/// Symlinks get an arrow badge; network mount points get `folder-remote`. No file I/O: lookups
+/// and rasterization run in the background. Folders are drawn with Cockpit's own icon by default,
+/// with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
-    let drawn = paint_entry_shape(painter, rect, entry, sh, size);
-    paint_entry_marks(painter, drawn, entry, sh, size);
+    let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
+    paint_entry_marks(painter, drawn, front, entry, sh, size);
 }
 
 fn is_remote(entry: &Entry, sh: &Shared) -> bool {
@@ -277,36 +266,51 @@ fn is_remote(entry: &Entry, sh: &Shared) -> bool {
 }
 
 /// The icon alone, for callers that put something between it and [`paint_entry_marks`].
-/// Returns where it was drawn.
+/// Returns where it was drawn, and what [`paint_folder_preview`] has to know about it.
+///
+/// [`paint_folder_preview`]: crate::ui::folder_preview::paint_folder_preview
 pub fn paint_entry_shape(
     painter: &Painter,
     rect: Rect,
     entry: &Entry,
     sh: &mut Shared,
     size: f32,
-) -> Rect {
+) -> (Rect, Front) {
     let theme = sh.theme;
+    if entry.is_dir()
+        && let Some(colors) = sh.cfg.folder_icons.colors(theme.accent)
+        && let Some(tex) = sh.assets.icons.folder(colors, size)
+    {
+        let drawn = paint_texture(painter, tex, rect.center(), size, Color32::WHITE);
+        return (drawn, Front::Own(tex.id()));
+    }
     let remote = is_remote(entry, sh);
     sh.assets.icons.set_palette(theme.text, theme.accent);
-    match folder_icon(entry, sh, size).or_else(|| sh.assets.icons.entry_icon(entry, size, remote)) {
-        Some(ic) => paint_sys_icon(painter, &ic, rect.center(), size, theme.text),
+    match sh.assets.icons.entry_icon(entry, size, remote) {
+        Some(ic) => (
+            paint_sys_icon(painter, &ic, rect.center(), size, theme.text),
+            Front::Theme(ic.tex.id()),
+        ),
         None => {
             paint_glyph(painter, rect, entry, theme, size);
-            Rect::from_center_size(rect.center(), vec2(size, size))
+            let drawn = Rect::from_center_size(rect.center(), vec2(size, size));
+            (drawn, Front::Glyph)
         }
     }
 }
 
-/// The badge of Cockpit's own folder icon and the link emblem, over an icon in `drawn`.
+/// The badge of Cockpit's own folder icon and the link badge, over what
+/// [`paint_entry_shape`] has drawn.
 pub fn paint_entry_marks(
     painter: &Painter,
     drawn: Rect,
+    front: Front,
     entry: &Entry,
-    sh: &mut Shared,
+    sh: &Shared,
     size: f32,
 ) {
     let mut shape = drawn;
-    if folder_icon(entry, sh, size).is_some() {
+    if matches!(front, Front::Own(_)) {
         // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
         let unit = drawn.height() / 128.0;
         shape.max.y = drawn.top() + 110.0 * unit;
@@ -326,7 +330,7 @@ pub fn paint_entry_marks(
         }
     }
     if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
-        paint_link_emblem(painter, shape, size, sh);
+        paint_link_badge(painter, shape, size, sh.theme);
     }
 }
 
@@ -339,51 +343,30 @@ pub fn paint_sys_icon(
     size: f32,
     tint: Color32,
 ) -> Rect {
+    let tint = if icon.symbolic { tint } else { Color32::WHITE };
+    paint_texture(painter, &icon.tex, center, size, tint)
+}
+
+fn paint_texture(
+    painter: &Painter,
+    tex: &TextureHandle,
+    center: Pos2,
+    size: f32,
+    tint: Color32,
+) -> Rect {
     use egui::emath::GuiRounding;
-    let [w, h] = icon.tex.size();
+    let [w, h] = tex.size();
     let s = size / (w.max(h).max(1) as f32);
     let ppp = painter.pixels_per_point();
     let r = Rect::from_center_size(center, vec2(w as f32 * s, h as f32 * s));
     let r = Rect::from_min_size(r.min.round_to_pixels(ppp), r.size());
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-    painter.image(
-        icon.tex.id(),
-        r,
-        uv,
-        if icon.symbolic { tint } else { Color32::WHITE },
-    );
+    painter.image(tex.id(), r, uv, tint);
     r
 }
 
-/// Link emblem at the bottom-right of an icon drawn in `icon_rect`.
-fn paint_link_emblem(painter: &Painter, icon_rect: Rect, size: f32, sh: &mut Shared) {
-    let es = (size * 0.45).clamp(10.0, 32.0).round();
-    match sh.assets.icons.named_icon(&["emblem-symbolic-link"], es) {
-        Some(ic) => {
-            let c = icon_rect.right_bottom() - vec2(es * 0.4, es * 0.4);
-            paint_sys_icon(painter, &ic, c, es, sh.theme.text);
-        }
-        None => paint_link_overlay(painter, icon_rect.left_bottom(), size, sh.theme),
-    }
-}
-
-/// Paint an entry icon centered in `rect` with glyph height `size`: fill-variant folders
-/// (with a badge for XDG folders), category glyphs for files, and a link arrow overlay for symlinks.
-#[allow(dead_code)]
-pub fn paint_icon(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size: f32) {
-    paint_glyph(painter, rect, entry, theme, size);
-    if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
-        let c = rect.center();
-        paint_link_overlay(
-            painter,
-            Pos2::new(c.x - size * 0.5, c.y + size * 0.5),
-            size,
-            theme,
-        );
-    }
-}
-
-/// Phosphor glyph for an entry (no link overlay).
+/// Phosphor glyph for an entry (no link badge): fill-variant folders with a badge for XDG
+/// folders, category glyphs for files.
 fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size: f32) {
     let (glyph, color) = icon_for(entry, theme);
     let c = rect.center();
@@ -416,16 +399,19 @@ fn paint_glyph(painter: &Painter, rect: Rect, entry: &Entry, theme: &Theme, size
     }
 }
 
-/// Small arrow badge in the bottom-left corner (anchor = bottom-left of the icon).
-pub fn paint_link_overlay(painter: &Painter, bottom_left: Pos2, size: f32, theme: &Theme) {
-    let s = (size * 0.48).max(8.0);
+/// Link badge at the bottom right of an icon or picture in `rect`. Always drawn, because icon
+/// themes often have this one as a tiny bitmap only.
+pub fn paint_link_badge(painter: &Painter, rect: Rect, size: f32, theme: &Theme) {
+    use egui::emath::GuiRounding;
+    let s = (size * 0.45).clamp(10.0, 32.0);
+    let min = rect.right_bottom() - Vec2::splat(s * 0.9);
     let r = Rect::from_min_size(
-        Pos2::new(bottom_left.x - 1.0, bottom_left.y - s + 1.0),
-        vec2(s, s),
+        min.round_to_pixels(painter.pixels_per_point()),
+        Vec2::splat(s),
     );
     painter.rect(
         r,
-        2.0,
+        s * 0.2,
         theme.bg,
         Stroke::new(1.0, theme.text_dim),
         egui::StrokeKind::Inside,

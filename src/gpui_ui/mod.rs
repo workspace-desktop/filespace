@@ -775,10 +775,14 @@ impl Cockpit {
             && self.core.cfg.preload_folder_previews
         {
             if let crate::ui::assets::FolderPreview::Ready { thumbs, .. } =
-                self.core.assets.folder_preview(&e.path, e.modified)
+                self.core.assets.folder_preview(
+                    &e.path,
+                    e.modified,
+                    crate::ui::folder_preview::picture_px(size * self.scale),
+                )
             {
                 let has_thumbs = !thumbs.is_empty();
-                for (index, (texture, _)) in thumbs.into_iter().take(3).enumerate() {
+                for (index, (texture, _)) in thumbs.into_iter().enumerate() {
                     if let Some(image) = self.images.get(&texture.id()).cloned() {
                         icon = icon.child(
                             div()

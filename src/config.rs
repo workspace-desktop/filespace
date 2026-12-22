@@ -161,7 +161,7 @@ pub struct Config {
     pub preload_on_hover: bool,
     /// Preload previews for files adjacent to the keyboard cursor (up/down/left/right).
     pub preload_around_cursor: bool,
-    /// Generate 4-thumbnail collage previews for folders in Icons view.
+    /// Show up to three of a folder's files in its icon in Icons view.
     pub preload_folder_previews: bool,
     pub default_view: ViewPrefs,
     /// "Display newly opened folders as": keep the current view or always use one mode.
