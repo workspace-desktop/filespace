@@ -1822,6 +1822,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
     let Some(item) = &state.web.item else { return };
     let (title, text, retry) = match &item.step {
         Step::Ask => {
+            state.playback.player = None;
             match state.web.ask(ui, sh, rect, &hosts, Some(&address)) {
                 Some(Choice::Connect) => state.web.connect(&ctx),
                 Some(Choice::Close) => state.close_web(),

@@ -24,9 +24,18 @@ pub enum Step {
     Ask,
     Loading {
         answer: Arc<Mutex<Option<Answer>>>,
-        cancel: Arc<AtomicBool>,
+        _stop: StopOnDrop,
     },
     Ready(Answer),
+}
+
+/// Ends the download when nothing waits for it anymore.
+pub struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 impl Item {
@@ -47,7 +56,10 @@ impl Item {
                 crate::ui::wake::request(&ctx);
             });
         self.step = match started {
-            Ok(_) => Step::Loading { answer, cancel },
+            Ok(_) => Step::Loading {
+                answer,
+                _stop: StopOnDrop(cancel),
+            },
             Err(e) => Step::Ready(Err(format!("Could not connect: {e}"))),
         };
     }
@@ -58,14 +70,6 @@ impl Item {
             if let Some(result) = done {
                 self.step = Step::Ready(result);
             }
-        }
-    }
-}
-
-impl Drop for Item {
-    fn drop(&mut self) {
-        if let Step::Loading { cancel, .. } = &self.step {
-            cancel.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -92,8 +96,13 @@ impl WebState {
     /// Move the open address along. Returns the downloaded file once there is one.
     pub fn advance(&mut self, ctx: &egui::Context, cfg: &Config) -> Option<&Path> {
         let item = self.item.as_mut()?;
-        if matches!(item.step, Step::Ask) && cfg.web_access == WebAccess::Allow {
-            item.connect(ctx);
+        match (&item.step, cfg.web_access) {
+            (Step::Ask, WebAccess::Allow) => item.connect(ctx),
+            // Turned off meanwhile: end the connection. A finished download needs none.
+            (Step::Loading { .. } | Step::Ready(Ok(Fetched::Media)), WebAccess::Off) => {
+                item.step = Step::Ask;
+            }
+            _ => {}
         }
         item.poll();
         match &item.step {
@@ -250,5 +259,45 @@ pub fn card(
     if height != Some(used) {
         ui.data_mut(|d| d.insert_temp(id, used));
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turning_web_media_off_ends_what_is_connected() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        let mut web = WebState::default();
+        web.open(Address::parse("https://example.test/live").unwrap());
+        assert!(web.advance(&ctx, &cfg).is_none());
+        assert!(
+            matches!(web.item.as_ref().unwrap().step, Step::Ask),
+            "asks first"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        web.item.as_mut().unwrap().step = Step::Loading {
+            answer: Default::default(),
+            _stop: StopOnDrop(cancel.clone()),
+        };
+        cfg.web_access = WebAccess::Off;
+        web.advance(&ctx, &cfg);
+        assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
+        assert!(cancel.load(Ordering::Relaxed), "the download stops");
+
+        web.item.as_mut().unwrap().step = Step::Ready(Ok(Fetched::Media));
+        web.advance(&ctx, &cfg);
+        assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
+    }
+
+    #[test]
+    fn hosts_are_named_briefly() {
+        let hosts = |n: usize| (0..n).map(|i| format!("h{i}")).collect::<Vec<_>>();
+        assert_eq!(place(&hosts(1)), "h0");
+        assert_eq!(place(&hosts(2)), "h0 and h1");
+        assert_eq!(place(&hosts(4)), "h0 and 3 others");
     }
 }
