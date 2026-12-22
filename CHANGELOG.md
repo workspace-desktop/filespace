@@ -15,8 +15,9 @@ First public version (0.1.0), not yet tagged.
   desktop theme's folder as options (Options → Appearance → Folder icons).
 - File icons in the style of the folder icon, for 26 kinds of files and 40 languages and
   formats, with the desktop theme's as an option.
-- On the Workspace desktop, the System color scheme matches the Workspace theme and changes
-  with it. Options → Appearance → Match the Workspace theme turns that off.
+- On the Workspace desktop, the System color scheme matches the Workspace theme, shipped or
+  your own, and changes with it. Options → Appearance → Match the Workspace theme turns that
+  off.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.

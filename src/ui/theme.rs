@@ -7,10 +7,11 @@
 
 use crate::config::{Config, ThemeChoice};
 use crate::desktop::DesktopSettings;
+use crate::shell_theme::Parts;
 use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, vec2};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,8 +50,8 @@ pub struct Theme {
     pub dialog_radius: u8,
     /// How round everything else is, next to its usual shape. 0 is square. See [`Self::round`].
     pub rounding: f32,
-    /// Draw the light of [`crate::ui::glass`].
-    pub glass: bool,
+    /// What the theme of the Workspace desktop makes of each part. See [`crate::ui::glass`].
+    pub parts: Option<Arc<Parts>>,
     /// Row height for Details/List/Tree in points.
     pub row_height: f32,
     /// Window controls from the desktop's button layout (e.g. GNOME "appmenu:close" →
@@ -65,31 +66,18 @@ impl Theme {
         radius * self.rounding
     }
 
-    /// The border of menus, dialogs and panes.
+    /// The border of menus and dialogs.
     pub fn rim(&self) -> Stroke {
-        let color = if self.glass {
-            self.text.gamma_multiply(0.13)
-        } else {
-            self.separator
-        };
-        Stroke::new(1.0, color)
+        match &self.parts {
+            Some(parts) => parts.menu.border,
+            None => Stroke::new(1.0, self.separator),
+        }
     }
 
     /// The chosen row of a sidebar.
     pub fn chosen_row(&self) -> Color32 {
-        if self.glass {
-            self.hover
-        } else {
-            self.selection
-        }
-    }
-
-    /// Become the default theme of Workspace: see [`crate::ui::glass`].
-    pub fn take_layers(&mut self) {
-        let layers = crate::ui::glass::flat(self.dark);
-        self.glass = true;
-        (self.bg, self.surface, self.popup) = (layers.window, layers.sheet, layers.menu);
-        self.hover = tint(self.accent, 0.12);
+        let parts = self.parts.as_ref();
+        parts.map_or(self.selection, |parts| parts.sidebar_row_chosen)
     }
 
     pub fn cockpit_dark() -> Theme {
@@ -118,7 +106,7 @@ impl Theme {
             menu_radius: 12,
             dialog_radius: 8,
             rounding: 1.0,
-            glass: false,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -151,7 +139,7 @@ impl Theme {
             menu_radius: 12,
             dialog_radius: 8,
             rounding: 1.0,
-            glass: false,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -185,7 +173,7 @@ impl Theme {
             menu_radius: 12,
             dialog_radius: 8,
             rounding: 1.0,
-            glass: false,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -219,7 +207,7 @@ impl Theme {
             menu_radius: 12,
             dialog_radius: 8,
             rounding: 1.0,
-            glass: false,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -253,7 +241,7 @@ impl Theme {
             menu_radius: 12,
             dialog_radius: 8,
             rounding: 1.0,
-            glass: false,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -296,7 +284,7 @@ impl Theme {
                 menu_radius: 12,
                 dialog_radius: 8,
                 rounding: 1.0,
-                glass: false,
+                parts: None,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -329,7 +317,7 @@ impl Theme {
                 menu_radius: 12,
                 dialog_radius: 8,
                 rounding: 1.0,
-                glass: false,
+                parts: None,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -709,35 +697,21 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0, t.text);
     w.open.corner_radius = r;
-    if t.glass {
-        // Workspace's buttons are a brighter patch of the window with a thin rim.
-        let light = if t.dark {
-            Color32::from_rgb(0xe6, 0xeb, 0xff)
-        } else {
-            Color32::WHITE
-        };
-        let more = if t.dark { 1.0 } else { 3.0 };
-        let rim = Stroke::new(1.0, tint(fg, 0.13));
+    if let Some(parts) = &t.parts {
         for (state, part) in [
-            (&mut w.inactive, 0.15),
-            (&mut w.hovered, 0.24),
-            (&mut w.active, 0.10),
-            (&mut w.open, 0.20),
+            (&mut w.inactive, &parts.button),
+            (&mut w.hovered, &parts.button_hovered),
+            (&mut w.active, &parts.button_pressed),
+            (&mut w.open, &parts.button_hovered),
         ] {
-            state.weak_bg_fill = tint(light, part * more);
-            state.bg_stroke = rim;
+            state.weak_bg_fill = part.flat;
+            state.bg_stroke = part.border;
         }
-        w.hovered.bg_stroke.color = tint(fg, 0.24);
-        v.window_stroke = rim;
+        v.window_stroke = parts.menu.border;
         for shadow in [&mut v.window_shadow, &mut v.popup_shadow] {
             shadow.color = Color32::from_black_alpha(36);
         }
-        let hole = if t.dark {
-            Color32::BLACK
-        } else {
-            Color32::WHITE
-        };
-        v.text_edit_bg_color = Some(tint(hole, 0.26));
+        v.text_edit_bg_color = Some(parts.field.flat);
     }
     v
 }

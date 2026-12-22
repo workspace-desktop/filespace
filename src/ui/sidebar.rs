@@ -343,9 +343,9 @@ fn paint_row_bg(
     if active {
         ui.painter().rect_filled(r, radius, t.chosen_row());
     } else if hovered {
-        let part = if t.glass { 0.42 } else { 1.0 };
-        ui.painter()
-            .rect_filled(r, radius, t.hover.gamma_multiply(part));
+        let parts = t.parts.as_ref();
+        let fill = parts.map_or(t.hover, |parts| parts.sidebar_row_hovered);
+        ui.painter().rect_filled(r, radius, fill);
     }
     if drag_over {
         ui.painter()

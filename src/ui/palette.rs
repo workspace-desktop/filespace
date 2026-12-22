@@ -87,7 +87,7 @@ pub fn popup_frame(theme: &Theme) -> egui::Frame {
             blur: 24,
             spread: 0,
             color: Color32::from_black_alpha(match theme.dark {
-                _ if theme.glass => 36,
+                _ if theme.parts.is_some() => 36,
                 true => 110,
                 false => 50,
             }),
@@ -240,7 +240,7 @@ pub fn search_field_with_icon(
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
     }
-    let field = if theme.glass {
+    let field = if theme.parts.is_some() {
         egui::Frame::new()
             .fill(ui.visuals().text_edit_bg_color())
             .stroke(ui.visuals().selection.stroke)
@@ -278,7 +278,7 @@ pub fn search_field_with_icon(
     }
     ui.add_space(2.0);
     let r = ui.available_rect_before_wrap();
-    if !theme.glass {
+    if theme.parts.is_none() {
         ui.painter()
             .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
     }

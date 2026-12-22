@@ -139,7 +139,8 @@ a release requirement.
   (optionally, **Options → Files → Show recent locations in sidebar**) recently visited folders.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle. On the Workspace desktop, the default System
-  scheme takes the colors, corners and light of the Workspace theme and follows it when you
+  scheme reads the Workspace theme itself, also one you wrote: colors, gradients, borders,
+  light and corners of its windows, cards, menus and buttons. It follows the theme when you
   switch (Options → Appearance).
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see

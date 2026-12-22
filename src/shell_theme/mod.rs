@@ -1,0 +1,591 @@
+//! The theme of the Workspace desktop, `~/.config/theshell/theme.css`.
+//!
+//! It is written for the parts of Workspace's own windows, by a contract that [`contract`]
+//! reads. Cockpit's parts take the look of those in Workspace's Settings, its menus and its
+//! launcher. What a theme leaves out has the colors that Workspace gives GTK and Qt apps
+//! (`appPalette` in its `app-styles.js`).
+mod contract;
+
+use crate::ui::Theme;
+use crate::ui::theme::mix;
+pub use contract::Look;
+use contract::{Contract, Rgba, Sheet};
+use egui::{Color32, Stroke};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+/// The parts of the contract that Cockpit's take after.
+const WINDOW: &str = "window.theshell-settings";
+const TITLE: &str = "window.theshell-settings > headerbar.titlebar";
+const SIDEBAR: &str = "window.theshell-settings > box.settings-sidebar";
+const CARD: &str = "window.theshell-settings > box.settings-card";
+const MENU: &str = "popover.theshell-menu";
+const LAUNCHER_ROW: &str = "window.theshell-launcher > list > row:hover";
+
+/// How those look before a theme changes them, like the style sheets of Workspace's programs.
+/// Cockpit gives the names with `--cockpit` their values.
+static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
+    Sheet::parse(
+        "
+.theshell-settings { background: var(--cockpit-view); color: var(--cockpit-text); }
+.titlebar, .settings-sidebar { background: var(--cockpit-surface); }
+.titlebar { border-bottom: 1px solid alpha(currentColor, 0.08); }
+.settings-sidebar row:hover { background: alpha(currentColor, 0.06); }
+.settings-sidebar row:selected { background: alpha(currentColor, 0.18); }
+.settings-split-sep { background: alpha(currentColor, 0.12); }
+.settings-card {
+  background: alpha(currentColor, 0.06);
+  border: 1px solid alpha(currentColor, 0.07);
+  border-radius: 14px;
+}
+.theshell-settings button {
+  background: alpha(currentColor, 0.09);
+  border: 1px solid alpha(currentColor, 0.06);
+  border-radius: 6px;
+}
+.theshell-settings button:hover { background: alpha(currentColor, 0.15); }
+.theshell-settings button:active { background: alpha(currentColor, 0.22); }
+.theshell-settings button.suggested-action {
+  background: var(--theshell-accent);
+  color: var(--theshell-accent-fg);
+  border: none;
+}
+.theshell-settings entry {
+  background: alpha(currentColor, 0.08);
+  border: 1px solid alpha(currentColor, 0.08);
+  border-radius: 8px;
+}
+.theshell-settings switch {
+  background: alpha(currentColor, 0.2);
+  border: 1px solid alpha(currentColor, 0.16);
+}
+.theshell-settings switch:checked {
+  background: var(--theshell-accent);
+  background-clip: padding-box;
+  border-color: shade(var(--theshell-accent), 0.8);
+}
+.switch-thumb, .scale-thumb { background: #ffffff; }
+.scale-fill { background: var(--theshell-accent); }
+.theshell-menu {
+  background: var(--cockpit-popup);
+  color: var(--cockpit-text);
+  border: 1px solid alpha(currentColor, 0.12);
+  border-radius: 12px;
+}
+.theshell-menu button:hover { background: alpha(currentColor, 0.12); }
+.theshell-menu separator { background: alpha(currentColor, 0.12); }
+.theshell-launcher { color: var(--cockpit-text); }
+.theshell-launcher row:hover { background: alpha(currentColor, 0.06); }
+",
+    )
+});
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellTheme(Arc<Sheet>);
+
+/// One part of Cockpit's windows as the theme has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Part {
+    /// The color that widgets draw it in, which no other part has. [`crate::ui::glass`] finds
+    /// it by that and gives it its light.
+    pub flat: Color32,
+    /// Its border on the left and the right.
+    pub border: Stroke,
+    pub look: Look,
+}
+
+impl Part {
+    fn new(flat: Color32, look: Look) -> Self {
+        let (width, color) = look.border[3];
+        Self {
+            flat,
+            border: Stroke::new(width, color32(color)),
+            look,
+        }
+    }
+
+    /// The radius of its corners, within reason: a pill has more than it could use.
+    pub fn radius(&self) -> u8 {
+        self.look.radius.clamp(0.0, 18.0) as u8
+    }
+}
+
+/// Every part that has more than one flat color, or can have.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parts {
+    pub window: Part,
+    pub title: Part,
+    pub sidebar: Part,
+    /// Settings that belong together.
+    pub card: Part,
+    pub menu: Part,
+    pub field: Part,
+    pub button: Part,
+    pub button_hovered: Part,
+    pub button_pressed: Part,
+    /// The button that is meant to be pressed, in the accent color.
+    pub main: Part,
+    pub main_hovered: Part,
+    pub switch: Part,
+    pub switch_on: Part,
+    pub switch_thumb: Color32,
+    /// Of a slider, before its thumb.
+    pub slider: Color32,
+    pub slider_thumb: Color32,
+    pub sidebar_row_hovered: Color32,
+    pub sidebar_row_chosen: Color32,
+    pub menu_row_hovered: Color32,
+    pub menu_line: Color32,
+}
+
+pub fn path(config_home: &Path) -> PathBuf {
+    std::env::var_os("THESHELL_THEME")
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| config_home.join("theshell/theme.css"), PathBuf::from)
+}
+
+/// `css`, or the theme that Workspace ships now if it is an old copy of that. Workspace knows
+/// those by their checksums, and lets a copy that nobody edited follow its updates.
+fn current(css: &str, workspace: &Path) -> Option<String> {
+    let sum = Sha256::digest(css.as_bytes());
+    let sum: String = sum.iter().map(|byte| format!("{byte:02x}")).collect();
+    let list = std::fs::read_to_string(workspace.join("the-theme/bundled.js")).ok()?;
+    let (before, _) = list.split_once(&format!("'{sum}'"))?;
+    let (before, _) = before.rsplit_once("': [")?;
+    let (_, file) = before.rsplit_once('\'')?;
+    std::fs::read_to_string(workspace.join("config").join(file)).ok()
+}
+
+impl ShellTheme {
+    pub fn load(path: &Path) -> Self {
+        let css = std::fs::read_to_string(path).unwrap_or_default();
+        let workspace = std::env::var_os("THESHELL_ROOT").map(PathBuf::from);
+        let current = workspace.and_then(|workspace| current(&css, &workspace));
+        Self::parse(&current.unwrap_or(css))
+    }
+
+    pub fn parse(css: &str) -> Self {
+        Self(Arc::new(Sheet::parse(css)))
+    }
+
+    pub fn theme(&self, dark: bool, accent: Color32) -> Theme {
+        let rgb = Color32::from_rgb;
+        let own = Contract {
+            sheets: vec![&self.0],
+            dark,
+        };
+        let token = |name: &str| own.named(name).filter(|c| c.0[3] == 1.0).map(color32);
+        // The colors that Workspace gives apps. It uses a dark theme such as Nord only in dark
+        // mode. In light mode apps get no more than its accent.
+        let (plain, grey) = if dark {
+            (Color32::WHITE, rgb(0x22, 0x22, 0x26))
+        } else {
+            (rgb(0x20, 0x20, 0x24), rgb(0xfa, 0xfa, 0xfb))
+        };
+        let tint = token("--theshell-panel-tint").or_else(|| token("--theshell-surface-tint"));
+        let tint = tint.filter(|tint| is_dark(*tint) == dark && contrast(plain, *tint) >= 7.0);
+        let base = tint.unwrap_or(grey);
+        let text = token("--theshell-panel-fg").filter(|text| contrast(*text, base) >= 7.0);
+        let text = text.unwrap_or(plain);
+        let mut accent = token("--theshell-accent").unwrap_or(accent);
+        if contrast(accent, base) < 2.0 {
+            accent = readable(accent, base, text);
+        }
+        let (view, surface, popup) = if dark {
+            (
+                mix(base, Color32::BLACK, 0.18),
+                mix(base, text, 0.05),
+                mix(base, text, 0.1),
+            )
+        } else {
+            (
+                mix(base, Color32::WHITE, 0.7),
+                mix(base, text, 0.055),
+                mix(base, Color32::WHITE, 0.85),
+            )
+        };
+
+        // What Workspace itself defines below a theme. Nothing is blurred behind Cockpit, so its
+        // panels have their full color.
+        let mut below = Sheet::default();
+        for (name, color) in [
+            ("--cockpit-view", view),
+            ("--cockpit-surface", surface),
+            ("--cockpit-popup", popup),
+            ("--cockpit-text", text),
+            ("--theshell-surface-tint", base),
+            ("--theshell-panel-tint", base),
+            ("--theshell-backdrop-tint", base),
+            ("--theshell-panel-fg", text),
+            ("--theshell-accent-fg", label(accent, 3.0)),
+            ("--theshell-accent-text", label(accent, 4.5)),
+        ] {
+            below.name(name, &hex(color));
+        }
+        for name in ["surface", "panel", "backdrop"] {
+            for end in ["bg", "glass"] {
+                let tint = format!("var(--theshell-{name}-tint)");
+                below.name(&format!("--theshell-{name}-{end}"), &tint);
+            }
+        }
+        let mut above = Sheet::default();
+        above.name("--theshell-accent", &hex(accent));
+        let stock = Contract {
+            sheets: vec![&STOCK, &below, &above],
+            dark,
+        };
+        let themed = Contract {
+            sheets: vec![&STOCK, &below, &self.0, &above],
+            dark,
+        };
+
+        // A theme for the other mode has no window to offer.
+        let window = themed.look(WINDOW);
+        let (back, front) = (on(window.flat(), view), color32(window.color));
+        let fits = is_dark(back) == dark && contrast(front, back) >= 7.0;
+        let windows = if fits { &themed } else { &stock };
+        let window = windows.look(WINDOW);
+        let (back, text) = (on(window.flat(), view), color32(window.color));
+        // Cockpit has one color of text for all, so a part that hides it stays as it was.
+        let look = |theme: &Contract, part: &str, below: Color32| {
+            let look = theme.look(part);
+            if contrast(text, on(look.flat(), below)) >= 4.5 {
+                look
+            } else {
+                stock.look(part)
+            }
+        };
+        let mut taken = vec![accent];
+        let mut part = |look: Look, below: Option<Color32>| {
+            let flat = look.flat();
+            let flat = below.map_or_else(|| color32(flat), |below| on(flat, below));
+            Part::new(unlike(flat, &mut taken), look)
+        };
+        let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
+        let color = |theme: &Contract, part: &str| color32(look(theme, part, back).flat());
+        let menu = look(&themed, MENU, base);
+        let menu_back = on(menu.flat(), base);
+        let main = windows.look(&button("button.text-button.suggested-action"));
+        let main_text = color32(main.color);
+        let mut parts = Parts {
+            window: part(window, Some(view)),
+            sidebar: part(look(windows, SIDEBAR, back), Some(back)),
+            title: part(look(windows, TITLE, back), Some(back)),
+            card: part(look(windows, CARD, back), Some(back)),
+            field: part(look(windows, &button("entry"), back), None),
+            button: part(look(windows, &button("button.text-button"), back), None),
+            button_hovered: part(
+                look(windows, &button("button.text-button:hover"), back),
+                None,
+            ),
+            button_pressed: part(
+                look(windows, &button("button.text-button:hover:active"), back),
+                None,
+            ),
+            main: Part::new(accent, main),
+            main_hovered: Part::new(
+                accent,
+                windows.look(&button("button.text-button.suggested-action:hover")),
+            ),
+            switch: part(look(windows, &button("switch"), back), None),
+            switch_on: part(windows.look(&button("switch:checked")), Some(back)),
+            switch_thumb: color32(windows.look(&button("switch > slider.switch-thumb")).flat()),
+            slider: color32(windows.look(&button("scale > highlight.scale-fill")).flat()),
+            slider_thumb: color32(windows.look(&button("scale > slider.scale-thumb")).flat()),
+            sidebar_row_hovered: color(windows, &format!("{SIDEBAR} > list > row:hover")),
+            sidebar_row_chosen: color(windows, &format!("{SIDEBAR} > list > row:selected")),
+            menu_row_hovered: color32(
+                look(
+                    &themed,
+                    &format!("{MENU} > button.menu-item:hover"),
+                    menu_back,
+                )
+                .flat(),
+            ),
+            menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
+            menu: part(menu, Some(base)),
+        };
+        // Its border tells a button in the accent color that the pointer is on it.
+        let border = &mut parts.button_hovered.border.color;
+        if *border == parts.button.border.color {
+            let faint = Color32::from_rgba_premultiplied(0, 0, 1, 1);
+            *border = unlike(border.blend(faint), &mut vec![*border]);
+        }
+
+        let mut theme = Theme::system(dark, accent);
+        theme.bg = parts.window.flat;
+        theme.surface = parts.sidebar.flat;
+        theme.popup = parts.menu.flat;
+        theme.text = text;
+        theme.selection_text = text;
+        theme.text_dim = readable(mix(text, back, 0.45), back, text);
+        theme.hover = color(&themed, LAUNCHER_ROW);
+        let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
+        theme.separator = on(line.flat(), back);
+        theme.on_accent = if contrast(main_text, accent) >= 3.0 {
+            main_text
+        } else {
+            label(accent, 3.0)
+        };
+        let usual = f32::from(theme.corner_radius);
+        let menu = parts.menu.radius();
+        (theme.menu_radius, theme.dialog_radius) = (menu, menu);
+        theme.corner_radius = parts.button.radius();
+        if menu == 0 {
+            theme.corner_radius = 0;
+        }
+        theme.rounding = f32::from(theme.corner_radius) / usual;
+        theme.parts = Some(Arc::new(parts));
+        theme
+    }
+}
+
+pub fn color32(Rgba([r, g, b, a]): Rgba) -> Color32 {
+    let [r, g, b, a] = [r, g, b, a].map(|channel| (channel * 255.0).round() as u8);
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// `color` on top of an opaque one.
+fn on(color: Rgba, below: Color32) -> Color32 {
+    let [r, g, b, a] = below.to_srgba_unmultiplied();
+    let below = Rgba([r, g, b, a].map(|channel| f32::from(channel) / 255.0));
+    color32(color.over(below))
+}
+
+/// `color`, or the next one that is not taken.
+fn unlike(mut color: Color32, taken: &mut Vec<Color32>) -> Color32 {
+    while color != Color32::TRANSPARENT && taken.contains(&color) {
+        let [r, g, b, a] = color.to_array();
+        // Blue is seen the least.
+        let b = if b > 0 { b - 1 } else { a };
+        color = Color32::from_rgba_premultiplied(r, g, b, a);
+    }
+    taken.push(color);
+    color
+}
+
+fn hex(color: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b())
+}
+
+fn is_dark(color: Color32) -> bool {
+    luminance(color) < 0.18
+}
+
+/// White on `accent`, or black where that has less contrast.
+fn label(accent: Color32, least: f32) -> Color32 {
+    if contrast(Color32::WHITE, accent) >= least {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
+fn luminance(color: Color32) -> f32 {
+    let [r, g, b] = [color.r(), color.g(), color.b()].map(egui::ecolor::linear_f32_from_gamma_u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// WCAG contrast, 1 to 21.
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// `color` moved toward `text` until it can be read on `background`.
+fn readable(color: Color32, background: Color32, text: Color32) -> Color32 {
+    (0..10)
+        .map(|step| mix(color, text, step as f32 / 10.0))
+        .find(|color| contrast(*color, background) >= 4.5)
+        .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::parse_hex;
+
+    const BLUE: Color32 = Color32::from_rgb(0x35, 0x84, 0xe4);
+
+    /// Expected colors are from Workspace's own `appPalette`.
+    #[test]
+    fn colors_are_those_of_other_apps() {
+        let nord = ShellTheme::parse(
+            "/* Nord: arctic blues */
+            :root { --theshell-surface-tint: #2e3440; }
+            :root { --theshell-panel-tint: #2e3440; }
+            .theshell-menu, .toast { border-radius: 14px; }",
+        );
+        let dark = nord.theme(true, BLUE);
+        assert_eq!(hex(dark.bg), "#262b34");
+        assert_eq!(hex(dark.popup), "#434853");
+        assert_eq!(hex(dark.surface), "#383e4a");
+        assert_eq!(
+            (dark.corner_radius, dark.menu_radius, dark.dialog_radius),
+            (6, 14, 14)
+        );
+        assert_eq!(dark.round(8.0), 8.0);
+        // Too dark for light mode, which keeps a light background.
+        let light = nord.theme(false, BLUE);
+        assert_eq!(hex(light.bg), "#fefefe");
+        assert_eq!(light.accent, BLUE);
+    }
+
+    #[test]
+    fn values_can_come_from_other_names_and_the_last_one_counts() {
+        let bg = |css: &str| hex(ShellTheme::parse(css).theme(true, BLUE).bg);
+        let expected = bg(":root { --theshell-panel-tint: #1a2030; }");
+        for css in [
+            ":root { --night: #1a2030; --theshell-panel-tint: var(--night); }",
+            ":root { --theshell-surface-tint: #1a2030; --theshell-panel-tint: var(--theshell-surface-tint); }",
+            ":root { --theshell-panel-tint: #301a20; } :root { --theshell-panel-tint: #1a2030; }",
+            ":root { --theshell-panel-tint: light-dark(#ffffff, #1a2030); }",
+            "@define-color night #1a2030; @define-color theshell_panel_tint @night;",
+            ":root { --theshell-panel-tint: var(--unknown, #1a2030); }",
+            "/* :root { --theshell-panel-tint: #111111; } */ :root { --theshell-surface-tint: #1a2030; }",
+        ] {
+            assert_eq!(bg(css), expected, "{css}");
+        }
+        let accent = ShellTheme::parse(
+            ":root { --theshell-panel-fg: #ffd080; --theshell-accent: var(--theshell-panel-fg); }",
+        );
+        assert_eq!(hex(accent.theme(true, BLUE).accent), "#ffd080");
+    }
+
+    #[test]
+    fn parts_look_as_in_the_settings_of_workspace() {
+        let css = "
+            .theshell-monitor, .theshell-settings {
+              background-color: #16181d;
+              background-image: linear-gradient(165deg, #22252c, #191b21 46%, #121419);
+              color: #ededed;
+            }
+            .theshell-settings .titlebar { background: alpha(#13151b, 0.42); border-bottom: 2px solid #ff0000; }
+            .settings-card { background: #202020; border-color: #00ff00; border-radius: 10px; }
+            .settings-card button:not(.flat):not(.suggested-action) { background: #303030; border-radius: 99px; }
+            .settings-card button:not(.flat):not(.suggested-action):hover { background: #404040; }
+            button.suggested-action { color: #101010; }
+            .settings-sidebar row:selected { background: alpha(var(--theshell-accent), 0.12); }
+            .theshell-menu .menu-item:hover { background: #505050; }
+            .settings-split-sep { background: #606060; }
+            .theshell-menu separator { background: #707070; }
+            .theshell-menu > contents { background: #181818; }";
+        let theme = ShellTheme::parse(css).theme(true, BLUE);
+        let parts = theme.parts.as_ref().unwrap();
+        assert_eq!(hex(theme.bg), "#181a20");
+        assert_eq!(theme.bg, parts.window.flat);
+        assert_eq!(
+            color32(parts.window.look.at(0.0, 0.0, 1.5)),
+            parse_hex("#22252c").unwrap()
+        );
+        assert_eq!(hex(theme.text), "#ededed");
+        assert_eq!(
+            parts.title.look.border[2],
+            (2.0, Rgba([1.0, 0.0, 0.0, 1.0]))
+        );
+        assert_eq!(parts.title.border.width, 0.0);
+        assert_eq!(parts.card.flat, parse_hex("#202020").unwrap());
+        // The width is from the stock look.
+        assert_eq!(parts.card.border, Stroke::new(1.0, Color32::GREEN));
+        assert_eq!(parts.button.flat, parse_hex("#303030").unwrap());
+        assert_eq!(parts.button_hovered.flat, parse_hex("#404040").unwrap());
+        assert_eq!(theme.corner_radius, 18);
+        assert_eq!(hex(theme.on_accent), "#101010");
+        assert_eq!(
+            theme.chosen_row(),
+            Color32::from_rgba_unmultiplied(0x35, 0x84, 0xe4, 31)
+        );
+        assert_eq!(hex(parts.menu_row_hovered), "#505050");
+        assert_eq!(hex(theme.separator), "#606060");
+        assert_eq!(hex(parts.menu_line), "#707070");
+        assert_eq!(hex(theme.popup), "#181818");
+    }
+
+    #[test]
+    fn a_part_that_hides_the_text_stays_as_it_was() {
+        let css = "
+            .theshell-settings { background: #ffffea; color: #000000; }
+            .settings-card { background: #101010; }
+            .theshell-menu { background: #101010; color: #ffffff; }";
+        let theme = ShellTheme::parse(css);
+        let stock = ShellTheme::parse("");
+        let light = theme.theme(false, BLUE);
+        assert_eq!(hex(light.bg), "#ffffea");
+        let menu = |theme: &Theme| theme.parts.as_ref().unwrap().menu.look.flat();
+        assert_eq!(menu(&light), menu(&stock.theme(false, BLUE)));
+        assert_ne!(hex(light.parts.unwrap().card.flat), "#101010");
+        // This window is for light mode only.
+        let dark = theme.theme(true, BLUE);
+        assert_eq!(dark.bg, stock.theme(true, BLUE).bg);
+        assert_eq!(hex(dark.popup), "#101010");
+    }
+
+    #[test]
+    fn labels_on_the_accent_can_be_read() {
+        let on = |css: &str, accent: &str| {
+            let accent = parse_hex(accent).unwrap();
+            let theme = ShellTheme::parse(css).theme(true, accent);
+            assert_eq!(theme.accent, accent);
+            theme.on_accent
+        };
+        // For small labels, which need more contrast.
+        let glass = ":root { --theshell-accent-fg: var(--theshell-accent-text); }";
+        let nord = ":root { --theshell-panel-tint: #2e3440; }";
+        for (css, accent, label) in [
+            (nord, "#88c0d0", Color32::BLACK),
+            (nord, "#ffff00", Color32::BLACK),
+            (nord, "#3584e4", Color32::WHITE),
+            (glass, "#3584e4", Color32::BLACK),
+            (glass, "#1c71d8", Color32::WHITE),
+        ] {
+            assert_eq!(on(css, accent), label, "{accent}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_broken_file_gives_plain_colors() {
+        for css in [
+            "",
+            "/*",
+            "}}{",
+            ":root { --theshell-panel-tint",
+            "é*/ü{",
+            ":root { --theshell-panel-tint: var(--theshell-panel-tint); }",
+            "@define-color a @b; @define-color b @a; .theshell-settings { background: @a; }",
+        ] {
+            let theme = ShellTheme::parse(css).theme(true, Color32::BLACK);
+            assert_eq!(hex(theme.bg), "#1c1c1f", "{css}");
+            assert!(contrast(theme.accent, theme.bg) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn an_old_copy_of_a_shipped_theme_follows_the_new_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        // The checksum of "old".
+        let sum = "cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4";
+        let list = format!(
+            "export const BUNDLED = {{
+    'theme.example.css': [
+        '0000',
+    ],
+    'themes/nord.css': [
+        '1111',
+        '{sum}',
+    ],
+}};"
+        );
+        file("the-theme/bundled.js", &list);
+        assert_eq!(current("old", dir.path()), None);
+        file("config/themes/nord.css", "new");
+        assert_eq!(current("old", dir.path()).as_deref(), Some("new"));
+        assert_eq!(current("edited", dir.path()), None);
+        assert_eq!(current("old", Path::new("/nowhere")), None);
+    }
+}

@@ -13,7 +13,7 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme, glass, menu};
+use crate::ui::{Shared, Theme, menu};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
@@ -128,22 +128,29 @@ pub fn corners_at(ctx: &egui::Context, nw: bool, ne: bool, sw: bool, se: bool) -
 
 /// Background of the bar at the top of the window, and of the one at the bottom.
 pub fn title_bg(theme: &Theme) -> Color32 {
-    if theme.glass {
-        glass::flat(theme.dark).title
+    let parts = theme.parts.as_ref();
+    parts.map_or(theme.surface, |parts| parts.title.flat)
+}
+
+/// Background of the toolbars below it, and of other strips along the content.
+pub fn header_bg(theme: &Theme) -> Color32 {
+    if theme.parts.is_some() {
+        theme.bg
     } else {
         theme.surface
     }
 }
 
-/// Background of the toolbars below it, and of other strips along the content.
-pub fn header_bg(theme: &Theme) -> Color32 {
-    if theme.glass { theme.bg } else { theme.surface }
+/// A text field painted by hand: the fill and the border it has on Workspace, or these.
+pub fn field(theme: &Theme, fill: Color32, border: Stroke) -> (Color32, Stroke) {
+    let field = theme.parts.as_ref().map(|parts| &parts.field);
+    field.map_or((fill, border), |field| (field.flat, field.border))
 }
 
 /// A button painted by hand: flat in this `strength` of the text color, or like egui's own on
-/// the glass of Workspace.
+/// Workspace.
 pub fn paint_button(ui: &Ui, theme: &Theme, rect: Rect, radius: f32, strength: f32, r: &Response) {
-    let (fill, border) = if theme.glass {
+    let (fill, border) = if theme.parts.is_some() {
         let look = ui.style().interact(r);
         (look.weak_bg_fill, look.bg_stroke)
     } else {
@@ -156,14 +163,22 @@ pub fn paint_button(ui: &Ui, theme: &Theme, rect: Rect, radius: f32, strength: f
 /// The track of a switch with its thumb `gap` inside, where `on` runs from 0 to 1.
 pub fn paint_switch(ui: &Ui, theme: &Theme, track: Rect, on: (bool, f32), off: Color32, gap: f32) {
     let height = track.height();
-    // Workspace's are not quite round.
-    let (radius, gap, border) = if theme.glass {
-        (height * 0.38, 1.0, theme.rim())
-    } else {
-        (height / 2.0, gap, Stroke::NONE)
+    let (radius, gap, fill, border, thumb_fill) = match &theme.parts {
+        Some(parts) => {
+            let look = if on.0 {
+                &parts.switch_on
+            } else {
+                &parts.switch
+            };
+            // Workspace's are not quite round.
+            let radius = height * 0.38;
+            (radius, 1.0, look.flat, look.border, parts.switch_thumb)
+        }
+        None => {
+            let fill = if on.0 { theme.accent } else { off };
+            (height / 2.0, gap, fill, Stroke::NONE, Color32::WHITE)
+        }
     };
-    let fill = if on.0 { glass::switch_on(theme) } else { off };
-    let border = if on.0 { Stroke::NONE } else { border };
     let p = ui.painter();
     p.rect(track, radius, fill, border, StrokeKind::Inside);
     let half = height / 2.0;
@@ -172,7 +187,7 @@ pub fn paint_switch(ui: &Ui, theme: &Theme, track: Rect, on: (bool, f32), off: C
         pos2(x, track.center().y),
         vec2(height - 2.0 * gap, height - 2.0 * gap),
     );
-    p.rect_filled(thumb, radius - gap, Color32::WHITE);
+    p.rect_filled(thumb, radius - gap, thumb_fill);
 }
 
 /// Hover / pressed fill for flat header buttons.

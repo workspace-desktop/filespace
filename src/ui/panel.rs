@@ -1133,12 +1133,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     }
     // Empty field background starts inline editing by default.
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
-    let (fill, border) = if theme.glass {
-        (ui.visuals().text_edit_bg_color(), theme.rim())
-    } else {
-        let strength = if bg.hovered() { 0.08 } else { 0.06 };
-        (theme.text.gamma_multiply(strength), Stroke::NONE)
-    };
+    let strength = if bg.hovered() { 0.08 } else { 0.06 };
+    let fill = theme.text.gamma_multiply(strength);
+    let (fill, border) = chrome::field(theme, fill, Stroke::NONE);
     ui.painter()
         .rect(area, theme.round(8.0), fill, border, StrokeKind::Inside);
     if bg.hovered() {
@@ -2111,11 +2108,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
-    let (fill, border) = if theme.glass {
-        (ui.visuals().text_edit_bg_color(), theme.rim())
-    } else {
-        (theme.bg, Stroke::new(1.0, theme.separator))
-    };
+    let (fill, border) = chrome::field(theme, theme.bg, Stroke::new(1.0, theme.separator));
     let border = if has_focus {
         Stroke::new(1.0, theme.accent)
     } else {

@@ -706,8 +706,7 @@ pub fn read() -> DesktopSettings {
         }
         Desktop::Workspace => {
             apply_gnome(&mut s, false);
-            let css = read_file(&shell_theme::path(&c)).unwrap_or_default();
-            s.shell_theme = Some(ShellTheme::parse(&css));
+            s.shell_theme = Some(ShellTheme::load(&shell_theme::path(&c)));
         }
         Desktop::Other => {
             // window managers without a settings daemon: GTK apps still read gsettings

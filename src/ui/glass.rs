@@ -1,11 +1,10 @@
-//! The layers of the Workspace desktop's default theme: one gradient across the whole window,
-//! a darker title bar, a sheet of glass under the sidebar, raised cards and buttons with a
-//! bright upper edge, and text fields sunk into them.
+//! The light on Cockpit's windows on the Workspace desktop: gradients, borders and shadows as
+//! its theme has them for each part. See [`crate::shell_theme`].
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
-//! rectangles in the colors of a layer get its light: a small gradient texture and thin lines.
+//! rectangles in the color of a part get its light: a small gradient texture and thin lines.
+use crate::shell_theme::{Look, Part, Parts, color32};
 use crate::ui::Theme;
-use crate::ui::theme::mix;
 use egui::epaint::{Brush, ClippedShape, PathShape, PathStroke, RectShape};
 use egui::{
     Color32, ColorImage, CornerRadius, Frame, Pos2, Rect, Shadow, Shape, Stroke, TextureHandle,
@@ -17,231 +16,177 @@ use std::sync::Arc;
 /// Pixels along each side of a texture. The screen blends between them.
 const SIDE: usize = 12;
 
-/// From the CSS of Workspace's default theme (`config/themes/workspace.css`).
-fn window(dark: bool) -> [(f32, Color32); 3] {
-    let rgb = Color32::from_rgb;
-    let [start, middle, end] = if dark {
-        [
-            rgb(0x22, 0x25, 0x2c),
-            rgb(0x19, 0x1b, 0x21),
-            rgb(0x12, 0x14, 0x19),
-        ]
-    } else {
-        [
-            rgb(0xfb, 0xfb, 0xfc),
-            rgb(0xf1, 0xf2, 0xf4),
-            rgb(0xe3, 0xe5, 0xe9),
-        ]
-    };
-    [(0.0, start), (0.46, middle), (1.0, end)]
-}
-
-/// The sidebar is a thin sheet of glass on the window.
-fn sheet(dark: bool) -> impl Fn(Color32) -> Color32 {
-    let glass = if dark {
-        Color32::from_rgb(0x8f, 0xa3, 0xd8)
-    } else {
-        Color32::WHITE
-    };
-    move |color| mix(color, glass, 0.09)
-}
-
-/// The color of Workspace's panels, and the light on them.
-fn panel(dark: bool) -> (Color32, Color32) {
-    if dark {
-        (
-            Color32::from_rgb(0x13, 0x15, 0x1b),
-            Color32::from_rgb(0xdf, 0xe6, 0xff),
-        )
-    } else {
-        (Color32::from_rgb(0xfa, 0xfa, 0xfa), Color32::WHITE)
-    }
-}
-
-fn title(dark: bool) -> impl Fn(Color32) -> Color32 {
-    move |color| mix(color, panel(dark).0, 0.42)
-}
-
-fn menu(dark: bool) -> [(f32, Color32); 4] {
-    let (tint, light) = panel(dark);
-    [(0.0, 0.16), (0.46, 0.05), (0.64, 0.0), (1.0, 0.07)]
-        .map(|(at, part)| (at, mix(tint, light, part)))
-}
-
-/// See-through, so the window's own gradient goes on below it.
-fn card_glass(dark: bool) -> [(f32, Color32); 3] {
-    let veil = if dark {
-        Color32::from_rgba_unmultiplied(0x08, 0x09, 0x0c, 0x3d)
-    } else {
-        Color32::from_white_alpha(0x4d)
-    };
-    let light = panel(dark).1;
-    [(0.0, 0.15), (0.7, 0.04), (1.0, 0.07)]
-        .map(|(at, part)| (at, veil.blend(light.gamma_multiply(part))))
-}
-
-/// The one color that stands for each layer. A [`Theme`] has the first three.
-pub struct Flat {
-    pub window: Color32,
-    pub sheet: Color32,
-    pub menu: Color32,
-    pub title: Color32,
-    card: Color32,
-}
-
-pub fn flat(dark: bool) -> Flat {
-    let window = window(dark)[1].1;
-    Flat {
-        window,
-        sheet: sheet(dark)(window),
-        menu: menu(dark)[1].1,
-        title: title(dark)(window),
-        card: window.blend(card_glass(dark)[1].1),
-    }
-}
-
-/// Of the track of a switch that is on.
-pub fn switch_on(theme: &Theme) -> Color32 {
-    if theme.glass {
-        mix(theme.accent, Color32::BLACK, 0.07)
-    } else {
-        theme.accent
-    }
-}
-
 /// A raised pane for a group of things, if the theme has any.
 pub fn card(theme: &Theme) -> Option<Frame> {
-    theme.glass.then(|| {
+    let card = &theme.parts.as_ref()?.card;
+    Some(
         Frame::new()
-            .fill(flat(theme.dark).card)
-            .stroke(theme.rim())
-            .corner_radius(theme.menu_radius.saturating_sub(2))
-            .inner_margin(12)
-    })
-}
-
-/// Whether windows are lit, for code that only has the context.
-pub fn on(ctx: &egui::Context) -> bool {
-    ctx.plugin_opt::<Glass>()
-        .is_some_and(|glass| glass.lock().made_for.is_some())
-}
-
-/// The color at a position along the light. `stops` are positions and the color there.
-fn at(stops: &[(f32, Color32)], position: f32) -> Color32 {
-    let next = stops.iter().position(|(stop, _)| *stop >= position);
-    let next = next.unwrap_or(stops.len() - 1).max(1);
-    let ((from, a), (to, b)) = (stops[next - 1], stops[next]);
-    mix(
-        a,
-        b,
-        ((position - from) / (to - from).max(f32::EPSILON)).clamp(0.0, 1.0),
+            .fill(card.flat)
+            .stroke(card.border)
+            .corner_radius(card.radius().min(theme.menu_radius))
+            .inner_margin(12),
     )
 }
 
-/// A gradient in the direction of a CSS angle, on a rectangle `aspect` times as wide as high.
-fn gradient(stops: &[(f32, Color32)], degrees: f32, aspect: f32) -> ColorImage {
-    let (x, y) = degrees.to_radians().sin_cos();
-    let (x, y) = (x * aspect, -y);
-    let length = x.abs() + y.abs();
-    let part = |i: usize| i as f32 / (SIDE - 1) as f32 - 0.5;
-    let pixels = (0..SIDE * SIDE)
-        .map(|i| {
-            at(
-                stops,
-                (part(i % SIDE) * x + part(i / SIDE) * y) / length + 0.5,
-            )
-        })
-        .collect();
-    ColorImage::new([SIDE, SIDE], pixels)
+/// What the theme makes of each part, for code that only has the context.
+pub fn parts(ctx: &egui::Context) -> Option<Arc<Parts>> {
+    ctx.plugin_opt::<Glass>()?.lock().made_for.clone()
+}
+
+/// The background of a part that is `aspect` times as wide as high.
+fn texture(look: &Look, aspect: f32) -> ColorImage {
+    let part = |i: usize| i as f32 / (SIDE - 1) as f32;
+    let pixels = (0..SIDE * SIDE).map(|i| color32(look.at(part(i % SIDE), part(i / SIDE), aspect)));
+    ColorImage::new([SIDE, SIDE], pixels.collect())
+}
+
+/// One layer of color on a rectangle.
+#[derive(Clone)]
+struct Coat {
+    color: Color32,
+    /// Instead of the color.
+    gradient: Option<Arc<Brush>>,
+    /// The gradient spans the window, not the rectangle.
+    across_window: bool,
+    /// How much smaller this is than the rectangle: at the top, and at the other sides.
+    inset: (f32, f32),
+}
+
+impl Coat {
+    fn shape(&self, rect: &RectShape, window: Rect) -> Shape {
+        let mut shape = rect.clone();
+        let (top, sides) = self.inset;
+        shape.rect = shape.rect.shrink(sides);
+        shape.rect.min.y += top - sides;
+        shape.stroke = Stroke::NONE;
+        shape.fill = self.color;
+        if let Some(brush) = &self.gradient {
+            shape.fill = Color32::WHITE;
+            shape.brush = Some(if self.across_window {
+                let corners = [rect.rect.min, rect.rect.max].map(|corner| uv(corner, window));
+                Arc::new(Brush {
+                    fill_texture_id: brush.fill_texture_id,
+                    uv: Rect::from_min_max(corners[0], corners[1]),
+                })
+            } else {
+                brush.clone()
+            });
+        }
+        shape.into()
+    }
+}
+
+/// A line along the upper or the lower edge.
+struct Line {
+    upper: bool,
+    /// From the edge to the middle of the line, inward.
+    inset: f32,
+    stroke: Stroke,
 }
 
 struct Fill {
     /// The flat color to replace.
     color: Color32,
-    /// What to multiply the texture with.
-    tint: Color32,
-    /// The gradient across one rectangle.
-    brush: Arc<Brush>,
-    /// It spans the window instead.
-    across_window: bool,
+    /// Only with a border in this color.
+    marked: Option<Color32>,
     /// Thinner rectangles stay flat.
     thinnest: f32,
-    /// The border, if it does not keep the one it has.
-    border: Option<Color32>,
-    /// Another border in place of one in this color.
-    marked: Option<(Color32, Stroke)>,
-    /// The line inside the upper border.
-    top: Color32,
-    /// The line this far inside the lower edge.
-    bottom: (f32, Color32),
-    /// Around the rectangle.
-    glow: Color32,
+    coats: Vec<Coat>,
+    /// Instead of the border that the rectangle has.
+    border: Option<Stroke>,
+    lines: Vec<Line>,
+    /// A border inside of the border.
+    ring: Stroke,
+    /// Around the rectangle, and how much smaller it is than that.
+    glow: Option<(Shadow, f32)>,
 }
 
 impl Fill {
-    fn new(color: Color32, brush: Arc<Brush>) -> Self {
-        Self {
-            color,
-            tint: Color32::WHITE,
-            brush,
-            across_window: false,
+    fn new(part: &Part, coats: Vec<Coat>) -> Self {
+        let mut new = Self {
+            color: part.flat,
+            marked: None,
             // egui draws the thinnest ones as lines, which have no texture.
             thinnest: 2.0,
+            coats,
             border: None,
-            marked: None,
-            top: Color32::TRANSPARENT,
-            bottom: (0.0, Color32::TRANSPARENT),
-            glow: Color32::TRANSPARENT,
+            lines: Vec::new(),
+            ring: Stroke::NONE,
+            glow: None,
+        };
+        let [top, _, bottom, side] = part.look.border;
+        for (upper, (width, color)) in [(true, top), (false, bottom)] {
+            // The rectangle has the border of the sides all around already.
+            let mut color = color;
+            if side.0 > 0.0 {
+                color.0[3] = (color.0[3] - side.1.0[3]).max(0.0);
+            }
+            new.line(upper, width / 2.0, Stroke::new(width, color32(color)));
+        }
+        for shadow in &part.look.shadows {
+            let color = |part: f32| {
+                let mut color = shadow.color;
+                color.0[3] *= part;
+                color32(color)
+            };
+            let upper = shadow.y > 0.0;
+            let deep = shadow.y.abs() + shadow.spread;
+            if shadow.inset && shadow.y == 0.0 {
+                new.ring = Stroke::new(shadow.spread.max(0.0), color(1.0));
+            } else if shadow.inset {
+                for line in 0..(deep + shadow.blur).clamp(0.0, 8.0).ceil() as usize {
+                    let at = line as f32 + 0.5;
+                    let part = faded(deep, shadow.blur, at);
+                    new.line(upper, side.0 + at, Stroke::new(1.0, color(part)));
+                }
+            } else if shadow.blur == 0.0 {
+                new.line(!upper, -deep / 2.0, Stroke::new(deep.max(0.0), color(1.0)));
+            } else if part.look.flat().0[3] == 1.0 {
+                // CSS has no shadow under a see-through part, and egui would draw it.
+                let glow = Shadow {
+                    offset: [shadow.x as i8, shadow.y as i8],
+                    blur: shadow.blur as u8,
+                    spread: 0,
+                    color: color(1.0),
+                };
+                new.glow = Some((glow, -shadow.spread));
+            }
+        }
+        new
+    }
+
+    fn line(&mut self, upper: bool, inset: f32, stroke: Stroke) {
+        if !stroke.is_empty() && stroke.color.a() > 1 {
+            self.lines.push(Line {
+                upper,
+                inset,
+                stroke,
+            });
         }
     }
 
     fn light(&self, rect: &RectShape, window: Rect) -> Shape {
-        let mut stroke = rect.stroke;
-        if let Some((color, marked)) = self.marked
-            && stroke.color == color
-        {
-            stroke = marked;
-        } else if let Some(color) = self.border {
-            stroke = Stroke::new(1.0, color);
-        }
+        let stroke = self.border.unwrap_or(rect.stroke);
         let mut shapes = Vec::new();
-        if self.glow != Color32::TRANSPARENT {
-            let shadow = Shadow {
-                offset: [0, 2],
-                blur: 8,
-                spread: 0,
-                color: self.glow,
-            };
-            shapes.push(shadow.as_shape(rect.rect, rect.corner_radius).into());
+        if let Some((glow, smaller)) = &self.glow {
+            let around = rect.rect.shrink(*smaller);
+            shapes.push(glow.as_shape(around, rect.corner_radius).into());
         }
-        let mut lit = rect.clone();
-        lit.stroke = Stroke::NONE;
-        lit.fill = self.tint;
-        lit.brush = Some(if self.across_window {
-            Arc::new(Brush {
-                fill_texture_id: self.brush.fill_texture_id,
-                uv: Rect::from_min_max(uv(rect.rect.min, window), uv(rect.rect.max, window)),
-            })
-        } else {
-            self.brush.clone()
-        });
-        shapes.push(lit.into());
-        if !stroke.is_empty() {
-            // egui can not draw a border on a texture, so that goes on top.
-            let border = RectShape {
-                fill: Color32::TRANSPARENT,
-                stroke,
-                ..rect.clone()
-            };
-            shapes.push(border.into());
-        }
-        let (inset, bottom) = self.bottom;
-        for (inset, color, upper) in [(stroke.width + 0.5, self.top, true), (inset, bottom, false)]
-        {
-            if color != Color32::TRANSPARENT {
-                shapes.push(edge(rect.rect, rect.corner_radius, inset, color, upper));
+        shapes.extend(self.coats.iter().map(|coat| coat.shape(rect, window)));
+        // egui can not draw a border on a texture, so that goes on top.
+        for (stroke, smaller) in [(stroke, 0.0), (self.ring, stroke.width)] {
+            if !stroke.is_empty() {
+                let border = RectShape {
+                    rect: rect.rect.shrink(smaller),
+                    fill: Color32::TRANSPARENT,
+                    stroke,
+                    ..rect.clone()
+                };
+                shapes.push(border.into());
             }
         }
+        let lines = self.lines.iter();
+        shapes.extend(lines.map(|line| edge(rect.rect, rect.corner_radius, line)));
         if shapes.len() == 1 {
             shapes.remove(0)
         } else {
@@ -250,13 +195,23 @@ impl Fill {
     }
 }
 
+/// How much of a shadow that ends `deep` inside is left at a distance from the edge.
+fn faded(deep: f32, blur: f32, at: f32) -> f32 {
+    if blur == 0.0 {
+        return (deep + 0.5 - at).clamp(0.0, 1.0);
+    }
+    let part = ((deep + blur - at) / (2.0 * blur)).clamp(0.0, 1.0);
+    part * part * (3.0 - 2.0 * part)
+}
+
 /// A line along the upper or lower edge that thins out around the corners, as the light on a
 /// raised pane does.
-fn edge(rect: Rect, corners: CornerRadius, inset: f32, color: Color32, upper: bool) -> Shape {
+fn edge(rect: Rect, corners: CornerRadius, line: &Line) -> Shape {
     const STEPS: usize = 6;
+    let (inset, color) = (line.inset, line.stroke.color);
     let most = rect.size().min_elem() / 2.0;
     let rect = rect.shrink(inset);
-    let (left, right, y, down) = if upper {
+    let (left, right, y, down) = if line.upper {
         (corners.nw, corners.ne, rect.top(), 1.0)
     } else {
         (corners.sw, corners.se, rect.bottom(), -1.0)
@@ -277,7 +232,7 @@ fn edge(rect: Rect, corners: CornerRadius, inset: f32, color: Color32, upper: bo
     points.reverse();
     points.extend(corner(rect.right(), right, 1.0));
     let deepest = left.max(right).max(1.0);
-    let stroke = PathStroke::new_uv(1.0, move |_, point| {
+    let stroke = PathStroke::new_uv(line.stroke.width, move |_, point| {
         color.gamma_multiply((1.0 - (point.y - y).abs() / deepest).clamp(0.0, 1.0))
     });
     PathShape::line(points, stroke).into()
@@ -285,26 +240,25 @@ fn edge(rect: Rect, corners: CornerRadius, inset: f32, color: Color32, upper: bo
 
 #[derive(Default)]
 struct Glass {
-    /// What the rest was made for: dark or light, and the accent color.
-    made_for: Option<(bool, Color32)>,
+    made_for: Option<Arc<Parts>>,
     fills: Vec<Fill>,
     /// How egui fills the part of a slider before its thumb, and what this makes of it.
     track: (Color32, Color32),
-    /// How it draws the thumb.
-    thumbs: Vec<(Color32, Stroke)>,
+    /// How it draws the thumb, and what this makes of it.
+    thumbs: (Vec<(Color32, Stroke)>, Color32),
     /// Kept for the brushes, which only know their number.
     _textures: Vec<TextureHandle>,
 }
 
-/// Light the windows if the theme has `glass`.
+/// Light the windows if the theme has parts that are.
 pub fn apply(ctx: &egui::Context, theme: &Theme) {
-    if !theme.glass {
+    let Some(parts) = &theme.parts else {
         ctx.with_plugin(|glass: &mut Glass| *glass = Glass::default());
         return;
-    }
+    };
     let glass = ctx.plugin_or_default::<Glass>();
-    if glass.lock().made_for != Some((theme.dark, theme.accent)) {
-        let new = Glass::new(ctx, theme);
+    if glass.lock().made_for.as_ref() != Some(parts) {
+        let new = Glass::new(ctx, theme, parts.clone());
         *glass.lock() = new;
     }
 }
@@ -326,121 +280,99 @@ impl egui::Plugin for Glass {
 }
 
 impl Glass {
-    fn new(ctx: &egui::Context, theme: &Theme) -> Self {
+    fn new(ctx: &egui::Context, theme: &Theme, parts: Arc<Parts>) -> Self {
         let mut textures = Vec::new();
-        let mut brush = |image, uv| {
-            let texture = ctx.load_texture("glass", image, TextureOptions::LINEAR);
-            let fill_texture_id = texture.id();
-            textures.push(texture);
-            Arc::new(Brush {
-                fill_texture_id,
-                uv,
-            })
-        };
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let whole = Rect::from_min_max(uv(whole.min, whole), uv(whole.max, whole));
-        let flat = flat(theme.dark);
+        let mut coat = |look: &Look, aspect| Coat {
+            color: color32(look.flat()),
+            gradient: (!look.is_flat()).then(|| {
+                let image = texture(look, aspect);
+                let texture = ctx.load_texture("glass", image, TextureOptions::LINEAR);
+                let fill_texture_id = texture.id();
+                textures.push(texture);
+                Arc::new(Brush {
+                    fill_texture_id,
+                    uv: whole,
+                })
+            }),
+            across_window: false,
+            inset: match look.border {
+                [_, (width, _), ..] if look.inside_border => (width, width),
+                // CSS lets a gradient start inside of the border, where it was at its end.
+                [(top, _), ..] if !look.is_flat() => (top, 0.0),
+                _ => (0.0, 0.0),
+            },
+        };
         let style = ctx.style_of(egui::Theme::from_dark_mode(theme.dark));
         let widgets = &style.visuals.widgets;
-        let white = |part: f32| Color32::WHITE.gamma_multiply(part);
-        let black = |part: f32| Color32::BLACK.gamma_multiply(part);
-        let across =
-            |color, change: &dyn Fn(Color32) -> Color32, brush: &mut dyn FnMut(_, _) -> _| {
-                let stops = window(theme.dark).map(|(at, color)| (at, change(color)));
-                Fill {
-                    across_window: true,
-                    ..Fill::new(color, brush(gradient(&stops, 165.0, 1.5), whole))
-                }
-            };
-        let mut fills = vec![
-            across(flat.window, &|color| color, &mut brush),
-            across(flat.sheet, &sheet(theme.dark), &mut brush),
-            Fill {
-                // The window's own outline gives the rest of its light.
-                top: white(0.06),
-                bottom: (0.5, theme.text.gamma_multiply(0.09)),
-                ..across(flat.title, &title(theme.dark), &mut brush)
-            },
-        ];
-        let mut inside = |color, stops: &[_], degrees, aspect| {
-            Fill::new(color, brush(gradient(stops, degrees, aspect), whole))
+        let window = Coat {
+            across_window: true,
+            ..coat(&parts.window.look, 1.5)
         };
-        fills.push(Fill {
-            top: white(0.24),
-            bottom: (1.5, white(0.05)),
-            ..inside(flat.menu, &menu(theme.dark), 160.0, 0.7)
-        });
-        fills.push(Fill {
-            top: white(0.16),
-            ..inside(flat.card, &card_glass(theme.dark), 135.0, 1.5)
-        });
-        // Text fields lie in the shadow of their upper border.
-        let field = style.visuals.text_edit_bg_color();
-        let shade = [(0.0, 0.10), (0.18, 0.0), (1.0, 0.0)];
-        fills.push(Fill {
-            bottom: (-0.5, white(0.07)),
-            marked: Some((
-                theme.selection_text,
-                Stroke::new(2.0, theme.accent.gamma_multiply(0.65)),
-            )),
-            ..inside(
-                field,
-                &shade.map(|(at, part)| (at, field.blend(black(part)))),
-                180.0,
-                1.0,
-            )
-        });
-        let accent = theme.accent;
-        let shaded = |part| mix(accent, Color32::BLACK, part);
-        let bright = |part| mix(accent, Color32::WHITE, part);
-        let button = [
-            (0.0, bright(0.2)),
-            (0.45, accent),
-            (0.78, accent),
-            (1.0, shaded(0.08)),
+        let below = |part: &Part, own: Coat| {
+            // The window's own gradient goes on below a see-through part.
+            if part.look.flat().0[3] < 1.0 {
+                vec![window.clone(), own]
+            } else {
+                vec![own]
+            }
+        };
+        let title = below(&parts.title, coat(&parts.title.look, 20.0));
+        let sidebar = below(&parts.sidebar, coat(&parts.sidebar.look, 0.3));
+        let field = vec![coat(&parts.field.look, 8.0)];
+        let mut fills = vec![
+            // Those with a mark first: the others would take their rectangles.
+            Fill {
+                marked: Some(theme.selection_text),
+                border: Some(Stroke::new(2.0, theme.accent.gamma_multiply(0.65))),
+                ..Fill::new(&parts.field, field.clone())
+            },
+            Fill {
+                marked: Some(widgets.hovered.bg_stroke.color),
+                thinnest: 12.0,
+                border: Some(parts.main_hovered.border),
+                ..Fill::new(
+                    &parts.main_hovered,
+                    vec![coat(&parts.main_hovered.look, 3.0)],
+                )
+            },
+            Fill {
+                thinnest: 12.0,
+                border: Some(parts.main.border),
+                ..Fill::new(&parts.main, vec![coat(&parts.main.look, 3.0)])
+            },
+            Fill::new(&parts.window, vec![window.clone()]),
+            Fill::new(&parts.title, title),
+            Fill::new(&parts.sidebar, sidebar),
+            Fill::new(&parts.field, field),
         ];
         fills.push(Fill {
-            thinnest: 12.0,
-            border: Some(shaded(0.08)),
-            marked: Some((
-                widgets.hovered.bg_stroke.color,
-                Stroke::new(1.0, bright(0.42)),
-            )),
-            top: white(0.26),
-            glow: accent.gamma_multiply(0.14),
-            ..inside(accent, &button, 180.0, 1.0)
+            border: Some(parts.menu.border),
+            ..Fill::new(&parts.menu, vec![coat(&parts.menu.look, 0.7)])
         });
-        let switch = [(0.0, accent), (1.0, shaded(0.14))];
-        fills.push(Fill {
-            top: white(0.14),
-            glow: accent.gamma_multiply(0.14),
-            ..inside(switch_on(theme), &switch, 180.0, 1.0)
-        });
-        // Buttons keep their color, which fades toward the bottom.
-        let fade = brush(
-            ColorImage::new([1, 2], [255, 110].map(Color32::from_white_alpha).into()),
-            Rect::from_min_max(pos2(0.5, 0.25), pos2(0.5, 0.75)),
-        );
         fills.extend(
             [
-                (&widgets.inactive, 0.15),
-                (&widgets.hovered, 0.22),
-                (&widgets.active, 0.0),
-                (&widgets.open, 0.15),
+                (&parts.card, 1.5),
+                (&parts.button, 3.0),
+                (&parts.button_hovered, 3.0),
+                (&parts.button_pressed, 3.0),
+                (&parts.switch, 2.0),
+                (&parts.switch_on, 2.0),
             ]
-            .map(|(widget, top)| Fill {
-                tint: widget.weak_bg_fill,
-                top: white(top),
-                ..Fill::new(widget.weak_bg_fill, fade.clone())
-            }),
+            .map(|(part, aspect)| Fill::new(part, vec![coat(&part.look, aspect)])),
         );
+        fills.retain(|fill| fill.color != Color32::TRANSPARENT);
         Self {
-            made_for: Some((theme.dark, accent)),
             fills,
-            track: (theme.selection, accent),
-            thumbs: [&widgets.inactive, &widgets.hovered, &widgets.active]
-                .map(|look| (look.bg_fill, look.fg_stroke))
-                .into(),
+            track: (theme.selection, parts.slider),
+            thumbs: (
+                [&widgets.inactive, &widgets.hovered, &widgets.active]
+                    .map(|look| (look.bg_fill, look.fg_stroke))
+                    .into(),
+                parts.slider_thumb,
+            ),
+            made_for: Some(parts),
             _textures: textures,
         }
     }
@@ -450,17 +382,25 @@ impl Glass {
             Shape::Vec(shapes) => shapes
                 .iter_mut()
                 .for_each(|shape| self.light(shape, window)),
-            Shape::Circle(circle) if self.thumbs.contains(&(circle.fill, circle.stroke)) => {
-                circle.fill = Color32::WHITE;
+            Shape::Circle(circle) if self.thumbs.0.contains(&(circle.fill, circle.stroke)) => {
+                circle.fill = self.thumbs.1;
                 circle.stroke = Stroke::new(1.0, Color32::from_black_alpha(31));
             }
             Shape::Rect(rect) if rect.fill == self.track.0 && rect.rect.height() < 10.0 => {
                 rect.fill = self.track.1;
+                // egui lets it end as far behind the middle of the thumb as corners are round,
+                // which can be more than the thumb covers.
+                let beyond = f32::from(rect.corner_radius.ne) - rect.rect.height();
+                rect.rect.max.x -= beyond.max(0.0);
             }
             Shape::Rect(rect) if rect.brush.is_none() => {
                 let size = rect.rect.size().min_elem();
-                let mut fills = self.fills.iter();
-                if let Some(fill) = fills.find(|f| f.color == rect.fill && size > f.thinnest) {
+                let fill = self.fills.iter().find(|fill| {
+                    fill.color == rect.fill
+                        && size > fill.thinnest
+                        && fill.marked.is_none_or(|mark| rect.stroke.color == mark)
+                });
+                if let Some(fill) = fill {
                     *shape = fill.light(rect, window);
                 }
             }
@@ -482,23 +422,46 @@ mod tests {
     use super::*;
     use egui::vec2;
 
+    /// A theme with a gradient on each part.
+    const LIT: &str = "
+        .theshell-settings { background: linear-gradient(165deg, #22252c, #121419); }
+        .titlebar, .settings-sidebar { background: alpha(#8fa3d8, 0.09); }
+        .titlebar { border-bottom: 1px solid #ffffff20; }
+        .settings-card, .theshell-menu, .settings-card button, entry {
+          background: linear-gradient(135deg, #ffffff20, #ffffff08);
+          box-shadow: inset 0 1px 1px #ffffff40;
+        }
+        button.suggested-action { background: linear-gradient(#ff0000, #00ff00); }";
+
+    fn theme(css: &str, dark: bool, accent: Color32) -> Theme {
+        crate::shell_theme::ShellTheme::parse(css).theme(dark, accent)
+    }
+
     #[test]
-    fn a_gradient_runs_through_its_stops() {
-        let stops = window(true);
-        assert_eq!(at(&stops, 0.0), stops[0].1);
-        assert_eq!(at(&stops, 0.46), stops[1].1);
-        assert_eq!(at(&stops, 1.0), stops[2].1);
-        let image = gradient(&stops, 165.0, 1.5);
-        assert_eq!(image.pixels[0], stops[0].1);
-        assert_eq!(image.pixels[SIDE * SIDE - 1], stops[2].1);
+    fn a_texture_has_the_colors_of_the_theme() {
+        let theme = theme(LIT, true, Color32::BLUE);
+        let image = texture(&theme.parts.unwrap().window.look, 1.5);
+        let ends = [0, SIDE * SIDE - 1].map(|i| image.pixels[i]);
+        let (start, end) = (
+            Color32::from_rgb(0x22, 0x25, 0x2c),
+            Color32::from_rgb(0x12, 0x14, 0x19),
+        );
+        assert_eq!(ends, [start, end]);
+    }
+
+    #[test]
+    fn a_shadow_fades_away_from_the_edge() {
+        assert_eq!([0.5, 1.5].map(|at| faded(1.0, 0.0, at)), [1.0, 0.0]);
+        let soft = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5].map(|at| faded(2.0, 4.0, at));
+        assert!(soft.is_sorted_by(|a, b| a > b), "{soft:?}");
+        assert!(soft[0] > 0.7 && soft[5] < 0.02, "{soft:?}");
     }
 
     #[test]
     fn only_the_colors_of_the_theme_are_lit() {
         let ctx = egui::Context::default();
-        let mut theme = Theme::system(true, Color32::BLUE);
-        theme.take_layers();
-        theme.glass = false;
+        let mut theme = theme(LIT, true, Color32::BLUE);
+        let parts = theme.parts.take();
         let brushes = |theme: &Theme| {
             apply(&ctx, theme);
             let input = egui::RawInput {
@@ -524,36 +487,73 @@ mod tests {
         };
         let flat = [(theme.bg, false), (Color32::RED, false), (theme.bg, false)];
         assert_eq!(brushes(&theme), flat);
-        theme.glass = true;
+        theme.parts = parts;
         let lit = [(Color32::WHITE, true), flat[1], flat[2]];
         assert_eq!(brushes(&theme), lit);
-        theme.glass = false;
+        theme.parts = None;
         assert_eq!(brushes(&theme), flat);
     }
 
+    /// Also where a theme gives all of them the same one, or none.
     #[test]
-    fn every_layer_has_a_color_of_its_own() {
-        for dark in [false, true] {
-            let ctx = egui::Context::default();
+    fn every_part_has_a_color_of_its_own() {
+        let same = "window, headerbar, box, popover, button, entry, switch { background: #202020; color: #ffffff; }";
+        let none = "headerbar, box, button, entry, switch { background: none; border-color: transparent; }";
+        for (css, dark) in [
+            ("", false),
+            ("", true),
+            (LIT, true),
+            (same, true),
+            (none, true),
+            (none, false),
+        ] {
             for accent in [[0xed, 0x5b, 0], [0x6f, 0x83, 0x96]] {
-                let css = "/* Workspace */
-                    :root { --theshell-panel-tint: light-dark(#fafafa, #13151b); }";
+                let ctx = egui::Context::default();
                 let desktop = crate::desktop::DesktopSettings {
                     prefer_dark: Some(dark),
                     accent,
                     shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
                     ..Default::default()
                 };
-                let accent = crate::ui::theme::apply(&ctx, &Default::default(), &desktop).accent;
+                let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+                assert_eq!(parts(&ctx), theme.parts);
+                let widgets = &ctx.global_style().visuals.widgets;
+                assert_ne!(
+                    widgets.hovered.bg_stroke.color,
+                    widgets.inactive.bg_stroke.color
+                );
                 let glass = ctx.plugin::<Glass>();
                 let glass = glass.lock();
-                assert_eq!(glass.made_for, Some((dark, accent)));
                 for (i, fill) in glass.fills.iter().enumerate() {
-                    let first = glass.fills.iter().position(|f| f.color == fill.color);
-                    assert_eq!(first, Some(i), "{dark} {accent:?}");
+                    assert_ne!(fill.color, Color32::TRANSPARENT);
+                    let first = glass
+                        .fills
+                        .iter()
+                        .position(|f| f.color == fill.color && f.marked == fill.marked);
+                    assert_eq!(first, Some(i), "{css} {dark} {accent:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_see_through_part_shows_the_window_below_it() {
+        let coats = |css: &str| {
+            let ctx = egui::Context::default();
+            let theme = theme(css, true, Color32::BLUE);
+            apply(&ctx, &theme);
+            let glass = ctx.plugin::<Glass>();
+            let glass = glass.lock();
+            let sidebar = theme.parts.unwrap().sidebar.flat;
+            let fill = glass.fills.iter().find(|fill| fill.color == sidebar);
+            let coats = &fill.unwrap().coats;
+            coats
+                .iter()
+                .map(|coat| coat.across_window)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(coats(LIT), [true, false]);
+        assert_eq!(coats(".settings-sidebar { background: #303030; }"), [false]);
     }
 
     #[test]
@@ -563,7 +563,12 @@ mod tests {
             nw: 10,
             ..CornerRadius::ZERO
         };
-        let Shape::Path(path) = edge(rect, corners, 1.5, Color32::WHITE, true) else {
+        let line = Line {
+            upper: true,
+            inset: 1.5,
+            stroke: Stroke::new(1.0, Color32::WHITE),
+        };
+        let Shape::Path(path) = edge(rect, corners, &line) else {
             panic!("not a line");
         };
         let points = &path.points;
@@ -578,34 +583,69 @@ mod tests {
         assert_eq!(color(rect, points[points.len() - 1]), Color32::WHITE);
     }
 
+    /// A menu takes the border of the theme instead.
     #[test]
     fn a_lit_rectangle_keeps_its_border() {
         let ctx = egui::Context::default();
-        let mut theme = Theme::system(true, Color32::BLUE);
-        theme.take_layers();
-        theme.glass = true;
+        let css = "
+            .settings-card { background: linear-gradient(#202020, #303030); }
+            .theshell-menu { background: linear-gradient(#303030, #202020); border: 1px solid #ff0000; }";
+        let theme = theme(css, true, Color32::BLUE);
         apply(&ctx, &theme);
+        let parts = theme.parts.unwrap();
+        for (part, border) in [(&parts.card, Color32::GREEN), (&parts.menu, Color32::RED)] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let frame = Frame::new().fill(part.flat).corner_radius(9);
+                frame
+                    .stroke(Stroke::new(1.0, Color32::GREEN))
+                    .show(ui, |ui| {
+                        ui.allocate_space(vec2(50.0, 20.0));
+                    });
+            });
+            output.textures_delta.clear();
+            let meshes = ctx.tessellate(output.shapes, 1.0).into_iter();
+            let meshes: Vec<_> = meshes
+                .map(|mesh| match mesh.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => {
+                        let has = |color| mesh.vertices.iter().any(|v| v.color == color);
+                        let lit = mesh.texture_id != egui::TextureId::default();
+                        (lit, [Color32::GREEN, Color32::RED].map(has))
+                    }
+                    egui::epaint::Primitive::Callback(_) => unreachable!(),
+                })
+                .collect();
+            let drawn = [Color32::GREEN, Color32::RED].map(|color| color == border);
+            assert_eq!(meshes, [(true, [false; 2]), (false, drawn)]);
+        }
+    }
+
+    #[test]
+    fn a_slider_is_not_filled_behind_its_thumb() {
+        let ctx = egui::Context::default();
+        let css = ".settings-card button { border-radius: 99px; }";
+        let desktop = crate::desktop::DesktopSettings {
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+        let slider = theme.parts.unwrap().slider;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let frame = Frame::new().fill(theme.popup).corner_radius(9);
-            frame
-                .stroke(Stroke::new(1.0, Color32::GREEN))
-                .show(ui, |ui| {
-                    ui.allocate_space(vec2(50.0, 20.0));
-                });
+            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
         });
         output.textures_delta.clear();
-        let meshes = ctx.tessellate(output.shapes, 1.0).into_iter();
-        let meshes: Vec<_> = meshes
-            .map(|mesh| match mesh.primitive {
-                egui::epaint::Primitive::Mesh(mesh) => {
-                    let green = |v: &egui::epaint::Vertex| v.color == Color32::GREEN;
-                    let lit = mesh.texture_id != egui::TextureId::default();
-                    (lit, mesh.vertices.iter().any(green))
-                }
-                egui::epaint::Primitive::Callback(_) => unreachable!(),
-            })
-            .collect();
-        assert_eq!(meshes, [(true, false), (false, true)]);
+        let (mut end, mut thumb) = (None, None);
+        for shape in output.shapes {
+            match shape.shape {
+                Shape::Rect(rect) if rect.fill == slider => end = Some(rect.rect.right()),
+                Shape::Circle(circle) => thumb = Some((circle.center.x, circle.radius)),
+                _ => {}
+            }
+        }
+        let (end, (middle, radius)) = (end.unwrap(), thumb.unwrap());
+        assert!(
+            (middle..middle + radius).contains(&end),
+            "{end} {middle} {radius}"
+        );
     }
 
     #[test]
