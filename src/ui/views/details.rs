@@ -788,4 +788,86 @@ mod tests {
         let back = drag_line(&lay, 1, 0.0, right);
         assert_eq!(shown(&back, 600.0), shown(&w, 600.0));
     }
+
+    /// Real pointer events, in two panes at once.
+    #[test]
+    fn a_line_can_be_dragged_again_and_again_in_either_pane() {
+        const PANEL: PanelId = PanelId(1);
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = crate::config::Config::default();
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 1);
+        let mut actions = vec![];
+        let mut tabs = [0, 1].map(|_| Tab::new("/".into(), Default::default()));
+        let ids = [tabs[0].id, tabs[1].id];
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &Default::default(),
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &Default::default(),
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions: &mut actions,
+                    open_popup: &mut None,
+                    focused_panel: PANEL,
+                };
+                // The first one is too narrow for all columns at their usual widths.
+                for (tab, x) in tabs.iter_mut().zip([0.0..=400.0, 420.0..=1100.0]) {
+                    let pane = Rect::from_x_y_ranges(x, 0.0..=300.0);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                        let env = ViewEnv::new(ui, &sh, tab, true, PANEL);
+                        show_with(ui, tab, &mut sh, &env);
+                    });
+                }
+            });
+            out.textures_delta.clear();
+        };
+        let line = |pane: usize, col: Col| {
+            let id = Id::new(("details_resize", ids[pane], col as u8));
+            ctx.read_response(id).unwrap().rect.center()
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![]);
+        frame(vec![]);
+        for (pane, col, dx) in [
+            (0, Col::Modified, 25.0),
+            (0, Col::Modified, 15.0),
+            (0, Col::Modified, -30.0),
+            (0, Col::Size, -20.0),
+            (1, Col::Modified, 40.0),
+            (1, Col::Modified, -60.0),
+            (1, Col::Type, 30.0),
+            (0, Col::Type, 10.0),
+        ] {
+            let from = line(pane, col);
+            let to = from + vec2(dx, 0.0);
+            frame(vec![egui::Event::PointerMoved(from)]);
+            frame(vec![press(from, true)]);
+            // Too far and back again, which must not count.
+            for x in [dx / 2.0, dx * 1.5, dx] {
+                frame(vec![egui::Event::PointerMoved(from + vec2(x, 0.0))]);
+            }
+            frame(vec![press(to, false)]);
+            frame(vec![]);
+            let moved = line(pane, col).x - from.x;
+            assert!((moved - dx).abs() <= 1.0, "{pane} {col:?} {dx}: {moved}");
+        }
+    }
 }
