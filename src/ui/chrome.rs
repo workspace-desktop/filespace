@@ -135,7 +135,7 @@ pub fn title_bg(theme: &Theme) -> Color32 {
     }
 }
 
-/// Background of the toolbars below it.
+/// Background of the toolbars below it, and of other strips along the content.
 pub fn header_bg(theme: &Theme) -> Color32 {
     if theme.glass { theme.bg } else { theme.surface }
 }

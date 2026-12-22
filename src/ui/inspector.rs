@@ -1709,7 +1709,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     {
         let mut show_model = !state.model_source;
         egui::Frame::new()
-            .fill(sh.theme.surface)
+            .fill(chrome::header_bg(sh.theme))
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui2, |ui| {
                 ui.set_width(ui.available_width());
@@ -2644,7 +2644,7 @@ fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
         .collect::<Vec<_>>()
         .join("  ·  ");
     egui::Frame::new()
-        .fill(t.surface)
+        .fill(chrome::header_bg(t))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2706,7 +2706,7 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let digits = doc.lines.len().to_string().len().max(2);
     let gutter = digits as f32 * char_w + 14.0;
     let content_w = gutter + 8.0 + doc.max_cols as f32 * char_w + 16.0;
-    let gutter_bg = t.surface;
+    let gutter_bg = chrome::header_bg(t);
     let line_no = t.text_dim.gamma_multiply(0.75);
 
     let out = egui::ScrollArea::both()

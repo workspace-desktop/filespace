@@ -475,7 +475,7 @@ pub fn pattern(
             // Channel headers: number, level meter, click to mute.
             let head =
                 Rect::from_min_size(pos2(clip.left(), rect.top()), vec2(clip.width(), header_h));
-            painter.rect_filled(head, 0.0, t.surface);
+            painter.rect_filled(head, 0.0, crate::ui::chrome::header_bg(t));
             painter.hline(
                 head.x_range(),
                 head.bottom() - 0.5,
