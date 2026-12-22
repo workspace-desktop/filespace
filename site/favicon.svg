@@ -1,43 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#272930"/>
-      <stop offset="100%" stop-color="#15161a"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#f29152"/>
-      <stop offset="100%" stop-color="#df6d22"/>
-    </linearGradient>
-    <linearGradient id="tab" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#353841"/>
-      <stop offset="100%" stop-color="#25272d"/>
-    </linearGradient>
-  </defs>
-  <!-- Outer rounded app squircle -->
-  <rect x="8" y="12" width="112" height="104" rx="22" fill="url(#bg)" stroke="#3a3d47" stroke-width="2.5"/>
-  <!-- Top window bar with tabs -->
-  <path d="M10 34 H118" stroke="#2f323b" stroke-width="2"/>
-  <rect x="20" y="19" width="38" height="11" rx="5.5" fill="url(#accent)"/>
-  <rect x="64" y="19" width="28" height="11" rx="5.5" fill="url(#tab)"/>
-  <circle cx="106" cy="24.5" r="3.5" fill="#525663"/>
-  <!-- Left split pane: folder list -->
-  <rect x="18" y="44" width="44" height="60" rx="10" fill="#1e2026" stroke="#2d3039" stroke-width="1.5"/>
-  <rect x="24" y="52" width="32" height="10" rx="4" fill="#ea7a30" fill-opacity="0.25" stroke="#ea7a30" stroke-width="1.5"/>
-  <rect x="28" y="55.5" width="16" height="3" rx="1.5" fill="#f29152"/>
-  <rect x="26" y="70" width="28" height="4" rx="2" fill="#4f5360"/>
-  <rect x="26" y="80" width="22" height="4" rx="2" fill="#3e414c"/>
-  <rect x="26" y="90" width="26" height="4" rx="2" fill="#3e414c"/>
-  <!-- Right split pane: Inspector preview (audio/media waveform motif) -->
-  <rect x="68" y="44" width="42" height="60" rx="10" fill="#1e2026" stroke="#2d3039" stroke-width="1.5"/>
-  <rect x="74" y="52" width="30" height="24" rx="6" fill="#141519"/>
-  <!-- Crisp waveform bars inside Inspector preview -->
-  <rect x="78" y="61" width="3" height="6" rx="1.5" fill="#ea7a30"/>
-  <rect x="83" y="56" width="3" height="16" rx="1.5" fill="#f29152"/>
-  <rect x="88" y="58" width="3" height="12" rx="1.5" fill="#ea7a30"/>
-  <rect x="93" y="55" width="3" height="18" rx="1.5" fill="#f29152"/>
-  <rect x="98" y="60" width="3" height="8" rx="1.5" fill="#ea7a30"/>
-  <!-- Playhead & inspector metadata lines -->
-  <rect x="74" y="82" width="30" height="3" rx="1.5" fill="#3a3d47"/>
-  <rect x="74" y="82" width="15" height="3" rx="1.5" fill="#ea7a30"/>
-  <rect x="74" y="91" width="22" height="4" rx="2" fill="#4f5360"/>
+  <defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="14" y1="14" x2="112" y2="114"><stop stop-color="#ff8055"/><stop offset="1" stop-color="#ff1200"/></linearGradient></defs>
+  <g fill="url(#g)">
+    <path d="M6 27A6 6 0 0 1 12 21L40.8 21A5 5 0 0 1 44.49 22.62L52.51 31.38A5 5 0 0 0 56.2 33L98 33A6 6 0 0 1 104 39L104 44A3 3 0 0 1 101 47L35.95 47A5 5 0 0 0 31.57 49.59L10.69 87.49A2.5 2.5 0 0 1 6 86.28Z"/>
+    <path d="M36.58 57.6A5 5 0 0 1 40.96 55L116.98 55A5 5 0 0 1 121.47 62.2L100.65 104.64A6 6 0 0 1 95.26 108L17.44 108A5 5 0 0 1 13.05 100.6Z"/>
+  </g>
 </svg>
