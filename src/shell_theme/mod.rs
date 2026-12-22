@@ -248,15 +248,16 @@ impl ShellTheme {
             let both = [surface, on(stock_button, surface)];
             both.iter().all(|color| contrast(text, *color) >= 4.5)
         };
+        // The window has cards on it, and so do dialogs, which look like menus.
+        let carries_cards =
+            |text, surface| carries(text, surface) && carries(text, on(stock_card, surface));
 
         // A theme for the other mode has no window to offer.
         let window = themed.look(WINDOW);
         let (back, front) = (on(window.flat(), view), color32(window.color));
         let hard = hardest(front, &window, view);
-        let fits = is_dark(back) == dark
-            && contrast(front, back) >= 7.0
-            && carries(front, hard)
-            && carries(front, on(stock_card, hard));
+        let fits =
+            is_dark(back) == dark && contrast(front, back) >= 7.0 && carries_cards(front, hard);
         let windows = if fits { &themed } else { &stock };
         // The desktop is not to be seen through the window, nor the window through a menu.
         let mut window = windows.look(WINDOW).over(rgba(view));
@@ -266,45 +267,57 @@ impl ShellTheme {
         let (back, text) = (color32(window.flat()), color32(window.color));
         let hard = hardest(text, &window, view);
 
-        // Cockpit has one color of text for all, so a part that hides it stays as it was.
-        let surface = |theme: &Contract, part: &str, below: Color32| {
-            let look = theme.look(part);
-            if carries(text, hardest(text, &look, below)) {
-                look
-            } else {
-                stock.look(part)
-            }
+        // Cockpit has one color of text for all, so a part that hides it stays as it was. If that
+        // hides it too, the part gets the color of the window.
+        let surface = |theme: &Contract, part: &str, fits: &dyn Fn(&Look) -> bool| {
+            let mut looks = [theme, &stock].into_iter().map(|theme| theme.look(part));
+            let look = looks.find(fits);
+            look.unwrap_or_else(|| stock.look(part).plain(rgba(back)))
         };
-        let title = surface(windows, TITLE, hard);
-        let sidebar = surface(windows, SIDEBAR, hard);
-        let card = surface(windows, CARD, hard);
-        let menu = surface(&themed, MENU, base).over(rgba(base));
+        let on_window = |look: &Look| carries(text, hardest(text, look, hard));
+        let title = surface(windows, TITLE, &on_window);
+        let sidebar = surface(windows, SIDEBAR, &on_window);
+        let menu = surface(&themed, MENU, &|look| {
+            carries_cards(text, hardest(text, look, base))
+        });
+        let menu = menu.over(rgba(base));
         let title_back = hardest(text, &title, hard);
         let sidebar_back = hardest(text, &sidebar, hard);
         let menu_back = hardest(text, &menu, base);
+        let card = surface(windows, CARD, &|look| {
+            on_window(look) && carries(text, hardest(text, look, menu_back))
+        });
+        let [card_back, dialog_card_back] =
+            [hard, menu_back].map(|below| hardest(text, &card, below));
         // All that a button or a field can be on.
-        let surfaces = [hard, hardest(text, &card, hard), menu_back];
-        let look = |theme: &Contract, part: &str, below: &[Color32]| {
+        let surfaces = [
+            hard,
+            title_back,
+            sidebar_back,
+            menu_back,
+            card_back,
+            dialog_card_back,
+        ];
+        let look = |theme: &Contract, part: &str, below: &[Color32], least: f32| {
             let look = theme.look(part);
-            let on_it = |below| contrast(text, hardest(text, &look, below)) >= 4.5;
+            let on_it = |below| contrast(text, hardest(text, &look, below)) >= least;
             if below.iter().all(|below| on_it(*below)) {
                 look
             } else {
                 stock.look(part)
             }
         };
-        let control = |name: &str| look(windows, &button(name), &surfaces);
-        let field = control("entry");
-        let field_back = hardest(text, &field, hard);
+        let control = |name: &str, least| look(windows, &button(name), &surfaces, least);
+        let field = control("entry", 4.5);
+        let field_backs = surfaces.map(|below| hardest(text, &field, below));
         let mut taken = vec![accent];
         let mut part = |look: Look, below: Option<Color32>| {
             let flat = look.flat();
             let flat = below.map_or_else(|| color32(flat), |below| on(flat, below));
             Part::new(unlike(flat, &mut taken), look)
         };
-        let row = |theme: &Contract, part: &str, below| {
-            let look = look(theme, part, &[below]);
-            color32(look.flat())
+        let row = |theme: &Contract, part: &str, below: &[Color32]| {
+            color32(look(theme, part, below, 4.5).flat())
         };
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
@@ -334,9 +347,10 @@ impl ShellTheme {
             title: part(title, Some(back)),
             card: part(card, Some(back)),
             field: part(field, None),
-            button: part(control("button.text-button"), None),
-            button_hovered: part(control("button.text-button:hover"), None),
-            button_pressed: part(control("button.text-button:hover:active"), None),
+            button: part(control("button.text-button", 4.5), None),
+            // These last for a moment, and even those of the stock look can have less than 4.5.
+            button_hovered: part(control("button.text-button:hover", 3.0), None),
+            button_pressed: part(control("button.text-button:hover:active", 3.0), None),
             main,
             main_hovered,
             switch: part(windows.look(&button("switch")), None),
@@ -347,17 +361,18 @@ impl ShellTheme {
             sidebar_row_hovered: row(
                 windows,
                 &format!("{SIDEBAR} > list > row:hover"),
-                sidebar_back,
+                &[sidebar_back],
             ),
             sidebar_row_chosen: row(
                 windows,
                 &format!("{SIDEBAR} > list > row:selected"),
-                sidebar_back,
+                // The list of pages in the options has it too.
+                &[sidebar_back, menu_back],
             ),
             menu_row_hovered: row(
                 &themed,
                 &format!("{MENU} > button.menu-item:hover"),
-                menu_back,
+                &[menu_back],
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
             menu: part(menu, None),
@@ -377,9 +392,9 @@ impl ShellTheme {
         theme.text = text;
         // It is also the border of the field that has the keyboard, which tells it from others.
         theme.selection_text = unlike(text, &mut vec![field_border]);
-        let below = [&surfaces[..], &[sidebar_back, title_back, field_back]].concat();
+        let below = [surfaces, field_backs].concat();
         theme.text_dim = readable(mix(text, back, 0.45), &below, text);
-        theme.hover = row(&themed, LAUNCHER_ROW, hard);
+        theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
@@ -611,7 +626,7 @@ mod tests {
         let field = |card: &str| {
             let css = format!(
                 ".theshell-settings {{ background: #000000; color: #ffffff; }}
-                .theshell-menu {{ background: #000000; }}
+                .theshell-menu, .titlebar, .settings-sidebar {{ background: #000000; }}
                 .settings-card {{ background: {card}; }}
                 entry {{ background: alpha(#ffffff, 0.4); }}"
             );
@@ -624,6 +639,53 @@ mod tests {
         };
         assert_eq!(field("#101010"), 0.4);
         assert!(field("#505050") < 0.1);
+    }
+
+    /// Those look like menus, and have cards, fields and rows like the window.
+    #[test]
+    fn text_has_to_be_readable_in_dialogs_too() {
+        let alpha = |part: &str, menu: &str| {
+            let css = format!(
+                ".theshell-settings, .titlebar, .settings-sidebar {{ background: #000000; }}
+                .theshell-settings {{ color: #ffffff; }}
+                .theshell-menu {{ background: {menu}; }}
+                {part} {{ background: alpha(#ffffff, 0.4); }}"
+            );
+            let theme = ShellTheme::parse(&css).theme(true, BLUE);
+            let parts = theme.parts.as_ref().unwrap();
+            assert_eq!(hex(color32(parts.menu.look.flat())), menu);
+            let color = match part {
+                ".settings-card" => parts.card.look.flat(),
+                "entry" => parts.field.look.flat(),
+                ".settings-sidebar row:selected" => rgba(parts.sidebar_row_chosen),
+                _ => rgba(theme.hover),
+            };
+            let back = on(color, color32(parts.menu.look.flat()));
+            assert!(contrast(Color32::WHITE, back) >= 4.5, "{part}");
+            color.0[3]
+        };
+        for part in [
+            ".settings-card",
+            "entry",
+            ".settings-sidebar row:selected",
+            ".theshell-launcher row:hover",
+        ] {
+            assert!(alpha(part, "#000000") > 0.39, "{part}");
+            assert!(alpha(part, "#505050") < 0.19, "{part}");
+        }
+    }
+
+    /// The menu of the stock look is too light for this text.
+    #[test]
+    fn a_part_that_no_look_fits_has_the_color_of_the_window() {
+        let css = ".theshell-settings { background: #000000; color: #959595; }";
+        let menu = |more: &str| {
+            let theme = ShellTheme::parse(&format!("{css} {more}")).theme(true, BLUE);
+            assert_eq!(hex(theme.text), "#959595");
+            hex(color32(theme.parts.unwrap().menu.look.flat()))
+        };
+        assert_eq!(menu(""), "#000000");
+        assert_eq!(menu(".theshell-menu { background: #0a0a0a; }"), "#0a0a0a");
     }
 
     #[test]

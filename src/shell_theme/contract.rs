@@ -144,6 +144,13 @@ impl Look {
         self
     }
 
+    /// This in one color.
+    pub fn plain(mut self, color: Rgba) -> Self {
+        self.background = color;
+        self.images.clear();
+        self
+    }
+
     /// The one color that stands for all of it.
     pub fn flat(&self) -> Rgba {
         self.at(0.5, 0.5, 1.0)
