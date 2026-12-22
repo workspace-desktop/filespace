@@ -6,19 +6,20 @@ use egui::Color32;
 /// same variants to `assets/folders/`.
 const SVG: &str = include_str!("../../assets/folder.svg");
 const LIGHT: &str = "#ff8055";
-const DEEP: &str = "#ff1200";
+const DEEP: &str = "#d21c01";
 
-/// Accent name, and the gradient from lighter top left to deeper bottom right.
+/// Accent name, and the gradient from lighter top left to a darker shade of the
+/// same color bottom right.
 const ACCENTS: [(&str, u32, u32); 9] = [
-    ("blue", 0x48b7f6, 0x3970eb),
-    ("teal", 0x54c2c8, 0x0384a4),
-    ("green", 0x86c06a, 0x008b49),
-    ("yellow", 0xf7c948, 0xd08000),
-    ("orange", 0xff9e52, 0xe64700),
-    ("red", 0xfe7886, 0xde0021),
-    ("pink", 0xfd93ab, 0xcd4ca0),
-    ("purple", 0xc878e0, 0x822cb7),
-    ("slate", 0x97abb9, 0x657890),
+    ("blue", 0x48b7f6, 0x005db9),
+    ("teal", 0x54c2c8, 0x026979),
+    ("green", 0x86c06a, 0x006e25),
+    ("yellow", 0xf7c948, 0xb26c02),
+    ("orange", 0xff9e52, 0xc44002),
+    ("red", 0xfe7886, 0xaf0025),
+    ("pink", 0xfd93ab, 0xb42a75),
+    ("purple", 0xc878e0, 0x6f0196),
+    ("slate", 0x97abb9, 0x465c71),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -83,10 +84,10 @@ impl FolderIcons {
                 let [_, r, g, b] = c.to_be_bytes();
                 Color32::from_rgb(r, g, b)
             }),
-            // Any other accent: the same step to lighter and deeper around it.
+            // Any other accent: about the same step to lighter and darker around it.
             None => [
                 accent.lerp_to_gamma(Color32::WHITE, 0.3),
-                accent.lerp_to_gamma(Color32::BLACK, 0.12),
+                accent.lerp_to_gamma(Color32::BLACK, 0.28),
             ],
         })
     }

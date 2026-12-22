@@ -10,19 +10,20 @@ The folder colors are also in src/ui/folder_icon.rs; a test there compares the t
 import pathlib
 import sys
 
-# GNOME's nine accents (also used by Workspace): lighter top left, deeper bottom right.
+# GNOME's nine accents (also used by Workspace): lighter top left, and a clearly
+# darker shade of the same color bottom right.
 ACCENTS = {
-    "blue": ("#48b7f6", "#3970eb"),
-    "teal": ("#54c2c8", "#0384a4"),
-    "green": ("#86c06a", "#008b49"),
-    "yellow": ("#f7c948", "#d08000"),
-    "orange": ("#ff9e52", "#e64700"),
-    "red": ("#fe7886", "#de0021"),
-    "pink": ("#fd93ab", "#cd4ca0"),
-    "purple": ("#c878e0", "#822cb7"),
-    "slate": ("#97abb9", "#657890"),
+    "blue": ("#48b7f6", "#005db9"),
+    "teal": ("#54c2c8", "#026979"),
+    "green": ("#86c06a", "#006e25"),
+    "yellow": ("#f7c948", "#b26c02"),
+    "orange": ("#ff9e52", "#c44002"),
+    "red": ("#fe7886", "#af0025"),
+    "pink": ("#fd93ab", "#b42a75"),
+    "purple": ("#c878e0", "#6f0196"),
+    "slate": ("#97abb9", "#465c71"),
 }
-LIGHT, DEEP = "#ff8055", "#ff1200"
+LIGHT, DEEP = "#ff8055", "#d21c01"
 
 root = pathlib.Path(__file__).resolve().parent.parent
 stale = []
