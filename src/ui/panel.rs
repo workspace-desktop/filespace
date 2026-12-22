@@ -1531,11 +1531,7 @@ pub(crate) fn segmented(
                 .text_dim
                 .gamma_multiply(if compact { 0.55 } else { 0.7 })
         } else if sel {
-            if compact {
-                theme.selection_text
-            } else {
-                theme.on_accent
-            }
+            theme.on_accent
         } else {
             theme.text
         };
