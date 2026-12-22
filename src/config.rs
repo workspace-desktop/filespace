@@ -93,6 +93,8 @@ pub struct Config {
     /// Name of the color scheme (see theme.rs).
     pub dark_scheme: String,
     pub light_scheme: String,
+    /// Which folder icon the file views draw.
+    pub folder_icons: crate::ui::folder_icon::FolderIcons,
     /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
     /// to the desktop font size, so readers can always use it as the effective size.
     pub ui_font_size: f32,
@@ -201,6 +203,7 @@ impl Default for Config {
             theme: ThemeChoice::FollowSystem,
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
+            folder_icons: Default::default(),
             ui_font_size: 13.0,
             ui_font_follow_system: true,
             scroll_speed: 1.0,

@@ -244,30 +244,89 @@ pub fn special_folder_badge(entry: &Entry) -> Option<&'static str> {
     })
 }
 
+/// Cockpit's folder for a folder entry, unless the desktop's icons are chosen for them.
+pub fn folder_icon(
+    entry: &Entry,
+    sh: &mut Shared,
+    size: f32,
+) -> Option<crate::ui::sysicons::SysIcon> {
+    let colors = entry
+        .is_dir()
+        .then(|| sh.cfg.folder_icons.colors(sh.theme.accent))??;
+    sh.assets.icons.folder(colors, size)
+}
+
 /// Paint `entry`'s icon from the desktop icon theme (Adwaita, Breeze, Papirus, …) fitted into a
 /// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
 /// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
 /// Symlinks get the theme's `emblem-symbolic-link` emblem (or the arrow overlay); network mount
 /// points get `folder-remote`. No file I/O: lookups and rasterization run in the background.
+/// Folders are drawn with [`folder_icon`] by default, with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
-    let theme = sh.theme;
-    let remote = entry.is_dir()
+    let drawn = paint_entry_shape(painter, rect, entry, sh, size);
+    paint_entry_marks(painter, drawn, entry, sh, size);
+}
+
+fn is_remote(entry: &Entry, sh: &Shared) -> bool {
+    entry.is_dir()
         && !entry.is_symlink
         && sh
             .mounts
             .iter()
-            .any(|m| m.mount_point == entry.path && crate::ui::sysicons::is_network_fs(&m.fs_type));
+            .any(|m| m.mount_point == entry.path && crate::ui::sysicons::is_network_fs(&m.fs_type))
+}
+
+/// The icon alone, for callers that put something between it and [`paint_entry_marks`].
+/// Returns where it was drawn.
+pub fn paint_entry_shape(
+    painter: &Painter,
+    rect: Rect,
+    entry: &Entry,
+    sh: &mut Shared,
+    size: f32,
+) -> Rect {
+    let theme = sh.theme;
+    let remote = is_remote(entry, sh);
     sh.assets.icons.set_palette(theme.text, theme.accent);
-    let icon = sh.assets.icons.entry_icon(entry, size, remote);
-    let drawn = match icon {
+    match folder_icon(entry, sh, size).or_else(|| sh.assets.icons.entry_icon(entry, size, remote)) {
         Some(ic) => paint_sys_icon(painter, &ic, rect.center(), size, theme.text),
         None => {
             paint_glyph(painter, rect, entry, theme, size);
             Rect::from_center_size(rect.center(), vec2(size, size))
         }
-    };
+    }
+}
+
+/// The badge of Cockpit's own folder icon and the link emblem, over an icon in `drawn`.
+pub fn paint_entry_marks(
+    painter: &Painter,
+    drawn: Rect,
+    entry: &Entry,
+    sh: &mut Shared,
+    size: f32,
+) {
+    let mut shape = drawn;
+    if folder_icon(entry, sh, size).is_some() {
+        // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
+        let unit = drawn.height() / 128.0;
+        shape.max.y = drawn.top() + 110.0 * unit;
+        let badge = if is_remote(entry, sh) {
+            Some(ph::NETWORK)
+        } else {
+            special_folder_badge(entry)
+        };
+        if let Some(badge) = badge {
+            painter.text(
+                drawn.center_top() + vec2(0.0, 82.0 * unit),
+                Align2::CENTER_CENTER,
+                badge,
+                FontId::new(size * 0.34, fill_family()),
+                Color32::from_white_alpha(215),
+            );
+        }
+    }
     if entry.is_symlink && entry.kind != EntryKind::BrokenLink {
-        paint_link_emblem(painter, drawn, size, sh);
+        paint_link_emblem(painter, shape, size, sh);
     }
 }
 

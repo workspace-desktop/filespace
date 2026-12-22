@@ -3,6 +3,7 @@
 use super::*;
 use crate::fs::canvas::{Canvas, MovePlan, Point, SpatialIndex, UNIT};
 use crate::ui::assets::Asset;
+use crate::ui::folder_preview::{Front, paint_folder_preview};
 use crate::ui::icons;
 
 /// Margin around the grid.
@@ -321,19 +322,23 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     drew = true;
                 }
                 if !drew {
-                    icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
+                    let drawn = icons::paint_entry_shape(&ip, icon_rect, e, sh, zoom);
                     // folders show a peek of what's inside (thumbnails of their first images/videos)
                     if thumbs && sh.cfg.preload_folder_previews && e.is_dir() && zoom >= 48.0 {
                         let preview = sh.assets.folder_preview(&e.path, e.modified);
-                        let folder_tex = sh.assets.icons.for_entry(e, zoom);
-                        crate::ui::folder_preview::paint_folder_preview(
-                            &ip,
-                            icon_rect,
-                            &preview,
-                            folder_tex.as_ref(),
-                            theme,
-                        );
+                        let own = icons::folder_icon(e, sh, zoom).map(|icon| icon.tex);
+                        let desktop = match own {
+                            Some(_) => None,
+                            None => sh.assets.icons.for_entry(e, zoom),
+                        };
+                        let front = match (&own, &desktop) {
+                            (Some(tex), _) => Front::Own(tex),
+                            (None, Some(tex)) => Front::Theme(tex),
+                            (None, None) => Front::Glyph,
+                        };
+                        paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
+                    icons::paint_entry_marks(&ip, drawn, e, sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(

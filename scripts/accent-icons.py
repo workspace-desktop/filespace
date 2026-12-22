@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Write packaging/icons/cockpit-<accent>.svg, the app icon in each desktop accent color.
+"""Write the app icon and the folder icon in each desktop accent color.
 
-Only the two gradient colors differ from packaging/cockpit.svg. Run this again after
-changing the shape there. With --check, fail when a file is out of date.
+packaging/cockpit.svg becomes packaging/icons/cockpit-<accent>.svg, and assets/folder.svg
+becomes assets/folders/folder-<accent>.svg. Only the two gradient colors differ. Run this
+again after changing a shape. With --check, fail when a file is out of date.
+
+The folder colors are also in src/ui/folder_icon.rs; a test there compares the two.
 """
 import pathlib
 import sys
@@ -21,19 +24,23 @@ ACCENTS = {
 }
 LIGHT, DEEP = "#ff8055", "#ff1200"
 
-packaging = pathlib.Path(__file__).resolve().parent.parent / "packaging"
-icon = (packaging / "cockpit.svg").read_text()
-if icon.count(LIGHT) != 1 or icon.count(DEEP) != 1:
-    sys.exit("packaging/cockpit.svg no longer has the two expected gradient colors")
+root = pathlib.Path(__file__).resolve().parent.parent
 stale = []
-for name, (light, deep) in ACCENTS.items():
-    path = packaging / "icons" / f"cockpit-{name}.svg"
-    text = icon.replace(LIGHT, light).replace(DEEP, deep)
-    if path.exists() and path.read_text() == text:
-        continue
-    stale.append(path.name)
-    if "--check" not in sys.argv:
-        path.parent.mkdir(exist_ok=True)
-        path.write_text(text)
+for source, variants in [
+    ("packaging/cockpit.svg", "packaging/icons/cockpit-{}.svg"),
+    ("assets/folder.svg", "assets/folders/folder-{}.svg"),
+]:
+    icon = (root / source).read_text()
+    if icon.count(LIGHT) != 1 or icon.count(DEEP) != 1:
+        sys.exit(f"{source} no longer has the two expected gradient colors")
+    for name, (light, deep) in ACCENTS.items():
+        path = root / variants.format(name)
+        text = icon.replace(LIGHT, light).replace(DEEP, deep)
+        if path.exists() and path.read_text() == text:
+            continue
+        stale.append(path.name)
+        if "--check" not in sys.argv:
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text)
 if stale and "--check" in sys.argv:
     sys.exit("out of date, run scripts/accent-icons.py: " + ", ".join(stale))

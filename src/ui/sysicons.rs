@@ -884,6 +884,8 @@ pub struct SystemIcons {
     tick: u64,
     palette: Option<Palette>,
     palette_ver: u64,
+    /// Cockpit's own folder by gradient and physical size.
+    folders: HashMap<([egui::Color32; 2], u32), SysIcon>,
 }
 
 impl Drop for SystemIcons {
@@ -932,6 +934,7 @@ impl SystemIcons {
             tick: 0,
             palette: None,
             palette_ver: 0,
+            folders: HashMap::new(),
         };
         s.spawn_index(true);
         s
@@ -1024,6 +1027,28 @@ impl SystemIcons {
         };
         let key = entry_key(entry, &self.mime, special, remote);
         self.resolve_and_load(&key, px, |db| names_for_key(&key, db))
+    }
+
+    /// Cockpit's own folder in the given gradient. Drawn at once: it is one small SVG per size.
+    pub fn folder(&mut self, colors: [egui::Color32; 2], px: f32) -> Option<SysIcon> {
+        let px = bucket_for(px * self.ppp);
+        if let Some(icon) = self.folders.get(&(colors, px)) {
+            return Some(icon.clone());
+        }
+        let svg = crate::ui::folder_icon::svg(colors);
+        let image = render_svg(svg.as_bytes(), px).ok()?;
+        // Zooming and trying colors in Options leave sizes behind that nothing shows anymore.
+        if self.folders.len() >= 2 * BUCKETS.len() {
+            self.folders.clear();
+        }
+        let icon = SysIcon {
+            tex: self
+                .ctx
+                .load_texture("cockpit-folder", image, egui::TextureOptions::LINEAR),
+            symbolic: false,
+        };
+        self.folders.insert((colors, px), icon.clone());
+        Some(icon)
     }
 
     /// Icon by freedesktop name (e.g. "user-home-symbolic", "folder-download").

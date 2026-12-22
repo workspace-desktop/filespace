@@ -5,7 +5,7 @@
 //! Usage from a view, after drawing the normal folder icon into `icon_rect`:
 //! ```ignore
 //! let preview = sh.assets.folder_preview(&e.path, e.modified);
-//! folder_preview::paint_folder_preview(&painter, icon_rect, &preview, folder_tex.as_ref(), theme);
+//! folder_preview::paint_folder_preview(&painter, icon_rect, &preview, Front::Own(&tex), theme);
 //! ```
 
 use crate::ui::Theme;
@@ -18,14 +18,33 @@ use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, TextureHandle, pos2, vec2};
 pub const MIN_PREVIEW_ICON: f32 = 48.0;
 /// At most this many cards are fanned out.
 const MAX_CARDS: usize = 3;
-/// The folder's front ("pocket") starts at this fraction of the icon height; cards are tucked
-/// behind it.
-const POCKET_TOP: f32 = 0.60;
+
+/// The folder icon the cards go into. Its front is drawn again over them, so they appear to
+/// sit inside the folder.
+#[derive(Clone, Copy)]
+pub enum Front<'a> {
+    /// Cockpit's own icon: the cards stand behind its front panel.
+    Own(&'a TextureHandle),
+    /// An icon of the desktop theme, whose shape is unknown: the cards go into a slit below
+    /// its middle.
+    Theme(&'a TextureHandle),
+    /// A glyph, which gets a front panel in `theme.folder`.
+    Glyph,
+}
+
+impl Front<'_> {
+    /// Where the front starts and where the cards are centered, in fractions of the height.
+    fn layout(self) -> (f32, f32) {
+        match self {
+            // The gap above the panel spans 48..56 of the drawing's 128 units.
+            Self::Own(_) => (52.0 / 128.0, 0.30),
+            _ => (0.60, 0.44),
+        }
+    }
+}
 
 /// Draw `preview` over a folder icon that the caller already painted into `rect` (pass the
-/// exact rect the icon was drawn into). `folder_icon`: the folder icon texture, used to redraw
-/// the icon's front so the cards appear to sit inside the folder; with `None` (glyph icons) a
-/// front panel in `theme.folder` is drawn instead. Draws nothing — and returns `false` —
+/// exact rect the icon was drawn into). Draws nothing — and returns `false` —
 /// when the preview is not ready, has no thumbnails, or `rect` is smaller than
 /// [`MIN_PREVIEW_ICON`].
 #[allow(dead_code)] // consumed by the views
@@ -33,7 +52,7 @@ pub fn paint_folder_preview(
     painter: &egui::Painter,
     rect: Rect,
     preview: &FolderPreview,
-    folder_icon: Option<&TextureHandle>,
+    front: Front,
     theme: &Theme,
 ) -> bool {
     let FolderPreview::Ready { thumbs, .. } = preview else {
@@ -48,17 +67,18 @@ pub fn paint_folder_preview(
     // (dx, dy) in icon fractions, rotation in degrees; the front card is last
     let layout: &[(f32, f32, f32)] = match n {
         1 => &[(0.0, 0.0, 0.0)],
-        2 => &[(0.10, 0.01, 7.0), (-0.07, 0.0, -4.0)],
+        2 => &[(0.09, 0.01, 7.0), (-0.09, 0.0, -4.0)],
         _ => &[(0.16, 0.03, 10.0), (-0.16, 0.03, -10.0), (0.0, 0.0, 0.0)],
     };
-    let anchor = pos2(rect.center().x, rect.top() + h * 0.44);
+    let (top, cards) = front.layout();
+    let anchor = pos2(rect.center().x, rect.top() + h * cards);
     // thumbs[0] is the most relevant item: draw it in front (last)
     for (i, (dx, dy, deg)) in layout.iter().enumerate() {
         let tex = &thumbs[n - 1 - i];
         let center = anchor + vec2(dx * w, dy * h);
         paint_card(painter, tex, center, card, deg.to_radians(), w, theme);
     }
-    paint_pocket(painter, rect, folder_icon, theme);
+    paint_pocket(painter, rect, front, top, theme);
     true
 }
 
@@ -151,22 +171,17 @@ fn rounded_rect_points(r: Rect, radius: f32, rot: Rot2, origin: Pos2) -> Vec<Pos
 }
 
 /// The folder's front, drawn over the lower part of the cards.
-fn paint_pocket(
-    painter: &egui::Painter,
-    rect: Rect,
-    folder_icon: Option<&TextureHandle>,
-    theme: &Theme,
-) {
-    let top = rect.top() + rect.height() * POCKET_TOP;
-    match folder_icon {
-        Some(tex) => {
+fn paint_pocket(painter: &egui::Painter, rect: Rect, front: Front, from: f32, theme: &Theme) {
+    let top = rect.top() + rect.height() * from;
+    match front {
+        Front::Own(tex) | Front::Theme(tex) => {
             // redraw the bottom slice of the icon itself: same pixels, so the seam is invisible
             // except where it covers the cards
             let screen = Rect::from_min_max(pos2(rect.left(), top), rect.max);
-            let uv = Rect::from_min_max(pos2(0.0, POCKET_TOP), pos2(1.0, 1.0));
+            let uv = Rect::from_min_max(pos2(0.0, from), pos2(1.0, 1.0));
             painter.image(tex.id(), screen, uv, Color32::WHITE);
         }
-        None => {
+        Front::Glyph => {
             let w = rect.width();
             let front = Rect::from_min_max(
                 pos2(rect.left() + w * 0.09, top),
@@ -232,7 +247,7 @@ mod tests {
                 p,
                 big,
                 &FolderPreview::Loading,
-                None,
+                Front::Glyph,
                 &theme
             ));
             assert!(!paint_folder_preview(
@@ -242,12 +257,14 @@ mod tests {
                     thumbs: vec![],
                     count: 3
                 },
-                None,
+                Front::Glyph,
                 &theme
             ));
-            assert!(!paint_folder_preview(p, small, &ready, None, &theme));
-            assert!(paint_folder_preview(p, big, &ready, None, &theme));
-            assert!(paint_folder_preview(p, big, &ready, Some(&tex), &theme));
+            let glyph = Front::Glyph;
+            assert!(!paint_folder_preview(p, small, &ready, glyph, &theme));
+            for front in [glyph, Front::Own(&tex), Front::Theme(&tex)] {
+                assert!(paint_folder_preview(p, big, &ready, front, &theme));
+            }
         });
         out.textures_delta.clear();
     }
