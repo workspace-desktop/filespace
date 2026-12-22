@@ -204,16 +204,19 @@ impl Client {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let shown = shown_as(&mime, &address.ext());
+        let origin = Address::parse(&response.get_uri().to_string());
+        let origin = origin.unwrap_or_else(|| address.clone());
+        // The name after redirects says more, unless it is only a number on some server.
+        let ext = Some(origin.ext()).filter(|ext| !ext.is_empty());
+        let shown = shown_as(&mime, &ext.unwrap_or_else(|| address.ext()));
         let limit = match shown {
             Shown::Media => return Ok(Fetched::Media),
+            Shown::Other if origin.is_media() => return Ok(Fetched::Media),
             Shown::Page => return Ok(Fetched::Page),
             Shown::Other => return Ok(Fetched::Other(mime)),
             Shown::Playlist => playlist::SIZE_LIMIT,
             Shown::File(_) => limit,
         };
-        let origin = Address::parse(&response.get_uri().to_string());
-        let origin = origin.unwrap_or_else(|| address.clone());
         let too_large = || {
             let limit = crate::query::format_size(limit as u64);
             format!("Too large to show (over {limit})")
@@ -615,7 +618,11 @@ mod tests {
             b"ICY 200 OK\r\nicy-name: Radio\r\n\r\nxx".to_vec(),
             response("200 OK\r\nContent-Type: image/png", &[0; 101]),
             response("302 Found\r\nLocation: /docs/README.md", b""),
-            response("200 OK\r\nContent-Type: text/markdown", b"![](a.png)"),
+            response("200 OK\r\nContent-Type: text/plain", b"![](a.png)"),
+            response("302 Found\r\nLocation: /files/7", b""),
+            response("200 OK\r\nContent-Type: text/plain", b"# Hi"),
+            response("302 Found\r\nLocation: /film.mp4", b""),
+            response("200 OK\r\nContent-Type: application/octet-stream", b"xx"),
         ]);
         let client = Client::new().unwrap();
         let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &go);
@@ -639,11 +646,16 @@ mod tests {
         assert!(matches!(get("/a.m3u8"), Ok(Fetched::Media)));
         assert!(matches!(get("/radio"), Ok(Fetched::Media)));
         assert!(get("/big.png").is_err_and(|e| e.contains("Too large")));
-        let Ok(Fetched::File { origin, .. }) = get("/latest") else {
-            panic!("a redirect should be followed");
-        };
-        assert_eq!(origin.as_str(), format!("{base}/docs/README.md"));
-        assert_eq!(server.join().unwrap(), 10);
+        // Either name may tell what plain text is.
+        for (asked, to) in [("/latest", "/docs/README.md"), ("/a.md", "/files/7")] {
+            let Ok(Fetched::File { origin, path, .. }) = get(asked) else {
+                panic!("a redirect should be followed");
+            };
+            assert_eq!(origin.as_str(), format!("{base}{to}"));
+            assert_eq!(path.extension().unwrap(), "md");
+        }
+        assert!(matches!(get("/trailer"), Ok(Fetched::Media)));
+        assert_eq!(server.join().unwrap(), 14);
         // A media name goes straight to the player, without a request.
         assert!(matches!(get("/a.mp4"), Ok(Fetched::Media)));
     }

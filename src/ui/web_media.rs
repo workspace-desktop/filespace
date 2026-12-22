@@ -124,9 +124,10 @@ impl WebState {
         let item = self.item.as_mut()?;
         match (&item.step, cfg.web_access) {
             (Step::Ask, WebAccess::Allow) => item.connect(ctx),
-            // Turned off meanwhile: end the connection. A finished download needs none.
+            // Turned off meanwhile: end the connection, and offer no new one after an error.
+            // A finished download needs none.
             (
-                Step::Loading { .. } | Step::Ready(Ok(Fetched::Media | Fetched::List(_))),
+                Step::Loading { .. } | Step::Ready(Err(_) | Ok(Fetched::Media | Fetched::List(_))),
                 WebAccess::Off,
             ) => {
                 item.step = Step::Ask;
@@ -375,9 +376,11 @@ mod tests {
         assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
         assert!(cancel.load(Ordering::Relaxed), "the download stops");
 
-        web.item.as_mut().unwrap().step = Step::Ready(Ok(Fetched::Media));
-        web.advance(&ctx, &cfg);
-        assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
+        for answer in [Ok(Fetched::Media), Err("It did not answer".to_owned())] {
+            web.item.as_mut().unwrap().step = Step::Ready(answer);
+            web.advance(&ctx, &cfg);
+            assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
+        }
     }
 
     #[test]
