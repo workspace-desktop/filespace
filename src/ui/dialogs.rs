@@ -197,7 +197,7 @@ fn confirm(
                 let (fill, on_fill) = if destructive {
                     (theme.error, egui::Color32::WHITE)
                 } else {
-                    (theme.accent, theme.on_accent())
+                    (theme.accent, theme.on_accent)
                 };
                 if ui
                     .add(accent_button(label, fill, on_fill))
@@ -240,7 +240,7 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(accent_button("OK", theme.accent, theme.on_accent()))
+                    .add(accent_button("OK", theme.accent, theme.on_accent))
                     .clicked()
                 {
                     close = true;
@@ -363,7 +363,7 @@ fn prompt(
             if ui
                 .add_enabled(
                     valid.is_ok(),
-                    accent_button(label, theme.accent, theme.on_accent()),
+                    accent_button(label, theme.accent, theme.on_accent),
                 )
                 .clicked()
             {
@@ -541,7 +541,7 @@ fn compress(
             if ui
                 .add_enabled(
                     valid.is_ok(),
-                    accent_button("Create", theme.accent, theme.on_accent()),
+                    accent_button("Create", theme.accent, theme.on_accent),
                 )
                 .on_hover_text("Enter")
                 .clicked()
@@ -930,7 +930,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(accent_button("Close", theme.accent, theme.on_accent()))
+                .add(accent_button("Close", theme.accent, theme.on_accent))
                 .clicked()
             {
                 close = true;

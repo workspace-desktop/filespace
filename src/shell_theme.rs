@@ -95,6 +95,11 @@ impl ShellTheme {
         if self.glass && window == default {
             theme.take_layers();
         }
+        // Like the labels on Workspace's own buttons, which are stricter on glass.
+        let least = if theme.glass { 4.5 } else { 3.0 };
+        if contrast(Color32::WHITE, accent) < least {
+            theme.on_accent = Color32::BLACK;
+        }
         theme.text = text;
         theme.selection_text = text;
         theme.text_dim = readable(mix(text, window, 0.45), window, text);
@@ -265,6 +270,27 @@ mod tests {
         let green = ShellTheme::parse(&css.replace("#13151b", "#102010"));
         assert!(green.theme(false, BLUE).glass);
         assert!(!green.theme(true, BLUE).glass);
+    }
+
+    #[test]
+    fn labels_on_the_accent_can_be_read() {
+        let on = |css: &str, accent: &str| {
+            let accent = parse_hex(accent).unwrap();
+            let theme = ShellTheme::parse(css).theme(true, accent);
+            assert_eq!(theme.accent, accent);
+            theme.on_accent
+        };
+        let glass = "/* Workspace */ :root { --theshell-panel-tint: #13151b; }";
+        let nord = "/* Nord */ :root { --theshell-panel-tint: #2e3440; }";
+        for (css, accent, label) in [
+            (nord, "#88c0d0", Color32::BLACK),
+            (nord, "#ffff00", Color32::BLACK),
+            (nord, "#3584e4", Color32::WHITE),
+            (glass, "#3584e4", Color32::BLACK),
+            (glass, "#1c71d8", Color32::WHITE),
+        ] {
+            assert_eq!(on(css, accent), label, "{accent}");
+        }
     }
 
     #[test]

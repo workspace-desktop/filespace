@@ -26,6 +26,8 @@ pub struct Theme {
     pub text: Color32,
     pub text_dim: Color32,
     pub accent: Color32,
+    /// Text on the accent color.
+    pub on_accent: Color32,
     /// Selected row/item background.
     pub selection: Color32,
     pub selection_text: Color32,
@@ -61,16 +63,6 @@ impl Theme {
     /// The corner radius of something that usually has `radius`.
     pub fn round(&self, radius: f32) -> f32 {
         radius * self.rounding
-    }
-
-    /// Text on the accent color.
-    pub fn on_accent(&self) -> Color32 {
-        let white = !self.glass || crate::shell_theme::contrast(Color32::WHITE, self.accent) >= 4.5;
-        if white {
-            Color32::WHITE
-        } else {
-            Color32::BLACK
-        }
     }
 
     /// The border of menus, dialogs and panes.
@@ -110,6 +102,7 @@ impl Theme {
             text: Color32::from_rgb(0xd7, 0xdc, 0xe2),
             text_dim: Color32::from_rgb(0x84, 0x8d, 0x97),
             accent: Color32::from_rgb(0x1a, 0x9c, 0xc4),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x12, 0x7d, 0x9e),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x5c, 0xc8, 0xe8),
@@ -142,6 +135,7 @@ impl Theme {
             text: Color32::from_rgb(0x1f, 0x24, 0x29),
             text_dim: Color32::from_rgb(0x6a, 0x73, 0x7d),
             accent: Color32::from_rgb(0x0f, 0x7f, 0xa8),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x0f, 0x7f, 0xa8),
@@ -175,6 +169,7 @@ impl Theme {
             text: Color32::from_rgb(0xd6, 0xdc, 0xea),
             text_dim: Color32::from_rgb(0x7c, 0x87, 0x9f),
             accent: Color32::from_rgb(0x6c, 0x8e, 0xf5),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x34, 0x55, 0xb0),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x9d, 0xb5, 0xff),
@@ -208,6 +203,7 @@ impl Theme {
             text: Color32::from_rgb(0xdd, 0xdd, 0xdf),
             text_dim: Color32::from_rgb(0x8b, 0x8b, 0x90),
             accent: Color32::from_rgb(0x8f, 0xa8, 0xc8),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x4a, 0x5a, 0x70),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0xb4, 0xc8, 0xe2),
@@ -241,6 +237,7 @@ impl Theme {
             text: Color32::from_rgb(0x2c, 0x27, 0x22),
             text_dim: Color32::from_rgb(0x7a, 0x70, 0x65),
             accent: Color32::from_rgb(0xb4, 0x55, 0x2c),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0xc4, 0x67, 0x3c),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x95, 0x42, 0x1f),
@@ -283,6 +280,7 @@ impl Theme {
                 text,
                 text_dim: mix(bg, text, 0.55),
                 accent,
+                on_accent: Color32::WHITE,
                 selection: a(accent, 0.30),
                 selection_text: text,
                 cursor: accent,
@@ -315,6 +313,7 @@ impl Theme {
                 text,
                 text_dim: mix(bg, Color32::BLACK, 0.55),
                 accent,
+                on_accent: Color32::WHITE,
                 selection: a(accent, 0.25),
                 selection_text: text,
                 cursor: accent,

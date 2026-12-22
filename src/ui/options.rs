@@ -1331,7 +1331,7 @@ pub fn show(
                 ui.colored_label(theme.error, e);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let b = egui::Button::new(RichText::new("Close").color(theme.on_accent()))
+                let b = egui::Button::new(RichText::new("Close").color(theme.on_accent))
                     .fill(theme.accent)
                     .min_size(vec2(84.0, 26.0));
                 if ui.add(b).clicked() {

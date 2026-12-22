@@ -1535,7 +1535,7 @@ pub(crate) fn segmented(
             if compact {
                 theme.selection_text
             } else {
-                theme.on_accent()
+                theme.on_accent
             }
         } else {
             theme.text
@@ -2089,7 +2089,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
             Align2::CENTER_CENTER,
             "Clear filters",
             FontId::proportional(12.5),
-            theme.on_accent(),
+            theme.on_accent,
         );
         if resp.clicked() {
             sh.run(CommandId::ClearFilter);

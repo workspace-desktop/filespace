@@ -469,7 +469,7 @@ impl Dialog {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let go = ui.add_enabled(
                         valid,
-                        dialogs::accent_button("Convert", theme.accent, theme.on_accent()),
+                        dialogs::accent_button("Convert", theme.accent, theme.on_accent),
                     );
                     if go.clicked() {
                         go.surrender_focus();
