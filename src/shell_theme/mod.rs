@@ -9,7 +9,7 @@ mod contract;
 use crate::ui::Theme;
 use crate::ui::theme::mix;
 use contract::{Contract, Sheet};
-pub use contract::{Look, Rgba};
+pub use contract::{Look, NO_BORDER, Rgba};
 use egui::{Color32, Stroke};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -246,7 +246,10 @@ impl ShellTheme {
         let fits = is_dark(back) == dark && contrast(front, back) >= 7.0;
         let windows = if fits { &themed } else { &stock };
         // The desktop is not to be seen through the window, nor the window through a menu.
-        let window = windows.look(WINDOW).over(rgba(view));
+        let mut window = windows.look(WINDOW).over(rgba(view));
+        // Its edge is that of the real window, which is not drawn here.
+        window.border = [NO_BORDER; 4];
+        window.shadows.clear();
         let (back, text) = (color32(window.flat()), color32(window.color));
         // Cockpit has one color of text for all, so a part that hides it stays as it was.
         let look = |theme: &Contract, part: &str, below: Color32| {

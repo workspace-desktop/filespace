@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{Look, Part, Parts, Rgba, color32};
+use crate::shell_theme::{Look, NO_BORDER, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
 use egui::epaint::{Brush, ClippedShape, PathShape, PathStroke, RectShape};
 use egui::{
@@ -167,18 +167,14 @@ impl Fill {
         new
     }
 
-    /// What the upper and the lower border need on top of the one that goes all around. An edge
-    /// that has less of a border than the sides keeps theirs.
+    /// What the upper and the lower border have beyond the one that goes all around. An edge
+    /// that has less than the sides keeps theirs.
     fn edges(&self, around: Stroke) -> Vec<Line> {
-        let [top, _, bottom, side] = self.borders;
-        let (within, below) = if around.is_empty() {
-            (0.0, Rgba::CLEAR)
-        } else if around == self.usual {
-            side
-        } else {
-            // Another border says something, such as where the keyboard is.
+        // Another border says something, such as where the keyboard is.
+        if !around.is_empty() && around != self.usual {
             return Vec::new();
-        };
+        }
+        let [top, _, bottom, (within, below)] = self.borders;
         let edges = [(true, top), (false, bottom)].into_iter();
         let edges = edges.filter(|(_, edge)| *edge != (within, below));
         let lines = edges.flat_map(|(upper, (width, color))| {
@@ -376,7 +372,14 @@ impl Glass {
                 ..Fill::new(&parts.main, vec![coat(&parts.main.look, 3.0)])
             },
             Fill::new(&parts.window, vec![window.clone()]),
-            Fill::new(&parts.title, title),
+            Fill {
+                // It is as wide as the window, so nothing is drawn at its sides.
+                borders: {
+                    let [top, _, bottom, _] = parts.title.look.border;
+                    [top, NO_BORDER, bottom, NO_BORDER]
+                },
+                ..Fill::new(&parts.title, title)
+            },
             Fill::new(&parts.sidebar, sidebar),
             Fill::new(&parts.field, field),
         ];
@@ -583,12 +586,11 @@ mod tests {
         let (card, border) = fill("border: 1px solid #000; border-top: 3px solid #fff;");
         assert_eq!(border, Stroke::new(1.0, black));
         assert_eq!(card.edges(border), [line(true, 3.0, white)]);
-        // Without a border around it, both have to be drawn.
-        let both = [line(true, 3.0, white), line(false, 1.0, black)];
-        assert_eq!(card.edges(Stroke::NONE), both);
         assert_eq!(card.edges(Stroke::new(2.0, Color32::BLUE)), []);
         let (card, border) = fill("border: 1px solid #ffffff20;");
-        assert_eq!(card.edges(border), []);
+        for border in [border, Stroke::NONE] {
+            assert_eq!(card.edges(border), []);
+        }
         // The part of a wide one that is beyond the sides has nothing below it.
         let (card, border) =
             fill("border: 1px solid #ffffff20; border-bottom: 3px solid #ffffff40;");
@@ -599,6 +601,24 @@ mod tests {
             .collect();
         assert_eq!(places, [(false, 0.5, 1.0), (false, 2.0, 2.0)]);
         assert!(edges[0].stroke.color.a() < 0x40 && edges[1].stroke.color.a() == 0x40);
+    }
+
+    #[test]
+    fn a_title_bar_has_no_border_at_its_sides() {
+        let ctx = egui::Context::default();
+        let css = "window, .titlebar { border: 1px solid #ff0000; box-shadow: 0 2px 9px #ff0000; }";
+        let theme = theme(css, true, Color32::BLUE);
+        apply(&ctx, &theme);
+        let glass = ctx.plugin::<Glass>();
+        let glass = glass.lock();
+        let fill = |color| glass.fills.iter().find(|fill| fill.color == color).unwrap();
+        let title = fill(theme.parts.as_ref().unwrap().title.flat);
+        let line = |upper| Line::new(upper, 0.5, Stroke::new(1.0, Color32::RED)).unwrap();
+        assert_eq!(title.edges(Stroke::NONE), [line(true), line(false)]);
+        // That of the window would be around everything inside of it.
+        let window = fill(theme.bg);
+        assert_eq!(window.edges(Stroke::NONE), []);
+        assert!(window.lines.is_empty() && window.glow.is_none());
     }
 
     #[test]

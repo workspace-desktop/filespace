@@ -105,6 +105,8 @@ pub struct BoxShadow {
     pub color: Rgba,
 }
 
+pub const NO_BORDER: (f32, Rgba) = (0.0, Rgba::CLEAR);
+
 /// What a theme makes of one part of a window.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Look {
@@ -361,7 +363,7 @@ impl Contract<'_> {
             background: Rgba::CLEAR,
             images: Vec::new(),
             inside_border: false,
-            border: [(0.0, Rgba::CLEAR); 4],
+            border: [NO_BORDER; 4],
             radius: 0.0,
             shadows: Vec::new(),
         };
