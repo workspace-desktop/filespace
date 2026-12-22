@@ -22,6 +22,8 @@ use std::time::SystemTime;
 pub const LIMIT: usize = 256 * 1024;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
+/// Servers that may lead from one to the next for one picture.
+const MOVE_LIMIT: u8 = 3;
 /// Bytes downloaded for one picture, and for one file.
 const DOWNLOAD_LIMIT: usize = 16 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
@@ -61,11 +63,11 @@ impl Drop for Document {
 /// The pictures that are on the web, counted when their state changes.
 #[derive(Default)]
 pub struct OnTheWeb {
-    pub hosts: Vec<String>,
-    /// Those of [`Self::hosts`] that something was loaded from.
-    pub connected: Vec<String>,
-    /// How many pictures wait for [`Document::load_from`].
+    /// How many pictures wait for [`Document::load_from`], and the hosts they are on.
     pub waiting: usize,
+    pub hosts: Vec<String>,
+    /// The hosts that something was loaded from.
+    pub connected: Vec<String>,
 }
 
 struct Picture {
@@ -73,6 +75,8 @@ struct Picture {
     /// The size its HTML tag asks for.
     wish: [Option<f32>; 2],
     state: State,
+    /// How often its server led to another one.
+    moves: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,8 +101,15 @@ struct File {
     _folder: Option<tempfile::TempDir>,
 }
 
-/// The number of a picture, and its file if it could be loaded.
-type Found = (usize, Option<File>);
+/// The number of a picture, and what became of it.
+type Found = (usize, Outcome);
+
+enum Outcome {
+    File(File),
+    /// It is on another server, which was not contacted.
+    Moved(Address),
+    Failed,
+}
 
 impl Document {
     pub fn new(ctx: &egui::Context, loader: &Arc<Loader>, text: &str, origin: Origin) -> Self {
@@ -124,6 +135,7 @@ impl Document {
                 source,
                 wish: image.wish,
                 state: State::Waiting,
+                moves: 0,
             });
             file.then_some(pictures.len() - 1)
         });
@@ -150,9 +162,11 @@ impl Document {
                 continue;
             };
             let host = address.host();
-            add(&mut self.web.hosts, &host);
             match picture.state {
-                State::Waiting => self.web.waiting += 1,
+                State::Waiting => {
+                    self.web.waiting += 1;
+                    add(&mut self.web.hosts, &host);
+                }
                 _ => add(&mut self.web.connected, &host),
             }
         }
@@ -216,8 +230,8 @@ impl Document {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let file = get(source, &client, &stop, &left);
-                        let _ = out.send((n, file));
+                        let outcome = get(source, &client, &stop, &left);
+                        let _ = out.send((n, outcome.unwrap_or(Outcome::Failed)));
                         crate::ui::wake::request(&ctx);
                     }
                 });
@@ -230,9 +244,7 @@ impl Document {
         let mut next = 0;
         let shown = rewrite(text, |image| {
             // The same order and filter as in `new`.
-            let known = next < self.pictures.len()
-                && locate(&image.target, origin).as_ref() == Some(&self.pictures[next].source);
-            if !known {
+            if next == self.pictures.len() || locate(&image.target, origin).is_none() {
                 return None;
             }
             next += 1;
@@ -278,7 +290,7 @@ impl Document {
         ui.output_mut(|o| {
             for command in o.commands.split_off(before) {
                 match command {
-                    egui::OutputCommand::OpenUrl(open) => links.extend(Address::parse(&open.url)),
+                    egui::OutputCommand::OpenUrl(open) => links.extend(link(&open.url, origin)),
                     other => o.commands.push(other),
                 }
             }
@@ -292,22 +304,29 @@ impl Document {
         let Some((_, found)) = &self.found else {
             return;
         };
-        let (mut sized, mut failed) = (false, false);
-        while let Ok((n, file)) = found.try_recv() {
+        let (mut sized, mut rewrite) = (false, false);
+        while let Ok((n, outcome)) = found.try_recv() {
             let picture = &mut self.pictures[n];
-            picture.state = match file {
-                Some(file) => {
+            picture.state = match outcome {
+                Outcome::File(file) => {
                     self.loader.resize(n, picture.shown_size(file.size));
                     sized = true;
                     State::Ready(file)
                 }
-                None => {
-                    failed = true;
+                Outcome::Moved(to) if picture.moves < MOVE_LIMIT => {
+                    picture.moves += 1;
+                    picture.source = Source::Web(to);
+                    rewrite = true;
+                    State::Waiting
+                }
+                Outcome::Moved(_) | Outcome::Failed => {
+                    rewrite = true;
                     State::Failed
                 }
             };
         }
-        if failed {
+        if rewrite {
+            self.count();
             self.prepare(text, origin);
         } else if sized {
             self.cache.clear_scrollable();
@@ -359,7 +378,7 @@ impl Document {
             // Goes through `take_found`, which has the text to write it again.
             for (n, picture) in self.pictures.iter().enumerate() {
                 if matches!(picture.state, State::Failed) {
-                    let _ = out.send((n, None));
+                    let _ = out.send((n, Outcome::Failed));
                 }
             }
         }
@@ -383,30 +402,31 @@ fn get(
     client: &OnceLock<Option<Client>>,
     stop: &AtomicBool,
     left: &AtomicUsize,
-) -> Option<File> {
+) -> Option<Outcome> {
     let (path, folder) = match source {
         Source::File(path) => (path, None),
         Source::Web(address) => {
-            let limit = left.load(Ordering::Relaxed).min(DOWNLOAD_LIMIT);
-            let client = client.get_or_init(|| Client::new().ok());
-            match client.as_ref()?.fetch(&address, limit, stop).ok()? {
+            let client = client.get_or_init(|| Client::new().ok()).as_ref()?;
+            match client.fetch(&address, DOWNLOAD_LIMIT, left, stop).ok()? {
                 Fetched::File { path, folder, .. } => (path, Some(folder)),
+                Fetched::Moved(to) => return Some(Outcome::Moved(to)),
                 _ => return None,
             }
         }
     };
-    let data = std::fs::metadata(&path).ok()?;
-    if folder.is_some() {
-        let len = data.len() as usize;
-        left.update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-            left.saturating_sub(len)
-        });
-    }
-    Some(File {
+    Some(Outcome::File(File {
         size: natural_size(&path)?,
-        modified: data.modified().ok(),
+        modified: std::fs::metadata(&path).ok()?.modified().ok(),
         path,
         _folder: folder,
+    }))
+}
+
+/// Where a link leads, if that is on the web.
+fn link(target: &str, origin: Origin) -> Option<Address> {
+    Address::parse(target).or_else(|| match origin {
+        Origin::Web(base) => base.join(target),
+        Origin::Folder(_) => None,
     })
 }
 
@@ -795,6 +815,19 @@ mod tests {
         assert_eq!(web("a/b.png"), address("https://x.test/docs/a/b.png"));
         assert_eq!(web("/b.png"), address("https://x.test/b.png"));
         assert_eq!(web("file:///etc/passwd"), None);
+
+        let link = |target, origin| link(target, origin).map(|a| a.as_str().to_owned());
+        let page = Origin::Web(&page);
+        for (target, to) in [
+            ("guide.md", Some("https://x.test/docs/guide.md")),
+            ("/", Some("https://x.test/")),
+            ("https://y.test/", Some("https://y.test/")),
+            ("file:///etc/passwd", None),
+            ("javascript:alert(1)", None),
+        ] {
+            assert_eq!(link(target, page).as_deref(), to, "{target}");
+        }
+        assert_eq!(link("guide.md", folder), None);
     }
 
     #[test]
@@ -837,6 +870,13 @@ mod tests {
         assert!(matches!(document.pictures[0].state, State::Ready(_)));
         assert_eq!(document.web().waiting, 1);
         assert!(document.web().connected.is_empty());
+        // Its server leads to another one: that is a new question.
+        let (out, _) = document.found.get_or_insert_with(channel);
+        let to = Address::parse("https://cdn.test/b.png").unwrap();
+        out.send((1, Outcome::Moved(to))).unwrap();
+        document.take_found(text, origin);
+        assert_eq!(document.web().hosts, ["cdn.test"]);
+        assert_eq!(document.web().waiting, 1);
         document.pictures[0].wish = [Some(60.0), None];
         assert_eq!(document.pictures[0].shown_size([30, 20]), vec2(60.0, 40.0));
     }

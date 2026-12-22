@@ -1836,8 +1836,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
     let ctx = ui.ctx().clone();
     let Some(item) = &state.web.item else { return };
-    let address = item.address.clone();
-    let hosts = [address.host()];
+    let (address, hosts) = (item.address.clone(), item.hosts.clone());
     state.rt.load = None;
     state.rt.alt_load = None;
     state.rt.last_image = None;
@@ -1897,8 +1896,8 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
             playlist_view(ui, state, sh, path, &list, Some(&address));
             return;
         }
-        // The Inspector's file views show a download.
-        Step::Ready(Ok(Fetched::File { .. })) => return,
+        // The Inspector's file views show a download, and `advance` handles the others.
+        Step::Ready(Ok(Fetched::File { .. } | Fetched::MediaFrom(_) | Fetched::Moved(_))) => return,
         Step::Ready(Ok(Fetched::Page)) => (
             "This is a web page",
             "Cockpit shows media only. A browser can open the page.".to_owned(),

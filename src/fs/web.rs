@@ -7,12 +7,13 @@ use crate::fs::playlist::{self, List, Origin, Playlist};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use ureq::ResponseExt;
 
 /// Largest picture or text file downloaded for the Inspector.
 pub const DOWNLOAD_LIMIT: usize = 64 * 1024 * 1024;
+/// How often one address may lead to the next.
+pub const REDIRECT_LIMIT: usize = 5;
 /// Addresses that only the player understands: cameras, broadcasts and network television.
 const STREAMS: [&str; 7] = ["rtsp", "rtsps", "rtmp", "rtmps", "srt", "udp", "rtp"];
 
@@ -74,6 +75,12 @@ impl Address {
             Some(port) => format!("{host}:{port}"),
             None => host.to_owned(),
         }
+    }
+
+    /// Whether a question about one of them covers the other. A `www.` makes no difference.
+    pub fn same_site(&self, other: &Self) -> bool {
+        let (a, b) = (self.host(), other.host());
+        a.strip_prefix("www.").unwrap_or(&a) == b.strip_prefix("www.").unwrap_or(&b)
     }
 
     /// The last part of the path, or the host for a bare address.
@@ -154,6 +161,10 @@ pub fn is_download(path: &Path) -> bool {
 pub enum Fetched {
     /// Sound, video or a stream: the player opens the address itself.
     Media,
+    /// The same, but the stream names other servers, too. All of them, its own first.
+    MediaFrom(Vec<String>),
+    /// It leads to another server, which was not contacted.
+    Moved(Address),
     /// Songs or channels to choose from.
     List(Arc<List>),
     /// A picture or text, downloaded into a folder that is removed with this value.
@@ -179,33 +190,49 @@ impl Client {
     }
 
     /// Ask an address what it is and download it if it is a playlist, or a picture or text of
-    /// at most `limit` bytes.
+    /// at most `limit` bytes. Everything received is taken off `left`.
     pub fn fetch(
         &self,
         address: &Address,
         limit: usize,
+        left: &AtomicUsize,
         cancel: &AtomicBool,
     ) -> Result<Fetched, String> {
         if address.is_media() {
             return Ok(Fetched::Media);
         }
         let host = address.host();
-        let mut response = match self.0.get(address.as_str()).call() {
-            Ok(response) => response,
-            // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows it.
-            Err(ureq::Error::Http(_) | ureq::Error::Protocol(_)) => return Ok(Fetched::Media),
-            Err(error) => return Err(explain(&host, error)),
+        let mut origin = address.clone();
+        let mut redirects = 0;
+        let mut response = loop {
+            let response = match self.0.get(origin.as_str()).call() {
+                Ok(response) => response,
+                // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows
+                // it.
+                Err(ureq::Error::Http(_) | ureq::Error::Protocol(_)) => return Ok(Fetched::Media),
+                Err(error) => return Err(explain(&host, error)),
+            };
+            if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+                break response;
+            }
+            let to = header(&response, "location")
+                .and_then(|to| origin.join(to))
+                .filter(Address::is_page)
+                .ok_or_else(|| format!("{host} leads to a place that cannot be opened"))?;
+            if !to.same_site(&origin) {
+                return Ok(Fetched::Moved(to));
+            }
+            if redirects == REDIRECT_LIMIT {
+                return Err(keeps_redirecting(&host));
+            }
+            redirects += 1;
+            origin = to;
         };
-        let mime = response
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
+        let mime = header(&response, "content-type")
             .and_then(|v| v.split(';').next())
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
-        let origin = Address::parse(&response.get_uri().to_string());
-        let origin = origin.unwrap_or_else(|| address.clone());
         // The name after redirects says more, unless it is only a number on some server.
         let ext = Some(origin.ext()).filter(|ext| !ext.is_empty());
         let shown = shown_as(&mime, &ext.unwrap_or_else(|| address.ext()));
@@ -221,7 +248,8 @@ impl Client {
             let limit = crate::query::format_size(limit as u64);
             format!("Too large to show (over {limit})")
         };
-        if response.body().content_length() > Some(limit as u64) {
+        let most = limit.min(left.load(Ordering::Relaxed));
+        if response.body().content_length() > Some(most as u64) {
             return Err(too_large());
         }
         let mut body = response.body_mut().as_reader();
@@ -239,7 +267,9 @@ impl Client {
                     return Ok(());
                 }
                 len += n;
-                if len > limit {
+                let take = |left: usize| left.checked_sub(n);
+                let paid = left.try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+                if len > limit || paid.is_err() {
                     return Err(too_large());
                 }
                 out.write_all(&chunk[..n]).map_err(not_kept)?;
@@ -250,6 +280,11 @@ impl Client {
             download(&mut data)?;
             return Ok(match playlist::parse(&data, Origin::Web(&origin)) {
                 Some(Playlist::List(list)) => Fetched::List(list),
+                Some(Playlist::Stream(mut hosts)) if hosts.iter().any(|h| *h != origin.host()) => {
+                    hosts.retain(|host| *host != origin.host());
+                    hosts.insert(0, origin.host());
+                    Fetched::MediaFrom(hosts)
+                }
                 // The player reads a stream itself, again and again while it runs.
                 _ => Fetched::Media,
             });
@@ -264,6 +299,14 @@ impl Client {
             folder,
         })
     }
+}
+
+fn header<'a>(response: &'a ureq::http::Response<ureq::Body>, name: &str) -> Option<&'a str> {
+    response.headers().get(name)?.to_str().ok()
+}
+
+pub fn keeps_redirecting(host: &str) -> String {
+    format!("{host} keeps redirecting")
 }
 
 fn not_kept(error: std::io::Error) -> String {
@@ -291,7 +334,8 @@ fn agent() -> Result<ureq::Agent, String> {
     Ok(ureq::Agent::config_builder()
         .tls_config(tls)
         .user_agent(concat!("Cockpit/", env!("CARGO_PKG_VERSION")))
-        .max_redirects(5)
+        // `Client::fetch` follows them, as far as the user agreed to.
+        .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_global(Some(Duration::from_secs(120)))
@@ -306,7 +350,6 @@ fn explain(host: &str, error: ureq::Error) -> String {
         ureq::Error::StatusCode(code) => format!("{host} answered with error {code}"),
         ureq::Error::HostNotFound => format!("Cannot find {host}"),
         ureq::Error::Timeout(_) => format!("{host} did not answer in time"),
-        ureq::Error::TooManyRedirects => format!("{host} keeps redirecting"),
         error => {
             let detail = error.to_string();
             if detail.contains("certificate") {
@@ -625,7 +668,8 @@ mod tests {
             response("200 OK\r\nContent-Type: application/octet-stream", b"xx"),
         ]);
         let client = Client::new().unwrap();
-        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &go);
+        let left = AtomicUsize::new(1000);
+        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left, &go);
         let Ok(Fetched::File { path, folder, .. }) = get("/README.md") else {
             panic!("markdown should be downloaded");
         };
@@ -656,6 +700,8 @@ mod tests {
         }
         assert!(matches!(get("/trailer"), Ok(Fetched::Media)));
         assert_eq!(server.join().unwrap(), 14);
+        let received = [4, 39, 37, 10, 4].iter().sum::<usize>();
+        assert_eq!(left.load(Ordering::Relaxed), 1000 - received);
         // A media name goes straight to the player, without a request.
         assert!(matches!(get("/a.mp4"), Ok(Fetched::Media)));
     }
@@ -668,8 +714,56 @@ mod tests {
         )]);
         let file = address(&format!("{base}/x"));
         let client = Client::new().unwrap();
-        assert!(client.fetch(&file, 100, &AtomicBool::new(false)).is_err());
+        let left = AtomicUsize::new(100);
+        let result = client.fetch(&file, 100, &left, &AtomicBool::new(false));
+        assert!(result.is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn other_servers_are_a_new_question() {
+        let (other, never) = serve(vec![]);
+        never.join().unwrap();
+        let moved = |to: &str| response(&format!("302 Found\r\nLocation: {to}"), b"");
+        let stream = |part: &str| {
+            let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{part}\n");
+            let head = "200 OK\r\nContent-Type: application/vnd.apple.mpegurl";
+            response(head, text.as_bytes())
+        };
+        let (base, server) = serve(vec![
+            moved(&format!("{other}/a.png")),
+            stream("https://cdn.test/0.ts"),
+            moved("/1"),
+            moved("/2"),
+            moved("/3"),
+            moved("/4"),
+            moved("/5"),
+            moved("/6"),
+            response("200 OK\r\nContent-Type: text/plain", &[b'x'; 60]),
+            response("200 OK\r\nContent-Type: text/plain", &[b'x'; 60]),
+        ]);
+        let client = Client::new().unwrap();
+        let (left, go) = (AtomicUsize::new(150), AtomicBool::new(false));
+        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left, &go);
+        // The other server is gone: contacting it would be an error.
+        let Ok(Fetched::Moved(to)) = get("/a.png") else {
+            panic!("it should ask");
+        };
+        assert_eq!(to.as_str(), format!("{other}/a.png"));
+        let Ok(Fetched::MediaFrom(hosts)) = get("/live.m3u8") else {
+            panic!("it should ask");
+        };
+        assert_eq!(hosts, [address(&base).host(), "cdn.test".to_owned()]);
+        assert!(get("/0").is_err_and(|e| e.contains("keeps redirecting")));
+        // What was received counts, however it ended.
+        assert!(get("/a.txt").is_ok());
+        assert!(get("/b.txt").is_err_and(|e| e.contains("Too large")));
+        assert_eq!(server.join().unwrap(), 10);
+
+        let site = |a: &str, b: &str| address(a).same_site(&address(b));
+        assert!(site("http://a.test/x", "https://www.a.test/y"));
+        assert!(!site("https://a.test", "https://a.test:8443"));
+        assert!(!site("https://a.test", "https://b.a.test"));
     }
 
     #[test]

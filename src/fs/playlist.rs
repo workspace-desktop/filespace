@@ -4,7 +4,7 @@ use crate::fs::web::Address;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Playlists are plain text. Channel lists for whole countries stay below this.
@@ -13,6 +13,8 @@ pub const SIZE_LIMIT: usize = 8 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 20_000;
 /// Hosts read from a stream. The question only names the first ones.
 pub const HOST_LIMIT: usize = 32;
+/// Local playlists read for one stream: one for each quality and language.
+const PART_LIMIT: usize = 32;
 /// Named where a stream leads to a place that is not clear.
 const UNKNOWN_HOST: &str = "an unknown address";
 /// Longest `name:password@host:port` read from a stream.
@@ -88,6 +90,33 @@ pub fn read(path: &Path) -> Option<Playlist> {
     if !is_playlist_name(path) {
         return None;
     }
+    let (bytes, cut) = read_start(path)?;
+    let origin = Origin::Folder(path.parent()?);
+    let mut playlist = parse(&bytes, origin)?;
+    match &mut playlist {
+        Playlist::List(list) => {
+            if let Some(list) = Arc::get_mut(list) {
+                list.cut |= cut;
+            }
+        }
+        Playlist::Stream(hosts) => {
+            for part in stream_parts(&decode(&bytes), origin) {
+                if let Some((bytes, _)) = read_start(&part) {
+                    stream_hosts(&decode(&bytes), hosts);
+                }
+            }
+            // The player reads on to the end. (A stream without hosts plays without the web at
+            // all.)
+            if cut && !hosts.is_empty() {
+                hosts.push(UNKNOWN_HOST.to_owned());
+            }
+        }
+    }
+    Some(playlist)
+}
+
+/// The whole lines in the first [`SIZE_LIMIT`] of a file, and whether there are more.
+fn read_start(path: &Path) -> Option<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     crate::fs::launch::open_regular_file(path)
         .ok()?
@@ -95,16 +124,24 @@ pub fn read(path: &Path) -> Option<Playlist> {
         .read_to_end(&mut bytes)
         .ok()?;
     let cut = bytes.len() > SIZE_LIMIT;
-    bytes.truncate(SIZE_LIMIT);
-    let mut playlist = parse(&bytes, Origin::Folder(path.parent()?));
-    // The player reads on to the end. (A stream without hosts plays without the web at all.)
-    if let Some(Playlist::Stream(hosts)) = &mut playlist
-        && cut
-        && !hosts.is_empty()
-    {
-        hosts.push(UNKNOWN_HOST.to_owned());
+    if cut {
+        let end = bytes.iter().rposition(|b| matches!(b, b'\n' | b'\r'));
+        bytes.truncate(end.unwrap_or(SIZE_LIMIT));
     }
-    playlist
+    Some((bytes, cut))
+}
+
+/// The local playlists that a stream is made of.
+fn stream_parts(text: &str, origin: Origin) -> Vec<PathBuf> {
+    let targets = lines(text).filter_map(|line| match line.strip_prefix('#') {
+        Some(tag) => attribute(tag.strip_prefix("EXT-X-")?, "URI"),
+        None => Some(line),
+    });
+    let parts = targets.filter_map(|target| match locate(target, origin) {
+        Source::File(path) if is_playlist_name(&path) => Some(path.into()),
+        _ => None,
+    });
+    parts.take(PART_LIMIT).collect()
 }
 
 pub fn parse(bytes: &[u8], origin: Origin) -> Option<Playlist> {
@@ -121,7 +158,9 @@ pub fn parse(bytes: &[u8], origin: Origin) -> Option<Playlist> {
         .any(|tag| line.starts_with(tag))
     });
     if stream {
-        return Some(Playlist::Stream(stream_hosts(text)));
+        let mut hosts = Vec::new();
+        stream_hosts(text, &mut hosts);
+        return Some(Playlist::Stream(hosts));
     }
     let list = if lines(text)
         .next()
@@ -302,9 +341,8 @@ fn clean(text: &str) -> String {
     out
 }
 
-/// Every host a stream names.
-fn stream_hosts(text: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
+/// Add every host a stream names.
+fn stream_hosts(text: &str, hosts: &mut Vec<String>) {
     for line in lines(text) {
         // `#EXT-X-` tags name keys, headers and alternate tracks. Other tags load nothing.
         if line.starts_with('#') && !line.starts_with("#EXT-X-") {
@@ -314,17 +352,16 @@ fn stream_hosts(text: &str) -> Vec<String> {
             let known = host.is_some();
             let host = host.unwrap_or_else(|| UNKNOWN_HOST.to_owned());
             if !hosts.contains(&host) {
-                hosts.push(host);
-                if hosts.len() == HOST_LIMIT {
-                    return hosts;
+                if hosts.len() >= HOST_LIMIT {
+                    return;
                 }
+                hosts.push(host);
             }
             if !known {
                 break;
             }
         }
     }
-    hosts
 }
 
 /// The host of every address in a line, except `file://`, or `None` for one that is not clear.
@@ -462,6 +499,36 @@ mod tests {
         std::fs::write(&path, format!("{start}{filler}http://evil.test/1.ts\n")).unwrap();
         let named = Playlist::Stream(vec!["cdn.test".into(), unknown.into()]);
         assert_eq!(read(&path), Some(named));
+
+        // Nor in the files it is made of.
+        for (name, text) in [
+            (
+                "main.m3u8",
+                "#EXT-X-MEDIA:TYPE=AUDIO,URI=\"en/sound.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhigh.m3u8\n",
+            ),
+            ("en/sound.m3u8", "http://sound.test/0.aac\n"),
+            ("high.m3u8", "#EXTINF:4,\nhttp://evil.test/0.ts\n"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let named = Playlist::Stream(vec!["sound.test".into(), "evil.test".into()]);
+        assert_eq!(read(&dir.path().join("main.m3u8")), Some(named));
+    }
+
+    #[test]
+    fn a_list_that_is_too_long_ends_with_a_whole_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.m3u");
+        let filler = "#".repeat(SIZE_LIMIT - 20);
+        std::fs::write(&path, format!("a.mp3\n{filler}\nb.mp3\na-long-name.mp3\n")).unwrap();
+        let Some(Playlist::List(list)) = read(&path) else {
+            panic!("a list should be read");
+        };
+        let titles: Vec<_> = list.entries.iter().map(|e| &*e.title).collect();
+        assert_eq!(titles, ["a.mp3", "b.mp3"]);
+        assert!(list.cut);
     }
 
     #[test]

@@ -3,13 +3,15 @@
 use crate::commands::Action;
 use crate::config::Config;
 use crate::fs::playlist::HOST_LIMIT;
-use crate::fs::web::{Address, Client, DOWNLOAD_LIMIT, Fetched, WebAccess};
+use crate::fs::web::{
+    Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, WebAccess, keeps_redirecting,
+};
 use crate::ui::{Shared, Theme};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Answer = Result<Fetched, String>;
@@ -18,6 +20,12 @@ type Answer = Result<Fetched, String>;
 pub struct Item {
     pub address: Address,
     pub step: Step,
+    /// What it connects to: the server of the address, and others that a stream names.
+    pub hosts: Vec<String>,
+    /// It turned out to be a stream, so there is nothing to find out anymore.
+    stream: bool,
+    /// How often one server led to the next.
+    moves: usize,
 }
 
 pub enum Step {
@@ -49,6 +57,10 @@ impl Item {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
+        if self.stream {
+            self.step = Step::Ready(Ok(Fetched::Media));
+            return;
+        }
         let answer = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
         let (address, out, stop, ctx) = (
@@ -60,8 +72,9 @@ impl Item {
         let started = std::thread::Builder::new()
             .name("web-fetch".into())
             .spawn(move || {
-                let result =
-                    Client::new().and_then(|client| client.fetch(&address, DOWNLOAD_LIMIT, &stop));
+                let left = AtomicUsize::new(DOWNLOAD_LIMIT);
+                let result = Client::new()
+                    .and_then(|client| client.fetch(&address, DOWNLOAD_LIMIT, &left, &stop));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
                 crate::ui::wake::request(&ctx);
             });
@@ -75,12 +88,29 @@ impl Item {
     }
 
     fn poll(&mut self) {
-        if let Step::Loading { answer, .. } = &self.step {
-            let done = answer.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(result) = done {
-                self.step = Step::Ready(result);
+        let Step::Loading { answer, .. } = &self.step else {
+            return;
+        };
+        let answer = answer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.step = match answer {
+            None => return,
+            Some(Ok(Fetched::Moved(_))) if self.moves == REDIRECT_LIMIT => {
+                Step::Ready(Err(keeps_redirecting(&self.address.host())))
             }
-        }
+            // Another server is another question.
+            Some(Ok(Fetched::Moved(to))) => {
+                self.moves += 1;
+                self.hosts = vec![to.host()];
+                self.address = to;
+                Step::Ask
+            }
+            Some(Ok(Fetched::MediaFrom(hosts))) => {
+                self.hosts = hosts;
+                self.stream = true;
+                Step::Ask
+            }
+            Some(answer) => Step::Ready(answer),
+        };
     }
 }
 
@@ -114,14 +144,18 @@ impl WebState {
         self.never_ask = false;
         self.started = None;
         self.item = Some(Item {
+            hosts: vec![address.host()],
             address,
             step: Step::Ask,
+            stream: false,
+            moves: 0,
         });
     }
 
     /// Move the open address along. Returns the downloaded file once there is one.
     pub fn advance(&mut self, ctx: &egui::Context, cfg: &Config) -> Option<&Path> {
         let item = self.item.as_mut()?;
+        item.poll();
         match (&item.step, cfg.web_access) {
             (Step::Ask, WebAccess::Allow) => item.connect(ctx),
             // Turned off meanwhile: end the connection, and offer no new one after an error.
@@ -134,7 +168,6 @@ impl WebState {
             }
             _ => {}
         }
-        item.poll();
         match &item.step {
             Step::Ready(Ok(Fetched::File { path, .. })) => Some(path),
             _ => None,
@@ -191,6 +224,13 @@ impl WebState {
         } else {
             "The server"
         };
+        // The question may be the second one about the same address.
+        let led = address.is_some() && self.item.as_ref().is_some_and(|i| i.stream || i.moves > 0);
+        let from = if led {
+            "The address you opened leads here."
+        } else {
+            "This comes from the web, not from your computer."
+        };
         let (title, text) = match gate {
             Gate::Off => (
                 "Web media is turned off".to_owned(),
@@ -203,7 +243,7 @@ impl WebState {
             Gate::Ask => (
                 format!("Connect to {place}?"),
                 format!(
-                    "This comes from the web, not from your computer. {servers} will see your IP address."
+                    "{from} {servers} will see your IP address, and so will others a stream leads to."
                 ),
             ),
         };
@@ -274,7 +314,7 @@ pub fn place(hosts: &[String]) -> String {
 /// stream or camera on the same one, is a new question.
 pub fn same_site(from: &Address, target: &Path) -> bool {
     let target = target.to_str().and_then(Address::parse);
-    target.is_some_and(|to| to.is_page() && to.host() == from.host())
+    target.is_some_and(|to| to.is_page() && to.same_site(from))
 }
 
 pub fn online_tip(hosts: &[String]) -> String {
@@ -328,22 +368,26 @@ pub fn card(
         egui::pos2(rect.center().x - width / 2.0, top),
         vec2(width, (rect.bottom() - top).max(1.0)),
     );
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("web-card")
-            .max_rect(area)
-            .layout(egui::Layout::top_down(egui::Align::Center)),
-    );
+    let builder = egui::UiBuilder::new().id_salt("web-card").max_rect(area);
+    let mut child = ui.new_child(builder);
     if height.is_none() {
         child.set_invisible();
         ui.ctx().request_repaint();
     }
-    child.spacing_mut().item_spacing.y = 8.0;
-    child.label(RichText::new(ph::GLOBE).size(34.0).color(theme.accent));
-    child.label(RichText::new(title).size(16.0).color(theme.text));
-    child.label(RichText::new(text).color(theme.text_dim));
-    controls(&mut child);
-    let used = child.min_rect().height();
+    // The Inspector can be lower than the card.
+    let scroll = egui::ScrollArea::vertical().auto_shrink([false, true]);
+    let shown = scroll.show(&mut child, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            if rect.height() > 180.0 {
+                ui.label(RichText::new(ph::GLOBE).size(34.0).color(theme.accent));
+            }
+            ui.label(RichText::new(title).size(16.0).color(theme.text));
+            ui.label(RichText::new(text).color(theme.text_dim));
+            controls(ui);
+        });
+    });
+    let used = shown.content_size.y;
     if height != Some(used) {
         ui.data_mut(|d| d.insert_temp(id, used));
         ui.ctx().request_repaint();
@@ -384,6 +428,97 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_leads_elsewhere_asks_again() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        let mut web = WebState::default();
+        let address = |text| Address::parse(text).unwrap();
+        let answer = |web: &mut WebState, cfg: &Config, answer| {
+            web.item.as_mut().unwrap().step = Step::Loading {
+                answer: Arc::new(Mutex::new(Some(Ok(answer)))),
+                _stop: StopOnDrop(Default::default()),
+            };
+            assert!(web.advance(&ctx, cfg).is_none());
+        };
+        web.open(address("https://a.test/live"));
+        answer(&mut web, &cfg, Fetched::Moved(address("https://b.test/x")));
+        let item = web.item.as_ref().unwrap();
+        assert!(matches!(item.step, Step::Ask));
+        assert_eq!(
+            (item.address.as_str(), &*item.hosts),
+            ("https://b.test/x", &["b.test".to_owned()][..])
+        );
+
+        let hosts = vec!["b.test".to_owned(), "cdn.test".to_owned()];
+        answer(&mut web, &cfg, Fetched::MediaFrom(hosts.clone()));
+        let item = web.item.as_ref().unwrap();
+        assert!(matches!(item.step, Step::Ask) && item.hosts == hosts);
+        web.connect(&ctx);
+        let playing = |web: &WebState| {
+            matches!(
+                web.item.as_ref().unwrap().step,
+                Step::Ready(Ok(Fetched::Media))
+            )
+        };
+        assert!(playing(&web), "nothing is asked of the server again");
+
+        // Allowed for good: no question, but no end of redirects either.
+        cfg.web_access = WebAccess::Allow;
+        web.open(address("https://a.test/live"));
+        answer(&mut web, &cfg, Fetched::MediaFrom(hosts));
+        assert!(playing(&web));
+        web.open(address("https://a.test/live"));
+        web.item.as_mut().unwrap().moves = REDIRECT_LIMIT;
+        answer(&mut web, &cfg, Fetched::Moved(address("https://b.test/x")));
+        assert!(matches!(
+            web.item.as_ref().unwrap().step,
+            Step::Ready(Err(_))
+        ));
+    }
+
+    #[test]
+    fn a_low_inspector_scrolls_to_the_buttons() {
+        let ctx = egui::Context::default();
+        let theme = Theme::cockpit_dark();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 90.0));
+        let button = std::cell::Cell::new(Rect::NOTHING);
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(rect),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                card(
+                    ui,
+                    &theme,
+                    rect,
+                    "Connect to a.test?",
+                    &"Why. ".repeat(40),
+                    |ui| {
+                        button.set(ui.button("Connect").rect);
+                    },
+                );
+            });
+            output.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        assert!(button.get().bottom() > rect.bottom(), "it does not fit");
+        frame(vec![egui::Event::PointerMoved(rect.center())]);
+        for _ in 0..30 {
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -40.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            }]);
+        }
+        assert!(button.get().bottom() <= rect.bottom(), "{:?}", button.get());
+    }
+
+    #[test]
     fn selecting_a_file_never_connects() {
         let mut cfg = Config::default();
         let mut web = WebState::default();
@@ -412,6 +547,7 @@ mod tests {
         let list = Address::parse("https://tv.test/all.m3u").unwrap();
         for (target, same) in [
             ("https://tv.test/1.ts", true),
+            ("https://www.tv.test/1.ts", true),
             ("https://cdn.test/1.ts", false),
             ("https://tv.test:8443/1.ts", false),
             ("rtsp://tv.test/1", false),
