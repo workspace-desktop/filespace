@@ -41,8 +41,10 @@ pub struct Theme {
     /// Storage usage bar fill (and >90% warning uses `warning`).
     pub usage: Color32,
     pub corner_radius: u8,
-    /// Of menus, popups and windows inside the app.
+    /// Of menus and windows inside the app.
     pub menu_radius: u8,
+    /// Of dialogs, Options and the command palette. Workspace themes give them the menus' size.
+    pub dialog_radius: u8,
     /// How round everything else is, next to its usual shape. 0 is square. See [`Self::round`].
     pub rounding: f32,
     /// Draw the light of [`crate::ui::glass`].
@@ -84,6 +86,7 @@ impl Theme {
             usage: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             corner_radius: 4,
             menu_radius: 12,
+            dialog_radius: 8,
             rounding: 1.0,
             glass: false,
             row_height: 22.0,
@@ -115,6 +118,7 @@ impl Theme {
             usage: Color32::from_rgb(0x0f, 0x7f, 0xa8),
             corner_radius: 4,
             menu_radius: 12,
+            dialog_radius: 8,
             rounding: 1.0,
             glass: false,
             row_height: 22.0,
@@ -147,6 +151,7 @@ impl Theme {
             usage: Color32::from_rgb(0x6c, 0x8e, 0xf5),
             corner_radius: 4,
             menu_radius: 12,
+            dialog_radius: 8,
             rounding: 1.0,
             glass: false,
             row_height: 22.0,
@@ -179,6 +184,7 @@ impl Theme {
             usage: Color32::from_rgb(0x8f, 0xa8, 0xc8),
             corner_radius: 4,
             menu_radius: 12,
+            dialog_radius: 8,
             rounding: 1.0,
             glass: false,
             row_height: 22.0,
@@ -211,6 +217,7 @@ impl Theme {
             usage: Color32::from_rgb(0xb4, 0x55, 0x2c),
             corner_radius: 4,
             menu_radius: 12,
+            dialog_radius: 8,
             rounding: 1.0,
             glass: false,
             row_height: 22.0,
@@ -252,6 +259,7 @@ impl Theme {
                 usage: accent,
                 corner_radius: 6,
                 menu_radius: 12,
+                dialog_radius: 8,
                 rounding: 1.0,
                 glass: false,
                 row_height: 36.0,
@@ -283,6 +291,7 @@ impl Theme {
                 usage: accent,
                 corner_radius: 6,
                 menu_radius: 12,
+                dialog_radius: 8,
                 rounding: 1.0,
                 glass: false,
                 row_height: 36.0,
@@ -768,7 +777,7 @@ fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) 
         };
     }
     if !cfg.rounded_corners {
-        (t.corner_radius, t.menu_radius, t.rounding) = (0, 0, 0.0);
+        (t.corner_radius, t.menu_radius, t.dialog_radius, t.rounding) = (0, 0, 0, 0.0);
     }
     t.row_height = row_height_for(cfg.density, fs);
     t.window_buttons_left = desktop.buttons_left.clone();

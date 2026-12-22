@@ -102,7 +102,7 @@ impl ShellTheme {
         theme.separator = mix(theme.bg, text, 0.12);
         let usual = f32::from(theme.corner_radius);
         if let Some(menu) = self.menu_radius {
-            theme.menu_radius = menu;
+            (theme.menu_radius, theme.dialog_radius) = (menu, menu);
             theme.corner_radius = theme.corner_radius.min(menu);
         }
         if let Some(radius) = self.radius {
@@ -208,6 +208,7 @@ mod tests {
         assert_eq!(hex(dark.popup), "#434853");
         assert_eq!(hex(dark.text_dim), "#a1a4a9");
         assert_eq!((dark.corner_radius, dark.menu_radius), (6, 14));
+        assert_eq!(dark.dialog_radius, 14);
         assert_eq!(dark.round(8.0), 8.0);
         // Too dark for light mode, which keeps a light background.
         let light = nord.theme(false, BLUE);
@@ -232,6 +233,7 @@ mod tests {
         assert_eq!(hex(light.text), "#191919");
         assert_eq!(light.accent, BLUE);
         assert_eq!((light.corner_radius, light.menu_radius), (18, 20));
+        assert_eq!(light.dialog_radius, 20);
         assert_eq!(light.round(8.0), 24.0);
 
         let old = ShellTheme::parse(
@@ -247,6 +249,7 @@ mod tests {
         assert_eq!(hex(dark.accent), "#ff8800");
         assert_eq!(hex(dark.bg), "#0d0e10");
         assert_eq!((dark.corner_radius, dark.menu_radius), (0, 0));
+        assert_eq!(dark.dialog_radius, 0);
         assert_eq!(dark.round(8.0), 0.0);
     }
 

@@ -80,7 +80,7 @@ pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.popup)
         .stroke(Stroke::new(1.0, theme.separator))
-        .corner_radius(theme.round(8.0))
+        .corner_radius(theme.dialog_radius)
         .inner_margin(egui::Margin::same(6))
         .shadow(egui::Shadow {
             offset: [0, 6],
