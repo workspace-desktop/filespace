@@ -2,7 +2,7 @@
 //! before anything connects. The Inspector draws the content itself with its usual views.
 use crate::commands::Action;
 use crate::config::Config;
-use crate::fs::playlist::HOST_LIMIT;
+use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
     Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, WebAccess, keeps_redirecting,
 };
@@ -98,6 +98,18 @@ impl Item {
         };
     }
 
+    /// Go on to where the server leads. Another server is another question.
+    fn lead(&mut self, to: Address) {
+        self.step = if self.moves == REDIRECT_LIMIT {
+            Step::Ready(Err(keeps_redirecting(&self.address.host())))
+        } else {
+            self.moves += 1;
+            self.hosts = vec![to.host()];
+            self.address = to;
+            Step::Ask
+        };
+    }
+
     fn poll(&mut self) {
         let Step::Loading { answer, .. } = &self.step else {
             return;
@@ -105,16 +117,7 @@ impl Item {
         let answer = answer.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.step = match answer {
             None => return,
-            Some(Ok(Fetched::Moved(_))) if self.moves == REDIRECT_LIMIT => {
-                Step::Ready(Err(keeps_redirecting(&self.address.host())))
-            }
-            // Another server is another question.
-            Some(Ok(Fetched::Moved(to))) => {
-                self.moves += 1;
-                self.hosts = vec![to.host()];
-                self.address = to;
-                Step::Ask
-            }
+            Some(Ok(Fetched::Moved(to))) => return self.lead(to),
             Some(Ok(Fetched::MediaFrom(hosts))) => {
                 self.hosts = hosts;
                 self.stream = true;
@@ -248,18 +251,31 @@ impl WebState {
             return Entry::Play(target.to_path_buf());
         };
         item.poll();
+        // Radio stations are often small lists of their own. The first address in it plays.
+        let mut same = false;
+        if let Step::Ready(Ok(Fetched::List(station))) = &item.step {
+            let first = station
+                .entries
+                .iter()
+                .find_map(|entry| match &entry.source {
+                    Source::Web(address) => Address::parse(address),
+                    _ => None,
+                });
+            let Some(to) = first else {
+                return Entry::Failed("It is a list without anything to play.".into());
+            };
+            same = to.is_page() && to.same_site(&item.address);
+            item.lead(to);
+        }
         if matches!(item.step, Step::Ask) {
             let place = (list.to_path_buf(), item.hosts.clone());
-            if !self.allowed.contains(&place) {
+            if !same && !self.allowed.contains(&place) {
                 return Entry::Ask(place.1);
             }
             item.connect(ctx);
         }
         match &item.step {
             Step::Ask | Step::Loading { .. } => Entry::Wait,
-            Step::Ready(Ok(Fetched::List(_))) => {
-                Entry::Failed("It is another list. Open its address to see what it holds.".into())
-            }
             Step::Ready(Ok(_)) => Entry::Play(item.address.as_str().into()),
             Step::Ready(Err(error)) => Entry::Failed(error.clone()),
         }
@@ -481,6 +497,7 @@ pub fn card(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::playlist::{self, Origin, Playlist};
 
     #[test]
     fn turning_web_media_off_ends_what_is_connected() {
@@ -605,6 +622,34 @@ mod tests {
         answer(&mut web, one, Err("It did not answer".to_owned()));
         let failed = Entry::Failed("It did not answer".into());
         assert_eq!(web.follow(&ctx, &cfg, list, one), failed);
+
+        // A station that is a small list of its own goes on by the same rules.
+        let station = |text: &str| {
+            let origin = Address::parse("https://a.test/one.pls").unwrap();
+            let text = format!("[playlist]\n{text}\n");
+            match playlist::parse(text.as_bytes(), Origin::Web(&origin)) {
+                Some(Playlist::List(list)) => Ok(Fetched::List(list)),
+                _ => panic!("it should be a list"),
+            }
+        };
+        for (text, expected) in [
+            (
+                "File1=/live.mp3\nFile2=/low.mp3",
+                Entry::Play("https://a.test/live.mp3".into()),
+            ),
+            (
+                "File1=http://c.test:8000/live",
+                Entry::Ask(hosts(&["c.test:8000"])),
+            ),
+            ("File1=rtsp://a.test/live", Entry::Ask(hosts(&["a.test"]))),
+        ] {
+            answer(&mut web, one, station(text));
+            assert_eq!(web.follow(&ctx, &cfg, list, one), expected, "{text}");
+        }
+        answer(&mut web, one, station("File1=/live.mp3"));
+        web.entry.as_mut().unwrap().1.moves = REDIRECT_LIMIT;
+        let endless = web.follow(&ctx, &cfg, list, one);
+        assert!(matches!(endless, Entry::Failed(_)), "{endless:?}");
 
         // The player takes these itself: a name that says it is a film, and a file.
         web.forget_entry();
