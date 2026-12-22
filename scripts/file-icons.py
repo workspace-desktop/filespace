@@ -64,7 +64,7 @@ INK = 'fill="#4b6075" fill-opacity=".85"'
 
 
 def num(value):
-    return f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{value:.1f}".removesuffix(".0")
 
 
 def mix(a, b, part):
