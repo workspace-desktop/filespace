@@ -341,9 +341,11 @@ fn paint_row_bg(
     let r = rect.shrink2(vec2(6.0, 1.0));
     let radius = t.round(6.0);
     if active {
-        ui.painter().rect_filled(r, radius, t.selection);
+        ui.painter().rect_filled(r, radius, t.chosen_row());
     } else if hovered {
-        ui.painter().rect_filled(r, radius, t.hover);
+        let part = if t.glass { 0.42 } else { 1.0 };
+        ui.painter()
+            .rect_filled(r, radius, t.hover.gamma_multiply(part));
     }
     if drag_over {
         ui.painter()
@@ -354,7 +356,7 @@ fn paint_row_bg(
 /// Small arrow badge at the bottom-left of an icon marking a symbolic link.
 fn link_overlay(p: &egui::Painter, icon_center: egui::Pos2, fs: f32, t: &Theme, active: bool) {
     let c = icon_center + vec2(-fs * 0.42, fs * 0.38);
-    let bg = if active { t.selection } else { t.surface };
+    let bg = if active { t.chosen_row() } else { t.surface };
     p.circle_filled(c, fs * 0.36, bg);
     p.text(
         c,

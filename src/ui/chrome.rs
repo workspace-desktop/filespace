@@ -13,7 +13,7 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme, menu};
+use crate::ui::{Shared, Theme, glass, menu};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
@@ -126,9 +126,53 @@ pub fn corners_at(ctx: &egui::Context, nw: bool, ne: bool, sw: bool, se: bool) -
     }
 }
 
-/// Header bar background.
+/// Background of the bar at the top of the window, and of the one at the bottom.
+pub fn title_bg(theme: &Theme) -> Color32 {
+    if theme.glass {
+        glass::flat(theme.dark).title
+    } else {
+        theme.surface
+    }
+}
+
+/// Background of the toolbars below it.
 pub fn header_bg(theme: &Theme) -> Color32 {
-    theme.surface
+    if theme.glass { theme.bg } else { theme.surface }
+}
+
+/// A button painted by hand: flat in this `strength` of the text color, or like egui's own on
+/// the glass of Workspace.
+pub fn paint_button(ui: &Ui, theme: &Theme, rect: Rect, radius: f32, strength: f32, r: &Response) {
+    let (fill, border) = if theme.glass {
+        let look = ui.style().interact(r);
+        (look.weak_bg_fill, look.bg_stroke)
+    } else {
+        (theme.text.gamma_multiply(strength), Stroke::NONE)
+    };
+    ui.painter()
+        .rect(rect, theme.round(radius), fill, border, StrokeKind::Inside);
+}
+
+/// The track of a switch with its thumb `gap` inside, where `on` runs from 0 to 1.
+pub fn paint_switch(ui: &Ui, theme: &Theme, track: Rect, on: (bool, f32), off: Color32, gap: f32) {
+    let height = track.height();
+    // Workspace's are not quite round.
+    let (radius, gap, border) = if theme.glass {
+        (height * 0.38, 1.0, theme.rim())
+    } else {
+        (height / 2.0, gap, Stroke::NONE)
+    };
+    let fill = if on.0 { glass::switch_on(theme) } else { off };
+    let border = if on.0 { Stroke::NONE } else { border };
+    let p = ui.painter();
+    p.rect(track, radius, fill, border, StrokeKind::Inside);
+    let half = height / 2.0;
+    let x = egui::lerp(track.left() + half..=track.right() - half, on.1);
+    let thumb = Rect::from_center_size(
+        pos2(x, track.center().y),
+        vec2(height - 2.0 * gap, height - 2.0 * gap),
+    );
+    p.rect_filled(thumb, radius - gap, Color32::WHITE);
 }
 
 /// Hover / pressed fill for flat header buttons.
@@ -280,7 +324,7 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
                 p.rect_filled(
                     front.expand(1.0),
                     1.0,
-                    theme.text.gamma_multiply(k).blend_over(header_bg(theme)),
+                    theme.text.gamma_multiply(k).blend_over(title_bg(theme)),
                 );
                 p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
             }
@@ -461,7 +505,7 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
     let rect = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, corners(&ctx, rect), header_bg(theme));
+    painter.rect_filled(rect, corners(&ctx, rect), title_bg(theme));
     let drag = drag_region(
         ui,
         rect,

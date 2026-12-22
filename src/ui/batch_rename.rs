@@ -1051,7 +1051,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         "Rename {changed} item{}",
                         if changed == 1 { "" } else { "s" }
                     ))
-                    .color(egui::Color32::WHITE),
+                    .color(theme.on_accent()),
                 )
                 .fill(theme.accent)
                 .min_size(vec2(110.0, 26.0));

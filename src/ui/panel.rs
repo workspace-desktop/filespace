@@ -98,11 +98,11 @@ pub fn show(
     base.set_clip_rect(rect.intersect(base.clip_rect()));
     let ctx = base.ctx().clone();
     let painter = base.painter().clone();
-    let hdr_bg = chrome::header_bg(theme);
-    painter.rect_filled(strip, chrome::corners(&ctx, strip), hdr_bg);
-    painter.rect_filled(header, 0.0, hdr_bg);
+    let title_bg = chrome::title_bg(theme);
+    painter.rect_filled(strip, chrome::corners(&ctx, strip), title_bg);
+    painter.rect_filled(header, 0.0, chrome::header_bg(theme));
     painter.rect_filled(content, chrome::corners(&ctx, content), theme.bg);
-    painter.rect_filled(footer, chrome::corners(&ctx, footer), theme.surface);
+    painter.rect_filled(footer, chrome::corners(&ctx, footer), title_bg);
     painter.hline(
         header.x_range(),
         header.bottom() - 0.5,
@@ -576,11 +576,8 @@ fn tab_strip(
                     }
                     let p = ui.painter();
                     if is_active {
-                        p.rect_filled(
-                            r,
-                            theme.round(8.0),
-                            theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }),
-                        );
+                        let strength = if focused { 0.12 } else { 0.08 };
+                        chrome::paint_button(ui, theme, r, 8.0, strength, &resp);
                     } else if tab_hovered {
                         p.rect_filled(r, theme.round(8.0), theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
@@ -974,7 +971,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         } else {
             0.09
         };
-        p.rect_filled(view_r, theme.round(8.0), theme.text.gamma_multiply(k));
+        chrome::paint_button(ui, theme, view_r, 8.0, k, &vb);
         p.text(
             pos2(view_r.left() + 20.0, cy),
             Align2::CENTER_CENTER,
@@ -1136,13 +1133,14 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     }
     // Empty field background starts inline editing by default.
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
-    ui.painter().rect_filled(
-        area,
-        theme.round(8.0),
-        theme
-            .text
-            .gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }),
-    );
+    let (fill, border) = if theme.glass {
+        (ui.visuals().text_edit_bg_color(), theme.rim())
+    } else {
+        let strength = if bg.hovered() { 0.08 } else { 0.06 };
+        (theme.text.gamma_multiply(strength), Stroke::NONE)
+    };
+    ui.painter()
+        .rect(area, theme.round(8.0), fill, border, StrokeKind::Inside);
     if bg.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
@@ -1537,7 +1535,7 @@ pub(crate) fn segmented(
             if compact {
                 theme.selection_text
             } else {
-                Color32::WHITE
+                theme.on_accent()
             }
         } else {
             theme.text
@@ -1599,14 +1597,8 @@ fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool
     let track =
         Rect::from_center_size(pos2(r.right() - 8.0 - 21.0, r.center().y), vec2(42.0, 24.0));
     let t = ui.ctx().animate_bool(id.with("anim"), on);
-    let bg = if on {
-        theme.accent
-    } else {
-        theme.text.gamma_multiply(0.18)
-    };
-    p.rect_filled(track, 12.0, bg);
-    let knob_x = egui::lerp(track.left() + 12.0..=track.right() - 12.0, t);
-    p.circle_filled(pos2(knob_x, track.center().y), 9.0, Color32::WHITE);
+    let off = theme.text.gamma_multiply(0.18);
+    chrome::paint_switch(ui, theme, track, (on, t), off, 3.0);
     resp.clicked()
 }
 
@@ -1619,8 +1611,7 @@ fn small_button(ui: &mut Ui, theme: &Theme, rect: Rect, id: Id, glyph: &str) -> 
     } else {
         0.07
     };
-    ui.painter()
-        .rect_filled(rect, theme.round(6.0), theme.text.gamma_multiply(k));
+    chrome::paint_button(ui, theme, rect, 6.0, k, &resp);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1920,8 +1911,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         } else {
             0.07
         };
-        ui.painter()
-            .rect_filled(r, theme.round(6.0), theme.text.gamma_multiply(k));
+        chrome::paint_button(ui, theme, r, 6.0, k, &resp);
         let g = ui.painter().layout_job(views::details::plain_job(
             label,
             theme.text,
@@ -2099,7 +2089,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
             Align2::CENTER_CENTER,
             "Clear filters",
             FontId::proportional(12.5),
-            Color32::WHITE,
+            theme.on_accent(),
         );
         if resp.clicked() {
             sh.run(CommandId::ClearFilter);
@@ -2121,20 +2111,18 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
-    ui.painter().rect(
-        fbox,
-        8.0,
-        theme.bg,
-        Stroke::new(
-            1.0,
-            if has_focus {
-                theme.accent
-            } else {
-                theme.separator
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    let (fill, border) = if theme.glass {
+        (ui.visuals().text_edit_bg_color(), theme.rim())
+    } else {
+        (theme.bg, Stroke::new(1.0, theme.separator))
+    };
+    let border = if has_focus {
+        Stroke::new(1.0, theme.accent)
+    } else {
+        border
+    };
+    ui.painter()
+        .rect(fbox, 8.0, fill, border, StrokeKind::Inside);
     let active_filter = !tab.query.text.is_empty();
     ui.painter().text(
         pos2(fbox.left() + 15.0, cy),

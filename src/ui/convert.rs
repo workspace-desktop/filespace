@@ -8,7 +8,7 @@ use crate::fs::media_edit::{
 };
 use crate::workspace::Tab;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use egui::{Color32, Id, Key, RichText, Ui, vec2};
+use egui::{Id, Key, RichText, Ui, vec2};
 use egui_phosphor::regular as ph;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -469,7 +469,7 @@ impl Dialog {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let go = ui.add_enabled(
                         valid,
-                        dialogs::accent_button("Convert", theme.accent, Color32::WHITE),
+                        dialogs::accent_button("Convert", theme.accent, theme.on_accent()),
                     );
                     if go.clicked() {
                         go.surrender_focus();

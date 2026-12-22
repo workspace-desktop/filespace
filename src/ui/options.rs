@@ -8,9 +8,7 @@ use crate::fs::search::Fuzzy;
 use crate::fs::web::WebAccess;
 use crate::model::{GroupBy, SortKey};
 use crate::ui::folder_icon::FolderIcons;
-use crate::ui::menu;
-use crate::ui::palette;
-use crate::ui::{Shared, Theme};
+use crate::ui::{Shared, Theme, chrome, glass, menu, palette};
 use egui::{Id, Key, RichText, Ui, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::BTreeMap;
@@ -1178,6 +1176,10 @@ pub fn show(
                 egui::Layout::top_down_justified(egui::Align::Min),
                 |ui| {
                     ui.set_width(190.0);
+                    let v = ui.visuals_mut();
+                    v.selection.bg_fill = theme.chosen_row();
+                    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
                     for cat in Category::ALL {
                         let count = if q.is_empty() {
                             None
@@ -1241,9 +1243,12 @@ pub fn show(
                                         .color(theme.text),
                                 );
                                 ui.add_space(4.0);
-                                for d in SETTINGS.iter().filter(|d| d.category == state.category) {
-                                    setting_row(ui, d, &mut state.draft, &theme);
-                                }
+                                let defs = SETTINGS.iter().filter(|d| d.category == state.category);
+                                group(ui, &theme, |ui| {
+                                    for d in defs {
+                                        setting_row(ui, d, &mut state.draft, &theme);
+                                    }
+                                });
                             }
                         } else {
                             let mut any = false;
@@ -1277,9 +1282,11 @@ pub fn show(
                                 }
                                 any = true;
                                 ui.label(RichText::new(cat.label()).strong().color(theme.text_dim));
-                                for d in defs {
-                                    setting_row(ui, d, &mut state.draft, &theme);
-                                }
+                                group(ui, &theme, |ui| {
+                                    for d in defs {
+                                        setting_row(ui, d, &mut state.draft, &theme);
+                                    }
+                                });
                                 ui.add_space(8.0);
                             }
                             if !any {
@@ -1324,7 +1331,7 @@ pub fn show(
                 ui.colored_label(theme.error, e);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let b = egui::Button::new(RichText::new("Close").color(egui::Color32::WHITE))
+                let b = egui::Button::new(RichText::new("Close").color(theme.on_accent()))
                     .fill(theme.accent)
                     .min_size(vec2(84.0, 26.0));
                 if ui.add(b).clicked() {
@@ -1430,12 +1437,23 @@ pub fn toggle(ui: &mut Ui, theme: &Theme, on: &mut bool) -> egui::Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let bg = if *on { theme.accent } else { theme.separator };
-    ui.painter().rect_filled(rect, rect.height() / 2.0, bg);
-    let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
-    ui.painter()
-        .circle_filled(egui::pos2(x, rect.center().y), 7.0, egui::Color32::WHITE);
+    chrome::paint_switch(ui, theme, rect, (*on, t), theme.separator, 2.0);
     resp
+}
+
+/// Settings that belong together. On Workspace they are on a raised pane.
+fn group(ui: &mut Ui, theme: &Theme, add: impl FnOnce(&mut Ui)) {
+    match glass::card(theme) {
+        Some(card) => {
+            // Leave room for the scroll bar.
+            card.outer_margin(egui::Margin {
+                right: 10,
+                ..egui::Margin::ZERO
+            })
+            .show(ui, add);
+        }
+        None => add(ui),
+    }
 }
 
 fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {

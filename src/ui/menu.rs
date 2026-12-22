@@ -1,5 +1,5 @@
 //! Shared surfaces and command rows for egui menus.
-use super::{Shared, theme};
+use super::{Shared, glass, theme};
 use crate::commands::CommandId;
 use egui::containers::menu::{MenuState, SubMenu};
 use egui::{
@@ -29,6 +29,20 @@ pub fn style(style: &mut Style) {
 /// A popup can be wider than its trigger (especially a compact combo box).
 /// Measure the rows against the viewport before egui fixes the popup's position.
 fn measure_width<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    if glass::on(ui.ctx()) {
+        // Only buttons are raised, not the rows of a menu.
+        let v = ui.visuals_mut();
+        let accent = v.hyperlink_color;
+        for row in [
+            &mut v.widgets.hovered,
+            &mut v.widgets.active,
+            &mut v.widgets.open,
+        ] {
+            row.weak_bg_fill = accent.gamma_multiply(0.12);
+            row.bg_stroke = Stroke::NONE;
+        }
+        v.selection.bg_fill = v.widgets.open.weak_bg_fill;
+    }
     if !ui.is_sizing_pass() {
         return add(ui);
     }

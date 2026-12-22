@@ -1526,17 +1526,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties && !state.trimming() && state.web.item.is_none() {
-        let frame = egui::Frame::new()
-            .fill(sh.theme.bg)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            // docked at the window's bottom-right corner (rounded with client-side decorations)
-            .corner_radius(crate::ui::chrome::corners_at(
-                ui.ctx(),
-                false,
-                false,
-                false,
-                true,
-            ));
+        let card = crate::ui::glass::card(sh.theme).map(|card| card.outer_margin(8));
+        let flat = card.is_none();
+        let frame = card.unwrap_or_else(|| {
+            egui::Frame::new()
+                .fill(sh.theme.bg)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                // docked at the window's bottom-right corner (rounded with client-side decorations)
+                .corner_radius(crate::ui::chrome::corners_at(
+                    ui.ctx(),
+                    false,
+                    false,
+                    false,
+                    true,
+                ))
+        });
         let body =
             |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
         match sh.cfg.inspector_dock {
@@ -1545,6 +1549,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     .resizable(true)
                     .default_size(230.0)
                     .min_size(60.0)
+                    .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
             }
@@ -1553,6 +1558,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     .resizable(true)
                     .default_size(320.0)
                     .min_size(160.0)
+                    .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
             }

@@ -93,13 +93,12 @@ impl ShellTheme {
             rgb(0xfa, 0xfa, 0xfa)
         };
         if self.glass && window == default {
-            theme.glass = true;
-            (theme.bg, theme.surface, theme.popup) = crate::ui::glass::flat(dark);
+            theme.take_layers();
         }
         theme.text = text;
         theme.selection_text = text;
         theme.text_dim = readable(mix(text, window, 0.45), window, text);
-        theme.separator = mix(theme.bg, text, 0.12);
+        theme.separator = mix(theme.bg, text, if theme.glass { 0.09 } else { 0.12 });
         let usual = f32::from(theme.corner_radius);
         if let Some(menu) = self.menu_radius {
             (theme.menu_radius, theme.dialog_radius) = (menu, menu);
@@ -171,7 +170,7 @@ fn luminance(color: Color32) -> f32 {
 }
 
 /// WCAG contrast, 1 to 21.
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub fn contrast(a: Color32, b: Color32) -> f32 {
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }

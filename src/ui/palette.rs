@@ -79,14 +79,18 @@ pub fn dialog_shell<R>(
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.popup)
-        .stroke(Stroke::new(1.0, theme.separator))
+        .stroke(theme.rim())
         .corner_radius(theme.dialog_radius)
         .inner_margin(egui::Margin::same(6))
         .shadow(egui::Shadow {
             offset: [0, 6],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.dark { 110 } else { 50 }),
+            color: Color32::from_black_alpha(match theme.dark {
+                _ if theme.glass => 36,
+                true => 110,
+                false => 50,
+            }),
         })
 }
 
@@ -236,8 +240,17 @@ pub fn search_field_with_icon(
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
     }
-    let resp = ui
-        .horizontal(|ui| {
+    let field = if theme.glass {
+        egui::Frame::new()
+            .fill(ui.visuals().text_edit_bg_color())
+            .stroke(ui.visuals().selection.stroke)
+            .corner_radius(theme.corner_radius)
+            .inner_margin(egui::Margin::symmetric(4, 0))
+    } else {
+        egui::Frame::NONE
+    };
+    let row = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(icon).color(theme.text_dim).size(15.0));
             egui::TextEdit::singleline(text)
@@ -257,14 +270,18 @@ pub fn search_field_with_icon(
                 .response
                 .response
         })
-        .inner;
+        .inner
+    };
+    let resp = field.show(ui, row).inner;
     if focus || ui.ctx().memory(|m| m.focused().is_none()) {
         resp.request_focus();
     }
     ui.add_space(2.0);
     let r = ui.available_rect_before_wrap();
-    ui.painter()
-        .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    if !theme.glass {
+        ui.painter()
+            .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    }
     ui.add_space(4.0);
     resp
 }

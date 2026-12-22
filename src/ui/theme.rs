@@ -63,6 +63,43 @@ impl Theme {
         radius * self.rounding
     }
 
+    /// Text on the accent color.
+    pub fn on_accent(&self) -> Color32 {
+        let white = !self.glass || crate::shell_theme::contrast(Color32::WHITE, self.accent) >= 4.5;
+        if white {
+            Color32::WHITE
+        } else {
+            Color32::BLACK
+        }
+    }
+
+    /// The border of menus, dialogs and panes.
+    pub fn rim(&self) -> Stroke {
+        let color = if self.glass {
+            self.text.gamma_multiply(0.13)
+        } else {
+            self.separator
+        };
+        Stroke::new(1.0, color)
+    }
+
+    /// The chosen row of a sidebar.
+    pub fn chosen_row(&self) -> Color32 {
+        if self.glass {
+            self.hover
+        } else {
+            self.selection
+        }
+    }
+
+    /// Become the default theme of Workspace: see [`crate::ui::glass`].
+    pub fn take_layers(&mut self) {
+        let layers = crate::ui::glass::flat(self.dark);
+        self.glass = true;
+        (self.bg, self.surface, self.popup) = (layers.window, layers.sheet, layers.menu);
+        self.hover = tint(self.accent, 0.12);
+    }
+
     pub fn cockpit_dark() -> Theme {
         Theme {
             name: "Cockpit Dark".into(),
@@ -685,13 +722,17 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
         for (state, part) in [
             (&mut w.inactive, 0.15),
             (&mut w.hovered, 0.24),
-            (&mut w.active, 0.30),
+            (&mut w.active, 0.10),
             (&mut w.open, 0.20),
         ] {
             state.weak_bg_fill = tint(light, part * more);
             state.bg_stroke = rim;
         }
+        w.hovered.bg_stroke.color = tint(fg, 0.24);
         v.window_stroke = rim;
+        for shadow in [&mut v.window_shadow, &mut v.popup_shadow] {
+            shadow.color = Color32::from_black_alpha(36);
+        }
         let hole = if t.dark {
             Color32::BLACK
         } else {
