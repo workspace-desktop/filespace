@@ -364,14 +364,20 @@ fn on(color: Rgba, below: Color32) -> Color32 {
     color32(color.over(below))
 }
 
-/// `color`, or the next one that is not taken.
-fn unlike(mut color: Color32, taken: &mut Vec<Color32>) -> Color32 {
-    while color != Color32::TRANSPARENT && taken.contains(&color) {
-        let [r, g, b, a] = color.to_array();
-        // Blue is seen the least.
-        let b = if b > 0 { b - 1 } else { a };
-        color = Color32::from_rgba_premultiplied(r, g, b, a);
+/// `color`, or one close to it that is not taken.
+fn unlike(color: Color32, taken: &mut Vec<Color32>) -> Color32 {
+    if color == Color32::TRANSPARENT {
+        return color;
     }
+    let [r, g, b, a] = color.to_array();
+    // Blue is seen the least. There is little of it in a color that can hardly be seen, so that
+    // may have to become stronger.
+    let near = (a..=255).flat_map(|a| {
+        let blues = (0..=b).rev().chain(b..=a);
+        blues.map(move |b| Color32::from_rgba_premultiplied(r, g, b, a))
+    });
+    let color = near.into_iter().find(|near| !taken.contains(near));
+    let color = color.expect("there are more colors than parts");
     taken.push(color);
     color
 }
@@ -530,6 +536,21 @@ mod tests {
         let dark = theme.theme(true, BLUE);
         assert_eq!(dark.bg, stock.theme(true, BLUE).bg);
         assert_eq!(hex(dark.popup), "#101010");
+    }
+
+    #[test]
+    fn there_is_a_color_for_every_part() {
+        for [level, alpha] in [[0, 1], [255, 1], [0, 2], [0, 255], [255, 255]] {
+            let start = Color32::from_rgba_unmultiplied(level, level, level, alpha);
+            let mut taken = Vec::new();
+            for _ in 0..30 {
+                let color = unlike(start, &mut taken);
+                assert_eq!(taken.iter().filter(|other| **other == color).count(), 1);
+                assert!(color.a().abs_diff(start.a()) < 8, "{color:?}");
+            }
+        }
+        let faint = ShellTheme::parse(".theshell-settings button { background: #00000001; }");
+        faint.theme(true, BLUE);
     }
 
     #[test]

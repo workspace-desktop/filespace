@@ -156,11 +156,11 @@ impl Compound {
         let mut new = Self::default();
         let mut rest = text;
         while let Some(first) = rest.chars().next() {
-            let kind = if first.is_alphabetic() { ' ' } else { first };
-            if kind != ' ' {
+            let sign = (!first.is_alphabetic()).then_some(first);
+            if sign.is_some() {
                 rest = &rest[first.len_utf8()..];
             }
-            if kind == ':' {
+            if sign == Some(':') {
                 rest = rest.strip_prefix(':').unwrap_or(rest);
             }
             let end = rest
@@ -169,25 +169,26 @@ impl Compound {
             let (name, after) = rest.split_at(end);
             let name = name.to_owned();
             rest = after;
-            match kind {
-                ' ' => new.widget = Some(name),
-                '.' => new.classes.push(name),
-                '*' if name.is_empty() => {}
-                ':' => {
+            match sign {
+                None => new.widget = Some(name),
+                Some('.') => new.classes.push(name),
+                Some('*') if name.is_empty() => {}
+                Some(':') => {
                     let Some(inside) = rest.strip_prefix('(') else {
                         new.states.push(name);
                         continue;
                     };
                     let (inside, _, after) = cut(inside, ")").unwrap_or((inside, ')', ""));
                     rest = after;
-                    if name == "not" {
+                    // GTK knows no `:not()` with more than one item.
+                    if name == "not" && !inside.trim().contains(char::is_whitespace) {
                         new.not
                             .extend(split(inside, ',').map(|text| Self::parse(text.trim())));
                     } else {
                         new.never = true;
                     }
                 }
-                _ => return Self { never: true, ..new },
+                Some(_) => return Self { never: true, ..new },
             }
         }
         new
@@ -950,5 +951,7 @@ mod tests {
             part,
         );
         look(&"(".repeat(99999), part);
+        let two = "button:not(.a .b), button:not(.a > .b) { background: red; }";
+        assert_eq!(look(two, part).flat(), Rgba::CLEAR);
     }
 }
