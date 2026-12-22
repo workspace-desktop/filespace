@@ -162,7 +162,7 @@ fn menu_radius(css: &str) -> Option<u8> {
             let digits = value.trim().split(|c: char| !c.is_ascii_digit()).next()?;
             digits.parse::<u8>().ok()
         })
-        .last()
+        .next_back()
 }
 
 fn luminance(color: Color32) -> f32 {
