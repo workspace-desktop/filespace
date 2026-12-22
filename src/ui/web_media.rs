@@ -48,6 +48,16 @@ impl Drop for StopOnDrop {
 }
 
 impl Item {
+    fn new(address: Address) -> Self {
+        Self {
+            hosts: vec![address.host()],
+            address,
+            step: Step::Ask,
+            stream: false,
+            moves: 0,
+        }
+    }
+
     /// Where what is shown really came from, after redirects.
     pub fn origin(&self) -> &Address {
         match &self.step {
@@ -57,7 +67,8 @@ impl Item {
     }
 
     fn connect(&mut self, ctx: &egui::Context) {
-        if self.stream {
+        // Nothing to find out: a stream, or a name that says it is for the player.
+        if self.stream || self.address.is_media() {
             self.step = Step::Ready(Ok(Fetched::Media));
             return;
         }
@@ -117,6 +128,16 @@ impl Item {
 /// A file, or an entry of a list, with the hosts it named when the user decided.
 type Place = (PathBuf, Vec<String>);
 
+/// What to do with the chosen entry of a list.
+#[derive(PartialEq, Debug)]
+pub enum Entry {
+    Wait,
+    /// It leads to these other servers.
+    Ask(Vec<String>),
+    Play(PathBuf),
+    Failed(String),
+}
+
 /// What stands between a file and the web.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gate {
@@ -130,6 +151,8 @@ pub enum Gate {
 #[derive(Default)]
 pub struct WebState {
     pub item: Option<Item>,
+    /// The chosen entry of a list, while its server is asked where it leads.
+    entry: Option<(PathBuf, Item)>,
     /// What the user connected in this session.
     allowed: HashSet<Place>,
     /// What is connected now. Selecting a file never connects, even when that is allowed.
@@ -143,13 +166,13 @@ impl WebState {
     pub fn open(&mut self, address: Address) {
         self.never_ask = false;
         self.started = None;
-        self.item = Some(Item {
-            hosts: vec![address.host()],
-            address,
-            step: Step::Ask,
-            stream: false,
-            moves: 0,
-        });
+        self.entry = None;
+        self.item = Some(Item::new(address));
+    }
+
+    pub fn close(&mut self) {
+        self.item = None;
+        self.entry = None;
     }
 
     /// Move the open address along. Returns the downloaded file once there is one.
@@ -202,9 +225,68 @@ impl WebState {
         self.started = Some(place);
     }
 
+    /// Find out where an entry of `list` leads before the player follows it there. The user
+    /// allowed its own server. Nothing is left to ask when all connections are allowed.
+    pub fn follow(
+        &mut self,
+        ctx: &egui::Context,
+        cfg: &Config,
+        list: &Path,
+        target: &Path,
+    ) -> Entry {
+        if cfg.web_access != WebAccess::Ask {
+            self.entry = None;
+        } else if self.entry.as_ref().is_none_or(|(of, _)| of != target) {
+            let address = target.to_str().and_then(Address::parse);
+            self.entry = address.map(|address| {
+                let mut item = Item::new(address);
+                item.connect(ctx);
+                (target.to_path_buf(), item)
+            });
+        }
+        let Some((_, item)) = &mut self.entry else {
+            return Entry::Play(target.to_path_buf());
+        };
+        item.poll();
+        if matches!(item.step, Step::Ask) {
+            let place = (list.to_path_buf(), item.hosts.clone());
+            if !self.allowed.contains(&place) {
+                return Entry::Ask(place.1);
+            }
+            item.connect(ctx);
+        }
+        match &item.step {
+            Step::Ask | Step::Loading { .. } => Entry::Wait,
+            Step::Ready(Ok(Fetched::List(_))) => {
+                Entry::Failed("It is another list. Open its address to see what it holds.".into())
+            }
+            Step::Ready(Ok(_)) => Entry::Play(item.address.as_str().into()),
+            Step::Ready(Err(error)) => Entry::Failed(error.clone()),
+        }
+    }
+
+    /// The user connected the chosen entry of `list` to where it leads.
+    pub fn allow_entry(&mut self, list: &Path, hosts: Vec<String>) {
+        self.allowed.insert((list.to_path_buf(), hosts));
+    }
+
+    /// Another entry is chosen, or the server of this one is asked again.
+    pub fn forget_entry(&mut self) {
+        self.entry = None;
+    }
+
+    /// The servers of the chosen entry, once they were asked.
+    pub fn entry_hosts(&self) -> Option<&[String]> {
+        let (_, item) = self.entry.as_ref()?;
+        (!matches!(item.step, Step::Ask | Step::Ready(Err(_)))).then_some(&item.hosts)
+    }
+
     /// Another file is selected.
     pub fn leave(&mut self, to: &Path) {
-        self.started = self.started.take().filter(|(path, _)| path == to);
+        if self.started.as_ref().is_some_and(|(path, _)| path != to) {
+            self.started = None;
+            self.entry = None;
+        }
     }
 
     /// The card shown instead of web media until the user decides.
@@ -228,6 +310,8 @@ impl WebState {
         let led = address.is_some() && self.item.as_ref().is_some_and(|i| i.stream || i.moves > 0);
         let from = if led {
             "The address you opened leads here."
+        } else if address.is_none() && self.entry.is_some() {
+            "The entry you chose leads here."
         } else {
             "This comes from the web, not from your computer."
         };
@@ -474,6 +558,63 @@ mod tests {
             web.item.as_ref().unwrap().step,
             Step::Ready(Err(_))
         ));
+    }
+
+    #[test]
+    fn an_entry_that_leads_elsewhere_asks_again() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        let mut web = WebState::default();
+        let list = Path::new("/channels.m3u8");
+        let one = Path::new("https://a.test/one");
+        let hosts = |names: &[&str]| -> Vec<String> { names.iter().map(|&n| n.into()).collect() };
+        let answer = |web: &mut WebState, target: &Path, answer| {
+            let mut item = Item::new(Address::parse(target.to_str().unwrap()).unwrap());
+            item.step = Step::Loading {
+                answer: Arc::new(Mutex::new(Some(answer))),
+                _stop: StopOnDrop(Default::default()),
+            };
+            web.entry = Some((target.to_path_buf(), item));
+        };
+        let to = |text| Ok(Fetched::Moved(Address::parse(text).unwrap()));
+
+        answer(&mut web, one, to("https://b.test/x"));
+        let asked = Entry::Ask(hosts(&["b.test"]));
+        assert_eq!(web.follow(&ctx, &cfg, list, one), asked);
+        assert_eq!(web.follow(&ctx, &cfg, list, one), asked, "until answered");
+        assert_eq!(web.entry_hosts(), None, "not connected there yet");
+
+        // A stream that names other servers. One answer is enough for the whole list.
+        let both = hosts(&["a.test", "cdn.test"]);
+        for (target, expected) in [
+            (one, Entry::Ask(both.clone())),
+            (
+                Path::new("https://a.test/two"),
+                Entry::Play("https://a.test/two".into()),
+            ),
+        ] {
+            answer(&mut web, target, Ok(Fetched::MediaFrom(both.clone())));
+            assert_eq!(web.follow(&ctx, &cfg, list, target), expected);
+            web.allow_entry(list, both.clone());
+        }
+        assert_eq!(web.entry_hosts(), Some(&both[..]));
+        let other = Path::new("/other.m3u8");
+        answer(&mut web, one, Ok(Fetched::MediaFrom(both.clone())));
+        assert_eq!(web.follow(&ctx, &cfg, other, one), Entry::Ask(both));
+
+        answer(&mut web, one, Err("It did not answer".to_owned()));
+        let failed = Entry::Failed("It did not answer".into());
+        assert_eq!(web.follow(&ctx, &cfg, list, one), failed);
+
+        // The player takes these itself: a name that says it is a film, and a file.
+        web.forget_entry();
+        for target in ["https://a.test/film.mp4", "/music/song.mp3"] {
+            let play = Entry::Play(target.into());
+            assert_eq!(web.follow(&ctx, &cfg, list, Path::new(target)), play);
+        }
+        cfg.web_access = WebAccess::Allow;
+        assert_eq!(web.follow(&ctx, &cfg, list, one), Entry::Play(one.into()));
+        assert!(web.entry.is_none(), "nothing to ask, so nothing is fetched");
     }
 
     #[test]

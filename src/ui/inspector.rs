@@ -23,7 +23,7 @@ use crate::ui::{
     markdown::{self, Document},
     menu::{self, Row},
     playlist_view::{ListView, Target},
-    web_media::{self, Choice, Gate, Step, WebState},
+    web_media::{self, Choice, Entry as WebEntry, Gate, Step, WebState},
 };
 use crate::workspace::{Destination, Workspace};
 use egui::{
@@ -230,7 +230,7 @@ impl InspectorState {
     }
 
     fn close_web(&mut self) {
-        self.web.item = None;
+        self.web.close();
         self.playback.switch_file(false, false, false);
         self.rt.load = None;
         self.rt.alt_load = None;
@@ -352,7 +352,7 @@ impl InspectorState {
         self.playback.picture = Default::default();
         self.playback.switch_file(false, false, false);
         self.playback.audio.cancel_unfinished();
-        self.web.item = None;
+        self.web.close();
         self.rt.markdown = None;
         self.rt.last_image = None;
         self.rt.font_texture = None;
@@ -1937,12 +1937,13 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
 /// The globe while an entry of a playlist plays from the web.
 fn show_list_online(state: &mut InspectorState) {
     let playback = &state.playback;
-    if playback.web
-        && playback.player.is_some()
+    let asked = state.web.entry_hosts();
+    if (asked.is_some() || playback.web && playback.player.is_some())
         && let Some(target) = playback.list.as_ref().map(ListView::target)
         && let Some(target) = target.get()
     {
-        state.web.online = Some(web_media::online_tip(&target.hosts));
+        let hosts = asked.unwrap_or(&target.hosts);
+        state.web.online = Some(web_media::online_tip(hosts));
     }
 }
 
@@ -2011,6 +2012,7 @@ fn playlist_view(
     let mut view = shown.unwrap_or_else(|| {
         state.playback.stop();
         state.playback.playing = from.is_some();
+        state.web.forget_entry();
         ListView::new(&ctx, list.clone(), from.is_some())
     });
     let mut ended = false;
@@ -2029,12 +2031,20 @@ fn playlist_view(
             state.web.start(path, hosts);
             gate = Gate::Open;
         }
+        let mut entry = match gate {
+            Gate::Open => state.web.follow(&ctx, sh.cfg, path, target),
+            _ => {
+                state.web.forget_entry();
+                WebEntry::Wait
+            }
+        };
         let space = ui.available_rect_before_wrap();
         // A picture gets its shape, sound one line, and the question all it says.
-        let wanted = match (gate, view.picture) {
-            (Gate::Open, true) => space.width() * 9.0 / 16.0 + 110.0,
-            (Gate::Open, false) => 180.0,
-            _ => 235.0,
+        let asks = gate != Gate::Open || matches!(entry, WebEntry::Ask(_) | WebEntry::Failed(_));
+        let wanted = match view.picture {
+            _ if asks => 235.0,
+            true => space.width() * 9.0 / 16.0 + 110.0,
+            false => 180.0,
         };
         let height = wanted.min(space.height() * 0.65);
         let rect = Rect::from_min_size(space.min, vec2(space.width(), height));
@@ -2044,27 +2054,53 @@ fn playlist_view(
         let line = Stroke::new(1.0, sh.theme.separator);
         ui.painter().hline(rect.x_range(), rect.bottom(), line);
         let playback = &mut state.playback;
-        if gate == Gate::Open {
-            let web = !hosts.is_empty();
-            let mut status = playback.start(&ctx, sh, target, true, web).status();
-            ended = playback.playing && status.eof;
-            // Without a title of its own, mpv names the file.
-            let file = target.file_name().map(|name| name.to_string_lossy());
-            if status.title.is_none() || status.title.as_deref() == file.as_deref() {
-                status.title = view.title().map(str::to_owned);
+        match &mut entry {
+            _ if gate != Gate::Open => {
+                playback.stop();
+                if state.web.ask(ui2, sh, rect, hosts, None, gate) == Some(Choice::Connect) {
+                    state.web.start(path, hosts);
+                    playback.playing = true;
+                    ctx.request_repaint();
+                }
             }
-            if status.loaded && view.picture != status.has_video {
-                view.picture = status.has_video;
-                ctx.request_repaint();
+            WebEntry::Wait => {
+                playback.stop();
+                loading(ui2, sh.theme, rect);
             }
-            let video = MediaKind::Video;
-            player_view(ui2, playback, sh, &status, video, None, None, None);
-        } else {
-            playback.stop();
-            if state.web.ask(ui2, sh, rect, hosts, None, gate) == Some(Choice::Connect) {
-                state.web.start(path, hosts);
-                playback.playing = true;
-                ctx.request_repaint();
+            WebEntry::Ask(hosts) => {
+                playback.stop();
+                let choice = state.web.ask(ui2, sh, rect, hosts, None, Gate::Ask);
+                if choice == Some(Choice::Connect) {
+                    state.web.allow_entry(path, std::mem::take(hosts));
+                    playback.playing = true;
+                    ctx.request_repaint();
+                }
+            }
+            WebEntry::Failed(error) => {
+                playback.stop();
+                web_media::card(ui2, sh.theme, rect, "Cannot play this", error, |ui| {
+                    let again = egui::Button::new("Try again").min_size(vec2(140.0, 26.0));
+                    if ui.add(again).clicked() {
+                        state.web.forget_entry();
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            WebEntry::Play(target) => {
+                let web = !hosts.is_empty();
+                let mut status = playback.start(&ctx, sh, target, true, web).status();
+                ended = playback.playing && status.eof;
+                // Without a title of its own, mpv names the file.
+                let file = target.file_name().map(|name| name.to_string_lossy());
+                if status.title.is_none() || status.title.as_deref() == file.as_deref() {
+                    status.title = view.title().map(str::to_owned);
+                }
+                if status.loaded && view.picture != status.has_video {
+                    view.picture = status.has_video;
+                    ctx.request_repaint();
+                }
+                let video = MediaKind::Video;
+                player_view(ui2, playback, sh, &status, video, None, None, None);
             }
         }
     }
