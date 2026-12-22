@@ -107,6 +107,8 @@ pub struct Config {
     /// Which folder icon the file views draw.
     #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
+    /// Draw files with Cockpit's own icons instead of the desktop's icon theme.
+    pub own_file_icons: bool,
     /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
     /// to the desktop font size, so readers can always use it as the effective size.
     pub ui_font_size: f32,
@@ -220,6 +222,7 @@ impl Default for Config {
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
             folder_icons: Default::default(),
+            own_file_icons: true,
             ui_font_size: 13.0,
             ui_font_follow_system: true,
             scroll_speed: 1.0,

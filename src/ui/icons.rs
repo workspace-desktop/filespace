@@ -1,7 +1,9 @@
 //! File-type icons using Phosphor glyphs and per-category colors.
 
 use crate::model::{Entry, EntryKind};
+use crate::ui::file_icon::FileIcon;
 use crate::ui::folder_preview::Front;
+use crate::ui::sysicons::OwnIcon;
 use crate::ui::{Shared, Theme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
@@ -13,6 +15,8 @@ pub enum Category {
     Image,
     Video,
     Audio,
+    Playlist,
+    Model,
     Archive,
     Pdf,
     Code,
@@ -22,6 +26,7 @@ pub enum Category {
     Spreadsheet,
     Presentation,
     Document,
+    Mail,
     Font,
     DiskImage,
     Executable,
@@ -40,43 +45,53 @@ pub fn category_of_ext(ext: &str) -> Category {
         "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif"
         | "tiff" | "tga" | "qoi" | "pbm" | "pgm" | "ppm" | "pnm" | "pam" | "exr" | "hdr"
         | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
-        | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
+        | "cr3" | "nef" | "arw" | "orf" | "rw2" | "raf" | "dng" | "jp2" | "xcf" | "psd" | "kra"
+        | "ora" => Image,
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
-        | "ogv" | "ts_video" | "m3u8" => Video,
+        | "ogv" | "ts_video" | "m2ts" | "vob" | "mxf" => Video,
         "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
-        | "aif" | "mid" | "midi" | "ape" | "m3u" | "pls" => Audio,
+        | "aif" | "mid" | "midi" | "ape" | "mka" | "m4b" | "wv" | "ac3" | "xm" | "s3m" | "it"
+        | "mptm" => Audio,
+        "m3u" | "m3u8" | "pls" | "xspf" | "cue" => Playlist,
+        "obj" | "stl" | "ply" | "gltf" | "glb" | "3mf" | "step" | "stp" | "iges" | "igs"
+        | "blend" | "fbx" | "dae" | "3ds" | "3dm" | "usd" | "usda" | "usdc" | "usdz" | "off"
+        | "amf" | "wrl" | "x3d" | "c4d" | "skp" | "f3d" | "fcstd" | "dwg" | "dxf" | "vox"
+        | "bbmodel" => Model,
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst"
         | "7z" | "rar" | "lz" | "lzma" | "lz4" | "cab" | "ar" | "cpio" | "z" => Archive,
         "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar"
-        | "war" => Package,
+        | "war" | "msix" | "xpi" | "crx" | "vsix" | "nupkg" => Package,
         "pdf" | "xps" | "djvu" => Pdf,
-        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc"
-        | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "kts" | "scala"
-        | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl" | "pm" | "lua" | "r"
-        | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj"
-        | "el" | "lisp" | "scm" | "sql" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
-        | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte" | "cmake"
-        | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed"
-        | "patch" | "diff" => Code,
-        "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "wasm" => Web,
-        "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "sub" | "asc" | "rtf" => {
+        "rs" | "py" | "pyw" | "pyi" | "ipynb" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx"
+        | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt"
+        | "kts" | "scala" | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl"
+        | "pm" | "lua" | "r" | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex"
+        | "exs" | "erl" | "clj" | "el" | "lisp" | "scm" | "sql" | "sh" | "bash" | "zsh"
+        | "fish" | "ps1" | "bat" | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl"
+        | "vue" | "svelte" | "cmake" | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd"
+        | "tcl" | "awk" | "sed" | "patch" | "diff" | "psm1" | "vert" | "frag" | "nix" | "proto"
+        | "graphql" | "gql" | "astro" | "gd" | "groovy" | "tf" => Code,
+        "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "xslt"
+        | "xsd" | "dtd" | "xaml" | "rss" | "atom" | "wasm" => Web,
+        "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "ass" | "sub" | "asc" => {
             Text
         }
         "md" | "markdown" | "mdx" | "org" | "adoc" => Markdown,
         "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "ods" | "fods" | "numbers" => Spreadsheet,
         "ppt" | "pptx" | "odp" | "fodp" | "key" => Presentation,
-        "doc" | "docx" | "odt" | "fodt" | "pages" | "epub" | "mobi" | "azw3" | "wpd" => Document,
-        "ttf" | "otf" | "woff" | "woff2" | "pcf" | "bdf" | "pfb" => Font,
+        "doc" | "docx" | "odt" | "fodt" | "rtf" | "pages" | "wpd" | "epub" | "mobi" | "azw"
+        | "azw3" | "fb2" | "cbz" | "cbr" => Document,
+        "eml" | "msg" | "mbox" => Mail,
+        "ttf" | "otf" | "ttc" | "eot" | "woff" | "woff2" | "pcf" | "bdf" | "pfb" => Font,
         "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd_disk" | "vhdx" | "squashfs"
         | "appimage" => DiskImage,
         "exe" | "msi" | "bin" | "run" | "elf" | "so" | "dll" | "o" | "a" | "ko" | "out" => {
             Executable
         }
-        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf"
-        | "config" | "env" | "properties" | "desktop" | "service" | "rules" | "lock"
-        | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore" | "plist" | "reg" => {
-            Config
-        }
+        "json" | "jsonc" | "json5" | "jsonl" | "ndjson" | "geojson" | "webmanifest" | "toml"
+        | "yaml" | "yml" | "ini" | "cfg" | "conf" | "config" | "env" | "properties" | "desktop"
+        | "service" | "rules" | "lock" | "editorconfig" | "gitignore" | "gitattributes"
+        | "dockerignore" | "plist" | "reg" => Config,
         "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather"
         | "h5" | "hdf5" | "npy" | "npz" => Database,
         "pem" | "crt" | "cer" | "der" | "key_file" | "pub" | "gpg" | "pgp" | "sig" | "p12"
@@ -86,13 +101,17 @@ pub fn category_of_ext(ext: &str) -> Category {
 }
 
 pub fn category(entry: &Entry) -> Category {
+    category_for(entry, &entry.ext())
+}
+
+/// [`category`] for callers that already have `ext`, the entry's extension.
+pub fn category_for(entry: &Entry, ext: &str) -> Category {
     match entry.kind {
         EntryKind::Dir => Category::Folder,
         EntryKind::BrokenLink => Category::BrokenLink,
         EntryKind::Special => Category::Special,
         EntryKind::File => {
-            let ext = entry.ext();
-            let c = category_of_ext(&ext);
+            let c = category_of_ext(ext);
             if c == Category::Other {
                 let lower = entry.name.to_ascii_lowercase();
                 match lower.as_str() {
@@ -165,7 +184,7 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
     use Category::*;
     let rgb = Color32::from_rgb;
     let ext = entry.ext();
-    let (g, c) = match category(entry) {
+    let (g, c) = match category_for(entry, &ext) {
         Folder => return (ph::FOLDER, theme.folder),
         BrokenLink => return (ph::LINK_BREAK, theme.error),
         Special => return (ph::FILE_DASHED, theme.text_dim),
@@ -180,6 +199,8 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
         ),
         Video => (ph::FILE_VIDEO, rgb(0xe8, 0x6a, 0x7a)),
         Audio => (ph::FILE_AUDIO, rgb(0x4e, 0xc9, 0xb8)),
+        Playlist => (ph::PLAYLIST, rgb(0x4e, 0xc9, 0xb8)),
+        Model => (ph::CUBE, rgb(0xc0, 0x8c, 0xe0)),
         Archive => (ph::FILE_ZIP, rgb(0xd8, 0x9c, 0x5a)),
         Package => (ph::PACKAGE, rgb(0xd8, 0x9c, 0x5a)),
         Pdf => (ph::FILE_PDF, rgb(0xe5, 0x5b, 0x55)),
@@ -208,6 +229,7 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
         ),
         Presentation => (ph::FILE_PPT, rgb(0xf0, 0x88, 0x3e)),
         Document => (ph::FILE_DOC, rgb(0x5a, 0x92, 0xe8)),
+        Mail => (ph::ENVELOPE_SIMPLE, rgb(0x5a, 0x92, 0xe8)),
         Font => (ph::TEXT_AA, rgb(0xd0, 0xa8, 0xe0)),
         DiskImage => (ph::DISC, rgb(0xa8, 0xb4, 0xc0)),
         Executable => (ph::APP_WINDOW, rgb(0x7e, 0xd8, 0x8c)),
@@ -243,8 +265,8 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
 /// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
 /// Symlinks get an arrow badge; network mount points get `folder-remote`. No file I/O: lookups
-/// and rasterization run in the background. Folders are drawn with Cockpit's own icon by default,
-/// with a badge for XDG and network folders.
+/// and rasterization run in the background. By default folders and files have Cockpit's own icons
+/// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
     paint_entry_marks(painter, drawn, front, entry, sh, size);
@@ -271,10 +293,15 @@ pub fn paint_entry_shape(
     size: f32,
 ) -> (Rect, Front) {
     let theme = sh.theme;
-    if entry.is_dir()
-        && let Some(colors) = sh.cfg.folder_icons.colors(theme.accent)
-        && let Some(tex) = sh.assets.icons.folder(colors, size)
-    {
+    let own = if entry.is_dir() {
+        let colors = sh.cfg.folder_icons.colors(theme.accent);
+        colors.map(OwnIcon::Folder)
+    } else if sh.cfg.own_file_icons {
+        FileIcon::of(entry).map(OwnIcon::File)
+    } else {
+        None
+    };
+    if let Some(tex) = own.and_then(|icon| sh.assets.icons.own(icon, size)) {
         let drawn = paint_texture(painter, tex, rect.center(), size, Color32::WHITE);
         return (drawn, Front::Own(tex.id()));
     }
@@ -293,7 +320,7 @@ pub fn paint_entry_shape(
     }
 }
 
-/// The badge of Cockpit's own folder icon and the link badge, over what
+/// The badge on Cockpit's own folder icon and the link badge, over what
 /// [`paint_entry_shape`] has drawn.
 pub fn paint_entry_marks(
     painter: &Painter,
@@ -305,9 +332,14 @@ pub fn paint_entry_marks(
 ) {
     let mut shape = drawn;
     if matches!(front, Front::Own(_)) {
-        // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
         let unit = drawn.height() / 128.0;
-        shape.max.y = drawn.top() + 110.0 * unit;
+        if entry.is_dir() {
+            // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
+            shape.max.y = drawn.top() + 110.0 * unit;
+        } else {
+            // The drawings of files stay 10 units away from the edges.
+            shape = drawn.shrink(8.0 * unit);
+        }
         let badge = if is_remote(entry, sh) {
             Some(ph::NETWORK)
         } else {
@@ -543,7 +575,7 @@ pub fn type_label(entry: &Entry) -> String {
         EntryKind::File => {
             let ext = entry.ext();
             if ext.is_empty() {
-                if category(entry) == Category::Executable {
+                if category_for(entry, &ext) == Category::Executable {
                     "Program".into()
                 } else {
                     "File".into()

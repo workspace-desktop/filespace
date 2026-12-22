@@ -20,7 +20,8 @@
 //! them (`SysIcon::symbolic`); themes without a symbolic variant fall back to the colored icon.
 
 use crate::model::{Entry, EntryKind};
-use crate::ui::folder_icon::Colors;
+use crate::ui::file_icon::FileIcon;
+use crate::ui::folder_icon::{self, Colors};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, hash_map};
@@ -30,6 +31,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Upper bound of cached icon textures (LRU).
 const MAX_TEXTURES: usize = 160;
+/// Beyond this many of Cockpit's own icons, those not on screen are dropped.
+const MAX_OWN: usize = 32;
 /// Physical pixel sizes icons are rasterized at (requests round up to the next one).
 const BUCKETS: [u32; 15] = [
     16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 192, 256, 384, 512, 768,
@@ -811,6 +814,22 @@ fn bucket_for(phys: f32) -> u32 {
 
 // ---------------------------------------------------------------------------- service
 
+/// An icon of Cockpit itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OwnIcon {
+    Folder(Colors),
+    File(FileIcon),
+}
+
+impl OwnIcon {
+    fn render(self, px: u32) -> Result<egui::ColorImage, String> {
+        match self {
+            Self::Folder(colors) => render_svg(folder_icon::svg(colors).as_bytes(), px),
+            Self::File(icon) => render_svg(icon.svg().as_bytes(), px),
+        }
+    }
+}
+
 /// A ready theme icon. `symbolic` icons are white masks: paint them with a tint color.
 #[derive(Clone)]
 pub struct SysIcon {
@@ -885,9 +904,8 @@ pub struct SystemIcons {
     tick: u64,
     palette: Option<Palette>,
     palette_ver: u64,
-    /// Cockpit's own folder in `folder_colors`, with the tick of its last use, by physical size.
-    folders: HashMap<u32, (egui::TextureHandle, u64)>,
-    folder_colors: Colors,
+    /// Cockpit's own icons by physical size, with the tick of their last use.
+    own: HashMap<(OwnIcon, u32), (egui::TextureHandle, u64)>,
 }
 
 impl Drop for SystemIcons {
@@ -936,8 +954,7 @@ impl SystemIcons {
             tick: 0,
             palette: None,
             palette_ver: 0,
-            folders: HashMap::new(),
-            folder_colors: Colors::default(),
+            own: HashMap::new(),
         };
         s.spawn_index(true);
         s
@@ -1032,20 +1049,15 @@ impl SystemIcons {
         self.resolve_and_load(&key, px, |db| names_for_key(&key, db))
     }
 
-    /// Cockpit's own folder in the given gradient. Drawn at once: it is one small SVG per size.
-    pub fn folder(&mut self, colors: Colors, px: f32) -> Option<&egui::TextureHandle> {
-        if self.folder_colors != colors {
-            self.folder_colors = colors;
-            self.folders.clear();
-        }
+    /// One of Cockpit's own icons. Drawn at once: each is one small SVG.
+    pub fn own(&mut self, icon: OwnIcon, px: f32) -> Option<&egui::TextureHandle> {
         let px = bucket_for(px * self.ppp);
-        let (tex, last_used) = match self.folders.entry(px) {
+        let (tex, last_used) = match self.own.entry((icon, px)) {
             hash_map::Entry::Occupied(e) => e.into_mut(),
             hash_map::Entry::Vacant(e) => {
-                let svg = crate::ui::folder_icon::svg(colors);
-                let image = render_svg(svg.as_bytes(), px).ok()?;
+                let image = icon.render(px).ok()?;
                 let linear = egui::TextureOptions::LINEAR;
-                let tex = self.ctx.load_texture("cockpit-folder", image, linear);
+                let tex = self.ctx.load_texture("cockpit-icon", image, linear);
                 e.insert((tex, 0))
             }
         };
@@ -1206,10 +1218,10 @@ impl SystemIcons {
 
     /// LRU: keep at most [`MAX_TEXTURES`] ready textures (never ones used in the last frame).
     fn evict(&mut self) {
-        // Zooming leaves sizes of the folder icon behind.
-        if self.folders.len() > 4 {
+        // Zooming and other folders leave icons behind.
+        if self.own.len() > MAX_OWN {
             let last_frame = self.tick.saturating_sub(1);
-            self.folders.retain(|_, (_, used)| *used >= last_frame);
+            self.own.retain(|_, (_, used)| *used >= last_frame);
         }
         if self.ready <= MAX_TEXTURES {
             return;
