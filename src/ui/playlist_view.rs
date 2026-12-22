@@ -13,9 +13,8 @@ const SEARCH_FROM: usize = 12;
 pub struct ListView {
     list: Arc<List>,
     chosen: Option<usize>,
-    /// The hosts of the chosen entry if it is a stream in a file of its own, once that is read.
-    stream: Option<Arc<OnceLock<Vec<String>>>>,
-    /// An entry was chosen and [`Self::chosen`] has not been acted on.
+    target: Arc<OnceLock<Target>>,
+    /// An entry was chosen and has not been started.
     pub pressed: bool,
     /// The last entry that played had a picture, so the next one probably has, too.
     pub picture: bool,
@@ -24,21 +23,24 @@ pub struct ListView {
     found: Option<Vec<u32>>,
 }
 
+/// What the chosen entry plays.
+pub struct Target {
+    /// A file or a web address.
+    pub path: PathBuf,
+    /// The hosts it connects to if it is on the web.
+    pub hosts: Vec<String>,
+}
+
 impl ListView {
     /// A single entry needs no choice. Of a list the user connected to, the first one plays.
     pub fn new(ctx: &egui::Context, list: Arc<List>, play: bool) -> Self {
-        let texts = list
-            .entries
-            .iter()
-            .flat_map(|e| [Some(&*e.title), e.group.as_deref()]);
-        crate::ui::ensure_fonts_for_iter(ctx, texts.flatten());
         let first = play || list.entries.len() == 1;
         let first = first.then(|| playable(&list, 0)).flatten();
         let mut view = Self {
             list,
             chosen: None,
-            stream: None,
-            pressed: false,
+            target: Default::default(),
+            pressed: play,
             picture: false,
             filter: String::new(),
             found: None,
@@ -51,35 +53,32 @@ impl ListView {
 
     fn choose(&mut self, ctx: &egui::Context, at: usize) {
         self.chosen = Some(at);
-        self.stream = match &self.list.entries[at].source {
-            Source::File(path) if playlist::is_playlist_name(path) => Some(read_hosts(ctx, path)),
-            _ => None,
+        self.target = Default::default();
+        let (path, hosts) = match &self.list.entries[at].source {
+            Source::File(path) if playlist::is_playlist_name(path) => {
+                return read_hosts(ctx, path, &self.target);
+            }
+            Source::File(path) => (path.to_path_buf(), Vec::new()),
+            Source::Web(address) => {
+                let host = Address::parse(address).map(|address| address.host());
+                ((&**address).into(), host.into_iter().collect())
+            }
+            Source::Unknown => return,
         };
+        let _ = self.target.set(Target { path, hosts });
     }
 
     pub fn is_for(&self, list: &Arc<List>) -> bool {
         Arc::ptr_eq(&self.list, list)
     }
 
-    /// The path or address that plays, and the hosts it connects to if it is on the web.
-    pub fn chosen(&self) -> Option<(PathBuf, Vec<String>)> {
-        match &self.list.entries[self.chosen?].source {
-            Source::File(path) => {
-                let hosts = match &self.stream {
-                    Some(hosts) => hosts.get()?.clone(),
-                    None => Vec::new(),
-                };
-                Some((path.to_path_buf(), hosts))
-            }
-            Source::Web(address) => {
-                Some(((&**address).into(), vec![Address::parse(address)?.host()]))
-            }
-            Source::Unknown => None,
-        }
+    /// What plays. Empty until an entry is chosen, and while its file is read.
+    pub fn target(&self) -> Arc<OnceLock<Target>> {
+        self.target.clone()
     }
 
-    pub fn title(&self) -> Option<String> {
-        Some(self.list.entries[self.chosen?].title.to_string())
+    pub fn title(&self) -> Option<&str> {
+        Some(&self.list.entries[self.chosen?].title)
     }
 
     /// Move on to the entry after this one, if there is one.
@@ -94,11 +93,22 @@ impl ListView {
 
     fn search(&mut self) {
         let filter = self.filter.trim().to_lowercase();
-        let matches = |text: &str| text.to_lowercase().contains(&filter);
+        // One buffer for all the lower-case copies: a list can have thousands of entries.
+        let mut lower = String::new();
+        let mut matches = |text: &str| {
+            lower.clear();
+            if text.is_ascii() {
+                lower.push_str(text);
+                lower.make_ascii_lowercase();
+            } else {
+                lower.extend(text.chars().flat_map(char::to_lowercase));
+            }
+            lower.contains(&filter)
+        };
         self.found = (!filter.is_empty()).then(|| {
             let entries = self.list.entries.iter().enumerate();
             entries
-                .filter(|(_, e)| matches(&e.title) || e.group.as_deref().is_some_and(matches))
+                .filter(|(_, e)| matches(&e.title) || e.group.as_deref().is_some_and(&mut matches))
                 .map(|(at, _)| at as u32)
                 .collect()
         });
@@ -139,8 +149,14 @@ impl ListView {
             .id_salt("playlist")
             .auto_shrink(false)
             .show_rows(ui, height, count, |ui, rows| {
+                let at = |row| self.found.as_ref().map_or(row, |f| f[row] as usize);
+                let texts = rows.clone().flat_map(|row| {
+                    let entry = &self.list.entries[at(row)];
+                    [Some(&*entry.title), entry.group.as_deref()]
+                });
+                crate::ui::ensure_fonts_for_iter(ui.ctx(), texts.flatten());
                 for row in rows {
-                    let at = self.found.as_ref().map_or(row, |f| f[row] as usize);
+                    let at = at(row);
                     let entry = &self.list.entries[at];
                     if self.row(ui, t, entry, self.chosen == Some(at), height) {
                         clicked = Some(at);
@@ -219,10 +235,10 @@ impl ListView {
     }
 }
 
-/// Read on another thread, because the file may be on a drive that does not answer.
-fn read_hosts(ctx: &egui::Context, path: &Path) -> Arc<OnceLock<Vec<String>>> {
-    let hosts = Arc::new(OnceLock::new());
-    let (answer, ctx, path) = (hosts.clone(), ctx.clone(), path.to_path_buf());
+/// Read a stream on another thread, because its file may be on a drive that does not answer.
+fn read_hosts(ctx: &egui::Context, path: &Path, target: &Arc<OnceLock<Target>>) {
+    let (path, ctx) = (path.to_path_buf(), ctx.clone());
+    let (file, answer) = (path.clone(), target.clone());
     let started = std::thread::Builder::new()
         .name("cockpit-playlist".into())
         .spawn(move || {
@@ -231,16 +247,55 @@ fn read_hosts(ctx: &egui::Context, path: &Path) -> Arc<OnceLock<Vec<String>>> {
                 // The player says what is wrong with anything else.
                 _ => Vec::new(),
             };
-            let _ = answer.set(hosts);
+            let _ = answer.set(Target { path, hosts });
             crate::ui::wake::request(&ctx);
         });
     if started.is_err() {
-        let _ = hosts.set(Vec::new());
+        // The player refuses what is on the web without permission.
+        let _ = target.set(Target {
+            path: file,
+            hosts: Vec::new(),
+        });
     }
-    hosts
 }
 
 /// The first entry from `from` on that the player can open.
 fn playable(list: &List, from: usize) -> Option<usize> {
     (from..list.entries.len()).find(|at| list.entries[*at].source != Source::Unknown)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_ignores_case_in_titles_and_groups() {
+        let entry = |title: &str, group: Option<&str>| Entry {
+            title: title.into(),
+            group: group.map(Into::into),
+            source: Source::Unknown,
+        };
+        let entries = vec![
+            entry("News One", None),
+            entry("\u{dc}BER Uns", Some("Doku")),
+            entry("Kino", Some("NEWS")),
+        ];
+        let list = Arc::new(List {
+            entries,
+            cut: false,
+        });
+        let mut view = ListView::new(&egui::Context::default(), list, true);
+        assert!(view.target().get().is_none(), "nothing here can be played");
+        for (filter, found) in [
+            ("news", Some(vec![0, 2])),
+            (" \u{fc}ber ", Some(vec![1])),
+            ("DOKU", Some(vec![1])),
+            ("none", Some(vec![])),
+            (" ", None),
+        ] {
+            view.filter = filter.into();
+            view.search();
+            assert_eq!(view.found, found, "{filter}");
+        }
+    }
 }

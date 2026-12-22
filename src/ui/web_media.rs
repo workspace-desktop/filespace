@@ -151,12 +151,12 @@ impl WebState {
         if hosts.is_empty() {
             return Gate::Open;
         }
-        let place = (path.to_path_buf(), hosts.to_vec());
+        let this = |place: &Place| place.0 == path && place.1 == hosts;
         match cfg.web_access {
             WebAccess::Off => Gate::Off,
-            _ if self.started.as_ref() == Some(&place) => Gate::Open,
+            _ if self.started.as_ref().is_some_and(this) => Gate::Open,
             WebAccess::Allow => Gate::Press,
-            WebAccess::Ask if self.allowed.contains(&place) => Gate::Press,
+            WebAccess::Ask if self.allowed.iter().any(this) => Gate::Press,
             WebAccess::Ask => Gate::Ask,
         }
     }
@@ -269,6 +269,13 @@ pub fn place(hosts: &[String]) -> String {
     }
 }
 
+/// Whether a list from the web leads back to the website it is `from`. Another server, or a
+/// stream or camera on the same one, is a new question.
+pub fn same_site(from: &Address, target: &Path) -> bool {
+    let target = target.to_str().and_then(Address::parse);
+    target.is_some_and(|to| to.is_page() && to.host() == from.host())
+}
+
 pub fn online_tip(hosts: &[String]) -> String {
     format!("You're connected to the web to view this\n{}", place(hosts))
 }
@@ -293,7 +300,9 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
                 ui.with_layout(left, |ui| {
                     let label = RichText::new(text).color(t.text_dim);
                     ui.add(egui::Label::new(label).truncate())
-                        .on_hover_text(hosts.join("\n"));
+                        .on_hover_ui(|ui| {
+                            ui.label(hosts.join("\n"));
+                        });
                 });
             });
         });
@@ -393,6 +402,20 @@ mod tests {
         assert_eq!(web.gate(file, &more, &cfg), Gate::Open);
         cfg.web_access = WebAccess::Off;
         assert_eq!(web.gate(file, &more, &cfg), Gate::Off);
+    }
+
+    #[test]
+    fn a_list_from_the_web_asks_for_other_servers() {
+        let list = Address::parse("https://tv.test/all.m3u").unwrap();
+        for (target, same) in [
+            ("https://tv.test/1.ts", true),
+            ("https://cdn.test/1.ts", false),
+            ("https://tv.test:8443/1.ts", false),
+            ("rtsp://tv.test/1", false),
+            ("/home/me/1.ts", false),
+        ] {
+            assert_eq!(same_site(&list, Path::new(target)), same, "{target}");
+        }
     }
 
     #[test]

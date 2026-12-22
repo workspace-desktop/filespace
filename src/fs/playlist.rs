@@ -13,6 +13,8 @@ pub const SIZE_LIMIT: usize = 8 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 20_000;
 /// Hosts read from a stream. The question only names the first ones.
 pub const HOST_LIMIT: usize = 32;
+/// Named where a stream leads to a place that is not clear.
+const UNKNOWN_HOST: &str = "an unknown address";
 /// Longest `name:password@host:port` read from a stream.
 const AUTHORITY_LIMIT: usize = 512;
 
@@ -89,10 +91,20 @@ pub fn read(path: &Path) -> Option<Playlist> {
     let mut bytes = Vec::new();
     crate::fs::launch::open_regular_file(path)
         .ok()?
-        .take(SIZE_LIMIT as u64)
+        .take(SIZE_LIMIT as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    parse(&bytes, Origin::Folder(path.parent()?))
+    let cut = bytes.len() > SIZE_LIMIT;
+    bytes.truncate(SIZE_LIMIT);
+    let mut playlist = parse(&bytes, Origin::Folder(path.parent()?));
+    // The player reads on to the end. (A stream without hosts plays without the web at all.)
+    if let Some(Playlist::Stream(hosts)) = &mut playlist
+        && cut
+        && !hosts.is_empty()
+    {
+        hosts.push(UNKNOWN_HOST.to_owned());
+    }
+    playlist
 }
 
 pub fn parse(bytes: &[u8], origin: Origin) -> Option<Playlist> {
@@ -160,6 +172,7 @@ fn parse_m3u(text: &str, origin: Origin) -> List {
                 .push(entry(line, std::mem::take(&mut title), group, origin));
         }
     }
+    list.entries.shrink_to_fit();
     list
 }
 
@@ -188,14 +201,13 @@ struct Groups(std::collections::HashSet<Arc<str>>);
 
 impl Groups {
     fn get(&mut self, name: &str) -> Option<Arc<str>> {
-        let name = clean(name);
+        if let Some(known) = self.0.get(name) {
+            return Some(known.clone());
+        }
+        let name: Arc<str> = clean(name).into();
         if name.is_empty() {
             return None;
         }
-        if let Some(known) = self.0.get(name.as_str()) {
-            return Some(known.clone());
-        }
-        let name: Arc<str> = name.into();
         self.0.insert(name.clone());
         Some(name)
     }
@@ -208,8 +220,11 @@ fn parse_pls(text: &str, origin: Origin) -> List {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim().to_ascii_lowercase();
-        let number = |name| key.strip_prefix(name).and_then(|n| n.parse::<u32>().ok());
+        let number = |name: &str| {
+            let (start, number) = key.trim().split_at_checked(name.len())?;
+            let number = start.eq_ignore_ascii_case(name).then_some(number)?;
+            number.parse::<u32>().ok()
+        };
         let (number, file) = match (number("file"), number("title")) {
             (Some(n), _) => (n, true),
             (_, Some(n)) => (n, false),
@@ -233,32 +248,31 @@ fn parse_pls(text: &str, origin: Origin) -> List {
 }
 
 fn entry(target: &str, title: &str, group: Option<Arc<str>>, origin: Origin) -> Entry {
-    let (source, name) = locate(target, origin);
-    let title = clean(title);
-    Entry {
-        title: if title.is_empty() {
-            clean(&name)
-        } else {
-            title
+    let source = locate(target, origin);
+    let mut title = clean(title);
+    if title.is_empty() {
+        title = match &source {
+            Source::File(path) => path.file_name().map(|name| clean(&name.to_string_lossy())),
+            Source::Web(address) => Address::parse(address).map(|address| clean(&address.name())),
+            Source::Unknown => None,
         }
-        .into(),
+        .unwrap_or_else(|| clean(target));
+    }
+    Entry {
+        title: title.into(),
         group,
         source,
     }
 }
 
-/// What an entry points to, and a name for it.
-fn locate(target: &str, origin: Origin) -> (Source, String) {
-    let web = |address: Address| {
-        let name = address.name();
-        (Source::Web(address.as_str().into()), name)
-    };
-    let unknown = || (Source::Unknown, target.to_owned());
+/// What an entry points to.
+fn locate(target: &str, origin: Origin) -> Source {
+    let web = |address: Address| Source::Web(address.as_str().into());
     if let Some(address) = Address::parse(target) {
         return web(address);
     }
     let folder = match origin {
-        Origin::Web(base) => return base.join(target).map_or_else(unknown, web),
+        Origin::Web(base) => return base.join(target).map_or(Source::Unknown, web),
         Origin::Folder(folder) => folder,
     };
     let path = if target
@@ -267,30 +281,25 @@ fn locate(target: &str, origin: Origin) -> (Source, String) {
     {
         match url::Url::parse(target).map(|url| url.to_file_path()) {
             Ok(Ok(path)) => path,
-            _ => return unknown(),
+            _ => return Source::Unknown,
         }
     } else if target.contains("://") {
-        return unknown();
+        return Source::Unknown;
     } else if target.contains('\\') && !target.contains('/') {
         // Written on Windows.
         folder.join(target.replace('\\', "/"))
     } else {
         folder.join(target)
     };
-    let name = path
-        .file_name()
-        .map_or_else(|| target.into(), |n| n.to_string_lossy());
-    let name = name.into_owned();
-    (Source::File(path.into()), name)
+    Source::File(path.into())
 }
 
 fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    let odd = |c: char| c.is_whitespace() || c.is_control();
+    let text = text.trim_matches(odd).chars();
+    let mut out: String = text.filter(|c| !c.is_control()).take(200).collect();
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// Every host a stream names.
@@ -303,7 +312,7 @@ fn stream_hosts(text: &str) -> Vec<String> {
         }
         for host in remote_hosts(line) {
             let known = host.is_some();
-            let host = host.unwrap_or_else(|| "an unknown address".to_owned());
+            let host = host.unwrap_or_else(|| UNKNOWN_HOST.to_owned());
             if !hosts.contains(&host) {
                 hosts.push(host);
                 if hosts.len() == HOST_LIMIT {
@@ -333,7 +342,7 @@ fn remote_hosts(line: &str) -> impl Iterator<Item = Option<String>> + '_ {
         }
         // `crypto+http:` opens the web too.
         let inner = scheme.rsplit('+').next().unwrap_or_default();
-        let web = ["http", "https"]
+        let web = ["http", "https", "httpproxy", "tcp", "tls"]
             .iter()
             .any(|s| inner.eq_ignore_ascii_case(s));
         let rest = &line[at + 1..];
@@ -424,6 +433,8 @@ mod tests {
             ("http:evil.test/a", "evil.test"),
             ("HTTPS:/evil.test/a", "evil.test"),
             ("crypto+http:evil.test/a", "evil.test"),
+            ("tls:evil.test:443", "evil.test:443"),
+            ("httpproxy:evil.test:80/a", "evil.test"),
             ("http://bank.test,@evil.test/a", unknown),
             ("http://bank.test'@evil.test/a", unknown),
             ("http://bank.test\"@evil.test/a", unknown),
@@ -442,6 +453,15 @@ mod tests {
         }
         let long = format!("http://{}@evil.test/a", "a".repeat(AUTHORITY_LIMIT));
         assert_eq!(hosts(&long), [unknown]);
+
+        // Nor behind more text than is read.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.m3u8");
+        let start = "#EXT-X-TARGETDURATION:4\nhttp://cdn.test/0.ts\n";
+        let filler = "#\n".repeat(SIZE_LIMIT / 2);
+        std::fs::write(&path, format!("{start}{filler}http://evil.test/1.ts\n")).unwrap();
+        let named = Playlist::Stream(vec!["cdn.test".into(), unknown.into()]);
+        assert_eq!(read(&path), Some(named));
     }
 
     #[test]

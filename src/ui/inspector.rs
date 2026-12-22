@@ -22,7 +22,7 @@ use crate::ui::{
     Shared, Theme, chrome,
     markdown::{self, Document},
     menu::{self, Row},
-    playlist_view::ListView,
+    playlist_view::{ListView, Target},
     web_media::{self, Choice, Gate, Step, WebState},
 };
 use crate::workspace::{Destination, Workspace};
@@ -1386,6 +1386,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         state.rt.alt_load = None;
         state.rt.last_image = None;
         state.rt.font_texture = None;
+        state.rt.markdown = None;
         toolbar(ui, state, sh, &path, Tools::default());
         let rect = ui.available_rect_before_wrap();
         message(
@@ -1499,13 +1500,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let markdown = markdown::is_markdown(&path)
         && matches!(insp.map(|i| &i.content), Some(Content::Text(doc)) if doc.text.len() <= markdown::LIMIT);
 
-    if let Some((_, document)) = &state.rt.markdown {
-        let mut hosts = document.hosts(true);
-        if !hosts.is_empty() {
-            let own = state.web.item.as_ref().map(|item| item.address.host());
-            hosts.extend(own.filter(|own| !hosts.contains(own)));
-            state.web.online = Some(web_media::online_tip(&hosts));
-        }
+    if !(markdown && sh.cfg.inspector_markdown) {
+        state.rt.markdown = None;
+    }
+    if let Some((_, document)) = &state.rt.markdown
+        && let hosts = &document.web().connected
+        && !hosts.is_empty()
+    {
+        let own = state.web.item.as_ref().map(|item| item.origin().host());
+        let own = own.filter(|own| !hosts.contains(own));
+        let hosts: Vec<String> = hosts.iter().cloned().chain(own).collect();
+        state.web.online = Some(web_media::online_tip(&hosts));
     }
 
     // ---- toolbar
@@ -1575,7 +1580,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         state.playback.audio.cancel_unfinished();
         state.playback.picture = Default::default();
         state.playback.detail.cancel();
-        playlist_view(ui2, state, sh, &path, list, false);
+        playlist_view(ui2, state, sh, &path, list, None);
         ui.advance_cursor_after_rect(rect);
         return;
     }
@@ -1837,6 +1842,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
     state.rt.alt_load = None;
     state.rt.last_image = None;
     state.rt.font_texture = None;
+    state.rt.markdown = None;
     if matches!(
         item.step,
         Step::Loading { .. } | Step::Ready(Ok(Fetched::Media))
@@ -1859,6 +1865,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
     let Some(item) = &state.web.item else { return };
     let (title, text, retry) = match &item.step {
         Step::Ask => {
+            state.playback.list = None;
             state.playback.player = None;
             let gate = match sh.cfg.web_access {
                 WebAccess::Off => Gate::Off,
@@ -1886,7 +1893,8 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
         }
         Step::Ready(Ok(Fetched::List(list))) => {
             let list = list.clone();
-            playlist_view(ui, state, sh, Path::new(address.as_str()), &list, true);
+            let path = Path::new(address.as_str());
+            playlist_view(ui, state, sh, path, &list, Some(&address));
             return;
         }
         // The Inspector's file views show a download.
@@ -1932,9 +1940,10 @@ fn show_list_online(state: &mut InspectorState) {
     let playback = &state.playback;
     if playback.web
         && playback.player.is_some()
-        && let Some((_, hosts)) = playback.list.as_ref().and_then(ListView::chosen)
+        && let Some(target) = playback.list.as_ref().map(ListView::target)
+        && let Some(target) = target.get()
     {
-        state.web.online = Some(web_media::online_tip(&hosts));
+        state.web.online = Some(web_media::online_tip(&target.hosts));
     }
 }
 
@@ -1954,67 +1963,71 @@ fn markdown_view(
         None => Origin::Folder(key.path.parent().unwrap_or(Path::new("/"))),
     };
     let shown = state.rt.markdown.take().filter(|(shown, _)| shown == key);
-    let mut document = shown.map(|(_, document)| document).unwrap_or_else(|| {
+    let (key, mut document) = shown.unwrap_or_else(|| {
         let loader = state
             .rt
             .pictures
             .get_or_insert_with(|| markdown::Loader::install(&ctx));
-        Document::new(&ctx, loader, text, origin)
+        (key.clone(), Document::new(&ctx, loader, text, origin))
     });
-    let mut hosts = document.hosts(false);
-    if let Some(address) = &address
-        && sh.cfg.web_access != WebAccess::Off
-    {
-        let own = address.host();
-        if sh.cfg.web_access == WebAccess::Allow {
-            document.load_from(&ctx, text, origin, &hosts);
-        } else if hosts.contains(&own) {
-            document.load_from(&ctx, text, origin, std::slice::from_ref(&own));
+    if sh.cfg.web_access == WebAccess::Off {
+        document.disconnect(&ctx, text, origin);
+    } else if document.web().waiting > 0 {
+        let mut hosts = document.web().hosts.clone();
+        if let Some(address) = &address {
+            let own = address.host();
+            if sh.cfg.web_access == WebAccess::Allow {
+                document.load_from(&ctx, text, origin, &hosts);
+            } else if hosts.contains(&own) {
+                document.load_from(&ctx, text, origin, std::slice::from_ref(&own));
+            }
+            hosts.retain(|host| *host != own);
         }
-        hosts.retain(|host| *host != own);
-    }
-    if document.waiting() > 0 {
-        match state.web.gate(&key.path, &hosts, sh.cfg) {
-            Gate::Open => document.load_from(&ctx, text, origin, &hosts),
-            Gate::Off => {}
-            Gate::Ask | Gate::Press => {
-                if web_media::pictures_bar(ui, sh.theme, document.waiting(), &hosts) {
-                    state.web.start(&key.path, &hosts);
-                    ctx.request_repaint();
-                }
+        let waiting = document.web().waiting;
+        if waiting > 0 {
+            if state.web.gate(&key.path, &hosts, sh.cfg) == Gate::Open {
+                document.load_from(&ctx, text, origin, &hosts);
+            } else if web_media::pictures_bar(ui, sh.theme, waiting, &hosts) {
+                state.web.start(&key.path, &hosts);
+                ctx.request_repaint();
             }
         }
     }
     document.show(ui, sh, (&key.path, key.version), text, origin);
-    state.rt.markdown = Some((key.clone(), document));
+    state.rt.markdown = Some((key, document));
 }
 
-/// The entries of a playlist, below the player for the chosen one. `open` when the user already
-/// connected to the web address in `path` to get this list.
+/// The entries of a playlist, below the player for the chosen one. `from` is the web address
+/// the list is from, which the user connected to already.
 fn playlist_view(
     ui: &mut egui::Ui,
     state: &mut InspectorState,
     sh: &mut Shared,
     path: &Path,
     list: &Arc<playlist::List>,
-    open: bool,
+    from: Option<&Address>,
 ) {
     let ctx = ui.ctx().clone();
     let shown = state.playback.list.take().filter(|view| view.is_for(list));
     let mut view = shown.unwrap_or_else(|| {
         state.playback.stop();
-        state.playback.playing = open;
-        ListView::new(&ctx, list.clone(), open)
+        state.playback.playing = from.is_some();
+        ListView::new(&ctx, list.clone(), from.is_some())
     });
-    let gate = |web: &WebState, sh: &Shared, hosts: &[String]| match open {
-        true => Gate::Open,
-        false => web.gate(path, hosts, sh.cfg),
-    };
-    if let Some((target, hosts)) = view.chosen() {
-        let mut gate = gate(&state.web, sh, &hosts);
+    let mut ended = false;
+    let target = view.target();
+    if let Some(Target {
+        path: target,
+        hosts,
+    }) = target.get()
+    {
+        let mut gate = match from {
+            Some(from) if web_media::same_site(from, target) => Gate::Open,
+            _ => state.web.gate(path, hosts, sh.cfg),
+        };
         // Choosing an entry starts it where that is allowed already.
         if std::mem::take(&mut view.pressed) && gate == Gate::Press {
-            state.web.start(path, &hosts);
+            state.web.start(path, hosts);
             gate = Gate::Open;
         }
         let space = ui.available_rect_before_wrap();
@@ -2034,11 +2047,12 @@ fn playlist_view(
         let playback = &mut state.playback;
         if gate == Gate::Open {
             let web = !hosts.is_empty();
-            let mut status = playback.start(&ctx, sh, &target, true, web).status();
+            let mut status = playback.start(&ctx, sh, target, true, web).status();
+            ended = playback.playing && status.eof;
             // Without a title of its own, mpv names the file.
             let file = target.file_name().map(|name| name.to_string_lossy());
             if status.title.is_none() || status.title.as_deref() == file.as_deref() {
-                status.title = view.title();
+                status.title = view.title().map(str::to_owned);
             }
             if status.loaded && view.picture != status.has_video {
                 view.picture = status.has_video;
@@ -2048,15 +2062,14 @@ fn playlist_view(
             player_view(ui2, playback, sh, &status, video, None, None, None);
         } else {
             playback.stop();
-            if state.web.ask(ui2, sh, rect, &hosts, None, gate) == Some(Choice::Connect) {
-                state.web.start(path, &hosts);
+            if state.web.ask(ui2, sh, rect, hosts, None, gate) == Some(Choice::Connect) {
+                state.web.start(path, hosts);
                 playback.playing = true;
                 ctx.request_repaint();
             }
         }
     }
     let playback = &mut state.playback;
-    let ended = playback.playing && playback.player.as_ref().is_some_and(|p| p.status().eof);
     if view.show(ui, sh.theme) || (ended && view.advance(&ctx)) {
         playback.stop();
         playback.playing = true;
@@ -4380,13 +4393,20 @@ mod tests {
             panic!("channels are listed");
         };
         let ctx = egui::Context::default();
-        assert!(ListView::new(&ctx, list.clone(), false).chosen().is_none());
+        assert!(
+            ListView::new(&ctx, list.clone(), false)
+                .target()
+                .get()
+                .is_none()
+        );
         let mut view = ListView::new(&ctx, list, true);
-        let (news, hosts) = view.chosen().unwrap();
-        assert_eq!(news, Path::new("https://news.test/a"));
-        assert_eq!(hosts, ["news.test"]);
+        let news = view.target();
+        assert_eq!(news.get().unwrap().path, Path::new("https://news.test/a"));
+        assert_eq!(news.get().unwrap().hosts, ["news.test"]);
         assert!(view.advance(&ctx));
-        assert_eq!(view.chosen(), Some((dir.path().join("b.mp3"), Vec::new())));
+        let song = view.target();
+        assert_eq!(song.get().unwrap().path, dir.path().join("b.mp3"));
+        assert!(song.get().unwrap().hosts.is_empty());
         assert!(!view.advance(&ctx), "that was the last one");
 
         // A stream in a file of its own says where it connects to before it plays.
@@ -4396,12 +4416,8 @@ mod tests {
         let Content::Playlist(list) = inspect(&songs, false, false, &go).content else {
             panic!("a list with one stream");
         };
-        let view = ListView::new(&ctx, list, false);
-        let hosts = (0..500).find_map(|_| {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-            view.chosen().map(|(_, hosts)| hosts)
-        });
-        assert_eq!(hosts.unwrap(), ["cdn.test"]);
+        let target = ListView::new(&ctx, list, false).target();
+        assert_eq!(target.wait().hosts, ["cdn.test"]);
 
         std::fs::write(&path, "").unwrap();
         assert!(!matches!(

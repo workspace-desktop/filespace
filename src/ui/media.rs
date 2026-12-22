@@ -1239,7 +1239,7 @@ fn run_engine(
     use std::os::unix::ffi::OsStrExt;
     let address = path.to_str().and_then(Address::parse);
     let mut web = address.is_some();
-    let stream = match playlist::read(&path) {
+    let stream = match address.is_none().then(|| playlist::read(&path)).flatten() {
         Some(Playlist::Stream(hosts)) => {
             web |= !hosts.is_empty();
             true

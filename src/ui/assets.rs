@@ -1183,8 +1183,10 @@ fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
         };
     }
     let size = ThumbSize::for_px(key.bucket);
-    // never read or write the cache for files inside the cache itself
-    let cache = q.cache.as_ref().filter(|c| !c.contains(path));
+    // Never read or write the cache for files inside the cache itself, or for downloads,
+    // which leave nothing behind.
+    let cache = q.cache.as_ref();
+    let cache = cache.filter(|c| !c.contains(path) && !crate::fs::web::is_download(path));
     let stamp = FileStamp::of(&meta);
     let uri = thumbnailer::file_uri(path);
     if let Some(c) = cache

@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// Larger files are shown as source: laying one out needs its whole text.
@@ -36,9 +36,10 @@ pub fn is_markdown(path: &Path) -> bool {
 
 /// A Markdown file on show.
 pub struct Document {
-    /// What the viewer lays out.
-    text: String,
+    /// What the viewer lays out, if that is not the file itself.
+    text: Option<String>,
     pictures: Vec<Picture>,
+    web: OnTheWeb,
     loader: Arc<Loader>,
     cache: egui_commonmark::CommonMarkCache,
     found: Option<(Sender<Found>, Receiver<Found>)>,
@@ -55,6 +56,16 @@ impl Drop for Document {
         self.stop.store(true, Ordering::Relaxed);
         self.loader.reset(0);
     }
+}
+
+/// The pictures that are on the web, counted when their state changes.
+#[derive(Default)]
+pub struct OnTheWeb {
+    pub hosts: Vec<String>,
+    /// Those of [`Self::hosts`] that something was loaded from.
+    pub connected: Vec<String>,
+    /// How many pictures wait for [`Document::load_from`].
+    pub waiting: usize,
 }
 
 struct Picture {
@@ -92,8 +103,9 @@ type Found = (usize, Option<File>);
 impl Document {
     pub fn new(ctx: &egui::Context, loader: &Arc<Loader>, text: &str, origin: Origin) -> Self {
         let mut document = Self {
-            text: String::new(),
+            text: None,
             pictures: Vec::new(),
+            web: Default::default(),
             loader: loader.clone(),
             cache: Default::default(),
             found: None,
@@ -101,51 +113,76 @@ impl Document {
             left: Arc::new(AtomicUsize::new(TOTAL_LIMIT)),
             laid_out: None,
         };
-        document.pictures = pictures(text)
-            .take(PICTURE_LIMIT)
-            .filter_map(|image| {
-                Some(Picture {
-                    source: locate(&image.target, origin)?,
-                    wish: image.wish,
-                    state: State::Waiting,
-                })
-            })
-            .collect();
+        let pictures = &mut document.pictures;
+        let shown = rewrite(text, |image| {
+            if pictures.len() == PICTURE_LIMIT {
+                return None;
+            }
+            let source = locate(&image.target, origin)?;
+            let file = matches!(source, Source::File(_));
+            pictures.push(Picture {
+                source,
+                wish: image.wish,
+                state: State::Waiting,
+            });
+            file.then_some(pictures.len() - 1)
+        });
+        document.text = (shown != text).then_some(shown);
         loader.reset(document.pictures.len());
         document.load(ctx, |source| matches!(source, Source::File(_)));
-        document.prepare(text, origin);
+        document.count();
         document
     }
 
-    /// The hosts of the pictures on the web: all of them, or only those `connected` to.
-    pub fn hosts(&self, connected: bool) -> Vec<String> {
-        let mut hosts = Vec::new();
-        for picture in &self.pictures {
-            if connected && matches!(picture.state, State::Waiting) {
-                continue;
-            }
-            if let Source::Web(address) = &picture.source {
-                let host = address.host();
-                if !hosts.contains(&host) {
-                    hosts.push(host);
-                }
-            }
-        }
-        hosts
+    pub fn web(&self) -> &OnTheWeb {
+        &self.web
     }
 
-    /// How many pictures wait for [`Self::load_from`].
-    pub fn waiting(&self) -> usize {
-        let waiting = |p: &&Picture| matches!(p.state, State::Waiting);
-        self.pictures.iter().filter(waiting).count()
+    fn count(&mut self) {
+        self.web = OnTheWeb::default();
+        let add = |hosts: &mut Vec<String>, host: &String| {
+            if !hosts.contains(host) {
+                hosts.push(host.clone());
+            }
+        };
+        for picture in &self.pictures {
+            let Source::Web(address) = &picture.source else {
+                continue;
+            };
+            let host = address.host();
+            add(&mut self.web.hosts, &host);
+            match picture.state {
+                State::Waiting => self.web.waiting += 1,
+                _ => add(&mut self.web.connected, &host),
+            }
+        }
     }
 
     /// Get the pictures from the web, once the user agreed to connect to `hosts`.
     pub fn load_from(&mut self, ctx: &egui::Context, text: &str, origin: Origin, hosts: &[String]) {
         let allowed = |s: &Source| matches!(s, Source::Web(a) if hosts.contains(&a.host()));
         if self.load(ctx, allowed) {
+            self.count();
             self.prepare(text, origin);
         }
+    }
+
+    /// Stop loading pictures from the web. What has arrived stays.
+    pub fn disconnect(&mut self, ctx: &egui::Context, text: &str, origin: Origin) {
+        let loading = |p: &Picture| matches!(p.state, State::Loading);
+        let web = |p: &Picture| matches!(p.source, Source::Web(_));
+        if !self.pictures.iter().any(|p| web(p) && loading(p)) {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        self.stop = Default::default();
+        self.found = None;
+        for picture in self.pictures.iter_mut().filter(|p| loading(p)) {
+            picture.state = State::Waiting;
+        }
+        self.load(ctx, |source| matches!(source, Source::File(_)));
+        self.count();
+        self.prepare(text, origin);
     }
 
     /// Find the size of the wanted pictures that wait, downloading them if needed.
@@ -163,22 +200,23 @@ impl Document {
         let web = jobs.iter().any(|(_, s)| matches!(s, Source::Web(_)));
         let workers = if web { jobs.len().min(WORKERS) } else { 1 };
         let jobs = Arc::new(Mutex::new(jobs));
+        // Reading the system's certificates takes a while: once is enough.
+        let client = Arc::new(OnceLock::new());
         let (out, _) = self.found.get_or_insert_with(channel);
         for _ in 0..workers {
             let (jobs, out, ctx) = (jobs.clone(), out.clone(), ctx.clone());
-            let (stop, left) = (self.stop.clone(), self.left.clone());
+            let (stop, left, client) = (self.stop.clone(), self.left.clone(), client.clone());
             // Without a thread the pictures stay empty, which is no worse than a slow one.
             let _ = std::thread::Builder::new()
                 .name("markdown-pictures".into())
                 .spawn(move || {
-                    let client = web.then(|| Client::new().ok()).flatten();
                     loop {
                         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some((n, source)) = job else { return };
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        let file = get(source, client.as_ref(), &stop, &left);
+                        let file = get(source, &client, &stop, &left);
                         let _ = out.send((n, file));
                         crate::ui::wake::request(&ctx);
                     }
@@ -190,7 +228,7 @@ impl Document {
     /// Write the text the viewer gets, with a description for each picture it cannot show.
     fn prepare(&mut self, text: &str, origin: Origin) {
         let mut next = 0;
-        self.text = rewrite(text, |image| {
+        let shown = rewrite(text, |image| {
             // The same order and filter as in `new`.
             let known = next < self.pictures.len()
                 && locate(&image.target, origin).as_ref() == Some(&self.pictures[next].source);
@@ -203,6 +241,7 @@ impl Document {
                 State::Waiting | State::Failed => None,
             }
         });
+        self.text = (shown != text).then_some(shown);
         self.cache = Default::default();
         self.laid_out = None;
     }
@@ -227,7 +266,7 @@ impl Document {
                 id,
                 ui,
                 &mut self.cache,
-                &self.text,
+                self.text.as_deref().unwrap_or(text),
             );
             self.fill(ui, sh, all);
             if changed {
@@ -341,7 +380,7 @@ impl Picture {
 
 fn get(
     source: Source,
-    client: Option<&Client>,
+    client: &OnceLock<Option<Client>>,
     stop: &AtomicBool,
     left: &AtomicUsize,
 ) -> Option<File> {
@@ -349,7 +388,8 @@ fn get(
         Source::File(path) => (path, None),
         Source::Web(address) => {
             let limit = left.load(Ordering::Relaxed).min(DOWNLOAD_LIMIT);
-            match client?.fetch(&address, limit, stop).ok()? {
+            let client = client.get_or_init(|| Client::new().ok());
+            match client.as_ref()?.fetch(&address, limit, stop).ok()? {
                 Fetched::File { path, folder, .. } => (path, Some(folder)),
                 _ => return None,
             }
@@ -358,8 +398,8 @@ fn get(
     let data = std::fs::metadata(&path).ok()?;
     if folder.is_some() {
         let len = data.len() as usize;
-        let _ = left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-            Some(left.saturating_sub(len))
+        left.update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            left.saturating_sub(len)
         });
     }
     Some(File {
@@ -478,16 +518,6 @@ struct Image {
     target: String,
     description: String,
     wish: [Option<f32>; 2],
-}
-
-/// The pictures of a file in the order [`rewrite`] meets them.
-fn pictures(text: &str) -> impl Iterator<Item = Image> {
-    let mut images = Vec::new();
-    replace_pictures(text, &mut |image| {
-        images.push(std::mem::take(image));
-        String::new()
-    });
-    images.into_iter()
 }
 
 /// The text to lay out. `number` says which picture to show in a place; without a number it
@@ -710,8 +740,12 @@ mod tests {
         let text = "![a](one.png) <img alt='b \"]c' width=\"40\" src='https://x.test/2.png?a=1&amp;b=2'>\n\n\
                     ![no](ftp://x.test/3.png)\n\n<p align=center>\n  <IMG src=/4.png height=20px>\n</p>\n\n\
                     ![fake](cockpit-picture://7)\n";
-        let images: Vec<Image> = pictures(text).collect();
-        let targets: Vec<&str> = images.iter().map(|i| &*i.target).collect();
+        let mut images = Vec::new();
+        rewrite(text, |image| {
+            images.push((image.target.clone(), image.description.clone(), image.wish));
+            None
+        });
+        let targets: Vec<&str> = images.iter().map(|i| &*i.0).collect();
         assert_eq!(
             targets,
             [
@@ -722,9 +756,9 @@ mod tests {
                 "cockpit-picture://7",
             ]
         );
-        assert_eq!(images[1].description, "b \"]c");
-        assert_eq!(images[1].wish, [Some(40.0), None]);
-        assert_eq!(images[3].wish, [None, Some(20.0)]);
+        assert_eq!(images[1].1, "b \"]c");
+        assert_eq!(images[1].2, [Some(40.0), None]);
+        assert_eq!(images[3].2, [None, Some(20.0)]);
 
         let mut n = 0;
         let shown = rewrite(text, |image| {
@@ -774,9 +808,9 @@ mod tests {
         let ctx = egui::Context::default();
         let loader = Loader::install(&ctx);
         let mut document = Document::new(&ctx, &loader, text, origin);
-        assert_eq!(document.waiting(), 1);
-        assert_eq!(document.hosts(false), ["x.test"]);
-        assert!(document.hosts(true).is_empty(), "not connected");
+        assert_eq!(document.web().waiting, 1);
+        assert_eq!(document.web().hosts, ["x.test"]);
+        assert!(document.web().connected.is_empty(), "not connected");
         let started = std::time::Instant::now();
         while document
             .pictures
@@ -789,10 +823,20 @@ mod tests {
         }
         let icon = ph::IMAGE;
         assert_eq!(
-            document.text,
+            document.text.as_deref().unwrap(),
             format!("![a](cockpit-picture://0) {icon} b {icon} gone")
         );
         assert_eq!(loader.slots.lock().unwrap()[0].size, Some(vec2(30.0, 20.0)));
+        // Turning the web off while something loads: what is there stays, the rest waits again.
+        document.pictures[1].state = State::Loading;
+        document.count();
+        assert_eq!(document.web().connected, ["x.test"]);
+        let stop = document.stop.clone();
+        document.disconnect(&ctx, text, origin);
+        assert!(stop.load(Ordering::Relaxed) && !document.stop.load(Ordering::Relaxed));
+        assert!(matches!(document.pictures[0].state, State::Ready(_)));
+        assert_eq!(document.web().waiting, 1);
+        assert!(document.web().connected.is_empty());
         document.pictures[0].wish = [Some(60.0), None];
         assert_eq!(document.pictures[0].shown_size([30, 20]), vec2(60.0, 40.0));
     }

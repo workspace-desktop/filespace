@@ -4,8 +4,8 @@
 //! Nothing here connects on its own. The Inspector asks first (see [`WebAccess`]) and calls
 //! [`Client::fetch`] or starts a player with web access only after consent.
 use crate::fs::playlist::{self, List, Origin, Playlist};
-use std::io::Read;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -135,23 +135,19 @@ impl Address {
 
 /// Undo the `%20` form of names in addresses.
 pub fn decode_name(segment: &str) -> String {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
-        if bytes[i] == b'%'
-            && let Some(high) = bytes.get(i + 1).copied().and_then(hex)
-            && let Some(low) = bytes.get(i + 2).copied().and_then(hex)
-        {
-            out.push(high << 4 | low);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    let bytes = crate::fs::clipboard::percent_decode(segment);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Folders for downloads start with this.
+const DOWNLOADS: &str = "cockpit-web-";
+
+/// Whether [`Client::fetch`] made this file. It goes away with the view, so nothing about it
+/// should stay on the disk.
+pub fn is_download(path: &Path) -> bool {
+    path.parent()
+        .and_then(Path::file_name)
+        .is_some_and(|folder| folder.as_encoded_bytes().starts_with(DOWNLOADS.as_bytes()))
 }
 
 /// How an address turned out once it answered.
@@ -218,46 +214,57 @@ impl Client {
         };
         let origin = Address::parse(&response.get_uri().to_string());
         let origin = origin.unwrap_or_else(|| address.clone());
-        let mut body = response.body_mut().as_reader();
-        let mut data = Vec::new();
-        let mut chunk = vec![0; 64 * 1024];
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err("Cancelled".into());
-            }
-            let n = body
-                .read(&mut chunk)
-                .map_err(|e| format!("The connection to {host} broke off: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            if data.len() + n > limit {
-                return Err(format!(
-                    "Too large to show (over {})",
-                    crate::query::format_size(limit as u64)
-                ));
-            }
-            data.extend_from_slice(&chunk[..n]);
+        let too_large = || {
+            let limit = crate::query::format_size(limit as u64);
+            format!("Too large to show (over {limit})")
+        };
+        if response.body().content_length() > Some(limit as u64) {
+            return Err(too_large());
         }
+        let mut body = response.body_mut().as_reader();
+        let mut download = |out: &mut dyn Write| {
+            let mut chunk = vec![0; 64 * 1024];
+            let mut len = 0;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".to_owned());
+                }
+                let n = body
+                    .read(&mut chunk)
+                    .map_err(|e| format!("The connection to {host} broke off: {e}"))?;
+                if n == 0 {
+                    return Ok(());
+                }
+                len += n;
+                if len > limit {
+                    return Err(too_large());
+                }
+                out.write_all(&chunk[..n]).map_err(not_kept)?;
+            }
+        };
         let Shown::File(ext) = shown else {
+            let mut data = Vec::new();
+            download(&mut data)?;
             return Ok(match playlist::parse(&data, Origin::Web(&origin)) {
                 Some(Playlist::List(list)) => Fetched::List(list),
                 // The player reads a stream itself, again and again while it runs.
                 _ => Fetched::Media,
             });
         };
-        let save = || -> std::io::Result<Fetched> {
-            let folder = tempfile::Builder::new().prefix("cockpit-web-").tempdir()?;
-            let path = folder.path().join(file_name(&address.name(), &ext));
-            std::fs::write(&path, data)?;
-            Ok(Fetched::File {
-                path,
-                origin,
-                folder,
-            })
-        };
-        save().map_err(|e| format!("Could not keep the download: {e}"))
+        let folder = tempfile::Builder::new().prefix(DOWNLOADS).tempdir();
+        let folder = folder.map_err(not_kept)?;
+        let path = folder.path().join(file_name(&address.name(), &ext));
+        download(&mut std::fs::File::create(&path).map_err(not_kept)?)?;
+        Ok(Fetched::File {
+            path,
+            origin,
+            folder,
+        })
     }
+}
+
+fn not_kept(error: std::io::Error) -> String {
+    format!("Could not keep the download: {error}")
 }
 
 fn agent() -> Result<ureq::Agent, String> {
@@ -326,17 +333,7 @@ fn shown_as(mime: &str, ext: &str) -> Shown {
     let image = |ext: &str| {
         matches!(
             ext,
-            "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "bmp"
-                | "svg"
-                | "ico"
-                | "tif"
-                | "tiff"
-                | "avif"
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "tif" | "tiff"
         )
     };
     let text = |ext: &str| {
@@ -381,7 +378,6 @@ fn shown_as(mime: &str, ext: &str) -> Shown {
         "image/webp" => Shown::File("webp".into()),
         "image/bmp" => Shown::File("bmp".into()),
         "image/svg+xml" => Shown::File("svg".into()),
-        "image/avif" => Shown::File("avif".into()),
         "image/tiff" => Shown::File("tiff".into()),
         "image/x-icon" | "image/vnd.microsoft.icon" => Shown::File("ico".into()),
         "text/markdown" | "text/x-markdown" => Shown::File("md".into()),
@@ -617,6 +613,7 @@ mod tests {
                 b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n0.ts\n",
             ),
             b"ICY 200 OK\r\nicy-name: Radio\r\n\r\nxx".to_vec(),
+            response("200 OK\r\nContent-Type: image/png", &[0; 101]),
             response("302 Found\r\nLocation: /docs/README.md", b""),
             response("200 OK\r\nContent-Type: text/markdown", b"![](a.png)"),
         ]);
@@ -627,6 +624,7 @@ mod tests {
         };
         assert_eq!(path.file_name().unwrap(), "README.md");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Hi");
+        assert!(is_download(&path) && !is_download(Path::new("/home/me/README.md")));
         drop(folder);
         assert!(!path.exists(), "the download goes away with the view");
         assert!(matches!(get("/page"), Ok(Fetched::Page)));
@@ -640,11 +638,12 @@ mod tests {
         assert_eq!(list.entries[0].source, live);
         assert!(matches!(get("/a.m3u8"), Ok(Fetched::Media)));
         assert!(matches!(get("/radio"), Ok(Fetched::Media)));
+        assert!(get("/big.png").is_err_and(|e| e.contains("Too large")));
         let Ok(Fetched::File { origin, .. }) = get("/latest") else {
             panic!("a redirect should be followed");
         };
         assert_eq!(origin.as_str(), format!("{base}/docs/README.md"));
-        assert_eq!(server.join().unwrap(), 9);
+        assert_eq!(server.join().unwrap(), 10);
         // A media name goes straight to the player, without a request.
         assert!(matches!(get("/a.mp4"), Ok(Fetched::Media)));
     }
