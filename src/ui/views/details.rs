@@ -78,32 +78,71 @@ impl Widths {
     }
 }
 
+/// Where the columns were when a drag began.
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<[(Col, f32, f32)]>);
+
 const MIN_NAME: f32 = 140.0;
+/// The narrowest any other column gets.
+const MIN_COL: f32 = 48.0;
 
 /// Column x ranges (relative to the left edge) for the available width.
-/// In a narrow panel the metadata columns shrink (down to half their width) so Name keeps
-/// `MIN_NAME` and Size stays visible.
+/// In a narrow panel the metadata columns give up what they have above `MIN_COL`, so Name
+/// keeps `MIN_NAME` and Size stays visible.
 fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
-    let others: f32 = cols.iter().map(|c| w.get(*c)).sum();
-    let scale = if others > 0.0 && avail - others < MIN_NAME {
-        ((avail - MIN_NAME) / others).clamp(0.5, 1.0)
+    let others = || cols.iter().filter(|c| **c != Col::Name).map(|c| w.get(*c));
+    let missing = others().sum::<f32>() + MIN_NAME - avail;
+    let spare: f32 = others().map(|w| (w - MIN_COL).max(0.0)).sum();
+    let part = if spare > 0.0 {
+        (missing / spare).clamp(0.0, 1.0)
     } else {
-        1.0
+        0.0
     };
-    let name_w = (avail - others * scale).max(MIN_NAME);
+    let shown = |w: f32| (w - (w - MIN_COL).max(0.0) * part).floor();
+    let name = (avail - others().map(shown).sum::<f32>()).max(MIN_NAME);
     let mut x = 0.0;
     cols.iter()
         .map(|&c| {
             let cw = if c == Col::Name {
-                name_w
+                name
             } else {
-                (w.get(c) * scale).floor()
+                shown(w.get(c))
             };
             let r = (c, x, x + cw);
             x += cw;
             r
         })
         .collect()
+}
+
+/// The widths after the line on the left of column `line` was dragged `dx` from where it was in
+/// `lay`. The line stays under the pointer: the column on the side it leaves grows, and the
+/// nearest one on the other side shrinks. Once that is at its narrowest, the next one does.
+fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Widths {
+    let mut shown: Vec<f32> = lay.iter().map(|(_, x0, x1)| x1 - x0).collect();
+    let (grows, shrink): (_, Vec<_>) = if dx > 0.0 {
+        (line - 1, (line..lay.len()).collect())
+    } else {
+        (line, (0..line).rev().collect())
+    };
+    let mut left = dx.abs();
+    for i in shrink {
+        let least = if lay[i].0 == Col::Name {
+            MIN_NAME
+        } else {
+            MIN_COL
+        };
+        let part = (shown[i] - least).clamp(0.0, left);
+        shown[i] -= part;
+        shown[grows] += part;
+        left -= part;
+    }
+    for ((c, ..), shown) in lay.iter().zip(shown) {
+        if let Some(w) = w.get_mut(*c) {
+            *w = shown;
+        }
+    }
+    w
 }
 
 /// Convenience entry point (panel.rs uses `show_with` with the panel's own environment).
@@ -174,7 +213,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         hdr.bottom() - 0.5,
         Stroke::new(1.0, theme.separator),
     );
-    for &(c, x0, x1) in &lay {
+    for (i, &(c, x0, x1)) in lay.iter().enumerate() {
         let r = Rect::from_x_y_ranges(hdr.left() + x0..=hdr.left() + x1, hdr.y_range());
         let resp = ui.interact(r, Id::new(("details_hdr", tab.id, c as u8)), Sense::click());
         if c == Col::Name {
@@ -262,7 +301,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             sh.run(cmd);
         }
         if c != Col::Name {
-            // resize handle on the left edge of each metadata column
+            // the line to the column before it can be dragged
             painter.vline(
                 r.left(),
                 r.y_range().shrink(8.0),
@@ -270,15 +309,24 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             );
             let hr =
                 Rect::from_center_size(egui::pos2(r.left(), r.center().y), vec2(7.0, header_h));
-            let h = ui.interact(hr, Id::new(("details_resize", c as u8)), Sense::drag());
+            let h = ui.interact(
+                hr,
+                Id::new(("details_resize", tab.id, c as u8)),
+                Sense::drag(),
+            );
             if h.hovered() || h.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
-            if h.dragged() {
-                if let Some(wm) = widths.get_mut(c) {
-                    *wm = (*wm - h.drag_delta().x).clamp(48.0, 800.0);
-                }
+            if let Some(moved) = h.total_drag_delta() {
+                // From the start of the drag, so going back undoes it.
+                let start: Lines = ui.ctx().data_mut(|d| {
+                    let start = d.get_temp_mut_or_insert_with(h.id, || Lines(lay.clone().into()));
+                    start.clone()
+                });
+                widths = drag_line(&start.0, i, moved.x, widths);
                 ui.ctx().data_mut(|d| d.insert_temp(widths_id, widths));
+            } else if h.drag_stopped() {
+                ui.ctx().data_mut(|d| d.remove_temp::<Lines>(h.id));
             }
         }
     }
@@ -679,4 +727,65 @@ fn max_visible_size(ui: &Ui, tab: &Tab, items: &[&Entry], sh: &Shared) -> u64 {
         )
     });
     max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLS: [Col; 4] = [Col::Name, Col::Modified, Col::Type, Col::Size];
+
+    fn shown(w: &Widths, avail: f32) -> Vec<f32> {
+        let lay = layout(&COLS, w, avail);
+        lay.iter().map(|(_, x0, x1)| x1 - x0).collect()
+    }
+
+    #[test]
+    fn columns_fill_a_panel_of_any_width() {
+        for avail in [284.0, 300.0, 397.0, 498.0, 900.0] {
+            for modified in [48.0, 128.0, 700.0] {
+                let w = Widths {
+                    modified,
+                    ..Default::default()
+                };
+                let shown = shown(&w, avail);
+                assert_eq!(shown.iter().sum::<f32>(), avail, "{avail} {modified}");
+                assert!(shown[0] >= MIN_NAME && shown[1..].iter().all(|w| *w >= MIN_COL));
+            }
+        }
+        // Nothing is left to give, and a panel this narrow cuts off Size.
+        assert_eq!(shown(&Widths::default(), 200.0), [140.0, 48.0, 48.0, 48.0]);
+    }
+
+    #[test]
+    fn a_line_follows_the_pointer_and_leaves_the_far_columns_alone() {
+        for avail in [397.0, 900.0] {
+            let w = Widths::default();
+            let lay = layout(&COLS, &w, avail);
+            for line in 1..COLS.len() {
+                for dx in [-20.0, 15.0] {
+                    let after = layout(&COLS, &drag_line(&lay, line, dx, w), avail);
+                    // Name is almost at its narrowest in the narrow one.
+                    let room = if line == 1 { lay[0].2 - MIN_NAME } else { 40.0 };
+                    for other in 1..COLS.len() {
+                        let moved = if other == line { dx.max(-room) } else { 0.0 };
+                        assert_eq!(after[other].1, lay[other].1 + moved, "{avail} {line} {dx}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_drag_takes_from_one_column_after_the_other() {
+        let w = Widths::default();
+        let lay = layout(&COLS, &w, 600.0);
+        assert_eq!(shown(&w, 600.0), [242.0, 128.0, 120.0, 110.0]);
+        let right = drag_line(&lay, 1, 100.0, w);
+        assert_eq!(shown(&right, 600.0), [342.0, 48.0, 100.0, 110.0]);
+        let left = drag_line(&lay, 3, -500.0, w);
+        assert_eq!(shown(&left, 600.0), [140.0, 48.0, 48.0, 364.0]);
+        let back = drag_line(&lay, 1, 0.0, right);
+        assert_eq!(shown(&back, 600.0), shown(&w, 600.0));
+    }
 }

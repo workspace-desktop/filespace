@@ -76,6 +76,10 @@ First public version (0.1.0), not yet tagged.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
 - Media files can no longer make the playback process connect to the web by themselves.
+- Dragging a line between two columns in Details moves that line with the pointer, in narrow
+  panels too. The columns next to it change, and the others keep their width.
+- The edges of the sidebar, the Inspector and its properties can be dragged from both sides,
+  and the sidebar and Inspector sizes in Options take effect.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
