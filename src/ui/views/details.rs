@@ -265,8 +265,19 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 Align2::LEFT_CENTER,
             )
         };
-        let tr = painter.text(pos, align, c.label(), env.small.clone(), color);
-        if active || (resp.hovered() && sortable) {
+        let arrow_w = 5.0 + env.small.size;
+        let mut room = if right {
+            pos.x - r.left()
+        } else {
+            r.right() - 2.0 - pos.x
+        };
+        if active {
+            room -= arrow_w;
+        }
+        let label = painter.layout_job(plain_job(c.label(), color, &env.small, room));
+        let tr = align.anchor_size(pos, label.size());
+        painter.galley(tr.min, label, color);
+        if active || (resp.hovered() && sortable && tr.width() + arrow_w <= room) {
             // sort arrow: the current direction, or a faint hint of what a click would do
             let asc = if active {
                 tab.prefs.sort.ascending
@@ -836,6 +847,7 @@ mod tests {
                 }
             });
             out.textures_delta.clear();
+            out.shapes
         };
         let line = |pane: usize, col: Col| {
             let id = Id::new(("details_resize", ids[pane], col as u8));
@@ -875,6 +887,23 @@ mod tests {
             let moved = line(pane, col).x - from.x;
             assert!((moved - dx).abs() <= 1.0, "{pane} {col:?} {dx}: {moved}");
         }
+
+        // The headings stay in their columns, however narrow those get.
+        let from = line(0, Col::Modified);
+        let to = from + vec2(300.0, 0.0);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut tabs, vec![press(from, true)]);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut tabs, vec![press(to, false)]);
+        let shapes = frame(&mut tabs, vec![]);
+        let [modified, kind] = [Col::Modified, Col::Type].map(|col| line(0, col).x);
+        assert_eq!(kind - modified, MIN_COL);
+        let heading = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Modified" => Some(t.visual_bounding_rect()),
+            _ => None,
+        });
+        let heading = heading.unwrap();
+        assert!(heading.left() > modified && heading.right() < kind);
 
         // Folder appears while the line of Size is held, which must not move anything else.
         let from = line(0, Col::Size);
