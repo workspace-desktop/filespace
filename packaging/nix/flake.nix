@@ -50,6 +50,7 @@
             postInstall = ''
               install -Dm644 packaging/cockpit.desktop $out/share/applications/cockpit.desktop
               install -Dm644 packaging/cockpit.svg $out/share/icons/hicolor/scalable/apps/cockpit.svg
+              install -m644 packaging/icons/*.svg $out/share/icons/hicolor/scalable/apps/
               install -Dm644 packaging/cockpit.metainfo.xml \
                 $out/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
               wrapProgram $out/bin/cockpit \

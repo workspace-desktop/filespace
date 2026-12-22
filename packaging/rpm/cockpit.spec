@@ -46,6 +46,7 @@ web console package (cockpit / cockpit-files). Installs /usr/bin/cockpit.
 install -Dm755 "%{_sourcedir}/cockpit" "%{buildroot}%{_bindir}/cockpit"
 install -Dm644 "%{_sourcedir}/cockpit.desktop" "%{buildroot}%{_datadir}/applications/cockpit.desktop"
 install -Dm644 "%{_sourcedir}/cockpit.svg" "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/cockpit.svg"
+install -m644 "%{_sourcedir}"/cockpit-*.svg "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/"
 install -Dm644 "%{_sourcedir}/cockpit.metainfo.xml" \
     "%{buildroot}%{_datadir}/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
 install -Dm644 "%{_sourcedir}/LICENSE" "%{buildroot}%{_licensedir}/%{name}/LICENSE"
@@ -56,7 +57,7 @@ install -Dm644 "%{_sourcedir}/README.md" "%{buildroot}%{_docdir}/%{name}/README.
 %doc %{_docdir}/%{name}/README.md
 %{_bindir}/cockpit
 %{_datadir}/applications/cockpit.desktop
-%{_datadir}/icons/hicolor/scalable/apps/cockpit.svg
+%{_datadir}/icons/hicolor/scalable/apps/cockpit*.svg
 %{_datadir}/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
 
 %changelog

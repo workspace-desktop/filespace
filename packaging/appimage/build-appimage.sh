@@ -26,6 +26,7 @@ install -m644 "$REPO/packaging/cockpit.desktop" "$APPDIR/cockpit.desktop"
 install -m644 "$REPO/packaging/cockpit.desktop" "$APPDIR/usr/share/applications/cockpit.desktop"
 install -m644 "$REPO/packaging/cockpit.svg" "$APPDIR/cockpit.svg"
 install -m644 "$REPO/packaging/cockpit.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+install -m644 "$REPO"/packaging/icons/*.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
 ln -sf cockpit.svg "$APPDIR/.DirIcon"
 install -m644 "$REPO/packaging/cockpit.metainfo.xml" \
     "$APPDIR/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"

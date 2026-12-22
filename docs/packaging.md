@@ -14,6 +14,7 @@ To avoid conflicting with Red Hat Cockpit in distribution repositories:
 | Installed executable | `/usr/bin/cockpit` (or `~/.local/bin/cockpit` for user installs) |
 | Desktop entry | `cockpit.desktop` (`StartupWMClass=cockpit`, `Icon=cockpit`) |
 | Scalable icon | `/usr/share/icons/hicolor/scalable/apps/cockpit.svg` |
+| Accent-colored icons | `cockpit-<accent>.svg` next to it, for `blue`, `teal`, `green`, `yellow`, `orange`, `red`, `pink`, `purple` and `slate`. A desktop can pick the one matching its accent. `scripts/accent-icons.py` writes them |
 | AppStream / Flatpak ID | `io.github.silas_vogt_softwaresystem.Cockpit` |
 
 ## 2. Minimal Runtime Dependencies & glibc Baseline
