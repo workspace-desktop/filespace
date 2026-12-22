@@ -11,7 +11,9 @@ use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
 use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
-    FileDrag, Shared, TabDrag, Theme, context_menu, icons,
+    FileDrag, Shared, TabDrag, Theme, context_menu,
+    dialogs::accent_button,
+    icons,
     menu::{self, Row},
 };
 use crate::workspace::{Destination, Panel, Tab};
@@ -2074,21 +2076,8 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
             || !tab.query.show_folders)
     {
         let br = Rect::from_center_size(center + vec2(0.0, 90.0), vec2(120.0, 26.0));
-        let resp = ui.interact(br, Id::new(("clear_filters", tab.id)), Sense::click());
-        let fill = if resp.hovered() {
-            theme.accent
-        } else {
-            theme.accent.gamma_multiply(0.8)
-        };
-        ui.painter().rect_filled(br, theme.round(5.0), fill);
-        ui.painter().text(
-            br.center(),
-            Align2::CENTER_CENTER,
-            "Clear filters",
-            FontId::proportional(12.5),
-            theme.on_accent,
-        );
-        if resp.clicked() {
+        let button = accent_button("Clear filters", theme.accent, theme.on_accent);
+        if ui.place(br, button).clicked() {
             sh.run(CommandId::ClearFilter);
         }
     }

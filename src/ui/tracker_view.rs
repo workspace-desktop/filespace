@@ -599,7 +599,9 @@ pub fn pattern(
         };
         let color = if playing {
             // The accent is a mid-tone in every built-in theme: pick the readable ink.
-            if t.accent.intensity() > 0.55 {
+            if t.parts.is_some() {
+                t.on_accent
+            } else if t.accent.intensity() > 0.55 {
                 Color32::from_rgb(0x1c, 0x0f, 0x06)
             } else {
                 Color32::WHITE

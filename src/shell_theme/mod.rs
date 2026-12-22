@@ -266,8 +266,26 @@ impl ShellTheme {
         let color = |theme: &Contract, part: &str| color32(look(theme, part, back).flat());
         let menu = look(&themed, MENU, base);
         let menu_back = on(menu.flat(), base);
-        let main = windows.look(&button("button.text-button.suggested-action"));
-        let main_text = color32(main.color);
+        // The text on a main button may differ, as long as it can be read there.
+        let main = |theme: &Contract| {
+            let main = button("button.text-button.suggested-action");
+            [theme.look(&main), theme.look(&format!("{main}:hover"))]
+        };
+        let (main, on_accent) = [windows, &stock]
+            .into_iter()
+            .find_map(|theme| {
+                let looks = main(theme);
+                let own = color32(looks[0].color);
+                let label = [own, Color32::WHITE, Color32::BLACK]
+                    .into_iter()
+                    .find(|&label| {
+                        let on_it = |look: &Look| contrast(label, on(look.flat(), back)) >= 3.0;
+                        looks.iter().all(on_it)
+                    })?;
+                Some((looks, label))
+            })
+            .unwrap_or_else(|| (main(&stock), label(accent, 3.0)));
+        let [main, main_hovered] = main.map(|look| Part::new(accent, look));
         let mut parts = Parts {
             window: part(window, Some(view)),
             sidebar: part(look(windows, SIDEBAR, back), Some(back)),
@@ -283,11 +301,8 @@ impl ShellTheme {
                 look(windows, &button("button.text-button:hover:active"), back),
                 None,
             ),
-            main: Part::new(accent, main),
-            main_hovered: Part::new(
-                accent,
-                windows.look(&button("button.text-button.suggested-action:hover")),
-            ),
+            main,
+            main_hovered,
             switch: part(look(windows, &button("switch"), back), None),
             switch_on: part(windows.look(&button("switch:checked")), Some(back)),
             switch_thumb: color32(windows.look(&button("switch > slider.switch-thumb")).flat()),
@@ -323,11 +338,7 @@ impl ShellTheme {
         theme.hover = color(&themed, LAUNCHER_ROW);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
-        theme.on_accent = if contrast(main_text, accent) >= 3.0 {
-            main_text
-        } else {
-            label(accent, 3.0)
-        };
+        theme.on_accent = on_accent;
         let usual = f32::from(theme.corner_radius);
         let menu = parts.menu.radius();
         (theme.menu_radius, theme.dialog_radius) = (menu, menu);
@@ -538,9 +549,29 @@ mod tests {
             (nord, "#3584e4", Color32::WHITE),
             (glass, "#3584e4", Color32::BLACK),
             (glass, "#1c71d8", Color32::WHITE),
+            // It is on the button, whatever the accent is.
+            (
+                "button.suggested-action { background: #000000; color: #ffffff; }",
+                "#ffff00",
+                Color32::WHITE,
+            ),
+            (
+                "button.suggested-action { background: #000000; color: #101010; }",
+                "#ffff00",
+                Color32::WHITE,
+            ),
         ] {
             assert_eq!(on(css, accent), label, "{accent}");
         }
+        // Nothing can be read on both of these.
+        let css = "
+            button.suggested-action { background: #000000; }
+            button.suggested-action:hover { background: #ffffff; }";
+        let accent = parse_hex("#3584e4").unwrap();
+        let [theme, stock] = [css, ""].map(|css| ShellTheme::parse(css).theme(true, accent));
+        assert_eq!(theme.on_accent, stock.on_accent);
+        let main = |theme: &Theme| theme.parts.as_ref().unwrap().main.look.flat();
+        assert_eq!(main(&theme), main(&stock));
     }
 
     #[test]
