@@ -2,24 +2,27 @@
 //! accents. The desktop icon theme's folder stays available as an option.
 use egui::Color32;
 
-/// The drawing. Only its two gradient colors change; `scripts/accent-icons.py` writes the
+/// The drawing. Only its four gradient colors change; `scripts/accent-icons.py` writes the
 /// same variants to `assets/folders/`.
 const SVG: &str = include_str!("../../assets/folder.svg");
-const LIGHT: &str = "#ff8055";
-const DEEP: &str = "#d21c01";
+/// The colors in the drawing, in the order of [`Colors`].
+const DRAWN: [&str; 4] = ["#ff8055", "#d21c01", "#e13019", "#a11200"];
 
-/// Accent name, and the gradient from lighter top left to a darker shade of the
-/// same color bottom right.
-const ACCENTS: [(&str, u32, u32); 9] = [
-    ("blue", 0x48b7f6, 0x005db9),
-    ("teal", 0x54c2c8, 0x026979),
-    ("green", 0x86c06a, 0x006e25),
-    ("yellow", 0xf7c948, 0xb26c02),
-    ("orange", 0xff9e52, 0xc44002),
-    ("red", 0xfe7886, 0xaf0025),
-    ("pink", 0xfd93ab, 0xb42a75),
-    ("purple", 0xc878e0, 0x6f0196),
-    ("slate", 0x97abb9, 0x465c71),
+/// The front panel from left to right, then the darker back panel. Each fades to a darker
+/// shade of its own color.
+pub type Colors = [Color32; 4];
+
+/// Accent name and [`Colors`].
+const ACCENTS: [(&str, [u32; 4]); 9] = [
+    ("blue", [0x48b7f6, 0x005db9, 0x1769c6, 0x004288]),
+    ("teal", [0x54c2c8, 0x026979, 0x1b7585, 0x034b57]),
+    ("green", [0x86c06a, 0x006e25, 0x197a31, 0x004e18]),
+    ("yellow", [0xf7c948, 0xb26c02, 0xbf781d, 0x8b5301]),
+    ("orange", [0xff9e52, 0xc44002, 0xd24d1a, 0x962f01]),
+    ("red", [0xfe7886, 0xaf0025, 0xbd1d31, 0x7f0018]),
+    ("pink", [0xfd93ab, 0xb42a75, 0xc23981, 0x8f0158]),
+    ("purple", [0xc878e0, 0x6f0196, 0x7b1aa3, 0x4a0066]),
+    ("slate", [0x97abb9, 0x465c71, 0x51677d, 0x2c4154]),
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -70,7 +73,7 @@ impl FolderIcons {
     ];
 
     /// The gradient to draw with. `None` asks for the desktop's icon.
-    pub fn colors(self, accent: Color32) -> Option<[Color32; 2]> {
+    pub fn colors(self, accent: Color32) -> Option<Colors> {
         let fixed = match self {
             Self::Desktop => return None,
             Self::Accent => ACCENTS.iter().find(|(name, ..)| {
@@ -80,22 +83,27 @@ impl FolderIcons {
             _ => ACCENTS.get(self as usize - 1),
         };
         Some(match fixed {
-            Some(&(_, light, deep)) => [light, deep].map(|c| {
+            Some((_, colors)) => colors.map(|c| {
                 let [_, r, g, b] = c.to_be_bytes();
                 Color32::from_rgb(r, g, b)
             }),
-            // Any other accent: about the same step to lighter and darker around it.
+            // Any other accent: about the same steps to lighter and darker around it.
             None => [
                 accent.lerp_to_gamma(Color32::WHITE, 0.3),
                 accent.lerp_to_gamma(Color32::BLACK, 0.28),
+                accent.lerp_to_gamma(Color32::BLACK, 0.2),
+                accent.lerp_to_gamma(Color32::BLACK, 0.5),
             ],
         })
     }
 }
 
-pub fn svg([light, deep]: [Color32; 2]) -> String {
-    let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
-    SVG.replace(LIGHT, &hex(light)).replace(DEEP, &hex(deep))
+pub fn svg(colors: Colors) -> String {
+    let mut svg = SVG.to_owned();
+    for (drawn, c) in DRAWN.iter().zip(colors) {
+        svg = svg.replace(drawn, &format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b()));
+    }
+    svg
 }
 
 #[cfg(test)]
@@ -121,7 +129,7 @@ mod tests {
             assert_eq!(std::fs::read_to_string(file).unwrap(), svg(colors));
         }
         assert_eq!(FolderIcons::Desktop.colors(grey), None);
-        let [light, deep] = FolderIcons::Accent.colors(grey).unwrap();
+        let [light, deep, ..] = FolderIcons::Accent.colors(grey).unwrap();
         assert_ne!(light, deep, "another accent still gets a gradient");
     }
 }

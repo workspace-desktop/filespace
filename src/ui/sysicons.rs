@@ -885,7 +885,7 @@ pub struct SystemIcons {
     palette: Option<Palette>,
     palette_ver: u64,
     /// Cockpit's own folder by gradient and physical size.
-    folders: HashMap<([egui::Color32; 2], u32), SysIcon>,
+    folders: HashMap<(crate::ui::folder_icon::Colors, u32), SysIcon>,
 }
 
 impl Drop for SystemIcons {
@@ -1030,7 +1030,7 @@ impl SystemIcons {
     }
 
     /// Cockpit's own folder in the given gradient. Drawn at once: it is one small SVG per size.
-    pub fn folder(&mut self, colors: [egui::Color32; 2], px: f32) -> Option<SysIcon> {
+    pub fn folder(&mut self, colors: crate::ui::folder_icon::Colors, px: f32) -> Option<SysIcon> {
         let px = bucket_for(px * self.ppp);
         if let Some(icon) = self.folders.get(&(colors, px)) {
             return Some(icon.clone());
