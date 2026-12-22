@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::fs::playlist::{self, Playlist};
+use crate::fs::web::Address;
 use crate::fs::{midi, tracker};
 
 /// First argument that turns the `cockpit` binary into the `cockpit-media` playback helper.
@@ -487,7 +489,12 @@ impl Drop for Engine {
     }
 }
 impl Engine {
-    fn new(options: &StartOptions, raw_pcm: bool, local: bool) -> Result<Self, String> {
+    /// `address`: what plays, unless it is a local file.
+    fn new(
+        options: &StartOptions,
+        raw_pcm: bool,
+        address: Option<&Address>,
+    ) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -498,11 +505,19 @@ impl Engine {
             handle,
             renderer: std::ptr::null_mut(),
         };
-        let protocols = match (options.web, local) {
-            (false, _) => "protocol_whitelist=[file,crypto,data]",
-            (true, true) => "protocol_whitelist=[file,crypto,data,http,https,httpproxy,tcp,tls]",
-            (true, false) => "protocol_whitelist=[crypto,data,http,https,httpproxy,tcp,tls]",
+        // What a playlist or container may open. A web address never reaches local files, and
+        // a local file reaches the web only with permission.
+        let protocols = match address {
+            Some(address) => address.protocols(),
+            None if options.web => "file,crypto,data,http,https,httpproxy,tcp,tls",
+            None => "file,crypto,data",
         };
+        let protocols = format!("protocol_whitelist=[{protocols}]");
+        // Cameras differ in what they send over. This tries TCP, then UDP; mpv alone would
+        // settle for one of them.
+        let camera = address.is_some_and(Address::is_camera);
+        let transport = if camera { ",rtsp_flags=prefer_tcp" } else { "" };
+        let demuxer = format!("{protocols}{transport}");
         let rate = tracker::SAMPLE_RATE.to_string();
         let pcm: &[(&str, &str)] = if raw_pcm {
             &[
@@ -532,10 +547,9 @@ impl Engine {
             ("ytdl", "no"),
             ("load-scripts", "no"),
             ("input-default-bindings", "no"),
-            // What a playlist or container may open. A web address never reaches local
-            // files, and a local file reaches the web only with permission.
-            ("demuxer-lavf-o", protocols),
-            ("stream-lavf-o", protocols),
+            ("demuxer-lavf-o", &demuxer),
+            ("stream-lavf-o", &protocols),
+            ("rtsp-transport", "lavf"),
             ("tls-verify", "yes"),
             ("pause", if options.playing { "no" } else { "yes" }),
             ("volume", &options.volume.to_string()),
@@ -1223,10 +1237,20 @@ fn run_engine(
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    let address = path.to_str().and_then(crate::fs::web::Address::parse);
-    let playlist = crate::fs::web::playlist(&path);
-    if !options.web && (address.is_some() || playlist.as_ref().is_some_and(|p| !p.hosts.is_empty()))
-    {
+    let address = path.to_str().and_then(Address::parse);
+    let mut web = address.is_some();
+    let stream = match playlist::read(&path) {
+        Some(Playlist::Stream(hosts)) => {
+            web |= !hosts.is_empty();
+            true
+        }
+        // The Inspector plays its entries one by one.
+        Some(Playlist::List(_)) => {
+            return Err("This is another playlist. Select it to choose from it.".into());
+        }
+        None => false,
+    };
+    if web && !options.web {
         return Err("This plays from the web, which needs your permission first".into());
     }
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
@@ -1241,9 +1265,7 @@ fn run_engine(
     let mut status = Status::default();
     // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
     let pcm = match &file {
-        Some(file) if playlist.is_none() => {
-            open_pcm(file, &path, &options.soundfont, stop, &mut status)?
-        }
+        Some(file) if !stream => open_pcm(file, &path, &options.soundfont, stop, &mut status)?,
         _ => None,
     };
     let module = match pcm.as_deref() {
@@ -1253,7 +1275,7 @@ fn run_engine(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let engine = Engine::new(&options, pcm.is_some(), address.is_none())?;
+    let engine = Engine::new(&options, pcm.is_some(), address.as_ref())?;
     if let Some(stream) = &pcm {
         let added = unsafe {
             (engine.api.stream_add)(
@@ -1270,8 +1292,8 @@ fn run_engine(
     } else {
         let input = match (&address, &file) {
             (Some(address), _) => address.as_str().as_bytes().to_vec(),
-            // A playlist names its parts relative to its own place.
-            (None, _) if playlist.is_some() => path.as_os_str().as_bytes().to_vec(),
+            // A stream names its parts relative to its own place.
+            (None, _) if stream => path.as_os_str().as_bytes().to_vec(),
             (None, Some(file)) => format!("/proc/self/fd/{}", file.as_raw_fd()).into_bytes(),
             (None, None) => unreachable!("a path is an address or an open file"),
         };

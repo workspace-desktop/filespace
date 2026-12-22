@@ -331,10 +331,12 @@ unknown binary files (hex), and these additional formats:
   and volume controls. The Inspector names the active instrument bank.
 - **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
   pattern, sample and instrument views (see below).
-- **Playlists**: `.m3u8` (HLS), `.m3u` and `.pls` play in the same player. A channel list
-  starts with its first entry.
+- **Playlists**: `.m3u8` (HLS), `.m3u` and `.pls`. Song and channel lists show all their
+  entries, with a search field for long ones. Click an entry to play it; songs and films
+  continue with the next entry.
 - **Markdown**: headings, lists and tables, with a toolbar button for the source text.
-  Pictures in the document are shown as their description and never loaded.
+  Pictures next to the document are shown. Pictures from the web load when you click
+  **Load** (see [Media from the web](#media-from-the-web)).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
 - **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
   APK and EPUB where supported by `bsdtar`.
@@ -404,14 +406,16 @@ seconds, and limit output to 512 KB.
 
 Type an `http://` or `https://` address in the location bar (Ctrl+L), or start
 `cockpit https://…`, to show it in the Inspector: live and recorded HLS streams, internet
-radio, video, audio, pictures, text and Markdown. There is no browser engine; a web page
-gets an **Open in browser** button instead.
+radio, video, audio, playlists, pictures, text and Markdown. Cameras and live senders work
+as well, with `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `srt://`, `udp://` and `rtp://`
+addresses. There is no browser engine; a web page gets an **Open in browser** button instead.
 
-Cockpit asks before it connects, and names the server. The same question appears when a
-playlist file on your computer points to the web. Tick **Never ask again** or change
-**Options → Layout → Media from the web** (Ask first, Always connect, Off). With *Always
-connect*, selecting such a playlist connects right away. While something from the web is
-on show, a globe in the Inspector toolbar says so.
+Cockpit asks before it connects, and names the server. The same question appears when you
+play an entry of a playlist file that points to the web. Tick **Never ask again** or change
+**Options → Layout → Media from the web** (Ask first, Always connect, Off). Just selecting a
+file never connects, not even with *Always connect*: a stream waits for **Play**, and
+pictures in a Markdown file wait for **Load**. While something from the web is on show, a
+globe in the Inspector toolbar says so.
 
 Without your permission the processes that play files and make thumbnails cannot open network
 connections, so a file cannot make them connect. (The exception is a `PULSE_SERVER` on another

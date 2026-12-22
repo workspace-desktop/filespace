@@ -224,6 +224,9 @@ impl Preview {
                         .collect(),
                     Content::Preview { text, .. } => text.lines().map(str::to_owned).collect(),
                     Content::Hex { lines, .. } => lines.clone(),
+                    Content::Playlist(list) => {
+                        list.entries.iter().map(|e| e.title.to_string()).collect()
+                    }
                     _ => Vec::new(),
                 });
                 self.data = Some(data);
@@ -427,7 +430,10 @@ impl Cockpit {
                     );
             }
             match &data.content {
-                Content::Text(_) | Content::Preview { .. } | Content::Hex { .. } => {
+                Content::Text(_)
+                | Content::Preview { .. }
+                | Content::Hex { .. }
+                | Content::Playlist(_) => {
                     let lines = self.preview.lines.clone();
                     let font_size = self.core.cfg.inspector_font_size;
                     let dim = color(self.core.theme.text_dim);
@@ -446,6 +452,9 @@ impl Cockpit {
                         ),
                         Content::Preview { title, .. } => title.to_string(),
                         Content::Hex { total, .. } => format!("Hex · {total} bytes"),
+                        Content::Playlist(list) => {
+                            format!("Playlist · {} entries", list.entries.len())
+                        }
                         _ => String::new(),
                     };
                     let copy = match &data.content {

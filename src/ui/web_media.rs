@@ -2,7 +2,8 @@
 //! before anything connects. The Inspector draws the content itself with its usual views.
 use crate::commands::Action;
 use crate::config::Config;
-use crate::fs::web::{self, Address, Fetched, WebAccess};
+use crate::fs::playlist::HOST_LIMIT;
+use crate::fs::web::{Address, Client, DOWNLOAD_LIMIT, Fetched, WebAccess};
 use crate::ui::{Shared, Theme};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
@@ -51,7 +52,8 @@ impl Item {
         let started = std::thread::Builder::new()
             .name("web-fetch".into())
             .spawn(move || {
-                let result = web::fetch(&address, &stop);
+                let result =
+                    Client::new().and_then(|client| client.fetch(&address, DOWNLOAD_LIMIT, &stop));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
                 crate::ui::wake::request(&ctx);
             });
@@ -74,11 +76,26 @@ impl Item {
     }
 }
 
+/// A file, or an entry of a list, with the hosts it named when the user decided.
+type Place = (PathBuf, Vec<String>);
+
+/// What stands between a file and the web.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gate {
+    Open,
+    /// Allowed, but not started yet.
+    Press,
+    Ask,
+    Off,
+}
+
 #[derive(Default)]
 pub struct WebState {
     pub item: Option<Item>,
-    /// Playlist files the user connected in this session, with the hosts named at the time.
-    allowed: HashSet<(PathBuf, Vec<String>)>,
+    /// What the user connected in this session.
+    allowed: HashSet<Place>,
+    /// What is connected now. Selecting a file never connects, even when that is allowed.
+    started: Option<Place>,
     never_ask: bool,
     /// Tooltip of the toolbar's globe while what is shown comes from the web.
     pub online: Option<String>,
@@ -87,6 +104,7 @@ pub struct WebState {
 impl WebState {
     pub fn open(&mut self, address: Address) {
         self.never_ask = false;
+        self.started = None;
         self.item = Some(Item {
             address,
             step: Step::Ask,
@@ -99,7 +117,10 @@ impl WebState {
         match (&item.step, cfg.web_access) {
             (Step::Ask, WebAccess::Allow) => item.connect(ctx),
             // Turned off meanwhile: end the connection. A finished download needs none.
-            (Step::Loading { .. } | Step::Ready(Ok(Fetched::Media)), WebAccess::Off) => {
+            (
+                Step::Loading { .. } | Step::Ready(Ok(Fetched::Media | Fetched::List(_))),
+                WebAccess::Off,
+            ) => {
                 item.step = Step::Ask;
             }
             _ => {}
@@ -117,17 +138,31 @@ impl WebState {
         }
     }
 
-    /// Whether a playlist file may connect to the hosts it names.
-    pub fn allows(&self, path: &Path, hosts: &[String], cfg: &Config) -> bool {
+    /// Whether a file may connect to the hosts it names.
+    pub fn gate(&self, path: &Path, hosts: &[String], cfg: &Config) -> Gate {
+        if hosts.is_empty() {
+            return Gate::Open;
+        }
+        let place = (path.to_path_buf(), hosts.to_vec());
         match cfg.web_access {
-            WebAccess::Allow => true,
-            WebAccess::Off => false,
-            WebAccess::Ask => self.allowed.contains(&(path.to_path_buf(), hosts.to_vec())),
+            WebAccess::Off => Gate::Off,
+            _ if self.started.as_ref() == Some(&place) => Gate::Open,
+            WebAccess::Allow => Gate::Press,
+            WebAccess::Ask if self.allowed.contains(&place) => Gate::Press,
+            WebAccess::Ask => Gate::Ask,
         }
     }
 
-    pub fn allow(&mut self, path: &Path, hosts: &[String]) {
-        self.allowed.insert((path.to_path_buf(), hosts.to_vec()));
+    /// The user connected a file to the hosts it names.
+    pub fn start(&mut self, path: &Path, hosts: &[String]) {
+        let place = (path.to_path_buf(), hosts.to_vec());
+        self.allowed.insert(place.clone());
+        self.started = Some(place);
+    }
+
+    /// Another file is selected.
+    pub fn leave(&mut self, to: &Path) {
+        self.started = self.started.take().filter(|(path, _)| path == to);
     }
 
     /// The card shown instead of web media until the user decides.
@@ -138,26 +173,30 @@ impl WebState {
         rect: Rect,
         hosts: &[String],
         address: Option<&Address>,
+        gate: Gate,
     ) -> Option<Choice> {
-        let off = sh.cfg.web_access == WebAccess::Off;
+        let off = gate == Gate::Off;
         let place = place(hosts);
-        let (title, text) = if off {
-            (
+        let servers = if hosts.len() > 1 {
+            "The servers"
+        } else {
+            "The server"
+        };
+        let (title, text) = match gate {
+            Gate::Off => (
                 "Web media is turned off".to_owned(),
                 "Change “Media from the web” in Options to open this.".to_owned(),
-            )
-        } else {
-            (
+            ),
+            Gate::Press | Gate::Open => (
+                format!("Plays from {place}"),
+                "Nothing is loaded from the web until you start it.".to_owned(),
+            ),
+            Gate::Ask => (
                 format!("Connect to {place}?"),
                 format!(
-                    "This comes from the web, not from your computer. {} will see your IP address.",
-                    if hosts.len() > 1 {
-                        "The servers"
-                    } else {
-                        "The server"
-                    }
+                    "This comes from the web, not from your computer. {servers} will see your IP address."
                 ),
-            )
+            ),
         };
         let mut choice = None;
         let accent = sh.theme.accent;
@@ -166,15 +205,18 @@ impl WebState {
                 ui.add(egui::Label::new(RichText::new(address.as_str()).small().weak()).truncate())
                     .on_hover_text(address.as_str());
             }
-            if !off {
+            if gate == Gate::Ask {
                 ui.checkbox(&mut self.never_ask, "Never ask again")
                     .on_hover_text(
-                        "Connect at once from now on, also when you select a playlist that streams from the web. You can change this in Options.",
+                        "Web addresses you open connect at once from now on. Files that lead to the web still wait for you to press Play. You can change this in Options.",
                     );
                 ui.add_space(4.0);
+            }
+            if !off {
+                let play = format!("{}  Play", ph::PLAY);
                 if ui
                     .add(super::dialogs::accent_button(
-                        "Connect",
+                        if gate == Gate::Ask { "Connect" } else { &play },
                         accent,
                         egui::Color32::WHITE,
                     ))
@@ -214,13 +256,40 @@ pub fn place(hosts: &[String]) -> String {
         [] => "the web".into(),
         [one] => one.clone(),
         [one, two] => format!("{one} and {two}"),
-        [first, ..] if hosts.len() >= web::HOST_LIMIT => format!("{first} and many others"),
+        [first, ..] if hosts.len() >= HOST_LIMIT => format!("{first} and many others"),
         [first, rest @ ..] => format!("{first} and {} others", rest.len()),
     }
 }
 
 pub fn online_tip(hosts: &[String]) -> String {
     format!("You're connected to the web to view this\n{}", place(hosts))
+}
+
+/// A line above a text whose pictures are on the web. Returns whether to load them.
+pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]) -> bool {
+    let pictures = if count == 1 { "picture" } else { "pictures" };
+    let text = format!("{}  {count} {pictures} from {}", ph::GLOBE, place(hosts));
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(t.surface)
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+            let right = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(row, right, |ui| {
+                clicked = ui
+                    .button("Load")
+                    .on_hover_text("Get them from the web. The servers will see your IP address.")
+                    .clicked();
+                let left = egui::Layout::left_to_right(egui::Align::Center);
+                ui.with_layout(left, |ui| {
+                    let label = RichText::new(text).color(t.text_dim);
+                    ui.add(egui::Label::new(label).truncate())
+                        .on_hover_text(hosts.join("\n"));
+                });
+            });
+        });
+    clicked
 }
 
 /// A centered globe, a title, a sentence and controls below each other.
@@ -295,11 +364,35 @@ mod tests {
     }
 
     #[test]
+    fn selecting_a_file_never_connects() {
+        let mut cfg = Config::default();
+        let mut web = WebState::default();
+        let file = Path::new("/a/radio.m3u8");
+        let hosts = ["cdn.test".to_owned()];
+        assert_eq!(web.gate(file, &[], &cfg), Gate::Open, "a local file plays");
+        assert_eq!(web.gate(file, &hosts, &cfg), Gate::Ask);
+        web.start(file, &hosts);
+        assert_eq!(web.gate(file, &hosts, &cfg), Gate::Open);
+        let more = ["other.test".to_owned()];
+        assert_eq!(web.gate(file, &more, &cfg), Gate::Ask, "it changed");
+        // Coming back to it needs no new permission, but a click.
+        web.leave(Path::new("/a/notes.txt"));
+        assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press);
+        cfg.web_access = WebAccess::Allow;
+        assert_eq!(web.gate(file, &more, &cfg), Gate::Press);
+        web.start(file, &more);
+        web.leave(file);
+        assert_eq!(web.gate(file, &more, &cfg), Gate::Open);
+        cfg.web_access = WebAccess::Off;
+        assert_eq!(web.gate(file, &more, &cfg), Gate::Off);
+    }
+
+    #[test]
     fn hosts_are_named_briefly() {
         let hosts = |n: usize| (0..n).map(|i| format!("h{i}")).collect::<Vec<_>>();
         assert_eq!(place(&hosts(1)), "h0");
         assert_eq!(place(&hosts(2)), "h0 and h1");
         assert_eq!(place(&hosts(4)), "h0 and 3 others");
-        assert_eq!(place(&hosts(web::HOST_LIMIT)), "h0 and many others");
+        assert_eq!(place(&hosts(HOST_LIMIT)), "h0 and many others");
     }
 }

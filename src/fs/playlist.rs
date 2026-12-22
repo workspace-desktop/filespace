@@ -1,0 +1,551 @@
+//! Playlist files (`.m3u8`, `.m3u`, `.pls`): a stream cut into parts, which the player reads
+//! itself, or a list of songs or channels to choose from.
+use crate::fs::web::Address;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Playlists are plain text. Channel lists for whole countries stay below this.
+pub const SIZE_LIMIT: usize = 8 * 1024 * 1024;
+/// Entries kept of a list.
+const ENTRY_LIMIT: usize = 20_000;
+/// Hosts read from a stream. The question only names the first ones.
+pub const HOST_LIMIT: usize = 32;
+/// Longest `name:password@host:port` read from a stream.
+const AUTHORITY_LIMIT: usize = 512;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Playlist {
+    /// One recording or broadcast in parts (HLS). Names the hosts it connects to in order of
+    /// appearance, up to [`HOST_LIMIT`]; none when everything is local.
+    Stream(Vec<String>),
+    List(Arc<List>),
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct List {
+    pub entries: Vec<Entry>,
+    /// The file has more entries than are kept.
+    pub cut: bool,
+}
+
+impl List {
+    pub fn estimated_bytes(&self) -> u64 {
+        let text = |e: &Entry| {
+            e.title.len()
+                + match &e.source {
+                    Source::File(path) => path.as_os_str().len(),
+                    Source::Web(address) => address.len(),
+                    Source::Unknown => 0,
+                }
+        };
+        let entries = self.entries.capacity() * std::mem::size_of::<Entry>();
+        (entries + self.entries.iter().map(text).sum::<usize>()) as u64
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub title: Box<str>,
+    /// "News" or "Sports" in a channel list.
+    pub group: Option<Arc<str>>,
+    pub source: Source,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Source {
+    File(Box<Path>),
+    /// An [`Address`] in text form, which is much smaller.
+    Web(Box<str>),
+    /// Something the player has no way to open.
+    Unknown,
+}
+
+/// Where a playlist or a Markdown file was found. What it names is relative to that.
+#[derive(Clone, Copy)]
+pub enum Origin<'a> {
+    Folder(&'a Path),
+    /// Something from the web never leads to files on this computer.
+    Web(&'a Address),
+}
+
+pub fn is_playlist_ext(ext: &str) -> bool {
+    matches!(ext, "m3u8" | "m3u" | "pls")
+}
+
+pub fn is_playlist_name(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| is_playlist_ext(&e.to_ascii_lowercase()))
+}
+
+/// Read a playlist file. `None` when it is not one, or lists nothing.
+pub fn read(path: &Path) -> Option<Playlist> {
+    if !is_playlist_name(path) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    crate::fs::launch::open_regular_file(path)
+        .ok()?
+        .take(SIZE_LIMIT as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    parse(&bytes, Origin::Folder(path.parent()?))
+}
+
+pub fn parse(bytes: &[u8], origin: Origin) -> Option<Playlist> {
+    let text = decode(bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    // The tags FFmpeg knows a stream by.
+    let stream = lines(text).any(|line| {
+        [
+            "#EXT-X-STREAM-INF:",
+            "#EXT-X-TARGETDURATION:",
+            "#EXT-X-MEDIA-SEQUENCE:",
+        ]
+        .iter()
+        .any(|tag| line.starts_with(tag))
+    });
+    if stream {
+        return Some(Playlist::Stream(stream_hosts(text)));
+    }
+    let list = if lines(text)
+        .next()
+        .is_some_and(|l| l.eq_ignore_ascii_case("[playlist]"))
+    {
+        parse_pls(text, origin)
+    } else {
+        parse_m3u(text, origin)
+    };
+    (!list.entries.is_empty()).then(|| Playlist::List(Arc::new(list)))
+}
+
+/// Old playlists are Latin-1.
+fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        // Cut off inside a character at the size limit.
+        Err(e) if e.error_len().is_none() => String::from_utf8_lossy(&bytes[..e.valid_up_to()]),
+        Err(_) => Cow::Owned(bytes.iter().map(|b| *b as char).collect()),
+    }
+}
+
+/// FFmpeg also ends a line at a lone carriage return or a zero byte.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['\n', '\r', '\0'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+}
+
+fn parse_m3u(text: &str, origin: Origin) -> List {
+    let mut list = List::default();
+    let mut groups = Groups::default();
+    let (mut title, mut group) = ("", None);
+    for line in lines(text) {
+        if let Some(info) = line.strip_prefix("#EXTINF:") {
+            let (attributes, name) = split_info(info);
+            title = name;
+            group = attribute(attributes, "group-title").or(group);
+        } else if let Some(name) = line.strip_prefix("#EXTGRP:") {
+            group = Some(name.trim());
+        } else if !line.starts_with('#') {
+            if list.entries.len() == ENTRY_LIMIT {
+                list.cut = true;
+                break;
+            }
+            let group = group.take().and_then(|name| groups.get(name));
+            list.entries
+                .push(entry(line, std::mem::take(&mut title), group, origin));
+        }
+    }
+    list
+}
+
+/// `-1 group-title="News, local",Channel` → attributes and name.
+fn split_info(info: &str) -> (&str, &str) {
+    let mut quoted = false;
+    for (at, byte) in info.bytes().enumerate() {
+        match byte {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => return (&info[..at], info[at + 1..].trim()),
+            _ => {}
+        }
+    }
+    (info, "")
+}
+
+fn attribute<'a>(attributes: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = attributes.split_once(name)?;
+    let (value, _) = rest.strip_prefix("=\"")?.split_once('"')?;
+    Some(value.trim())
+}
+
+/// Thousands of channels share a few group names.
+#[derive(Default)]
+struct Groups(std::collections::HashSet<Arc<str>>);
+
+impl Groups {
+    fn get(&mut self, name: &str) -> Option<Arc<str>> {
+        let name = clean(name);
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(known) = self.0.get(name.as_str()) {
+            return Some(known.clone());
+        }
+        let name: Arc<str> = name.into();
+        self.0.insert(name.clone());
+        Some(name)
+    }
+}
+
+fn parse_pls(text: &str, origin: Origin) -> List {
+    let mut numbered: BTreeMap<u32, (&str, &str)> = BTreeMap::new();
+    let mut cut = false;
+    for line in lines(text) {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let number = |name| key.strip_prefix(name).and_then(|n| n.parse::<u32>().ok());
+        let (number, file) = match (number("file"), number("title")) {
+            (Some(n), _) => (n, true),
+            (_, Some(n)) => (n, false),
+            _ => continue,
+        };
+        if numbered.len() == ENTRY_LIMIT && !numbered.contains_key(&number) {
+            cut = true;
+            continue;
+        }
+        let slot = numbered.entry(number).or_default();
+        *(if file { &mut slot.0 } else { &mut slot.1 }) = value.trim();
+    }
+    List {
+        entries: numbered
+            .into_values()
+            .filter(|(file, _)| !file.is_empty())
+            .map(|(file, title)| entry(file, title, None, origin))
+            .collect(),
+        cut,
+    }
+}
+
+fn entry(target: &str, title: &str, group: Option<Arc<str>>, origin: Origin) -> Entry {
+    let (source, name) = locate(target, origin);
+    let title = clean(title);
+    Entry {
+        title: if title.is_empty() {
+            clean(&name)
+        } else {
+            title
+        }
+        .into(),
+        group,
+        source,
+    }
+}
+
+/// What an entry points to, and a name for it.
+fn locate(target: &str, origin: Origin) -> (Source, String) {
+    let web = |address: Address| {
+        let name = address.name();
+        (Source::Web(address.as_str().into()), name)
+    };
+    let unknown = || (Source::Unknown, target.to_owned());
+    if let Some(address) = Address::parse(target) {
+        return web(address);
+    }
+    let folder = match origin {
+        Origin::Web(base) => return base.join(target).map_or_else(unknown, web),
+        Origin::Folder(folder) => folder,
+    };
+    let path = if target
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+    {
+        match url::Url::parse(target).map(|url| url.to_file_path()) {
+            Ok(Ok(path)) => path,
+            _ => return unknown(),
+        }
+    } else if target.contains("://") {
+        return unknown();
+    } else if target.contains('\\') && !target.contains('/') {
+        // Written on Windows.
+        folder.join(target.replace('\\', "/"))
+    } else {
+        folder.join(target)
+    };
+    let name = path
+        .file_name()
+        .map_or_else(|| target.into(), |n| n.to_string_lossy());
+    let name = name.into_owned();
+    (Source::File(path.into()), name)
+}
+
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Every host a stream names.
+fn stream_hosts(text: &str) -> Vec<String> {
+    let mut hosts = Vec::new();
+    for line in lines(text) {
+        // `#EXT-X-` tags name keys, headers and alternate tracks. Other tags load nothing.
+        if line.starts_with('#') && !line.starts_with("#EXT-X-") {
+            continue;
+        }
+        for host in remote_hosts(line) {
+            let known = host.is_some();
+            let host = host.unwrap_or_else(|| "an unknown address".to_owned());
+            if !hosts.contains(&host) {
+                hosts.push(host);
+                if hosts.len() == HOST_LIMIT {
+                    return hosts;
+                }
+            }
+            if !known {
+                break;
+            }
+        }
+    }
+    hosts
+}
+
+/// The host of every address in a line, except `file://`, or `None` for one that is not clear.
+/// Read the way FFmpeg does, which is looser than the URL standard: slashes are optional, and
+/// all before the last `@` is a name.
+fn remote_hosts(line: &str) -> impl Iterator<Item = Option<String>> + '_ {
+    let mut last = None;
+    line.match_indices(':').filter_map(move |(at, _)| {
+        let scheme = line[..at]
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .next()
+            .unwrap_or_default();
+        if scheme.is_empty() || scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        // `crypto+http:` opens the web too.
+        let inner = scheme.rsplit('+').next().unwrap_or_default();
+        let web = ["http", "https"]
+            .iter()
+            .any(|s| inner.eq_ignore_ascii_case(s));
+        let rest = &line[at + 1..];
+        let rest = match rest.strip_prefix("//") {
+            Some(rest) => rest,
+            None if web => rest.strip_prefix('/').unwrap_or(rest),
+            None => return None,
+        };
+        let Some(authority) = authority(rest) else {
+            return Some(None);
+        };
+        // The same place again and again is the usual case.
+        if last.replace(authority) == Some(authority) {
+            return None;
+        }
+        let host = authority.rsplit('@').next()?;
+        Some(Address::parse(&format!("http://{host}")).map(|address| address.host()))
+    })
+}
+
+/// `name:password@host:port` at the start of what follows a scheme. `None` for anything
+/// unusual, where the player could see another host than the one named here.
+fn authority(rest: &str) -> Option<&str> {
+    let end = rest
+        .bytes()
+        .take(AUTHORITY_LIMIT + 1)
+        .position(|b| matches!(b, b'/' | b'?' | b'#'))
+        .unwrap_or(rest.len());
+    let odd = |c: char| !c.is_ascii_graphic() || matches!(c, '\\' | '"' | '\'' | ',');
+    (end <= AUTHORITY_LIMIT && !rest[..end].contains(odd)).then(|| &rest[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn hosts(text: &str) -> Vec<String> {
+        let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{text}");
+        match parse(text.as_bytes(), Origin::Folder(Path::new("/m"))) {
+            Some(Playlist::Stream(hosts)) => hosts,
+            other => panic!("not a stream: {other:?}"),
+        }
+    }
+
+    fn list(text: &[u8], origin: Origin) -> Arc<List> {
+        match parse(text, origin) {
+            Some(Playlist::List(list)) => list,
+            other => panic!("not a list: {other:?}"),
+        }
+    }
+
+    fn rows(list: &List) -> Vec<(&str, Option<&str>, &Source)> {
+        list.entries
+            .iter()
+            .map(|e| (&*e.title, e.group.as_deref(), &e.source))
+            .collect()
+    }
+
+    fn file(path: &str) -> Source {
+        Source::File(Path::new(path).into())
+    }
+
+    fn web(address: &str) -> Source {
+        Source::Web(address.into())
+    }
+
+    #[test]
+    fn a_stream_names_every_place_it_plays_from() {
+        assert!(hosts("#EXTINF:4,\nseg0.ts\n../b/seg1.ts\n").is_empty());
+        assert_eq!(
+            hosts(
+                "#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.test/k\",IV=0x1\n\
+                 #EXTINF:4,\nhttp://cdn.test:8080/seg0.ts\nHTTP://cdn.test:8080/seg1.ts\n"
+            ),
+            ["keys.test", "cdn.test:8080"]
+        );
+        // Never loaded, so not worth asking about.
+        assert!(hosts("#EXTINF:4 logo=\"https://logo.test/a.png\",One\n0.ts\n").is_empty());
+    }
+
+    #[test]
+    fn a_stream_cannot_hide_where_it_connects() {
+        let unknown = "an unknown address";
+        for (line, host) in [
+            ("http://bank.test@evil.test/a", "evil.test"),
+            ("http://a@b@evil.test/a", "evil.test"),
+            ("http:evil.test/a", "evil.test"),
+            ("HTTPS:/evil.test/a", "evil.test"),
+            ("crypto+http:evil.test/a", "evil.test"),
+            ("http://bank.test,@evil.test/a", unknown),
+            ("http://bank.test'@evil.test/a", unknown),
+            ("http://bank.test\"@evil.test/a", unknown),
+            ("http://bank.test\\@evil.test/a", unknown),
+            ("http://bank.test @evil.test/a", unknown),
+            ("http://b\u{430}nk.test/a", unknown),
+            ("http:///evil.test/a", unknown),
+            (
+                "#EXT-X-MAP:URI=\"http://bank.test\\\"@evil.test/a\"",
+                unknown,
+            ),
+            ("# note\rhttp://evil.test/a", "evil.test"),
+            ("# note\0http://evil.test/a", "evil.test"),
+        ] {
+            assert_eq!(hosts(line), [host], "{line}");
+        }
+        let long = format!("http://{}@evil.test/a", "a".repeat(AUTHORITY_LIMIT));
+        assert_eq!(hosts(&long), [unknown]);
+    }
+
+    #[test]
+    fn channel_lists_keep_names_groups_and_addresses() {
+        let here = Origin::Folder(Path::new("/m"));
+        let channels = list(
+            b"\xef\xbb\xbf#EXTM3U x-tvg-url=\"https://guide.test\"\n\
+              #EXTINF:-1 tvg-logo=\"https://logo.test/a.png\" group-title=\"News, local\",One, HD\n\
+              #EXTVLCOPT:http-user-agent=x\n\
+              HTTP://One.test/live\n\
+              #EXTGRP:Radio\n#EXTINF:-1,\nrtsp://192.168.178.1:554/?freq=1\n\
+              ftp://old.test/a.mp3\n",
+            here,
+        );
+        assert_eq!(
+            rows(&channels),
+            [
+                ("One, HD", Some("News, local"), &web("http://one.test/live")),
+                (
+                    "192.168.178.1:554",
+                    Some("Radio"),
+                    &web("rtsp://192.168.178.1:554/?freq=1")
+                ),
+                ("ftp://old.test/a.mp3", None, &Source::Unknown),
+            ]
+        );
+        assert!(!channels.cut);
+        assert_eq!(
+            rows(&list(
+                b"[Playlist]\nNumberOfEntries=2\nFile2=b.mp3\nFile1=http://radio.test/live\nTitle1=Radio\n",
+                here
+            )),
+            [
+                ("Radio", None, &web("http://radio.test/live")),
+                ("b.mp3", None, &file("/m/b.mp3")),
+            ]
+        );
+        assert_eq!(parse(b"#EXTM3U\n\n# nothing\n", here), None);
+    }
+
+    #[test]
+    fn songs_are_found_relative_to_the_list() {
+        let here = Origin::Folder(Path::new("/m"));
+        let songs = list(
+            b"a.mp3\n../b/B\xe4r.mp3\nAlbum\\c.mp3\nfile:///x/d%20e.mp3\n/abs/f.mp3\n",
+            here,
+        );
+        let sources: Vec<_> = songs.entries.iter().map(|e| &e.source).collect();
+        assert_eq!(
+            sources,
+            [
+                &file("/m/a.mp3"),
+                &file("/m/../b/B\u{e4}r.mp3"),
+                &file("/m/Album/c.mp3"),
+                &file("/x/d e.mp3"),
+                &file("/abs/f.mp3"),
+            ]
+        );
+        assert_eq!(&*songs.entries[3].title, "d e.mp3");
+    }
+
+    #[test]
+    fn a_list_from_the_web_never_leads_to_local_files() {
+        let base = Address::parse("https://lists.test/tv/all.m3u").unwrap();
+        let entries = list(
+            b"one.ts\n/two.ts\nfile:///etc/passwd\n//cdn.test/three.ts\n",
+            Origin::Web(&base),
+        );
+        let sources: Vec<_> = entries.entries.iter().map(|e| &e.source).collect();
+        assert_eq!(
+            sources,
+            [
+                &web("https://lists.test/tv/one.ts"),
+                &web("https://lists.test/two.ts"),
+                &Source::Unknown,
+                &web("https://cdn.test/three.ts"),
+            ]
+        );
+    }
+
+    #[test]
+    fn huge_playlists_are_read_quickly() {
+        let here = Origin::Folder(Path::new("/m"));
+        let stream = "#EXT-X-TARGETDURATION:4\n";
+        for text in [
+            (0..200_000)
+                .map(|i| format!("#EXTINF:-1 group-title=\"G{i}\",C{i}\nhttp://h{i}.test/\n"))
+                .collect(),
+            (0..400_000)
+                .map(|i| format!("{i}.mp3\n"))
+                .collect::<String>(),
+            stream.to_owned() + &"a://".repeat(SIZE_LIMIT / 5),
+            stream.to_owned() + &"http:".repeat(SIZE_LIMIT / 6),
+            stream.to_owned() + &"http://a.test,".repeat(SIZE_LIMIT / 15),
+        ] {
+            let started = std::time::Instant::now();
+            match parse(&text.as_bytes()[..text.len().min(SIZE_LIMIT)], here) {
+                Some(Playlist::Stream(hosts)) => assert!(hosts.len() <= HOST_LIMIT),
+                Some(Playlist::List(list)) => {
+                    assert!(list.cut && list.entries.len() == ENTRY_LIMIT)
+                }
+                None => panic!("nothing read"),
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+    }
+}

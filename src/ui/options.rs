@@ -680,13 +680,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Layout,
             "Format Markdown",
-            "Show Markdown files in the Inspector with headings, lists and tables instead of as source text. Pictures in them are not loaded.",
+            "Show Markdown files in the Inspector with headings, lists and tables instead of as source text. Pictures from the web load only when you click Load.",
             Kind::Bool(|c| c.inspector_markdown, |c, v| c.inspector_markdown = v),
         ),
         s(
             Layout,
             "Media from the web",
-            "Play streams and show pictures and text from web addresses (type one in the location bar) and from playlists that point to the web. “Always connect” also connects when you just select such a playlist.",
+            "Play streams and show pictures and text from web addresses (type one in the location bar), and open what playlists and Markdown files on this computer link to. Just selecting a file never connects, not even with “Always connect”.",
             Kind::Choice(
                 |c| match c.web_access {
                     WebAccess::Ask => 0,

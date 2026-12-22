@@ -1,23 +1,20 @@
-//! Media from the web, shown in the Inspector: addresses, playlists that stream from
-//! elsewhere, and bounded downloads of pictures and text.
+//! Media from the web, shown in the Inspector: addresses and bounded downloads of pictures,
+//! text and playlists.
 //!
 //! Nothing here connects on its own. The Inspector asks first (see [`WebAccess`]) and calls
-//! [`fetch`] or starts a player with web access only after consent.
+//! [`Client::fetch`] or starts a player with web access only after consent.
+use crate::fs::playlist::{self, List, Origin, Playlist};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use ureq::ResponseExt;
 
-/// Playlists are plain text. An address past this point is not offered for consent, so the
-/// player's network guard refuses it.
-const PLAYLIST_LIMIT: u64 = 1024 * 1024;
-/// Hosts read from a playlist. The question only names the first ones.
-pub const HOST_LIMIT: usize = 32;
-/// Longest `name:password@host:port` read from a playlist.
-const AUTHORITY_LIMIT: usize = 512;
 /// Largest picture or text file downloaded for the Inspector.
-const DOWNLOAD_LIMIT: usize = 64 * 1024 * 1024;
+pub const DOWNLOAD_LIMIT: usize = 64 * 1024 * 1024;
+/// Addresses that only the player understands: cameras, broadcasts and network television.
+const STREAMS: [&str; 7] = ["rtsp", "rtsps", "rtmp", "rtmps", "srt", "udp", "rtp"];
 
 /// Whether the Inspector may connect to the web.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -29,14 +26,44 @@ pub enum WebAccess {
     Off,
 }
 
-/// An `http` or `https` address.
+/// An `http` or `https` address, or one of a stream.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Address(url::Url);
 
 impl Address {
     pub fn parse(text: &str) -> Option<Self> {
-        let url = url::Url::parse(text.trim()).ok()?;
-        (matches!(url.scheme(), "http" | "https") && url.has_host()).then_some(Self(url))
+        Self::new(url::Url::parse(text.trim()).ok()?)
+    }
+
+    fn new(url: url::Url) -> Option<Self> {
+        let known = matches!(url.scheme(), "http" | "https") || STREAMS.contains(&url.scheme());
+        let host = url.host_str().is_some_and(|host| !host.is_empty());
+        (known && host).then_some(Self(url))
+    }
+
+    /// The address a page or list at this one calls `target`.
+    pub fn join(&self, target: &str) -> Option<Self> {
+        Self::new(self.0.join(target).ok()?)
+    }
+
+    /// What FFmpeg may use to play this. Local files are never among it.
+    pub fn protocols(&self) -> &'static str {
+        match self.0.scheme() {
+            "rtsp" | "rtsps" => "rtsp,rtp,srtp,udp,tcp,tls",
+            "rtmp" | "rtmps" => "rtmp,rtmps,tcp,tls",
+            "srt" => "srt",
+            "udp" | "rtp" => "udp,rtp",
+            _ => "crypto,data,http,https,httpproxy,tcp,tls",
+        }
+    }
+
+    /// Whether a browser opens this, too.
+    pub fn is_page(&self) -> bool {
+        matches!(self.0.scheme(), "http" | "https")
+    }
+
+    pub fn is_camera(&self) -> bool {
+        matches!(self.0.scheme(), "rtsp" | "rtsps")
     }
 
     /// Where it connects to, as `host` or `host:port`. International names stay in their
@@ -53,7 +80,7 @@ impl Address {
     pub fn name(&self) -> String {
         let last = self.0.path().rsplit('/').find(|s| !s.is_empty());
         let name: String = last
-            .map(decode)
+            .map(decode_name)
             .unwrap_or_default()
             .chars()
             .filter(|c| !c.is_control())
@@ -81,7 +108,7 @@ impl Address {
     pub fn is_media(&self) -> bool {
         let ext = self.ext();
         // Not `ts`: that is TypeScript as often as it is video, so the server decides.
-        is_playlist_ext(&ext)
+        STREAMS.contains(&self.0.scheme())
             || matches!(
                 ext.as_str(),
                 "mpd"
@@ -106,7 +133,8 @@ impl Address {
     }
 }
 
-fn decode(segment: &str) -> String {
+/// Undo the `%20` form of names in addresses.
+pub fn decode_name(segment: &str) -> String {
     let bytes = segment.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -126,116 +154,16 @@ fn decode(segment: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_playlist_ext(ext: &str) -> bool {
-    matches!(ext, "m3u8" | "m3u" | "pls")
-}
-
-pub fn is_playlist_name(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| is_playlist_ext(&e.to_ascii_lowercase()))
-}
-
-/// A playlist file and the places it plays from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Playlist {
-    /// Hosts it connects to, in order of appearance, up to [`HOST_LIMIT`]. Empty when
-    /// everything is local.
-    pub hosts: Vec<String>,
-}
-
-/// Read a playlist file. `None` when it is not one, or lists nothing.
-pub fn playlist(path: &Path) -> Option<Playlist> {
-    if !is_playlist_name(path) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    crate::fs::launch::open_regular_file(path)
-        .ok()?
-        .take(PLAYLIST_LIMIT)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    parse_playlist(&String::from_utf8_lossy(&bytes))
-}
-
-fn parse_playlist(text: &str) -> Option<Playlist> {
-    let mut out = Playlist::default();
-    let mut entries = false;
-    // FFmpeg also ends a line at a lone carriage return or a zero byte.
-    let lines = text
-        .trim_start_matches('\u{feff}')
-        .split(['\n', '\r', '\0']);
-    for line in lines.map(str::trim) {
-        // Channel lists carry logo and guide addresses in `#EXTINF`, which are never loaded.
-        // `#EXT-X-` tags name keys, headers and alternate tracks, which are.
-        let tag = line.starts_with('#');
-        if line.is_empty() || (tag && !line.starts_with("#EXT-X-")) {
-            continue;
-        }
-        entries |= !tag && (!line.starts_with('[') || line.contains("://"));
-        for host in remote_hosts(line) {
-            entries = true;
-            if !out.hosts.contains(&host) {
-                out.hosts.push(host);
-                if out.hosts.len() == HOST_LIMIT {
-                    return Some(out);
-                }
-            }
-        }
-    }
-    entries.then_some(out)
-}
-
-/// The host of every address in a line, except `file://`. Read the way FFmpeg does, which is
-/// looser than the URL standard: slashes are optional, and all before the last `@` is a name.
-fn remote_hosts(line: &str) -> impl Iterator<Item = String> + '_ {
-    line.match_indices(':').filter_map(|(at, _)| {
-        let scheme = line[..at]
-            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .next()
-            .unwrap_or_default();
-        if scheme.is_empty() || scheme.eq_ignore_ascii_case("file") {
-            return None;
-        }
-        // `crypto+http:` opens the web too.
-        let inner = scheme.rsplit('+').next().unwrap_or_default();
-        let web = ["http", "https"]
-            .iter()
-            .any(|s| inner.eq_ignore_ascii_case(s));
-        let rest = &line[at + 1..];
-        let rest = match rest.strip_prefix("//") {
-            Some(rest) => rest,
-            None if web => rest.strip_prefix('/').unwrap_or(rest),
-            None => return None,
-        };
-        Some(host_in(rest).unwrap_or_else(|| "an unknown address".to_owned()))
-    })
-}
-
-/// The host at the start of what follows a scheme. `None` for anything unusual, where the
-/// player could see another host than the one named here.
-fn host_in(rest: &str) -> Option<String> {
-    let end = rest
-        .bytes()
-        .take(AUTHORITY_LIMIT)
-        .position(|b| matches!(b, b'/' | b'?' | b'#'))
-        .unwrap_or(rest.len());
-    let odd = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '\\' | '"' | '\'' | ',');
-    if end > AUTHORITY_LIMIT || rest[..end].contains(odd) {
-        return None;
-    }
-    let host = rest[..end].rsplit('@').next()?;
-    Address::parse(&format!("http://{host}")).map(|address| address.host())
-}
-
 /// How an address turned out once it answered.
 pub enum Fetched {
     /// Sound, video or a stream: the player opens the address itself.
     Media,
+    /// Songs or channels to choose from.
+    List(Arc<List>),
     /// A picture or text, downloaded into a folder that is removed with this value.
     File {
         path: PathBuf,
-        _folder: tempfile::TempDir,
+        folder: tempfile::TempDir,
     },
     /// A page for a browser.
     Page,
@@ -243,64 +171,88 @@ pub enum Fetched {
     Other(String),
 }
 
-/// Ask an address what it is and download it if it is a picture or text. Blocks; run it on
-/// a worker thread after the user agreed to connect.
-pub fn fetch(address: &Address, cancel: &AtomicBool) -> Result<Fetched, String> {
-    if address.is_media() {
-        return Ok(Fetched::Media);
+/// Fetches one or several addresses. Blocks; use it on a worker thread, after the user agreed
+/// to connect.
+pub struct Client(ureq::Agent);
+
+impl Client {
+    pub fn new() -> Result<Self, String> {
+        agent().map(Self)
     }
-    let host = address.host();
-    let mut response = match agent()?.get(address.as_str()).call() {
-        Ok(response) => response,
-        // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows it.
-        Err(ureq::Error::Http(_) | ureq::Error::Protocol(_)) => return Ok(Fetched::Media),
-        Err(error) => return Err(explain(&host, error)),
-    };
-    let mime = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let name = match shown_as(&mime, &address.ext()) {
-        Shown::Media => return Ok(Fetched::Media),
-        Shown::Page => return Ok(Fetched::Page),
-        Shown::Other => return Ok(Fetched::Other(mime)),
-        Shown::File(ext) => file_name(&address.name(), &ext),
-    };
-    let mut body = response.body_mut().as_reader();
-    let mut data = Vec::new();
-    let mut chunk = vec![0; 64 * 1024];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+
+    /// Ask an address what it is and download it if it is a playlist, or a picture or text of
+    /// at most `limit` bytes.
+    pub fn fetch(
+        &self,
+        address: &Address,
+        limit: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Fetched, String> {
+        if address.is_media() {
+            return Ok(Fetched::Media);
         }
-        let n = body
-            .read(&mut chunk)
-            .map_err(|e| format!("The connection to {host} broke off: {e}"))?;
-        if n == 0 {
-            break;
+        let host = address.host();
+        let mut response = match self.0.get(address.as_str()).call() {
+            Ok(response) => response,
+            // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows it.
+            Err(ureq::Error::Http(_) | ureq::Error::Protocol(_)) => return Ok(Fetched::Media),
+            Err(error) => return Err(explain(&host, error)),
+        };
+        let mime = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let shown = shown_as(&mime, &address.ext());
+        let limit = match shown {
+            Shown::Media => return Ok(Fetched::Media),
+            Shown::Page => return Ok(Fetched::Page),
+            Shown::Other => return Ok(Fetched::Other(mime)),
+            Shown::Playlist => playlist::SIZE_LIMIT,
+            Shown::File(_) => limit,
+        };
+        // After redirects: names in a playlist are relative to where it really is.
+        let origin = Address::parse(&response.get_uri().to_string());
+        let mut body = response.body_mut().as_reader();
+        let mut data = Vec::new();
+        let mut chunk = vec![0; 64 * 1024];
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Cancelled".into());
+            }
+            let n = body
+                .read(&mut chunk)
+                .map_err(|e| format!("The connection to {host} broke off: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if data.len() + n > limit {
+                return Err(format!(
+                    "Too large to show (over {})",
+                    crate::query::format_size(limit as u64)
+                ));
+            }
+            data.extend_from_slice(&chunk[..n]);
         }
-        if data.len() + n > DOWNLOAD_LIMIT {
-            return Err(format!(
-                "Too large to show (over {})",
-                crate::query::format_size(DOWNLOAD_LIMIT as u64)
-            ));
-        }
-        data.extend_from_slice(&chunk[..n]);
+        let Shown::File(ext) = shown else {
+            let origin = Origin::Web(origin.as_ref().unwrap_or(address));
+            return Ok(match playlist::parse(&data, origin) {
+                Some(Playlist::List(list)) => Fetched::List(list),
+                // The player reads a stream itself, again and again while it runs.
+                _ => Fetched::Media,
+            });
+        };
+        let save = || -> std::io::Result<Fetched> {
+            let folder = tempfile::Builder::new().prefix("cockpit-web-").tempdir()?;
+            let path = folder.path().join(file_name(&address.name(), &ext));
+            std::fs::write(&path, data)?;
+            Ok(Fetched::File { path, folder })
+        };
+        save().map_err(|e| format!("Could not keep the download: {e}"))
     }
-    let save = || -> std::io::Result<Fetched> {
-        let folder = tempfile::Builder::new().prefix("cockpit-web-").tempdir()?;
-        let path = folder.path().join(name);
-        std::fs::write(&path, data)?;
-        Ok(Fetched::File {
-            path,
-            _folder: folder,
-        })
-    };
-    save().map_err(|e| format!("Could not keep the download: {e}"))
 }
 
 fn agent() -> Result<ureq::Agent, String> {
@@ -357,6 +309,7 @@ fn explain(host: &str, error: ureq::Error) -> String {
 enum Shown {
     Media,
     Page,
+    Playlist,
     /// Kept with this extension, which decides how the Inspector reads it.
     File(String),
     Other,
@@ -413,8 +366,10 @@ fn shown_as(mime: &str, ext: &str) -> Shown {
         "application/vnd.apple.mpegurl"
         | "application/x-mpegurl"
         | "application/mpegurl"
-        | "application/dash+xml"
-        | "application/ogg" => Shown::Media,
+        | "audio/mpegurl"
+        | "audio/x-mpegurl"
+        | "audio/x-scpls" => Shown::Playlist,
+        "application/dash+xml" | "application/ogg" => Shown::Media,
         "image/png" | "image/apng" => Shown::File("png".into()),
         "image/jpeg" => Shown::File("jpg".into()),
         "image/gif" => Shown::File("gif".into()),
@@ -427,6 +382,11 @@ fn shown_as(mime: &str, ext: &str) -> Shown {
         "text/markdown" | "text/x-markdown" => Shown::File("md".into()),
         "application/json" => Shown::File("json".into()),
         "application/xml" => Shown::File("xml".into()),
+        "" | "application/octet-stream" | "binary/octet-stream" | "text/plain"
+            if playlist::is_playlist_ext(ext) =>
+        {
+            Shown::Playlist
+        }
         "" | "application/octet-stream" | "binary/octet-stream" if image(ext) || text(ext) => {
             keep(true, ext)
         }
@@ -538,16 +498,20 @@ mod tests {
             "starred://",
             "file:///etc/passwd",
             "ftp://example.com/a",
+            "rtsp:///a",
+            "udp:a",
             "javascript:alert(1)",
             "https://",
             "",
         ] {
             assert_eq!(Address::parse(text), None, "{text}");
         }
-        let a = address("  HTTPS://Example.com:8443/live/My%20show.m3u8?key=1 ");
+        let a = address("  HTTPS://Example.com:8443/live/My%20show.mp4?key=1 ");
         assert_eq!(a.host(), "example.com:8443");
-        assert_eq!(a.name(), "My show.m3u8");
+        assert_eq!(a.name(), "My show.mp4");
         assert!(a.is_media());
+        // A playlist is read first: it may be a list to choose from.
+        assert!(!address("https://example.com/live.m3u8").is_media());
         assert_eq!(address("https://example.com/").name(), "example.com");
         // The password part is not the host, and lookalike letters show.
         assert_eq!(address("https://bank.com@evil.test/x").host(), "evil.test");
@@ -557,77 +521,16 @@ mod tests {
         );
         assert!(!address("https://example.com/main.ts").is_media());
         assert!(!address("https://example.com/README.md").is_media());
-    }
-
-    #[test]
-    fn playlists_name_every_place_they_play_from() {
-        let hosts = |text: &str| parse_playlist(text).map(|p| p.hosts);
-        assert_eq!(
-            hosts("#EXTM3U\n#EXTINF:4,\nseg0.ts\n../b/seg1.ts\n"),
-            Some(vec![])
-        );
-        assert_eq!(
-            hosts(
-                "\u{feff}#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.test/k\",IV=0x1\n\
-                 #EXTINF:4,\nhttp://cdn.test:8080/seg0.ts\nHTTP://cdn.test:8080/seg1.ts\n"
-            ),
-            Some(vec!["keys.test".into(), "cdn.test:8080".into()])
-        );
-        // Channel logos are never loaded, so they are not worth asking about.
-        assert_eq!(
-            hosts("#EXTM3U\n#EXTINF:-1 tvg-logo=\"https://logo.test/a.png\",One\nfile:///a.mp3\n"),
-            Some(vec![])
-        );
-        assert_eq!(
-            hosts("[playlist]\nNumberOfEntries=1\nFile1=http://radio.test/live\n"),
-            Some(vec!["radio.test".into()])
-        );
-        assert_eq!(hosts("rtsp://cam.test/1"), Some(vec!["cam.test".into()]));
-        assert_eq!(hosts("#EXTM3U\n\n# nothing\n"), None);
-    }
-
-    #[test]
-    fn a_playlist_cannot_hide_where_it_connects() {
-        let hosts = |text: &str| parse_playlist(text).unwrap().hosts;
-        let unknown = "an unknown address";
-        for (line, host) in [
-            ("http://bank.test@evil.test/a", "evil.test"),
-            ("http://a@b@evil.test/a", "evil.test"),
-            ("http:evil.test/a", "evil.test"),
-            ("HTTPS:/evil.test/a", "evil.test"),
-            ("crypto+http:evil.test/a", "evil.test"),
-            ("http://bank.test,@evil.test/a", unknown),
-            ("http://bank.test'@evil.test/a", unknown),
-            ("http://bank.test\"@evil.test/a", unknown),
-            ("http://bank.test\\@evil.test/a", unknown),
-            ("http://bank.test @evil.test/a", unknown),
-            ("http:///evil.test/a", unknown),
-            (
-                "#EXT-X-MAP:URI=\"http://bank.test\\\"@evil.test/a\"",
-                unknown,
-            ),
-            ("# note\rhttp://evil.test/a", "evil.test"),
-            ("# note\0http://evil.test/a", "evil.test"),
-        ] {
-            assert_eq!(hosts(line), [host], "{line}");
-        }
-        let long = format!("http://{}@evil.test/a", "a".repeat(AUTHORITY_LIMIT));
-        assert_eq!(hosts(&long), [unknown]);
-    }
-
-    #[test]
-    fn huge_playlists_are_read_quickly() {
-        let many: String = (0..80_000).map(|i| format!("http://h{i}.test\n")).collect();
-        let size = PLAYLIST_LIMIT as usize;
+        let camera = address("rtsp://me:secret@cam.test:554/1");
+        assert!(camera.is_media() && camera.host() == "cam.test:554");
+        assert_eq!(address("udp://@239.0.0.1:1234").host(), "239.0.0.1:1234");
         for text in [
-            many,
-            "a://".repeat(size / 4),
-            "http:".repeat(size / 5),
-            "http://a.test,".repeat(size / 14),
+            "https://a.test",
+            "rtsp://a.test",
+            "rtmp://a.test/x",
+            "srt://a.test:1",
         ] {
-            let started = std::time::Instant::now();
-            assert!(parse_playlist(&text).unwrap().hosts.len() <= HOST_LIMIT);
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(!address(text).protocols().contains("file"), "{text}");
         }
     }
 
@@ -643,7 +546,13 @@ mod tests {
         assert_eq!(shown_as("", "step"), Shown::Other);
         assert_eq!(shown_as("application/zip", "png"), Shown::Other);
         assert_eq!(shown_as("audio/mpeg", ""), Shown::Media);
-        assert_eq!(shown_as("application/vnd.apple.mpegurl", ""), Shown::Media);
+        assert_eq!(
+            shown_as("application/vnd.apple.mpegurl", ""),
+            Shown::Playlist
+        );
+        assert_eq!(shown_as("text/plain", "m3u"), Shown::Playlist);
+        assert_eq!(shown_as("text/html", "m3u"), Shown::Page);
+        assert_eq!(shown_as("audio/mpeg", "m3u"), Shown::Media);
         for name in ["../../etc/passwd", "/etc/passwd", "...", "a\n/b"] {
             let kept = file_name(name, "txt");
             assert!(
@@ -694,23 +603,39 @@ mod tests {
             response("200 OK\r\nContent-Type: text/html", b"<p>page"),
             response("200 OK\r\nContent-Type: audio/mpeg", b"xx"),
             response("404 Not Found", b""),
+            response(
+                "200 OK\r\nContent-Type: audio/x-scpls",
+                b"[playlist]\nFile1=/live.mp3\nTitle1=Live\n",
+            ),
+            response(
+                "200 OK\r\nContent-Type: application/vnd.apple.mpegurl",
+                b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n0.ts\n",
+            ),
             b"ICY 200 OK\r\nicy-name: Radio\r\n\r\nxx".to_vec(),
         ]);
-        let get = |path: &str| fetch(&address(&format!("{base}{path}")), &go);
-        let Ok(Fetched::File { path, _folder }) = get("/README.md") else {
+        let client = Client::new().unwrap();
+        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &go);
+        let Ok(Fetched::File { path, folder }) = get("/README.md") else {
             panic!("markdown should be downloaded");
         };
         assert_eq!(path.file_name().unwrap(), "README.md");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Hi");
-        drop(_folder);
+        drop(folder);
         assert!(!path.exists(), "the download goes away with the view");
         assert!(matches!(get("/page"), Ok(Fetched::Page)));
         assert!(matches!(get("/stream"), Ok(Fetched::Media)));
         assert!(get("/gone").is_err_and(|e| e.contains("nothing at this address")));
-        assert!(matches!(get("/radio"), Ok(Fetched::Media)));
-        assert_eq!(server.join().unwrap(), 5);
-        // A media name goes straight to the player, without a request.
+        let Ok(Fetched::List(list)) = get("/radio.pls") else {
+            panic!("a list should be shown");
+        };
+        assert_eq!(&*list.entries[0].title, "Live");
+        let live = playlist::Source::Web(format!("{base}/live.mp3").into());
+        assert_eq!(list.entries[0].source, live);
         assert!(matches!(get("/a.m3u8"), Ok(Fetched::Media)));
+        assert!(matches!(get("/radio"), Ok(Fetched::Media)));
+        assert_eq!(server.join().unwrap(), 7);
+        // A media name goes straight to the player, without a request.
+        assert!(matches!(get("/a.mp4"), Ok(Fetched::Media)));
     }
 
     #[test]
@@ -719,7 +644,9 @@ mod tests {
             "302 Found\r\nLocation: file:///etc/hostname",
             b"",
         )]);
-        assert!(fetch(&address(&format!("{base}/x")), &AtomicBool::new(false)).is_err());
+        let file = address(&format!("{base}/x"));
+        let client = Client::new().unwrap();
+        assert!(client.fetch(&file, 100, &AtomicBool::new(false)).is_err());
         server.join().unwrap();
     }
 

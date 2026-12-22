@@ -1039,7 +1039,7 @@ impl Registry {
     /// The thumbnailer for this file name and its MIME type.
     pub fn for_path(&self, path: &Path) -> Option<(&Thumbnailer, String)> {
         // Nothing to picture: a thumbnailer has no network to follow a playlist with.
-        if crate::fs::web::is_playlist_name(path) {
+        if crate::fs::playlist::is_playlist_name(path) {
             return None;
         }
         let mime = self.mime_for(path)?;
