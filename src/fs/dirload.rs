@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 /// Listing / tree-children worker threads.
 const LOAD_WORKERS: usize = 4;
+/// More are started while all of them are busy, up to this many: a folder on a drive that
+/// doesn't answer blocks its thread, and must not keep other folders waiting.
+const LOAD_WORKERS_MAX: usize = 32;
+/// The additional ones end after this long without work.
+const LOAD_WORKER_IDLE: Duration = Duration::from_secs(10);
 /// Folder statistics worker threads.
 const STATS_WORKERS: usize = 2;
 /// Pending stats requests beyond this are dropped (oldest first); views re-request visible ones.
@@ -105,10 +110,22 @@ enum Job {
 /// taking another worker, so a hung mount ties up at most one worker per tab.
 type InFlight = Mutex<HashMap<(TabId, PathBuf), Option<(LoadRequest, Arc<AtomicU64>)>>>;
 
+/// The same for children jobs, with the generation of the newest request.
+type ChildrenInFlight = Mutex<HashMap<(TabId, PathBuf), Option<(u64, Arc<AtomicU64>)>>>;
+
+#[derive(Default)]
+struct LoadPool {
+    workers: usize,
+    /// Jobs waiting or running.
+    jobs: usize,
+}
+
 /// State shared by the load workers.
 #[derive(Default)]
 struct LoadShared {
     inflight: InFlight,
+    children_inflight: ChildrenInFlight,
+    pool: Mutex<LoadPool>,
     /// Tree/Columns folders still expanded; children jobs for anything else are skipped.
     children_wanted: Mutex<HashSet<(TabId, PathBuf)>>,
 }
@@ -134,6 +151,7 @@ pub struct DirService {
     out: Out,
     rx: Receiver<DirEvent>,
     jobs: Option<Sender<Job>>,
+    job_rx: Receiver<Job>,
     /// Latest requested generation per tab; workers abort when theirs is superseded.
     latest: Mutex<HashMap<TabId, Arc<AtomicU64>>>,
     loads: Arc<LoadShared>,
@@ -153,17 +171,9 @@ impl DirService {
 
         let (jobs, job_rx) = unbounded::<Job>();
         let loads = Arc::new(LoadShared::default());
-        for i in 0..LOAD_WORKERS {
-            let job_rx = job_rx.clone();
-            let out = out.clone();
-            let loads = loads.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("cockpit-dirload-{i}"))
-                .spawn(move || {
-                    for job in job_rx.iter() {
-                        run_job(job, &out, &loads);
-                    }
-                });
+        loads.pool.lock().workers = LOAD_WORKERS;
+        for _ in 0..LOAD_WORKERS {
+            start_load_worker(&job_rx, &out, &loads, None);
         }
 
         let stats = Arc::new(StatsShared::default());
@@ -203,6 +213,7 @@ impl DirService {
             out,
             rx,
             jobs: Some(jobs),
+            job_rx,
             latest: Mutex::new(HashMap::new()),
             loads,
             watch_tx,
@@ -258,6 +269,19 @@ impl DirService {
             .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
             .clone();
         self.loads.children_wanted.lock().insert((tab, dir.clone()));
+        {
+            let mut inflight = self.loads.children_inflight.lock();
+            match inflight.get_mut(&(tab, dir.clone())) {
+                // runs right after the job for this folder in flight
+                Some(next) => {
+                    *next = Some((generation, latest));
+                    return;
+                }
+                None => {
+                    inflight.insert((tab, dir.clone()), None);
+                }
+            }
+        }
         self.submit(Job::Children {
             tab,
             generation,
@@ -272,8 +296,19 @@ impl DirService {
     }
 
     fn submit(&self, job: Job) {
-        if let Some(j) = &self.jobs {
-            let _ = j.send(job);
+        let Some(jobs) = &self.jobs else {
+            return;
+        };
+        let more = {
+            let mut pool = self.loads.pool.lock();
+            pool.jobs += 1;
+            let more = pool.jobs > pool.workers && pool.workers < LOAD_WORKERS_MAX;
+            pool.workers += usize::from(more);
+            more
+        };
+        let _ = jobs.send(job);
+        if more {
+            start_load_worker(&self.job_rx, &self.out, &self.loads, Some(LOAD_WORKER_IDLE));
         }
     }
 
@@ -379,6 +414,44 @@ impl Drop for DirService {
 
 // ------------------------------------------------------------------------------ enumeration
 
+/// Start a worker already counted in the pool. With `idle` it ends after that long without work.
+fn start_load_worker(
+    jobs: &Receiver<Job>,
+    out: &Out,
+    loads: &Arc<LoadShared>,
+    idle: Option<Duration>,
+) {
+    let (jobs, out, shared) = (jobs.clone(), out.clone(), loads.clone());
+    let started = std::thread::Builder::new()
+        .name("cockpit-dirload".into())
+        .spawn(move || {
+            loop {
+                let job = match idle {
+                    Some(t) => jobs.recv_timeout(t),
+                    None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match job {
+                    Ok(job) => {
+                        run_job(job, &out, &shared);
+                        shared.pool.lock().jobs -= 1;
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        let mut pool = shared.pool.lock();
+                        // (else a job submitted just now counts on this worker)
+                        if pool.jobs < pool.workers {
+                            pool.workers -= 1;
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+    if started.is_err() {
+        loads.pool.lock().workers -= 1;
+    }
+}
+
 fn run_job(job: Job, out: &Out, loads: &LoadShared) {
     match job {
         Job::Load {
@@ -399,26 +472,34 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
         },
         Job::Children {
             tab,
-            generation,
+            mut generation,
             dir,
-            latest,
-        } => {
+            mut latest,
+        } => loop {
+            let key = (tab, dir.clone());
             let stale = || {
                 latest.load(Ordering::Relaxed) != generation
-                    || !loads.children_wanted.lock().contains(&(tab, dir.clone()))
+                    || !loads.children_wanted.lock().contains(&key)
             };
-            if stale() {
-                return;
-            }
-            if let Some(listing) = list_dir(&dir, &stale) {
+            if !stale()
+                && let Some(listing) = list_dir(&dir, &stale)
+            {
                 out.send(DirEvent::TreeChildren {
                     tab,
                     generation,
-                    dir,
+                    dir: dir.clone(),
                     listing,
                 });
             }
-        }
+            let mut inflight = loads.children_inflight.lock();
+            match inflight.get_mut(&key).and_then(Option::take) {
+                Some(next) => (generation, latest) = next,
+                None => {
+                    inflight.remove(&key);
+                    return;
+                }
+            }
+        },
     }
 }
 
@@ -1227,6 +1308,58 @@ mod tests {
             matches!(e, DirEvent::Listing { generation: 20, .. })
         });
         wait_until(|| svc.loads.inflight.lock().is_empty());
+    }
+
+    #[test]
+    fn repeated_children_requests_share_a_slot() {
+        let t = TempDir::new("childdedupe");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        let key = (TabId(9), t.0.join("a"));
+        // as if a job for this folder hung
+        svc.loads.children_inflight.lock().insert(key.clone(), None);
+        for g in 1..=20 {
+            svc.load_children(key.0, g, key.1.clone(), false);
+        }
+        assert_eq!(svc.loads.pool.lock().jobs, 0);
+        let waiting = svc.loads.children_inflight.lock()[&key].clone();
+        assert_eq!(waiting.unwrap().0, 20);
+
+        svc.loads.children_inflight.lock().clear();
+        for g in 21..=40 {
+            svc.load(req(key.0, g, &t.0, false));
+            svc.load_children(key.0, g, key.1.clone(), false);
+        }
+        wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::TreeChildren { generation: 40, .. })
+        });
+        wait_until(|| svc.loads.children_inflight.lock().is_empty());
+        wait_until(|| svc.loads.pool.lock().jobs == 0);
+    }
+
+    #[test]
+    fn hung_folders_leave_a_worker_for_others() {
+        let t = TempDir::new("hung");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        // children jobs block on this lock like they would on a drive that doesn't answer
+        let loads = svc.loads.clone();
+        let hang = loads.children_wanted.lock();
+        for i in 0..2 * LOAD_WORKERS as u64 {
+            svc.submit(Job::Children {
+                tab: TabId(10 + i),
+                generation: 1,
+                dir: t.0.join("a"),
+                latest: Arc::new(AtomicU64::new(1)),
+            });
+        }
+        svc.load(req(TabId(9), 1, &t.0, false));
+        wait_for(&mut svc, Duration::from_secs(5), |e| {
+            matches!(e, DirEvent::Listing { .. })
+        });
+        assert!(svc.loads.pool.lock().workers > LOAD_WORKERS);
+        drop(hang);
+        wait_until(|| svc.loads.pool.lock().jobs == 0);
     }
 
     fn test_out() -> (Out, Receiver<DirEvent>) {
