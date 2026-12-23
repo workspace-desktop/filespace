@@ -162,6 +162,9 @@ pub struct JobStatus {
     /// Per-item failures and warnings (path, message).
     pub errors: Vec<(PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
+    /// Items that were to be moved to the Trash and stayed, because their drive has no usable one
+    /// (also among the errors). The UI offers to delete them permanently.
+    pub no_trash: Vec<PathBuf>,
 }
 
 /// The exact trash entry an item went to (recorded at trash time), so undo restores that
@@ -397,6 +400,7 @@ impl OpService {
             current: String::new(),
             errors: Vec::new(),
             skipped: Vec::new(),
+            no_trash: Vec::new(),
         };
         self.shared.lock().push(Slot {
             status,
@@ -2182,8 +2186,10 @@ impl<'a> Runner<'a> {
                         self.progressed = true;
                         done.push((p.clone(), recorded));
                     }
-                    // (kept as is: the UI recognizes it and offers permanent deletion)
-                    Err(m) if m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE) => self.err(p, m),
+                    Err(m) if m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE) => {
+                        self.st.no_trash.push(p.clone());
+                        self.err(p, m);
+                    }
                     Err(m) => self.err(p, format!("Could not move to Trash: {m}")),
                 }
             }
@@ -3994,7 +4000,10 @@ mod tests {
 
         pub fn delete(p: &Path) -> Result<(), String> {
             let name = p.file_name().ok_or("no name")?.to_os_string();
-            if !can_put(p) || name.to_string_lossy().contains("trashfails") {
+            if !can_put(p) {
+                return Err(format!("{} (test)", crate::fs::trash::NO_TRASH_ON_DRIVE));
+            }
+            if name.to_string_lossy().contains("trashfails") {
                 return Err("Trash unavailable (test)".into());
             }
             let parent =
@@ -4059,6 +4068,7 @@ mod tests {
             current: String::new(),
             errors: Vec::new(),
             skipped: Vec::new(),
+            no_trash: Vec::new(),
         };
         Runner::new(&job, shared, ctx, st)
     }
@@ -4680,6 +4690,28 @@ mod tests {
         assert!(!t.p("plain.txt").exists());
     }
 
+    #[test]
+    fn items_without_a_trash_are_reported_for_the_offer_to_delete_them() {
+        let t = TempDir::new("offer");
+        for name in ["src/notrash.txt", "src/a.txt", "dst/notrash.txt"] {
+            write(&t.p(name), "x");
+        }
+        let mut s = svc();
+        // (that one was asked about before)
+        let id = s.submit(OpRequest::Copy {
+            sources: vec![t.p("src/notrash.txt")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert!(d.status.no_trash.is_empty());
+        let paths = vec![t.p("src/notrash.txt"), t.p("src/a.txt")];
+        let d = run(&mut s, OpRequest::Trash { paths });
+        assert_eq!(d.status.no_trash, [t.p("src/notrash.txt")]);
+        assert_eq!(d.status.errors.len(), 1);
+        assert!(t.p("src/notrash.txt").exists() && !t.p("src/a.txt").exists());
+    }
+
     // ----- 19. recursive deletion never crosses into another file system ----------------------------
 
     #[test]
@@ -4853,6 +4885,25 @@ mod tests {
             );
             assert_eq!(read(&kept.join("f")), "keep");
             assert_eq!(read(&d.join("sibling")), "s");
+            // Another user exchanges the folder with one without a mount all the time, so that
+            // the check may look at the wrong one.
+            let other = dir.join("other");
+            fs::create_dir(&other).unwrap();
+            let (a, b) = (cstr(&d).unwrap(), cstr(&other).unwrap());
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        exchange(&a, &b);
+                    }
+                });
+                for _ in 0..2000 {
+                    let _ = ident::remove_dir_tree(&d, None, true);
+                    let _ = fs::create_dir(&other).or_else(|_| fs::create_dir(&d));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(read(&kept.join("f")), "keep");
             return;
         }
         let t = TempDir::new("bind");
@@ -4885,25 +4936,6 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------
-            // Another user exchanges the folder with one without a mount all the time, so that
-            // the check may look at the wrong one.
-            let other = dir.join("other");
-            fs::create_dir(&other).unwrap();
-            let (a, b) = (cstr(&d).unwrap(), cstr(&other).unwrap());
-            let stop = AtomicBool::new(false);
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        exchange(&a, &b);
-                    }
-                });
-                for _ in 0..2000 {
-                    let _ = ident::remove_dir_tree(&d, None, true);
-                    let _ = fs::create_dir(&other).or_else(|_| fs::create_dir(&d));
-                }
-                stop.store(true, Ordering::Relaxed);
-            });
-            assert_eq!(read(&kept.join("f")), "keep");
 
     /// A format some installed tool can create (zip preferred), or `None` to skip.
     fn archive_format() -> Option<ArchiveFormat> {

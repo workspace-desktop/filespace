@@ -75,6 +75,14 @@ pub fn dialog_shell<R>(
     (resp.inner, outside)
 }
 
+/// Was this button of a question clicked, and not by the second half of a double click or by a
+/// held key? Those would answer the next question unread, which comes up in the same place.
+pub fn answered(button: &egui::Response) -> bool {
+    let again = button.double_clicked() || button.triple_clicked();
+    let held = |e: &Event| matches!(e, Event::Key { repeat: true, .. });
+    button.clicked() && !again && !button.ctx.input(|i| i.events.iter().any(held))
+}
+
 /// Frame used by every popup.
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()

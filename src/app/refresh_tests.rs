@@ -574,16 +574,17 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     assert!(!from.join("cut").exists());
 }
 
-/// The offers to delete what cannot go to the Trash come by themselves, at any time.
+/// The offers to delete what cannot go to the Trash come by themselves, at any time, as do the
+/// questions of a running job.
 #[test]
-fn offers_to_delete_wait_and_are_not_confirmed_by_enter() {
+fn offers_to_delete_wait_and_need_a_click() {
     const PROFILE: &str = "COCKPIT_TEST_OFFERS";
     let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
         let tmp = tempfile::tempdir().unwrap();
         let status = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "app::refresh_tests::offers_to_delete_wait_and_are_not_confirmed_by_enter",
+                "app::refresh_tests::offers_to_delete_wait_and_need_a_click",
                 "--nocapture",
             ])
             .env(PROFILE, tmp.path())
@@ -600,7 +601,7 @@ fn offers_to_delete_wait_and_are_not_confirmed_by_enter() {
     };
 
     let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx, Some(profile.clone()), false);
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile.clone()), false);
     let offered = |app: &CockpitApp| match &app.popup {
         Some(Popup::Dialog(Dialog::Confirm {
             then: Action::DeletePaths(s),
@@ -616,12 +617,176 @@ fn offers_to_delete_wait_and_are_not_confirmed_by_enter() {
     app.offer_deletion(vec![two.clone()]);
     app.next_prompt();
     assert!(matches!(app.popup, Some(Popup::Palette(_))));
-    for path in [one, two] {
+    for path in [&one, &two] {
         app.popup = None;
         app.next_prompt();
-        assert_eq!(offered(&app), [path]);
+        assert_eq!(offered(&app), std::slice::from_ref(path));
     }
     app.popup = None;
     app.next_prompt();
     assert!(app.popup.is_none());
+
+    app.egui_fonts = true;
+    crate::ui::install_fonts(&ctx);
+    app.bindings = app.cfg.keymap.bindings();
+    let mut time = 0.;
+    // draws the app; returns the actions and where which text is
+    let mut frame = |app: &mut CockpitApp, wait: f64, event: Option<egui::Event>| {
+        time += wait;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 650.0),
+            )),
+            time: Some(time),
+            events: event.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            app.draw(ui);
+        });
+        output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                let center = t.visual_bounding_rect().center();
+                Some((t.galley.text().to_owned(), center))
+            }
+            _ => None,
+        });
+        (std::mem::take(&mut app.actions), texts.collect::<Vec<_>>())
+    };
+    // (the title of an offer has the same text as the button after it)
+    let button = |texts: &[(String, egui::Pos2)], label: &str| {
+        let found = texts.iter().rev().find(|(text, _)| text == label);
+        found.map(|(_, at)| *at)
+    };
+    let press = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let mouse = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    use egui::Key;
+
+    // Shortcuts belong to the question of a running job, and a double click or a held key answers
+    // one question, not the next one as well.
+    let (src, dst) = (profile.join("src"), profile.join("dst"));
+    let names = ["1", "2", "3", "4"];
+    for dir in [&src, &dst] {
+        fs::create_dir(dir).unwrap();
+        for name in names {
+            fs::write(dir.join(name), dir.as_os_str().as_encoded_bytes()).unwrap();
+        }
+    }
+    frame(&mut app, 1., None);
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    assert!(matches!(actions[..], [Action::Run(CommandId::Trash)]));
+    let id = app.ops.submit(OpRequest::Copy {
+        sources: names.map(|name| src.join(name)).to_vec(),
+        dest_dir: dst.clone(),
+    });
+    let asked = |app: &CockpitApp, about: Option<&str>| {
+        let start = Instant::now();
+        loop {
+            let jobs = app.ops.jobs();
+            let now = jobs.iter().find_map(|j| match &j.state {
+                JobState::AwaitingDecision(c) => c.dest.file_name(),
+                _ => None,
+            });
+            if now == about.map(std::ffi::OsStr::new) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "{now:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    asked(&app, Some("1"));
+    app.offer_deletion(vec![one.clone()]);
+    frame(&mut app, 0.05, None);
+    let (_, texts) = frame(&mut app, 0.05, None);
+    assert!(app.popup.is_none(), "one question at a time");
+    let overwrite = button(&texts, "Overwrite").unwrap();
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    assert!(actions.is_empty());
+    for (wait, next) in [(1., "2"), (0.02, "2"), (0.02, "2"), (1., "3")] {
+        frame(&mut app, wait, Some(egui::Event::PointerMoved(overwrite)));
+        frame(&mut app, 0.02, Some(mouse(overwrite, true)));
+        frame(&mut app, 0.02, Some(mouse(overwrite, false)));
+        asked(&app, Some(next));
+        frame(&mut app, 0.02, None);
+    }
+    let focused = || {
+        let id = ctx.memory(|m| m.focused())?;
+        Some(ctx.read_response(id)?.rect.contains(overwrite))
+    };
+    for _ in 0..10 {
+        if focused() != Some(true) {
+            frame(&mut app, 0.05, Some(press(Key::Tab)));
+        }
+    }
+    assert_eq!(focused(), Some(true));
+    for _ in 0..5 {
+        frame(&mut app, 0.05, Some(press(Key::Enter)));
+    }
+    asked(&app, Some("4"));
+    app.ops.cancel(id);
+    asked(&app, None);
+    frame(&mut app, 0.05, None);
+    assert_eq!(offered(&app), std::slice::from_ref(&one));
+
+    // no key confirms an offer, wherever the focus is
+    let accepted = |actions: Vec<Action>| {
+        let mut paths = Vec::new();
+        for action in actions {
+            if let Action::DeletePaths(s) = action {
+                paths.extend_from_slice(s.paths());
+            }
+        }
+        paths
+    };
+    for key in [Key::Tab, Key::Enter, Key::Tab, Key::Space].repeat(4) {
+        if app.popup.is_none() {
+            app.offer_deletion(vec![one.clone()]);
+            app.offer_deletion(vec![two.clone()]);
+            frame(&mut app, 0.05, None);
+        }
+        for pressed in [true, true, false] {
+            let mut event = press(key);
+            if let egui::Event::Key { pressed: p, .. } = &mut event {
+                *p = pressed;
+            }
+            let (actions, _) = frame(&mut app, 0.05, Some(event));
+            assert!(accepted(actions).is_empty(), "confirmed with {key:?}");
+        }
+    }
+
+    // and a double click confirms one of them, not the next one as well
+    app.popup = None;
+    app.prompts.clear();
+    app.offer_deletion(vec![one.clone()]);
+    app.offer_deletion(vec![two.clone()]);
+    frame(&mut app, 1., None);
+    let (_, texts) = frame(&mut app, 0.05, None);
+    let delete = button(&texts, "Delete Permanently").unwrap();
+    for (wait, confirmed) in [
+        (1., Some(&one)),
+        (0.02, None),
+        (0.02, None),
+        (1., Some(&two)),
+    ] {
+        frame(&mut app, wait, Some(egui::Event::PointerMoved(delete)));
+        frame(&mut app, 0.02, Some(mouse(delete, true)));
+        let (actions, _) = frame(&mut app, 0.02, Some(mouse(delete, false)));
+        let expected: Vec<_> = confirmed.into_iter().cloned().collect();
+        assert_eq!(accepted(actions), expected);
+        frame(&mut app, 0.02, None);
+    }
 }

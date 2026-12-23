@@ -33,8 +33,8 @@ pub enum Dialog {
         title: String,
         message: String,
         then: Action,
-        /// Enter confirms. Not for a question that comes by itself: the key may be meant for
-        /// something else.
+        /// Enter confirms. Not for a question that comes by itself: only a click of its own does
+        /// then. A key, or the second half of a double click, may be meant for something else.
         enter: bool,
     },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
@@ -204,11 +204,16 @@ fn confirm(
                 } else {
                     theme.accent
                 };
-                let mut button = ui.add(accent_button(label, fill, egui::Color32::WHITE));
+                let mut button = accent_button(label, fill, egui::Color32::WHITE);
+                if !enter {
+                    // (it can't get the focus, so no key reaches it)
+                    button = button.sense(egui::Sense::CLICK);
+                }
+                let mut button = ui.add(button);
                 if enter {
                     button = button.on_hover_text("Enter");
                 }
-                if button.clicked() {
+                if palette::answered(&button) {
                     result = Some(true);
                 }
                 if ui

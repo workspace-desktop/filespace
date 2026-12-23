@@ -1482,8 +1482,16 @@ impl CockpitApp {
         }
     }
 
+    /// Open the next question that came up by itself, once no other is on the screen.
     pub(crate) fn next_prompt(&mut self) {
-        if self.popup.is_none() {
+        if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
+            return;
+        }
+        let jobs = self.ops.jobs();
+        if !jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
+        {
             self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
     }
@@ -1534,10 +1542,7 @@ impl CockpitApp {
             Action::RunOnFiles(id) => {
                 let tab = self.ws.tab();
                 // (the last two are about to take it)
-                let taken = self.popup.is_some()
-                    || self.drop_menu.is_some()
-                    || egui::Popup::is_any_open(ctx)
-                    || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+                let taken = self.dialog_open(ctx)
                     || ctx.text_edit_focused()
                     || tab.rename.is_some()
                     || tab.focus_filter
@@ -2145,14 +2150,7 @@ impl CockpitApp {
                 self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
-            // items on a drive without a usable Trash were left alone
-            let no_trash: Vec<PathBuf> = job
-                .iter()
-                .flat_map(|j| &j.errors)
-                .filter(|(_, m)| m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE))
-                .map(|(p, _)| p.clone())
-                .collect();
-            self.offer_deletion(no_trash);
+            self.offer_deletion(job.as_ref().map(|j| j.no_trash.clone()).unwrap_or_default());
             match state {
                 JobState::Failed(msg) => self.toast_err(msg),
                 JobState::Partial => {
@@ -2349,8 +2347,17 @@ impl CockpitApp {
 
     // ------------------------------------------------------------------ input
 
+    /// Is something open that the keyboard belongs to: a dialog, a menu, or a question like the
+    /// one about a name conflict?
+    fn dialog_open(&self, ctx: &egui::Context) -> bool {
+        self.popup.is_some()
+            || self.drop_menu.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.popup.is_some() || self.drop_menu.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.dialog_open(ctx) {
             return;
         }
         if self.inspector.trimming()
