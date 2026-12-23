@@ -443,7 +443,12 @@ impl Merge for UserData {
         let mut bookmarks = merge_list(&base.bookmarks, &ours.bookmarks, &theirs.bookmarks);
         let mut seen = std::collections::HashSet::new();
         bookmarks.retain(|b| seen.insert(b.path.clone()));
-        let mut recents = merge_list(&base.recents, &ours.recents, &theirs.recents);
+        // what either window visited since comes first, so a full list drops the oldest
+        let (mut recents, known): (Vec<_>, Vec<_>) =
+            merge_list(&base.recents, &ours.recents, &theirs.recents)
+                .into_iter()
+                .partition(|r| !base.recents.contains(r));
+        recents.extend(known);
         recents.truncate(MAX_RECENTS);
         UserData {
             schema_version: ours.schema_version,
@@ -1317,5 +1322,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ damaged");
         let loaded = Store::<Config>::open(path, &Writer::spawn(), true).1;
         assert_eq!(loaded.value, good);
+    }
+
+    #[test]
+    fn full_recents_keep_what_both_windows_visited() {
+        let visit = |u: &UserData, p: &str| {
+            let mut u = u.clone();
+            u.push_recent(Path::new(p));
+            u
+        };
+        let base = (0..MAX_RECENTS).fold(UserData::default(), |u, i| visit(&u, &format!("/{i}")));
+        assert_eq!(base.recents.len(), MAX_RECENTS);
+        let merged = UserData::merge(&base, &visit(&base, "/ours"), &visit(&base, "/theirs"));
+        assert_eq!(merged.recents.len(), MAX_RECENTS);
+        assert_eq!(merged.recents[..2], ["/ours", "/theirs"].map(PathBuf::from));
     }
 }
