@@ -509,6 +509,9 @@ impl Split {
                 let names = parts.iter().filter(|name| *name != first);
                 // (the first one of Zip isn't among them)
                 for name in names.chain([first]) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(CANCELED.into());
+                    }
                     whole.add(name, open_part(from, name)?)?;
                 }
                 Ok(whole)
@@ -1941,6 +1944,8 @@ mod tests {
 
         // Someone puts a link in the place of a volume, after it was opened and before that.
         let split = split_set(&two).unwrap().unwrap();
+        let canceled = split.whole(&out, &AtomicBool::new(true));
+        assert_eq!(canceled.err().as_deref(), Some(CANCELED));
         let whole = split.whole(&out, &no).unwrap();
         fs::write(d.join("secret"), "secret").unwrap();
         fs::remove_file(&one).unwrap();
