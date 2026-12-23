@@ -75,6 +75,9 @@ url = "2.5"
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2"] }
 # native Wayland drag and drop (winit 0.30 has none); shares winit's wl_display
 raw-window-handle = "0.6"
+# the same as eframe's, to see keys before egui does
+winit = { version = "0.30", default-features = false }
+log = "0.4"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
 

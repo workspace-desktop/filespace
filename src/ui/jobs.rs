@@ -2,6 +2,7 @@
 
 use crate::fs::ops::{Conflict, ConflictChoice, JobId, JobState, JobStatus, OpService};
 use crate::ui::Theme;
+use crate::ui::palette::answered;
 use egui::{Color32, Id, Margin, Rect, RichText, Sense, Stroke, pos2, vec2};
 use egui_phosphor::regular as ph;
 use std::path::Path;
@@ -431,44 +432,48 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                     side_rows(ui, t, "Existing", &c.dest, infos.1.as_ref());
                 });
             ui.add_space(10.0);
+            if c.permanent {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "The existing item can’t go to the Trash here. Overwrite deletes it permanently.",
+                        )
+                        .color(t.warning),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+            }
             ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
             ui.add_space(8.0);
 
             ui.horizontal(|ui| {
                 let both_dirs = c.source_is_dir && c.dest_is_dir;
-                if both_dirs
-                    && ui
-                        .button(format!("{}  Merge", ph::FOLDER_OPEN))
-                        .on_hover_text("Combine the folders' contents")
-                        .clicked()
-                {
-                    choice = Some(ConflictChoice::Merge);
-                }
-                if ui
-                    .button("Overwrite")
-                    .on_hover_text("Replace the existing item")
-                    .clicked()
-                {
-                    choice = Some(ConflictChoice::Overwrite);
-                }
-                if ui
-                    .button("Keep Both")
-                    .on_hover_text("Give the incoming item a new name")
-                    .clicked()
-                {
-                    choice = Some(ConflictChoice::KeepBoth);
-                }
-                if ui.button("Skip").clicked() {
-                    choice = Some(ConflictChoice::Skip);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new("Cancel").color(t.error))
-                        .on_hover_text("Stop the whole operation")
-                        .clicked()
-                    {
-                        choice = Some(ConflictChoice::Cancel);
+                let mut offer = |button: egui::Response, answer| {
+                    if answered(&button) {
+                        choice = Some(answer);
                     }
+                };
+                if both_dirs {
+                    let merge = ui.button(format!("{}  Merge", ph::FOLDER_OPEN));
+                    let tip = "Combine the folders' contents";
+                    offer(merge.on_hover_text(tip), ConflictChoice::Merge);
+                }
+                let tip = if c.permanent {
+                    "Delete the existing item permanently and put the incoming one in its place"
+                } else {
+                    "Move the existing item to the Trash and put the incoming one in its place"
+                };
+                let overwrite = ui.button("Overwrite").on_hover_text(tip);
+                offer(overwrite, ConflictChoice::Overwrite);
+                let both = ui.button("Keep Both");
+                let tip = "Give the incoming item a new name";
+                offer(both.on_hover_text(tip), ConflictChoice::KeepBoth);
+                offer(ui.button("Skip"), ConflictChoice::Skip);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel = ui.button(RichText::new("Cancel").color(t.error));
+                    let tip = "Stop the whole operation";
+                    offer(cancel.on_hover_text(tip), ConflictChoice::Cancel);
                 });
             });
         });
@@ -537,6 +542,7 @@ mod tests {
             current: String::new(),
             errors: vec![],
             skipped: vec![],
+            no_trash: Default::default(),
         }
     }
 

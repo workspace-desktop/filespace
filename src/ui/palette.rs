@@ -75,6 +75,14 @@ pub fn dialog_shell<R>(
     (resp.inner, outside)
 }
 
+/// Was this button of a question clicked, and not by the second half of a double click or by a
+/// held key? Those would answer the next question unread, which comes up in the same place.
+pub fn answered(button: &egui::Response) -> bool {
+    let again = button.double_clicked() || button.triple_clicked();
+    let held = |e: &Event| matches!(e, Event::Key { repeat: true, .. });
+    button.clicked() && !again && !button.ctx.input(|i| i.events.iter().any(held))
+}
+
 /// Frame used by every popup.
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
@@ -1154,6 +1162,7 @@ mod smoke {
             title: "Delete Permanently".into(),
             message: "Sure?".into(),
             then: Action::Toast("done".into()),
+            enter: true,
         };
         assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
         assert!(
@@ -1163,6 +1172,17 @@ mod smoke {
         );
         assert!(matches!(env.actions.as_slice(), [Action::Toast(_)]));
         env.actions.clear();
+        // One that came by itself stays open, and leaves the key to what it was meant for.
+        if let dialogs::Dialog::Confirm { enter, .. } = &mut dl {
+            *enter = false;
+        }
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                let open = dialogs::show(c, &mut dl, sh, ws);
+                open && !palette::take_key(c, Key::Enter).is_empty()
+            })
+        );
+        assert!(env.actions.is_empty());
 
         let mut dl = dialogs::Dialog::Prompt {
             title: "New Folder".into(),

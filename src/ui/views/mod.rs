@@ -22,6 +22,7 @@ use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
+use egui::text_selection::LabelSelectionState;
 use egui::{
     Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
     Ui, Vec2, vec2,
@@ -672,7 +673,7 @@ pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
 
 /// Consume navigation key presses (arrows, PageUp/Down, Home/End) in order.
 pub fn take_nav_keys(ui: &Ui) -> Vec<(Nav, Modifiers)> {
-    ui.input_mut(|i| {
+    let keys = ui.input_mut(|i| {
         let mut out = Vec::new();
         i.events.retain(|ev| {
             if let egui::Event::Key {
@@ -702,7 +703,13 @@ pub fn take_nav_keys(ui: &Ui) -> Vec<(Nav, Modifiers)> {
             true
         });
         out
-    })
+    });
+    if !keys.is_empty() {
+        // From here on Ctrl+C means the files, not the text of a label that was clicked before.
+        ui.ctx()
+            .with_plugin(|labels: &mut LabelSelectionState| labels.clear_selection());
+    }
+    keys
 }
 
 /// Escape in the list: clear the filter text first, then the selection.

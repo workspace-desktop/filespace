@@ -20,7 +20,8 @@
 //! them (`SysIcon::symbolic`); themes without a symbolic variant fall back to the colored icon.
 
 use crate::model::{Entry, EntryKind};
-use crate::ui::folder_icon::Colors;
+use crate::ui::file_icon::FileIcon;
+use crate::ui::folder_icon::{self, Colors};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, HashSet, hash_map};
@@ -30,6 +31,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Upper bound of cached icon textures (LRU).
 const MAX_TEXTURES: usize = 160;
+/// Beyond this many pixels (4 MiB), those of Cockpit's own icons that were not on screen for
+/// longest are dropped.
+const MAX_OWN_PIXELS: u32 = 1 << 20;
+/// Own icons to draw in one frame if others can stand in, in pixels: about 3 ms.
+const OWN_DRAWN_PER_FRAME: u32 = 4 * 256 * 256;
 /// Physical pixel sizes icons are rasterized at (requests round up to the next one).
 const BUCKETS: [u32; 15] = [
     16, 20, 24, 28, 32, 40, 48, 64, 96, 128, 192, 256, 384, 512, 768,
@@ -654,12 +660,10 @@ pub fn names_for_key(key: &str, db: &MimeDb) -> Vec<String> {
                 _ if tag == "x" => s(&["text-x-generic", "application-x-generic"]),
                 _ => {
                     let ext = suffix.rsplit('.').next().unwrap_or(suffix);
-                    use crate::ui::icons::Category as C;
-                    match crate::ui::icons::category_of_ext(ext) {
-                        C::Text | C::Code | C::Markdown | C::Config | C::Web => {
-                            s(&["text-x-generic"])
-                        }
-                        _ => s(&["application-x-generic"]),
+                    if FileIcon::of_ext(ext).is_some_and(FileIcon::is_text) {
+                        s(&["text-x-generic"])
+                    } else {
+                        s(&["application-x-generic"])
                     }
                 }
             }
@@ -811,6 +815,22 @@ fn bucket_for(phys: f32) -> u32 {
 
 // ---------------------------------------------------------------------------- service
 
+/// An icon of Cockpit itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OwnIcon {
+    Folder(Colors),
+    File(FileIcon),
+}
+
+impl OwnIcon {
+    fn render(self, px: u32) -> Result<egui::ColorImage, String> {
+        match self {
+            Self::Folder(colors) => render_svg(folder_icon::svg(colors).as_bytes(), px),
+            Self::File(icon) => render_svg(icon.svg().as_bytes(), px),
+        }
+    }
+}
+
 /// A ready theme icon. `symbolic` icons are white masks: paint them with a tint color.
 #[derive(Clone)]
 pub struct SysIcon {
@@ -856,11 +876,12 @@ struct Queue {
     epoch: AtomicU64,
 }
 
-struct Loaded {
-    epoch: u64,
-    index: ThemeIndex,
-    /// MIME database and XDG special folders (first load only).
-    extra: Option<(MimeDb, HashMap<PathBuf, &'static str>)>,
+/// What the background threads of [`SystemIcons::load`] send back.
+enum Loaded {
+    /// The icon theme of this epoch.
+    Index(u64, ThemeIndex),
+    Specials(HashMap<PathBuf, &'static str>),
+    Mime(MimeDb),
 }
 
 /// Cache key → resolved icon file (`None`: the theme has no icon).
@@ -871,7 +892,9 @@ pub struct SystemIcons {
     requested: String,
     epoch: u64,
     index: Option<Arc<ThemeIndex>>,
+    /// Only loaded for files with icons from the desktop theme.
     mime: MimeDb,
+    mime_requested: bool,
     specials: HashMap<PathBuf, &'static str>,
     loaded_tx: Sender<Loaded>,
     loaded_rx: Receiver<Loaded>,
@@ -885,9 +908,10 @@ pub struct SystemIcons {
     tick: u64,
     palette: Option<Palette>,
     palette_ver: u64,
-    /// Cockpit's own folder in `folder_colors`, with the tick of its last use, by physical size.
-    folders: HashMap<u32, (egui::TextureHandle, u64)>,
-    folder_colors: Colors,
+    /// Cockpit's own icons by physical size, with the tick of their last use.
+    own: HashMap<(OwnIcon, u32), (egui::TextureHandle, u64)>,
+    /// Pixels of own icons drawn since the last frame.
+    own_drawn: u32,
 }
 
 impl Drop for SystemIcons {
@@ -899,7 +923,7 @@ impl Drop for SystemIcons {
 
 impl SystemIcons {
     /// Starts indexing `theme_name` (falls back to Adwaita / breeze / hicolor when it is not
-    /// installed) plus the MIME database on a background thread.
+    /// installed) on a background thread.
     pub fn new(ctx: egui::Context, theme_name: &str) -> SystemIcons {
         let queue = Arc::new(Queue {
             jobs: Mutex::new(Vec::new()),
@@ -918,12 +942,13 @@ impl SystemIcons {
         }
         let (loaded_tx, loaded_rx) = crossbeam_channel::unbounded();
         let ppp = ctx.pixels_per_point();
-        let mut s = SystemIcons {
+        let s = SystemIcons {
             ctx,
             requested: theme_name.to_string(),
             epoch: 0,
             index: None,
             mime: MimeDb::default(),
+            mime_requested: false,
             specials: HashMap::new(),
             loaded_tx,
             loaded_rx,
@@ -936,41 +961,34 @@ impl SystemIcons {
             tick: 0,
             palette: None,
             palette_ver: 0,
-            folders: HashMap::new(),
-            folder_colors: Colors::default(),
+            own: HashMap::new(),
+            own_drawn: 0,
         };
-        s.spawn_index(true);
+        s.load(|| {
+            let places = crate::fs::mounts::user_places().into_iter();
+            let icon = |(label, path): (String, _)| Some((path, special_folder_icon(&label)?));
+            Loaded::Specials(places.filter_map(icon).collect())
+        });
+        s.load_index();
         s
     }
 
-    fn spawn_index(&mut self, with_extra: bool) {
-        let name = self.requested.clone();
-        let epoch = self.epoch;
-        let tx = self.loaded_tx.clone();
-        let ctx = self.ctx.clone();
+    fn load(&self, job: impl FnOnce() -> Loaded + Send + 'static) {
+        let (tx, ctx) = (self.loaded_tx.clone(), self.ctx.clone());
         let _ = std::thread::Builder::new()
             .name("cockpit-icon-index".into())
             .spawn(move || {
-                let extra = with_extra.then(|| {
-                    let specials = crate::fs::mounts::user_places()
-                        .into_iter()
-                        .filter_map(|(label, path)| special_folder_icon(&label).map(|n| (path, n)))
-                        .collect();
-                    (MimeDb::load(), specials)
-                });
-                let index = ThemeIndex::build(&name);
+                let loaded = job();
                 crate::ui::trim_heap();
-                if tx
-                    .send(Loaded {
-                        epoch,
-                        index,
-                        extra,
-                    })
-                    .is_ok()
-                {
+                if tx.send(loaded).is_ok() {
                     crate::ui::wake::request(&ctx);
                 }
             });
+    }
+
+    fn load_index(&self) {
+        let (name, epoch) = (self.requested.clone(), self.epoch);
+        self.load(move || Loaded::Index(epoch, ThemeIndex::build(&name)));
     }
 
     /// Switch icon theme (re-indexed in the background; textures are dropped once it is ready).
@@ -981,7 +999,7 @@ impl SystemIcons {
         }
         self.requested = theme_name.to_string();
         self.epoch += 1;
-        self.spawn_index(false);
+        self.load_index();
     }
 
     /// Colors for icons that use KDE color-scheme classes (Breeze / Papirus monochrome icons):
@@ -1023,6 +1041,10 @@ impl SystemIcons {
     /// `remote` marks a network mount point (`folder-remote`).
     pub fn entry_icon(&mut self, entry: &Entry, px: f32, remote: bool) -> Option<SysIcon> {
         self.index.as_ref()?;
+        if entry.kind == EntryKind::File && !self.mime_requested {
+            self.mime_requested = true;
+            self.load(|| Loaded::Mime(MimeDb::load()));
+        }
         let special = if entry.is_dir() {
             self.special_folder(&entry.path)
         } else {
@@ -1032,20 +1054,24 @@ impl SystemIcons {
         self.resolve_and_load(&key, px, |db| names_for_key(&key, db))
     }
 
-    /// Cockpit's own folder in the given gradient. Drawn at once: it is one small SVG per size.
-    pub fn folder(&mut self, colors: Colors, px: f32) -> Option<&egui::TextureHandle> {
-        if self.folder_colors != colors {
-            self.folder_colors = colors;
-            self.folders.clear();
+    /// One of Cockpit's own icons. Drawn at once: each is one small SVG. Only when many large
+    /// ones change size together, as while zooming, some are stretched for a few frames.
+    pub fn own(&mut self, icon: OwnIcon, px: f32) -> Option<&egui::TextureHandle> {
+        let mut px = bucket_for(px * self.ppp);
+        if self.own_drawn > OWN_DRAWN_PER_FRAME && !self.own.contains_key(&(icon, px)) {
+            let other = |size: &&u32| self.own.contains_key(&(icon, **size));
+            if let Some(size) = BUCKETS.iter().rev().find(other) {
+                px = *size;
+                self.ctx.request_repaint();
+            }
         }
-        let px = bucket_for(px * self.ppp);
-        let (tex, last_used) = match self.folders.entry(px) {
+        let (tex, last_used) = match self.own.entry((icon, px)) {
             hash_map::Entry::Occupied(e) => e.into_mut(),
             hash_map::Entry::Vacant(e) => {
-                let svg = crate::ui::folder_icon::svg(colors);
-                let image = render_svg(svg.as_bytes(), px).ok()?;
+                let image = icon.render(px).ok()?;
+                self.own_drawn += px * px;
                 let linear = egui::TextureOptions::LINEAR;
-                let tex = self.ctx.load_texture("cockpit-folder", image, linear);
+                let tex = self.ctx.load_texture("cockpit-icon", image, linear);
                 e.insert((tex, 0))
             }
         };
@@ -1152,21 +1178,21 @@ impl SystemIcons {
     pub fn poll(&mut self) {
         self.ppp = self.ctx.pixels_per_point();
         self.tick += 1;
-        while let Ok(l) = self.loaded_rx.try_recv() {
-            if let Some((mime, specials)) = l.extra {
-                self.mime = mime;
-                self.specials = specials;
-                self.resolved.clear();
+        self.own_drawn = 0;
+        while let Ok(loaded) = self.loaded_rx.try_recv() {
+            match loaded {
+                Loaded::Specials(specials) => self.specials = specials,
+                Loaded::Mime(mime) => self.mime = mime,
+                Loaded::Index(epoch, _) if epoch != self.epoch => continue,
+                Loaded::Index(_, index) => {
+                    self.index = Some(Arc::new(index));
+                    self.textures.clear();
+                    self.ready = 0;
+                    self.queue.jobs.lock().clear();
+                    self.queue.epoch.store(self.epoch, Ordering::Relaxed);
+                }
             }
-            if l.epoch != self.epoch {
-                continue;
-            }
-            self.index = Some(Arc::new(l.index));
             self.resolved.clear();
-            self.textures.clear();
-            self.ready = 0;
-            self.queue.jobs.lock().clear();
-            self.queue.epoch.store(self.epoch, Ordering::Relaxed);
         }
         while let Ok(d) = self.done_rx.try_recv() {
             if d.epoch != self.epoch || !matches!(self.textures.get(&d.key), Some(Slot::Loading)) {
@@ -1204,13 +1230,28 @@ impl SystemIcons {
         self.evict();
     }
 
+    fn evict_own(&mut self) {
+        let pixels = |(_, px): &(OwnIcon, u32)| px * px;
+        let mut total: u32 = self.own.keys().map(pixels).sum();
+        if total <= MAX_OWN_PIXELS {
+            return;
+        }
+        let last_frame = self.tick.saturating_sub(1);
+        let unused = self.own.iter().filter(|(_, (_, used))| *used < last_frame);
+        let mut unused: Vec<_> = unused.map(|(key, (_, used))| (*used, *key)).collect();
+        unused.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in unused {
+            if total <= MAX_OWN_PIXELS {
+                break;
+            }
+            total -= pixels(&key);
+            self.own.remove(&key);
+        }
+    }
+
     /// LRU: keep at most [`MAX_TEXTURES`] ready textures (never ones used in the last frame).
     fn evict(&mut self) {
-        // Zooming leaves sizes of the folder icon behind.
-        if self.folders.len() > 4 {
-            let last_frame = self.tick.saturating_sub(1);
-            self.folders.retain(|_, (_, used)| *used >= last_frame);
-        }
+        self.evict_own();
         if self.ready <= MAX_TEXTURES {
             return;
         }
@@ -1625,6 +1666,48 @@ mod tests {
             "folder-remote"
         );
         assert!(is_network_fs("fuse.sshfs") && is_network_fs("nfs4") && !is_network_fs("ext4"));
+    }
+
+    #[test]
+    fn own_icons_stand_in_for_other_sizes_and_the_oldest_are_dropped() {
+        let ctx = egui::Context::default();
+        let mut icons = SystemIcons::new(ctx.clone(), "none");
+        let files = &FileIcon::ALL[..12];
+        let draw = |icons: &mut SystemIcons, px: u32| -> Vec<usize> {
+            icons.poll();
+            let mut size = |(file, _): &(FileIcon, _)| {
+                icons.own(OwnIcon::File(*file), px as f32).unwrap().size()[0]
+            };
+            files.iter().map(&mut size).collect()
+        };
+        // The first view is sharp at once, whatever it takes.
+        assert_eq!(draw(&mut icons, 192), [192; 12]);
+        // After zooming, the others follow within a few frames.
+        let first = draw(&mut icons, 256);
+        assert!(first.contains(&256) && first.contains(&192), "{first:?}");
+        for _ in 0..3 {
+            draw(&mut icons, 256);
+        }
+        assert_eq!(draw(&mut icons, 256), [256; 12]);
+        // What is on screen stays, even above the limit. All others went.
+        icons.poll();
+        let sizes: Vec<u32> = icons.own.keys().map(|(_, px)| *px).collect();
+        assert!(
+            sizes.iter().filter(|px| **px == 256).count() == 12,
+            "{sizes:?}"
+        );
+        // Then the oldest go until the rest fits.
+        draw(&mut icons, 16);
+        icons.poll();
+        icons.poll();
+        let pixels: u32 = icons.own.keys().map(|(_, px)| px * px).sum();
+        assert!(
+            (MAX_OWN_PIXELS / 2..=MAX_OWN_PIXELS).contains(&pixels),
+            "{pixels}"
+        );
+        let small = icons.own.keys().filter(|(_, px)| *px == 16).count();
+        assert_eq!(small, 12);
+        ctx.tex_manager().write().take_delta().clear();
     }
 
     #[test]
