@@ -7,8 +7,16 @@ URL:            https://github.com/Silas-Vogt-Softwaresystem/Cockpit
 
 # Binary and assets are staged by build-rpm.sh (or built from source on COPR/OBS).
 Requires:       glibc >= 2.35
-# Loaded at run time, so not found by rpm. By library name: openSUSE's packages are called
-# differently. X11 sessions need the second one, or Cockpit doesn't start.
+# Loaded at run time, so not found by rpm; without them Cockpit can't open a window on Wayland
+# or X11. By library name: openSUSE's packages are called differently.
+Requires:       libEGL.so.1()(64bit)
+Requires:       libGL.so.1()(64bit)
+Requires:       libwayland-client.so.0()(64bit)
+Requires:       libwayland-egl.so.1()(64bit)
+Requires:       libX11.so.6()(64bit)
+Requires:       libX11-xcb.so.1()(64bit)
+Requires:       libXcursor.so.1()(64bit)
+Requires:       libXi.so.6()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
 Requires:       libxkbcommon-x11.so.0()(64bit)
 Recommends:     mpv-libs
