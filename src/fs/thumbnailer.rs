@@ -841,7 +841,8 @@ fn run_helper(
             }
             libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
+            // A file can hold a playlist whatever its name says.
+            super::web::block_network()
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
@@ -1035,6 +1036,10 @@ impl Registry {
 
     /// The thumbnailer for this file name and its MIME type.
     pub fn for_path(&self, path: &Path) -> Option<(&Thumbnailer, String)> {
+        // Nothing to picture: a thumbnailer has no network to follow a playlist with.
+        if crate::fs::playlist::is_playlist_name(path) {
+            return None;
+        }
         let mime = self.mime_for(path)?;
         self.for_mime(&mime)
             .or_else(|| mime.starts_with("video/").then(video_thumbnailer).flatten())
@@ -1061,6 +1066,8 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
                 "error",
                 "-nostdin",
                 "-y",
+                "-protocol_whitelist",
+                "file,pipe",
                 "-i",
                 "%i",
                 "-frames:v",
@@ -1701,6 +1708,36 @@ mod tests {
         );
         assert!(r.unwrap_err().contains("timed out"));
         assert!(t.elapsed() < Duration::from_secs(3));
+
+        // no network, whatever the file makes a thumbnailer do
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connect = || {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.args(["-c", &format!("exec 3<>/dev/tcp/127.0.0.1/{port}")]);
+            cmd
+        };
+        assert!(connect().status().unwrap().success());
+        let limit = Duration::from_secs(10);
+        assert!(run_helper(connect(), "bash", limit, &cancel, None).is_err());
+        // and it does not start where the network cannot be blocked
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        std::thread::scope(|scope| {
+            let run = || {
+                run_helper(
+                    std::process::Command::new("true"),
+                    "true",
+                    limit,
+                    &cancel,
+                    None,
+                )
+            };
+            assert!(run().is_ok());
+            scope.spawn(move || {
+                crate::fs::web::refuse_filters();
+                assert!(run().is_err());
+            });
+        });
 
         // never thumbnail inside the cache
         let inside = d.join("thumbnails/large/x.mp4");

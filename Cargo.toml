@@ -36,6 +36,9 @@ crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.36"
+# Markdown in the Inspector, without its image loading: pictures in a document are not fetched.
+egui_commonmark = { version = "0.25", default-features = false, features = ["pulldown_cmark"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 egui-phosphor = { version = "0.14.0", features = ["regular", "fill"] }
 flate2 = "1"
 gltf = { version = "1.4.1", default-features = false, features = ["utils"] }
@@ -64,6 +67,11 @@ trash = "5.2.9"
 truck-meshalgo = { version = "0.4.0", default-features = false, features = ["tessellation"] }
 truck-stepio = "0.3.0"
 walkdir = "2.5.0"
+# Pictures and text from the web in the Inspector, checked against the system certificates.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+url = "2.5"
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2"] }
 # native Wayland drag and drop (winit 0.30 has none); shares winit's wl_display
 raw-window-handle = "0.6"

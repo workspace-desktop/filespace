@@ -116,6 +116,10 @@ pub struct Config {
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    /// Show Markdown files formatted instead of as source text.
+    pub inspector_markdown: bool,
+    /// Whether the Inspector may play and show media from the web.
+    pub web_access: crate::fs::web::WebAccess,
     pub inspector_keep_view: bool,
     pub midi_soundfont: String,
     #[serde(default)]
@@ -221,6 +225,8 @@ impl Default for Config {
             scroll_speed: 1.0,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
+            inspector_markdown: true,
+            web_access: Default::default(),
             inspector_keep_view: true,
             midi_soundfont: String::new(),
             inspector_follow_playhead: true,

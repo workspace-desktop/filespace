@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::fs::playlist::{self, Playlist};
+use crate::fs::web::Address;
 use crate::fs::{midi, tracker};
 
 /// First argument that turns the `cockpit` binary into the `cockpit-media` playback helper.
@@ -65,6 +67,12 @@ pub struct Status {
     pub tracker_note: Option<String>,
     /// SoundFont label and any lookup failure (shown on hover).
     pub instruments: Option<(String, Option<String>)>,
+    /// A video track is playing. False for sound only.
+    pub has_video: bool,
+    /// A broadcast from the web without an end, so there is nothing to seek in.
+    pub live: bool,
+    /// The title in the media, or its name. Radio streams update it with each song.
+    pub title: Option<String>,
 }
 
 /// Keep animation continuous when mpv notifications arrive a few milliseconds early or late.
@@ -146,30 +154,30 @@ pub struct Player {
     tx: crossbeam_channel::Sender<Command>,
     status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
+    /// What plays instead of a file that leads to the web.
+    copy: Arc<Mutex<Option<tempfile::TempDir>>>,
 }
 
 impl Player {
     #[cfg(test)]
     pub fn new(ctx: &egui::Context, path: PathBuf, playing: bool, volume: f64) -> Self {
-        Self::with_decoder_threads(ctx, path, playing, volume, 0, PathBuf::new(), true)
+        let options = StartOptions {
+            playing,
+            volume,
+            video: true,
+            ..Default::default()
+        };
+        Self::start(ctx, path, options)
     }
-    /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
-    /// Measure both active and retained RAM: a smaller decode queue does not guarantee
-    /// lower idle memory with every renderer/allocator combination.
-    pub fn with_decoder_threads(
-        ctx: &egui::Context,
-        path: PathBuf,
-        playing: bool,
-        volume: f64,
-        decoder_threads: usize,
-        soundfont: PathBuf,
-        video: bool,
-    ) -> Self {
+    /// Play a file, or a web address given as the path when `options.web` allows it.
+    pub fn start(ctx: &egui::Context, path: PathBuf, opts: StartOptions) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let status = Arc::new(Mutex::new(Status::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (out, cancelled, ctx) = (status.clone(), stop.clone(), ctx.clone());
         let failed = status.clone();
+        let copy = Arc::new(Mutex::new(None));
+        let kept = copy.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("inspector-player".into())
             .spawn(move || {
@@ -178,18 +186,14 @@ impl Player {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let opts = StartOptions {
-                    playing,
-                    volume,
-                    decoder_threads,
-                    soundfont,
-                    video,
-                };
-                let res = if use_helper_process() {
-                    run_via_helper(&ctx, path, opts, rx, &out, &cancelled)
-                } else {
-                    run(&ctx, path, opts, rx, &out, &cancelled)
-                };
+                let res = as_agreed(path, opts).and_then(|(path, opts, folder)| {
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) = folder;
+                    if use_helper_process() {
+                        run_via_helper(&ctx, path, opts, rx, &out, &cancelled)
+                    } else {
+                        run(&ctx, path, opts, rx, &out, &cancelled)
+                    }
+                });
                 if let Err(error) = res {
                     out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
                     crate::ui::wake::request(&ctx);
@@ -198,7 +202,12 @@ impl Player {
         {
             failed.lock().unwrap().error = Some(format!("Could not start player: {e}"));
         }
-        Self { tx, status, stop }
+        Self {
+            tx,
+            status,
+            stop,
+            copy,
+        }
     }
     #[cfg(test)]
     pub(super) fn with_test_status(status: Status) -> Self {
@@ -213,6 +222,7 @@ impl Player {
                 tx,
                 status: Arc::new(Mutex::new(status)),
                 stop: Default::default(),
+                copy: Default::default(),
             },
             rx,
         )
@@ -244,7 +254,26 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Not left to the thread, which may not get to it when Cockpit closes.
+        self.copy.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
+}
+
+/// Give a local file access to the web only for the servers that the user agreed to.
+fn as_agreed(
+    path: PathBuf,
+    mut options: StartOptions,
+) -> Result<(PathBuf, StartOptions, Option<tempfile::TempDir>), String> {
+    if !options.web || path.to_str().and_then(Address::parse).is_some() {
+        return Ok((path, options, None));
+    }
+    Ok(match playlist::copy_stream(&path, &options.hosts)? {
+        Some((folder, copy)) => (copy, options, Some(folder)),
+        None => {
+            options.web = false;
+            (path, options, None)
+        }
+    })
 }
 
 // C ABI definitions from mpv/client.h and mpv/render.h. Each pointer stays on the
@@ -467,6 +496,18 @@ struct Engine {
     handle: Handle,
     renderer: Handle,
 }
+/// The system's certificate list, where the common distributions keep it.
+fn certificates() -> Option<&'static str> {
+    [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/cert.pem",
+    ]
+    .into_iter()
+    .find(|path| std::path::Path::new(path).is_file())
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         unsafe {
@@ -480,7 +521,12 @@ impl Drop for Engine {
     }
 }
 impl Engine {
-    fn new(options: &StartOptions, raw_pcm: bool) -> Result<Self, String> {
+    /// `address`: what plays, unless it is a local file.
+    fn new(
+        options: &StartOptions,
+        raw_pcm: bool,
+        address: Option<&Address>,
+    ) -> Result<Self, String> {
         let api = Api::load()?;
         let handle = unsafe { (api.create)() };
         if handle.is_null() {
@@ -491,6 +537,19 @@ impl Engine {
             handle,
             renderer: std::ptr::null_mut(),
         };
+        // What a playlist or container may open. A web address never reaches local files, and
+        // a local file reaches the web only with permission.
+        let protocols = match address {
+            Some(address) => address.protocols(),
+            None if options.web => "file,crypto,data,http,https,httpproxy,tcp,tls",
+            None => "file,crypto,data",
+        };
+        let protocols = format!("protocol_whitelist=[{protocols}]");
+        // Cameras differ in what they send over. This tries TCP, then UDP; mpv alone would
+        // settle for one of them.
+        let camera = address.is_some_and(Address::is_camera);
+        let transport = if camera { ",rtsp_flags=prefer_tcp" } else { "" };
+        let demuxer = format!("{protocols}{transport}");
         let rate = tracker::SAMPLE_RATE.to_string();
         let pcm: &[(&str, &str)] = if raw_pcm {
             &[
@@ -520,6 +579,10 @@ impl Engine {
             ("ytdl", "no"),
             ("load-scripts", "no"),
             ("input-default-bindings", "no"),
+            ("demuxer-lavf-o", &demuxer),
+            ("stream-lavf-o", &protocols),
+            ("rtsp-transport", "lavf"),
+            ("tls-verify", "yes"),
             ("pause", if options.playing { "no" } else { "yes" }),
             ("volume", &options.volume.to_string()),
         ];
@@ -551,6 +614,21 @@ impl Engine {
         ];
         for (name, value) in lean.iter().copied() {
             if let (Ok(name), Ok(value)) = (CString::new(name), CString::new(value)) {
+                unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
+            }
+        }
+        if options.web {
+            // Read ahead, so a slow connection does not interrupt playback.
+            let mut web = vec![
+                ("cache", "yes"),
+                ("demuxer-max-bytes", "32MiB"),
+                ("demuxer-readahead-secs", "20"),
+                ("network-timeout", "20"),
+            ];
+            // The TLS library of some FFmpeg builds does not find the system's list itself.
+            web.extend(certificates().map(|path| ("tls-ca-file", path)));
+            for (name, value) in web {
+                let (name, value) = (CString::new(name).unwrap(), CString::new(value).unwrap());
                 unsafe { (engine.api.option)(handle, name.as_ptr(), value.as_ptr()) };
             }
         }
@@ -589,6 +667,12 @@ impl Engine {
             (4, c"video-params/aspect", 5),
             (5, c"pause", 3),
             (6, c"seeking", 3),
+            (7, c"vid", 4),
+            (8, c"media-title", 1),
+            (9, c"seekable", 3),
+            (10, c"partially-seekable", 3),
+            (11, c"file-size", 4),
+            (12, c"file-format", 1),
         ] {
             unsafe {
                 (engine.api.observe)(handle, id, name.as_ptr(), format);
@@ -608,14 +692,22 @@ impl Engine {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct StartOptions {
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StartOptions {
     #[serde(with = "crate::ui::preload::wire_path")]
-    soundfont: PathBuf,
-    video: bool,
-    playing: bool,
-    volume: f64,
-    decoder_threads: usize,
+    pub soundfont: PathBuf,
+    pub video: bool,
+    pub playing: bool,
+    pub volume: f64,
+    /// Frontend-specific software decode budget. Zero keeps libmpv's automatic choice.
+    /// Measure both active and retained RAM: a smaller decode queue does not guarantee
+    /// lower idle memory with every renderer/allocator combination.
+    pub decoder_threads: usize,
+    /// The user agreed to connect to the web for this. Without it, nothing the file refers
+    /// to can reach the network.
+    pub web: bool,
+    /// The servers that a local stream named when the user agreed.
+    pub hosts: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -682,6 +774,9 @@ struct WireStatus {
     seeking: bool,
     eof: bool,
     paused: bool,
+    has_video: bool,
+    live: bool,
+    title: Option<String>,
     error: Option<String>,
     tracker_note: Option<String>,
     instruments: Option<(String, Option<String>)>,
@@ -880,6 +975,20 @@ pub fn helper_main() -> i32 {
     0
 }
 
+/// Sound sent to another computer needs the network even for local files.
+fn needs_network(options: &StartOptions) -> bool {
+    options.web || std::env::var("PULSE_SERVER").is_ok_and(|s| sound_over_network(&s))
+}
+
+/// Whether a `PULSE_SERVER` list names anything but sockets on this computer.
+fn sound_over_network(servers: &str) -> bool {
+    servers.split_whitespace().any(|server| {
+        // An entry can start with the `{machine}` it is meant for.
+        let server = server.rsplit('}').next().unwrap_or_default();
+        !(server.starts_with('/') || server.starts_with("unix:"))
+    })
+}
+
 fn run_via_helper(
     ctx: &egui::Context,
     path: PathBuf,
@@ -892,6 +1001,7 @@ fn run_via_helper(
     use std::process::{Command as ProcCommand, Stdio};
 
     let parent_pid = unsafe { libc::getpid() };
+    let network = needs_network(&options);
     let mut cmd = ProcCommand::new("/proc/self/exe");
     cmd.arg0("cockpit-media")
         .arg(HELPER_ARG)
@@ -907,6 +1017,9 @@ fn run_via_helper(
             }
             if libc::getppid() != parent_pid {
                 libc::_exit(1);
+            }
+            if !network {
+                crate::fs::web::block_network()?;
             }
             Ok(())
         });
@@ -1013,6 +1126,9 @@ fn run_via_helper(
                     local.seeking = wire.seeking;
                     local.eof = wire.eof;
                     local.paused = wire.paused;
+                    local.has_video = wire.has_video;
+                    local.live = wire.live;
+                    local.title = wire.title;
                     local.error = wire.error;
                     local.tracker_note = wire.tracker_note;
                     local.instruments = wire.instruments;
@@ -1098,6 +1214,7 @@ fn open_pcm(
     }
 }
 
+/// Play in this process, on a thread that ends with the player.
 fn run(
     ctx: &egui::Context,
     path: PathBuf,
@@ -1106,6 +1223,11 @@ fn run(
     output: &Mutex<Status>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if !needs_network(&options) {
+        // This covers the threads of the player too, which all start from this one.
+        crate::fs::web::block_network()
+            .map_err(|e| format!("Could not keep the player from using the network: {e}"))?;
+    }
     let mut local = Status::default();
     let mut texture: Option<egui::TextureHandle> = None;
     let mut last_pos_seq = 0u64;
@@ -1126,6 +1248,9 @@ fn run(
         local.seeking = wire.seeking;
         local.eof = wire.eof;
         local.paused = wire.paused;
+        local.has_video = wire.has_video;
+        local.live = wire.live;
+        local.title.clone_from(&wire.title);
         local.error = wire.error.clone();
         local.tracker_note = wire.tracker_note.clone();
         local.instruments = wire.instruments.clone();
@@ -1153,13 +1278,38 @@ fn run_engine(
     mut emit: impl FnMut(&WireStatus, Option<&TrackerStatus>, Option<(usize, usize, &[u8])>),
 ) -> Result<(), String> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let address = path.to_str().and_then(Address::parse);
+    let mut web = address.is_some();
+    let stream = match address.is_none().then(|| playlist::read(&path)).flatten() {
+        Some(Playlist::Stream(hosts)) => {
+            web |= !hosts.is_empty();
+            true
+        }
+        // The Inspector plays its entries one by one.
+        Some(Playlist::List(_)) => {
+            return Err("This is another playlist. Select it to choose from it.".into());
+        }
+        None => false,
+    };
+    if web && !options.web {
+        return Err("This plays from the web, which needs your permission first".into());
+    }
     // Keep this descriptor alive until after the engine is destroyed; this also prevents
     // file replacement races and prevents opening a FIFO disguised as a media file.
-    let file = crate::fs::launch::open_regular_file(&path)
-        .map_err(|e| format!("Cannot open media: {e}"))?;
+    let file = match address {
+        Some(_) => None,
+        None => Some(
+            crate::fs::launch::open_regular_file(&path)
+                .map_err(|e| format!("Cannot open media: {e}"))?,
+        ),
+    };
     let mut status = Status::default();
     // Declared before the engine, so it outlives libmpv's use of the stream callbacks.
-    let pcm = open_pcm(&file, &path, &options.soundfont, stop, &mut status)?;
+    let pcm = match &file {
+        Some(file) if !stream => open_pcm(file, &path, &options.soundfont, stop, &mut status)?,
+        _ => None,
+    };
     let module = match pcm.as_deref() {
         Some(PcmSource::Module(s)) => Some(s),
         _ => None,
@@ -1167,7 +1317,7 @@ fn run_engine(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let engine = Engine::new(&options, pcm.is_some())?;
+    let engine = Engine::new(&options, pcm.is_some(), address.as_ref())?;
     if let Some(stream) = &pcm {
         let added = unsafe {
             (engine.api.stream_add)(
@@ -1182,7 +1332,14 @@ fn run_engine(
         }
         engine.command(&[c"loadfile", c"cockpit-pcm://song"])?;
     } else {
-        let input = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()).as_bytes()).unwrap();
+        let input = match (&address, &file) {
+            (Some(address), _) => address.as_str().as_bytes().to_vec(),
+            // A stream names its parts relative to its own place.
+            (None, _) if stream => path.as_os_str().as_bytes().to_vec(),
+            (None, Some(file)) => format!("/proc/self/fd/{}", file.as_raw_fd()).into_bytes(),
+            (None, None) => unreachable!("a path is an address or an open file"),
+        };
+        let input = CString::new(input).map_err(|_| "Cannot open media: invalid name")?;
         engine.command(&[c"loadfile", &input])?;
     }
     let mut follow = module.map(|stream| Follow::new(stream, !options.playing));
@@ -1192,6 +1349,7 @@ fn run_engine(
         instruments: status.instruments.clone(),
         ..Default::default()
     };
+    let mut reach = Reach::default();
     let mut pixels: Vec<u8> = Vec::new();
     while !stop.load(Ordering::Acquire) {
         for command in rx.try_iter() {
@@ -1248,6 +1406,8 @@ fn run_engine(
                         wire.error = Some(
                             if wire.instruments.is_some() {
                                 "Cannot play the synthesized MIDI stream"
+                            } else if options.web {
+                                "Cannot play this from the web (not reachable, or not media)"
                             } else {
                                 "Cannot play this file (unsupported or damaged media)"
                             }
@@ -1258,7 +1418,35 @@ fn run_engine(
                 22 if !event.data.is_null() => {
                     // MPV_EVENT_PROPERTY_CHANGE
                     let p = unsafe { &*event.data.cast::<Property>() };
+                    if event.userdata == 7 {
+                        // A track number, or nothing while there is no picture.
+                        wire.has_video = p.format == 4 && !p.data.is_null();
+                        continue;
+                    }
+                    if event.userdata == 11 {
+                        reach.sized = p.format == 4 && !p.data.is_null();
+                        continue;
+                    }
                     if p.data.is_null() {
+                        continue;
+                    }
+                    if p.format == 1 {
+                        // SAFETY: a string property's data points at a C string pointer.
+                        let text = unsafe { CStr::from_ptr(*p.data.cast::<*const c_char>()) };
+                        let text = text.to_string_lossy();
+                        match event.userdata {
+                            8 => wire.title = Some(text.chars().take(200).collect()),
+                            12 => reach.playlist = text == "hls",
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if p.format == 3 && matches!(event.userdata, 9 | 10) {
+                        let yes = unsafe { *p.data.cast::<c_int>() != 0 };
+                        match event.userdata {
+                            9 => reach.seekable = yes,
+                            _ => reach.only_cached = yes,
+                        }
                         continue;
                     }
                     if p.format == 5 {
@@ -1294,6 +1482,7 @@ fn run_engine(
                 _ => {}
             }
         }
+        wire.live = options.web && wire.loaded && reach.live();
         let mut video_dims: Option<(usize, usize)> = None;
         if !engine.renderer.is_null()
             && unsafe { (engine.api.render_update)(engine.renderer) } & 1 != 0
@@ -1375,6 +1564,25 @@ fn run_engine(
     Ok(())
 }
 
+/// What libmpv says about moving around in the media, to tell a live stream from a recording.
+#[derive(Default)]
+struct Reach {
+    seekable: bool,
+    /// Seekable only inside what is already loaded.
+    only_cached: bool,
+    /// The server named a size.
+    sized: bool,
+    /// The size is that of an HLS playlist, not of the media.
+    playlist: bool,
+}
+
+impl Reach {
+    /// libmpv reports a duration for live streams too: that of the part it has loaded.
+    fn live(&self) -> bool {
+        (!self.seekable || self.only_cached) && (self.playlist || !self.sized)
+    }
+}
+
 /// Keeps a tracker module's displayed position in step with what libmpv is playing.
 struct Follow {
     stream: Arc<tracker::Stream>,
@@ -1452,6 +1660,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_sound_on_another_computer_needs_the_network() {
+        for local in ["", "/run/pulse", "unix:/run/pulse", "{ab12}unix:/run/pulse"] {
+            assert!(!sound_over_network(local), "{local}");
+        }
+        for remote in [
+            "tcp:nas:4713",
+            "nas",
+            "{ab12}tcp6:nas",
+            "unix:/run/pulse nas",
+        ] {
+            assert!(sound_over_network(remote), "{remote}");
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn without_a_blocked_network_local_files_do_not_play() {
+        let play = |web: bool, helper: bool| {
+            std::thread::spawn(move || {
+                crate::fs::web::refuse_filters();
+                let (_tx, rx) = crossbeam_channel::unbounded();
+                let options = StartOptions {
+                    web,
+                    ..Default::default()
+                };
+                let start = if helper { run_via_helper } else { run };
+                let (output, stop) = (Mutex::default(), Arc::default());
+                let path = PathBuf::from("/nowhere/song.mp3");
+                start(&egui::Context::default(), path, options, rx, &output, &stop).unwrap_err()
+            })
+            .join()
+            .unwrap()
+        };
+        for helper in [false, true] {
+            let error = play(false, helper);
+            assert!(error.contains("using the network"), "{error}");
+        }
+        let error = play(true, false);
+        assert!(
+            error.contains("Cannot open media"),
+            "with permission: {error}"
+        );
+    }
+
+    #[test]
+    fn a_file_gets_the_web_only_for_what_was_agreed_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("live.m3u8");
+        let options = |web: bool| StartOptions {
+            web,
+            hosts: vec!["a.test".to_owned()],
+            ..Default::default()
+        };
+        let stream = |line: &str| {
+            let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{line}\n");
+            std::fs::write(&file, text).unwrap();
+            as_agreed(file.clone(), options(true))
+        };
+        let (path, agreed, folder) = stream("http://a.test/1.ts").unwrap();
+        assert!(agreed.web && path.starts_with(folder.unwrap().path()));
+        assert!(stream("http://b.test/1.ts").is_err());
+        let (path, agreed, folder) = stream("1.ts").unwrap();
+        assert!(!agreed.web && path == file && folder.is_none());
+
+        // A web address plays as it is, and a file without permission stays without it.
+        let address = PathBuf::from("https://a.test/live");
+        let (path, agreed, _) = as_agreed(address.clone(), options(true)).unwrap();
+        assert!(agreed.web && path == address);
+        assert!(stream("http://b.test/1.ts").is_err());
+        let (path, agreed, _) = as_agreed(file.clone(), options(false)).unwrap();
+        assert!(!agreed.web && path == file);
+    }
+
+    #[test]
     fn start_request_roundtrips_non_utf8_paths() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
@@ -1470,6 +1752,8 @@ mod tests {
                 playing: true,
                 volume: 0.5,
                 decoder_threads: 2,
+                web: false,
+                hosts: Vec::new(),
             },
         };
         let mut buf = Vec::new();
@@ -1628,7 +1912,13 @@ mod tests {
             .parse()
             .unwrap();
         let ctx = egui::Context::default();
-        let player = Player::with_decoder_threads(&ctx, path, true, 0., 4, PathBuf::new(), true);
+        let options = StartOptions {
+            video: true,
+            playing: true,
+            decoder_threads: 4,
+            ..Default::default()
+        };
+        let player = Player::start(&ctx, path, options);
         wait(&player, |status| {
             status.position > 0.3 && status.texture.is_some()
         });

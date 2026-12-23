@@ -2,7 +2,7 @@ use super::*;
 use crate::ui::{
     assets::{Asset, AssetCache},
     inspector::{Content, Inspection, MediaKind},
-    media::Player,
+    media::{Player, StartOptions},
 };
 use gpui_component::{checkbox::Checkbox, slider::Slider};
 use std::sync::mpsc;
@@ -202,15 +202,14 @@ impl Preview {
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
                 if let Content::Media(kind) = data.content {
-                    self.player = Some(Player::with_decoder_threads(
-                        bridge,
-                        path,
-                        self.playing,
-                        self.volume,
-                        0,
-                        core.cfg.midi_soundfont.as_str().into(),
-                        kind == MediaKind::Video,
-                    ));
+                    let options = StartOptions {
+                        soundfont: core.cfg.midi_soundfont.as_str().into(),
+                        video: kind == MediaKind::Video,
+                        playing: self.playing,
+                        volume: self.volume,
+                        ..Default::default()
+                    };
+                    self.player = Some(Player::start(bridge, path, options));
                 }
                 self.lines = Arc::new(match &data.content {
                     Content::Text(doc) => doc
@@ -225,6 +224,9 @@ impl Preview {
                         .collect(),
                     Content::Preview { text, .. } => text.lines().map(str::to_owned).collect(),
                     Content::Hex { lines, .. } => lines.clone(),
+                    Content::Playlist(list) => {
+                        list.entries.iter().map(|e| e.title.to_string()).collect()
+                    }
                     _ => Vec::new(),
                 });
                 self.data = Some(data);
@@ -428,7 +430,10 @@ impl Cockpit {
                     );
             }
             match &data.content {
-                Content::Text(_) | Content::Preview { .. } | Content::Hex { .. } => {
+                Content::Text(_)
+                | Content::Preview { .. }
+                | Content::Hex { .. }
+                | Content::Playlist(_) => {
                     let lines = self.preview.lines.clone();
                     let font_size = self.core.cfg.inspector_font_size;
                     let dim = color(self.core.theme.text_dim);
@@ -447,6 +452,9 @@ impl Cockpit {
                         ),
                         Content::Preview { title, .. } => title.to_string(),
                         Content::Hex { total, .. } => format!("Hex · {total} bytes"),
+                        Content::Playlist(list) => {
+                            format!("Playlist · {} entries", list.entries.len())
+                        }
                         _ => String::new(),
                     };
                     let copy = match &data.content {

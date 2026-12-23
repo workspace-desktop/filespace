@@ -1,7 +1,7 @@
 //! Cancellable, bounded whole-track audio pictures shared by both frontends.
 mod module;
 
-use crate::fs::launch::cap_address_space;
+use crate::fs::{launch::cap_address_space, web::block_network};
 use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
@@ -1138,8 +1138,12 @@ fn render(
         .stderr(Stdio::null())
         .process_group(0);
     // The filters buffer decoded audio; cap helper address space as well as output and time.
+    // It is told to read files only; the blocked network holds if it does not.
     unsafe {
-        command.pre_exec(|| cap_address_space(1024 * 1024 * 1024));
+        command.pre_exec(|| {
+            cap_address_space(1024 * 1024 * 1024)?;
+            block_network()
+        });
     }
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let mut stdout = child.stdout.take().unwrap();
@@ -1216,9 +1220,12 @@ fn probe_duration(input: std::fs::File, cancel: &AtomicBool) -> Option<f64> {
         .stderr(Stdio::null())
         .process_group(0);
     // it also runs on hovered and neighbouring files: cap its address space like ffmpeg's
-    // SAFETY: setrlimit is async-signal-safe
+    // SAFETY: setrlimit and prctl are async-signal-safe
     unsafe {
-        command.pre_exec(|| cap_address_space(512 * 1024 * 1024));
+        command.pre_exec(|| {
+            cap_address_space(512 * 1024 * 1024)?;
+            block_network()
+        });
     }
     let mut child = command.spawn().ok()?;
     let start = Instant::now();

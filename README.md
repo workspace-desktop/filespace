@@ -331,6 +331,12 @@ unknown binary files (hex), and these additional formats:
   and volume controls. The Inspector names the active instrument bank.
 - **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
   pattern, sample and instrument views (see below).
+- **Playlists**: `.m3u8` (HLS), `.m3u` and `.pls`. Song and channel lists show all their
+  entries, with a search field for long ones. Click an entry to play it; songs and films
+  continue with the next entry.
+- **Markdown**: headings, lists and tables, with a toolbar button for the source text.
+  Pictures next to the document are shown. Pictures from the web load when you click
+  **Load** (see [Media from the web](#media-from-the-web)).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
 - **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
   APK and EPUB where supported by `bsdtar`.
@@ -395,6 +401,30 @@ Document thumbnails use installed desktop thumbnailers. Missing helpers and unre
 files show an explanation; **Open externally** remains available in the toolbar.
 Text helpers run in the background, cancel on selection changes, time out within ten
 seconds, and limit output to 512 KB.
+
+### Media from the web
+
+Type an `http://` or `https://` address in the location bar (Ctrl+L), or start
+`cockpit https://…`, to show it in the Inspector: live and recorded HLS streams, internet
+radio, video, audio, playlists, pictures, text and Markdown. Cameras and live senders work
+as well, with `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `srt://`, `udp://` and `rtp://`
+addresses. There is no browser engine; a web page gets an **Open in browser** button instead.
+
+Cockpit asks before it connects, and names the server. The same question appears when you
+play an entry of a playlist file that points to the web, and when an address turns out to lead
+to another server. Once something plays, though, its server can send the player on to others
+without another question. Tick **Never ask again** or change
+**Options → Layout → Media from the web** (Ask first, Always connect, Off). Just selecting a
+file never connects, not even with *Always connect*: a stream waits for **Play**, and
+pictures in a Markdown file wait for **Load**. While something from the web is on show, a
+globe in the Inspector toolbar says so.
+
+Without your permission the tools that play files and make thumbnails cannot open network
+connections, so a file cannot make them connect. If the system cannot block the network for
+them, they do not start. (The exception is a `PULSE_SERVER` on another computer, where sound
+itself needs the network; addresses in files stay blocked there too.) Pictures and text are
+limited to 64 MB, checked against the system certificates, and kept in a temporary folder
+only while they are shown.
 
 ## Templates
 

@@ -103,6 +103,7 @@ commands! {
     ToggleOrientationGizmo => ("View", "Inspector: Show orientation gizmo", "Show or hide the navigation sphere in the 3D model preview", []),
     ToggleInspectorFollowPlayhead => ("View", "Inspector: Follow playhead", "Center the zoomed audio picture on the playhead", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
+    ToggleInspectorMarkdown => ("View", "Inspector: Format Markdown", "Show Markdown files formatted instead of as source text", []),
     ToggleInspectorKeepView => ("View", "Inspector: Keep view when switching files", "Preserve zoom, pan, follow state, and 3D view when selecting another file", []),
     TogglePreloadAudioViews => ("Cache", "Preload: Alternate audio views", "Preload waveform, spectrogram, and cover for the selected audio file", []),
     TogglePreloadAudioNeighbors => ("Cache", "Preload: Neighboring audio files", "Preload waveforms, spectrograms, and covers for nearby audio files", []),
@@ -205,6 +206,11 @@ pub enum Action {
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
     EmptyTrashNow,
+    /// Show media from the web in the Inspector, which asks before it connects.
+    OpenWeb(crate::fs::web::Address),
+    /// Hand a web address to the default browser.
+    OpenInBrowser(crate::fs::web::Address),
+    SetWebAccess(crate::fs::web::WebAccess),
     /// Change the "Display newly opened folders as" option.
     SetNewFolderView(crate::config::NewFolderView),
     FocusPanel(PanelId),

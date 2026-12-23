@@ -42,9 +42,9 @@ pub fn category_of_ext(ext: &str) -> Category {
         | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
         | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
-        | "ogv" | "ts_video" => Video,
+        | "ogv" | "ts_video" | "m3u8" => Video,
         "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
-        | "aif" | "mid" | "midi" | "ape" => Audio,
+        | "aif" | "mid" | "midi" | "ape" | "m3u" | "pls" => Audio,
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst"
         | "7z" | "rar" | "lz" | "lzma" | "lz4" | "cab" | "ar" | "cpio" | "z" => Archive,
         "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar"
@@ -440,6 +440,8 @@ fn friendly_ext(ext: &str) -> Option<&'static str> {
         "webm" => "WebM video",
         "avi" => "AVI video",
         "mov" => "QuickTime video",
+        "m3u8" => "Stream playlist",
+        "m3u" | "pls" => "Playlist",
         "mp3" => "MP3 audio",
         "flac" => "FLAC audio",
         "ogg" | "oga" => "Ogg audio",

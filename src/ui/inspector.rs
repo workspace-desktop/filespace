@@ -13,12 +13,17 @@ mod trim;
 
 use crate::commands::{Action, CommandId};
 use crate::config::InspectorDock;
+use crate::fs::playlist::{self, Origin, Playlist};
+use crate::fs::web::{Address, Fetched, WebAccess};
 use crate::model::{Entry, EntryKind};
 use crate::ui::assets::{Asset, AssetCache};
 use crate::ui::audio_visual::{AudioView, ModuleView, TimeZoom, VisualKey};
 use crate::ui::{
     Shared, Theme, chrome,
+    markdown::{self, Document},
     menu::{self, Row},
+    playlist_view::{ListView, Target},
+    web_media::{self, Choice, Entry as WebEntry, Gate, Step, WebState},
 };
 use crate::workspace::{Destination, Workspace};
 use egui::{
@@ -55,6 +60,7 @@ pub struct InspectorState {
     pub show_properties: bool,
     /// Hide the transparency checkerboard behind images.
     pub hide_checkerboard: bool,
+    pub web: WebState,
     /// Loader / cache internals (opaque; public only so `..Default::default()` works).
     pub rt: InspectorRuntime,
     pub playback: Playback,
@@ -79,6 +85,10 @@ pub struct Playback {
     follow_suspended: bool,
     visual_seek: Option<VisualSeek>,
     player: Option<crate::ui::media::Player>,
+    /// The playlist on show.
+    list: Option<ListView>,
+    /// The player connects to the web.
+    web: bool,
     midi_soundfont: String,
     playing: bool,
     volume: Option<f64>,
@@ -153,6 +163,39 @@ impl Playback {
         }
     }
 
+    fn stop(&mut self) {
+        self.player = None;
+        self.web = false;
+        self.seek = None;
+        self.visual_seek = None;
+    }
+
+    /// The player for a file or web address, which starts if there is none yet. `web` holds the
+    /// servers that a file leads to, once the user agreed to them.
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        sh: &Shared,
+        path: &Path,
+        video: bool,
+        web: Option<&[String]>,
+    ) -> &crate::ui::media::Player {
+        self.web = web.is_some();
+        let volume = *self.volume.get_or_insert(70.);
+        self.player.get_or_insert_with(|| {
+            let options = crate::ui::media::StartOptions {
+                soundfont: sh.cfg.midi_soundfont.as_str().into(),
+                video,
+                playing: self.playing,
+                volume,
+                decoder_threads: 2,
+                web: web.is_some(),
+                hosts: web.unwrap_or_default().to_vec(),
+            };
+            crate::ui::media::Player::start(ctx, path.into(), options)
+        })
+    }
+
     fn switch_file(&mut self, keep_playing: bool, keep_view: bool, follow_playhead: bool) {
         if self.trim.take().is_some() {
             self.audio.cancel_unfinished();
@@ -169,8 +212,8 @@ impl Playback {
             self.zoom = Default::default();
         }
         self.detail = Default::default();
-        self.player = None;
-        self.seek = None;
+        self.list = None;
+        self.stop();
         if !keep_playing {
             self.playing = false;
         }
@@ -178,6 +221,23 @@ impl Playback {
 }
 
 impl InspectorState {
+    /// Show a web address until it is closed. Nothing connects before the user agrees.
+    pub fn open_web(&mut self, address: Address) {
+        self.cancel_trim();
+        self.playback.switch_file(false, false, false);
+        self.playback.audio.cancel_unfinished();
+        self.rt.load = None;
+        self.rt.alt_load = None;
+        self.web.open(address);
+    }
+
+    fn close_web(&mut self) {
+        self.web.close();
+        self.playback.switch_file(false, false, false);
+        self.rt.load = None;
+        self.rt.alt_load = None;
+    }
+
     pub fn preview_kind(&self) -> Option<&'static str> {
         let data = self.rt.load.as_ref()?.slot.lock().ok()?;
         Some(match &data.as_ref()?.content {
@@ -186,6 +246,7 @@ impl InspectorState {
             Content::Model(_) => "model",
             Content::Text(_) => "text",
             Content::Media(_) => "media",
+            Content::Playlist(_) => "playlist",
             Content::Preview { .. } => "document",
             Content::Hex { .. } => "hex",
             Content::Folder { .. } => "folder",
@@ -293,6 +354,8 @@ impl InspectorState {
         self.playback.picture = Default::default();
         self.playback.switch_file(false, false, false);
         self.playback.audio.cancel_unfinished();
+        self.web.close();
+        self.rt.markdown = None;
         self.rt.last_image = None;
         self.rt.font_texture = None;
         crate::ui::trim_heap();
@@ -324,6 +387,9 @@ pub struct InspectorRuntime {
     last_image: Option<(PathBuf, egui::TextureHandle)>,
     checker: Option<egui::TextureHandle>,
     font_texture: Option<egui::TextureHandle>,
+    /// The formatted Markdown file on show.
+    markdown: Option<(LoadKey, Document)>,
+    pictures: Option<Arc<markdown::Loader>>,
     /// Key whose loaded preview text was already scanned for lazy fallback fonts.
     fonts_checked_for: Option<LoadKey>,
     /// Nearby images already submitted for background `cockpit-preload` prefetching.
@@ -367,6 +433,8 @@ pub(crate) struct Inspection {
     pub(crate) owner: String,
     pub(crate) group: String,
     pub(crate) mime: String,
+    /// Hosts a playlist connects to when it plays.
+    pub(crate) hosts: Vec<String>,
     pub(crate) content: Content,
 }
 
@@ -383,10 +451,9 @@ impl Inspection {
         matches!(
             self.content,
             Content::Media(MediaKind::Audio | MediaKind::Video)
-        ) && self
-            .entry
-            .as_ref()
-            .is_some_and(|e| !e.is_symlink && e.kind == EntryKind::File)
+        ) && self.entry.as_ref().is_some_and(|e| {
+            !e.is_symlink && e.kind == EntryKind::File && !playlist::is_playlist_name(&e.path)
+        })
     }
 }
 
@@ -417,6 +484,8 @@ pub(crate) enum Content {
     Model(crate::fs::mesh::Model),
     Font(crate::fs::font::Specimen),
     Media(MediaKind),
+    /// Songs or channels to choose from.
+    Playlist(Arc<playlist::List>),
     Preview {
         title: &'static str,
         text: String,
@@ -455,6 +524,7 @@ impl Content {
                 .map(|s| s.capacity() as u64 + std::mem::size_of::<String>() as u64)
                 .sum(),
             Self::Folder { children, .. } => crate::ui::diagnostics::entries_bytes(children),
+            Self::Playlist(list) => list.estimated_bytes(),
             _ => 0,
         }
     }
@@ -675,9 +745,22 @@ pub(crate) fn inspect(
         owner,
         group,
         mime,
+        hosts: Vec::new(),
         content: Content::Unsupported { reason: None },
     };
     let Some(e) = &out.entry else { return out };
+    if e.kind == EntryKind::File && playlist::is_playlist_name(path) {
+        out.content = match playlist::read(path) {
+            Some(Playlist::Stream(hosts)) => {
+                out.hosts = hosts;
+                // Played as video: whether a stream has a picture shows only once it runs.
+                Content::Media(MediaKind::Video)
+            }
+            Some(Playlist::List(list)) => Content::Playlist(list),
+            None => read_text_or_hex(path, e.size.unwrap_or(0)),
+        };
+        return out;
+    }
 
     out.content = match e.kind {
         EntryKind::Dir => read_folder(path, cancel),
@@ -738,7 +821,10 @@ fn is_audio_ext(ext: &str) -> bool {
 
 /// Only ordinary audio is rendered speculatively. Use names alone on the UI thread.
 fn prefetchable_audio(path: &Path) -> bool {
-    if crate::fs::tracker::is_module_name(path) || crate::fs::midi::is_midi_name(path) {
+    if crate::fs::tracker::is_module_name(path)
+        || crate::fs::midi::is_midi_name(path)
+        || playlist::is_playlist_name(path)
+    {
         return false;
     }
     let ext = path
@@ -1266,8 +1352,22 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     let ctx = ui.ctx().clone();
     let tab = ws.tab();
 
+    state.web.online = None;
+    let download = state.web.advance(&ctx, sh.cfg).map(Path::to_path_buf);
+    if state.web.item.is_some() && download.is_none() {
+        web_item(ui, state, sh);
+        return;
+    }
+
     // ---- resolve the source
-    let (path, hint): (PathBuf, Option<Entry>) = if let Some(p) = &state.pinned {
+    let (path, hint): (PathBuf, Option<Entry>) = if let Some(file) = download {
+        state.web.online = state
+            .web
+            .item
+            .as_ref()
+            .map(|item| format!("This was loaded from the web\n{}", item.address.host()));
+        (file, None)
+    } else if let Some(p) = &state.pinned {
         (p.clone(), tab.entry(p).cloned())
     } else if let Some(e) = tab.cursor_entry() {
         (e.path.clone(), Some(e.clone()))
@@ -1288,7 +1388,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         state.rt.alt_load = None;
         state.rt.last_image = None;
         state.rt.font_texture = None;
-        toolbar(ui, state, sh, &path, false, false, false);
+        state.rt.markdown = None;
+        toolbar(ui, state, sh, &path, Tools::default());
         let rect = ui.available_rect_before_wrap();
         message(
             ui,
@@ -1339,6 +1440,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         }
     }
     if state.rt.select(&ctx, key.clone(), is_image) == Selected::OtherFile {
+        state.rt.markdown = None;
         state.playback.switch_file(
             sh.cfg.inspector_keep_playing,
             sh.cfg.inspector_keep_view,
@@ -1389,19 +1491,41 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         }
     }
 
+    let hosts: &[String] = insp.map_or(&[], |i| &i.hosts);
+    state.web.leave(&path);
+    let gate = state.web.gate(&path, hosts, sh.cfg);
+    if !hosts.is_empty() && gate == Gate::Open {
+        state.web.online = Some(web_media::online_tip(hosts));
+    }
+    show_list_online(state);
+
+    let markdown = markdown::is_markdown(&path)
+        && matches!(insp.map(|i| &i.content), Some(Content::Text(doc)) if doc.text.len() <= markdown::LIMIT);
+
+    if !(markdown && sh.cfg.inspector_markdown) {
+        state.rt.markdown = None;
+    }
+    if let Some((_, document)) = &state.rt.markdown
+        && let hosts = &document.web().connected
+        && !hosts.is_empty()
+    {
+        let own = state.web.item.as_ref().map(|item| item.origin().host());
+        let own = own.filter(|own| !hosts.contains(own));
+        let hosts: Vec<String> = hosts.iter().cloned().chain(own).collect();
+        state.web.online = Some(web_media::online_tip(&hosts));
+    }
+
     // ---- toolbar
-    toolbar(
-        ui,
-        state,
-        sh,
-        &path,
-        showing_image,
-        model_file,
-        insp.is_some_and(Inspection::editable_media),
-    );
+    let tools = Tools {
+        image: showing_image,
+        model: model_file,
+        editable: insp.is_some_and(Inspection::editable_media),
+        markdown,
+    };
+    toolbar(ui, state, sh, &path, tools);
 
     // ---- properties (docked opposite to the inspector's own dock direction)
-    if state.show_properties && !state.trimming() {
+    if state.show_properties && !state.trimming() && state.web.item.is_none() {
         let frame = egui::Frame::new()
             .fill(sh.theme.bg)
             .inner_margin(egui::Margin::symmetric(8, 6))
@@ -1444,6 +1568,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     );
     content_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
     let ui2 = &mut content_ui;
+    if gate != Gate::Open {
+        state.playback.player = None;
+        if state.web.ask(ui2, sh, rect, hosts, None, gate) == Some(Choice::Connect) {
+            state.web.start(&path, hosts);
+            state.playback.playing = true;
+            ctx.request_repaint();
+        }
+        ui.advance_cursor_after_rect(rect);
+        return;
+    }
+    if let Some(Content::Playlist(list)) = insp.map(|i| &i.content) {
+        state.playback.audio.cancel_unfinished();
+        state.playback.picture = Default::default();
+        state.playback.detail.cancel();
+        playlist_view(ui2, state, sh, &path, list, None);
+        ui.advance_cursor_after_rect(rect);
+        return;
+    }
     // The listing already identifies regular audio files. Paint the same player shell on
     // the selection frame while the Inspector worker collects metadata.
     let media = match insp.map(|i| &i.content) {
@@ -1505,22 +1647,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 .midi_soundfont
                 .clone_from(&sh.cfg.midi_soundfont);
         }
-        let volume = *state.playback.volume.get_or_insert(70.);
-        state
-            .playback
-            .player
-            .get_or_insert_with(|| {
-                crate::ui::media::Player::with_decoder_threads(
-                    &ctx,
-                    path.clone(),
-                    state.playback.playing,
-                    volume,
-                    2,
-                    sh.cfg.midi_soundfont.as_str().into(),
-                    kind == MediaKind::Video,
-                )
-            })
-            .status()
+        let web = (!hosts.is_empty()).then_some(hosts);
+        let video = kind == MediaKind::Video;
+        state.playback.start(&ctx, sh, &path, video, web).status()
     });
     let (max_slots, max_neighbors) = sh.cfg.audio_preload_limits();
     let policy = crate::ui::audio_visual::PrefetchPolicy {
@@ -1628,12 +1757,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 i.error.as_deref().unwrap_or("Not available"),
             ),
             Some(i) => match &i.content {
-                Content::Media(_) => unreachable!("media has a player above"),
+                Content::Media(_) | Content::Playlist(_) => unreachable!("shown above"),
                 Content::Preview {
                     title,
                     text,
                     thumbnail,
                 } => preview_view(ui2, sh, &path, entry.as_ref(), title, text, *thumbnail),
+                Content::Text(doc) if markdown && sh.cfg.inspector_markdown => {
+                    markdown_view(ui2, state, sh, &key, &doc.text);
+                }
                 Content::Text(doc) => text_view(ui2, sh, doc),
                 Content::Hex { lines, total } => hex_view(ui2, sh, &path, lines, *total),
                 Content::Folder {
@@ -1701,6 +1833,289 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
         }
     }
     ui.advance_cursor_after_rect(rect);
+}
+
+/// A web address that is not a downloaded file: the question, the wait, a player or a reason.
+fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
+    let ctx = ui.ctx().clone();
+    let Some(item) = &state.web.item else { return };
+    let (address, hosts) = (item.address.clone(), item.hosts.clone());
+    state.rt.load = None;
+    state.rt.alt_load = None;
+    state.rt.last_image = None;
+    state.rt.font_texture = None;
+    state.rt.markdown = None;
+    if matches!(
+        item.step,
+        Step::Loading { .. } | Step::Ready(Ok(Fetched::Media))
+    ) {
+        state.web.online = Some(web_media::online_tip(&hosts));
+    }
+    show_list_online(state);
+    toolbar(ui, state, sh, Path::new(address.as_str()), Tools::default());
+    let rect = ui.available_rect_before_wrap();
+    let mut content = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .id_salt("inspector-web"),
+    );
+    content.set_clip_rect(rect.intersect(ui.clip_rect()));
+    ui.advance_cursor_after_rect(rect);
+    let ui = &mut content;
+
+    // `toolbar` may have closed it.
+    let Some(item) = &state.web.item else { return };
+    let (title, text, retry) = match &item.step {
+        Step::Ask => {
+            state.playback.list = None;
+            state.playback.player = None;
+            let gate = match sh.cfg.web_access {
+                WebAccess::Off => Gate::Off,
+                WebAccess::Allow => Gate::Press,
+                WebAccess::Ask => Gate::Ask,
+            };
+            match state.web.ask(ui, sh, rect, &hosts, Some(&address), gate) {
+                Some(Choice::Connect) => state.web.connect(&ctx),
+                Some(Choice::Close) => state.close_web(),
+                None => {}
+            }
+            return;
+        }
+        Step::Loading { .. } => {
+            loading(ui, sh.theme, rect);
+            return;
+        }
+        Step::Ready(Ok(Fetched::Media)) => {
+            let playback = &mut state.playback;
+            playback.playing |= playback.player.is_none();
+            let path = Path::new(address.as_str());
+            let status = playback.start(&ctx, sh, path, true, Some(&[])).status();
+            let video = MediaKind::Video;
+            player_view(ui, playback, sh, &status, video, None, None, None);
+            return;
+        }
+        Step::Ready(Ok(Fetched::List(list))) => {
+            let list = list.clone();
+            let path = Path::new(address.as_str());
+            playlist_view(ui, state, sh, path, &list, Some(&address));
+            return;
+        }
+        // The Inspector's file views show a download, and `advance` handles the others.
+        Step::Ready(Ok(Fetched::File { .. } | Fetched::MediaFrom(_) | Fetched::Moved(_))) => return,
+        Step::Ready(Ok(Fetched::Page)) => (
+            "This is a web page",
+            "Cockpit shows media only. A browser can open the page.".to_owned(),
+            false,
+        ),
+        Step::Ready(Ok(Fetched::Other(mime))) => (
+            "Cannot show this",
+            if mime.is_empty() {
+                "The address does not say what it holds.".to_owned()
+            } else {
+                format!("Cockpit has no view for this type ({mime}).")
+            },
+            false,
+        ),
+        Step::Ready(Err(error)) => ("Cannot open this address", error.clone(), true),
+    };
+    let mut again = false;
+    web_media::card(ui, sh.theme, rect, title, &text, |ui| {
+        let size = vec2(140.0, 26.0);
+        if retry {
+            again = ui
+                .add(egui::Button::new("Try again").min_size(size))
+                .clicked();
+        }
+        if ui
+            .add(egui::Button::new("Open in browser").min_size(size))
+            .clicked()
+        {
+            sh.act(Action::OpenInBrowser(address.clone()));
+        }
+    });
+    if again {
+        state.web.connect(&ctx);
+    }
+}
+
+/// The globe while an entry of a playlist plays from the web.
+fn show_list_online(state: &mut InspectorState) {
+    let playback = &state.playback;
+    let asked = state.web.entry_hosts();
+    if (asked.is_some() || playback.web && playback.player.is_some())
+        && let Some(target) = playback.list.as_ref().map(ListView::target)
+        && let Some(target) = target.get()
+    {
+        let hosts = asked.unwrap_or(&target.hosts);
+        state.web.online = Some(web_media::online_tip(hosts));
+    }
+}
+
+/// A formatted Markdown file. Pictures from the web wait for a click, except those from the
+/// address the user opened, unless web media was turned off since.
+fn markdown_view(
+    ui: &mut egui::Ui,
+    state: &mut InspectorState,
+    sh: &mut Shared,
+    key: &LoadKey,
+    text: &str,
+) {
+    let ctx = ui.ctx().clone();
+    let address = state.web.item.as_ref().map(|item| item.origin().clone());
+    let origin = match &address {
+        Some(address) => Origin::Web(address),
+        None => Origin::Folder(key.path.parent().unwrap_or(Path::new("/"))),
+    };
+    let shown = state.rt.markdown.take().filter(|(shown, _)| shown == key);
+    let (key, mut document) = shown.unwrap_or_else(|| {
+        let loader = state
+            .rt
+            .pictures
+            .get_or_insert_with(|| markdown::Loader::install(&ctx));
+        (key.clone(), Document::new(&ctx, loader, text, origin))
+    });
+    if sh.cfg.web_access == WebAccess::Off {
+        document.disconnect(&ctx, text, origin);
+    } else if document.web().waiting > 0 {
+        let mut hosts = document.web().hosts.clone();
+        let stopped = state.web.item.as_ref().is_some_and(|item| item.stopped);
+        if let Some(address) = address.as_ref().filter(|_| !stopped) {
+            let own = address.host();
+            if sh.cfg.web_access == WebAccess::Allow {
+                document.load_from(&ctx, text, origin, &hosts);
+            } else if hosts.contains(&own) {
+                document.load_from(&ctx, text, origin, std::slice::from_ref(&own));
+            }
+            hosts.retain(|host| *host != own);
+        }
+        let waiting = document.web().waiting;
+        if waiting > 0 {
+            if state.web.gate(&key.path, &hosts, sh.cfg) == Gate::Open {
+                document.load_from(&ctx, text, origin, &hosts);
+            } else if web_media::pictures_bar(ui, sh.theme, waiting, &hosts) {
+                state.web.start(&key.path, &hosts);
+                ctx.request_repaint();
+            }
+        }
+    }
+    document.show(ui, sh, (&key.path, key.version), text, origin);
+    state.rt.markdown = Some((key, document));
+}
+
+/// The entries of a playlist, below the player for the chosen one. `from` is the web address
+/// the list is from, which the user connected to already.
+fn playlist_view(
+    ui: &mut egui::Ui,
+    state: &mut InspectorState,
+    sh: &mut Shared,
+    path: &Path,
+    list: &Arc<playlist::List>,
+    from: Option<&Address>,
+) {
+    let ctx = ui.ctx().clone();
+    let shown = state.playback.list.take().filter(|view| view.is_for(list));
+    let mut view = shown.unwrap_or_else(|| {
+        state.playback.stop();
+        state.playback.playing = from.is_some();
+        state.web.forget_entry();
+        ListView::new(&ctx, list.clone(), from.is_some())
+    });
+    let mut ended = false;
+    let target = view.target();
+    if let Some(Target {
+        path: target,
+        hosts,
+    }) = target.get()
+    {
+        let mut gate = match from {
+            Some(from) if web_media::same_site(from, target) => Gate::Open,
+            _ => state.web.gate(path, hosts, sh.cfg),
+        };
+        // Choosing an entry starts it where that is allowed already.
+        if std::mem::take(&mut view.pressed) && gate == Gate::Press {
+            state.web.start(path, hosts);
+            gate = Gate::Open;
+        }
+        let mut entry = match gate {
+            Gate::Open => state.web.follow(&ctx, sh.cfg, path, target),
+            _ => {
+                state.web.forget_entry();
+                WebEntry::Wait
+            }
+        };
+        let space = ui.available_rect_before_wrap();
+        // A picture gets its shape, sound one line, and the question all it says.
+        let asks = gate != Gate::Open || matches!(entry, WebEntry::Ask(_) | WebEntry::Failed(_));
+        let wanted = match view.picture {
+            _ if asks => 235.0,
+            true => space.width() * 9.0 / 16.0 + 110.0,
+            false => 180.0,
+        };
+        let height = wanted.min(space.height() * 0.65);
+        let rect = Rect::from_min_size(space.min, vec2(space.width(), height));
+        let ui2 = &mut ui.new_child(egui::UiBuilder::new().id_salt("chosen").max_rect(rect));
+        ui2.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.advance_cursor_after_rect(rect);
+        let line = Stroke::new(1.0, sh.theme.separator);
+        ui.painter().hline(rect.x_range(), rect.bottom(), line);
+        let playback = &mut state.playback;
+        match &mut entry {
+            _ if gate != Gate::Open => {
+                playback.stop();
+                if state.web.ask(ui2, sh, rect, hosts, None, gate) == Some(Choice::Connect) {
+                    state.web.start(path, hosts);
+                    playback.playing = true;
+                    ctx.request_repaint();
+                }
+            }
+            WebEntry::Wait => {
+                playback.stop();
+                loading(ui2, sh.theme, rect);
+            }
+            WebEntry::Ask(hosts) => {
+                playback.stop();
+                let choice = state.web.ask(ui2, sh, rect, hosts, None, Gate::Ask);
+                if choice == Some(Choice::Connect) {
+                    state.web.allow_entry(path, std::mem::take(hosts));
+                    playback.playing = true;
+                    ctx.request_repaint();
+                }
+            }
+            WebEntry::Failed(error) => {
+                playback.stop();
+                web_media::card(ui2, sh.theme, rect, "Cannot play this", error, |ui| {
+                    let again = egui::Button::new("Try again").min_size(vec2(140.0, 26.0));
+                    if ui.add(again).clicked() {
+                        state.web.forget_entry();
+                        ui.ctx().request_repaint();
+                    }
+                });
+            }
+            WebEntry::Play(target) => {
+                let web = (!hosts.is_empty()).then_some(&hosts[..]);
+                let mut status = playback.start(&ctx, sh, target, true, web).status();
+                ended = playback.playing && status.eof;
+                // Without a title of its own, mpv names the file.
+                let file = target.file_name().map(|name| name.to_string_lossy());
+                if status.title.is_none() || status.title.as_deref() == file.as_deref() {
+                    status.title = view.title().map(str::to_owned);
+                }
+                if status.loaded && view.picture != status.has_video {
+                    view.picture = status.has_video;
+                    ctx.request_repaint();
+                }
+                let video = MediaKind::Video;
+                player_view(ui2, playback, sh, &status, video, None, None, None);
+            }
+        }
+    }
+    let playback = &mut state.playback;
+    if view.show(ui, sh.theme) || (ended && view.advance(&ctx)) {
+        playback.stop();
+        playback.playing = true;
+        ctx.request_repaint();
+    }
+    playback.list = Some(view);
 }
 
 /// Audio files whose pictures are rendered ahead, respecting Cache & Preloading settings:
@@ -1868,15 +2283,28 @@ fn tool_text_button(
     resp.on_hover_text(tip)
 }
 
+/// Which groups of buttons fit the content.
+#[derive(Clone, Copy, Default)]
+struct Tools {
+    image: bool,
+    model: bool,
+    editable: bool,
+    markdown: bool,
+}
+
 fn toolbar(
     ui: &mut egui::Ui,
     state: &mut InspectorState,
     sh: &mut Shared,
     path: &Path,
-    image: bool,
-    model: bool,
-    editable: bool,
+    tools: Tools,
 ) {
+    let Tools {
+        image,
+        model,
+        editable,
+        markdown,
+    } = tools;
     let t = sh.theme;
     let h = chrome::TOOLBAR_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
@@ -1920,8 +2348,11 @@ fn toolbar(
         sh.run(CommandId::ToggleInspectorDock);
     }
     let collection = crate::fs::starred::is_virtual(path);
-    let pinned = state.pinned.is_some();
-    let pin_tip = if pinned {
+    let web = state.web.item.as_ref().map(|item| item.address.clone());
+    let pinned = state.pinned.is_some() || web.is_some();
+    let pin_tip = if web.is_some() {
+        "Close this web address (follow the cursor again)"
+    } else if pinned {
         "Unpin (follow the cursor again)"
     } else {
         "Pin this item"
@@ -1940,11 +2371,14 @@ fn toolbar(
         )
         .clicked()
     {
-        state.pinned = if pinned {
-            None
+        if web.is_some() {
+            state.close_web();
+            state.pinned = None;
+        } else if pinned {
+            state.pinned = None;
         } else {
-            Some(path.to_path_buf())
-        };
+            state.pinned = Some(path.to_path_buf());
+        }
     }
     separator(ui, t);
     // Keep image tools and file actions reachable in narrow inspectors.
@@ -2023,7 +2457,18 @@ fn toolbar(
         }
         separator(ui, t);
     }
-    if !collection {
+    if markdown {
+        let formatted = sh.cfg.inspector_markdown;
+        let tip = if formatted {
+            "Show the Markdown source"
+        } else {
+            "Show formatted"
+        };
+        if tool_button(ui, t, ph::MARKDOWN_LOGO, formatted, tip).clicked() {
+            sh.run(CommandId::ToggleInspectorMarkdown);
+        }
+    }
+    if !collection && web.is_none() {
         // Keep Edit and Open in the same positions while the editor occupies the properties pane.
         let enabled = !state.trimming();
         let size = vec2(TOOL_BUTTON_SIZE, TOOL_BUTTON_SIZE);
@@ -2075,14 +2520,27 @@ fn toolbar(
             t,
             ph::ARROW_SQUARE_OUT,
             false,
-            "Open in default application",
+            if web.is_some() {
+                "Open in browser"
+            } else {
+                "Open in default application"
+            },
         )
         .clicked()
     {
-        sh.act(Action::Open {
-            path: path.to_path_buf(),
-            dest: Destination::CurrentTab,
+        sh.act(match &web {
+            Some(address) => Action::OpenInBrowser(address.clone()),
+            None => Action::Open {
+                path: path.to_path_buf(),
+                dest: Destination::CurrentTab,
+            },
         });
+    }
+    if let Some(tip) = &state.web.online {
+        let globe = RichText::new(ph::GLOBE).size(17.0).color(t.accent);
+        let globe = ui.add(egui::Label::new(globe).sense(Sense::hover()));
+        globe.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tip));
+        globe.on_hover_text(tip);
     }
     // file name, right-aligned
     let name = if collection {
@@ -2091,6 +2549,8 @@ fn toolbar(
         } else {
             "Recent".into()
         }
+    } else if let Some(address) = &web {
+        address.name()
     } else {
         path.file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -2112,7 +2572,10 @@ fn toolbar(
             let resp =
                 ui.add(egui::Label::new(RichText::new(text).font(font).color(t.text)).truncate());
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &name));
-            resp.on_hover_text(path.display().to_string());
+            resp.on_hover_text(match &web {
+                Some(address) => address.as_str().to_owned(),
+                None => path.display().to_string(),
+            });
         });
     }
 }
@@ -2543,29 +3006,33 @@ fn player_view(
             }
             sh.run(CommandId::ToggleInspectorKeepPlaying);
         }
-        ui.spacing_mut().slider_width = ui.available_width();
-        let seek = ui
-            .add_enabled(
-                status.duration > 0.0 && status.error.is_none(),
-                egui::Slider::new(&mut position, 0.0..=status.duration.max(0.01)).show_value(false),
-            )
-            .on_hover_text("Seek");
-        if seek.changed() || seek.drag_stopped() {
-            slider_seek = true;
-            playback.follow_suspended = false;
-            playback.visual_seek = None;
-            if seek.dragged() {
-                playback.seek = Some(position);
-            } else {
-                seek.surrender_focus();
-                player.seek(position);
-                playback.seek = None;
-                playback.visual_seek = Some(VisualSeek {
-                    awaiting_from: Some(status.position),
-                    target: position,
-                    issued: now,
-                    origin: None,
-                });
+        // A broadcast has nothing to seek in.
+        if !status.live {
+            ui.spacing_mut().slider_width = ui.available_width();
+            let seek = ui
+                .add_enabled(
+                    status.duration > 0.0 && status.error.is_none(),
+                    egui::Slider::new(&mut position, 0.0..=status.duration.max(0.01))
+                        .show_value(false),
+                )
+                .on_hover_text("Seek");
+            if seek.changed() || seek.drag_stopped() {
+                slider_seek = true;
+                playback.follow_suspended = false;
+                playback.visual_seek = None;
+                if seek.dragged() {
+                    playback.seek = Some(position);
+                } else {
+                    seek.surrender_focus();
+                    player.seek(position);
+                    playback.seek = None;
+                    playback.visual_seek = Some(VisualSeek {
+                        awaiting_from: Some(status.position),
+                        target: position,
+                        issued: now,
+                        origin: None,
+                    });
+                }
             }
         }
         ui.horizontal(|ui| {
@@ -2602,11 +3069,15 @@ fn player_view(
             }
             ui.add(
                 egui::Label::new(
-                    RichText::new(format!(
-                        "{} / {}",
-                        timestamp(status.position),
-                        timestamp(status.duration)
-                    ))
+                    RichText::new(if status.live {
+                        format!("{} · Live", timestamp(status.position))
+                    } else {
+                        format!(
+                            "{} / {}",
+                            timestamp(status.position),
+                            timestamp(status.duration)
+                        )
+                    })
                     .small(),
                 )
                 .truncate(),
@@ -3023,6 +3494,9 @@ fn player_view(
                 Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+        } else if status.loaded && !status.has_video {
+            let title = status.title.as_deref().unwrap_or("Audio");
+            message(ui, t, rect, ph::MUSIC_NOTES, title);
         } else {
             loading(ui, t, rect);
         }
@@ -3933,6 +4407,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_playlist_names_what_it_connects_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = AtomicBool::new(false);
+        let path = dir.path().join("stream.m3u8");
+        let head = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\n";
+        std::fs::write(&path, format!("{head}https://cdn.test/0.ts\n")).unwrap();
+        let remote = inspect(&path, false, false, &go);
+        assert_eq!(remote.hosts, ["cdn.test"]);
+        assert!(matches!(remote.content, Content::Media(MediaKind::Video)));
+        assert!(!remote.editable_media() && !prefetchable_audio(&path));
+
+        std::fs::write(&path, format!("{head}0.ts\n")).unwrap();
+        assert!(inspect(&path, false, false, &go).hosts.is_empty());
+
+        // Songs or channels are listed. Each asks when it is chosen.
+        std::fs::write(
+            &path,
+            "#EXTM3U\n#EXTINF:-1,News\nhttps://news.test/a\nb.mp3\n",
+        )
+        .unwrap();
+        let channels = inspect(&path, false, false, &go);
+        assert!(channels.hosts.is_empty() && !channels.editable_media());
+        let Content::Playlist(list) = channels.content else {
+            panic!("channels are listed");
+        };
+        let ctx = egui::Context::default();
+        assert!(
+            ListView::new(&ctx, list.clone(), false)
+                .target()
+                .get()
+                .is_none()
+        );
+        let mut view = ListView::new(&ctx, list, true);
+        let news = view.target();
+        assert_eq!(news.get().unwrap().path, Path::new("https://news.test/a"));
+        assert_eq!(news.get().unwrap().hosts, ["news.test"]);
+        assert!(view.advance(&ctx));
+        let song = view.target();
+        assert_eq!(song.get().unwrap().path, dir.path().join("b.mp3"));
+        assert!(song.get().unwrap().hosts.is_empty());
+        assert!(!view.advance(&ctx), "that was the last one");
+
+        // A stream in a file of its own says where it connects to before it plays.
+        let songs = dir.path().join("list.m3u");
+        std::fs::write(&songs, "stream.m3u8\n").unwrap();
+        std::fs::write(&path, format!("{head}https://cdn.test/0.ts\n")).unwrap();
+        let Content::Playlist(list) = inspect(&songs, false, false, &go).content else {
+            panic!("a list with one stream");
+        };
+        let target = ListView::new(&ctx, list, false).target();
+        assert_eq!(target.wait().hosts, ["cdn.test"]);
+
+        std::fs::write(&path, "").unwrap();
+        assert!(!matches!(
+            inspect(&path, false, false, &go).content,
+            Content::Media(_)
+        ));
+    }
+
+    #[test]
     fn prefetch_skips_tracker_names_even_with_an_audio_extension() {
         for name in [
             "song.MID",
@@ -4779,6 +5313,7 @@ mod tests {
             owner: String::new(),
             group: String::new(),
             mime: String::new(),
+            hosts: Vec::new(),
             content: Content::Model(crate::fs::mesh::Model {
                 triangles: vec![[[0.; 3]; 3]],
                 note: None,

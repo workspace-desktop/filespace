@@ -29,6 +29,15 @@ First public version (0.1.0), not yet tagged.
   and a Fit switch squeezes all channels into the Inspector.
 - MIDI playback in the Inspector, with a configurable SF2 SoundFont, automatic
   discovery of nearby and installed banks, and a built-in synth with percussion.
+- Media from the web in the Inspector: type an address in the location bar to play HLS
+  streams, internet radio, cameras (RTSP), RTMP, SRT, UDP and RTP streams, video and audio, or
+  to show pictures, text and Markdown. Cockpit asks before connecting (Options → Layout →
+  Media from the web), never connects just because a file is selected, and shows a globe
+  while something comes from the web.
+- Song and channel lists (`.m3u`, `.m3u8`, `.pls`) show their entries in the Inspector, with
+  search. Click one to play it; songs and films continue with the next.
+- Formatted Markdown in the Inspector, with its pictures, a toolbar button and an option for
+  the source. Pictures from the web load on request.
 - The Inspector shows an audio file's embedded cover art when no waveform or spectrogram
   is selected.
 - Convert / Compress audio and video in the egui edition, with multi-file jobs,
@@ -59,6 +68,9 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
+  when their parts were local files, and connected without asking when they were not.
+- Media files can no longer make the playback process connect to the web by themselves.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.

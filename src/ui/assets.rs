@@ -1183,8 +1183,10 @@ fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
         };
     }
     let size = ThumbSize::for_px(key.bucket);
-    // never read or write the cache for files inside the cache itself
-    let cache = q.cache.as_ref().filter(|c| !c.contains(path));
+    // Never read or write the cache for files inside the cache itself, or for downloads,
+    // which leave nothing behind.
+    let cache = q.cache.as_ref();
+    let cache = cache.filter(|c| !c.contains(path) && !crate::fs::web::is_download(path));
     let stamp = FileStamp::of(&meta);
     let uri = thumbnailer::file_uri(path);
     if let Some(c) = cache
@@ -1444,26 +1446,11 @@ fn decode_svg(
     cancel: &AtomicBool,
 ) -> Result<(image::RgbaImage, [u32; 2]), String> {
     use resvg::{tiny_skia, usvg};
-    use std::io::Read;
     let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else {
         return Err("Cancelled".into());
     };
-    let reader: Box<dyn Read> = if ext == "svgz" {
-        Box::new(flate2::read::GzDecoder::new(file))
-    } else {
-        Box::new(file)
-    };
-    let mut bytes = Vec::new();
-    reader
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 * 1024 {
-        return Err("SVG exceeds the 16 MiB preview limit".into());
-    }
-    let mut options = usvg::Options::default();
-    // Previews resolve embedded images only, never arbitrary linked local files.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let bytes = read_svg(file, ext)?;
+    let mut options = svg_options();
     static FONTS: std::sync::OnceLock<Arc<usvg::fontdb::Database>> = std::sync::OnceLock::new();
     options.fontdb = FONTS
         .get_or_init(|| {
@@ -1477,10 +1464,7 @@ fn decode_svg(
         return Err("Cancelled".into());
     }
     let size = tree.size();
-    let dims = [
-        size.width().ceil().max(1.) as u32,
-        size.height().ceil().max(1.) as u32,
-    ];
+    let dims = svg_dims(&tree);
     let scale = max_side as f32 / size.width().max(size.height());
     let w = (size.width() * scale).round().clamp(1., max_side as f32) as u32;
     let h = (size.height() * scale).round().clamp(1., max_side as f32) as u32;
@@ -1503,6 +1487,65 @@ fn decode_svg(
         image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?,
         dims,
     ))
+}
+
+fn read_svg(file: std::fs::File, ext: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let reader: Box<dyn Read> = if ext == "svgz" {
+        Box::new(flate2::read::GzDecoder::new(file))
+    } else {
+        Box::new(file)
+    };
+    let mut bytes = Vec::new();
+    reader
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err("SVG exceeds the 16 MiB preview limit".into());
+    }
+    Ok(bytes)
+}
+
+/// Without fonts, which take a while to load.
+fn svg_options() -> resvg::usvg::Options<'static> {
+    let mut options = resvg::usvg::Options::default();
+    // Previews resolve embedded images only, never arbitrary linked local files.
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options
+}
+
+fn svg_dims(tree: &resvg::usvg::Tree) -> [u32; 2] {
+    let size = tree.size();
+    [size.width(), size.height()].map(|side| side.ceil().max(1.) as u32)
+}
+
+/// Width and height a picture is shown at, without decoding it.
+pub(crate) fn natural_size(path: &Path) -> Option<[u32; 2]> {
+    use image::{ImageDecoder, metadata::Orientation};
+    let file = crate::fs::launch::open_regular_file(path).ok()?;
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if matches!(ext.as_str(), "svg" | "svgz") {
+        let bytes = read_svg(file, &ext).ok()?;
+        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
+        return Some(svg_dims(&tree));
+    }
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let mut reader = reader.with_guessed_format().ok()?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let turned = matches!(
+        decoder.orientation(),
+        Ok(Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH)
+    );
+    Some(if turned { [h, w] } else { [w, h] })
 }
 
 /// Decode a cached thumbnail PNG.

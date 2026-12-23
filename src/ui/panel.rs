@@ -1105,7 +1105,10 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         }
         if !escape && (first || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
-            if enter && !text.trim().is_empty() {
+            if enter && let Some(address) = crate::fs::web::Address::parse(&text) {
+                tab.location_edit = None;
+                sh.act(Action::OpenWeb(address));
+            } else if enter && !text.trim().is_empty() {
                 let base = if crate::fs::starred::is_virtual(&tab.location) {
                     dirs::home_dir().unwrap_or_default()
                 } else {

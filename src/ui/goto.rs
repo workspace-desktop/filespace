@@ -451,7 +451,13 @@ pub fn show(ctx: &egui::Context, state: &mut GoToState, sh: &mut Shared, ws: &Wo
         }
         palette::list_area(ui, "goto_list", palette::max_list_height(ctx), |ui| {
             if state.items.is_empty() {
-                palette::no_matches_row(ui, &theme, "No matches");
+                let web = crate::fs::web::Address::parse(&state.text).is_some();
+                let text = if web {
+                    "Press Enter to open this address in the Inspector"
+                } else {
+                    "No matches"
+                };
+                palette::no_matches_row(ui, &theme, text);
                 return;
             }
             let body = egui::TextStyle::Body.resolve(ui.style());
@@ -614,6 +620,10 @@ fn open_item(sh: &mut Shared, path: &Path, is_dir: bool, m: Modifiers) {
 /// Typed-path rows that may belong to an older text are not opened by Enter; the typed path
 /// is validated instead (on a helper thread, giving up after [`VALIDATE_TIMEOUT`]).
 fn accept(state: &mut GoToState, sh: &mut Shared, m: Modifiers) -> bool {
+    if let Some(address) = crate::fs::web::Address::parse(&state.text) {
+        sh.act(Action::OpenWeb(address));
+        return true;
+    }
     if state.pending.is_some() && state.poll_completions(VALIDATE_TIMEOUT / 2) {
         recompute(state, sh);
     }
