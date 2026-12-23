@@ -1,10 +1,11 @@
 //! Drives and well-known places for Quick Access / GoTo.
 
 use crate::model::Mount;
+use crossbeam_channel::Receiver;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, LazyLock, Weak};
 use std::time::{Duration, Instant};
 
 /// A drive that takes longer than this for one answer counts as gone.
@@ -50,17 +51,52 @@ pub fn answers(path: &Path) -> Result<(), String> {
     look(&[path.to_path_buf()], statvfs).map(|_| ())
 }
 
+/// The answer to come from a thread of its own.
+fn ask<T: Send + 'static>(path: &Path, at: fn(&Path) -> T) -> Receiver<T> {
+    let (path, (tx, rx)) = (path.to_path_buf(), crossbeam_channel::bounded(1));
+    std::thread::spawn(move || tx.send(at(&path)));
+    rx
+}
+
 /// [`look`] at a few paths at once, each on a thread of its own. `None` if one doesn't answer.
 pub fn look_each<T: Send + 'static>(paths: &[PathBuf], at: fn(&Path) -> T) -> Vec<Option<T>> {
-    let ask = |path: &PathBuf| {
-        let (path, (tx, rx)) = (path.clone(), crossbeam_channel::bounded(1));
-        std::thread::spawn(move || tx.send(at(&path)));
-        rx
-    };
-    let asked: Vec<_> = paths.iter().map(ask).collect();
+    let asked: Vec<_> = paths.iter().map(|path| ask(path, at)).collect();
     let deadline = Instant::now() + PATIENCE;
-    let answer = |rx: crossbeam_channel::Receiver<T>| rx.recv_deadline(deadline).ok();
+    let answer = |rx: Receiver<T>| rx.recv_deadline(deadline).ok();
     asked.into_iter().map(answer).collect()
+}
+
+/// Total and free bytes.
+type Space = Option<(u64, u64)>;
+
+/// What a drive last said about its space, and the answer it still owes.
+#[derive(Default)]
+struct Drive {
+    space: Space,
+    asked: Option<Receiver<Space>>,
+}
+
+/// The space on each drive. One that is gone doesn't hold up the others, and isn't asked again
+/// before it answers. What a slow one says counts from the next time on.
+fn spaces(
+    known: &mut HashMap<PathBuf, Drive>,
+    drives: &[PathBuf],
+    at: fn(&Path) -> Space,
+) -> Vec<Space> {
+    known.retain(|path, _| drives.contains(path));
+    for path in drives {
+        let drive = known.entry(path.clone()).or_default();
+        drive.asked.get_or_insert_with(|| ask(path, at));
+    }
+    let deadline = Instant::now() + PATIENCE;
+    let answer = |path| {
+        let drive = known.get_mut(path)?;
+        if let Ok(space) = drive.asked.as_ref()?.recv_deadline(deadline) {
+            *drive = Drive { space, asked: None };
+        }
+        drive.space
+    };
+    drives.iter().map(answer).collect()
 }
 
 /// One parsed line of /proc/self/mountinfo.
@@ -81,15 +117,20 @@ struct MountInfo {
 /// Policy: whitelisted filesystem types only; system paths (/proc, /sys, /dev, /run except
 /// /run/media, /snap, /var/lib/docker, …) and paths with hidden components are dropped.
 /// Mounts of the same device are shown once: "/" wins, then the mount of the filesystem root,
-/// then the shortest mount point. May block on dead network mounts — call off the UI thread.
+/// then the shortest mount point. Waits a moment for slow drives — call off the UI thread.
 pub fn list_mounts() -> Vec<Mount> {
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Drive>>> = LazyLock::new(Default::default);
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
-    select_mounts(parse_mountinfo(&text))
+    let mounts = select_mounts(parse_mountinfo(&text));
+    let drives: Vec<_> = mounts.iter().map(|mi| (&mi.mount_point).into()).collect();
+    let spaces = spaces(&mut KNOWN.lock(), &drives, statvfs);
+    mounts
         .into_iter()
-        .map(|mi| {
-            let (total, free) = statvfs(Path::new(&mi.mount_point)).unwrap_or((0, 0));
+        .zip(spaces)
+        .map(|(mi, space)| {
+            let (total, free) = space.unwrap_or_default();
             let removable = is_removable(&mi);
             Mount {
                 label: label_for(&mi.mount_point),
@@ -262,7 +303,7 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
 }
 
 /// (total, free-for-unprivileged) bytes.
-pub(crate) fn statvfs(p: &Path) -> Option<(u64, u64)> {
+pub(crate) fn statvfs(p: &Path) -> Space {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -521,6 +562,32 @@ mod tests {
             }
         };
         assert_eq!(look_each(&paths, at), [Some(()), None, Some(())]);
+    }
+
+    #[test]
+    fn a_slow_drive_does_not_hold_up_the_list_of_drives() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let at = |path: &Path| {
+            if path.ends_with("slow") {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(PATIENCE * 3);
+            }
+            Some((2, 1))
+        };
+        let drives = ["/drives/one", "/drives/slow", "/drives/two"].map(PathBuf::from);
+        let mut known = HashMap::new();
+        let mut list = || spaces(&mut known, &drives, at);
+        assert_eq!(list(), [Some((2, 1)), None, Some((2, 1))]);
+        assert_eq!(list(), [Some((2, 1)), None, Some((2, 1))]);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        std::thread::sleep(PATIENCE * 3);
+        assert_eq!(list(), [Some((2, 1)); 3]);
+        // From now on the last answer counts until the next one comes.
+        assert_eq!(list(), [Some((2, 1)); 3]);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+        spaces(&mut known, &drives[..1], at);
+        assert_eq!(known.len(), 1);
     }
 
     #[test]
