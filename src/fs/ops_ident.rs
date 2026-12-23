@@ -682,10 +682,11 @@ mod tests {
 
     /// A group that the user is in, but that new files don't get, and one that they are not in.
     fn other_groups(own: u32) -> (Option<u32>, u32) {
-        let mut groups = [0; 256];
-        // SAFETY: the array has room for as many as it is told.
-        let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
-        let mut groups = groups[..usize::try_from(n).unwrap()].to_vec();
+        // SAFETY: with 0 it only returns how many there are.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(n).unwrap()];
+        // SAFETY: the list has room for `n`.
+        assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
         let member = groups.iter().copied().find(|g| *g != own);
         // SAFETY: always succeeds.
         groups.extend([own, unsafe { libc::getegid() }]);
