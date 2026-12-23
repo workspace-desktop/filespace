@@ -47,7 +47,7 @@ pub struct TrashInfo {
 
 /// All items in all of the user's trash folders, newest first.
 pub fn list() -> Result<Vec<TrashItem>, String> {
-    let mut out: Vec<TrashItem> = record_paths()?
+    let mut out: Vec<TrashItem> = record_paths(false)?
         .iter()
         .filter_map(|(folder, info)| item_from_info(folder, info))
         .collect();
@@ -59,9 +59,10 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
     Ok(out)
 }
 
-/// The path of every record in the user's trash folders, and where its item came from.
+/// The path of every record in the user's trash folders, and where its item came from. On a drive
+/// that is mounted in several places, for each of them.
 pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    Ok(record_paths()?
+    Ok(record_paths(true)?
         .into_iter()
         .filter_map(|(folder, info)| {
             let original = read_info(&folder, &info)?.original_path;
@@ -70,11 +71,11 @@ pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
         .collect())
 }
 
-/// Every trash folder with each of its `.trashinfo` files.
-fn record_paths() -> Result<Vec<(PathBuf, PathBuf)>, String> {
+/// Every trash folder with each of its `.trashinfo` files. For `all_paths` see [`trash_folders`].
+fn record_paths(all_paths: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
     let mut out = Vec::new();
-    for folder in trash_folders(home_trash(), &mounts, uid()) {
+    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths) {
         for ent in fs::read_dir(folder.join("info")).into_iter().flatten() {
             let Ok(info) = ent.map(|e| e.path()) else {
                 continue;
@@ -670,12 +671,23 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
 }
 
 /// All of the user's trash folders. One that is reachable through several mounts (a bind mount)
-/// is listed once.
-fn trash_folders(home: Option<PathBuf>, mounts: &[PathBuf], uid: u32) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
+/// is listed once, or with `all_paths` under each of its paths.
+fn trash_folders(
+    home: Option<PathBuf>,
+    mounts: &[PathBuf],
+    uid: u32,
+    all_paths: bool,
+) -> Vec<PathBuf> {
+    let (mut paths, mut folders) = (HashSet::new(), HashSet::new());
     home.into_iter()
         .chain(mounts.iter().flat_map(|top| volume_trashes(top, uid)))
-        .filter(|t| fs::metadata(t).is_ok_and(|m| m.is_dir() && seen.insert((m.dev(), m.ino()))))
+        .filter(|t| {
+            fs::metadata(t).is_ok_and(|m| {
+                let new = folders.insert((m.dev(), m.ino()));
+                // (mounts can also be stacked in one place)
+                m.is_dir() && paths.insert(t.clone()) && (new || all_paths)
+            })
+        })
         .collect()
 }
 
@@ -812,12 +824,18 @@ mod tests {
         for d in [&home, &own, &shared] {
             fs::create_dir_all(d.join("info")).unwrap();
         }
-        let mounts = [usb.clone(), t.join("gone"), usb.join("../usb")];
-        let folders = || trash_folders(Some(home.clone()), &mounts, uid());
+        let alias = t.join("the same drive");
+        std::os::unix::fs::symlink(&usb, &alias).unwrap();
+        let mounts = [usb.clone(), t.join("gone"), alias.clone(), usb.clone()];
+        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false);
         // a shared folder without the sticky bit is not trusted
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
         assert_eq!(folders(), [home.clone(), shared, own.clone()]);
+        // Undo looks for the path that an item was moved from, which can be any of them.
+        let all = trash_folders(None, &mounts, uid(), true);
+        let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
+        assert_eq!(tops, [&usb, &usb, &alias, &alias]);
 
         // records other programs damaged or were still writing
         for (i, text) in [

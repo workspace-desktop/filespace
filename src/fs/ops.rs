@@ -2433,13 +2433,15 @@ impl<'a> Runner<'a> {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
         let mut folders = folders.iter().rev().peekable();
+        // folders that could not be restored: everything in them stays as it is
         let mut lost: Vec<&Path> = Vec::new();
+        let within = |p: &Path, lost: &[&Path]| lost.iter().any(|folder| p.starts_with(folder));
         for done in (0..=pairs.len()).rev() {
             while let Some(folder) = folders.next_if(|f| f.after >= done) {
                 if self.canceled() {
                     return;
                 }
-                if !self.bring_back(folder) {
+                if !within(&folder.path, &lost) && !self.bring_back(folder) {
                     lost.push(&folder.path);
                 }
             }
@@ -2450,7 +2452,7 @@ impl<'a> Runner<'a> {
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
-            if lost.iter().any(|folder| orig.starts_with(folder)) {
+            if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
             } else if exists_nofollow(orig) {
                 self.err(cur, format!("“{}” already exists", display_name(orig)));
@@ -4235,8 +4237,7 @@ mod tests {
         if !shm.is_dir() || fs::metadata(shm).unwrap().dev() == fs::metadata(&t.0).unwrap().dev() {
             return; // no second filesystem available
         }
-        let other = TempDir(shm.join(format!("cockpit-ops-writer-{}", std::process::id())));
-        fs::create_dir_all(&other.0).unwrap();
+        let other = tempfile::tempdir_in(shm).unwrap();
         let mut download = File::create(t.p("download")).unwrap();
         download.write_all(b"first half").unwrap();
         write(&t.p("closed"), "x");
@@ -4247,14 +4248,14 @@ mod tests {
             &mut s,
             OpRequest::Move {
                 sources: vec![t.p("download"), t.p("closed")],
-                dest_dir: other.0.clone(),
+                dest_dir: other.path().to_path_buf(),
             },
         );
         assert_eq!(d.state, JobState::Partial);
         assert!(d.status.errors[0].1.contains("still writing"));
         download.write_all(b", second half").unwrap();
         assert_eq!(read(&t.p("download")), "first half, second half");
-        assert!(!t.p("closed").exists() && other.p("closed").exists());
+        assert!(!t.p("closed").exists() && other.path().join("closed").exists());
         drop(download);
         assert!(!ident::open_for_writing(&t.p("download")));
     }
@@ -5011,6 +5012,7 @@ mod tests {
             assert_eq!(d.state == JobState::Completed, fits, "{:?}", d.state);
             let at = if fits { "src" } else { "dst" };
             assert_eq!(read(&t.p(&format!("{at}/d/private/f"))), "secret");
+            assert_eq!(t.p("src/d/private/empty").exists(), fits);
         }
         assert!(!t.p("src/d/private/f").exists());
         // a file has taken the name of the removed folder
