@@ -417,10 +417,12 @@ file never connects, not even with *Always connect*: a stream waits for **Play**
 pictures in a Markdown file wait for **Load**. While something from the web is on show, a
 globe in the Inspector toolbar says so.
 
-Without your permission the processes that play files and make thumbnails cannot open network
-connections, so a file cannot make them connect. (The exception is a `PULSE_SERVER` on another
-computer, where sound itself needs the network; addresses in files stay blocked there too.) Pictures and text are limited to 64 MB, checked against the
-system certificates, and kept in a temporary folder only while they are shown.
+Without your permission the tools that play files and make thumbnails cannot open network
+connections, so a file cannot make them connect. If the system cannot block the network for
+them, they do not start. (The exception is a `PULSE_SERVER` on another computer, where sound
+itself needs the network; addresses in files stay blocked there too.) Pictures and text are
+limited to 64 MB, checked against the system certificates, and kept in a temporary folder
+only while they are shown.
 
 ## Templates
 

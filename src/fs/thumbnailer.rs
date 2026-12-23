@@ -841,10 +841,8 @@ fn run_helper(
             }
             libc::setpriority(libc::PRIO_PROCESS, 0, 10);
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            // A file can hold a playlist whatever its name says. Without seccomp in the
-            // kernel, thumbnails still work as they did.
-            let _ = super::web::block_network();
-            Ok(())
+            // A file can hold a playlist whatever its name says.
+            super::web::block_network()
         });
     }
     let mut child = cmd.spawn().map_err(|e| format!("{name}: {e}"))?;
@@ -1722,6 +1720,24 @@ mod tests {
         assert!(connect().status().unwrap().success());
         let limit = Duration::from_secs(10);
         assert!(run_helper(connect(), "bash", limit, &cancel, None).is_err());
+        // and it does not start where the network cannot be blocked
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        std::thread::scope(|scope| {
+            let run = || {
+                run_helper(
+                    std::process::Command::new("true"),
+                    "true",
+                    limit,
+                    &cancel,
+                    None,
+                )
+            };
+            assert!(run().is_ok());
+            scope.spawn(move || {
+                crate::fs::web::refuse_filters();
+                assert!(run().is_err());
+            });
+        });
 
         // never thumbnail inside the cache
         let inside = d.join("thumbnails/large/x.mp4");

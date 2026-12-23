@@ -476,6 +476,7 @@ fn file_name(name: &str, ext: &str) -> String {
 /// Take network access away from the calling process: it can then create local sockets only
 /// (sound servers, desktop services). This keeps media libraries from connecting because a
 /// file told them to; it is not a sandbox against exploited code. The filter survives `exec`.
+/// Where it cannot be set, this fails, and the caller must not go on.
 ///
 /// Async-signal-safe, for use between `fork` and `exec`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -505,6 +506,11 @@ pub fn block_network() -> std::io::Result<()> {
         op(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
         op(RETURN, DENY, 0, 0),
     ];
+    install(&mut filter)
+}
+
+/// Set a filter for the calling thread, and the threads and processes it starts from then on.
+fn install(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
         filter: filter.as_mut_ptr(),
@@ -524,9 +530,36 @@ pub fn block_network() -> std::io::Result<()> {
     Ok(())
 }
 
+/// There is no filter for other processors. There the tools only have their own list of
+/// protocols that a file may use.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn block_network() -> std::io::Result<()> {
     Ok(())
+}
+
+/// Let every later [`block_network`] of the calling thread, and of what it starts, fail as on
+/// a system without such filters.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn refuse_filters() {
+    let op = |code: u32, k: u32, jt, jf| libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    };
+    const LOAD: u32 = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    const EQ: u32 = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    const RETURN: u32 = libc::BPF_RET | libc::BPF_K;
+    install(&mut [
+        op(LOAD, 0, 0, 0),
+        op(EQ, libc::SYS_prctl as u32, 0, 3),
+        op(LOAD, 16, 0, 0),
+        op(EQ, libc::PR_SET_SECCOMP as u32, 0, 1),
+        op(RETURN, libc::SECCOMP_RET_ERRNO | libc::EINVAL as u32, 0, 0),
+        op(RETURN, libc::SECCOMP_RET_ALLOW, 0, 0),
+    ])
+    .unwrap();
+    assert!(block_network().is_err());
 }
 
 #[cfg(test)]

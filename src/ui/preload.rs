@@ -525,8 +525,6 @@ fn spawn_helper() -> std::io::Result<Child> {
             if libc::getppid() != parent_pid {
                 libc::_exit(1);
             }
-            // Its tools are told to read files only; this holds if one does not.
-            let _ = crate::fs::web::block_network();
             Ok(())
         });
     }

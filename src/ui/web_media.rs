@@ -180,6 +180,12 @@ impl WebState {
 
     /// Move the open address along. Returns the downloaded file once there is one.
     pub fn advance(&mut self, ctx: &egui::Context, cfg: &Config) -> Option<&Path> {
+        if cfg.web_access == WebAccess::Off {
+            // Ends the request for an entry too, whose list the card may have replaced. What
+            // was started needs a new click once web media is turned on again.
+            self.entry = None;
+            self.started = None;
+        }
         let item = self.item.as_mut()?;
         item.poll();
         match (&item.step, cfg.web_access) {
@@ -525,6 +531,32 @@ mod tests {
             web.item.as_mut().unwrap().step = Step::Ready(answer);
             web.advance(&ctx, &cfg);
             assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
+        }
+
+        // The same for an entry of a list, whether the list is from the web or a file.
+        let target = Path::new("https://example.test/station");
+        let (file, hosts) = (Path::new("/a/radio.m3u"), ["example.test".to_owned()]);
+        for from_web in [true, false] {
+            if !from_web {
+                web.close();
+            }
+            web.start(file, &hosts);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut entry = Item::new(Address::parse("https://example.test/station").unwrap());
+            entry.step = Step::Loading {
+                answer: Default::default(),
+                _stop: StopOnDrop(cancel.clone()),
+            };
+            web.entry = Some((target.to_path_buf(), entry));
+            cfg.web_access = WebAccess::Ask;
+            web.advance(&ctx, &cfg);
+            assert!(!cancel.load(Ordering::Relaxed));
+            assert_eq!(web.gate(file, &hosts, &cfg), Gate::Open);
+            cfg.web_access = WebAccess::Off;
+            web.advance(&ctx, &cfg);
+            assert!(cancel.load(Ordering::Relaxed), "the request stops");
+            cfg.web_access = WebAccess::Ask;
+            assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press, "a new click");
         }
     }
 

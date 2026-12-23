@@ -941,6 +941,11 @@ pub fn helper_main() -> i32 {
     0
 }
 
+/// Sound sent to another computer needs the network even for local files.
+fn needs_network(options: &StartOptions) -> bool {
+    options.web || std::env::var("PULSE_SERVER").is_ok_and(|s| sound_over_network(&s))
+}
+
 /// Whether a `PULSE_SERVER` list names anything but sockets on this computer.
 fn sound_over_network(servers: &str) -> bool {
     servers.split_whitespace().any(|server| {
@@ -962,9 +967,7 @@ fn run_via_helper(
     use std::process::{Command as ProcCommand, Stdio};
 
     let parent_pid = unsafe { libc::getpid() };
-    // Sound sent to another computer needs the network even for local files.
-    let network =
-        options.web || std::env::var("PULSE_SERVER").is_ok_and(|s| sound_over_network(&s));
+    let network = needs_network(&options);
     let mut cmd = ProcCommand::new("/proc/self/exe");
     cmd.arg0("cockpit-media")
         .arg(HELPER_ARG)
@@ -982,8 +985,7 @@ fn run_via_helper(
                 libc::_exit(1);
             }
             if !network {
-                // Kernels without seccomp still have the player's own address filter.
-                let _ = crate::fs::web::block_network();
+                crate::fs::web::block_network()?;
             }
             Ok(())
         });
@@ -1178,6 +1180,7 @@ fn open_pcm(
     }
 }
 
+/// Play in this process, on a thread that ends with the player.
 fn run(
     ctx: &egui::Context,
     path: PathBuf,
@@ -1186,6 +1189,11 @@ fn run(
     output: &Mutex<Status>,
     stop: &Arc<AtomicBool>,
 ) -> Result<(), String> {
+    if !needs_network(&options) {
+        // This covers the threads of the player too, which all start from this one.
+        crate::fs::web::block_network()
+            .map_err(|e| format!("Could not keep the player from using the network: {e}"))?;
+    }
     let mut local = Status::default();
     let mut texture: Option<egui::TextureHandle> = None;
     let mut last_pos_seq = 0u64;
@@ -1630,6 +1638,36 @@ mod tests {
         ] {
             assert!(sound_over_network(remote), "{remote}");
         }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn without_a_blocked_network_local_files_do_not_play() {
+        let play = |web: bool, helper: bool| {
+            std::thread::spawn(move || {
+                crate::fs::web::refuse_filters();
+                let (_tx, rx) = crossbeam_channel::unbounded();
+                let options = StartOptions {
+                    web,
+                    ..Default::default()
+                };
+                let start = if helper { run_via_helper } else { run };
+                let (output, stop) = (Mutex::default(), Arc::default());
+                let path = PathBuf::from("/nowhere/song.mp3");
+                start(&egui::Context::default(), path, options, rx, &output, &stop).unwrap_err()
+            })
+            .join()
+            .unwrap()
+        };
+        for helper in [false, true] {
+            let error = play(false, helper);
+            assert!(error.contains("using the network"), "{error}");
+        }
+        let error = play(true, false);
+        assert!(
+            error.contains("Cannot open media"),
+            "with permission: {error}"
+        );
     }
 
     #[test]
