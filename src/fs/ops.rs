@@ -3169,6 +3169,7 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     mod media;
+    mod random;
     use super::*;
     use std::os::unix::fs::symlink;
 
