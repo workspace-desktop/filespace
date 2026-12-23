@@ -8,6 +8,9 @@ BIN="${2:?binary path required}"
 OUT_DIR="${3:?output directory required}"
 ARCH="${4:-$(uname -m)}"
 
+# RPM versions have no "-"; "~" sorts a prerelease (0.1.0-rc.1) before its release
+RPM_VERSION="$(printf '%s' "$VERSION" | sed -e 's/-/~/' -e 's/-/./g')"
+
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 TOP="$(mktemp -d)"
 trap 'rm -rf "$TOP"' EXIT
@@ -23,9 +26,12 @@ cp "$REPO/packaging/rpm/cockpit.spec" "$TOP/SPECS/cockpit.spec"
 
 rpmbuild -bb \
     --define "_topdir $TOP" \
-    --define "_version $VERSION" \
+    --define "_version $RPM_VERSION" \
     --target "$ARCH" \
     "$TOP/SPECS/cockpit.spec"
 
 mkdir -p "$OUT_DIR"
-find "$TOP/RPMS" -name '*.rpm' -exec cp -v {} "$OUT_DIR/" \;
+# (GitHub renames release files with a "~" in their name, which would break SHA256SUMS.txt)
+find "$TOP/RPMS" -name '*.rpm' | while read -r rpm; do
+    cp -v "$rpm" "$OUT_DIR/$(basename "$rpm" | tr '~' '-')"
+done

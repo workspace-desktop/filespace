@@ -8,6 +8,9 @@ BIN="${2:?binary path required}"
 OUT_DIR="${3:?output directory required}"
 ARCH="${4:-$(dpkg --print-architecture 2>/dev/null || echo amd64)}"
 
+# "~" sorts a prerelease (0.1.0-rc.1) before its release; after a "-" it would sort later
+DEB_VERSION="$(printf '%s' "$VERSION" | sed -e 's/-/~/' -e 's/-/./g')"
+
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 PKG="cockpit-file-manager"
 STAGE="$(mktemp -d)"
@@ -33,7 +36,7 @@ INSTALLED_KB="$(du -sk "$ROOT/usr" | cut -f1)"
 
 cat > "$ROOT/DEBIAN/control" <<EOF
 Package: $PKG
-Version: $VERSION
+Version: $DEB_VERSION
 Section: utils
 Priority: optional
 Architecture: $ARCH
