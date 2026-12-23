@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -805,7 +805,7 @@ pub(super) struct Staged {
     source: File,
 }
 impl Staged {
-    /// `source`: the opened source file, whose access rules a replacement takes over.
+    /// `source`: the opened source file, whose access rules the output takes over.
     fn new(job: &Job, source_id: Ident, source: File) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {

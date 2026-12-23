@@ -33,7 +33,7 @@ use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -183,23 +183,31 @@ pub struct TrashRef {
 pub enum UndoRecord {
     /// (current path, original path) pairs to rename back.
     Renames(Vec<(PathBuf, PathBuf)>),
-    /// (current path, original path) pairs to move back.
-    Moves(Vec<(PathBuf, PathBuf)>),
+    /// (current path, original path) pairs to move back, and the folders a merge has removed.
+    Moves {
+        moves: Vec<(PathBuf, PathBuf)>,
+        folders: Vec<GoneFolder>,
+    },
     /// Created paths and their identities after creation; undo trashes unchanged items.
     Created(Vec<(PathBuf, Ident)>),
     /// Exact trash entries created by the op (trash jobs); undo restores exactly these,
     /// never merely the newest entry with the same original path.
     TrashEntries(Vec<TrashRef>),
     /// A copy/move/replacement that overwrote or replaced existing items (whose old versions
-    /// went to the Trash). Undo moves `moves` back and trashes `created` first, then restores
-    /// `replaced`. `remapped` holds `(new, old)` path changes for replacements whose path changed.
+    /// went to the Trash). Undo creates `folders`, moves `moves` back and trashes `created` first,
+    /// then restores `replaced`. `remapped` holds `(new, old)` path changes for replacements whose path changed.
     Replaced {
         moves: Vec<(PathBuf, PathBuf)>,
+        folders: Vec<GoneFolder>,
         created: Vec<(PathBuf, Ident)>,
         replaced: Vec<TrashRef>,
         remapped: Vec<(PathBuf, PathBuf)>,
     },
 }
+
+/// An emptied folder that was removed after its contents were merged into another one, and who
+/// had access to it.
+type GoneFolder = (PathBuf, ident::Access);
 
 #[derive(Clone, Debug)]
 pub enum OpEvent {
@@ -229,13 +237,14 @@ enum Task {
     Req(OpRequest),
     /// Rename (current → original, same folder) back; names are kept byte for byte.
     RenameBack(Vec<(PathBuf, PathBuf)>),
-    /// Move (current → original) back.
-    MoveBack(Vec<(PathBuf, PathBuf)>),
+    /// Create these folders again and move (current → original) back.
+    MoveBack(Vec<(PathBuf, PathBuf)>, Vec<GoneFolder>),
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
     /// Undo of an overwriting copy/move/replacement (see `UndoRecord::Replaced`).
     UndoReplaced {
         moves: Vec<(PathBuf, PathBuf)>,
+        folders: Vec<GoneFolder>,
         created: Vec<PathBuf>,
         replaced: Vec<TrashRef>,
         remapped: Vec<(PathBuf, PathBuf)>,
@@ -289,7 +298,7 @@ fn capture_selection(task: &Task) -> Selection {
             | OpRequest::CreateFile { .. }
             | OpRequest::FromTemplate { .. } => Vec::new(),
         },
-        Task::RenameBack(pairs) | Task::MoveBack(pairs) => {
+        Task::RenameBack(pairs) | Task::MoveBack(pairs, _) => {
             pairs.iter().map(|(cur, _)| cur).collect()
         }
         Task::UndoReplaced { moves, created, .. } => moves
@@ -454,10 +463,10 @@ impl OpService {
                 if same_dir {
                     Task::RenameBack(pairs)
                 } else {
-                    Task::MoveBack(pairs)
+                    Task::MoveBack(pairs, Vec::new())
                 }
             }
-            UndoRecord::Moves(pairs) => Task::MoveBack(pairs),
+            UndoRecord::Moves { moves, folders } => Task::MoveBack(moves, folders),
             UndoRecord::Created(items) => {
                 let paths = items.iter().map(|(path, _)| path.clone()).collect();
                 pinned = items;
@@ -466,6 +475,7 @@ impl OpService {
             UndoRecord::TrashEntries(refs) => Task::RestoreExact(refs),
             UndoRecord::Replaced {
                 moves,
+                folders,
                 created,
                 replaced,
                 remapped,
@@ -474,6 +484,7 @@ impl OpService {
                 pinned = created;
                 Task::UndoReplaced {
                     moves,
+                    folders,
                     created: paths,
                     replaced,
                     remapped,
@@ -622,8 +633,14 @@ fn title_for(task: &Task, undo: bool) -> String {
             let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
             format!("Renaming {}", what(&p))
         }
-        Task::MoveBack(pairs) => {
-            let p: Vec<PathBuf> = pairs.iter().map(|(c, _)| c.clone()).collect();
+        Task::MoveBack(pairs, folders) => {
+            let folders = folders.iter().filter(|_| pairs.is_empty());
+            let folders = folders.map(|(p, _)| p.clone());
+            let p: Vec<PathBuf> = pairs
+                .iter()
+                .map(|(c, _)| c.clone())
+                .chain(folders)
+                .collect();
             format!("Moving {} back", what(&p))
         }
         Task::RestoreExact(refs) => {
@@ -831,6 +848,7 @@ struct Runner<'a> {
     created: Vec<PathBuf>,
     undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
+    undo_folders: Vec<GoneFolder>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
     /// Non-move path remappings `(new, old)` (e.g. replacement conversions changing extension).
     remapped: Vec<(PathBuf, PathBuf)>,
@@ -864,6 +882,7 @@ impl<'a> Runner<'a> {
             created: Vec::new(),
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
+            undo_folders: Vec::new(),
             undo_renames: Vec::new(),
             remapped: Vec::new(),
             undo_replaced: Vec::new(),
@@ -1058,6 +1077,7 @@ impl<'a> Runner<'a> {
     fn undo_record(&self, task: &Task) -> Option<UndoRecord> {
         let replaced = || UndoRecord::Replaced {
             moves: self.undo_moves.clone(),
+            folders: self.undo_folders.clone(),
             created: self.undo_created.clone(),
             replaced: self.undo_replaced.clone(),
             remapped: self.remapped.clone(),
@@ -1078,9 +1098,12 @@ impl<'a> Runner<'a> {
                     replaced()
                 }
             }
-            Task::Req(OpRequest::Move { .. }) | Task::MoveBack(_) => {
+            Task::Req(OpRequest::Move { .. }) | Task::MoveBack(..) => {
                 if self.undo_replaced.is_empty() {
-                    UndoRecord::Moves(self.undo_moves.clone())
+                    UndoRecord::Moves {
+                        moves: self.undo_moves.clone(),
+                        folders: self.undo_folders.clone(),
+                    }
                 } else {
                     replaced()
                 }
@@ -1096,7 +1119,8 @@ impl<'a> Runner<'a> {
             }
         };
         let empty = match &rec {
-            UndoRecord::Renames(v) | UndoRecord::Moves(v) => v.is_empty(),
+            UndoRecord::Renames(v) => v.is_empty(),
+            UndoRecord::Moves { moves, folders } => moves.is_empty() && folders.is_empty(),
             UndoRecord::Created(v) => v.is_empty(),
             UndoRecord::TrashEntries(v) => v.is_empty(),
             UndoRecord::Replaced {
@@ -1178,8 +1202,8 @@ impl<'a> Runner<'a> {
                 dest,
                 format,
             }) => self.compress(&sources, &dest, format),
-            Task::MoveBack(pairs) => {
-                self.move_back(&pairs);
+            Task::MoveBack(pairs, folders) => {
+                self.move_back(&pairs, &folders);
                 None
             }
             Task::RestoreExact(refs) => {
@@ -1188,12 +1212,13 @@ impl<'a> Runner<'a> {
             }
             Task::UndoReplaced {
                 moves,
+                folders,
                 created,
                 replaced,
                 remapped,
             } => {
                 // vacate the destinations first, then bring the replaced items back
-                self.move_back(&moves);
+                self.move_back(&moves, &folders);
                 if !created.is_empty() && !self.canceled() {
                     self.trash_all(&created);
                 }
@@ -1366,6 +1391,7 @@ impl<'a> Runner<'a> {
         if out.created_root {
             self.progressed = true;
             self.created.push(dst.to_path_buf());
+            self.placed.add(dst);
             self.note_created(dst);
         }
     }
@@ -1611,8 +1637,13 @@ impl<'a> Runner<'a> {
         }
         if mv && complete {
             // only an empty folder is removed; anything that arrived meanwhile keeps it
+            let access = open_dir(src).and_then(|d| ident::Access::of(&d));
+            let access = access.unwrap_or_else(|_| ident::Access::private());
             match fs::remove_dir(src) {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.progressed = true;
+                    self.undo_folders.push((src.to_path_buf(), access));
+                }
                 Err(e) if is_not_empty(&e) => self.err(
                     src,
                     "Folder kept: it contains items added after the move started",
@@ -1789,13 +1820,15 @@ impl<'a> Runner<'a> {
                     let backup = temp_name(parent, dst);
                     rename_noreplace(dst, &backup)?;
                     if let Err(e) = rename_noreplace(tmp, dst) {
-                        let note = match rename_noreplace(&backup, dst) {
-                            Ok(()) => String::new(),
-                            Err(_) => {
-                                format!(" (the item to be replaced is now “{}”)", backup.display())
-                            }
-                        };
-                        return Err(io::Error::other(format!("{}{note}", io_msg(&e))));
+                        if rename_noreplace(&backup, dst).is_ok() {
+                            return Err(e);
+                        }
+                        let at = show_again(&backup, dst);
+                        return Err(io::Error::other(format!(
+                            "{} (the item to be replaced is now “{}”)",
+                            io_msg(&e),
+                            display_name(&at)
+                        )));
                     }
                     // (already out of sight, so read-only folders in it must not keep it)
                     if let Err(e) = remove_tree(&backup, Some(*old), true) {
@@ -2385,9 +2418,39 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)]) {
+    fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
+        // first the folders merges have removed (they noted a parent after what was in it), as
+        // closed to others as they were
+        for (p, access) in folders.iter().rev() {
+            if self.canceled() {
+                break;
+            }
+            match fs::symlink_metadata(p) {
+                Ok(m) if m.is_dir() => continue,
+                Ok(_) => {
+                    self.err(
+                        p,
+                        "The folder could not be restored: another item has its name",
+                    );
+                    continue;
+                }
+                Err(_) => {}
+            }
+            self.touch(p.parent());
+            if let Some(par) = p.parent() {
+                let _ = fs::create_dir_all(par);
+            }
+            let made = fs::DirBuilder::new()
+                .mode(0o700)
+                .create(p)
+                .and_then(|()| access.give_to(&open_dir(p)?));
+            match made {
+                Ok(()) => self.progressed = true,
+                Err(e) => self.io_err(p, &e),
+            }
+        }
         // reverse order so nested moves (from merges) unwind cleanly
         for (cur, orig) in pairs.iter().rev() {
             if self.canceled() {
@@ -2990,11 +3053,20 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     }
 }
 
+/// Open the folder `p` itself, not one that a symlink leads to.
+fn open_dir(p: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(p)
+}
+
 /// Give `tmp`, an item of the user stuck under a hidden temporary name, a visible one derived from
 /// `like`'s file name. Returns where it is now.
 fn show_again(tmp: &Path, like: &Path) -> PathBuf {
     let dir = tmp.parent().unwrap_or(Path::new("/"));
     let name = like.file_name().unwrap_or_default().to_string_lossy();
+    let name = templates::tagged(&name, "", ""); // (a replaced invalid byte is longer)
     for _ in 0..10 {
         let to = templates::unique_name(dir, &name);
         match rename_noreplace(tmp, &to) {
@@ -3013,7 +3085,7 @@ fn unique_dir_name(dir: &Path, name: &str) -> PathBuf {
         return first;
     }
     (2u64..)
-        .map(|n| dir.join(format!("{name} ({n})")))
+        .map(|n| dir.join(templates::tagged(name, &format!(" ({n})"), "")))
         .find(|p| !exists_nofollow(p))
         .unwrap()
 }
@@ -3027,12 +3099,12 @@ pub fn copy_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
         templates::split_name(name)
     };
     let base = strip_copy_suffix(stem);
-    let first = dir.join(format!("{base} (copy){ext}"));
+    let first = dir.join(templates::tagged(base, " (copy)", ext));
     if !exists_nofollow(&first) {
         return first;
     }
     (2u64..)
-        .map(|n| dir.join(format!("{base} (copy {n}){ext}")))
+        .map(|n| dir.join(templates::tagged(base, &format!(" (copy {n})"), ext)))
         .find(|p| !exists_nofollow(p))
         .unwrap()
 }
@@ -3532,10 +3604,13 @@ mod tests {
         let undo = d.undo.expect("undo");
         assert_eq!(
             undo,
-            UndoRecord::Moves(vec![
-                (t.p("b/one.txt"), t.p("a/one.txt")),
-                (t.p("b/dir"), t.p("a/dir"))
-            ])
+            UndoRecord::Moves {
+                moves: vec![
+                    (t.p("b/one.txt"), t.p("a/one.txt")),
+                    (t.p("b/dir"), t.p("a/dir"))
+                ],
+                folders: vec![]
+            }
         );
         let id = s.undo(undo);
         let d = wait_with(&mut s, id, &[]);
@@ -4084,6 +4159,41 @@ mod tests {
         assert_eq!(show_again(&tmp, &t.p("a.txt")), t.p("a (2).txt"));
         assert_eq!(read(&t.p("a (2).txt")), "old");
         assert_eq!(read(&t.p("a.txt")), "new");
+        // the longest possible names, one of them not UTF-8
+        for taken in [vec![b'n'; 255], vec![b'\xff'; 255]] {
+            let taken = t.0.join(std::ffi::OsStr::from_bytes(&taken));
+            write(&taken, "new");
+            let tmp = temp_name(&t.0, &taken);
+            write(&tmp, "old");
+            let at = show_again(&tmp, &taken);
+            assert!(!display_name(&at).starts_with('.'), "{at:?}");
+            assert_eq!((read(&at), read(&taken)), ("old".into(), "new".into()));
+        }
+    }
+
+    #[test]
+    fn a_copy_beside_its_original_is_not_replaced_by_the_next_item() {
+        let t = TempDir::new("beside");
+        for (p, text) in [
+            ("dst/notrash.txt", "old"),
+            ("dst/a.txt", "a"),
+            ("other/notrash.txt", "new"),
+            ("other/a (copy).txt", "another"),
+        ] {
+            write(&t.p(p), text);
+        }
+        let mut s = svc();
+        let id = s.submit(OpRequest::Copy {
+            sources: ["other/notrash.txt", "dst/a.txt", "other/a (copy).txt"]
+                .map(|p| t.p(p))
+                .to_vec(),
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/notrash.txt")), "new");
+        assert_eq!(read(&t.p("dst/a (copy).txt")), "a");
+        assert_eq!(read(&t.p("dst/a (copy) (2).txt")), "another");
     }
 
     #[test]
@@ -4796,6 +4906,71 @@ mod tests {
     }
 
     // ----- 15. merge errors ------------------------------------------------------------------------
+
+    #[test]
+    fn undoing_a_merge_brings_back_the_folders_as_they_were() {
+        let t = TempDir::new("mergeundo");
+        write(&t.p("src/d/private/f"), "secret");
+        fs::create_dir_all(t.p("src/d/private/empty")).unwrap();
+        fs::create_dir_all(t.p("src/none")).unwrap();
+        fs::create_dir_all(t.p("dst/d/private/empty")).unwrap();
+        fs::create_dir_all(t.p("dst/none")).unwrap();
+        for (p, m) in [("src/d/private", 0o700), ("src/none", 0o750)] {
+            fs::set_permissions(t.p(p), fs::Permissions::from_mode(m)).unwrap();
+        }
+        // a list that lets user 12345 in; the folder above must not hand it down when it is restored
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, mode, id) in [
+            (1u16, 7u16, u32::MAX),
+            (2, 5, 12345),
+            (4, 0, u32::MAX),
+            (0x10, 5, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(mode.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        // (where the file system has such lists)
+        for (p, name) in [
+            ("src/none", "system.posix_acl_access"),
+            ("src/none", "system.posix_acl_default"),
+            ("src", "system.posix_acl_default"),
+        ] {
+            let _ = ident::set_xattr_for_test(&t.p(p), name, &acl);
+        }
+        let access = |p: &str| ident::Access::of(&open_dir(&t.p(p)).unwrap()).unwrap();
+        let before = (access("src/d/private"), access("src/none"));
+        assert_eq!((before.0.mode, before.1.mode), (0o700, 0o750));
+        let mut s = svc();
+        for sources in [vec!["src/d", "src/none"], vec!["src/none"]] {
+            let id = s.submit(OpRequest::Move {
+                sources: sources.iter().map(|p| t.p(p)).collect(),
+                dest_dir: t.p("dst"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert!(sources.iter().all(|p| !t.p(p).exists()));
+            let id = s.undo(d.undo.unwrap());
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert_eq!(read(&t.p("src/d/private/f")), "secret");
+            assert!(t.p("src/d/private/empty").is_dir());
+            assert!(t.p("dst/d/private/empty").is_dir() && !t.p("dst/d/private/f").exists());
+            assert_eq!((access("src/d/private"), access("src/none")), before);
+        }
+        // a file has taken the name of the removed folder
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/none")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        write(&t.p("src/none"), "new");
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert_eq!(read(&t.p("src/none")), "new");
+    }
 
     #[test]
     fn merge_reports_unremovable_source_folder() {

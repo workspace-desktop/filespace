@@ -760,7 +760,8 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         .collect();
     check(&undone, &log, &BTreeSet::new(), &must);
     let clean = status.state == JobState::Completed && d.state == JobState::Completed;
-    if clean && questions == 0 && !disturbed {
+    // (what was replaced for good can't come back)
+    if clean && gone.is_empty() && !disturbed {
         count.exactly_undone += 1;
         let (a, b) = (outside_trash(&before), outside_trash(&undone));
         let differs: Vec<_> = a
