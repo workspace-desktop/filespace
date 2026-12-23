@@ -9,7 +9,8 @@ install -Dm644 packaging/cockpit-gpui.desktop "$PREFIX/share/applications/cockpi
 case "$PREFIX" in
     /usr|/usr/local) ;;
     *)
-        sed -i "s|^Exec=cockpit-gpui|Exec=$PREFIX/bin/cockpit-gpui|" "$PREFIX/share/applications/cockpit-gpui.desktop"
+        ./packaging/install-launcher.sh packaging/cockpit-gpui.desktop cockpit-gpui \
+            "$PREFIX/bin/cockpit-gpui" "$PREFIX/share/applications/cockpit-gpui.desktop"
         ;;
 esac
 command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX/share/applications" || true

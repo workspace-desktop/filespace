@@ -5,9 +5,9 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
@@ -250,6 +250,60 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     }
 }
 
+/// Give the file `dst` the access rules of the file `src`: its group, permission bits (without
+/// setuid/setgid/sticky) and access ACL. When one of them cannot be kept, `dst` is left with
+/// narrower permissions, never with wider ones, and the reason is returned.
+pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
+    const ACL: &CStr = c"system.posix_acl_access";
+    let no_acl = |e: &io::Error| {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+        )
+    };
+    let chmod = |mode| dst.set_permissions(fs::Permissions::from_mode(mode));
+    let meta = src.metadata()?;
+    let mode = meta.mode() & 0o777;
+    // private until all rules are in place (this also masks an ACL inherited from the folder)
+    chmod(0o600)?;
+    let only_owner = |e: io::Error| chmod(mode & 0o700).and(Err(e));
+
+    let acl = match get(XEnd::Fd(src.as_raw_fd()), ACL) {
+        Ok(acl) => Some(acl),
+        Err(e) if no_acl(&e) => None,
+        Err(e) => return only_owner(e),
+    };
+    let group = if dst.metadata()?.gid() == meta.gid() {
+        Ok(())
+    } else {
+        std::os::unix::fs::fchown(dst, None, Some(meta.gid()))
+    };
+    if let Some(acl) = acl {
+        // (setting the ACL sets the permission bits as well)
+        return group
+            .and_then(|()| set(XEnd::Fd(dst.as_raw_fd()), ACL, &acl))
+            .or_else(only_owner);
+    }
+    // SAFETY: valid open descriptor and NUL-terminated name.
+    if unsafe { libc::fremovexattr(dst.as_raw_fd(), ACL.as_ptr()) } != 0 {
+        let e = io::Error::last_os_error();
+        if !no_acl(&e) {
+            return only_owner(e);
+        }
+    }
+    match group {
+        Ok(()) => chmod(mode),
+        Err(e) => chmod(without_group(mode)).and(Err(e)),
+    }
+}
+
+/// Permission bits for a file whose group could not be kept. Members of the old group now
+/// count as "others" and members of the new group did before, so both get only what both had.
+fn without_group(mode: u32) -> u32 {
+    let both = (mode >> 3) & mode & 0o7;
+    mode & 0o700 | both << 3 | both
+}
+
 /// Path → C string for the `l*xattr` calls.
 pub fn cpath(p: &Path) -> io::Result<CString> {
     CString::new(p.as_os_str().as_bytes())
@@ -268,4 +322,81 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
     let c = cpath(p)?;
     let n = CString::new(name).unwrap();
     get(XEnd::Path(&c), &n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+        let mut v = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in entries {
+            v.extend(tag.to_le_bytes());
+            v.extend(perm.to_le_bytes());
+            v.extend(id.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn access_rules_are_kept_and_never_widened() {
+        const ANY: u32 = u32::MAX;
+        const ACCESS: &str = "system.posix_acl_access";
+        let dir = std::env::temp_dir().join(format!("cockpit-access-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        let make = |p: &Path, mode| {
+            let _ = fs::remove_file(p);
+            let f = File::create_new(p).unwrap();
+            f.set_permissions(fs::Permissions::from_mode(mode)).unwrap();
+            f
+        };
+        let mode = |f: &File| f.metadata().unwrap().mode() & 0o7777;
+
+        // plain permission bits; setuid and friends are not taken over
+        let (s, d) = (make(&src, 0o4754), make(&dst, 0o600));
+        copy_access(&s, &d).unwrap();
+        assert_eq!(mode(&d), 0o754);
+
+        // the owning group is denied, one user may read: the mode alone (0640) hides that
+        let named = acl(&[
+            (1, 6, ANY),
+            (2, 4, 65534),
+            (4, 0, ANY),
+            (0x10, 4, ANY),
+            (0x20, 0, ANY),
+        ]);
+        let (s, d) = (make(&src, 0o600), make(&dst, 0o600));
+        match set_xattr_for_test(&src, ACCESS, &named) {
+            Err(e) if e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                eprintln!("skipped: no ACLs on this file system")
+            }
+            r => {
+                r.unwrap();
+                assert_eq!(mode(&s), 0o640);
+                copy_access(&s, &d).unwrap();
+                assert_eq!(get_xattr_for_test(&dst, ACCESS).unwrap(), named);
+                assert_eq!(mode(&d), 0o640);
+
+                // a folder that lets an extra user in by default: not for this file
+                set_xattr_for_test(&dir, "system.posix_acl_default", &named).unwrap();
+                let (s, d) = (make(&src, 0o600), make(&dst, 0o600));
+                assert!(get_xattr_for_test(&dst, ACCESS).is_ok());
+                // SAFETY: valid descriptor and name.
+                unsafe { libc::fremovexattr(s.as_raw_fd(), c"system.posix_acl_access".as_ptr()) };
+                s.set_permissions(fs::Permissions::from_mode(0o640))
+                    .unwrap();
+                copy_access(&s, &d).unwrap();
+                assert!(get_xattr_for_test(&dst, ACCESS).is_err());
+                assert_eq!(mode(&d), 0o640);
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+
+        // the group could not be kept
+        assert_eq!(without_group(0o640), 0o600);
+        assert_eq!(without_group(0o644), 0o644);
+        assert_eq!(without_group(0o604), 0o600);
+        assert_eq!(without_group(0o775), 0o755);
+    }
 }

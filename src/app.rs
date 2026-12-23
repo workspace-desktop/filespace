@@ -1941,6 +1941,12 @@ impl CockpitApp {
                         if t.generation != generation {
                             continue;
                         }
+                        if self.egui_fonts {
+                            ui::ensure_fonts_for_iter(
+                                &self.egui_ctx,
+                                listing.entries.iter().map(|e| e.name.as_str()),
+                            );
+                        }
                         if t.columns_active()
                             && let Some(column) =
                                 t.column_ancestors.iter_mut().find(|c| c.path == dir)

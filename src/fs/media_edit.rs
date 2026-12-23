@@ -802,10 +802,11 @@ pub(super) struct Staged {
     path: PathBuf,
     file: File,
     pub source_id: Ident,
-    source_mode: u32,
+    source: File,
 }
 impl Staged {
-    fn new(job: &Job, source_id: Ident, source_mode: u32) -> io::Result<Self> {
+    /// `source`: the opened source file, whose access rules a replacement takes over.
+    fn new(job: &Job, source_id: Ident, source: File) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let path = job.source.with_file_name(format!(
@@ -825,7 +826,7 @@ impl Staged {
                         path,
                         file,
                         source_id,
-                        source_mode,
+                        source,
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -839,12 +840,11 @@ impl Staged {
     pub(super) fn output_identity(&self) -> io::Result<Ident> {
         self.file.metadata().map(|m| Ident::of(&m))
     }
-    /// Restore the replaced source file's permission bits (excluding setuid/setgid/sticky)
-    /// directly on the open staging descriptor before publishing a replacement.
+    /// Give the replacement the access rules of the file it replaces (group, permission bits,
+    /// ACL), directly on the open descriptors and before it is published. Never lets anyone
+    /// in whom the original kept out, even when this fails.
     pub(super) fn restore_source_permissions(&self) -> io::Result<()> {
-        let mode = self.source_mode & 0o777;
-        self.file
-            .set_permissions(std::fs::Permissions::from_mode(mode))
+        super::ops_ident::copy_access(&self.source, &self.file)
     }
     /// Restore private staging permissions if replacement publication fails and we fall back
     /// to publishing a new copy.
@@ -900,8 +900,8 @@ pub(super) fn encode(
         return Err("Source changed since selection".into());
     }
     let info = probe_file(input.try_clone().map_err(|e| e.to_string())?, cancel)?;
-    let stage =
-        Staged::new(job, Ident::of(&meta), meta.permissions().mode()).map_err(|e| e.to_string())?;
+    let source = input.try_clone().map_err(|e| e.to_string())?;
+    let stage = Staged::new(job, Ident::of(&meta), source).map_err(|e| e.to_string())?;
     let fd = stage.file.as_raw_fd();
     let cover = artwork::comments(job, &info, &input, cancel)?;
     let mut ffmpeg = tool("ffmpeg")?;

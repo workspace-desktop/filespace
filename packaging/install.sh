@@ -11,7 +11,8 @@ install -Dm644 packaging/cockpit.desktop "$PREFIX/share/applications/cockpit.des
 case "$PREFIX" in
     /usr|/usr/local) ;;
     *)
-        sed -i "s|^Exec=cockpit|Exec=$PREFIX/bin/cockpit|" "$PREFIX/share/applications/cockpit.desktop"
+        ./packaging/install-launcher.sh packaging/cockpit.desktop cockpit \
+            "$PREFIX/bin/cockpit" "$PREFIX/share/applications/cockpit.desktop"
         ;;
 esac
 command -v update-desktop-database >/dev/null && update-desktop-database "$PREFIX/share/applications" || true
