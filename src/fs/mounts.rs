@@ -13,7 +13,7 @@ pub(crate) const PATIENCE: Duration = Duration::from_millis(400);
 
 /// After this long a path that didn't answer is asked again. Its drive may have been connected
 /// anew, which an access that hangs on the old connection never notices.
-const FORGIVEN: Duration = Duration::from_secs(10);
+pub(crate) const FORGIVEN: Duration = Duration::from_secs(10);
 
 /// A path that a helper of [`look`] still waits for. To ask again would only leave another one
 /// behind.

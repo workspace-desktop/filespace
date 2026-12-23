@@ -3,6 +3,7 @@
 //! inotify (`notify`), and compute recursive folder statistics. Results are generation-tagged;
 //! the app drops results whose generation no longer matches the tab.
 
+use crate::fs::mounts::FORGIVEN;
 use crate::model::{DirStats, Entry, EntryKind, Listing, ScanState};
 use crate::workspace::TabId;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
@@ -105,13 +106,24 @@ enum Job {
     },
 }
 
-/// Loads queued or running per (tab, folder), each with the newest request that arrived
-/// meanwhile. A repeated load of the same folder waits for the one in flight instead of
-/// taking another worker, so a hung mount ties up at most one worker per tab.
-type InFlight = Mutex<HashMap<(TabId, PathBuf), Option<(LoadRequest, Arc<AtomicU64>)>>>;
+/// Loads queued or running per (tab, folder). A repeated load of the same folder waits for the
+/// one in flight instead of taking another worker, so a hung mount ties up few of them.
+type InFlight<T> = Mutex<HashMap<(TabId, PathBuf), Running<T>>>;
 
-/// The same for children jobs, with the generation of the newest request.
-type ChildrenInFlight = Mutex<HashMap<(TabId, PathBuf), Option<(u64, Arc<AtomicU64>)>>>;
+struct Running<T> {
+    since: Instant,
+    /// The newest request that arrived meanwhile.
+    next: Option<T>,
+}
+
+impl<T> Running<T> {
+    fn new() -> Self {
+        Running {
+            since: Instant::now(),
+            next: None,
+        }
+    }
+}
 
 #[derive(Default)]
 struct LoadPool {
@@ -123,11 +135,43 @@ struct LoadPool {
 /// State shared by the load workers.
 #[derive(Default)]
 struct LoadShared {
-    inflight: InFlight,
-    children_inflight: ChildrenInFlight,
+    inflight: InFlight<(LoadRequest, Arc<AtomicU64>)>,
+    /// (With the generation of the request.)
+    children_inflight: InFlight<(u64, Arc<AtomicU64>)>,
     pool: Mutex<LoadPool>,
     /// Tree/Columns folders still expanded; children jobs for anything else are skipped.
     children_wanted: Mutex<HashSet<(TabId, PathBuf)>>,
+}
+
+impl LoadShared {
+    /// Let `next` run right after the load of this folder in flight. Gives it back if it has to be
+    /// started now: there is none, or it hangs. (It is superseded, and would have stopped. Its
+    /// drive may have been connected anew, which it never notices.)
+    fn park<T>(&self, inflight: &InFlight<T>, folder: (TabId, PathBuf), next: T) -> Option<T> {
+        // a drive that stays gone must not take the workers of all others
+        let few_left = self.pool.lock().jobs >= LOAD_WORKERS_MAX / 2;
+        let mut inflight = inflight.lock();
+        if let Some(running) = inflight.get_mut(&folder)
+            && (few_left || running.since.elapsed() < FORGIVEN)
+        {
+            running.next = Some(next);
+            return None;
+        }
+        inflight.insert(folder, Running::new());
+        Some(next)
+    }
+
+    /// A load of this folder is over: the one to run now, if any.
+    fn unpark<T>(&self, inflight: &InFlight<T>, folder: &(TabId, PathBuf)) -> Option<T> {
+        let mut inflight = inflight.lock();
+        let running = inflight.get_mut(folder)?;
+        running.since = Instant::now();
+        let next = running.next.take();
+        if next.is_none() {
+            inflight.remove(folder);
+        }
+        next
+    }
 }
 
 #[derive(Default)]
@@ -232,20 +276,11 @@ impl DirService {
             slot.store(req.generation, Ordering::SeqCst);
             slot.clone()
         };
-        {
-            let mut inflight = self.loads.inflight.lock();
-            match inflight.get_mut(&(req.tab, req.path.clone())) {
-                // runs right after the load of this folder in flight (which is now superseded)
-                Some(next) => {
-                    *next = Some((req, latest));
-                    return;
-                }
-                None => {
-                    inflight.insert((req.tab, req.path.clone()), None);
-                }
-            }
+        let folder = (req.tab, req.path.clone());
+        let now = self.loads.park(&self.loads.inflight, folder, (req, latest));
+        if let Some((req, latest)) = now {
+            self.submit(Job::Load { req, latest });
         }
-        self.submit(Job::Load { req, latest });
     }
 
     /// Cancel any running scan for `tab` (e.g. when the tab closes). New pub item.
@@ -269,25 +304,17 @@ impl DirService {
             .or_insert_with(|| Arc::new(AtomicU64::new(generation)))
             .clone();
         self.loads.children_wanted.lock().insert((tab, dir.clone()));
+        let inflight = &self.loads.children_inflight;
+        let folder = (tab, dir.clone());
+        if let Some((generation, latest)) = self.loads.park(inflight, folder, (generation, latest))
         {
-            let mut inflight = self.loads.children_inflight.lock();
-            match inflight.get_mut(&(tab, dir.clone())) {
-                // runs right after the job for this folder in flight
-                Some(next) => {
-                    *next = Some((generation, latest));
-                    return;
-                }
-                None => {
-                    inflight.insert((tab, dir.clone()), None);
-                }
-            }
+            self.submit(Job::Children {
+                tab,
+                generation,
+                dir,
+                latest,
+            });
         }
-        self.submit(Job::Children {
-            tab,
-            generation,
-            dir,
-            latest,
-        });
     }
 
     /// Folders whose children are still wanted (expanded in Tree/Columns view), per tab.
@@ -465,14 +492,9 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
         } => loop {
             contained(|| run_load(&req, &latest, out));
             // pick up a newer request for the same folder that arrived while this one ran
-            let mut inflight = loads.inflight.lock();
-            let key = (req.tab, req.path);
-            match inflight.get_mut(&key).and_then(Option::take) {
-                Some((next, l)) => (req, latest) = (next, l),
-                None => {
-                    inflight.remove(&key);
-                    return;
-                }
+            match loads.unpark(&loads.inflight, &(req.tab, req.path)) {
+                Some(next) => (req, latest) = next,
+                None => return,
             }
         },
         Job::Children {
@@ -498,13 +520,9 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
                     });
                 }
             });
-            let mut inflight = loads.children_inflight.lock();
-            match inflight.get_mut(&key).and_then(Option::take) {
+            match loads.unpark(&loads.children_inflight, &key) {
                 Some(next) => (generation, latest) = next,
-                None => {
-                    inflight.remove(&key);
-                    return;
-                }
+                None => return,
             }
         },
     }
@@ -1324,12 +1342,15 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         let key = (TabId(9), t.0.join("a"));
         // as if a job for this folder hung
-        svc.loads.children_inflight.lock().insert(key.clone(), None);
+        let hangs = |since| Running { since, next: None };
+        let mut inflight = svc.loads.children_inflight.lock();
+        inflight.insert(key.clone(), hangs(Instant::now()));
+        drop(inflight);
         for g in 1..=20 {
             svc.load_children(key.0, g, key.1.clone(), false);
         }
         assert_eq!(svc.loads.pool.lock().jobs, 0);
-        let waiting = svc.loads.children_inflight.lock()[&key].clone();
+        let waiting = svc.loads.children_inflight.lock()[&key].next.clone();
         assert_eq!(waiting.unwrap().0, 20);
 
         svc.loads.children_inflight.lock().clear();
@@ -1342,6 +1363,45 @@ mod tests {
         });
         wait_until(|| svc.loads.children_inflight.lock().is_empty());
         wait_until(|| svc.loads.pool.lock().jobs == 0);
+    }
+
+    #[test]
+    fn a_folder_can_be_loaded_again_after_its_load_hung() {
+        let t = TempDir::new("again");
+        tree(&t.0);
+        let mut svc = DirService::new(egui::Context::default());
+        let (tab, sub) = (TabId(9), t.0.join("a"));
+        let request = |svc: &DirService, generation| {
+            // as if both had hung for a while
+            let since = Instant::now() - FORGIVEN;
+            let mut inflight = svc.loads.inflight.lock();
+            inflight.insert((tab, t.0.clone()), Running { since, next: None });
+            drop(inflight);
+            let mut inflight = svc.loads.children_inflight.lock();
+            inflight.insert((tab, sub.clone()), Running { since, next: None });
+            drop(inflight);
+            svc.load(req(tab, generation, &t.0, false));
+            svc.load_children(tab, generation, sub.clone(), false);
+        };
+        request(&svc, 1);
+        let (mut listed, mut children) = (false, false);
+        wait_for(&mut svc, Duration::from_secs(5), |e| {
+            listed |= matches!(e, DirEvent::Listing { generation: 1, .. });
+            children |= matches!(e, DirEvent::TreeChildren { generation: 1, .. });
+            listed && children
+        });
+        wait_until(|| svc.loads.pool.lock().jobs == 0);
+        assert!(svc.loads.inflight.lock().is_empty());
+
+        // not if that took the workers of the other folders
+        svc.loads.pool.lock().jobs = LOAD_WORKERS_MAX / 2;
+        request(&svc, 2);
+        assert_eq!(svc.loads.pool.lock().jobs, LOAD_WORKERS_MAX / 2);
+        assert!(
+            svc.loads.inflight.lock()[&(tab, t.0.clone())]
+                .next
+                .is_some()
+        );
     }
 
     #[test]
