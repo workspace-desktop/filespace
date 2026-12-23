@@ -56,6 +56,36 @@ impl Ident {
     }
 }
 
+/// Has any program the regular file `p` open for writing? `false` if that can't be found out (the
+/// file belongs to someone else, or its file system has no leases).
+pub fn open_for_writing(p: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(f) = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+    else {
+        return false;
+    };
+    let fd = f.as_raw_fd();
+    const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
+    // A read lease is refused while there is a writer. A program that opens the file for writing
+    // while we hold it makes the kernel send us a signal: SIGURG, which has no effect, instead of
+    // SIGIO, which would end Cockpit.
+    // SAFETY: plain fcntl calls on a descriptor we own
+    unsafe {
+        if libc::fcntl(fd, F_SETSIG, libc::SIGURG) == -1 {
+            return false;
+        }
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == -1 {
+            return io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+        }
+        libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+    }
+    false
+}
+
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
 /// ancestors? `dest` is canonicalized first, so symlinks are resolved *before* `..` is applied
 /// (lexical cleaning would turn "link/.." into the link's parent, not the target's). Each
