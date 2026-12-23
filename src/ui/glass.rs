@@ -460,7 +460,11 @@ impl Glass {
                 ..Fill::new(&parts.title, title)
             },
             Fill::new(&parts.sidebar, sidebar),
-            Fill::new(&parts.field, field),
+            Fill {
+                // egui gives it that of a button.
+                border: Some(parts.field.border),
+                ..Fill::new(&parts.field, field)
+            },
         ];
         fills.push(Fill {
             border: Some(parts.menu.border),
@@ -884,6 +888,56 @@ mod tests {
                 .collect();
             let drawn = [Color32::GREEN, Color32::RED].map(|color| color == border);
             assert_eq!(meshes, [(true, [false; 2]), (false, drawn)]);
+        }
+    }
+
+    /// egui draws a text field with the border of a button.
+    #[test]
+    fn a_field_has_its_own_border() {
+        let css = "
+            .settings-card button { border: 1px solid #ff0000; }
+            .settings-card button:hover { border: 1px solid #ffff00; }
+            entry { border: 1px solid #00ff00; border-bottom: 3px solid #0000ff; }";
+        let ctx = egui::Context::default();
+        let desktop = crate::desktop::DesktopSettings {
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+        // the pointer isn't on it, and then it is
+        for (frame, events) in [vec![], vec![egui::Event::PointerMoved(pos2(20.0, 20.0))]]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))),
+                time: Some(frame as f64),
+                events,
+                ..Default::default()
+            };
+            let mut hovered = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                hovered = ui.text_edit_singleline(&mut String::new()).hovered();
+            });
+            output.textures_delta.clear();
+            assert_eq!(hovered, frame == 1);
+            let mut borders = Vec::new();
+            fn collect(shape: &Shape, borders: &mut Vec<Color32>) {
+                match shape {
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, borders)),
+                    Shape::Rect(rect) if !rect.stroke.is_empty() => borders.push(rect.stroke.color),
+                    // the line below it, which is beyond the border around it
+                    Shape::Path(_) => borders.push(Color32::BLUE),
+                    _ => {}
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .for_each(|shape| collect(&shape.shape, &mut borders));
+            assert!(borders.contains(&Color32::GREEN), "{borders:?}");
+            assert!(borders.contains(&Color32::BLUE), "{borders:?}");
+            assert!(!borders.contains(&Color32::RED) && !borders.contains(&Color32::YELLOW));
         }
     }
 
