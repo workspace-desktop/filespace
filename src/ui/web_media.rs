@@ -368,6 +368,9 @@ impl WebState {
                 ui.add(egui::Label::new(RichText::new(address.as_str()).small().weak()).truncate())
                     .on_hover_text(address.as_str());
             }
+            if !off && let Some(names) = every_server(hosts) {
+                ui.label(RichText::new(names).small().color(sh.theme.text));
+            }
             if gate == Gate::Ask {
                 ui.checkbox(&mut self.never_ask, "Never ask again")
                     .on_hover_text(
@@ -419,9 +422,18 @@ pub fn place(hosts: &[String]) -> String {
         [] => "the web".into(),
         [one] => one.clone(),
         [one, two] => format!("{one} and {two}"),
-        [first, ..] if hosts.len() >= HOST_LIMIT => format!("{first} and many others"),
+        [first, ..] if hosts.len() > HOST_LIMIT => format!("{first} and many others"),
         [first, rest @ ..] => format!("{first} and {} others", rest.len()),
     }
+}
+
+/// Every server, for a question whose title doesn't have room for them.
+fn every_server(hosts: &[String]) -> Option<String> {
+    (hosts.len() > 2).then(|| {
+        let more = (hosts.len() > HOST_LIMIT).then_some("and more");
+        let names = hosts.iter().map(String::as_str);
+        names.chain(more).collect::<Vec<_>>().join("\n")
+    })
 }
 
 /// Whether a list from the web leads back to the website it is `from`. Another server, or a
@@ -809,6 +821,21 @@ mod tests {
         assert_eq!(place(&hosts(1)), "h0");
         assert_eq!(place(&hosts(2)), "h0 and h1");
         assert_eq!(place(&hosts(4)), "h0 and 3 others");
-        assert_eq!(place(&hosts(HOST_LIMIT)), "h0 and many others");
+        assert_eq!(place(&hosts(HOST_LIMIT)), "h0 and 31 others");
+        assert_eq!(place(&hosts(HOST_LIMIT + 1)), "h0 and many others");
+    }
+
+    #[test]
+    fn a_question_names_every_server() {
+        let hosts = |n: usize| (0..n).map(|i| format!("h{i}")).collect::<Vec<_>>();
+        // The title does.
+        assert_eq!(every_server(&hosts(2)), None);
+        assert_eq!(every_server(&hosts(3)).as_deref(), Some("h0\nh1\nh2"));
+        let most = every_server(&hosts(HOST_LIMIT)).unwrap();
+        assert!(most.ends_with("\nh31"));
+        assert_eq!(
+            every_server(&hosts(HOST_LIMIT + 1)).unwrap(),
+            format!("{most}\nh32\nand more")
+        );
     }
 }

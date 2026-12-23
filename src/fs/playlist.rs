@@ -131,7 +131,7 @@ fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<(Playli
             cut |= hosts.len() > HOST_LIMIT;
             // The player reads on to the end. (A stream without hosts plays without the web at
             // all.)
-            if cut && !hosts.is_empty() {
+            if cut && !hosts.is_empty() && !hosts.iter().any(|h| h == UNKNOWN_HOST) {
                 hosts.push(UNKNOWN_HOST.to_owned());
             }
         }
