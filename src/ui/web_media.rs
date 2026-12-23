@@ -176,9 +176,12 @@ impl WebState {
         self.item = Some(Item::new(address));
     }
 
+    /// The address or the whole Inspector is closed. While it is, nothing here notices that web
+    /// media is turned off, so what was started ends now.
     pub fn close(&mut self) {
         self.item = None;
         self.entry = None;
+        self.started = None;
     }
 
     /// Move the open address along. Returns the downloaded file once there is one.
@@ -563,6 +566,9 @@ mod tests {
             cfg.web_access = WebAccess::Ask;
             assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press, "a new click");
         }
+        web.start(file, &hosts);
+        web.close();
+        assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press, "it was hidden");
 
         // Even where addresses connect without a question.
         web.open(Address::parse("https://example.test/a.mp4").unwrap());
