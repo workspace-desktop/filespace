@@ -371,3 +371,205 @@ fn watched_and_owned_changes_preserve_open_views() {
         assert!(Arc::ptr_eq(&groups, &same));
     }
 }
+
+/// Cut and Paste move files, so they must not run when the text field that the user has just
+/// opened is meant, even if both keys arrive at once because the window was busy.
+#[test]
+fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
+    const PROFILE: &str = "COCKPIT_TEST_CLIPBOARD_KEYS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let (from, to) = (profile.join("from"), profile.join("to"));
+    for dir in [&from, &to] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(from.join("cut"), "x").unwrap();
+    fs::write(to.join("here"), "x").unwrap();
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(to.clone()), false);
+    app.egui_fonts = true;
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 1);
+    app.bindings = app.cfg.keymap.bindings();
+    app.clipboard.set(vec![from.join("cut")], true);
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    let paste = key(egui::Key::V, ctrl);
+    let none = egui::Modifiers::NONE;
+    let released = |mut events: Vec<egui::Event>| {
+        for i in 0..events.len() {
+            let mut release = events[i].clone();
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+                events.push(release);
+            }
+        }
+        events
+    };
+    let frame = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+        let events = released(events);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1100.0, 650.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            app.draw(ui);
+            app.execute_all(ui.ctx());
+        });
+        output.textures_delta.clear();
+        app.recompute_visible();
+    };
+    frame(&mut app, vec![]);
+    app.ws.tab_mut().cursor = Some(to.join("here"));
+
+    for (popup, first) in [
+        (false, key(egui::Key::L, ctrl)),
+        (true, key(egui::Key::L, ctrl)),
+        (false, key(egui::Key::F, ctrl)),
+        (false, key(egui::Key::F2, none)),
+        (false, key(egui::Key::P, ctrl | egui::Modifiers::SHIFT)),
+        (false, egui::Event::Text("h".into())),
+    ] {
+        app.cfg.breadcrumb_popup = popup;
+        for together in [true, false] {
+            if together {
+                frame(&mut app, vec![first.clone(), paste.clone()]);
+            } else {
+                frame(&mut app, vec![first.clone()]);
+                frame(&mut app, vec![paste.clone()]);
+            }
+            let tab = app.ws.tab();
+            assert!(
+                app.popup.is_some()
+                    || tab.location_edit.is_some()
+                    || tab.rename.is_some()
+                    || tab.focus_filter
+                    || ctx.text_edit_focused(),
+                "{first:?} opened nothing"
+            );
+            assert!(app.ops.jobs().is_empty(), "{first:?}, together: {together}");
+            // back to the files
+            app.popup = None;
+            let tab = app.ws.tab_mut();
+            (tab.location_edit, tab.rename, tab.focus_filter) = (None, None, false);
+            tab.query.text.clear();
+            tab.visible_dirty = true;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            frame(&mut app, vec![]);
+        }
+    }
+    // A key that did something with files doesn't copy text, too, and one for a text field does.
+    let path = key(egui::Key::C, ctrl | egui::Modifiers::SHIFT);
+    for typing in [false, true] {
+        if typing {
+            frame(&mut app, vec![key(egui::Key::F, ctrl)]);
+            frame(&mut app, vec![]);
+        }
+        let input = egui::RawInput {
+            events: vec![path.clone(), egui::Event::Copy],
+            ..Default::default()
+        };
+        let mut text = false;
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            text = ui.input(|i| i.events.contains(&egui::Event::Copy));
+        });
+        output.textures_delta.clear();
+        assert_eq!((text, app.actions.is_empty()), (typing, typing));
+        app.actions.clear();
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    // The text of a label that was clicked is copied instead of the file, until an arrow key goes
+    // on with the files.
+    let copy = released(vec![key(egui::Key::C, ctrl), egui::Event::Copy]);
+    for arrow in [false, true] {
+        let at = std::cell::Cell::new(egui::Pos2::ZERO);
+        let run = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                at.set(ui.label("words").rect.center());
+                crate::ui::views::take_nav_keys(ui);
+                app.execute_all(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let text = |c: &_| matches!(c, egui::OutputCommand::CopyText(t) if t == "words");
+            output.platform_output.commands.iter().any(text)
+        };
+        run(&mut app, vec![]);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos: at.get(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: none,
+            };
+            run(&mut app, vec![egui::Event::PointerMoved(at.get()), click]);
+        }
+        if arrow {
+            run(&mut app, vec![key(egui::Key::ArrowDown, none)]);
+        }
+        assert_eq!(run(&mut app, copy.clone()), !arrow);
+        assert_eq!(app.clipboard.peek().unwrap().cut, !arrow);
+    }
+    // Nothing runs behind a question about another operation.
+    app.clipboard.set(vec![from.join("cut")], true);
+    let mut asked = None;
+    for events in [vec![], released(vec![paste.clone()])] {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            egui::Modal::new("question".into()).show(ui.ctx(), |ui| ui.label("Replace?"));
+            app.execute_all(ui.ctx());
+        });
+        output.textures_delta.clear();
+        asked = Some(app.ops.jobs().len());
+    }
+    assert_eq!(asked, Some(0));
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![paste]);
+    until(&mut app, |a| a.ws.tab().entry(&to.join("cut")).is_some());
+    assert!(!from.join("cut").exists());
+}

@@ -1486,6 +1486,17 @@ impl CockpitApp {
         }
     }
 
+    /// Execute actions emitted during drawing (actions may enqueue more actions).
+    fn execute_all(&mut self, ctx: &egui::Context) {
+        let mut guard = 0;
+        while !self.actions.is_empty() && guard < 8 {
+            guard += 1;
+            for a in std::mem::take(&mut self.actions) {
+                self.execute(ctx, a);
+            }
+        }
+    }
+
     fn execute(&mut self, ctx: &egui::Context, action: Action) {
         let destination = match &action {
             Action::Copy { dest_dir, .. }
@@ -1518,6 +1529,21 @@ impl CockpitApp {
             }
             Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
+            Action::RunOnFiles(id) => {
+                let tab = self.ws.tab();
+                // (the last two are about to take it)
+                let taken = self.popup.is_some()
+                    || self.drop_menu.is_some()
+                    || egui::Popup::is_any_open(ctx)
+                    || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+                    || ctx.text_edit_focused()
+                    || tab.rename.is_some()
+                    || tab.focus_filter
+                    || matches!(tab.location_edit, Some((_, true)));
+                if !taken {
+                    self.run(ctx, id);
+                }
+            }
             Action::Navigate { tab, path, dest } => {
                 self.navigate(tab, path, dest);
             }
@@ -2307,15 +2333,24 @@ impl CockpitApp {
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
         let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
         let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
+        // Selected text is copied instead, for example in the Inspector. egui does so for Ctrl+X
+        // too.
+        let text_selected =
+            ctx.with_plugin(|labels: &mut egui::text_selection::LabelSelectionState| {
+                labels.has_selection()
+            }) == Some(true);
         let mut fired: Vec<CommandId> = Vec::new();
         let mut typed = String::new();
         let bindings = &self.bindings;
         ctx.input_mut(|i| {
             let mut keep = Vec::with_capacity(i.events.len());
             let mut key_consumed = false;
+            // the text event of a key follows it (see `crate::window`)
+            let mut text_too = true;
             for ev in i.events.drain(..) {
                 let mut consumed = false;
                 match &ev {
+                    egui::Event::Copy | egui::Event::Cut => consumed = !text_too,
                     egui::Event::Key {
                         key,
                         pressed: true,
@@ -2323,6 +2358,7 @@ impl CockpitApp {
                         modifiers,
                         ..
                     } => {
+                        text_too = true;
                         let ctrl = modifiers.ctrl || modifiers.command;
                         let hit = bindings.iter().find(|(c, _)| {
                             c.ctrl == ctrl
@@ -2337,9 +2373,11 @@ impl CockpitApp {
                         if let Some((_, id)) = hit
                             && !widget_activation
                             && (!restricted || allowed_while_typing(*id))
+                            && !(text_selected && matches!(id, CommandId::Copy | CommandId::Cut))
                         {
                             consumed = true;
                             key_consumed = true;
+                            text_too = false;
                             if !*repeat || repeatable(*id) {
                                 fired.push(*id);
                             }
@@ -2385,7 +2423,10 @@ impl CockpitApp {
             i.events = keep;
         });
         for id in fired {
-            self.actions.push(Action::Run(id));
+            self.actions.push(match id {
+                CommandId::Copy | CommandId::Cut | CommandId::Paste => Action::RunOnFiles(id),
+                _ => Action::Run(id),
+            });
         }
         if !typed.is_empty() {
             if self.ws.tab().free_active() {
@@ -3155,14 +3196,7 @@ impl eframe::App for CockpitApp {
             }
         }
 
-        // execute actions emitted during drawing (actions may enqueue more actions)
-        let mut guard = 0;
-        while !self.actions.is_empty() && guard < 8 {
-            guard += 1;
-            for a in std::mem::take(&mut self.actions) {
-                self.execute(&ctx, a);
-            }
-        }
+        self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
 
@@ -3190,6 +3224,7 @@ impl eframe::App for CockpitApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         ui::chrome::release_after_grab(ctx, raw_input);
+        crate::window::return_keys(raw_input);
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);
         }
