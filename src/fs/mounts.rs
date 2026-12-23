@@ -11,6 +11,21 @@ use std::time::{Duration, Instant};
 /// A drive that takes longer than this for one answer counts as gone.
 pub(crate) const PATIENCE: Duration = Duration::from_millis(400);
 
+/// After this long a path that didn't answer is asked again. Its drive may have been connected
+/// anew, which an access that hangs on the old connection never notices.
+const FORGIVEN: Duration = Duration::from_secs(10);
+
+/// A path that a helper of [`look`] still waits for. To ask again would only leave another one
+/// behind.
+struct Silent {
+    path: PathBuf,
+    since: Instant,
+    /// Gone as soon as the path has answered.
+    waiting: Weak<()>,
+}
+
+static SILENT: Mutex<Vec<Silent>> = Mutex::new(Vec::new());
+
 /// Look at `paths` one after the other for the UI thread, on a helper thread: a file access on a
 /// network mount that is gone never returns. `Err` says which one doesn't answer. Many items on
 /// a slow drive may take longer together.
@@ -18,31 +33,34 @@ pub fn look<T: Send + 'static>(
     paths: &[PathBuf],
     at: impl Fn(&Path) -> T + Send + 'static,
 ) -> Result<Vec<T>, String> {
-    // what earlier helpers still wait for: asking again would only leave another one behind
-    static SILENT: Mutex<Vec<(PathBuf, Weak<()>)>> = Mutex::new(Vec::new());
     let mut silent = SILENT.lock();
-    silent.retain(|(_, helper)| helper.strong_count() > 0);
-    let known = paths.iter().find(|p| silent.iter().any(|(s, _)| s == *p));
+    silent.retain(|s| s.waiting.strong_count() > 0 && s.since.elapsed() < FORGIVEN);
+    let known = paths.iter().find(|p| silent.iter().any(|s| s.path == **p));
     drop(silent);
     let gone = |path: &PathBuf| format!("{} is not responding", path.display());
     if let Some(path) = known {
         return Err(gone(path));
     }
 
-    let (asked, helper) = (paths.to_vec(), Arc::new(()));
-    let waiting = Arc::downgrade(&helper);
+    let unanswered: Vec<_> = paths.iter().map(|_| Arc::new(())).collect();
+    let waiting: Vec<_> = unanswered.iter().map(Arc::downgrade).collect();
+    let asked = paths.to_vec();
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::spawn(move || {
-        let _helper = helper;
-        asked.iter().all(|path| tx.send(at(path)).is_ok())
+        let mut asked = asked.iter().zip(unanswered);
+        asked.all(|(path, _unanswered)| tx.send(at(path)).is_ok())
     });
-    let answer = |path: &PathBuf| {
+    let answer = |(path, waiting): (&PathBuf, Weak<()>)| {
         rx.recv_timeout(PATIENCE).map_err(|_| {
-            SILENT.lock().push((path.clone(), waiting.clone()));
+            SILENT.lock().push(Silent {
+                path: path.clone(),
+                since: Instant::now(),
+                waiting,
+            });
             gone(path)
         })
     };
-    paths.iter().map(answer).collect()
+    paths.iter().zip(waiting).map(answer).collect()
 }
 
 /// Whether the drive that holds `path` answers. It is asked for its free space: the system never
@@ -548,6 +566,12 @@ mod tests {
         assert_eq!(look(&paths, at.clone()).unwrap_err(), silent);
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert_eq!(look(&paths[..1], at.clone()).unwrap(), paths[..1]);
+        // after a while it is asked again
+        for silent in SILENT.lock().iter_mut().filter(|s| s.path == paths[1]) {
+            silent.since -= FORGIVEN;
+        }
+        assert_eq!(look(&paths[1..], at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
         // it is back
         drop(back);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -562,6 +586,33 @@ mod tests {
             }
         };
         assert_eq!(look_each(&paths, at), [Some(()), None, Some(())]);
+    }
+
+    /// It answers just after it was given up, and the next one hangs.
+    #[test]
+    fn a_late_answer_is_an_answer() {
+        let paths = ["/late/first", "/late/second"].map(PathBuf::from);
+        let (asking, asked) = crossbeam_channel::unbounded();
+        let (answer, late) = crossbeam_channel::bounded::<()>(0);
+        let (_back, gone) = crossbeam_channel::bounded::<()>(0);
+        let at = move |path: &Path| {
+            asking.send(path.to_path_buf()).unwrap();
+            let _ = match path.ends_with("first") {
+                true => late.recv(),
+                false => gone.recv(),
+            };
+        };
+        let both = paths.clone();
+        let caller = std::thread::spawn(move || look(&both, at));
+        assert_eq!(asked.recv().unwrap(), paths[0]);
+        // the caller gives up, but can't write that down yet
+        let silent = SILENT.lock();
+        std::thread::sleep(PATIENCE * 2);
+        drop(answer);
+        assert_eq!(asked.recv().unwrap(), paths[1]);
+        drop(silent);
+        assert!(caller.join().unwrap().is_err());
+        assert_eq!(look(&paths[..1], |_| ()), Ok(vec![()]));
     }
 
     #[test]

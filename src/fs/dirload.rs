@@ -452,13 +452,18 @@ fn start_load_worker(
     }
 }
 
+/// A crash ends only this one load: the folder can be loaded again, and the worker goes on.
+fn contained<T>(load: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(load)).ok()
+}
+
 fn run_job(job: Job, out: &Out, loads: &LoadShared) {
     match job {
         Job::Load {
             mut req,
             mut latest,
         } => loop {
-            run_load(&req, &latest, out);
+            contained(|| run_load(&req, &latest, out));
             // pick up a newer request for the same folder that arrived while this one ran
             let mut inflight = loads.inflight.lock();
             let key = (req.tab, req.path);
@@ -481,16 +486,18 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
                 latest.load(Ordering::Relaxed) != generation
                     || !loads.children_wanted.lock().contains(&key)
             };
-            if !stale()
-                && let Some(listing) = list_dir(&dir, &stale)
-            {
-                out.send(DirEvent::TreeChildren {
-                    tab,
-                    generation,
-                    dir: dir.clone(),
-                    listing,
-                });
-            }
+            contained(|| {
+                if !stale()
+                    && let Some(listing) = list_dir(&dir, &stale)
+                {
+                    out.send(DirEvent::TreeChildren {
+                        tab,
+                        generation,
+                        dir: dir.clone(),
+                        listing,
+                    });
+                }
+            });
             let mut inflight = loads.children_inflight.lock();
             match inflight.get_mut(&key).and_then(Option::take) {
                 Some(next) => (generation, latest) = next,
@@ -1335,6 +1342,41 @@ mod tests {
         });
         wait_until(|| svc.loads.children_inflight.lock().is_empty());
         wait_until(|| svc.loads.pool.lock().jobs == 0);
+    }
+
+    #[test]
+    fn a_crashed_load_can_be_repeated() {
+        let t = TempDir::new("crash");
+        tree(&t.0);
+        let ctx = egui::Context::default();
+        let crash = Arc::new(AtomicBool::new(false));
+        let once = crash.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            assert!(!once.swap(false, Ordering::SeqCst), "a crash on purpose");
+        });
+        let mut svc = DirService::new(ctx.clone());
+        let (tab, sub) = (TabId(8), t.0.join("a"));
+        for (generation, crashes) in [(1, true), (2, false)] {
+            for load in 0..2 {
+                // (egui calls back only while no other repaint is due)
+                while ctx.has_requested_repaint() {
+                    let mut frame = ctx.run_ui(Default::default(), |_| {});
+                    frame.textures_delta.clear();
+                }
+                crash.store(crashes, Ordering::SeqCst);
+                match load {
+                    0 => svc.load(req(tab, generation, &t.0, false)),
+                    _ => svc.load_children(tab, generation, sub.clone(), false),
+                }
+                wait_until(|| svc.loads.pool.lock().jobs == 0);
+                assert!(!crash.load(Ordering::SeqCst), "it came that far");
+                wait_for(&mut svc, Duration::from_secs(5), |e| match e {
+                    DirEvent::Listing { generation: g, .. } => load == 0 && *g == generation,
+                    DirEvent::TreeChildren { generation: g, .. } => load == 1 && *g == generation,
+                    _ => false,
+                });
+            }
+        }
     }
 
     #[test]

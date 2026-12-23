@@ -919,10 +919,9 @@ impl<'a> Runner<'a> {
             return;
         };
         let mut r = Runner::new(&job, shared, ctx, st);
-        let fatal = if r.await_drives(&job) {
-            r.execute(&job.task)
-        } else {
-            None
+        let fatal = match r.await_drives(&job) {
+            Ok(()) => r.execute(&job.task),
+            Err(why) => why,
         };
         let state = r.final_state(fatal);
         let undo = if job.record_undo {
@@ -972,8 +971,9 @@ impl<'a> Runner<'a> {
     }
 
     /// Wait until the drives the job needs have answered. One that is gone would otherwise block
-    /// this thread, and with it every other job, until it comes back. False if the user cancels.
-    fn await_drives(&mut self, job: &Job) -> bool {
+    /// this thread, and with it every other job, until it comes back. `Err` if the job must not
+    /// run: with the reason, unless the user cancels.
+    fn await_drives(&mut self, job: &Job) -> Result<(), Option<String>> {
         let selected = job.selected.0.clone();
         let dest = destination(&job.task).map(Path::to_path_buf);
         let (answered, answer) = bounded(1);
@@ -993,14 +993,18 @@ impl<'a> Runner<'a> {
                     self.flush(true);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
-                answer => {
-                    self.selected = answer.unwrap_or_default();
+                Ok(selection) => {
+                    self.selected = selection;
                     self.st.current.clear();
-                    return true;
+                    return Ok(());
+                }
+                // Without these nothing would notice that another file has taken a name.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Some("The files could not be examined".into()));
                 }
             }
         }
-        false
+        Err(None)
     }
 
     fn flush(&mut self, force: bool) {
