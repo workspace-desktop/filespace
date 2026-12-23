@@ -306,6 +306,18 @@ impl SelectedSources {
     pub(crate) fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
+
+    /// Whether it is recorded which items these are. A slow drive may still have to say so.
+    pub(crate) fn recorded(&self) -> bool {
+        self.identities.0.get().is_some()
+    }
+
+    /// Items on a drive that has not answered yet.
+    #[cfg(test)]
+    pub(crate) fn unanswered(paths: Vec<PathBuf>) -> Self {
+        let identities = Reading(Arc::default());
+        Self { paths, identities }
+    }
 }
 
 /// Read the identities of the items the task will act on, except those already `known`.

@@ -868,6 +868,7 @@ mod smoke {
     use crate::config::{Config, UserData};
     use crate::fs::clipboard::FileClipboard;
     use crate::fs::dirload::DirService;
+    use crate::fs::ops::SelectedSources;
     use crate::ui::{
         Popup, Shared, Theme, assets::AssetCache, batch_rename, dialogs, goto, options, palette,
     };
@@ -1184,6 +1185,22 @@ mod smoke {
             })
         );
         assert!(env.actions.is_empty());
+        // The files have to be known before anyone can say yes.
+        let enter = || vec![key(Key::Enter, Modifiers::NONE)];
+        for (items, open) in [
+            (SelectedSources::unanswered(vec![d.clone()]), true),
+            (SelectedSources::capture(vec![d.clone()]), false),
+        ] {
+            let mut dl = dialogs::Dialog::Confirm {
+                title: "Delete Permanently".into(),
+                message: "Sure?".into(),
+                then: Action::DeletePaths(items),
+                enter: true,
+            };
+            let left = env.frame(enter(), |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
+            assert_eq!((left, env.actions.is_empty()), (open, open));
+        }
+        env.actions.clear();
 
         let mut dl = dialogs::Dialog::Prompt {
             title: "New Folder".into(),
