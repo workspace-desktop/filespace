@@ -126,15 +126,16 @@ pub(super) fn mount_inside(root: &Path, mounts: &[PathBuf]) -> Option<PathBuf> {
     mounts.iter().find(|m| m.starts_with(root)).cloned()
 }
 
-/// Identity (device, inode) of the folder just created at `p`. In a folder others can write to,
-/// something else could have taken the name already: only an empty folder can be ours. Whatever
-/// it is, it must not be used if this fails.
-pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
+/// The folder just created at `p`, opened, and its identity (device, inode). In a folder others can
+/// write to, something else could have taken the name already: only an empty folder can be ours.
+/// Whatever it is, it must not be used if this fails.
+pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
     let (dir, inside) = pin_dir(p)?;
     if fs::read_dir(&inside)?.next().is_some() {
         return Err(io::Error::other(TAKEN));
     }
-    dir.metadata().map(|m| (m.dev(), m.ino()))
+    let m = dir.metadata()?;
+    Ok((dir, (m.dev(), m.ino())))
 }
 
 /// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,

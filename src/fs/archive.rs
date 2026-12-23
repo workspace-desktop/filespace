@@ -7,7 +7,7 @@
 //!   made unique ("photos (2)") and nothing existing is ever overwritten.
 //! * Archives split into numbered pieces ("photos.zip.001", …) or by RAR ("photos.part1.rar") are
 //!   extracted from any of their parts, and those split by Zip (.z01, …) from the .zip. Pieces
-//!   are joined in a hidden temp folder first and then go the way of any other archive.
+//!   are joined in a hidden temp file first and then go the way of any other archive.
 //! * [`compress`] runs the tool in the sources' common parent with relative names (clean member
 //!   paths), writes a temp file and renames it into place on success.
 //!
@@ -18,14 +18,15 @@
 //! only when a tool is missing or reports that it cannot read the archive's format; any other
 //! failure (in particular bsdtar refusing an unsafe member) is final, so a weaker tool never
 //! gets to extract what a stricter one refused. 7-Zip, which has the weakest path hardening,
-//! is not a zip fallback when bsdtar is installed. Tools run in their own session (no
-//! controlling terminal, stdin on /dev/null) so a password prompt fails instead of hanging.
+//! is not a zip fallback when bsdtar is installed. Tools run in the folder they extract into, so
+//! nothing that takes its name gets the files. They are in their own session (no controlling
+//! terminal, no input but the archive) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -243,50 +244,63 @@ fn extract_with(
         unrar: tools.unrar.clone(),
         ..Default::default()
     };
-    let (tools, first, install) = match &split {
+    let (tools, install) = match &split {
         // (bsdtar and unzip read only one volume)
-        Some(Split::Volumes { first, .. }) => (&volumes, first, "7-Zip"),
-        _ => (tools, &archive, "bsdtar/libarchive or 7-Zip"),
+        Some(Split::Volumes(..)) => (&volumes, "7-Zip"),
+        _ => (tools, "bsdtar/libarchive or 7-Zip"),
     };
-    let tmp = make_temp_dir(&dest_parent, "extract", 0o777)?;
-    let single_out = tmp.join(&stem);
-    let plans = |a: &Path| extract_plans(tools, kind, a, &tmp, &single_out);
-    if plans(first).is_empty() {
-        let _ = fs::remove_dir(&tmp);
+    if extract_plans(tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
         return Err(format!(
             "No program to extract “{display}” was found (install {install})"
         ));
     }
-    let made = super::ops_ident::made_dir(&tmp).map_err(|e| {
-        format!(
-            "“{display}” could not be extracted: {}",
-            super::ops::io_msg(&e)
-        )
-    })?;
-    let clear = || {
-        let _ = super::ops_ident::clear_dir_tree(&tmp, Some(made), true);
-    };
-    let extract = |a: &Path| {
-        run_plans(&plans(a), cancel, clear, false)?;
-        place_extracted(&tmp, &dest_parent, &stem)
-    };
-    let result = match &split {
-        Some(Split::Pieces(folder, parts)) => {
-            Joined::new(folder, parts, kind, &dest_parent, cancel).and_then(|j| extract(&j.file))
+    let extract = |archive: &Path, files: &[File]| {
+        let tmp = make_temp_dir(&dest_parent, "extract", 0o777)?;
+        let (folder, made) = super::ops_ident::made_dir(&tmp).map_err(|e| {
+            format!(
+                "“{display}” could not be extracted: {}",
+                super::ops::io_msg(&e)
+            )
+        })?;
+        // Someone else who may write to `dest_parent` could give its name to a link, so the
+        // programs and the result only go through the open folder.
+        let out = inside(&folder);
+        let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
+        for plan in &mut plans {
+            plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
         }
-        _ => extract(first),
+        let clear = || {
+            let _ = super::ops_ident::clear_dir_tree(&tmp, Some(made), true);
+        };
+        let result = run_plans(&plans, cancel, clear, false)
+            .and_then(|()| place_extracted(&out, &tmp, made, &dest_parent, &stem));
+        if result.is_err() {
+            let _ = super::ops_ident::remove_dir_tree(&tmp, Some(made), true);
+        }
+        result
     };
-    if result.is_err() {
-        let _ = super::ops_ident::remove_dir_tree(&tmp, Some(made), true);
-    }
+    let Some(split) = split else {
+        return extract(&archive, &[]);
+    };
+    let whole = split.whole(&dest_parent, cancel)?;
+    // (with some of the last parts missing, the programs only see fewer files)
+    let cut =
+        kind == Kind::Tar(Comp::None) && tar_is_cut(&whole.files[0], cancel).map_err(unreadable)?;
+    let result = if cut {
+        let name = whole.file.file_name().unwrap_or_default();
+        Err(format!("“{}” is not complete", name.to_string_lossy()))
+    } else {
+        extract(&whole.file, &whole.files)
+    };
     // (that the last part is missing can't be seen from the names)
-    match split.as_ref().and_then(Split::last) {
-        Some(last) => result.map_err(|e| match e.as_str() {
-            CANCELED => e,
-            _ => format!("{e}. The last part found is “{last}”; are there more?"),
-        }),
-        None => result,
-    }
+    result.map_err(|e| match e.as_str() {
+        CANCELED => e,
+        _ => format!(
+            "{}. The last part found is “{}”; are there more?",
+            e.replace(&format!("{}/", whole.folder.display()), ""),
+            split.last()
+        ),
+    })
 }
 
 /// Create `dest` (made unique if it exists) as a `format` archive of `sources`, which must all
@@ -467,23 +481,39 @@ pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
     archives
 }
 
-/// The parts of a split archive.
+/// The parts of a split archive: their names, in order, and the folder they were found in. It is
+/// held open, as another folder could get its name before they are read.
 #[derive(Debug)]
 enum Split {
-    /// Pieces of one file, in order: their names, and the folder they were found in. It is held
-    /// open, as another folder could get its name before they are read.
+    /// Pieces of one file.
     Pieces(File, Vec<OsString>),
-    /// Volumes, which a program that knows them finds by itself from the first one.
-    Volumes { first: PathBuf, last: PathBuf },
+    /// Volumes, and the one from which a program that knows them finds the others.
+    Volumes(File, Vec<OsString>, OsString),
 }
 
 impl Split {
-    fn last(&self) -> Option<String> {
-        let last = match self {
-            Split::Pieces(_, parts) => parts.last()?,
-            Split::Volumes { last, .. } => last.file_name()?,
-        };
-        Some(last.to_string_lossy().into_owned())
+    fn last(&self) -> String {
+        let (Split::Pieces(_, parts) | Split::Volumes(_, parts, _)) = self;
+        let last = parts.last().map(|name| name.to_string_lossy());
+        last.unwrap_or_default().into_owned()
+    }
+
+    /// Make it readable for the programs. Takes the space of the whole in `dir` if it has to.
+    fn whole(&self, dir: &Path, cancel: &AtomicBool) -> Result<Whole, String> {
+        match self {
+            Split::Pieces(from, parts) => Whole::joined(from, parts, dir, cancel),
+            Split::Volumes(from, parts, first) => {
+                // (the program may open all of them as well)
+                allow_open_files(2 * parts.len() as u64);
+                let mut whole = Whole::new(first)?;
+                let names = parts.iter().filter(|name| *name != first);
+                // (the first one of Zip isn't among them)
+                for name in names.chain([first]) {
+                    whole.add(name, open_part(from, name)?)?;
+                }
+                Ok(whole)
+            }
+        }
     }
 }
 
@@ -545,14 +575,14 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         });
     }
     let parts: Vec<OsString> = parts.into_values().map(|(name, _)| name).collect();
-    Ok(match parts.as_slice() {
-        [] => return Err(format!("“{name}” is not a file")),
-        _ if numbered.is_some() => Some(Split::Pieces(folder, parts)),
-        [first, .., last] | [first @ last] => Some(Split::Volumes {
-            first: archive.with_file_name(if zip { OsStr::new(name) } else { first }),
-            last: archive.with_file_name(last),
-        }),
-    })
+    let Some(first) = parts.first().cloned() else {
+        return Err(format!("“{name}” is not a file"));
+    };
+    Ok(Some(match (numbered, zip) {
+        (Some(_), _) => Split::Pieces(folder, parts),
+        (_, true) => Split::Volumes(folder, parts, name.into()),
+        _ => Split::Volumes(folder, parts, first),
+    }))
 }
 
 /// A path that leads to exactly this open folder, whatever its name leads to by now.
@@ -560,48 +590,61 @@ fn inside(folder: &File) -> PathBuf {
     format!("/proc/self/fd/{}", folder.as_raw_fd()).into()
 }
 
-/// The pieces of a split archive joined in a hidden folder, which is deleted when this is dropped.
-struct Joined {
-    /// Has the name of the whole: some programs name the result after it.
+/// A split archive as the programs can read it: under its name, in a hidden folder. That is deleted
+/// when this is dropped.
+struct Whole {
+    /// The joined pieces, under the name of the whole: some programs name the result after it. Or
+    /// the first volume.
     file: PathBuf,
     folder: PathBuf,
     made: (u64, u64),
+    /// The folder only has links to these open files, which the programs inherit. Where the files
+    /// are, someone else could put something else in their place before they are read.
+    files: Vec<File>,
+    /// Where the pieces were joined.
+    joined: Option<PathBuf>,
 }
 
-impl Joined {
-    /// Join the files `parts` in the folder `from`, in a new folder in `dir`.
-    fn new(
+impl Whole {
+    fn new(name: &OsStr) -> Result<Whole, String> {
+        let folder = make_temp_dir(&std::env::temp_dir(), "parts", 0o700)?;
+        Ok(Whole {
+            file: folder.join(name),
+            made: super::ops_ident::made_dir(&folder).map_err(unreadable)?.1,
+            folder,
+            files: Vec::new(),
+            joined: None,
+        })
+    }
+
+    fn add(&mut self, name: &OsStr, file: File) -> Result<(), String> {
+        let open = format!("/proc/self/fd/{}", file.as_raw_fd());
+        std::os::unix::fs::symlink(open, self.folder.join(name)).map_err(unreadable)?;
+        self.files.push(file);
+        Ok(())
+    }
+
+    fn joined(
         from: &File,
         parts: &[OsString],
-        kind: Kind,
         dir: &Path,
         cancel: &AtomicBool,
-    ) -> Result<Joined, String> {
+    ) -> Result<Whole, String> {
+        let failed = |e| format!("Could not join the parts: {}", super::ops::io_msg(&e));
         let name = parts[0].to_str().and_then(numbered_part);
-        let whole = name.map_or("", |(whole, _)| whole);
-        let failed = |e: io::Error| format!("Could not join the parts: {e}");
-        let folder = make_temp_dir(dir, "joined", 0o700)?;
-        let joined = Joined {
-            file: folder.join(whole),
-            made: super::ops_ident::made_dir(&folder).map_err(failed)?,
-            folder,
-        };
+        let name = name.map_or("", |(whole, _)| whole);
+        let mut whole = Whole::new(name.as_ref())?;
+        let path = temp_path(dir, "parts", "");
         let mut out = File::options()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&joined.file)
+            .open(&path)
             .map_err(failed)?;
+        whole.joined = Some(path);
         for name in parts {
-            let part = File::options()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(inside(from).join(name))
-                .map_err(failed)?;
-            if !part.metadata().map_err(failed)?.is_file() {
-                return Err(format!("“{}” is not a file", name.to_string_lossy()));
-            }
+            let part = open_part(from, name)?;
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -609,12 +652,54 @@ impl Joined {
                 }
             }
         }
-        // (with some of the last parts missing, the programs only see fewer files)
-        if kind == Kind::Tar(Comp::None) && tar_is_cut(&out, cancel).map_err(failed)? {
-            return Err(format!("“{whole}” is not complete"));
-        }
-        Ok(joined)
+        written(&out).map_err(failed)?;
+        whole.add(name.as_ref(), out)?;
+        Ok(whole)
     }
+}
+
+/// Whether everything was written. A network drive can still run out of space after it took the
+/// data; that it did is only said when the file is closed.
+fn written(file: &File) -> io::Result<()> {
+    let again = file.try_clone()?.into_raw_fd();
+    // SAFETY: it was just made, and nothing else has it
+    match unsafe { libc::close(again) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Allow Cockpit, and the programs it starts, this many open files beside the 1024 that are usual.
+/// Without that, a set of some 1000 volumes could not be read.
+fn allow_open_files(more: u64) {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid pointers to an initialized rlimit
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur = limit.rlim_cur.max((1024 + more).min(limit.rlim_max));
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
+}
+
+/// Open a part in the folder `from`, but no link to another file.
+fn open_part(from: &File, name: &OsStr) -> Result<File, String> {
+    let part = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(inside(from).join(name))
+        .map_err(unreadable)?;
+    if !part.metadata().map_err(unreadable)?.is_file() {
+        return Err(format!("“{}” is not a file", name.to_string_lossy()));
+    }
+    Ok(part)
+}
+
+fn unreadable(e: io::Error) -> String {
+    format!("Could not read the parts: {e}")
 }
 
 /// Whether a tar stops before the empty block that ends it. `false` too if it can't be told, because
@@ -705,9 +790,12 @@ fn extended_size(mut text: &[u8]) -> Option<u64> {
     size
 }
 
-impl Drop for Joined {
+impl Drop for Whole {
     fn drop(&mut self) {
         let _ = super::ops_ident::remove_dir_tree(&self.folder, Some(self.made), true);
+        if let Some(file) = &self.joined {
+            let _ = fs::remove_file(file);
+        }
     }
 }
 
@@ -719,8 +807,12 @@ impl Drop for Joined {
 struct Plan {
     argv: Vec<OsString>,
     cwd: Option<PathBuf>,
+    /// Read stdin from this file.
+    stdin: Option<PathBuf>,
     /// Redirect stdout into this (new) file.
     stdout: Option<PathBuf>,
+    /// Open files that stay open in the program.
+    files: Vec<RawFd>,
 }
 
 impl Plan {
@@ -730,11 +822,17 @@ impl Plan {
         Plan {
             argv,
             cwd: None,
+            stdin: None,
             stdout: None,
+            files: Vec::new(),
         }
     }
     fn cwd(mut self, d: &Path) -> Plan {
         self.cwd = Some(d.to_path_buf());
+        self
+    }
+    fn stdin(mut self, f: &Path) -> Plan {
+        self.stdin = Some(f.to_path_buf());
         self
     }
     fn stdout(mut self, f: &Path) -> Plan {
@@ -763,24 +861,27 @@ fn comp_tool(t: &Tools, c: Comp) -> Option<&PathBuf> {
     }
 }
 
-/// Candidate commands to extract `a` into the (empty) folder `t`, best first. Single
-/// compressed files are decompressed into `single_out`.
-fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Path) -> Vec<Plan> {
-    let a = a.as_os_str();
-    let t = t.as_os_str();
-    let mut o7 = OsString::from("-o");
-    o7.push(t);
+/// Candidate commands to extract `a` into the (empty) folder `t`, which they run in, best first.
+/// Single compressed files are decompressed into `single_out`.
+fn extract_plans(
+    tools: &Tools,
+    kind: Kind,
+    archive: &Path,
+    t: &Path,
+    single_out: &Path,
+) -> Vec<Plan> {
+    let a = archive.as_os_str();
     let mut out = Vec::new();
     let bsdtar = |out: &mut Vec<Plan>| {
         if let Some(b) = &tools.bsdtar {
-            out.push(Plan::new(b, &[s("-x"), s("-f"), a, s("-C"), t]));
+            out.push(Plan::new(b, &[s("-x"), s("-f"), a]));
         }
     };
     let sevenz = |out: &mut Vec<Plan>| {
         if let Some(z) = &tools.sevenz {
             out.push(Plan::new(
                 z,
-                &[s("x"), s("-y"), s("-bd"), s("-bb0"), &o7, s("--"), a],
+                &[s("x"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
             ));
         }
     };
@@ -790,13 +891,13 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
             if let Some(tar) = &tools.tar
                 && (c == Comp::None || comp_tool(tools, c).is_some())
             {
-                out.push(Plan::new(tar, &[s("-x"), s("-f"), a, s("-C"), t]));
+                out.push(Plan::new(tar, &[s("-x"), s("-f"), a]));
             }
         }
         Kind::Zip => {
             bsdtar(&mut out);
             if let Some(u) = &tools.unzip {
-                out.push(Plan::new(u, &[s("-qq"), s("-n"), a, s("-d"), t]));
+                out.push(Plan::new(u, &[s("-qq"), s("-n"), a]));
             }
             // 7-Zip's path hardening is the weakest: only when bsdtar can't have looked first
             if tools.bsdtar.is_none() {
@@ -809,20 +910,9 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
         }
         Kind::Rar => {
             if let Some(u) = &tools.unrar {
-                let mut dir = t.to_os_string();
-                dir.push("/");
                 out.push(Plan::new(
                     u,
-                    &[
-                        s("x"),
-                        s("-idq"),
-                        s("-p-"),
-                        s("-o-"),
-                        s("-y"),
-                        s("--"),
-                        a,
-                        &dir,
-                    ],
+                    &[s("x"), s("-idq"), s("-p-"), s("-o-"), s("-y"), s("--"), a],
                 ));
             }
             sevenz(&mut out);
@@ -834,15 +924,15 @@ fn extract_plans(tools: &Tools, kind: Kind, a: &Path, t: &Path, single_out: &Pat
                 if c == Comp::Zst {
                     args.push(s("-q"));
                 }
-                args.extend([s("--"), a]);
-                out.push(Plan::new(d, &args).stdout(single_out));
+                // (zstd opens no links, and the joined pieces are one)
+                out.push(Plan::new(d, &args).stdin(archive).stdout(single_out));
             }
             if c != Comp::Zst {
                 sevenz(&mut out);
             }
         }
     }
-    out
+    out.into_iter().map(|plan| plan.cwd(t)).collect()
 }
 
 /// Candidate commands to write archive `out` from `names` (relative to the plan's cwd).
@@ -993,27 +1083,35 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
     }
     let tool = plan.tool();
     let mut cmd = Command::new(&plan.argv[0]);
-    cmd.args(&plan.argv[1..])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(&plan.argv[1..]).stderr(Stdio::piped());
+    cmd.stdin(match &plan.stdin {
+        Some(f) => File::open(f)
+            .map_err(|e| ToolErr::Failed(e.to_string()))?
+            .into(),
+        None => Stdio::null(),
+    });
     if let Some(d) = &plan.cwd {
         cmd.current_dir(d);
     }
     match &plan.stdout {
         Some(f) => {
-            let file = File::create_new(f)
-                .map_err(|e| ToolErr::Failed(format!("{}: {e}", f.display())))?;
+            let file = File::create_new(f).map_err(|e| {
+                let name = f.file_name().unwrap_or_default().to_string_lossy();
+                ToolErr::Failed(format!("{name}: {e}"))
+            })?;
             cmd.stdout(file);
         }
         None => {
             cmd.stdout(Stdio::null());
         }
     }
-    // SAFETY: setsid is async-signal-safe; detaching from the controlling terminal makes
+    let files = plan.files.clone();
+    // SAFETY: setsid and fcntl are async-signal-safe; detaching from the controlling terminal makes
     // password prompts on /dev/tty fail instead of blocking, and gives us a process group.
     unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
+        cmd.pre_exec(move || {
+            let kept = |fd: &RawFd| libc::fcntl(*fd, libc::F_SETFD, 0) != -1;
+            if libc::setsid() == -1 || !files.iter().all(kept) {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
@@ -1132,9 +1230,16 @@ fn make_temp_dir(parent: &Path, tag: &str, mode: u32) -> Result<PathBuf, String>
     Err("Cannot create a temporary folder".into())
 }
 
-/// Move the extraction result out of `tmp` into `dest_parent`.
-fn place_extracted(tmp: &Path, dest_parent: &Path, stem: &str) -> Result<PathBuf, String> {
-    let entries: Vec<_> = fs::read_dir(tmp)
+/// Move the extraction result into `dest_parent`: it is in the folder that `out` leads to, which is
+/// called `tmp` and has the identity `made`.
+fn place_extracted(
+    out: &Path,
+    tmp: &Path,
+    made: (u64, u64),
+    dest_parent: &Path,
+    stem: &str,
+) -> Result<PathBuf, String> {
+    let entries: Vec<_> = fs::read_dir(out)
         .map_err(|e| e.to_string())?
         .flatten()
         .collect();
@@ -1146,7 +1251,12 @@ fn place_extracted(tmp: &Path, dest_parent: &Path, stem: &str) -> Result<PathBuf
             let _ = fs::remove_dir(tmp);
             Ok(placed)
         }
-        _ => place_unique(tmp, dest_parent, OsStr::new(stem), true),
+        _ => match super::ops_ident::Ident::lstat(tmp) {
+            Ok(folder) if (folder.dev, folder.ino) == made => {
+                place_unique(tmp, dest_parent, OsStr::new(stem), true)
+            }
+            _ => Err("The folder with the extracted files was moved".into()),
+        },
     }
 }
 
@@ -1761,59 +1871,169 @@ mod tests {
         }
         // nor when it takes the place of a part afterwards
         let parts = ["x.tar.001".into(), "x.tar.002".into()];
-        let (from, tar) = (File::open(&d).unwrap(), Kind::Tar(Comp::None));
-        assert!(Joined::new(&from, &parts, tar, &d.join("out"), &no).is_err());
+        let from = File::open(&d).unwrap();
+        assert!(Whole::joined(&from, &parts, &d.join("out"), &no).is_err());
         assert!(names(&d.join("out")).is_empty());
-        let joined = Joined::new(&from, &parts[..1], Kind::Zip, &d.join("out"), &no).unwrap();
+        let whole = Whole::joined(&from, &parts[..1], &d.join("out"), &no).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
-        assert_eq!((mode(&joined.folder), mode(&joined.file)), (0o700, 0o600));
-        drop(joined);
+        assert_eq!((mode(&whole.folder), mode(&whole.file)), (0o700, 0o600));
+        // nor when it takes the place of what they were joined in
+        let joined = whole.joined.clone().unwrap();
+        fs::remove_file(&joined).unwrap();
+        std::os::unix::fs::symlink(d.join("secret"), &joined).unwrap();
+        assert_eq!(fs::read(&whole.file).unwrap(), b"x");
+        drop(whole);
+        assert!(names(&d.join("out")).is_empty());
 
         // nor when their folder is replaced by a link to another one
         for (folder, text) in [("shared", "mine"), ("private", "secret")] {
             fs::create_dir(d.join(folder)).unwrap();
             fs::write(d.join(folder).join("b.zip.001"), text).unwrap();
         }
-        let split = split_set(&d.join("shared/b.zip.001")).unwrap();
-        let Some(Split::Pieces(from, parts)) = split else {
-            panic!("{split:?}");
-        };
+        let split = split_set(&d.join("shared/b.zip.001")).unwrap().unwrap();
         fs::rename(d.join("shared"), d.join("moved")).unwrap();
         std::os::unix::fs::symlink("private", d.join("shared")).unwrap();
-        let joined = Joined::new(&from, &parts, Kind::Zip, &d.join("out"), &no).unwrap();
-        assert_eq!(fs::read_to_string(&joined.file).unwrap(), "mine");
-        drop(joined);
+        let whole = split.whole(&d.join("out"), &no).unwrap();
+        assert_eq!(fs::read_to_string(&whole.file).unwrap(), "mine");
+        drop(whole);
         // but a folder that is reached through a link is as good as any
         let split = split_set(&d.join("shared/b.zip.001"));
         assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// "one two three", only stored, in two volumes of RAR 5.
+    const RAR: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\x01\0S*4E\x03\x01\0\x01dpz^\x17\x02\x12\x06\x04\x0d\xa4\x83\x02\xbc\xcc\xe5\
+          \xdf\0\x01\x08trip.txtone tw\x8f\x82=B\x03\x05\0\x01",
+        b"Rar!\x1a\x07\x01\0\xedU4\xd7\x04\x01\0\x03\x01\x17\x1dql\x17\x02\x0a\x07\x04\x0d\xa4\x83\
+          \x02\xd7\xd3%x\0\x01\x08trip.txto three\x19\xb2:5\x03\x05\0\0",
+    ];
+
+    #[test]
+    fn volumes_are_read_as_they_were_found() {
+        let d = tmpdir("rar-volumes");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        let [one, two] = ["trip.part1.rar", "trip.part2.rar"].map(|name| d.join(name));
+        fs::create_dir(&out).unwrap();
+        fs::write(&one, RAR[0]).unwrap();
+        fs::write(&two, RAR[1]).unwrap();
+        let all = available_tools();
+        for (sevenz, unrar) in [(all.sevenz.clone(), None), (None, all.unrar.clone())] {
+            let tools = Tools {
+                sevenz,
+                unrar,
+                ..Default::default()
+            };
+            if !tools.can_extract(&two) {
+                continue;
+            }
+            let got = extract_with(&tools, &two, &out, &no).unwrap();
+            assert_eq!(got, out.join("trip.txt"));
+            assert_eq!(fs::read_to_string(&got).unwrap(), "one two three");
+            fs::remove_file(got).unwrap();
+            fs::rename(&two, d.join("away")).unwrap();
+            let e = extract_with(&tools, &one, &out, &no).unwrap_err();
+            assert!(e.contains(" trip.part2.rar"), "{e}");
+            fs::rename(d.join("away"), &two).unwrap();
+            assert!(names(&out).is_empty());
+        }
+
+        // Someone puts a link in the place of a volume, after it was opened and before that.
+        let split = split_set(&two).unwrap().unwrap();
+        let whole = split.whole(&out, &no).unwrap();
+        fs::write(d.join("secret"), "secret").unwrap();
+        fs::remove_file(&one).unwrap();
+        std::os::unix::fs::symlink("secret", &one).unwrap();
+        assert_eq!(fs::read(&whole.file).unwrap(), RAR[0]);
+        let folder = whole.folder.clone();
+        assert_eq!(names(&folder), ["trip.part1.rar", "trip.part2.rar"]);
+        drop(whole);
+        assert!(!folder.exists());
+        assert!(split.whole(&out, &no).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// In a shared folder, someone else could rename the folder that an archive is extracted into,
+    /// and put a link to a folder of the user in its place.
+    #[test]
+    fn a_link_in_the_place_of_the_folder_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt;
+        for files in ["one", "one two"] {
+            let d = tmpdir("swapped");
+            let (out, private) = (d.join("out"), d.join("private"));
+            fs::create_dir(&out).unwrap();
+            fs::create_dir(&private).unwrap();
+            fs::write(private.join("one"), "private").unwrap();
+            fs::write(d.join("a.tar"), "x").unwrap();
+            let program = |name: &str, script: String| {
+                let path = d.join(name);
+                fs::write(&path, format!("#!/bin/sh\nd='{}'\n{script}", d.display())).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                Some(path)
+            };
+            let tools = Tools {
+                // while this one runs, someone else is at work
+                bsdtar: program(
+                    "bsdtar",
+                    "tmp=$(echo \"$d\"/out/.cockpit-extract-*)\n\
+                     mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
+                     echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
+                     exit 1"
+                        .into(),
+                ),
+                tar: program("tar", format!("for f in {files}; do echo new > $f; done")),
+                ..Default::default()
+            };
+            let got = extract_with(&tools, &d.join("a.tar"), &out, &AtomicBool::new(false));
+            assert_eq!(names(&private), ["one"]);
+            assert_eq!(fs::read_to_string(private.join("one")).unwrap(), "private");
+            if files == "one" {
+                assert_eq!(got, Ok(out.join("one")));
+                assert_eq!(fs::read_to_string(out.join("one")).unwrap(), "new\n");
+            } else {
+                let e = "The folder with the extracted files was moved";
+                assert_eq!(got, Err(e.into()));
+                assert!(!out.join("a").exists());
+                assert_eq!(names(&d.join("moved")), ["one", "two"]);
+            }
+            fs::remove_dir_all(&d).unwrap();
+        }
+    }
+
     /// 7-Zip names what it unpacks after the file it reads.
     #[test]
     fn a_split_single_file_keeps_its_name() {
         let tools = available_tools();
-        let (Some(xz), Some(_)) = (&tools.xz, &tools.sevenz) else {
-            return;
-        };
-        let d = tmpdir("split-single");
-        fs::write(d.join("notes.txt"), "some notes").unwrap();
-        let mut cmd = Command::new(xz);
-        assert!(cmd.arg(d.join("notes.txt")).status().unwrap().success());
-        let parts = cut(&d.join("notes.txt.xz"), &d, 2, 1);
         let only_7z = Tools {
             sevenz: tools.sevenz.clone(),
             ..Default::default()
         };
-        for (n, tools) in [tools, &only_7z].into_iter().enumerate() {
-            let out = d.join(format!("out{n}"));
-            fs::create_dir(&out).unwrap();
-            let got = extract_with(tools, &parts[1], &out, &AtomicBool::new(false)).unwrap();
-            assert_eq!(got, out.join("notes.txt"));
-            assert_eq!(fs::read_to_string(got).unwrap(), "some notes");
-            assert_eq!(names(&out), ["notes.txt"]);
+        for comp in [Comp::Gz, Comp::Xz, Comp::Bz2, Comp::Zst] {
+            let Some(program) = comp_tool(tools, comp) else {
+                continue;
+            };
+            let d = tmpdir("split-single");
+            fs::write(d.join("notes.txt"), "some notes").unwrap();
+            let mut cmd = Command::new(program);
+            let packed = cmd.arg(d.join("notes.txt")).stderr(Stdio::null()).status();
+            assert!(packed.unwrap().success());
+            let _ = fs::remove_file(d.join("notes.txt"));
+            let packed = d.join(names(&d).first().unwrap());
+            let parts = cut(&packed, &d, 2, 1);
+            for (n, tools) in [tools, &only_7z].into_iter().enumerate() {
+                if !tools.can_extract(&packed) {
+                    continue;
+                }
+                let out = d.join(format!("out{n}"));
+                fs::create_dir(&out).unwrap();
+                let got = extract_with(tools, &parts[1], &out, &AtomicBool::new(false)).unwrap();
+                assert_eq!(got, out.join("notes.txt"));
+                assert_eq!(fs::read_to_string(got).unwrap(), "some notes");
+                assert_eq!(names(&out), ["notes.txt"]);
+            }
+            fs::remove_dir_all(&d).unwrap();
         }
-        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1823,11 +2043,11 @@ mod tests {
         for n in ["a.part01.rar", "a.part02.rar", "b.part1.rar", "c.rar"] {
             fs::write(p(n), "x").unwrap();
         }
-        let set = |first: &str, last: &str| Ok(Some((p(first), p(last))));
+        let set = |first: &str, last: &str| Ok(Some((first.into(), last.into())));
         let split_set = |archive: &Path| {
             super::split_set(archive).map(|split| {
                 split.map(|split| match split {
-                    Split::Volumes { first, last } => (first, last),
+                    Split::Volumes(_, mut parts, first) => (first, parts.pop().unwrap()),
                     pieces => panic!("{pieces:?}"),
                 })
             })

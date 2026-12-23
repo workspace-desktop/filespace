@@ -1791,7 +1791,7 @@ impl<'a> Runner<'a> {
             }
             if rel.as_os_str().is_empty() {
                 match ident::made_dir(dst) {
-                    Ok(id) => man.folder = Some(id),
+                    Ok((_, id)) => man.folder = Some(id),
                     Err(e) => {
                         self.io_err(src, &e);
                         return (false, false);
@@ -4763,7 +4763,7 @@ mod tests {
         write(&theirs.join("sub/f"), "keep");
         assert!(ident::made_dir(&theirs).is_err()); // (not empty: not the one just created)
         fs::create_dir(&tmp).unwrap();
-        let id = ident::made_dir(&tmp).unwrap();
+        let (_, id) = ident::made_dir(&tmp).unwrap();
         write(&tmp.join("ro/f"), "ours");
         fs::set_permissions(tmp.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
         // something else has the name now
