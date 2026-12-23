@@ -1,6 +1,7 @@
 #!/bin/sh
 # Build a portable AppImage from a compiled release binary.
-# Requires `appimagetool` on PATH (or APPIMAGETOOL=/path/to/appimagetool).
+# Requires `appimagetool` on PATH (or APPIMAGETOOL=/path/to/appimagetool). It downloads the current
+# AppImage runtime without checking it, unless APPIMAGE_RUNTIME=/path/to/runtime is given.
 # Usage: ./packaging/appimage/build-appimage.sh <version> <binary> <output-dir> [arch]
 set -eu
 
@@ -38,5 +39,6 @@ chmod 755 "$APPDIR/AppRun"
 
 mkdir -p "$OUT_DIR"
 OUT_IMG="$OUT_DIR/cockpit-file-manager-${VERSION}-${ARCH}.AppImage"
-ARCH="$ARCH" "$TOOL" --no-appstream "$APPDIR" "$OUT_IMG"
+ARCH="$ARCH" "$TOOL" --no-appstream ${APPIMAGE_RUNTIME:+--runtime-file "$APPIMAGE_RUNTIME"} \
+    "$APPDIR" "$OUT_IMG"
 echo "Built $OUT_IMG"

@@ -7,7 +7,10 @@ URL:            https://github.com/Silas-Vogt-Softwaresystem/Cockpit
 
 # Binary and assets are staged by build-rpm.sh (or built from source on COPR/OBS).
 Requires:       glibc >= 2.35
-Requires:       libxkbcommon
+# Loaded at run time, so not found by rpm. By library name: openSUSE's packages are called
+# differently. X11 sessions need the second one, or Cockpit doesn't start.
+Requires:       libxkbcommon.so.0()(64bit)
+Requires:       libxkbcommon-x11.so.0()(64bit)
 Recommends:     mpv-libs
 Recommends:     libopenmpt
 Recommends:     ffmpeg-free

@@ -9,7 +9,7 @@ url='https://github.com/Silas-Vogt-Softwaresystem/Cockpit'
 license=('Apache-2.0')
 provides=('cockpit-file-manager')
 conflicts=('cockpit-file-manager')
-depends=('gcc-libs' 'glibc' 'libxkbcommon')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libxkbcommon-x11')
 optdepends=(
   'mpv: embedded audio and video playback in the Inspector'
   'libopenmpt: tracker module playback with pattern view'

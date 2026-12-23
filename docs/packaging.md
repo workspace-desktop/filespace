@@ -24,7 +24,7 @@ The primary `egui` binary (`target/release/cockpit`) links only standard C/GCC r
 - `libm.so.6`
 - `libgcc_s.so.1`
 
-Display and media backends (`libwayland-client.so.0`, `libX11.so.6`, `libxkbcommon.so.0`, `libEGL.so.1` / `libGL.so.1`, `libmpv.so.2`, `libopenmpt.so.0`) are all loaded dynamically at runtime via `dlopen`.
+Display and media backends (`libwayland-client.so.0`, `libX11.so.6`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`, `libEGL.so.1` / `libGL.so.1`, `libmpv.so.2`, `libopenmpt.so.0`) are all loaded dynamically at runtime via `dlopen`.
 
 Because of this, a single release binary compiled on **Ubuntu 22.04 (glibc 2.35)** runs natively across Ubuntu 22.04+, Debian 12+, Fedora 38+, openSUSE Leap/Tumbleweed, Arch Linux, Linux Mint, Pop!_OS, and derivatives. Do **not** build portable release binaries on rolling distros such as Arch (glibc 2.40+), which would fail on older LTS releases.
 

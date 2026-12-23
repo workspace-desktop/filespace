@@ -43,7 +43,7 @@ Architecture: $ARCH
 Installed-Size: $INSTALLED_KB
 Maintainer: Silas Vogt <45214305+SilasVogt@users.noreply.github.com>
 Homepage: https://github.com/Silas-Vogt-Softwaresystem/Cockpit
-Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0
+Depends: libc6 (>= 2.35), libgcc-s1, libxkbcommon0, libxkbcommon-x11-0
 Recommends: libmpv2, libopenmpt0t64 | libopenmpt0, ffmpeg, poppler-utils, libarchive-tools
 Suggests: p7zip-full, zip, unzip, git
 Description: Fast, keyboard- and mouse-friendly file manager for Linux
