@@ -47,8 +47,8 @@ impl FileIcon {
         }
         // A link shows the type of what it leads to.
         let target = entry.link_target.as_deref().filter(|_| entry.is_symlink);
-        let target = target.and_then(Path::file_name).and_then(OsStr::to_str);
-        let mut names = target.into_iter().chain([entry.name.as_str()]);
+        let target = target.and_then(Path::file_name).map(OsStr::to_string_lossy);
+        let mut names = target.as_deref().into_iter().chain([entry.name.as_str()]);
         Some(names.find_map(Self::of_name).unwrap_or_else(|| {
             // As in `Entry::ext`, a leading dot only hides the file.
             let parts = entry.name.rsplit_once('.');
@@ -280,7 +280,7 @@ fn lower<'a>(text: &str, buffer: &'a mut [u8; 24]) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::{collections::HashSet, os::unix::ffi::OsStrExt};
 
     fn icon(name: &str) -> FileIcon {
         FileIcon::of(&crate::ui::goto::fake_entry(name.as_ref(), false)).unwrap()
@@ -337,8 +337,11 @@ mod tests {
             assert_eq!(FileIcon::of(&entry), Some(expected), "{name}");
         }
         entry.is_symlink = true;
-        entry.link_target = Some("../src/tool.py".into());
-        assert_eq!(FileIcon::of(&entry), Some(FileIcon::Py));
+        // (the second name is not UTF-8)
+        for target in [&b"../src/tool.py"[..], b"../src/caf\xe9.py"] {
+            entry.link_target = Some(OsStr::from_bytes(target).into());
+            assert_eq!(FileIcon::of(&entry), Some(FileIcon::Py));
+        }
         entry.kind = EntryKind::BrokenLink;
         assert_eq!(FileIcon::of(&entry), None);
         assert_eq!(
