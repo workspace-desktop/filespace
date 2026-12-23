@@ -772,6 +772,7 @@ impl<T: Storable> Store<T> {
 /// and write the result. Runs on the writer thread under a lock shared by all processes.
 fn write_merged<T: Storable>(path: &Path, base: &T, ours: &T) -> std::io::Result<()> {
     let _lock = lock_file(path)?;
+    let mut damaged = None;
     let theirs = match std::fs::read_to_string(path) {
         // fields this version cannot read count as unchanged, not as removed
         Ok(text) => match parse_lenient::<T>(&text, Some(base)) {
@@ -784,17 +785,24 @@ fn write_merged<T: Storable>(path: &Path, base: &T, ours: &T) -> std::io::Result
             }
             Err(_) => {
                 // damaged: keep it aside instead of letting it replace the good .bak
-                std::fs::rename(path, aside_path(path))?;
+                let aside = aside_path(path);
+                std::fs::rename(path, &aside)?;
+                damaged = Some(aside);
                 None
             }
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    match theirs {
+    let saved = match theirs {
         Some(theirs) if theirs != *base => save_json(path, &T::merge(base, ours, &theirs)),
         _ => save_json(path, ours),
+    };
+    if let (Err(_), Some(aside)) = (&saved, damaged) {
+        // with no file at all the next start would load defaults, with a damaged one the backup
+        let _ = std::fs::rename(aside, path);
     }
+    saved
 }
 
 /// Advisory lock serializing read-merge-write cycles on `path` across processes. `None`
@@ -1285,5 +1293,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "{broken");
         assert!(!store.start(&loaded.value));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The file is damaged while Cockpit runs and the save fails as well: the damaged file has
+    /// to be there for the next start, which then restores the backup.
+    #[test]
+    fn a_failed_save_leaves_a_damaged_file_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let good = Config {
+            show_hidden: true,
+            ..Config::default()
+        };
+        save_json(&path, &Config::default()).unwrap();
+        save_json(&path, &good).unwrap();
+        std::fs::copy(&path, path.with_extension("json.bak")).unwrap();
+        std::fs::write(&path, "{ damaged").unwrap();
+        // the temporary file cannot be created
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(write_merged(&path, &good, &good).is_err());
+        std::fs::remove_dir(&tmp).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ damaged");
+        let loaded = Store::<Config>::open(path, &Writer::spawn(), true).1;
+        assert_eq!(loaded.value, good);
     }
 }
