@@ -919,13 +919,14 @@ mod tests {
         use crate::ui::folder_icon::FolderIcons;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
+        let writer = Writer::spawn();
         for unknown in [r#""Brown""#, "7", "null"] {
             let text = format!(r#"{{"show_hidden": true, "folder_icons": {unknown}}}"#);
             std::fs::write(&path, text).unwrap();
-            let (config, message) = load_config(&path);
-            assert!(config.show_hidden);
-            assert_eq!(config.folder_icons, FolderIcons::Accent);
-            assert_eq!(message, None);
+            let loaded = Store::<Config>::open(path.clone(), &writer, true).1;
+            assert!(loaded.value.show_hidden);
+            assert_eq!(loaded.value.folder_icons, FolderIcons::Accent);
+            assert_eq!(loaded.message, None);
         }
         for icons in FolderIcons::ALL {
             let config = Config {
@@ -933,7 +934,8 @@ mod tests {
                 ..Config::default()
             };
             save_json(&path, &config).unwrap();
-            assert_eq!(load_config(&path), (config, None));
+            let loaded = Store::<Config>::open(path.clone(), &writer, true).1;
+            assert_eq!((loaded.value, loaded.message), (config, None));
         }
     }
 
