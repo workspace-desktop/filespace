@@ -1488,13 +1488,15 @@ impl CockpitApp {
             Ok(None) => {}
             Ok(Some(stamp)) => {
                 let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-                self.actions.push(Action::Confirm {
+                self.egui_ctx.request_repaint();
+                // (queued: several programs opened together are asked about one after another)
+                self.appimage_prompts.push_back(Dialog::Confirm {
                     title: "Run Program".into(),
                     message: format!(
                         "\u{201c}{name}\u{201d} is a program. It will run with access to everything your account can reach.\n\n\
                          Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
                     ),
-                    then: Box::new(Action::RunProgram(stamp)),
+                    then: Action::RunProgram(stamp),
                 });
             }
             Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
