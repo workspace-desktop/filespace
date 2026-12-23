@@ -499,9 +499,10 @@ fn random_operations_lose_nothing() {
         if !hidden.is_empty() {
             println!("only under a temporary name after being killed: {hidden:?}");
         }
+        // (what the other program was writing when it was killed too, or had no room for, is its own)
         for (p, i) in &tree {
             assert!(
-                !matches!(i, Item::Other(Some(_))) || temporary(p) || is_archive(p),
+                !matches!(i, Item::Other(Some(n)) if expected.contains(n)) || temporary(p),
                 "seed {seed}: incomplete file under its final name after being killed: {p:?}"
             );
         }
