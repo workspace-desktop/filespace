@@ -1,0 +1,44 @@
+# Flatpak manifest for Cockpit (preview template — see docs/packaging.md before Flathub submission).
+# Offline builds require generating `cargo-sources.json` via flatpak-cargo-generator:
+#   flatpak-cargo-generator Cargo.lock -o packaging/flatpak/cargo-sources.json
+app-id: io.github.silas_vogt_softwaresystem.Cockpit
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: cockpit
+
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  # File managers require host filesystem access. Note that Flathub reviews
+  # --filesystem=host requests carefully; see docs/packaging.md for details.
+  - --filesystem=host
+  - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.freedesktop.FileManager1
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/cockpit/cargo
+
+modules:
+  - name: cockpit
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --locked --bin cockpit
+      - install -Dm755 target/release/cockpit /app/bin/cockpit
+      - install -Dm644 packaging/cockpit.desktop /app/share/applications/io.github.silas_vogt_softwaresystem.Cockpit.desktop
+      - sed -i 's|^Icon=cockpit|Icon=io.github.silas_vogt_softwaresystem.Cockpit|' /app/share/applications/io.github.silas_vogt_softwaresystem.Cockpit.desktop
+      - install -Dm644 packaging/cockpit.svg /app/share/icons/hicolor/scalable/apps/io.github.silas_vogt_softwaresystem.Cockpit.svg
+      - install -Dm644 packaging/cockpit.metainfo.xml /app/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
+      - sed -i 's|<launchable type="desktop-id">cockpit.desktop</launchable>|<launchable type="desktop-id">io.github.silas_vogt_softwaresystem.Cockpit.desktop</launchable>|' /app/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+      # Uncomment for offline Flathub builds after running flatpak-cargo-generator:
+      # - cargo-sources.json
