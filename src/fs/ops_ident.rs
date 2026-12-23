@@ -269,8 +269,13 @@ fn pin_dir(p: &Path) -> io::Result<(File, PathBuf)> {
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(p)?;
-    let inside = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
+    let inside = open_path(&dir);
     Ok((dir, inside))
+}
+
+/// A path that leads to exactly this open folder, whatever has its name by now.
+pub fn open_path(dir: &File) -> std::path::PathBuf {
+    format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
 const TAKEN: &str = "Another item has taken its place";

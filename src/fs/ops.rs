@@ -214,6 +214,33 @@ pub struct GoneFolder {
     after: usize,
 }
 
+/// A folder that Undo has brought back, held open: its contents go into exactly this one, whatever
+/// gets its name meanwhile.
+struct OpenFolder<'a> {
+    path: &'a Path,
+    dir: File,
+}
+
+impl OpenFolder<'_> {
+    fn open_path(&self) -> PathBuf {
+        ident::open_path(&self.dir)
+    }
+
+    /// Where `p` is to be put, seen from the last of the open folders if it belongs there.
+    fn real(open: &[OpenFolder], p: &Path) -> PathBuf {
+        let last = open.last();
+        last.and_then(|o| Some(o.open_path().join(p.strip_prefix(o.path).ok()?)))
+            .unwrap_or_else(|| p.to_path_buf())
+    }
+
+    /// The way back from [`OpenFolder::real`].
+    fn named(open: &[OpenFolder], p: &Path) -> PathBuf {
+        let last = open.last();
+        last.and_then(|o| Some(o.path.join(p.strip_prefix(o.open_path()).ok()?)))
+            .unwrap_or_else(|| p.to_path_buf())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum OpEvent {
     Finished {
@@ -2436,13 +2463,23 @@ impl<'a> Runner<'a> {
         // folders that could not be restored: everything in them stays as it is
         let mut lost: Vec<&Path> = Vec::new();
         let within = |p: &Path, lost: &[&Path]| lost.iter().any(|folder| p.starts_with(folder));
+        // the folders around the current item, as far as they were brought back
+        let mut open: Vec<OpenFolder> = Vec::new();
         for done in (0..=pairs.len()).rev() {
             while let Some(folder) = folders.next_if(|f| f.after >= done) {
                 if self.canceled() {
                     return;
                 }
-                if !within(&folder.path, &lost) && !self.bring_back(folder) {
-                    lost.push(&folder.path);
+                if within(&folder.path, &lost) {
+                    continue;
+                }
+                open.retain(|o| folder.path.starts_with(o.path));
+                match self.bring_back(folder, &OpenFolder::real(&open, &folder.path)) {
+                    Some(dir) => open.push(OpenFolder {
+                        path: &folder.path,
+                        dir,
+                    }),
+                    None => lost.push(&folder.path),
                 }
             }
             if done == 0 || self.canceled() {
@@ -2452,61 +2489,84 @@ impl<'a> Runner<'a> {
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
+            open.retain(|o| orig.starts_with(o.path));
+            let to = OpenFolder::real(&open, orig);
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
-            } else if exists_nofollow(orig) {
+            } else if exists_nofollow(&to) {
                 self.err(cur, format!("“{}” already exists", display_name(orig)));
             } else if !exists_nofollow(cur) {
                 self.err(cur, "No such file or folder");
             } else if self.verify(cur, true) {
-                if let Some(par) = orig.parent() {
+                if let Some(par) = to.parent() {
                     let _ = fs::create_dir_all(par);
                 }
-                if let Some(at) = self.place_new(cur, orig, true).at {
-                    self.created.push(at);
+                let known = self.undo_moves.len();
+                let at = self.place_new(cur, &to, true).at;
+                for (now, _) in &mut self.undo_moves[known..] {
+                    *now = OpenFolder::named(&open, now);
                 }
+                self.created
+                    .extend(at.map(|at| OpenFolder::named(&open, &at)));
             }
             self.item_done();
         }
     }
 
-    /// Create a folder that a merge has removed, as closed to others as it was. Returns whether
-    /// its contents may go back into it.
-    fn bring_back(&mut self, GoneFolder { path, access, .. }: &GoneFolder) -> bool {
+    /// Create a folder that a merge has removed, as closed to others as it was, at `to` (its path
+    /// or [`OpenFolder::real`]). Returns it if its contents may go back into it.
+    fn bring_back(&mut self, folder: &GoneFolder, to: &Path) -> Option<File> {
+        let GoneFolder { path, access, .. } = folder;
         self.touch(path.parent());
-        if exists_nofollow(path) {
+        let mine = |dir: &File| {
+            // SAFETY: always succeeds.
+            let me = unsafe { libc::geteuid() };
+            dir.metadata().is_ok_and(|m| m.uid() == me)
+        };
+        let mut taken = || {
+            let why = "The folder could not be restored: another item has its name";
+            self.err(path, why);
+            None
+        };
+        if exists_nofollow(to) {
             // Someone else's, or one that lets others in, must not get what was in this one.
-            let same = open_dir(path).is_ok_and(|dir| {
-                // SAFETY: always succeeds.
-                let me = unsafe { libc::geteuid() };
-                dir.metadata().is_ok_and(|m| m.uid() == me)
-                    && ident::Access::of(&dir).is_ok_and(|now| now == *access)
-            });
-            if !same {
-                self.err(
-                    path,
-                    "The folder could not be restored: another item has its name",
-                );
-            }
-            return same;
+            return match open_dir(to) {
+                Ok(dir) if mine(&dir) && ident::Access::of(&dir).is_ok_and(|a| a == *access) => {
+                    Some(dir)
+                }
+                _ => taken(),
+            };
         }
-        if let Some(par) = path.parent() {
+        if let Some(par) = to.parent() {
             let _ = fs::create_dir_all(par);
         }
-        let made = fs::DirBuilder::new().mode(0o700).create(path);
-        if let Err(e) = made {
-            self.io_err(path, &e);
-            return false;
+        let made = fs::DirBuilder::new().mode(0o700).create(to);
+        let dir = match made.and_then(|()| open_dir(to)) {
+            Ok(dir) => dir,
+            Err(e) => {
+                self.io_err(path, &e);
+                return None;
+            }
+        };
+        // Another user may have put something else there already, if the folder around it lets them.
+        // (Their number is no sign of that elsewhere: some network drives have other ones.)
+        let shared = to.parent().is_none_or(|par| {
+            let mode = fs::metadata(par).map(|m| m.mode());
+            mode.is_ok_and(|m| m & 0o022 != 0)
+        });
+        let empty = fs::read_dir(ident::open_path(&dir)).is_ok_and(|mut i| i.next().is_none());
+        if shared && !mine(&dir) || !empty {
+            return taken();
         }
         self.progressed = true;
-        if let Err(e) = open_dir(path).and_then(|dir| access.give_to(&dir)) {
+        if let Err(e) = access.give_to(&dir) {
             // (it is only open to the user then)
             self.err(
                 path,
                 format!("Permissions could not be preserved: {}", io_msg(&e)),
             );
         }
-        true
+        Some(dir)
     }
 
     // ----- rename ------------------------------------------------------------------------
@@ -5015,6 +5075,49 @@ mod tests {
             assert_eq!(t.p("src/d/private/empty").exists(), fits);
         }
         assert!(!t.p("src/d/private/f").exists());
+        // Another user exchanges the folder as soon as it is back.
+        let count = 20;
+        let theirs = t.p("src/theirs");
+        for _ in 0..30 {
+            for i in 0..count {
+                write(&t.p(&format!("src/m/f{i}")), "secret");
+            }
+            fs::create_dir_all(t.p("dst/m")).unwrap();
+            let id = s.submit(OpRequest::Move {
+                sources: vec![t.p("src/m")],
+                dest_dir: t.p("dst"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            write(&theirs.join("theirs"), ""); // (the test can't make it belong to someone else)
+            let (m, aside) = (t.p("src/m"), t.p("src/aside"));
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        if fs::rename(&m, &aside).is_ok() {
+                            fs::rename(&theirs, &m).unwrap();
+                            break;
+                        }
+                    }
+                });
+                let id = s.undo(d.undo.unwrap());
+                wait_with(&mut s, id, &[]);
+                stop.store(true, Ordering::Relaxed);
+            });
+            let files = |dir: &Path| {
+                let inside = fs::read_dir(dir).into_iter().flatten().flatten();
+                inside.filter(|e| e.file_name() != "theirs").count()
+            };
+            if aside.exists() {
+                assert_eq!(files(&m), 0, "in the wrong folder");
+            }
+            let safe = files(&aside) + files(&t.p("dst/m")) + files(&m);
+            assert_eq!(safe, count);
+            for dir in [&m, &aside, &theirs, &t.p("dst/m")] {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
         // a file has taken the name of the removed folder
         let id = s.submit(OpRequest::Move {
             sources: vec![t.p("src/none")],
