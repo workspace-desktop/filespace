@@ -114,7 +114,7 @@ pub struct CockpitApp {
     user_dirty: bool,
     cfg_dirty: bool,
     last_save: Instant,
-    last_layout: Option<crate::workspace::Layout>,
+    stores: config::Stores,
     /// Templates enter inline rename. Convert and Trim select their outputs.
     result_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
     /// A pinned Inspector follows its conversion even if the output extension changes.
@@ -152,15 +152,17 @@ impl CockpitApp {
         start: Option<PathBuf>,
         egui_fonts: bool,
     ) -> CockpitApp {
-        let (mut cfg, cfg_err): (Config, _) = config::load_config(&config::config_path());
+        let (stores, cfg_loaded, user_loaded, session_loaded) =
+            config::Stores::open(&config::config_dir());
+        let mut cfg = cfg_loaded.value;
         let cfg_migrated = cfg.migrate_appearance();
         // the first reading takes a few ms; waiting briefly avoids a flash of the fallback theme
         let mut desktop_watcher = crate::desktop::DesktopWatcher::new(ctx.clone());
         let desktop = desktop_watcher
             .wait_first(Duration::from_millis(300))
             .unwrap_or_default();
-        let (user, user_err): (UserData, _) = config::load_json(&config::userdata_path());
-        let (session, _): (Session, _) = config::load_json(&config::session_path());
+        let user = user_loaded.value;
+        let session = session_loaded.value;
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let ws = match (
@@ -220,10 +222,10 @@ impl CockpitApp {
             applied_cfg: None,
             desktop: desktop.clone(),
             desktop_watcher,
-            user_dirty: false,
-            cfg_dirty: cfg_migrated,
+            user_dirty: user_loaded.rewrite,
+            cfg_dirty: cfg_migrated || cfg_loaded.rewrite,
             last_save: Instant::now(),
-            last_layout: None,
+            stores,
             result_tabs: Default::default(),
             pinned_conversions: Default::default(),
             cut_jobs: Default::default(),
@@ -245,7 +247,14 @@ impl CockpitApp {
             ui::install_desktop_fonts(&ctx, &desktop);
         }
         app.assets.icons.set_theme(&desktop.icon_theme);
-        for err in [cfg_err, user_err].into_iter().flatten() {
+        for err in [
+            cfg_loaded.message,
+            user_loaded.message,
+            session_loaded.message,
+        ]
+        .into_iter()
+        .flatten()
+        {
             app.toast_err(err);
         }
         let ids: Vec<TabId> = app.ws.all_tabs().map(|t| t.id).collect();
@@ -1432,7 +1441,7 @@ impl CockpitApp {
                 });
             }
             ClearRecents => {
-                self.user.recents.clear();
+                self.user.clear_recents();
                 self.user_dirty = true;
                 self.toast("Recent locations cleared");
             }
@@ -2529,7 +2538,9 @@ impl CockpitApp {
         }
     }
 
+    /// Writes run on a background thread (see `config::Store`); `force` (exit) waits for them.
     fn save_state(&mut self, force: bool) {
+        self.finish_saves(force);
         if !force && self.last_save.elapsed() < Duration::from_secs(5) {
             if self.arrangements.dirty || self.arrangement_writer.busy() {
                 self.egui_ctx.request_repaint_after(
@@ -2550,31 +2561,35 @@ impl CockpitApp {
         if self.arrangement_writer.busy() {
             self.egui_ctx.request_repaint_after(Duration::from_secs(5));
         }
-        // dirty flags are only cleared after a successful write, so failures are retried
-        if self.cfg_dirty {
-            match config::save_json(&config::config_path(), &self.cfg) {
-                Ok(()) => self.cfg_dirty = false,
-                Err(e) => self.toast_err(format!("Could not save options: {e}")),
-            }
+        // dirty flags are set again if a write fails, so failures are retried
+        if self.cfg_dirty && self.stores.config.start(&self.cfg) {
+            self.cfg_dirty = false;
         }
-        if self.user_dirty {
-            match config::save_json(&config::userdata_path(), &self.user) {
-                Ok(()) => self.user_dirty = false,
-                Err(e) => self.toast_err(format!("Could not save bookmarks: {e}")),
-            }
+        if self.user_dirty && self.stores.user.start(&self.user) {
+            self.user_dirty = false;
         }
-        let layout = self.ws.layout();
-        if self.last_layout.as_ref() != Some(&layout)
-            && config::save_json(
-                &config::session_path(),
-                &Session {
-                    layout: Some(layout.clone()),
-                },
-            )
-            .is_ok()
-        {
-            self.last_layout = Some(layout);
+        let session = Session {
+            layout: Some(self.ws.layout()),
+        };
+        if *self.stores.session.base() != session {
+            self.stores.session.start(&session);
         }
+        if force {
+            self.finish_saves(true);
+        }
+    }
+
+    fn finish_saves(&mut self, wait: bool) {
+        if let Some(Err(e)) = self.stores.config.finish(wait) {
+            self.cfg_dirty = true;
+            self.toast_err(format!("Could not save options: {e}"));
+        }
+        if let Some(Err(e)) = self.stores.user.finish(wait) {
+            self.user_dirty = true;
+            self.toast_err(format!("Could not save bookmarks: {e}"));
+        }
+        // a failed session write is retried while the layout differs from the saved one
+        let _ = self.stores.session.finish(wait);
     }
 
     // ------------------------------------------------------------------ drawing
