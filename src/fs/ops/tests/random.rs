@@ -407,11 +407,13 @@ fn targets_of(req: &OpRequest) -> Vec<PathBuf> {
     }
 }
 
-/// What another program does meanwhile: creates and renames files. Returns the numbers it wrote and where.
+/// What another program does meanwhile: it creates files and renames those it has made, also
+/// earlier ones (unless `only_new`). Returns the numbers of the ones it handled and where they are.
 fn disturb(
     mut rng: Rng,
     dirs: Vec<PathBuf>,
     first: u64,
+    only_new: bool,
     stop: Arc<AtomicBool>,
 ) -> BTreeMap<u64, PathBuf> {
     let mut written = BTreeMap::new();
@@ -430,10 +432,15 @@ fn disturb(
         }
         if rng.chance(50) {
             let to = rng.pick(&dirs).join(format!("moved {}", rng.below(5)));
-            if rename_noreplace(&p, &to).is_ok()
-                && let Some(at) = written.values_mut().find(|at| **at == p)
+            let new = written.iter().find(|(_, at)| **at == p).map(|(n, _)| *n);
+            let number = new.or_else(|| match read_item(&p) {
+                Some(Item::File(n)) if !only_new => Some(n),
+                _ => None,
+            });
+            if let Some(n) = number
+                && rename_noreplace(&p, &to).is_ok()
             {
-                *at = to;
+                written.insert(n, to);
             }
         }
         std::thread::sleep(Duration::from_micros(rng.next() % 800));
@@ -594,7 +601,8 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         w.next += 1000;
         let (rng, first, stop) = (Rng(w.rng.next()), w.next, stop.clone());
         w.next += 1000;
-        std::thread::spawn(move || disturb(rng, dirs, first, stop))
+        // (what is expected after a kill can't tell where an earlier file went)
+        std::thread::spawn(move || disturb(rng, dirs, first, killed, stop))
     });
 
     let cancel_after = w
@@ -706,12 +714,9 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
     let mut must = had.clone();
     if disturbed {
         // (what the other program put into a folder that is being deleted for good goes too)
-        must.extend(
-            written
-                .iter()
-                .filter(|(_, at)| !gone.iter().any(|g| at.starts_with(g)))
-                .map(|(n, _)| n),
-        );
+        let goes = |at: &PathBuf| gone.iter().any(|g| at.starts_with(g));
+        may_go.extend(written.iter().filter(|(_, at)| goes(at)).map(|(n, _)| *n));
+        must.extend(written.keys());
         log += &format!("\n  written meanwhile: {written:?}");
     }
     check(&after, &log, &may_go, &must);

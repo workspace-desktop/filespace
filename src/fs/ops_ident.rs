@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
 ///
@@ -56,43 +57,70 @@ impl Ident {
     }
 }
 
-/// Has any program the regular file `p` open for writing? `false` if that can't be found out (the
-/// file belongs to someone else, or its file system has no leases).
+/// Is another program still writing to the regular file `p`?
 pub fn open_for_writing(p: &Path) -> bool {
     // (a program that has just closed the file keeps it open for a moment longer if it was
     // starting another program at that time)
-    (0..5).all(|n| {
-        std::thread::sleep(std::time::Duration::from_millis(10 * n));
-        has_writer(p)
-    })
+    for n in 0..5 {
+        std::thread::sleep(Duration::from_millis(10 * n));
+        match has_writer(p) {
+            Some(true) => {}
+            Some(false) => return false,
+            None => return still_changes(p),
+        }
+    }
+    true
 }
 
-fn has_writer(p: &Path) -> bool {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(f) = File::options()
+fn open_to_look(p: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(p)
-    else {
-        return false;
-    };
+}
+
+/// Has any program the file open for writing? `None` if the kernel can't tell: the file belongs to
+/// someone else, or it is on a drive without leases or on a network drive.
+fn has_writer(p: &Path) -> Option<bool> {
+    let f = open_to_look(p).ok()?;
     let fd = f.as_raw_fd();
     const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
     // A read lease is refused while there is a writer. A program that opens the file for writing
     // while we hold it makes the kernel send us a signal: SIGURG, which has no effect, instead of
     // SIGIO, which would end Cockpit.
     // SAFETY: plain fcntl calls on a descriptor we own
-    unsafe {
+    let refused = unsafe {
         if libc::fcntl(fd, F_SETSIG, libc::SIGURG) == -1 {
-            return false;
+            return None;
         }
-        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) == -1 {
-            return io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) != -1 {
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+            return Some(false);
         }
-        libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+        io::Error::last_os_error().raw_os_error()
+    };
+    // NFS and SMB also say EAGAIN when the server hasn't promised us that nobody else writes
+    const NFS: i64 = 0x6969;
+    const SMB: [i64; 2] = [0xFF53_4D42, 0xFE53_4D42];
+    // SAFETY: a descriptor we own and a properly sized, writable struct
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::fstatfs(fd, &mut st) } == 0;
+    let kind = st.f_type as i64;
+    (refused == Some(libc::EAGAIN) && known && kind != NFS && !SMB.contains(&kind)).then_some(true)
+}
+
+/// Found out by watching: was the file changed just now, and does it change again?
+fn still_changes(p: &Path) -> bool {
+    const QUIET: Duration = Duration::from_secs(2);
+    // (opening the file makes a network drive ask its server for the current state)
+    let modified = || open_to_look(p)?.metadata()?.modified();
+    let Ok(before) = modified() else { return false };
+    let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    if age >= QUIET {
+        return false;
     }
-    false
+    std::thread::sleep(QUIET);
+    modified().is_ok_and(|now| now != before)
 }
 
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
@@ -622,6 +650,42 @@ mod tests {
             v.extend(id.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn a_file_that_keeps_changing_counts_as_being_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, done, download) = (
+            temp.path().join("old"),
+            temp.path().join("done"),
+            temp.path().join("download"),
+        );
+        let hour = Duration::from_secs(3600);
+        for (p, at) in [
+            (&old, std::time::SystemTime::now() - hour),
+            (&done, std::time::SystemTime::now() + hour), // (a camera's clock)
+        ] {
+            File::create(p).unwrap().set_modified(at).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert!(!still_changes(&old) && !still_changes(&done));
+        assert!(!still_changes(&temp.path().join("gone")));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited for nothing"
+        );
+
+        fs::write(&done, "x").unwrap();
+        let mut f = File::create(&download).unwrap();
+        std::thread::scope(|s| {
+            let watched = s.spawn(|| still_changes(&download));
+            let finished = s.spawn(|| still_changes(&done));
+            while !watched.is_finished() {
+                std::io::Write::write_all(&mut f, b"more").unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(watched.join().unwrap() && !finished.join().unwrap());
+        });
     }
 
     #[test]
