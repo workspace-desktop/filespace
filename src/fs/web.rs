@@ -510,6 +510,7 @@ pub fn block_network() -> std::io::Result<()> {
 }
 
 /// Set a filter for the calling thread, and the threads and processes it starts from then on.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn install(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
     let program = libc::sock_fprog {
         len: filter.len() as u16,
@@ -530,11 +531,10 @@ fn install(filter: &mut [libc::sock_filter]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// There is no filter for other processors. There the tools only have their own list of
-/// protocols that a file may use.
+/// There is no filter for other processors, so the tools do not start there.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn block_network() -> std::io::Result<()> {
-    Ok(())
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// Let every later [`block_network`] of the calling thread, and of what it starts, fail as on
