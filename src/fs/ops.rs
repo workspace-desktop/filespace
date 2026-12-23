@@ -163,8 +163,8 @@ pub struct JobStatus {
     pub errors: Vec<(PathBuf, String)>,
     pub skipped: Vec<PathBuf>,
     /// Items that were to be moved to the Trash and stayed, because their drive has no usable one
-    /// (also among the errors). The UI offers to delete them permanently.
-    pub no_trash: Vec<PathBuf>,
+    /// (also among the errors), as they were selected. The UI offers to delete them permanently.
+    pub(crate) no_trash: SelectedSources,
 }
 
 /// The exact trash entry an item went to (recorded at trash time), so undo restores that
@@ -254,7 +254,7 @@ fn snapshot_sources<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Selecti
 }
 
 /// Files offered for a later user decision, with their identities at the time of the offer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SelectedSources {
     paths: Vec<PathBuf>,
     identities: Selection,
@@ -400,7 +400,7 @@ impl OpService {
             current: String::new(),
             errors: Vec::new(),
             skipped: Vec::new(),
-            no_trash: Vec::new(),
+            no_trash: Default::default(),
         };
         self.shared.lock().push(Slot {
             status,
@@ -2187,7 +2187,10 @@ impl<'a> Runner<'a> {
                         done.push((p.clone(), recorded));
                     }
                     Err(m) if m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE) => {
-                        self.st.no_trash.push(p.clone());
+                        // (what is at `p` when the user answers can be another file by then)
+                        let selected = self.selected.get(p).copied().flatten();
+                        self.st.no_trash.paths.push(p.clone());
+                        self.st.no_trash.identities.insert(p.clone(), selected);
                         self.err(p, m);
                     }
                     Err(m) => self.err(p, format!("Could not move to Trash: {m}")),
@@ -4068,7 +4071,7 @@ mod tests {
             current: String::new(),
             errors: Vec::new(),
             skipped: Vec::new(),
-            no_trash: Vec::new(),
+            no_trash: Default::default(),
         };
         Runner::new(&job, shared, ctx, st)
     }
@@ -4704,12 +4707,26 @@ mod tests {
         });
         let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
-        assert!(d.status.no_trash.is_empty());
+        assert!(d.status.no_trash.paths.is_empty());
         let paths = vec![t.p("src/notrash.txt"), t.p("src/a.txt")];
         let d = run(&mut s, OpRequest::Trash { paths });
-        assert_eq!(d.status.no_trash, [t.p("src/notrash.txt")]);
+        assert_eq!(d.status.no_trash.paths, [t.p("src/notrash.txt")]);
         assert_eq!(d.status.errors.len(), 1);
         assert!(t.p("src/notrash.txt").exists() && !t.p("src/a.txt").exists());
+        // the offer is about that file, not about one that takes its place later
+        let offered = d.status.no_trash;
+        let delete = |s: &mut OpService| {
+            let id = s.submit_selected(offered.clone(), |paths| OpRequest::Delete { paths });
+            wait_with(s, id, &[])
+        };
+        fs::rename(t.p("src/notrash.txt"), t.p("src/kept.txt")).unwrap();
+        write(&t.p("src/notrash.txt"), "new");
+        let d = delete(&mut s);
+        assert!(d.status.errors[0].1.contains(CHANGED_MSG));
+        assert_eq!(read(&t.p("src/notrash.txt")), "new");
+        fs::rename(t.p("src/kept.txt"), t.p("src/notrash.txt")).unwrap();
+        assert_eq!(delete(&mut s).state, JobState::Completed);
+        assert!(!t.p("src/notrash.txt").exists());
     }
 
     // ----- 19. recursive deletion never crosses into another file system ----------------------------

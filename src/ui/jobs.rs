@@ -542,7 +542,7 @@ mod tests {
             current: String::new(),
             errors: vec![],
             skipped: vec![],
-            no_trash: vec![],
+            no_trash: Default::default(),
         }
     }
 

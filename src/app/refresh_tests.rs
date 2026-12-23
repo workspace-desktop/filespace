@@ -612,9 +612,10 @@ fn offers_to_delete_wait_and_need_a_click() {
     };
     let (one, two) = (profile.join("one"), profile.join("two"));
     app.popup = Some(Popup::Palette(Default::default()));
-    app.offer_deletion(Vec::new());
-    app.offer_deletion(vec![one.clone()]);
-    app.offer_deletion(vec![two.clone()]);
+    let item = |path: &PathBuf| SelectedSources::capture(vec![path.clone()]);
+    app.offer_deletion(Default::default());
+    app.offer_deletion(item(&one));
+    app.offer_deletion(item(&two));
     app.next_prompt();
     assert!(matches!(app.popup, Some(Popup::Palette(_))));
     for path in [&one, &two] {
@@ -709,7 +710,7 @@ fn offers_to_delete_wait_and_need_a_click() {
         }
     };
     asked(&app, Some("1"));
-    app.offer_deletion(vec![one.clone()]);
+    app.offer_deletion(item(&one));
     frame(&mut app, 0.05, None);
     let (_, texts) = frame(&mut app, 0.05, None);
     assert!(app.popup.is_none(), "one question at a time");
@@ -752,27 +753,29 @@ fn offers_to_delete_wait_and_need_a_click() {
         }
         paths
     };
-    for key in [Key::Tab, Key::Enter, Key::Tab, Key::Space].repeat(4) {
-        if app.popup.is_none() {
-            app.offer_deletion(vec![one.clone()]);
-            app.offer_deletion(vec![two.clone()]);
-            frame(&mut app, 0.05, None);
-        }
-        for pressed in [true, true, false] {
-            let mut event = press(key);
-            if let egui::Event::Key { pressed: p, .. } = &mut event {
-                *p = pressed;
+    for (tabs, key) in (0..4).flat_map(|n| [(n, Key::Enter), (n, Key::Space)]) {
+        app.popup = None;
+        app.prompts.clear();
+        app.offer_deletion(item(&one));
+        app.offer_deletion(item(&two));
+        frame(&mut app, 0.05, None);
+        for key in std::iter::repeat_n(Key::Tab, tabs).chain([key]) {
+            for down in [true, false] {
+                let mut event = press(key);
+                if let egui::Event::Key { pressed, .. } = &mut event {
+                    *pressed = down;
+                }
+                let (actions, _) = frame(&mut app, 0.05, Some(event));
+                assert!(accepted(actions).is_empty(), "{key:?} after {tabs} tabs");
             }
-            let (actions, _) = frame(&mut app, 0.05, Some(event));
-            assert!(accepted(actions).is_empty(), "confirmed with {key:?}");
         }
     }
 
     // and a double click confirms one of them, not the next one as well
     app.popup = None;
     app.prompts.clear();
-    app.offer_deletion(vec![one.clone()]);
-    app.offer_deletion(vec![two.clone()]);
+    app.offer_deletion(item(&one));
+    app.offer_deletion(item(&two));
     frame(&mut app, 1., None);
     let (_, texts) = frame(&mut app, 0.05, None);
     let delete = button(&texts, "Delete Permanently").unwrap();

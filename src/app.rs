@@ -2150,7 +2150,9 @@ impl CockpitApp {
                 self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
-            self.offer_deletion(job.as_ref().map(|j| j.no_trash.clone()).unwrap_or_default());
+            if let Some(job) = &job {
+                self.offer_deletion(job.no_trash.clone());
+            }
             match state {
                 JobState::Failed(msg) => self.toast_err(msg),
                 JobState::Partial => {
@@ -2178,9 +2180,9 @@ impl CockpitApp {
         self.assets.poll();
     }
 
-    /// Offer to delete `paths` permanently, because they cannot go to the Trash.
-    fn offer_deletion(&mut self, paths: Vec<PathBuf>) {
-        let what = match paths.as_slice() {
+    /// Offer to delete `items` permanently, because they cannot go to the Trash.
+    fn offer_deletion(&mut self, items: SelectedSources) {
+        let what = match items.paths() {
             [] => return,
             [one] => format!(
                 "\"{}\"",
@@ -2191,7 +2193,7 @@ impl CockpitApp {
         self.prompts.push_back(Dialog::Confirm {
             title: "Delete Permanently".into(),
             message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
-            then: Action::DeletePaths(SelectedSources::capture(paths)),
+            then: Action::DeletePaths(items),
             enter: false,
         });
     }

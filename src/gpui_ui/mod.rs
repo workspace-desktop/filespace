@@ -132,7 +132,9 @@ impl Cockpit {
             }),
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit(window, cx);
+                    if this.enter_submits() {
+                        this.submit(window, cx);
+                    }
                 } else {
                     if matches!(event, InputEvent::Change) {
                         this.modal_index = 0;
@@ -480,11 +482,7 @@ impl Cockpit {
                     || e.keystroke.modifiers.control)
             {
                 cx.stop_propagation();
-                use crate::ui::dialogs::Dialog;
-                if !matches!(
-                    self.modal,
-                    Some(dialogs::Modal::Dialog(Dialog::Confirm { enter: false, .. }))
-                ) {
+                if self.enter_submits() {
                     self.submit(window, cx);
                 }
                 return;
