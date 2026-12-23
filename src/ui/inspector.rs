@@ -170,16 +170,17 @@ impl Playback {
         self.visual_seek = None;
     }
 
-    /// The player for a file or web address, which starts if there is none yet.
+    /// The player for a file or web address, which starts if there is none yet. `web` holds the
+    /// servers that a file leads to, once the user agreed to them.
     fn start(
         &mut self,
         ctx: &egui::Context,
         sh: &Shared,
         path: &Path,
         video: bool,
-        web: bool,
+        web: Option<&[String]>,
     ) -> &crate::ui::media::Player {
-        self.web = web;
+        self.web = web.is_some();
         let volume = *self.volume.get_or_insert(70.);
         self.player.get_or_insert_with(|| {
             let options = crate::ui::media::StartOptions {
@@ -188,7 +189,8 @@ impl Playback {
                 playing: self.playing,
                 volume,
                 decoder_threads: 2,
-                web,
+                web: web.is_some(),
+                hosts: web.unwrap_or_default().to_vec(),
             };
             crate::ui::media::Player::start(ctx, path.into(), options)
         })
@@ -1645,7 +1647,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                 .midi_soundfont
                 .clone_from(&sh.cfg.midi_soundfont);
         }
-        let (video, web) = (kind == MediaKind::Video, !hosts.is_empty());
+        let web = (!hosts.is_empty()).then_some(hosts);
+        let video = kind == MediaKind::Video;
         state.playback.start(&ctx, sh, &path, video, web).status()
     });
     let (max_slots, max_neighbors) = sh.cfg.audio_preload_limits();
@@ -1885,7 +1888,7 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
             let playback = &mut state.playback;
             playback.playing |= playback.player.is_none();
             let path = Path::new(address.as_str());
-            let status = playback.start(&ctx, sh, path, true, true).status();
+            let status = playback.start(&ctx, sh, path, true, Some(&[])).status();
             let video = MediaKind::Video;
             player_view(ui, playback, sh, &status, video, None, None, None);
             return;
@@ -2087,7 +2090,7 @@ fn playlist_view(
                 });
             }
             WebEntry::Play(target) => {
-                let web = !hosts.is_empty();
+                let web = (!hosts.is_empty()).then_some(&hosts[..]);
                 let mut status = playback.start(&ctx, sh, target, true, web).status();
                 ended = playback.playing && status.eof;
                 // Without a title of its own, mpv names the file.

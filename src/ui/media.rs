@@ -154,6 +154,8 @@ pub struct Player {
     tx: crossbeam_channel::Sender<Command>,
     status: Arc<Mutex<Status>>,
     stop: Arc<AtomicBool>,
+    /// What plays instead of a file that leads to the web.
+    copy: Arc<Mutex<Option<tempfile::TempDir>>>,
 }
 
 impl Player {
@@ -174,6 +176,8 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         let (out, cancelled, ctx) = (status.clone(), stop.clone(), ctx.clone());
         let failed = status.clone();
+        let copy = Arc::new(Mutex::new(None));
+        let kept = copy.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("inspector-player".into())
             .spawn(move || {
@@ -182,11 +186,14 @@ impl Player {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let res = if use_helper_process() {
-                    run_via_helper(&ctx, path, opts, rx, &out, &cancelled)
-                } else {
-                    run(&ctx, path, opts, rx, &out, &cancelled)
-                };
+                let res = as_agreed(path, opts).and_then(|(path, opts, folder)| {
+                    *kept.lock().unwrap_or_else(|e| e.into_inner()) = folder;
+                    if use_helper_process() {
+                        run_via_helper(&ctx, path, opts, rx, &out, &cancelled)
+                    } else {
+                        run(&ctx, path, opts, rx, &out, &cancelled)
+                    }
+                });
                 if let Err(error) = res {
                     out.lock().unwrap_or_else(|e| e.into_inner()).error = Some(error);
                     crate::ui::wake::request(&ctx);
@@ -195,7 +202,12 @@ impl Player {
         {
             failed.lock().unwrap().error = Some(format!("Could not start player: {e}"));
         }
-        Self { tx, status, stop }
+        Self {
+            tx,
+            status,
+            stop,
+            copy,
+        }
     }
     #[cfg(test)]
     pub(super) fn with_test_status(status: Status) -> Self {
@@ -210,6 +222,7 @@ impl Player {
                 tx,
                 status: Arc::new(Mutex::new(status)),
                 stop: Default::default(),
+                copy: Default::default(),
             },
             rx,
         )
@@ -241,7 +254,26 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // Not left to the thread, which may not get to it when Cockpit closes.
+        self.copy.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
+}
+
+/// Give a local file access to the web only for the servers that the user agreed to.
+fn as_agreed(
+    path: PathBuf,
+    mut options: StartOptions,
+) -> Result<(PathBuf, StartOptions, Option<tempfile::TempDir>), String> {
+    if !options.web || path.to_str().and_then(Address::parse).is_some() {
+        return Ok((path, options, None));
+    }
+    Ok(match playlist::copy_stream(&path, &options.hosts)? {
+        Some((folder, copy)) => (copy, options, Some(folder)),
+        None => {
+            options.web = false;
+            (path, options, None)
+        }
+    })
 }
 
 // C ABI definitions from mpv/client.h and mpv/render.h. Each pointer stays on the
@@ -674,6 +706,8 @@ pub struct StartOptions {
     /// The user agreed to connect to the web for this. Without it, nothing the file refers
     /// to can reach the network.
     pub web: bool,
+    /// The servers that a local stream named when the user agreed.
+    pub hosts: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1671,6 +1705,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_gets_the_web_only_for_what_was_agreed_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("live.m3u8");
+        let options = |web: bool| StartOptions {
+            web,
+            hosts: vec!["a.test".to_owned()],
+            ..Default::default()
+        };
+        let stream = |line: &str| {
+            let text = format!("#EXTM3U\n#EXT-X-TARGETDURATION:4\n{line}\n");
+            std::fs::write(&file, text).unwrap();
+            as_agreed(file.clone(), options(true))
+        };
+        let (path, agreed, folder) = stream("http://a.test/1.ts").unwrap();
+        assert!(agreed.web && path.starts_with(folder.unwrap().path()));
+        assert!(stream("http://b.test/1.ts").is_err());
+        let (path, agreed, folder) = stream("1.ts").unwrap();
+        assert!(!agreed.web && path == file && folder.is_none());
+
+        // A web address plays as it is, and a file without permission stays without it.
+        let address = PathBuf::from("https://a.test/live");
+        let (path, agreed, _) = as_agreed(address.clone(), options(true)).unwrap();
+        assert!(agreed.web && path == address);
+        assert!(stream("http://b.test/1.ts").is_err());
+        let (path, agreed, _) = as_agreed(file.clone(), options(false)).unwrap();
+        assert!(!agreed.web && path == file);
+    }
+
+    #[test]
     fn start_request_roundtrips_non_utf8_paths() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
@@ -1690,6 +1753,7 @@ mod tests {
                 volume: 0.5,
                 decoder_threads: 2,
                 web: false,
+                hosts: Vec::new(),
             },
         };
         let mut buf = Vec::new();

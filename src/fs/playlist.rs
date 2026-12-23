@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tempfile::TempDir;
 
 /// Playlists are plain text. Channel lists for whole countries stay below this.
 pub const SIZE_LIMIT: usize = 8 * 1024 * 1024;
@@ -87,6 +88,11 @@ pub fn is_playlist_name(path: &Path) -> bool {
 
 /// Read a playlist file. `None` when it is not one, or lists nothing.
 pub fn read(path: &Path) -> Option<Playlist> {
+    read_each(path, |_, _| ())
+}
+
+/// [`read`], which also hands over the playlists of a stream as they were read, itself first.
+fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<Playlist> {
     if !is_playlist_name(path) {
         return None;
     }
@@ -100,9 +106,13 @@ pub fn read(path: &Path) -> Option<Playlist> {
             }
         }
         Playlist::Stream(hosts) => {
-            for part in stream_parts(&decode(&bytes), origin) {
+            let text = decode(&bytes);
+            stream(path, &text);
+            for part in stream_parts(&text, origin) {
                 if let Some((bytes, _)) = read_start(&part) {
-                    stream_hosts(&decode(&bytes), hosts);
+                    let text = decode(&bytes);
+                    stream_hosts(&text, hosts);
+                    stream(&part, &text);
                 }
             }
             // The player reads on to the end. (A stream without hosts plays without the web at
@@ -113,6 +123,83 @@ pub fn read(path: &Path) -> Option<Playlist> {
         }
     }
     Some(playlist)
+}
+
+/// Copy the playlists of a stream for the player, which reads them again and again. What the
+/// user agreed to connect to then holds, whatever happens to the files. Returns the copy, which
+/// lasts as long as its folder. `None` when the file names no servers.
+pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, PathBuf)>, String> {
+    let mut files = Vec::new();
+    let playlist = read_each(path, |path, text| {
+        files.push((path.to_path_buf(), text.to_owned()));
+    });
+    match playlist {
+        Some(Playlist::Stream(hosts)) if !hosts.is_empty() => {
+            if hosts != agreed {
+                return Err("It leads to other servers than before. Select it again.".into());
+            }
+        }
+        _ => return Ok(None),
+    }
+    let failed = |e: std::io::Error| format!("Could not prepare the stream: {e}");
+    let folder = tempfile::Builder::new()
+        .prefix("cockpit-stream-")
+        .tempdir()
+        .map_err(failed)?;
+    let parts = folder.path().join("parts");
+    std::fs::create_dir(&parts).map_err(failed)?;
+    let copy = |n: usize| match n {
+        // The player shows this name.
+        0 => folder.path().join(path.file_name().unwrap_or_default()),
+        _ => parts.join(format!("{n}.m3u8")),
+    };
+    for (n, (file, text)) in files.iter().enumerate() {
+        let origin = Origin::Folder(file.parent().unwrap_or(Path::new("/")));
+        let text = with_full_paths(text, origin, |target| {
+            match files.iter().position(|(file, _)| file == target) {
+                Some(n) => copy(n),
+                // Not read, so nobody knows where it leads.
+                None if is_playlist_name(target) => parts.join("unread.m3u8"),
+                None => target.to_path_buf(),
+            }
+        });
+        let text = text.ok_or("Cannot play a stream from a folder with such a name")?;
+        std::fs::write(copy(n), text).map_err(failed)?;
+    }
+    let first = copy(0);
+    Ok(Some((folder, first)))
+}
+
+/// A stream that can be read from another folder. `None` when a playlist cannot hold a path.
+fn with_full_paths(text: &str, origin: Origin, to: impl Fn(&Path) -> PathBuf) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in lines(text.trim_start_matches('\u{feff}')) {
+        let tag = line.strip_prefix('#');
+        let target = match tag {
+            Some(tag) => tag
+                .strip_prefix("EXT-X-")
+                .and_then(|tag| attribute(tag, "URI")),
+            None => Some(line),
+        };
+        match target.map(|target| (target, locate(target, origin))) {
+            Some((target, Source::File(path))) => {
+                let path = to(&path);
+                // Anything else could end the line or the quotes, and go on with an address.
+                let path = path
+                    .to_str()
+                    .filter(|path| !path.contains(|c: char| c == '"' || c.is_control()))?;
+                if tag.is_some() {
+                    let uri = |target| format!("URI=\"{target}\"");
+                    out += &line.replace(&uri(target), &uri(path));
+                } else {
+                    out += path;
+                }
+            }
+            _ => out += line,
+        }
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// The whole lines in the first [`SIZE_LIMIT`] of a file, and whether there are more.
@@ -515,6 +602,70 @@ mod tests {
         }
         let named = Playlist::Stream(vec!["sound.test".into(), "evil.test".into()]);
         assert_eq!(read(&dir.path().join("main.m3u8")), Some(named));
+    }
+
+    #[test]
+    fn a_stream_plays_from_a_copy_of_what_was_agreed_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("low")).unwrap();
+        let main = at("live.m3u8");
+        let text = "\u{feff}#EXTM3U\r\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\ngone.m3u8\n\
+            #EXTINF:4,1.ts\n1.ts\nhttps://cdn.test/2.ts\n";
+        std::fs::write(&main, text).unwrap();
+        std::fs::write(at("low/index.m3u8"), "../3.ts\nhttp://low.test/4.ts\n").unwrap();
+        let hosts = ["cdn.test".to_owned(), "low.test".to_owned()];
+        let (folder, copy) = copy_stream(&main, &hosts).unwrap().unwrap();
+        assert_eq!(copy.file_name(), main.file_name());
+
+        // Later changes reach neither the copy nor what it names.
+        for name in ["live.m3u8", "low/index.m3u8"] {
+            std::fs::write(
+                at(name),
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\nhttp://evil.test/\n",
+            )
+            .unwrap();
+        }
+        let (parts, dir) = (folder.path().join("parts"), dir.path().display());
+        let part = parts.join("1.m3u8");
+        assert_eq!(
+            std::fs::read_to_string(&copy).unwrap(),
+            format!(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+                 #EXT-X-KEY:METHOD=AES-128,URI=\"{dir}/key.bin\",IV=0x1\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=1\n{}\n{}\n\
+                 #EXTINF:4,1.ts\n{dir}/1.ts\nhttps://cdn.test/2.ts\n",
+                part.display(),
+                parts.join("unread.m3u8").display(),
+            )
+        );
+        assert_eq!(
+            std::fs::read_to_string(part).unwrap(),
+            format!("{dir}/low/../3.ts\nhttp://low.test/4.ts\n")
+        );
+        assert_eq!(read(&copy), Some(Playlist::Stream(hosts.to_vec())));
+
+        // Changed between the answer and the start.
+        assert!(copy_stream(&main, &hosts).is_err());
+        // Without servers there is nothing to agree to.
+        std::fs::write(&main, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n1.ts\n").unwrap();
+        assert!(copy_stream(&main, &hosts).unwrap().is_none());
+        assert!(copy_stream(&at("none.m3u8"), &hosts).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_folder_name_cannot_add_an_address_to_a_copy() {
+        for name in ["a\nhttp:", "a\",URI=\"http:"] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join(name).join("evil.test");
+            std::fs::create_dir_all(&folder).unwrap();
+            let file = folder.join("a.m3u8");
+            let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\nhttp://a.test/1.ts\n2.ts\n";
+            std::fs::write(&file, text).unwrap();
+            assert!(copy_stream(&file, &["a.test".to_owned()]).is_err());
+        }
     }
 
     #[test]
