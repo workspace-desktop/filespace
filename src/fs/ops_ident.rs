@@ -156,7 +156,7 @@ pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> i
         r => r?,
     }
     if force {
-        make_dirs_writable(&inside, &m);
+        make_dirs_writable(&dir, &inside);
         super::ops::refuse_other_fs(p)?;
     }
     if !fs::symlink_metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == id) {
@@ -193,18 +193,25 @@ fn taken() -> io::Error {
     io::Error::other("Another item has taken its place; nothing was deleted")
 }
 
-/// Make `p` (with metadata `m`) and the folders below it on the same file system writable.
-fn make_dirs_writable(p: &Path, m: &fs::Metadata) {
+/// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
+pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
+    let (_dir, inside) = pin_dir(p)?;
+    fs::set_permissions(inside, fs::Permissions::from_mode(mode))
+}
+
+/// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it on the
+/// same file system writable. Each is opened first, so nothing that takes its place is changed.
+fn make_dirs_writable(dir: &File, path: &Path) {
+    let Ok(m) = dir.metadata() else { return };
     let _ = fs::set_permissions(
-        p,
+        path,
         fs::Permissions::from_mode(m.permissions().mode() | 0o700),
     );
-    for e in fs::read_dir(p).into_iter().flatten().flatten() {
-        if let Ok(sub) = fs::symlink_metadata(e.path())
-            && sub.is_dir()
-            && sub.dev() == m.dev()
+    for e in fs::read_dir(path).into_iter().flatten().flatten() {
+        if let Ok((sub, path)) = pin_dir(&e.path())
+            && sub.metadata().is_ok_and(|s| s.dev() == m.dev())
         {
-            make_dirs_writable(&e.path(), &sub);
+            make_dirs_writable(&sub, &path);
         }
     }
 }

@@ -1784,7 +1784,7 @@ impl<'a> Runner<'a> {
                 man.folder = ident::made_dir(dst).ok();
             }
             // make sure we can fill it even if the source folder is read-only
-            let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
+            let _ = ident::set_dir_mode(dst, 0o700);
             let idx = man.entries.len();
             man.entries.push(Copied {
                 rel: rel.to_path_buf(),
@@ -1949,10 +1949,10 @@ impl<'a> Runner<'a> {
         }
         let mut ok = true;
         if !meta.file_type().is_symlink() {
-            let mode = fs::Permissions::from_mode(meta.mode() & 0o7777);
+            let mode = meta.mode() & 0o7777;
             let r = match files {
-                Some((_, w)) => w.set_permissions(mode),
-                None => fs::set_permissions(dst, mode),
+                Some((_, w)) => w.set_permissions(fs::Permissions::from_mode(mode)),
+                None => ident::set_dir_mode(dst, mode),
             };
             if let Err(e) = r
                 && !ident::lacks_unix_perms(dst)
@@ -4720,6 +4720,19 @@ mod tests {
         assert!(!t.p("aside").exists());
     }
 
+    fn exchange(a: &CString, b: &CString) {
+        // SAFETY: valid NUL-terminated strings that outlive the call
+        unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_EXCHANGE,
+            )
+        };
+    }
+
     /// Another user of a shared folder can exchange the names of two folders at any moment.
     #[test]
     fn a_folder_exchanged_while_deleting_survives() {
@@ -4745,16 +4758,7 @@ mod tests {
             std::thread::scope(|s| {
                 s.spawn(|| {
                     while !stop.load(Ordering::Relaxed) {
-                        // SAFETY: valid NUL-terminated strings that outlive the call
-                        unsafe {
-                            libc::renameat2(
-                                libc::AT_FDCWD,
-                                a.as_ptr(),
-                                libc::AT_FDCWD,
-                                b.as_ptr(),
-                                libc::RENAME_EXCHANGE,
-                            )
-                        };
+                        exchange(&a, &b);
                     }
                 });
                 std::thread::sleep(Duration::from_micros(200)); // (the exchanging has begun)
@@ -4765,6 +4769,41 @@ mod tests {
             deleted += usize::from(count(&t.0, b"ours") == 0);
         }
         assert!(deleted > 0, "never deleted anything");
+    }
+
+    /// Another user of a shared folder can put a link in the place of a folder at any moment.
+    #[test]
+    fn permissions_are_not_changed_through_links() {
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        let chmod = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        let t = TempDir::new("links");
+        let private = t.p("private");
+        fs::create_dir(&private).unwrap();
+        chmod(&private, 0o500).unwrap();
+        symlink(&private, t.p("link")).unwrap();
+        assert!(ident::set_dir_mode(&t.p("link"), 0o755).is_err());
+        assert_eq!(mode(&private), 0o500);
+
+        for round in 0..150 {
+            let (tmp, link) = (t.p(&format!("tmp{round}")), t.p(&format!("link{round}")));
+            let child = tmp.join("child");
+            fs::create_dir_all(&child).unwrap();
+            chmod(&child, 0o777).unwrap();
+            symlink(&private, &link).unwrap();
+            let (a, b) = (cstr(&child).unwrap(), cstr(&link).unwrap());
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        exchange(&a, &b);
+                    }
+                });
+                std::thread::sleep(Duration::from_micros(200)); // (the exchanging has begun)
+                let _ = ident::remove_dir_tree(&tmp, None, true);
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(mode(&private), 0o500);
+        }
     }
 
     #[test]
