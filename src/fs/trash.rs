@@ -237,28 +237,32 @@ fn can_put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> bool {
     };
     let home = canonical_or_parents(home);
     let top = topdir(&parent, mounts);
-    let trash = if top == topdir(&home, mounts) {
-        home
-    } else if let Some(t) = existing_volume_trash(top, uid) {
-        t
-    } else {
-        let own = top.join(format!(".Trash-{uid}"));
-        if fs::symlink_metadata(&own).is_ok() {
-            return false; // taken by something that is not a folder of ours
-        }
-        own
-    };
     let Ok(dev) = fs::metadata(&parent).map(|m| m.dev()) else {
         return false;
     };
     // the folder itself, or the closest one above it (where it would be created)
-    ["files", "info"].iter().all(|sub| {
-        trash
-            .join(sub)
-            .ancestors()
-            .find_map(|a| fs::metadata(a).ok().map(|m| (a, m)))
-            .is_some_and(|(a, m)| m.is_dir() && m.dev() == dev && writable(a))
-    })
+    let usable = |trash: &Path| {
+        ["files", "info"].iter().all(|sub| {
+            trash
+                .join(sub)
+                .ancestors()
+                .find_map(|a| fs::metadata(a).ok().map(|m| (a, m)))
+                .is_some_and(|(a, m)| m.is_dir() && m.dev() == dev && writable(a))
+        })
+    };
+    if top == topdir(&home, mounts) {
+        return usable(&home);
+    }
+    if let Some(t) = existing_volume_trash(top, uid) {
+        return usable(&t);
+    }
+    // where `volume_trash` would create it (not where something that isn't ours is in the way)
+    let own = top.join(format!(".Trash-{uid}"));
+    shared_trash(top)
+        .map(|admin| admin.join(uid.to_string()))
+        .into_iter()
+        .chain([own])
+        .any(|t| fs::symlink_metadata(&t).is_err() && usable(&t))
 }
 
 /// May this user create entries in the folder `p`?
@@ -270,29 +274,41 @@ fn writable(p: &Path) -> bool {
     unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
+/// The `.Trash` an administrator set up for all users of the volume mounted at `topdir`: it must
+/// be a real folder (not a symlink) with the sticky bit.
+fn shared_trash(topdir: &Path) -> Option<PathBuf> {
+    let admin = topdir.join(".Trash");
+    fs::symlink_metadata(&admin)
+        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o1000 != 0)
+        .then_some(admin)
+}
+
 /// The trash folder of the volume mounted at `topdir`, as the `trash` crate picks it, except
 /// that a per-user folder must be a real folder owned by the user (another user could have
 /// planted it, e.g. as a symlink to a folder they can read).
 fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let ours = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
-    let admin = topdir.join(".Trash");
-    // a shared `.Trash` must be a real folder (not a symlink) with the sticky bit
-    if fs::symlink_metadata(&admin)
-        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o1000 != 0)
+    if let Some(mine) = shared_trash(topdir).map(|admin| admin.join(uid.to_string()))
+        && ours(&mine)
     {
-        let mine = admin.join(uid.to_string());
-        if ours(&mine) {
-            return Some(mine);
-        }
+        return Some(mine);
     }
     let own = topdir.join(format!(".Trash-{uid}"));
     ours(&own).then_some(own)
 }
 
-/// [`existing_volume_trash`], created when missing.
+/// [`existing_volume_trash`], created when missing: in the shared `.Trash` if there is one (the
+/// volume's top folder is often not writable then), else as `.Trash-$UID`.
 fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
     if let Some(t) = existing_volume_trash(topdir, uid) {
         return Ok(t);
+    }
+    if let Some(mine) = shared_trash(topdir).map(|admin| admin.join(uid.to_string())) {
+        let created = fs::DirBuilder::new().mode(0o700).create(&mine);
+        // (or another program created it in the meantime)
+        if created.is_ok() || existing_volume_trash(topdir, uid).is_some_and(|t| t == mine) {
+            return Ok(mine);
+        }
     }
     let own = topdir.join(format!(".Trash-{uid}"));
     let unusable = |why: String| Err(format!("{NO_TRASH_ON_DRIVE} ({why})"));
@@ -1010,6 +1026,31 @@ mod tests {
             assert_eq!(fs::read_to_string(ro.join("f")).unwrap(), "keep");
         }
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // the same volume with a shared `.Trash`: this user's folder is created inside it
+        fs::create_dir(ro.join(".Trash")).unwrap();
+        fs::set_permissions(ro.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::write(ro.join("g"), "g").unwrap();
+        fs::write(ro.join("h"), "h").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let mounts = vec![ro.clone(), PathBuf::from("/")];
+        assert!(can_put_with(&ro.join("g"), &home, &mounts, me));
+        assert!(!ro.join(format!(".Trash/{me}")).exists());
+        assert_eq!(
+            volume_trash(&ro, me).unwrap(),
+            ro.join(format!(".Trash/{me}"))
+        );
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        put_with(&ro.join("g"), &home, &mounts, me).unwrap();
+        assert!(ro.join(format!(".Trash/{me}/files/g")).is_file());
+        assert!(!ro.join(format!(".Trash-{me}")).exists());
+        // something planted under the user's name in it is not used
+        fs::remove_dir_all(ro.join(format!(".Trash/{me}"))).unwrap();
+        fs::create_dir(ro.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(ro.join("elsewhere"), ro.join(format!(".Trash/{me}"))).unwrap();
+        put_with(&ro.join("h"), &home, &mounts, me).unwrap();
+        assert!(ro.join(format!(".Trash-{me}/files/h")).is_file());
+        assert_eq!(fs::read_dir(ro.join("elsewhere")).unwrap().count(), 0);
 
         // another file system than the chosen trash (EXDEV): refused, not copied
         let shm = Path::new("/dev/shm");
