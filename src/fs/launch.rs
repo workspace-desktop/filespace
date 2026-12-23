@@ -215,15 +215,18 @@ fn is_elf_program(f: &std::fs::File) -> std::io::Result<bool> {
         (4, num(&head, 28, 4), num(&head, 42, 2), num(&head, 44, 2))
     };
     for segment in read(list, size * count)?.chunks(size.max(1) as usize) {
-        match num(segment, 0, 4) {
-            PT_INTERP => return Ok(true),
+        let started = match num(segment, 0, 4) {
+            PT_INTERP => true,
             PT_DYNAMIC => {
                 let (at, len) = (num(segment, word, word), num(segment, word * 4, word));
-                return Ok(read(at, len)?
+                read(at, len)?
                     .chunks(word * 2)
-                    .any(|e| num(e, 0, word) == DT_FLAGS_1 && num(e, word, word) & DF_1_PIE != 0));
+                    .any(|e| num(e, 0, word) == DT_FLAGS_1 && num(e, word, word) & DF_1_PIE != 0)
             }
-            _ => {}
+            _ => false,
+        };
+        if started {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -2153,6 +2156,12 @@ mod tests {
             let elf = |kind, loader, flags| elf(wide, ours(wide), kind, loader, flags);
             assert!(program("fixed address", &elf(2, false, None)));
             assert!(program("any address", &elf(3, true, NOW)));
+            // (the segments can have any order)
+            let mut loader_last = elf(3, true, NOW);
+            let (head, entry) = if wide { (64, 56) } else { (52, 32) };
+            let (first, last) = loader_last[head + entry..].split_at_mut(entry);
+            first.swap_with_slice(&mut last[..entry]);
+            assert!(program("loader last", &loader_last));
             assert!(program("static, any address", &elf(3, false, NOW_PIE)));
             assert!(!program("library", &elf(3, false, NOW)));
             assert!(!program("library.so.6", &elf(3, false, None)));
