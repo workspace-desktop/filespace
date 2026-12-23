@@ -499,9 +499,15 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         (.., Some((Kind::Zip, len))) => (&name[..name.len() - len], zip_part),
         _ => return Ok(None),
     };
+    let zip = numbered.is_none() && rar.is_none();
     let mut parts = std::collections::BTreeMap::new();
-    let dir = archive.parent().unwrap_or(Path::new("/"));
-    for e in fs::read_dir(dir).map_err(|e| format!("Could not look for the other parts: {e}"))? {
+    let entries = match fs::read_dir(archive.parent().unwrap_or(Path::new("/"))) {
+        Ok(entries) => entries,
+        // (an ordinary .zip doesn't need its folder)
+        Err(_) if zip => return Ok(None),
+        Err(e) => return Err(format!("Could not look for the other parts: {e}")),
+    };
+    for e in entries {
         let Ok(e) = e else { continue };
         if let Some((b, n)) = e.file_name().to_str().and_then(part_of)
             && b == base
@@ -510,7 +516,6 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
             parts.insert(n, e.path());
         }
     }
-    let zip = numbered.is_none() && rar.is_none();
     if zip && !parts.contains_key(&1) {
         return Ok(None);
     }
@@ -1586,6 +1591,15 @@ mod tests {
         assert_eq!(split_set(&p("z.zip")), Err("“z.z02” is missing".into()));
         fs::write(p("z.z02"), "x").unwrap();
         assert_eq!(split_set(&p("z.zip")), set("z.zip", "z.z03"));
+        // a folder that can be entered, but not listed
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        if fs::read_dir(&d).is_err() {
+            assert_eq!(split_set(&p("g.zip")), Ok(None));
+            assert!(split_set(&p("a.part02.rar")).is_err());
+        }
+        mode(0o700);
 
         // written by Info-ZIP: a.z01, a.z02, …, a.zip
         let tools = available_tools();
