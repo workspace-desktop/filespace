@@ -349,7 +349,7 @@ impl WebState {
             Gate::Ask => (
                 format!("Connect to {place}?"),
                 format!(
-                    "{from} {servers} will see your IP address, and so will others a stream leads to."
+                    "{from} {servers} will see your IP address, and so will others it leads to."
                 ),
             ),
         };

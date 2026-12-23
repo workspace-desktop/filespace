@@ -411,7 +411,9 @@ as well, with `rtsp://`, `rtsps://`, `rtmp://`, `rtmps://`, `srt://`, `udp://` a
 addresses. There is no browser engine; a web page gets an **Open in browser** button instead.
 
 Cockpit asks before it connects, and names the server. The same question appears when you
-play an entry of a playlist file that points to the web. Tick **Never ask again** or change
+play an entry of a playlist file that points to the web, and when an address turns out to lead
+to another server. Once something plays, though, its server can send the player on to others
+without another question. Tick **Never ask again** or change
 **Options → Layout → Media from the web** (Ask first, Always connect, Off). Just selecting a
 file never connects, not even with *Always connect*: a stream waits for **Play**, and
 pictures in a Markdown file wait for **Load**. While something from the web is on show, a
