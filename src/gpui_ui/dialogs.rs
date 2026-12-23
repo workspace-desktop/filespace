@@ -19,7 +19,7 @@ pub(super) enum Modal {
 impl Cockpit {
     pub(super) fn consume_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_none() {
-            self.core.next_appimage_prompt();
+            self.core.next_prompt();
         }
         if let Some(popup) = self.core.popup.take() {
             let (modal, text) = match popup {
@@ -90,6 +90,13 @@ impl Cockpit {
                 w.dispatch_keystroke(Keystroke::parse("ctrl-a").unwrap(), cx);
             });
         }
+    }
+    /// Some questions only take a click, no Enter (see [`Dialog::Confirm`]).
+    pub(super) fn enter_submits(&self) -> bool {
+        !matches!(
+            &self.modal,
+            Some(Modal::Dialog(Dialog::Confirm { enter: false, .. }))
+        )
     }
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
@@ -681,7 +688,12 @@ impl Cockpit {
                     } else {
                         "Continue"
                     })
-                    .on_click(cx.listener(|this, _, w, cx| this.submit(w, cx))),
+                    .on_click(cx.listener(|this, event: &ClickEvent, w, cx| {
+                        // the second half of a double click would answer the next question
+                        if event.click_count() < 2 {
+                            this.submit(w, cx);
+                        }
+                    })),
             ),
         );
         div()

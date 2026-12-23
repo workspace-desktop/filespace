@@ -78,7 +78,8 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
-    appimage_prompts: std::collections::VecDeque<Dialog>,
+    /// Questions waiting for the open dialog to close.
+    prompts: std::collections::VecDeque<Dialog>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
@@ -193,7 +194,7 @@ impl CockpitApp {
                 ..Default::default()
             },
             popup: None,
-            appimage_prompts: Default::default(),
+            prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
@@ -1468,10 +1469,11 @@ impl CockpitApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             self.egui_ctx.request_repaint();
-            self.appimage_prompts.push_back(Dialog::Confirm {
+            self.prompts.push_back(Dialog::Confirm {
                 title: "Run AppImage".into(),
                 message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
                 then: Action::RunAppImage(p.to_path_buf(), id),
+                enter: true,
             });
             return;
         }
@@ -1480,9 +1482,17 @@ impl CockpitApp {
         }
     }
 
-    pub(crate) fn next_appimage_prompt(&mut self) {
-        if self.popup.is_none() {
-            self.popup = self.appimage_prompts.pop_front().map(Popup::Dialog);
+    /// Open the next question that came up by itself, once no other is on the screen.
+    pub(crate) fn next_prompt(&mut self) {
+        if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
+            return;
+        }
+        let jobs = self.ops.jobs();
+        if !jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
+        {
+            self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
     }
 
@@ -1532,10 +1542,7 @@ impl CockpitApp {
             Action::RunOnFiles(id) => {
                 let tab = self.ws.tab();
                 // (the last two are about to take it)
-                let taken = self.popup.is_some()
-                    || self.drop_menu.is_some()
-                    || egui::Popup::is_any_open(ctx)
-                    || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+                let taken = self.dialog_open(ctx)
                     || ctx.text_edit_focused()
                     || tab.rename.is_some()
                     || tab.focus_filter
@@ -1862,6 +1869,7 @@ impl CockpitApp {
                     title,
                     message,
                     then: *then,
+                    enter: true,
                 }));
             }
             Action::Toast(s) => self.toast(s),
@@ -2142,6 +2150,9 @@ impl CockpitApp {
                 self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
+            if let Some(job) = &job {
+                self.offer_deletion(job.no_trash.clone());
+            }
             match state {
                 JobState::Failed(msg) => self.toast_err(msg),
                 JobState::Partial => {
@@ -2167,6 +2178,24 @@ impl CockpitApp {
             }
         }
         self.assets.poll();
+    }
+
+    /// Offer to delete `items` permanently, because they cannot go to the Trash.
+    fn offer_deletion(&mut self, items: SelectedSources) {
+        let what = match items.paths() {
+            [] => return,
+            [one] => format!(
+                "\"{}\"",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            many => format!("{} items", many.len()),
+        };
+        self.prompts.push_back(Dialog::Confirm {
+            title: "Delete Permanently".into(),
+            message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
+            then: Action::DeletePaths(items),
+            enter: false,
+        });
     }
 
     /// Rescan ~/Templates in the background (on demand, on change, and every 30 s).
@@ -2320,8 +2349,17 @@ impl CockpitApp {
 
     // ------------------------------------------------------------------ input
 
+    /// Is something open that the keyboard belongs to: a dialog, a menu, or a question like the
+    /// one about a name conflict?
+    fn dialog_open(&self, ctx: &egui::Context) -> bool {
+        self.popup.is_some()
+            || self.drop_menu.is_some()
+            || egui::Popup::is_any_open(ctx)
+            || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.popup.is_some() || self.drop_menu.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.dialog_open(ctx) {
             return;
         }
         if self.inspector.trimming()
@@ -2542,7 +2580,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.next_appimage_prompt();
+        self.next_prompt();
         let ctx = ui.ctx().clone();
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
