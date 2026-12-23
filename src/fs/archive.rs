@@ -240,13 +240,19 @@ fn extract_with(
             "No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"
         ));
     }
-    let made = super::ops_ident::made_dir(&tmp);
-    let result = run_plans(&plans, cancel, || clear_dir(&tmp), false)
+    let made = super::ops_ident::made_dir(&tmp).map_err(|e| {
+        format!(
+            "“{display}” could not be extracted: {}",
+            super::ops::io_msg(&e)
+        )
+    })?;
+    let clear = || {
+        let _ = super::ops_ident::clear_dir_tree(&tmp, Some(made), true);
+    };
+    let result = run_plans(&plans, cancel, clear, false)
         .and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
-    if result.is_err()
-        && let Ok(id) = made
-    {
-        let _ = super::ops_ident::remove_dir_tree(&tmp, Some(id), true);
+    if result.is_err() {
+        let _ = super::ops_ident::remove_dir_tree(&tmp, Some(made), true);
     }
     result
 }
@@ -856,15 +862,6 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
         std::env::current_dir()
             .map(|d| d.join(p))
             .map_err(|e| e.to_string())
-    }
-}
-
-/// Remove everything inside `dir` (keeping `dir`).
-fn clear_dir(dir: &Path) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let _ = super::trash::remove_tree_force(&e.path());
-        }
     }
 }
 

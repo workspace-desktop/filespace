@@ -8,7 +8,7 @@ use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
 ///
@@ -72,20 +72,17 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The first folder at or below the folder `root` that is on another file system than its
+/// The first folder at or below the folder `p` that is on another file system than its
 /// parent (an active mount point, or a btrfs subvolume), or `None`. A recursive delete would
 /// descend into such a folder and erase the other file system's contents. Bind mounts of the
 /// same file system share its device number, so the mount table is checked as well. A folder
 /// that cannot be read is an error: it could hide a mount point, and nothing may be deleted
-/// before the whole tree has been checked.
-pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
-    let dev = fs::symlink_metadata(root)?.dev();
-    let parent = root
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    if fs::metadata(parent).is_ok_and(|m| m.dev() != dev) {
-        return Ok(Some(root.to_path_buf()));
+/// before the whole tree has been checked. `inside`: a path to the same folder, which can be one
+/// from [`pin_dir`]; the result is named as seen from `p`.
+pub fn other_fs_inside(p: &Path, inside: &Path) -> io::Result<Option<PathBuf>> {
+    let dev = fs::metadata(inside)?.dev();
+    if fs::metadata(inside.join("..")).is_ok_and(|m| m.dev() != dev) {
+        return Ok(Some(p.to_path_buf()));
     }
     let mounts = super::trash::mount_points().map_err(|e| {
         let why = super::ops::io_msg(&e);
@@ -94,93 +91,141 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
             format!("the list of mounted drives could not be read: {why}"),
         )
     })?;
-    if let Some(m) = mount_inside(&fs::canonicalize(root)?, &mounts) {
+    if let Some(m) = mount_inside(&fs::canonicalize(inside)?, &mounts) {
         return Ok(Some(m));
     }
-    for e in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
+    let named = |q: &Path| match q.strip_prefix(inside) {
+        Ok(rel) if !rel.as_os_str().is_empty() => p.join(rel),
+        _ => p.to_path_buf(),
+    };
+    for e in walkdir::WalkDir::new(inside)
+        .min_depth(1)
+        .follow_links(false)
+    {
         let e = e.map_err(|e| {
-            let path = e
-                .path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default();
+            let path = named(e.path().unwrap_or(inside));
             let kind = e.io_error().map_or(ErrorKind::Other, |x| x.kind());
             io::Error::new(
                 kind,
                 format!(
-                    "“{path}” could not be checked: {}",
+                    "“{}” could not be checked: {}",
+                    path.display(),
                     e.io_error().map_or(e.to_string(), super::ops::io_msg)
                 ),
             )
         })?;
         if e.file_type().is_dir() && e.metadata()?.dev() != dev {
-            return Ok(Some(e.into_path()));
+            return Ok(Some(named(e.path())));
         }
     }
     Ok(None)
 }
 
 /// The first of `mounts` that is the folder `root` or below it.
-pub(super) fn mount_inside(
-    root: &Path,
-    mounts: &[std::path::PathBuf],
-) -> Option<std::path::PathBuf> {
+pub(super) fn mount_inside(root: &Path, mounts: &[PathBuf]) -> Option<PathBuf> {
     mounts.iter().find(|m| m.starts_with(root)).cloned()
 }
 
 /// Identity (device, inode) of the folder just created at `p`. In a folder others can write to,
-/// something else could have taken the name already: only an empty folder can be ours.
+/// something else could have taken the name already: only an empty folder can be ours. Whatever
+/// it is, it must not be used if this fails.
 pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
     let (dir, inside) = pin_dir(p)?;
     if fs::read_dir(&inside)?.next().is_some() {
-        return Err(taken());
+        return Err(io::Error::other(TAKEN));
     }
     dir.metadata().map(|m| (m.dev(), m.ino()))
 }
 
 /// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,
 /// inode). In a folder others can write to, another folder of the user could get its name at any
-/// moment: the folder is opened once, and everything is deleted through the open folder. Refused
+/// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    let (dir, inside) = pin_dir(p)?;
-    let m = dir.metadata()?;
-    let id = (m.dev(), m.ino());
-    if expected.is_some_and(|e| e != id) {
-        return Err(taken());
-    }
-    // The whole tree is checked for mounts before anything goes. With `force`, folders are then
-    // made writable (on the item's own file system only) unless a mount (or another error) was
-    // found, and the check is repeated over the folders that were unreadable before.
-    match super::ops::refuse_other_fs(p) {
-        Err(e) if force && e.kind() == ErrorKind::PermissionDenied => {}
-        r => r?,
-    }
-    if force {
-        make_dirs_writable(&dir, &inside);
-        super::ops::refuse_other_fs(p)?;
-    }
-    if !fs::symlink_metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == id) {
-        return Err(taken()); // (the check may have been about something else)
-    }
-    for e in fs::read_dir(&inside)? {
-        let e = e?;
-        let gone = if e.file_type()?.is_dir() {
-            fs::remove_dir_all(e.path())
-        } else {
-            fs::remove_file(e.path())
-        };
-        match gone {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            r => r?,
-        }
-    }
+    clear_dir_tree(p, expected, force)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
+/// [`remove_dir_tree`], but the folder `p` itself is kept.
+pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
+    let (dir, inside) = pin_dir(p)?;
+    let m = dir.metadata()?;
+    if expected.is_some_and(|e| e != (m.dev(), m.ino())) {
+        return Err(io::Error::other(format!("{TAKEN}; nothing was deleted")));
+    }
+    let on = Place::of(&dir)?;
+    // The whole tree is checked for mounts before anything goes. With `force`, folders are then
+    // made writable (on the item's own file system only) unless a mount (or another error) was
+    // found, and the check is repeated over the folders that were unreadable before.
+    match super::ops::refuse_other_fs(p, &inside) {
+        Err(e) if force && e.kind() == ErrorKind::PermissionDenied => {}
+        r => r?,
+    }
+    if force {
+        make_dirs_writable(&dir, &inside, on);
+        super::ops::refuse_other_fs(p, &inside)?;
+    }
+    empty_dir(&inside, on)
+}
+
+/// Where a folder is: on which file system, and in which mount. A bind mount has the device
+/// number of the drive it shows, a btrfs subvolume the mount of the drive it is on.
+#[derive(Clone, Copy, PartialEq)]
+struct Place {
+    dev: u64,
+    mount: u64,
+}
+
+impl Place {
+    fn of(dir: &File) -> io::Result<Place> {
+        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", dir.as_raw_fd()))?;
+        let mount = info.lines().find_map(|l| l.strip_prefix("mnt_id:"));
+        Ok(Place {
+            dev: dir.metadata()?.dev(),
+            mount: mount.and_then(|id| id.trim().parse().ok()).ok_or_else(|| {
+                io::Error::other("The drive of the folder could not be found out")
+            })?,
+        })
+    }
+}
+
+/// Delete everything in the open folder that `inside` leads to (see [`pin_dir`]). Every folder in
+/// it is opened from the one around it and must be in the same place `on`: whatever names are
+/// exchanged or drives are mounted meanwhile, nothing on another drive is deleted.
+fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
+    let unless_gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    let mut folders = Vec::new();
+    for e in fs::read_dir(inside)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            folders.push(e.path());
+        } else {
+            unless_gone(fs::remove_file(e.path()))?;
+        }
+    }
+    for folder in folders {
+        let (dir, path) = match pin_dir(&folder) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            r => r?,
+        };
+        if Place::of(&dir)? != on {
+            return Err(io::Error::other(
+                "Another drive was mounted in it meanwhile; the rest was not deleted",
+            ));
+        }
+        empty_dir(&path, on)?;
+        unless_gone(fs::remove_dir(&folder))?;
+    }
+    Ok(())
+}
+
 /// Open the folder `p` (not through a symlink) and return it with a path that leads to exactly
 /// this folder, whatever `p` names later.
-fn pin_dir(p: &Path) -> io::Result<(File, std::path::PathBuf)> {
+fn pin_dir(p: &Path) -> io::Result<(File, PathBuf)> {
     let dir = File::options()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -189,9 +234,7 @@ fn pin_dir(p: &Path) -> io::Result<(File, std::path::PathBuf)> {
     Ok((dir, inside))
 }
 
-fn taken() -> io::Error {
-    io::Error::other("Another item has taken its place; nothing was deleted")
-}
+const TAKEN: &str = "Another item has taken its place";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
@@ -199,9 +242,9 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(inside, fs::Permissions::from_mode(mode))
 }
 
-/// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it on the
-/// same file system writable. Each is opened first, so nothing that takes its place is changed.
-fn make_dirs_writable(dir: &File, path: &Path) {
+/// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
+/// same place `on` writable. Each is opened first, so nothing that takes its place is changed.
+fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
     let Ok(m) = dir.metadata() else { return };
     let _ = fs::set_permissions(
         path,
@@ -209,9 +252,9 @@ fn make_dirs_writable(dir: &File, path: &Path) {
     );
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
         if let Ok((sub, path)) = pin_dir(&e.path())
-            && sub.metadata().is_ok_and(|s| s.dev() == m.dev())
+            && Place::of(&sub).is_ok_and(|place| place == on)
         {
-            make_dirs_writable(&sub, &path);
+            make_dirs_writable(&sub, &path, on);
         }
     }
 }

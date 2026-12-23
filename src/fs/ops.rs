@@ -1684,7 +1684,7 @@ impl<'a> Runner<'a> {
                     } else {
                         " (the item to be replaced is in the Trash)"
                     };
-                    return Err(io::Error::new(e.kind(), format!("{}{note}", io_msg(&e))));
+                    return Err(io::Error::other(format!("{}{note}", io_msg(&e))));
                 }
                 match entry {
                     Some(r) => {
@@ -1714,14 +1714,19 @@ impl<'a> Runner<'a> {
                     fs::rename(tmp, dst)?;
                 } else {
                     if dmeta.is_dir() {
-                        refuse_other_fs(dst)?;
+                        refuse_other_fs(dst, dst)?;
                     }
                     let parent = dst.parent().unwrap_or(Path::new("/"));
                     let backup = temp_name(parent, dst);
                     rename_noreplace(dst, &backup)?;
                     if let Err(e) = rename_noreplace(tmp, dst) {
-                        let _ = rename_noreplace(&backup, dst);
-                        return Err(e);
+                        let note = match rename_noreplace(&backup, dst) {
+                            Ok(()) => String::new(),
+                            Err(_) => {
+                                format!(" (the item to be replaced is now “{}”)", backup.display())
+                            }
+                        };
+                        return Err(io::Error::other(format!("{}{note}", io_msg(&e))));
                     }
                     if let Err(e) = remove_tree(&backup, Some(*old)) {
                         self.err(
@@ -1781,7 +1786,13 @@ impl<'a> Runner<'a> {
                 return (false, false);
             }
             if rel.as_os_str().is_empty() {
-                man.folder = ident::made_dir(dst).ok();
+                match ident::made_dir(dst) {
+                    Ok(id) => man.folder = Some(id),
+                    Err(e) => {
+                        self.io_err(src, &e);
+                        return (false, false);
+                    }
+                }
             }
             // make sure we can fill it even if the source folder is read-only
             let _ = ident::set_dir_mode(dst, 0o700);
@@ -2733,9 +2744,9 @@ fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
     }
 }
 
-/// Error if the folder `p` is or contains a mount point (see `ops_ident::other_fs_inside`).
-pub(crate) fn refuse_other_fs(p: &Path) -> io::Result<()> {
-    match ident::other_fs_inside(p)? {
+/// Error if the folder `p` is or contains a mount point (`inside`: see `ops_ident::other_fs_inside`).
+pub(crate) fn refuse_other_fs(p: &Path, inside: &Path) -> io::Result<()> {
+    match ident::other_fs_inside(p, inside)? {
         None => Ok(()),
         Some(m) => Err(io::Error::other(format!(
             "“{}” is another mounted file system (or subvolume); nothing was deleted. Unmount it first",
@@ -4675,15 +4686,13 @@ mod tests {
     fn delete_refuses_mount_points() {
         let t = TempDir::new("mnt");
         write(&t.p("d/sub/f"), "f");
-        assert_eq!(ident::other_fs_inside(&t.p("d")).unwrap(), None);
+        let inside = |p: &Path| ident::other_fs_inside(p, p).unwrap();
+        assert_eq!(inside(&t.p("d")), None);
         // /dev/shm is normally its own mount below /dev: it is reported (and not walked)
         let shm = Path::new("/dev/shm");
         if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata("/dev").unwrap().dev() {
-            assert_eq!(
-                ident::other_fs_inside(shm).unwrap(),
-                Some(shm.to_path_buf())
-            );
-            let e = refuse_other_fs(shm).unwrap_err();
+            assert_eq!(inside(shm), Some(shm.to_path_buf()));
+            let e = refuse_other_fs(shm, shm).unwrap_err();
             assert!(e.to_string().contains("mounted file system"), "{e}");
         }
         assert!(remove_tree(&t.p("d"), None).is_ok() && !t.p("d").exists());
@@ -4835,7 +4844,10 @@ mod tests {
             let (d, kept) = (dir.join("d"), dir.join("kept"));
             let dev = |p: &Path| fs::metadata(p).unwrap().dev();
             assert_eq!(dev(&d), dev(&d.join("sub/mnt")));
-            assert_eq!(ident::other_fs_inside(&d).unwrap(), Some(d.join("sub/mnt")));
+            assert_eq!(
+                ident::other_fs_inside(&d, &d).unwrap(),
+                Some(d.join("sub/mnt"))
+            );
             assert!(
                 remove_tree(&d, None).is_err() && remove_tree(&d.join("sub/mnt"), None).is_err()
             );
@@ -4873,6 +4885,25 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------
+            // Another user exchanges the folder with one without a mount all the time, so that
+            // the check may look at the wrong one.
+            let other = dir.join("other");
+            fs::create_dir(&other).unwrap();
+            let (a, b) = (cstr(&d).unwrap(), cstr(&other).unwrap());
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        exchange(&a, &b);
+                    }
+                });
+                for _ in 0..2000 {
+                    let _ = ident::remove_dir_tree(&d, None, true);
+                    let _ = fs::create_dir(&other).or_else(|_| fs::create_dir(&d));
+                }
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(read(&kept.join("f")), "keep");
 
     /// A format some installed tool can create (zip preferred), or `None` to skip.
     fn archive_format() -> Option<ArchiveFormat> {
