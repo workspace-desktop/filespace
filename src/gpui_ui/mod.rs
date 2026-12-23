@@ -480,7 +480,13 @@ impl Cockpit {
                     || e.keystroke.modifiers.control)
             {
                 cx.stop_propagation();
-                self.submit(window, cx);
+                use crate::ui::dialogs::Dialog;
+                if !matches!(
+                    self.modal,
+                    Some(dialogs::Modal::Dialog(Dialog::Confirm { enter: false, .. }))
+                ) {
+                    self.submit(window, cx);
+                }
                 return;
             }
             if matches!(self.modal, Some(dialogs::Modal::Batch(_)))

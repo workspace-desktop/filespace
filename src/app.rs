@@ -78,7 +78,8 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
-    appimage_prompts: std::collections::VecDeque<Dialog>,
+    /// Questions waiting for the open dialog to close.
+    prompts: std::collections::VecDeque<Dialog>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
@@ -193,7 +194,7 @@ impl CockpitApp {
                 ..Default::default()
             },
             popup: None,
-            appimage_prompts: Default::default(),
+            prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
@@ -1468,10 +1469,11 @@ impl CockpitApp {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             self.egui_ctx.request_repaint();
-            self.appimage_prompts.push_back(Dialog::Confirm {
+            self.prompts.push_back(Dialog::Confirm {
                 title: "Run AppImage".into(),
                 message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
                 then: Action::RunAppImage(p.to_path_buf(), id),
+                enter: true,
             });
             return;
         }
@@ -1480,9 +1482,9 @@ impl CockpitApp {
         }
     }
 
-    pub(crate) fn next_appimage_prompt(&mut self) {
+    pub(crate) fn next_prompt(&mut self) {
         if self.popup.is_none() {
-            self.popup = self.appimage_prompts.pop_front().map(Popup::Dialog);
+            self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
     }
 
@@ -1862,6 +1864,7 @@ impl CockpitApp {
                     title,
                     message,
                     then: *then,
+                    enter: true,
                 }));
             }
             Action::Toast(s) => self.toast(s),
@@ -2142,27 +2145,14 @@ impl CockpitApp {
                 self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
-            // items on a drive without a usable Trash were left alone: offer permanent deletion
+            // items on a drive without a usable Trash were left alone
             let no_trash: Vec<PathBuf> = job
                 .iter()
                 .flat_map(|j| &j.errors)
                 .filter(|(_, m)| m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE))
                 .map(|(p, _)| p.clone())
                 .collect();
-            if !no_trash.is_empty() && self.popup.is_none() {
-                let what = match no_trash.as_slice() {
-                    [one] => format!(
-                        "\"{}\"",
-                        one.file_name().unwrap_or_default().to_string_lossy()
-                    ),
-                    many => format!("{} items", many.len()),
-                };
-                self.actions.push(Action::Confirm {
-                    title: "Delete Permanently".into(),
-                    message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
-                    then: Box::new(Action::DeletePaths(SelectedSources::capture(no_trash))),
-                });
-            }
+            self.offer_deletion(no_trash);
             match state {
                 JobState::Failed(msg) => self.toast_err(msg),
                 JobState::Partial => {
@@ -2188,6 +2178,24 @@ impl CockpitApp {
             }
         }
         self.assets.poll();
+    }
+
+    /// Offer to delete `paths` permanently, because they cannot go to the Trash.
+    fn offer_deletion(&mut self, paths: Vec<PathBuf>) {
+        let what = match paths.as_slice() {
+            [] => return,
+            [one] => format!(
+                "\"{}\"",
+                one.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            many => format!("{} items", many.len()),
+        };
+        self.prompts.push_back(Dialog::Confirm {
+            title: "Delete Permanently".into(),
+            message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
+            then: Action::DeletePaths(SelectedSources::capture(paths)),
+            enter: false,
+        });
     }
 
     /// Rescan ~/Templates in the background (on demand, on change, and every 30 s).
@@ -2563,7 +2571,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.next_appimage_prompt();
+        self.next_prompt();
         let ctx = ui.ctx().clone();
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(

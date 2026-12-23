@@ -1154,6 +1154,7 @@ mod smoke {
             title: "Delete Permanently".into(),
             message: "Sure?".into(),
             then: Action::Toast("done".into()),
+            enter: true,
         };
         assert!(env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dl, sh, ws)));
         assert!(
@@ -1163,6 +1164,17 @@ mod smoke {
         );
         assert!(matches!(env.actions.as_slice(), [Action::Toast(_)]));
         env.actions.clear();
+        // One that came by itself stays open, and leaves the key to what it was meant for.
+        if let dialogs::Dialog::Confirm { enter, .. } = &mut dl {
+            *enter = false;
+        }
+        assert!(
+            env.frame(vec![key(Key::Enter, Modifiers::NONE)], |c, sh, ws| {
+                let open = dialogs::show(c, &mut dl, sh, ws);
+                open && !palette::take_key(c, Key::Enter).is_empty()
+            })
+        );
+        assert!(env.actions.is_empty());
 
         let mut dl = dialogs::Dialog::Prompt {
             title: "New Folder".into(),

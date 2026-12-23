@@ -573,3 +573,55 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     until(&mut app, |a| a.ws.tab().entry(&to.join("cut")).is_some());
     assert!(!from.join("cut").exists());
 }
+
+/// The offers to delete what cannot go to the Trash come by themselves, at any time.
+#[test]
+fn offers_to_delete_wait_and_are_not_confirmed_by_enter() {
+    const PROFILE: &str = "COCKPIT_TEST_OFFERS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::offers_to_delete_wait_and_are_not_confirmed_by_enter",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx, Some(profile.clone()), false);
+    let offered = |app: &CockpitApp| match &app.popup {
+        Some(Popup::Dialog(Dialog::Confirm {
+            then: Action::DeletePaths(s),
+            enter: false,
+            ..
+        })) => s.paths().to_vec(),
+        _ => Vec::new(),
+    };
+    let (one, two) = (profile.join("one"), profile.join("two"));
+    app.popup = Some(Popup::Palette(Default::default()));
+    app.offer_deletion(Vec::new());
+    app.offer_deletion(vec![one.clone()]);
+    app.offer_deletion(vec![two.clone()]);
+    app.next_prompt();
+    assert!(matches!(app.popup, Some(Popup::Palette(_))));
+    for path in [one, two] {
+        app.popup = None;
+        app.next_prompt();
+        assert_eq!(offered(&app), [path]);
+    }
+    app.popup = None;
+    app.next_prompt();
+    assert!(app.popup.is_none());
+}
