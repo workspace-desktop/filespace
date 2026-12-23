@@ -869,22 +869,30 @@ impl Stores {
     pub fn open(dir: &Path) -> (Stores, Loaded<Config>, Loaded<UserData>, Loaded<Session>) {
         let writer = Writer::spawn();
         let _ = std::fs::create_dir_all(dir);
+        let lock_path = dir.join("session.lock");
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(dir.join("session.lock"));
-        let (owner, session_lock) = match lock.map(|f| (f.try_lock(), f)) {
-            Ok((Ok(()), f)) => (true, Some(f)),
+            .open(&lock_path);
+        use std::fs::TryLockError;
+        let (owner, session_lock, problem) = match lock.map(|f| (f.try_lock(), f)) {
+            Ok((Ok(()), f)) => (true, Some(f), None),
+            Ok((Err(TryLockError::WouldBlock), _)) => (false, None, None),
             // no locking on this file system: behave like a single window
-            Ok((Err(std::fs::TryLockError::Error(e)), _)) if locking_unsupported(&e) => {
-                (true, None)
-            }
-            _ => (false, None),
+            Ok((Err(TryLockError::Error(e)), _)) if locking_unsupported(&e) => (true, None, None),
+            Ok((Err(TryLockError::Error(e)), _)) | Err(e) => (false, None, Some(e)),
         };
         let (config, cfg) = Store::open(dir.join("config.json"), &writer, true);
         let (user, userdata) = Store::open(dir.join("userdata.json"), &writer, true);
-        let (session, last) = Store::open(dir.join("session.json"), &writer, owner);
+        let (session, mut last) = Store::open(dir.join("session.json"), &writer, owner);
+        if let Some(e) = problem {
+            let text = format!("Open tabs won't be saved ({}: {e})", lock_path.display());
+            last.message = Some(match last.message.take() {
+                Some(m) => format!("{m}\n{text}"),
+                None => text,
+            });
+        }
         (
             Stores {
                 config,
@@ -1179,10 +1187,26 @@ mod tests {
             (ThemeChoice::Light, 321.0)
         );
 
-        // only the first window owns the session
+        // only the first window owns the session; that is no problem to report
         let session = Session { layout: None };
+        assert_eq!(Stores::open(&dir).3.message, None);
         assert!(a.session.start(&session));
         assert!(!b.session.start(&session));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_broken_session_lock_is_reported() {
+        let dir = temp_dir("sessionlock");
+        std::fs::create_dir_all(dir.join("session.lock")).unwrap();
+        let (mut stores, _, _, session) = Stores::open(&dir);
+        assert!(
+            session
+                .message
+                .unwrap()
+                .contains("Open tabs won't be saved")
+        );
+        assert!(!stores.session.start(&Session { layout: None }));
         let _ = std::fs::remove_dir_all(dir);
     }
 

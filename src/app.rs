@@ -246,9 +246,13 @@ impl CockpitApp {
             ui::install_desktop_fonts(&ctx, &desktop);
         }
         app.assets.icons.set_theme(&desktop.icon_theme);
-        for err in [cfg_loaded.message, user_loaded.message]
-            .into_iter()
-            .flatten()
+        for err in [
+            cfg_loaded.message,
+            user_loaded.message,
+            session_loaded.message,
+        ]
+        .into_iter()
+        .flatten()
         {
             app.toast_err(err);
         }
