@@ -19,6 +19,70 @@ fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
 }
 
 #[test]
+fn typing_while_a_free_placement_folder_shrinks() {
+    const PROFILE: &str = "COCKPIT_TEST_FREE_TYPING";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::typing_while_a_free_placement_folder_shrinks",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let dir = profile.join("listing");
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["other.txt", "keep.txt"] {
+        fs::write(dir.join(name), "x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+    let prefs = &mut app.ws.tab_mut().prefs;
+    prefs.mode = crate::model::ViewMode::Grid;
+    prefs.free_placement = true;
+    app.ws.tab_mut().visible_dirty = true;
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 2);
+    assert!(app.ws.tab().free_active());
+
+    // another program deletes files, and the text arrives together with the new listing
+    for left in [1, 0] {
+        let gone = if left == 1 { "other.txt" } else { "keep.txt" };
+        fs::remove_file(dir.join(gone)).unwrap();
+        let id = app.ws.tab().id;
+        app.refresh_tab(id);
+        let start = Instant::now();
+        while app.ws.tab().listing.entries.len() != left {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(5));
+            app.process_events();
+        }
+        assert_eq!(app.ws.tab().visible.order.len(), left + 1, "not yet drawn");
+        let input = egui::RawInput {
+            events: vec![egui::Event::Text("k".into())],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.handle_keys(ui.ctx()));
+        output.textures_delta.clear();
+        assert_eq!(app.ws.tab().visible.order.len(), left);
+        if left == 1 {
+            assert_eq!(app.ws.tab().cursor, Some(dir.join("keep.txt")));
+        }
+    }
+}
+
+#[test]
 fn watched_and_owned_changes_preserve_open_views() {
     // The controller normally reads the desktop profile. Isolate that initialization
     // in a child test process, without mutating the parallel test runner's environment.

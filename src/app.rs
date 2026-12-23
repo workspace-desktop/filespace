@@ -2365,11 +2365,13 @@ impl CockpitApp {
             self.actions.push(Action::Run(id));
         }
         if !typed.is_empty() {
-            let t = self.ws.tab_mut();
-            if t.free_active() {
-                t.select_prefix(&typed, Instant::now());
+            if self.ws.tab().free_active() {
+                // a listing that arrived in this frame has other items than the shown order
+                self.recompute_visible();
+                self.ws.tab_mut().select_prefix(&typed, Instant::now());
                 return;
             }
+            let t = self.ws.tab_mut();
             t.query.text.push_str(&typed);
             t.focus_filter = true;
             t.visible_dirty = true;
