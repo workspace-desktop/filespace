@@ -177,6 +177,7 @@ pub enum GroupBy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SortSpec {
     pub key: SortKey,
     pub ascending: bool,
@@ -193,6 +194,7 @@ impl Default for SortSpec {
 
 /// Per-folder view preferences (also stored as folder view rules).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewPrefs {
     pub mode: ViewMode,
     pub sort: SortSpec,

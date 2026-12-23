@@ -395,22 +395,22 @@ pub struct BatchRenameState {
 }
 
 impl BatchRenameState {
-    pub fn new(paths: Vec<PathBuf>) -> BatchRenameState {
+    /// Fails if a drive doesn't answer.
+    pub fn new(paths: Vec<PathBuf>) -> Result<BatchRenameState, String> {
+        let found = crate::fs::mounts::look(&paths, |p| std::fs::metadata(p).ok())?;
         let meta: Vec<ItemMeta> = paths
             .iter()
-            .map(|p| {
-                let m = std::fs::metadata(p).ok();
-                ItemMeta {
-                    original: p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    utf8: p.file_name().is_none_or(|n| n.to_str().is_some()),
-                    is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
-                    modified: m.as_ref().and_then(|m| m.modified().ok()),
-                    created: m.as_ref().and_then(|m| m.created().ok()),
-                    id: stable_hash(p.as_os_str().as_encoded_bytes()),
-                }
+            .zip(found)
+            .map(|(p, m)| ItemMeta {
+                original: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                utf8: p.file_name().is_none_or(|n| n.to_str().is_some()),
+                is_dir: m.as_ref().is_some_and(|m| m.is_dir()),
+                modified: m.as_ref().and_then(|m| m.modified().ok()),
+                created: m.as_ref().and_then(|m| m.created().ok()),
+                id: stable_hash(p.as_os_str().as_encoded_bytes()),
             })
             .collect();
         let items: Vec<(PathBuf, String)> = paths
@@ -434,7 +434,7 @@ impl BatchRenameState {
             last_edit: None,
         };
         s.recompute();
-        s
+        Ok(s)
     }
 
     fn ctx_for(&self, i: usize) -> TokenCtx {
@@ -1328,7 +1328,8 @@ mod tests {
         let mut s = BatchRenameState::new(vec![
             "/nonexistent/a.txt".into(),
             "/nonexistent/b.txt".into(),
-        ]);
+        ])
+        .unwrap();
         let before = s.snapshot();
         s.steps.push(Step::Case(CaseMode::Upper));
         s.undo.push(before);
@@ -1350,7 +1351,7 @@ mod tests {
     fn non_utf8_names_are_refused_not_mangled() {
         use std::os::unix::ffi::OsStrExt;
         let bad = PathBuf::from(std::ffi::OsStr::from_bytes(b"/nonexistent/caf\xe9.txt"));
-        let mut s = BatchRenameState::new(vec![bad, "/nonexistent/b.txt".into()]);
+        let mut s = BatchRenameState::new(vec![bad, "/nonexistent/b.txt".into()]).unwrap();
         assert_eq!(s.error_count(), 0); // unchanged names are fine
         s.steps.push(Step::Case(CaseMode::Upper));
         s.recompute();
