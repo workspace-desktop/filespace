@@ -326,13 +326,22 @@ fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
 
 /// The user's trash folders on the volume mounted at `topdir`, the one to use first. Each must be
 /// a real folder owned by the user (another user could have planted it, e.g. as a symlink to a
-/// folder they can read).
+/// folder they can read), and so must `files` and `info` in it be real ones: Empty Trash deletes
+/// what is in there, wherever a link leads.
 fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = PathBuf> {
     shared_trash(topdir)
         .map(|admin| admin.join(uid.to_string()))
         .into_iter()
         .chain([topdir.join(format!(".Trash-{uid}"))])
-        .filter(move |p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid))
+        .filter(move |trash| {
+            let inside = |d| match fs::symlink_metadata(trash.join(d)) {
+                Ok(m) => m.is_dir(),
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            };
+            fs::symlink_metadata(trash).is_ok_and(|m| m.is_dir() && m.uid() == uid)
+                && inside("files")
+                && inside("info")
+        })
 }
 
 /// [`existing_volume_trash`], created when missing: in the shared `.Trash` if there is one (the
@@ -831,7 +840,11 @@ mod tests {
         // a shared folder without the sticky bit is not trusted
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
-        assert_eq!(folders(), [home.clone(), shared, own.clone()]);
+        assert_eq!(folders(), [home.clone(), shared.clone(), own.clone()]);
+        // a link that somebody put in the place of the trashed files leads to other files
+        std::os::unix::fs::symlink(&t, shared.join("files")).unwrap();
+        assert_eq!(folders(), [home.clone(), own.clone()]);
+        fs::remove_file(shared.join("files")).unwrap();
         // Undo looks for the path that an item was moved from, which can be any of them.
         let all = trash_folders(None, &mounts, uid(), true);
         let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
