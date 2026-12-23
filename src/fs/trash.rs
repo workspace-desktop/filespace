@@ -158,7 +158,8 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     let files = trash.join("files");
     let info = trash.join("info");
     for d in [&files, &info] {
-        if let Err(e) = fs::create_dir_all(d) {
+        // private: a file from a private folder must not become readable for others here
+        if let Err(e) = fs::DirBuilder::new().recursive(true).mode(0o700).create(d) {
             return Err(if on_volume {
                 format!(
                     "{NO_TRASH_ON_DRIVE} (its Trash folder is not usable: {})",
@@ -665,7 +666,7 @@ fn summarize(errors: Vec<String>) -> Result<(), String> {
 
 /// Remove a file, symlink or folder tree (never following symlinks), making read-only
 /// folders writable when needed.
-fn remove_tree_force(p: &Path) -> io::Result<()> {
+pub(super) fn remove_tree_force(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if !m.is_dir() {
         return fs::remove_file(p);
@@ -951,6 +952,9 @@ mod tests {
         fs::write(base.join("a b%.txt"), "a").unwrap();
         put_with(&base.join("a b%.txt"), &home, &mounts, me).unwrap();
         assert!(!base.join("a b%.txt").exists());
+        for d in [&home, &home.join("files"), &home.join("info")] {
+            assert_eq!(fs::metadata(d).unwrap().permissions().mode() & 0o777, 0o700);
+        }
         assert_eq!(
             fs::read_to_string(home.join("files/a b%.txt")).unwrap(),
             "a"

@@ -1466,7 +1466,7 @@ impl<'a> Runner<'a> {
         if !out.complete {
             // the source stays untouched; the partial copy is ours alone and goes away
             if out.created_root
-                && let Err(e) = remove_tree(&tmp)
+                && let Err(e) = remove_staging(&tmp)
             {
                 self.err(
                     &tmp,
@@ -1476,7 +1476,7 @@ impl<'a> Runner<'a> {
             return Placed::failed();
         }
         if let Err(e) = rename_noreplace(&tmp, dst) {
-            let _ = remove_tree(&tmp);
+            let _ = remove_staging(&tmp);
             if e.kind() == ErrorKind::AlreadyExists && !self.canceled() {
                 // appeared while copying: go through conflict resolution again
                 return self.transfer(src, dst, mv);
@@ -1613,14 +1613,14 @@ impl<'a> Runner<'a> {
         let out = self.copy_tree(src, &tmp, mv);
         if !out.complete {
             if out.created_root {
-                let _ = remove_tree(&tmp); // our own staging copy
+                let _ = remove_staging(&tmp); // our own staging copy
             }
             return Placed::failed();
         }
         let swap = match self.swap_in(&tmp, dst, &old, permanent) {
             Ok(s) => s,
             Err(e) => {
-                let _ = remove_tree(&tmp);
+                let _ = remove_staging(&tmp);
                 self.io_err(src, &e);
                 return Placed::failed();
             }
@@ -2716,6 +2716,12 @@ fn remove_tree(p: &Path) -> io::Result<()> {
     }
     refuse_other_fs(p)?;
     fs::remove_dir_all(p)
+}
+
+/// Remove our own unfinished copy. It has the permissions of the original already, so its
+/// folders may be read-only.
+fn remove_staging(tmp: &Path) -> io::Result<()> {
+    super::trash::remove_tree_force(tmp)
 }
 
 /// Error if the folder `p` is or contains a mount point (see `ops_ident::other_fs_inside`).
@@ -3874,6 +3880,8 @@ mod tests {
         if File::open(t.p("bad/secret.txt")).is_ok() {
             return; // running as root
         }
+        // (read-only, as its copy then is too)
+        fs::set_permissions(t.p("bad"), fs::Permissions::from_mode(0o555)).unwrap();
         let d = run(
             &mut s,
             OpRequest::Move {
@@ -3896,6 +3904,7 @@ mod tests {
             .collect();
         assert!(left.is_empty(), "{left:?}");
         assert!(d.created.is_empty() && d.undo.is_none());
+        fs::set_permissions(t.p("bad"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(t.p("bad/secret.txt"), fs::Permissions::from_mode(0o600)).unwrap();
     }
 
