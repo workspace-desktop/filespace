@@ -218,10 +218,59 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     Err("Could not find a free name in the Trash".into())
 }
 
+/// Whether [`put`] can be expected to work for `p`: asked before something is replaced, so the
+/// user can be told when the old item would be gone for good. Changes nothing.
+pub fn can_put(p: &Path) -> bool {
+    home_trash()
+        .is_some_and(|home| can_put_with(p, &home, &mount_points().unwrap_or_default(), uid()))
+}
+
+fn can_put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> bool {
+    let Some(parent) = std::path::absolute(p)
+        .ok()
+        .and_then(|p| fs::canonicalize(p.parent()?).ok())
+    else {
+        return false;
+    };
+    let home = canonical_or_parents(home);
+    let top = topdir(&parent, mounts);
+    let trash = if top == topdir(&home, mounts) {
+        home
+    } else if let Some(t) = existing_volume_trash(top, uid) {
+        t
+    } else {
+        let own = top.join(format!(".Trash-{uid}"));
+        if fs::symlink_metadata(&own).is_ok() {
+            return false; // taken by something that is not a folder of ours
+        }
+        own
+    };
+    let Ok(dev) = fs::metadata(&parent).map(|m| m.dev()) else {
+        return false;
+    };
+    // the folder itself, or the closest one above it (where it would be created)
+    ["files", "info"].iter().all(|sub| {
+        trash
+            .join(sub)
+            .ancestors()
+            .find_map(|a| fs::metadata(a).ok().map(|m| (a, m)))
+            .is_some_and(|(a, m)| m.is_dir() && m.dev() == dev && writable(a))
+    })
+}
+
+/// May this user create entries in the folder `p`?
+fn writable(p: &Path) -> bool {
+    let Ok(c) = super::ops_ident::cpath(p) else {
+        return false;
+    };
+    // SAFETY: `c` is a valid NUL-terminated string that outlives the call.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
 /// The trash folder of the volume mounted at `topdir`, as the `trash` crate picks it, except
 /// that a per-user folder must be a real folder owned by the user (another user could have
 /// planted it, e.g. as a symlink to a folder they can read).
-fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
+fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
     let ours = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
     let admin = topdir.join(".Trash");
     // a shared `.Trash` must be a real folder (not a symlink) with the sticky bit
@@ -230,17 +279,29 @@ fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
     {
         let mine = admin.join(uid.to_string());
         if ours(&mine) {
-            return Ok(mine);
+            return Some(mine);
         }
     }
     let own = topdir.join(format!(".Trash-{uid}"));
-    if ours(&own) {
-        return Ok(own);
+    ours(&own).then_some(own)
+}
+
+/// [`existing_volume_trash`], created when missing.
+fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
+    if let Some(t) = existing_volume_trash(topdir, uid) {
+        return Ok(t);
     }
+    let own = topdir.join(format!(".Trash-{uid}"));
     let unusable = |why: String| Err(format!("{NO_TRASH_ON_DRIVE} ({why})"));
     match fs::DirBuilder::new().mode(0o700).create(&own) {
         Ok(()) => Ok(own),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && ours(&own) => Ok(own),
+        // (another program created it in the meantime)
+        Err(e)
+            if e.kind() == ErrorKind::AlreadyExists
+                && existing_volume_trash(topdir, uid).is_some_and(|t| t == own) =>
+        {
+            Ok(own)
+        }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             unusable(format!("“{}” is not a folder of yours", own.display()))
         }
@@ -862,6 +923,11 @@ mod tests {
         let mounts = vec![vol.clone(), PathBuf::from("/")];
         let me = uid();
 
+        // (`can_put` must say beforehand what `put` then does, without creating anything)
+        assert!(can_put_with(&base.join("x"), &home, &mounts, me));
+        assert!(can_put_with(&vol.join("x"), &home, &mounts, me));
+        assert!(!home.exists() && fs::read_dir(&vol).unwrap().next().is_none());
+
         // same mount as the home trash → home trash (created on demand), name kept
         fs::write(base.join("a b%.txt"), "a").unwrap();
         put_with(&base.join("a b%.txt"), &home, &mounts, me).unwrap();
@@ -900,6 +966,12 @@ mod tests {
         fs::create_dir_all(v2.join("elsewhere")).unwrap();
         fs::write(v2.join("f"), "keep").unwrap();
         std::os::unix::fs::symlink(v2.join("elsewhere"), v2.join(format!(".Trash-{me}"))).unwrap();
+        assert!(!can_put_with(
+            &v2.join("f"),
+            &home,
+            &[v2.clone(), PathBuf::from("/")],
+            me
+        ));
         let err =
             put_with(&v2.join("f"), &home, &[v2.clone(), PathBuf::from("/")], me).unwrap_err();
         assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
@@ -913,6 +985,7 @@ mod tests {
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
         if fs::create_dir(ro.join("probe")).is_err() {
             let mounts = vec![ro.clone(), PathBuf::from("/")];
+            assert!(!can_put_with(&ro.join("f"), &home, &mounts, me));
             let err = put_with(&ro.join("f"), &home, &mounts, me).unwrap_err();
             assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
             assert_eq!(fs::read_to_string(ro.join("f")).unwrap(), "keep");
@@ -925,6 +998,12 @@ mod tests {
             let other = shm.join(format!("cockpit-trash-put-{}", std::process::id()));
             fs::create_dir_all(other.join("tree")).unwrap();
             fs::write(other.join("tree/x"), "x").unwrap();
+            assert!(!can_put_with(
+                &other.join("tree"),
+                &home,
+                &[PathBuf::from("/")],
+                me
+            ));
             let err = put_with(&other.join("tree"), &home, &[PathBuf::from("/")], me).unwrap_err();
             assert!(err.starts_with(NO_TRASH_ON_DRIVE), "{err}");
             assert_eq!(fs::read_to_string(other.join("tree/x")).unwrap(), "x");

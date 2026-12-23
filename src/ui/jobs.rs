@@ -431,6 +431,18 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                     side_rows(ui, t, "Existing", &c.dest, infos.1.as_ref());
                 });
             ui.add_space(10.0);
+            if c.permanent {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "The existing item can’t go to the Trash here. Overwrite deletes it permanently.",
+                        )
+                        .color(t.warning),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+            }
             ui.checkbox(&mut apply_all, "Apply to all remaining conflicts");
             ui.add_space(8.0);
 
@@ -446,7 +458,11 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
                 }
                 if ui
                     .button("Overwrite")
-                    .on_hover_text("Replace the existing item")
+                    .on_hover_text(if c.permanent {
+                        "Delete the existing item permanently and put the incoming one in its place"
+                    } else {
+                        "Move the existing item to the Trash and put the incoming one in its place"
+                    })
                     .clicked()
                 {
                     choice = Some(ConflictChoice::Overwrite);

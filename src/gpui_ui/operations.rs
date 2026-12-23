@@ -146,6 +146,11 @@ impl Cockpit {
                 )));
             if let JobState::AwaitingDecision(conflict) = &job.state {
                 card = card.child(format!("Already exists: {}", conflict.dest.display()));
+                if conflict.permanent {
+                    card = card.child(
+                        "The existing item can’t go to the Trash here. Replace deletes it permanently.",
+                    );
+                }
                 for all in [false, true] {
                     let mut choices = div().flex().gap_2();
                     for (label, choice) in [

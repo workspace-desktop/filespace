@@ -129,6 +129,9 @@ pub struct Conflict {
     pub dest: PathBuf,
     pub source_is_dir: bool,
     pub dest_is_dir: bool,
+    /// The existing item cannot go to the Trash (its drive has none we can use): choosing
+    /// `Overwrite` deletes it for good, so the user must be told.
+    pub permanent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -645,6 +648,10 @@ mod trash_bk {
         crate::fs::trash::put(p)
     }
 
+    pub fn can_put(p: &Path) -> bool {
+        crate::fs::trash::can_put(p)
+    }
+
     pub fn list() -> Result<Vec<TrashItem>, String> {
         trash::os_limited::list().map_err(|e| trash_msg(&e))
     }
@@ -755,7 +762,7 @@ enum Swap {
     Fresh,
     /// The old destination is in the Trash and recorded for undo.
     Recoverable,
-    /// The old destination could not be preserved (reported).
+    /// The old destination could not be preserved (agreed to beforehand, or reported).
     Lost,
 }
 
@@ -776,7 +783,9 @@ struct Runner<'a> {
     decisions: Receiver<(ConflictChoice, bool)>,
     st: JobStatus,
     last_flush: Instant,
-    apply_all: Option<ConflictChoice>,
+    /// The choice for all remaining conflicts, and whether it was made knowing that the
+    /// existing item is deleted for good (`Conflict::permanent`).
+    apply_all: Option<(ConflictChoice, bool)>,
     record_undo: bool,
     selected: Selection,
     touched: Vec<PathBuf>,
@@ -1167,7 +1176,10 @@ impl<'a> Runner<'a> {
     fn ask(&mut self, c: Conflict) -> ConflictChoice {
         let valid =
             |ch: ConflictChoice| ch != ConflictChoice::Merge || (c.source_is_dir && c.dest_is_dir);
-        if let Some(ch) = self.apply_all.filter(|&ch| valid(ch)) {
+        // "Overwrite all" chosen for items that go to the Trash does not cover one that cannot
+        if let Some((ch, _)) = self.apply_all.filter(|&(ch, permanent)| {
+            valid(ch) && (ch != ConflictChoice::Overwrite || !c.permanent || permanent)
+        }) {
             return ch;
         }
         if self.canceled() {
@@ -1189,7 +1201,7 @@ impl<'a> Runner<'a> {
                         continue; // Merge for non-folders: keep waiting for a valid answer
                     }
                     if all {
-                        self.apply_all = Some(ch);
+                        self.apply_all = Some((ch, c.permanent));
                     }
                     break ch;
                 }
@@ -1353,7 +1365,9 @@ impl<'a> Runner<'a> {
             dest: dst.to_path_buf(),
             source_is_dir: smeta.is_dir(),
             dest_is_dir: dmeta.is_dir(),
+            permanent: !trash_bk::can_put(dst),
         };
+        let permanent = c.permanent;
         let choice = self.ask(c);
         // the decision may have taken long: the source must still be what the user acted on
         if !matches!(choice, ConflictChoice::Cancel | ConflictChoice::Skip) && !self.verify(src, mv)
@@ -1405,7 +1419,7 @@ impl<'a> Runner<'a> {
                         }
                     }
                 }
-                self.replace(src, dst, mv, &dmeta)
+                self.replace(src, dst, mv, &dmeta, permanent)
             }
         }
     }
@@ -1549,15 +1563,23 @@ impl<'a> Runner<'a> {
 
     /// Overwrite `dst` (whose metadata the user saw in the conflict: `dmeta`) with `src`. The
     /// incoming item is staged next to `dst` first, so the old item is only moved away once
-    /// its replacement is fully in place.
-    fn replace(&mut self, src: &Path, dst: &Path, mv: bool, dmeta: &fs::Metadata) -> Placed {
+    /// its replacement is fully in place. `permanent`: the user was told that it is deleted
+    /// for good.
+    fn replace(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        mv: bool,
+        dmeta: &fs::Metadata,
+        permanent: bool,
+    ) -> Placed {
         let parent = dst.parent().unwrap_or(Path::new("/")).to_path_buf();
         let old = Ident::of(dmeta);
         if mv {
             let tmp = temp_name(&parent, dst);
             match rename_noreplace(src, &tmp) {
                 Ok(()) => {
-                    return match self.swap_in(&tmp, dst, &old) {
+                    return match self.swap_in(&tmp, dst, &old, permanent) {
                         Ok(_) => {
                             self.progressed = true;
                             self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
@@ -1595,7 +1617,7 @@ impl<'a> Runner<'a> {
             }
             return Placed::failed();
         }
-        let swap = match self.swap_in(&tmp, dst, &old) {
+        let swap = match self.swap_in(&tmp, dst, &old, permanent) {
             Ok(s) => s,
             Err(e) => {
                 let _ = remove_tree(&tmp);
@@ -1624,9 +1646,15 @@ impl<'a> Runner<'a> {
 
     /// Put the staged `tmp` at `dst`, replacing the item there — which must still be the one
     /// the user agreed to replace (`old`). The old item is moved to the Trash (exact entry
-    /// recorded for undo). If the Trash is unavailable, it is deleted as before, and that is
-    /// reported because Undo then cannot bring it back.
-    fn swap_in(&mut self, tmp: &Path, dst: &Path, old: &Ident) -> io::Result<Swap> {
+    /// recorded for undo). If that fails, nothing is replaced, unless the user agreed to have
+    /// the old item deleted for good (`permanent`).
+    fn swap_in(
+        &mut self,
+        tmp: &Path,
+        dst: &Path,
+        old: &Ident,
+        permanent: bool,
+    ) -> io::Result<Swap> {
         match fs::symlink_metadata(dst) {
             Ok(m) if old.unchanged(&m) => {}
             Ok(_) => {
@@ -1666,8 +1694,11 @@ impl<'a> Runner<'a> {
                     }
                 }
             }
-            Err(msg) => {
-                // fallback (previous behaviour): replace without keeping the old item
+            Err(msg) if !permanent => Err(io::Error::other(format!(
+                "The existing item could not be moved to the Trash ({msg}); nothing was replaced"
+            ))),
+            Err(_) => {
+                // agreed to in the conflict dialog: replace without keeping the old item
                 let tmeta = fs::symlink_metadata(tmp)?;
                 let dmeta = fs::symlink_metadata(dst)?;
                 if !old.unchanged(&dmeta) {
@@ -1679,6 +1710,9 @@ impl<'a> Runner<'a> {
                     // explicit user-chosen overwrite: an atomic replacing rename is intended
                     fs::rename(tmp, dst)?;
                 } else {
+                    if dmeta.is_dir() {
+                        refuse_other_fs(dst)?;
+                    }
                     let parent = dst.parent().unwrap_or(Path::new("/"));
                     let backup = temp_name(parent, dst);
                     rename_noreplace(dst, &backup)?;
@@ -1693,7 +1727,6 @@ impl<'a> Runner<'a> {
                         );
                     }
                 }
-                self.err(dst, format!("The replaced item could not be moved to the Trash ({msg}); it was deleted and Undo cannot restore it"));
                 Ok(Swap::Lost)
             }
         }
@@ -3116,14 +3149,6 @@ mod tests {
         }
     }
 
-    /// The paths of a `Created` undo record.
-    fn created_of(u: &Option<UndoRecord>) -> Option<Vec<PathBuf>> {
-        match u {
-            Some(UndoRecord::Created(v)) => Some(v.iter().map(|(p, _)| p.clone()).collect()),
-            _ => None,
-        }
-    }
-
     fn run(s: &mut OpService, req: OpRequest) -> Done {
         let id = s.submit(req);
         wait_with(s, id, &[])
@@ -3926,9 +3951,16 @@ mod tests {
             ITEMS.lock().unwrap_or_else(|e| e.into_inner())
         }
 
+        /// "notrash" in the name: the drive has no Trash; "trashfails": moving it there fails
+        /// although it was expected to work.
+        pub fn can_put(p: &Path) -> bool {
+            p.file_name()
+                .is_some_and(|n| !n.to_string_lossy().contains("notrash"))
+        }
+
         pub fn delete(p: &Path) -> Result<(), String> {
             let name = p.file_name().ok_or("no name")?.to_os_string();
-            if name.to_string_lossy().contains("notrash") {
+            if !can_put(p) || name.to_string_lossy().contains("trashfails") {
                 return Err("Trash unavailable (test)".into());
             }
             let parent =
@@ -4329,27 +4361,103 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_without_trash_falls_back_and_reports() {
+    fn overwrite_without_trash_only_after_saying_so() {
         let t = TempDir::new("notrash");
         write(&t.p("src/notrash.txt"), "new");
         write(&t.p("dst/notrash.txt"), "old");
+        write(&t.p("src/notrash dir/new"), "new");
+        write(&t.p("dst/notrash dir/old"), "old");
         let mut s = svc();
         let id = s.submit(OpRequest::Copy {
-            sources: vec![t.p("src/notrash.txt")],
+            sources: vec![t.p("src/notrash.txt"), t.p("src/notrash dir")],
             dest_dir: t.p("dst"),
         });
-        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, false)]);
-        assert_eq!(d.state, JobState::Partial);
-        assert_eq!(read(&t.p("dst/notrash.txt")), "new");
-        assert!(
-            d.status
-                .errors
-                .iter()
-                .any(|(_, m)| m.contains("could not be moved to the Trash")),
-            "{:?}",
-            d.status.errors
+        // the dialog knows that the existing item is deleted for good
+        wait_state(
+            &s,
+            id,
+            |st| matches!(st, JobState::AwaitingDecision(c) if c.permanent),
         );
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/notrash.txt")), "new");
+        assert_eq!(read(&t.p("dst/notrash dir/new")), "new");
+        assert!(!t.p("dst/notrash dir/old").exists());
+        assert_eq!(fs::read_dir(t.p("dst")).unwrap().count(), 2);
         assert!(d.undo.is_none());
+    }
+
+    /// The Trash was expected to take the old item but did not: it must stay.
+    #[test]
+    fn overwrite_keeps_the_old_item_when_the_trash_fails() {
+        for mv in [false, true] {
+            let t = TempDir::new("trashfails");
+            write(&t.p("src/trashfails.txt"), "new");
+            write(&t.p("dst/trashfails.txt"), "old");
+            write(&t.p("src/trashfails dir/new"), "new");
+            write(&t.p("dst/trashfails dir/old"), "old");
+            let mut s = svc();
+            let (sources, dest_dir) = (
+                vec![t.p("src/trashfails.txt"), t.p("src/trashfails dir")],
+                t.p("dst"),
+            );
+            let id = s.submit(if mv {
+                OpRequest::Move { sources, dest_dir }
+            } else {
+                OpRequest::Copy { sources, dest_dir }
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+            assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+            assert_eq!(d.status.errors.len(), 2, "{:?}", d.status.errors);
+            assert!(
+                d.status
+                    .errors
+                    .iter()
+                    .all(|(_, m)| m.contains("nothing was replaced"))
+            );
+            assert_eq!(read(&t.p("dst/trashfails.txt")), "old");
+            assert_eq!(read(&t.p("dst/trashfails dir/old")), "old");
+            assert_eq!(read(&t.p("src/trashfails.txt")), "new");
+            assert_eq!(read(&t.p("src/trashfails dir/new")), "new");
+            // no staged copies left on either side
+            assert_eq!(fs::read_dir(t.p("dst")).unwrap().count(), 2);
+            assert_eq!(fs::read_dir(t.p("src")).unwrap().count(), 2);
+            assert!(d.undo.is_none());
+        }
+    }
+
+    /// "Overwrite all" said while the old items go to the Trash asks again for one that can't.
+    #[test]
+    fn overwrite_all_asks_again_before_deleting_for_good() {
+        let t = TempDir::new("owall");
+        for n in ["a.txt", "b.txt", "c notrash.txt"] {
+            write(&t.p(&format!("src/{n}")), "new");
+            write(&t.p(&format!("dst/{n}")), "old");
+        }
+        let mut s = svc();
+        let id = s.submit(OpRequest::Copy {
+            sources: ["a.txt", "b.txt", "c notrash.txt"]
+                .iter()
+                .map(|n| t.p(&format!("src/{n}")))
+                .collect(),
+            dest_dir: t.p("dst"),
+        });
+        wait_state(
+            &s,
+            id,
+            |st| matches!(st, JobState::AwaitingDecision(c) if !c.permanent),
+        );
+        s.resolve(id, ConflictChoice::Overwrite, true);
+        wait_state(
+            &s,
+            id,
+            |st| matches!(st, JobState::AwaitingDecision(c) if c.permanent),
+        );
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Skip, false)]);
+        assert_eq!(read(&t.p("dst/a.txt")), "new");
+        assert_eq!(read(&t.p("dst/b.txt")), "new");
+        assert_eq!(read(&t.p("dst/c notrash.txt")), "old");
+        assert_eq!(d.status.skipped.len(), 1);
     }
 
     #[test]
@@ -4362,7 +4470,7 @@ mod tests {
         let mut r = test_runner(&shared, &ctx);
         let seen = fs::symlink_metadata(t.p("dst/f")).unwrap();
         write(&t.p("dst/f"), "edited meanwhile");
-        let p = r.replace(&t.p("src/f"), &t.p("dst/f"), false, &seen);
+        let p = r.replace(&t.p("src/f"), &t.p("dst/f"), false, &seen, false);
         assert!(!p.complete);
         assert_eq!(read(&t.p("dst/f")), "edited meanwhile");
         assert!(r.undo_replaced.is_empty());
