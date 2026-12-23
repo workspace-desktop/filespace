@@ -6,6 +6,9 @@
 //!   `click:X:Y` / `rclick:X:Y` / `dclick:X:Y` / `move:X:Y` / `drag:X1:Y1:X2:Y2` inject
 //!   pointer input (in points),
 //!   `key:NAME` / `key:ctrl+shift+NAME` inject a key press, `text:STR` injects typed text.
+//!   After `ToggleInspectorTrim`, use `trim_range:START:END` (seconds), `trim_exact`,
+//!   `trim_replace` and `trim_save` to operate the editor independently of window size.
+//!   `capture:PATH` saves an intermediate PNG before continuing the sequence.
 //! - `COCKPIT_SCREENSHOT=/tmp/shot.png` saves a screenshot of the window after the commands
 //!   ran and the UI settled; `COCKPIT_EXIT=1` quits afterwards.
 
@@ -16,6 +19,7 @@ pub struct Automation {
     /// Raw input events to inject on upcoming frames (one batch per frame).
     raw: std::collections::VecDeque<Vec<egui::Event>>,
     screenshot: Option<std::path::PathBuf>,
+    intermediate: Option<std::path::PathBuf>,
     exit: bool,
     frame: u64,
     wait_until: u64,
@@ -29,9 +33,20 @@ enum Step {
     Wait(u64),
     WaitMs(u64),
     Input(Vec<Vec<egui::Event>>),
+    Capture(std::path::PathBuf),
+}
+
+pub enum TrimStep {
+    Range(f64, f64),
+    Exact,
+    Replace,
+    Options(bool),
+    Zoom(f64),
+    Save,
 }
 
 pub enum AutoAction {
+    Trim(TrimStep),
     Run(CommandId),
     Select(String),
     Filter(String),
@@ -58,8 +73,29 @@ impl Automation {
             } else if let Some(path) = part.strip_prefix("open_dir:") {
                 steps.push(Step::Do(AutoAction::OpenDir(path.into())));
                 steps.push(Step::Wait(3));
+            } else if let Some(path) = part.strip_prefix("capture:") {
+                steps.push(Step::Capture(path.into()));
             } else if let Some(path) = part.strip_prefix("report:") {
                 steps.push(Step::Do(AutoAction::Report(path.into())));
+            } else if let Some(range) = part.strip_prefix("trim_range:") {
+                let (a, b) = range.split_once(':').expect("trim_range:START:END");
+                steps.push(Step::Do(AutoAction::Trim(TrimStep::Range(
+                    a.parse().expect("start seconds"),
+                    b.parse().expect("end seconds"),
+                ))));
+            } else if let Some(z) = part.strip_prefix("trim_zoom:") {
+                steps.push(Step::Do(AutoAction::Trim(TrimStep::Zoom(
+                    z.parse().expect("trim_zoom factor"),
+                ))));
+            } else if let Some(step) = match part {
+                "trim_exact" => Some(TrimStep::Exact),
+                "trim_replace" => Some(TrimStep::Replace),
+                "trim_options" => Some(TrimStep::Options(true)),
+                "trim_options_close" => Some(TrimStep::Options(false)),
+                "trim_save" => Some(TrimStep::Save),
+                _ => None,
+            } {
+                steps.push(Step::Do(AutoAction::Trim(step)));
             } else if part == "play" || part == "pause" {
                 steps.push(Step::Do(AutoAction::Play(part == "play")));
             } else if let Some(n) = part.strip_prefix("wait:") {
@@ -87,6 +123,7 @@ impl Automation {
             steps,
             raw: Default::default(),
             screenshot: shot.map(Into::into),
+            intermediate: None,
             exit: std::env::var("COCKPIT_EXIT").is_ok_and(|v| v == "1"),
             frame: 0,
             wait_until: 20,
@@ -111,13 +148,18 @@ impl Automation {
         self.frame += 1;
         ctx.request_repaint();
         let mut out = Vec::new();
-        if self.done || !ready || self.frame < self.wait_until {
+        if self.intermediate.is_some() || !ready || self.frame < self.wait_until {
             self.check_screenshot(ctx);
             return out;
         }
         while !self.steps.is_empty() {
             match self.steps.remove(0) {
                 Step::Do(a) => out.push(a),
+                Step::Capture(path) => {
+                    self.intermediate = Some(path);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                    return out;
+                }
                 Step::Input(batches) => self.raw.extend(batches),
                 Step::WaitMs(n) => {
                     self.wall_wait =
@@ -148,7 +190,7 @@ impl Automation {
     }
 
     fn check_screenshot(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.screenshot.clone() else {
+        let Some(path) = self.intermediate.as_ref().or(self.screenshot.as_ref()) else {
             return;
         };
         let image = ctx.input(|i| {
@@ -160,12 +202,14 @@ impl Automation {
         if let Some(img) = image {
             let [w, h] = img.size;
             let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
-            match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|b| b.save(&path)) {
+            match image::RgbaImage::from_raw(w as u32, h as u32, bytes).map(|b| b.save(path)) {
                 Some(Ok(())) => eprintln!("cockpit: screenshot saved to {}", path.display()),
                 Some(Err(e)) => eprintln!("cockpit: screenshot failed: {e}"),
                 None => eprintln!("cockpit: screenshot buffer size mismatch"),
             }
-            self.finish(ctx);
+            if self.intermediate.take().is_none() {
+                self.finish(ctx);
+            }
         }
     }
 
@@ -306,6 +350,7 @@ mod idle_tests {
             steps: Vec::new(),
             raw: Default::default(),
             screenshot: None,
+            intermediate: None,
             exit: false,
             frame: 0,
             wait_until: 0,

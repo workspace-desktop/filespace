@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::{
     assets::{Asset, AssetCache},
-    inspector::{Content, Inspection},
+    inspector::{Content, Inspection, MediaKind},
     media::Player,
 };
 use gpui_component::{checkbox::Checkbox, slider::Slider};
@@ -187,10 +187,12 @@ impl Preview {
             if !core.cfg.inspector_keep_playing || path.is_none() {
                 self.playing = false;
             }
-            self.fit = true;
-            self.zoom = 1.;
-            self.image_pan = egui::Vec2::ZERO;
-            self.image_scroll.set_offset(point(px(0.), px(0.)));
+            if !core.cfg.inspector_keep_view || path.is_none() || self.path.is_none() {
+                self.fit = true;
+                self.zoom = 1.;
+                self.image_pan = egui::Vec2::ZERO;
+                self.image_scroll.set_offset(point(px(0.), px(0.)));
+            }
             self.path = path.clone();
             if let Some(path) = path {
                 let _ = self.tx.send((path, self.cancel.clone()));
@@ -199,8 +201,16 @@ impl Preview {
         }
         while let Ok((path, data)) = self.rx.try_recv() {
             if Some(&path) == self.path.as_ref() {
-                if matches!(data.content, Content::Media { .. }) {
-                    self.player = Some(Player::new(bridge, path, self.playing, self.volume));
+                if let Content::Media(kind) = data.content {
+                    self.player = Some(Player::with_decoder_threads(
+                        bridge,
+                        path,
+                        self.playing,
+                        self.volume,
+                        0,
+                        core.cfg.midi_soundfont.as_str().into(),
+                        kind == MediaKind::Video,
+                    ));
                 }
                 self.lines = Arc::new(match &data.content {
                     Content::Text(doc) => doc
@@ -223,7 +233,7 @@ impl Preview {
         }
         if matches!(
             self.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
+            Some(Content::Media(MediaKind::Audio | MediaKind::Module))
         ) {
             if let (Some(path), Some(player)) = (&self.path, &self.player) {
                 self.audio.sync(
@@ -327,7 +337,7 @@ impl Cockpit {
                     Asset::Ready { tex, .. } => Some(tex),
                     _ => None,
                 },
-                Content::Media { .. } => self
+                Content::Media(_) => self
                     .preview
                     .player
                     .as_ref()
@@ -575,7 +585,7 @@ impl Cockpit {
                             .unwrap_or_else(|| "No preview available".into()),
                     );
                 }
-                Content::Media { .. } => {
+                Content::Media(_) => {
                     if let Some(player) = &self.preview.player {
                         let status = player.status();
                         if status.duration > 0. {
@@ -584,6 +594,16 @@ impl Cockpit {
                                 self.seek_slider
                                     .update(cx, |s, cx| s.set_value(value, window, cx));
                             }
+                        }
+                        if status.seeking && status.instruments.is_some() {
+                            content = content.child("Seeking…");
+                        }
+                        if let Some((label, _)) = status.instruments {
+                            content = content.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .child(format!("Instruments: {label}")),
+                            );
                         }
                         if let Some(error) = status.error {
                             content = content
@@ -699,7 +719,7 @@ impl Cockpit {
         }
         if matches!(
             self.preview.data.as_ref().map(|d| &d.content),
-            Some(Content::Media { video: false })
+            Some(Content::Media(MediaKind::Audio | MediaKind::Module))
         ) {
             content = content.child(self.audio_visualization(cx));
         }

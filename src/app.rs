@@ -4,6 +4,8 @@
 use crate::commands::{Action, Chord, CommandId};
 use crate::config::{self, Config, FolderRule, Session, UserData};
 use crate::fs::archive::{self, ArchiveFormat};
+use crate::fs::arrangements::{self, Arrangements};
+use crate::fs::canvas::Canvas;
 use crate::fs::clipboard::{FileClipboard, shell_quote};
 use crate::fs::dirload::{DirEvent, DirService, LoadRequest};
 use crate::fs::ops::{JobId, JobState, OpEvent, OpRequest, OpService, SelectedSources, UndoRecord};
@@ -63,6 +65,8 @@ pub struct Toast {
 }
 
 pub struct CockpitApp {
+    arrangements: Arrangements,
+    arrangement_writer: arrangements::Writer,
     pub ws: Workspace,
     pub cfg: Config,
     pub user: UserData,
@@ -81,6 +85,7 @@ pub struct CockpitApp {
     queued_menus: std::collections::VecDeque<DropMenu>,
     /// Target of a native drop released while its uri list is still being read.
     pending_drops: Vec<PendingDrop>,
+    landing_jobs: std::collections::HashMap<JobId, DropPlacement>,
     pub actions: Vec<Action>,
     pub toasts: Vec<Toast>,
     pub templates: Vec<TemplateNode>,
@@ -109,8 +114,10 @@ pub struct CockpitApp {
     cfg_dirty: bool,
     last_save: Instant,
     last_layout: Option<crate::workspace::Layout>,
-    /// Job -> (tab that requested it, start inline rename on the created item).
-    job_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
+    /// Templates enter inline rename. Convert and Trim select their outputs.
+    result_tabs: std::collections::HashMap<JobId, (TabId, bool)>,
+    /// A pinned Inspector follows its conversion even if the output extension changes.
+    pinned_conversions: std::collections::HashMap<JobId, (PathBuf, PathBuf)>,
     /// Move jobs created by pasting a cut, with the clipboard generation they consumed;
     /// that clipboard content is cleared only if the move completes.
     cut_jobs: std::collections::HashMap<JobId, u64>,
@@ -161,6 +168,10 @@ impl CockpitApp {
 
         let bg_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
+            arrangement_writer: Default::default(),
+            arrangements: arrangements::path()
+                .map(|p| Arrangements::load(&p))
+                .unwrap_or_default(),
             dirs: DirService::new(ctx.clone()),
             ops: OpService::new(ctx.clone()),
             diagnostics: Default::default(),
@@ -181,6 +192,7 @@ impl CockpitApp {
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
+            landing_jobs: Default::default(),
             actions: Vec::new(),
             toasts: Vec::new(),
             templates: Vec::new(),
@@ -206,7 +218,8 @@ impl CockpitApp {
             cfg_dirty: cfg_migrated,
             last_save: Instant::now(),
             last_layout: None,
-            job_tabs: Default::default(),
+            result_tabs: Default::default(),
+            pinned_conversions: Default::default(),
             cut_jobs: Default::default(),
             watched: HashSet::new(),
             known_tabs: HashSet::new(),
@@ -254,11 +267,11 @@ impl CockpitApp {
             let ids: Vec<_> = self
                 .ws
                 .all_tabs()
-                .filter(|t| reload.contains(&t.location))
+                .filter(|t| reload.iter().any(|d| t.affected_by(d)))
                 .map(|t| t.id)
                 .collect();
             for id in ids {
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
         }
         for _ in 0..8 {
@@ -311,15 +324,29 @@ impl CockpitApp {
         self.ws.find_tab_mut(id)
     }
 
-    /// (Re)load a tab's location. Keeps the old listing visible until results arrive.
     fn load_tab(&mut self, id: TabId) {
+        self.request_listing(id, false);
+    }
+
+    fn refresh_tab(&mut self, id: TabId) {
+        self.request_listing(id, true);
+    }
+
+    fn request_listing(&mut self, id: TabId, refresh: bool) {
         let show_hidden = self.cfg.show_hidden;
         let ignore = self.cfg.search_ignore.clone();
+        let highlight = self.egui_fonts
+            && self.cfg.highlight_new_files
+            && self.ws.panels.iter().any(|panel| panel.tab().id == id);
         let Some(tab) = self.ws.find_tab_mut(id) else {
             return;
         };
+        crate::new_files::NewFiles::begin_load(tab, refresh, highlight);
         tab.generation += 1;
-        tab.listing.state = ScanState::Loading;
+        // A ready directory remains usable while its replacement is being enumerated.
+        if !(refresh && tab.listing.state == ScanState::Done && !tab.query.flatten) {
+            tab.listing.state = ScanState::Loading;
+        }
         // keep old tree children visible until the fresh replies replace them
         let generation = tab.generation;
         let req = LoadRequest {
@@ -333,7 +360,7 @@ impl CockpitApp {
         };
         let expanded: Vec<PathBuf> =
             if matches!(tab.prefs.mode, ViewMode::Tree | ViewMode::Columns) && !tab.query.flatten {
-                tab.tree_expanded.iter().cloned().collect()
+                tab.watched_children().cloned().collect()
             } else {
                 vec![]
             };
@@ -501,9 +528,16 @@ impl CockpitApp {
         if crate::fs::recent::is_recent(path) {
             let mut prefs = self.cfg.default_view.clone();
             prefs.mode = ViewMode::Grid;
+            let source = from.and_then(|id| self.ws.all_tabs().find(|t| t.id == id));
+            prefs.free_placement = source.map_or(prefs.free_placement, Tab::free_requested);
+            let manual = source.map_or(prefs.sort.key, |t| t.prefs.sort.key) == SortKey::Manual;
             prefs.sort = crate::model::SortSpec {
-                key: SortKey::Activity,
-                ascending: false,
+                key: if manual {
+                    SortKey::Manual
+                } else {
+                    SortKey::Activity
+                },
+                ascending: manual,
             };
             return prefs;
         }
@@ -563,28 +597,6 @@ impl CockpitApp {
         self.load_tab(tab_id);
     }
 
-    fn submit(&mut self, req: OpRequest) -> JobId {
-        self.submit_for(req, false)
-    }
-
-    /// Submit an operation on behalf of the focused tab; created items get selected there
-    /// (and renamed inline when `rename` is set) once its listing refreshes.
-    fn submit_for(&mut self, req: OpRequest, rename: bool) -> JobId {
-        let tab = self.ws.tab().id;
-        let id = self.ops.submit(req);
-        self.job_tabs.insert(id, (tab, rename));
-        id
-    }
-
-    fn submit_selected(
-        &mut self,
-        selected: SelectedSources,
-        request: impl FnOnce(Vec<PathBuf>) -> OpRequest,
-    ) {
-        let job = self.ops.submit_selected(selected, request);
-        self.job_tabs.insert(job, (self.ws.tab().id, false));
-    }
-
     fn current_dir(&self) -> PathBuf {
         self.ws.tab().location.clone()
     }
@@ -597,7 +609,15 @@ impl CockpitApp {
     fn set_view(&mut self, f: impl FnOnce(&mut crate::model::ViewPrefs)) {
         let t = self.ws.tab_mut();
         let before = t.prefs.mode;
+        let group = t.prefs.group;
         f(&mut t.prefs);
+        if (t.prefs.sort.key == SortKey::Manual || t.free_requested())
+            && t.prefs.group != GroupBy::None
+            && t.prefs.group != group
+        {
+            t.prefs.sort = Default::default();
+            t.prefs.free_placement = false;
+        }
         t.prefs_dirty = true;
         t.visible_dirty = true;
         t.scroll_to_cursor = true;
@@ -608,8 +628,112 @@ impl CockpitApp {
         }
     }
 
+    fn reorder(&mut self, id: TabId, paths: Vec<PathBuf>, before: Option<PathBuf>) {
+        let Some(t) = self.ws.find_tab_mut(id) else {
+            return;
+        };
+        if t.free_requested()
+            || t.prefs.sort.key != SortKey::Manual
+            || arrangements::unavailable(t).is_some()
+        {
+            return;
+        }
+        if self
+            .arrangements
+            .reorder(&t.location, &t.listing.entries, &paths, before.as_deref())
+        {
+            t.scroll_to_cursor = true;
+            for t in self.ws.all_tabs_mut() {
+                t.visible_dirty = true;
+            }
+        }
+    }
+
+    fn move_selection(&mut self, earlier: bool) {
+        let t = self.ws.tab();
+        if t.free_requested() || t.prefs.sort.key != SortKey::Manual {
+            self.toast("Choose Manual order first.");
+            return;
+        }
+        if let Some(reason) = arrangements::unavailable(t) {
+            self.toast(reason);
+            return;
+        }
+        if !matches!(
+            t.prefs.mode,
+            ViewMode::Details | ViewMode::List | ViewMode::Grid
+        ) {
+            self.toast("Use Details, List or Icons to reorder items.");
+            return;
+        }
+        let paths = t.targets();
+        let selected: HashSet<_> = paths.iter().map(PathBuf::as_path).collect();
+        let order: Vec<_> = t
+            .visible
+            .order
+            .iter()
+            .map(|&i| t.listing.entries[i].path.as_path())
+            .collect();
+        let gap = if earlier {
+            order
+                .iter()
+                .position(|p| selected.contains(p))
+                .and_then(|i| i.checked_sub(1))
+        } else {
+            order
+                .iter()
+                .rposition(|p| selected.contains(p))
+                .filter(|&i| i + 1 < order.len())
+                .map(|i| i + 2)
+        };
+        if let Some(gap) = gap {
+            self.reorder(t.id, paths, order.get(gap).map(|p| p.to_path_buf()));
+        }
+    }
+
+    fn clean_canvas(&mut self, cmd: CommandId) {
+        let t = self.ws.tab_mut();
+        if !t.free_active() {
+            self.toast("Choose Free placement in an unfiltered icon grid.");
+            return;
+        }
+        let Some(current) = t.canvas.as_ref() else {
+            return;
+        };
+        let mut canvas = (**current).clone();
+        match cmd {
+            CommandId::SnapIcons => {
+                canvas.snap = !canvas.snap;
+                if canvas.snap {
+                    canvas.clean();
+                }
+                // A preference change alone needn't materialize a new folder layout.
+                if self.arrangements.canvas(&t.location).is_none() {
+                    t.canvas = Some(Arc::new(canvas));
+                    t.visible_dirty = true;
+                    return;
+                }
+            }
+            CommandId::CleanIconsByName => {
+                canvas.points.clear();
+                if let Some(geometry) = &t.canvas_geometry {
+                    canvas.columns = geometry.columns;
+                }
+                canvas.reconcile(&t.listing.entries, self.cfg.show_hidden);
+            }
+            _ => canvas.clean(),
+        }
+        if *current.as_ref() != canvas {
+            self.arrangements.set_canvas(&t.location, canvas);
+            for t in self.ws.all_tabs_mut() {
+                t.visible_dirty = true;
+            }
+        }
+    }
+
     fn toggle_sort(&mut self, key: SortKey) {
         self.set_view(|p| {
+            p.free_placement = false;
             if p.sort.key == key {
                 p.sort.ascending = !p.sort.ascending;
             } else {
@@ -709,10 +833,10 @@ impl CockpitApp {
                 let t = self.ws.tab();
                 let id = t.id;
                 let loc = t.location.clone();
-                self.assets.clear();
+                self.assets.retry_unfinished();
                 self.dirs.invalidate_stats(&loc);
                 self.templates_scanned = None;
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
             NewTab => {
                 let loc = self.current_dir();
@@ -819,6 +943,18 @@ impl CockpitApp {
                 let z = self.cfg.default_view.zoom;
                 self.set_view(|p| p.zoom = z)
             }
+            FreePlacement => {
+                let t = self.ws.tab();
+                if t.prefs.mode != ViewMode::Grid { self.toast("Choose Icons to use free placement."); }
+                else if let Some(reason) = arrangements::unavailable(t) { self.toast(reason); }
+                else { self.set_view(|p| {p.free_placement = !p.free_placement; if p.free_placement {p.group = GroupBy::None} }); }
+            }
+            SnapIcons | CleanIcons | CleanIconsByName => self.clean_canvas(id),
+            SortManual => {
+                if let Some(reason) = arrangements::unavailable(self.ws.tab()) { self.toast(reason); }
+                else { self.set_view(|p| { p.free_placement=false; p.group = GroupBy::None; p.sort = crate::model::SortSpec { key: SortKey::Manual, ascending: true }; }); }
+            }
+            MoveEarlier | MoveLater => self.move_selection(id == MoveEarlier),
             SortByName => self.toggle_sort(SortKey::Name),
             SortBySize => self.toggle_sort(SortKey::Size),
             SortByModified => self.toggle_sort(SortKey::Modified),
@@ -834,6 +970,10 @@ impl CockpitApp {
                 let s = if self.cfg.show_hidden { "Showing hidden files" } else { "Hiding hidden files" };
                 self.toast(s);
             }
+            ToggleHighlightNewFiles => {
+                self.cfg.highlight_new_files = !self.cfg.highlight_new_files;
+                self.cfg_dirty = true;
+            }
             ToggleFoldersFirst => {
                 self.cfg.folders_first = !self.cfg.folders_first;
                 self.cfg_dirty = true;
@@ -841,6 +981,21 @@ impl CockpitApp {
             ToggleExtensions => {
                 self.cfg.show_extensions = !self.cfg.show_extensions;
                 self.cfg_dirty = true;
+            }
+            ToggleSharedBeginnings => {
+                self.cfg.shorten_shared_beginnings = !self.cfg.shorten_shared_beginnings;
+                self.cfg_dirty = true;
+            }
+            ToggleLongNames => {
+                use crate::config::LongNames::*;
+                self.cfg.long_names = match self.cfg.long_names { CutEnd => CutMiddle, CutMiddle => CutEnd };
+                self.cfg_dirty = true;
+            }
+            SharedBeginningThresholds => {
+                let mut options = ui::options::OptionsState::new(&self.cfg);
+                options.category = ui::options::Category::Files;
+                options.search = "Shared beginning: minimum".into();
+                self.popup = Some(Popup::Options(Box::new(options)));
             }
             ToggleFiles | ToggleFolders => {
                 let t = self.ws.tab_mut();
@@ -864,10 +1019,60 @@ impl CockpitApp {
                 };
                 self.cfg_dirty = true;
             }
+            ModuleViewPattern | ModuleViewSamples | ModuleViewAudio => {
+                self.cfg.inspector_module_view = match id {
+                    ModuleViewSamples => ui::audio_visual::ModuleView::Samples,
+                    ModuleViewAudio => ui::audio_visual::ModuleView::Audio,
+                    _ => ui::audio_visual::ModuleView::Pattern,
+                };
+                self.cfg_dirty = true;
+            }
+            ToggleModuleCompact => {
+                self.cfg.inspector_module_compact = !self.cfg.inspector_module_compact;
+                self.cfg_dirty = true;
+            }
+            ToggleModuleFit => {
+                self.cfg.inspector_module_fit = !self.cfg.inspector_module_fit;
+                self.cfg_dirty = true;
+            }
+            ToggleOrientationGizmo => {
+                self.cfg.show_orientation_gizmo = !self.cfg.show_orientation_gizmo;
+                self.cfg_dirty = true;
+            }
+            ToggleInspectorFollowPlayhead => {
+                let resumed = self.inspector.playback.resume_follow();
+                self.cfg.inspector_follow_playhead = resumed || !self.cfg.inspector_follow_playhead;
+                self.cfg_dirty = true;
+            }
             ToggleInspectorKeepPlaying => {
                 self.cfg.inspector_keep_playing = !self.cfg.inspector_keep_playing;
                 self.cfg_dirty = true;
             }
+            ToggleInspectorKeepView => {
+                self.cfg.inspector_keep_view = !self.cfg.inspector_keep_view;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadAudioViews => {
+                self.cfg.preload_audio_views = !self.cfg.preload_audio_views;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadAudioNeighbors => {
+                self.cfg.preload_audio_neighbors = !self.cfg.preload_audio_neighbors;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadOnHover => {
+                self.cfg.preload_on_hover = !self.cfg.preload_on_hover;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadAroundCursor => {
+                self.cfg.preload_around_cursor = !self.cfg.preload_around_cursor;
+                self.cfg_dirty = true;
+            }
+            TogglePreloadFolderPreviews => {
+                self.cfg.preload_folder_previews = !self.cfg.preload_folder_previews;
+                self.cfg_dirty = true;
+            }
+            ToggleInspectorTrim => { if self.cfg.show_inspector {self.inspector.toggle_trim(ctx);} }
             ToggleInspectorDock => {
                 self.cfg.inspector_dock = match self.cfg.inspector_dock {
                     config::InspectorDock::Right => config::InspectorDock::Bottom,
@@ -894,7 +1099,11 @@ impl CockpitApp {
                 self.user_dirty = true;
                 let prefs = self.user.prefs_for(&loc, &self.cfg.default_view);
                 let t = self.ws.tab_mut();
-                t.prefs = prefs;
+                t.type_prefix = None;
+    t.canvas = None;
+    t.canvas_index = None;
+    t.canvas_geometry = None;
+    t.prefs = prefs;
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
@@ -950,10 +1159,10 @@ impl CockpitApp {
                     let dest_dir = self.current_dir();
                     if c.cut {
                         let clip_gen = self.clipboard.generation();
-                        let job = self.submit(OpRequest::Move { sources: c.paths, dest_dir });
+                        let job = self.ops.submit(OpRequest::Move { sources: c.paths, dest_dir });
                         self.cut_jobs.insert(job, clip_gen);
                     } else {
-                        self.submit(OpRequest::Copy { sources: c.paths, dest_dir });
+                        self.ops.submit(OpRequest::Copy { sources: c.paths, dest_dir });
                     }
                 }
             }
@@ -982,7 +1191,7 @@ impl CockpitApp {
                 if sources.is_empty() {
                     return;
                 }
-                self.submit(if id == CopyToOtherPanel {
+                self.ops.submit(if id == CopyToOtherPanel {
                     OpRequest::Copy { sources, dest_dir }
                 } else {
                     OpRequest::Move { sources, dest_dir }
@@ -1073,13 +1282,13 @@ impl CockpitApp {
                 let sources = self.targets();
                 if !sources.is_empty() {
                     let dest_dir = self.current_dir();
-                    self.submit(OpRequest::Link { sources, dest_dir });
+                    self.ops.submit(OpRequest::Link { sources, dest_dir });
                 }
             }
             Duplicate => {
                 let sources = self.targets();
                 if !sources.is_empty() {
-                    self.submit(OpRequest::Duplicate { sources });
+                    self.ops.submit(OpRequest::Duplicate { sources });
                 }
             }
             ExtractHere | ExtractToOtherPanel => {
@@ -1105,6 +1314,13 @@ impl CockpitApp {
                     }
                 };
                 self.actions.push(Action::Extract { archives, dest_dir });
+            }
+            ConvertMedia => {
+                if let Some(reason) = ui::convert::disabled(self.ws.tab()) {
+                    self.toast(reason);
+                } else {
+                    self.popup = Some(Popup::Convert(ui::convert::Dialog::new(self.targets(), self.cfg.media_convert, ctx.clone())));
+                }
             }
             Compress => {
                 let sources = self.targets();
@@ -1221,7 +1437,7 @@ impl CockpitApp {
                         .into(),
                 }))
             }
-            Options => self.popup = Some(Popup::Options(ui::options::OptionsState::new(&self.cfg))),
+            Options => self.popup = Some(Popup::Options(Box::new(ui::options::OptionsState::new(&self.cfg)))),
             ToggleTheme => {
                 let dark = self.theme.dark;
                 self.cfg.theme = if dark { config::ThemeChoice::Light } else { config::ThemeChoice::Dark };
@@ -1278,6 +1494,20 @@ impl CockpitApp {
             return;
         }
         match action {
+            Action::SetCanvas { tab, dir, canvas } => {
+                if self
+                    .ws
+                    .find_tab_mut(tab)
+                    .is_some_and(|t| t.location == dir && t.free_active())
+                {
+                    self.arrangements
+                        .set_canvas(&dir, Arc::unwrap_or_clone(canvas));
+                    for t in self.ws.all_tabs_mut() {
+                        t.visible_dirty = true;
+                    }
+                }
+            }
+            Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::Navigate { tab, path, dest } => {
                 self.navigate(tab, path, dest);
@@ -1386,21 +1616,23 @@ impl CockpitApp {
                 }
             }
             Action::Copy { sources, dest_dir } => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                self.ops.submit(OpRequest::Copy { sources, dest_dir });
             }
             Action::Move { sources, dest_dir } => {
-                self.submit(OpRequest::Move { sources, dest_dir });
+                self.ops.submit(OpRequest::Move { sources, dest_dir });
             }
             Action::Link { sources, dest_dir } => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                self.ops.submit(OpRequest::Link { sources, dest_dir });
             }
             Action::TrashPaths(paths) => {
                 self.move_cursor_off(paths.paths());
-                self.submit_selected(paths, |paths| OpRequest::Trash { paths });
+                self.ops
+                    .submit_selected(paths, |paths| OpRequest::Trash { paths });
             }
             Action::DeletePaths(paths) => {
                 self.move_cursor_off(paths.paths());
-                self.submit_selected(paths, |paths| OpRequest::Delete { paths });
+                self.ops
+                    .submit_selected(paths, |paths| OpRequest::Delete { paths });
             }
             Action::RenameMany(items) => {
                 let items: Vec<_> = items
@@ -1412,37 +1644,59 @@ impl CockpitApp {
                     })
                     .collect();
                 if !items.is_empty() {
-                    self.submit(OpRequest::Rename { items });
+                    self.ops.submit(OpRequest::Rename { items });
                 }
             }
             Action::CreateFolder { dir, name } => {
-                self.submit(OpRequest::CreateDir {
+                self.ops.submit(OpRequest::CreateDir {
                     path: dir.join(&name),
                 });
             }
             Action::CreateFile { dir, name } => {
-                self.submit(OpRequest::CreateFile {
+                self.ops.submit(OpRequest::CreateFile {
                     path: dir.join(&name),
                 });
             }
             Action::CreateFromTemplate { template, dir } => {
-                self.submit_for(
-                    OpRequest::FromTemplate {
-                        template,
-                        dest_dir: dir,
-                    },
-                    true,
-                );
+                let job = self.ops.submit(OpRequest::FromTemplate {
+                    template,
+                    dest_dir: dir,
+                });
+                self.result_tabs.insert(job, (self.ws.tab().id, true));
             }
             Action::Extract { archives, dest_dir } => {
-                self.submit(OpRequest::Extract { archives, dest_dir });
+                self.ops.submit(OpRequest::Extract { archives, dest_dir });
+            }
+            Action::ConvertMedia {
+                selected,
+                jobs,
+                settings,
+            } => {
+                if let Some(settings) = settings {
+                    self.cfg.media_convert = settings;
+                    self.cfg_dirty = true;
+                }
+                let pinned = jobs
+                    .iter()
+                    .find(|job| {
+                        job.save == crate::fs::media_edit::Save::ReplaceOriginal
+                            && self.inspector.pinned.as_ref() == Some(&job.source)
+                    })
+                    .map(|job| (job.source.clone(), job.replace_path()));
+                let id = self
+                    .ops
+                    .submit_selected(selected, |_| OpRequest::Convert { jobs });
+                self.result_tabs.insert(id, (self.ws.tab().id, false));
+                if let Some(paths) = pinned {
+                    self.pinned_conversions.insert(id, paths);
+                }
             }
             Action::Compress {
                 sources,
                 dest,
                 format,
             } => {
-                self.submit(OpRequest::Compress {
+                self.ops.submit(OpRequest::Compress {
                     sources,
                     dest,
                     format,
@@ -1494,6 +1748,7 @@ impl CockpitApp {
                 }
             }
             Action::AskDrop {
+                placement,
                 sources,
                 dest_dir,
                 offer,
@@ -1503,6 +1758,7 @@ impl CockpitApp {
                     .or_else(|| ctx.pointer_latest_pos())
                     .unwrap_or_else(|| ctx.content_rect().center());
                 let menu = DropMenu {
+                    placement,
                     sources: SelectedSources::capture(sources),
                     dest_dir,
                     pos,
@@ -1613,11 +1869,22 @@ impl CockpitApp {
                             .iter()
                             .position(|&i| t.listing.entries.get(i).is_some_and(|e| &e.path == c))
                     });
+                    t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
+                    t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
                         continue;
                     }
+                    if self.egui_fonts {
+                        let loc = t.location.to_string_lossy();
+                        ui::ensure_fonts_for_iter(
+                            &self.egui_ctx,
+                            std::iter::once(loc.as_ref())
+                                .chain(t.listing.entries.iter().map(|e| e.name.as_str())),
+                        );
+                    }
+                    ui::trim_heap();
                     let present: HashSet<&Path> =
                         t.listing.entries.iter().map(|e| e.path.as_path()).collect();
                     // items inside expanded Tree folders are reconciled when their children arrive
@@ -1671,11 +1938,34 @@ impl CockpitApp {
                     listing,
                 } => {
                     if let Some(t) = self.ws.find_tab_mut(tab) {
-                        // drop late replies: older generation, or folder collapsed/left meanwhile
-                        if t.generation == generation
-                            && t.tree_expanded.contains(&dir)
-                            && dir.starts_with(&t.location)
+                        if t.generation != generation {
+                            continue;
+                        }
+                        if self.egui_fonts {
+                            ui::ensure_fonts_for_iter(
+                                &self.egui_ctx,
+                                listing.entries.iter().map(|e| e.name.as_str()),
+                            );
+                        }
+                        if t.columns_active()
+                            && let Some(column) =
+                                t.column_ancestors.iter_mut().find(|c| c.path == dir)
                         {
+                            t.new_files
+                                .replacing(&dir, &column.source.listing, &listing);
+                            t.arrangement_scan = true;
+                            column.refresh(
+                                listing,
+                                &self.cfg,
+                                &|p| self.dirs.stats(p),
+                                &self.arrangements,
+                            );
+                            t.visible_dirty = true;
+                        } else if t.tree_expanded.contains(&dir) && dir.starts_with(&t.location) {
+                            if let Some(old) = t.tree_children.get(&dir) {
+                                t.new_files.replacing(&dir, old, &listing);
+                            }
+                            t.arrangement_scan = true;
                             t.tree_children.insert(dir, listing);
                             t.visible_dirty = true;
                         }
@@ -1689,15 +1979,11 @@ impl CockpitApp {
                     let ids: Vec<TabId> = self
                         .ws
                         .all_tabs()
-                        .filter(|t| {
-                            t.location == dir
-                                || t.tree_expanded.contains(&dir)
-                                || (t.query.flatten && dir.starts_with(&t.location))
-                        })
+                        .filter(|t| t.affected_by(&dir))
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
-                        self.load_tab(id);
+                        self.refresh_tab(id);
                     }
                 }
                 DirEvent::Stats { dir, stats } => {
@@ -1721,16 +2007,54 @@ impl CockpitApp {
                 state,
                 touched_dirs,
                 created,
+                remapped,
                 undo,
             } = ev;
+            if let Some((source, dest)) = self.pinned_conversions.remove(&id)
+                && self.inspector.pinned.as_ref() == Some(&source)
+                && created.contains(&dest)
+            {
+                self.inspector.pinned = Some(dest);
+            }
+            if self
+                .inspector
+                .pinned
+                .as_ref()
+                .is_some_and(|p| created.contains(p))
+            {
+                self.inspector.refresh_pin();
+            }
+            self.arrangements.remap(&remapped);
+            if crate::fs::starred::remap(&mut self.user.starred, &remapped) {
+                self.user_dirty = true;
+            }
+            if let Some(p) = self.landing_jobs.remove(&id)
+                && created.iter().any(|o| o.parent() == Some(&p.dir))
+            {
+                let mut canvas = self
+                    .arrangements
+                    .canvas(&p.dir)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::unwrap_or_clone(p.seed));
+                canvas.land(&p.dir, &created, p.point);
+                self.arrangements.set_canvas(&p.dir, canvas);
+            }
             if let Some(u) = undo {
-                let moves = match &u {
-                    UndoRecord::Renames(pairs) | UndoRecord::Moves(pairs) => pairs.as_slice(),
-                    UndoRecord::Replaced { moves, .. } => moves.as_slice(),
-                    _ => &[],
-                };
-                if crate::fs::starred::remap(&mut self.user.starred, moves) {
-                    self.user_dirty = true;
+                if let UndoRecord::Renames(pairs) = &u {
+                    let renamed: std::collections::HashMap<_, _> =
+                        pairs.iter().map(|(new, old)| (old, new)).collect();
+                    for t in self.ws.all_tabs_mut() {
+                        t.selection = t
+                            .selection
+                            .drain()
+                            .map(|p| renamed.get(&p).copied().cloned().unwrap_or(p))
+                            .collect();
+                        for path in [&mut t.cursor, &mut t.anchor].into_iter().flatten() {
+                            if let Some(&new) = renamed.get(path) {
+                                path.clone_from(new);
+                            }
+                        }
+                    }
                 }
                 self.undo_stack.push(u);
                 if self.undo_stack.len() > 50 {
@@ -1742,13 +2066,14 @@ impl CockpitApp {
             {
                 self.clipboard.clear_if(clip_gen);
             }
-            let origin = self.job_tabs.remove(&id);
+            let origin = self.result_tabs.remove(&id);
             if let Some((tab, rename)) = origin
                 && !created.is_empty()
                 && let Some(t) = self.ws.find_tab_mut(tab)
+                && (!rename || (created.len() == 1 && created[0].parent() == Some(&t.location)))
             {
-                t.pending_select = created.clone();
-                t.pending_rename = rename && created.len() == 1;
+                t.pending_select = created;
+                t.pending_rename = rename;
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
@@ -1759,15 +2084,13 @@ impl CockpitApp {
                 .all_tabs()
                 .filter(|t| {
                     crate::fs::starred::is_virtual(&t.location)
-                        || touched_dirs.iter().any(|d| {
-                            *d == t.location || (t.query.flatten && d.starts_with(&t.location))
-                        })
-                        || origin.is_some_and(|(o, _)| o == t.id && !t.pending_select.is_empty())
+                        || touched_dirs.iter().any(|d| t.affected_by(d))
+                        || origin.is_some_and(|(id, _)| id == t.id && !t.pending_select.is_empty())
                 })
                 .map(|t| t.id)
                 .collect();
             for tid in ids {
-                self.load_tab(tid);
+                self.refresh_tab(tid);
             }
             let job = self.ops.jobs().into_iter().find(|j| j.id == id);
             match state {
@@ -1870,7 +2193,7 @@ impl CockpitApp {
             if !crate::fs::starred::is_virtual(&t.location) {
                 want.insert(t.location.clone());
             }
-            want.extend(t.tree_expanded.iter().cloned());
+            want.extend(t.watched_children().cloned());
         }
         if self.templates_dir_exists {
             want.insert(mounts::templates_dir());
@@ -1890,13 +2213,45 @@ impl CockpitApp {
         let cfg = &self.cfg;
         let dirs = &self.dirs;
         let stats = |p: &Path| dirs.stats(p);
-        for t in self.ws.all_tabs_mut() {
+        let now = Instant::now();
+        for (t, visible) in self.ws.panels.iter_mut().flat_map(|panel| {
+            let active = panel.active;
+            panel
+                .tabs
+                .iter_mut()
+                .enumerate()
+                .map(move |(i, tab)| (tab, i == active))
+        }) {
+            if t.arrangement_scan
+                && !self.ops.has_pending_completions()
+                && arrangements::unavailable(t).is_none()
+            {
+                self.arrangements.reconcile(&t.location, &t.listing.entries);
+                for (dir, l) in t.tree_children.iter().chain(
+                    t.column_ancestors
+                        .iter()
+                        .map(|c| (&c.path, &c.source.listing)),
+                ) {
+                    if l.state == ScanState::Done && l.error_count == 0 {
+                        self.arrangements.reconcile(dir, &l.entries);
+                    }
+                }
+                t.arrangement_scan = false;
+                t.visible_dirty = true;
+            }
             let changed = t.visible_dirty;
             if t.visible_dirty {
-                t.visible = crate::query::compute_visible(t, cfg, &stats);
+                if t.free_active() {
+                    if let Some(canvas) = self.arrangements.canvas(&t.location) {
+                        t.canvas = Some(Arc::new(canvas.clone()));
+                    } else if let Some(canvas) = &mut t.canvas {
+                        Arc::make_mut(canvas).reconcile(&t.listing.entries, cfg.show_hidden);
+                    }
+                }
+                t.visible = crate::query::compute_visible(t, cfg, &stats, &self.arrangements);
                 t.visible_gen += 1;
                 t.tree_rows = if t.tree_active() {
-                    std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats))
+                    std::sync::Arc::new(crate::query::tree_rows(t, cfg, &stats, &self.arrangements))
                 } else {
                     Default::default()
                 };
@@ -1909,7 +2264,8 @@ impl CockpitApp {
                     t.cursor = Some(t.listing.entries[idx].path.clone());
                 }
             }
-            crate::ui::views::columns::prepare(t, cfg, dirs, changed);
+            crate::ui::views::columns::prepare(t, cfg, dirs, changed, &self.arrangements);
+            crate::new_files::NewFiles::update(t, changed, self.egui_fonts && visible, cfg, now);
         }
     }
 
@@ -1919,9 +2275,15 @@ impl CockpitApp {
         if self.popup.is_some() || self.drop_menu.is_some() || egui::Popup::is_any_open(ctx) {
             return;
         }
+        if self.inspector.trimming()
+            && ui::palette::take_chord(ctx, false, false, false, egui::Key::Escape)
+        {
+            self.inspector.cancel_trim();
+        }
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
         let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
+        let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
         let mut fired: Vec<CommandId> = Vec::new();
         let mut typed = String::new();
         let bindings = &self.bindings;
@@ -1945,7 +2307,12 @@ impl CockpitApp {
                                 && (c.shift == modifiers.shift || shift_insensitive(*key))
                                 && key_matches(&c.key, *key)
                         });
+                        let widget_activation = trim_widget_focused
+                            && !ctrl
+                            && !modifiers.alt
+                            && matches!(key, egui::Key::Enter | egui::Key::Space);
                         if let Some((_, id)) = hit
+                            && !widget_activation
                             && (!restricted || allowed_while_typing(*id))
                         {
                             consumed = true;
@@ -1998,6 +2365,12 @@ impl CockpitApp {
             self.actions.push(Action::Run(id));
         }
         if !typed.is_empty() {
+            if self.ws.tab().free_active() {
+                // a listing that arrived in this frame has other items than the shown order
+                self.recompute_visible();
+                self.ws.tab_mut().select_prefix(&typed, Instant::now());
+                return;
+            }
             let t = self.ws.tab_mut();
             t.query.text.push_str(&typed);
             t.focus_filter = true;
@@ -2056,9 +2429,25 @@ impl CockpitApp {
 
     fn save_state(&mut self, force: bool) {
         if !force && self.last_save.elapsed() < Duration::from_secs(5) {
+            if self.arrangements.dirty || self.arrangement_writer.busy() {
+                self.egui_ctx.request_repaint_after(
+                    Duration::from_secs(5).saturating_sub(self.last_save.elapsed()),
+                );
+            }
             return;
         }
         self.last_save = Instant::now();
+        if (self.arrangements.dirty || self.arrangement_writer.busy())
+            && let Some(path) = arrangements::path()
+            && let Err(e) = self
+                .arrangement_writer
+                .flush(&mut self.arrangements, &path, force)
+        {
+            self.toast_err(format!("Could not save arrangements: {e}"));
+        }
+        if self.arrangement_writer.busy() {
+            self.egui_ctx.request_repaint_after(Duration::from_secs(5));
+        }
         // dirty flags are only cleared after a successful write, so failures are retried
         if self.cfg_dirty {
             match config::save_json(&config::config_path(), &self.cfg) {
@@ -2218,6 +2607,7 @@ impl CockpitApp {
                     new_cfg = c;
                 }
                 Some(Popup::BatchRename(s)) => close = !ui::batch_rename::show(&ctx, s, &mut sh),
+                Some(Popup::Convert(d)) => close = !d.show(&ctx, &mut sh),
                 Some(Popup::Dialog(d)) => close = !ui::dialogs::show(&ctx, d, &mut sh, ws),
                 None => {}
             }
@@ -2230,6 +2620,9 @@ impl CockpitApp {
             }
             if let Some(c) = new_cfg {
                 let hidden_changed = c.show_hidden != self.cfg.show_hidden;
+                if c.inspector_follow_playhead != self.cfg.inspector_follow_playhead {
+                    self.inspector.playback.resume_follow();
+                }
                 self.cfg = c;
                 self.cfg_dirty = true;
                 if hidden_changed {
@@ -2268,12 +2661,12 @@ impl CockpitApp {
         ctx: &egui::Context,
         chips: &[ui::DropTab],
         at: Option<egui::Pos2>,
-    ) -> Option<PathBuf> {
+    ) -> Option<ExternalTarget> {
         let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) else {
-            return Some(self.current_dir());
+            return Some(self.current_dir().into());
         };
         if let Some(chip) = chips.iter().find(|chip| chip.rect.contains(pos)) {
-            return chip.destination(&self.ws);
+            return chip.destination(&self.ws).map(Into::into);
         }
         self.ws
             .panels
@@ -2282,7 +2675,27 @@ impl CockpitApp {
                 ctx.data(|d| d.get_temp::<egui::Rect>(ui::panel_rect_id(p.id)))
                     .is_some_and(|rect| rect.contains(pos))
             })
-            .map(|p| p.tab().location.clone())
+            .map(|p| {
+                let t = p.tab();
+                if t.free_active()
+                    && let Some(canvas) = &t.canvas
+                    && let Some((point, folder)) =
+                        t.canvas_geometry.as_ref().and_then(|g| g.external(pos))
+                {
+                    if let Some(dir) = folder {
+                        return dir.into();
+                    }
+                    return ExternalTarget {
+                        dir: t.location.clone(),
+                        placement: Some(DropPlacement {
+                            dir: t.location.clone(),
+                            seed: canvas.clone(),
+                            point,
+                        }),
+                    };
+                }
+                t.location.clone().into()
+            })
     }
 
     fn settle_drop(&self, offer: Option<crate::native_dnd::DropOffer>, submitted: bool) {
@@ -2299,12 +2712,15 @@ impl CockpitApp {
     pub(crate) fn external_drop(
         &mut self,
         sources: Vec<PathBuf>,
-        target: Option<PathBuf>,
+        target: Option<ExternalTarget>,
         move_: bool,
         alt: bool,
         pos: Option<egui::Pos2>,
         offer: Option<crate::native_dnd::DropOffer>,
     ) {
+        let (target, placement) = target
+            .map(|t| (Some(t.dir), t.placement))
+            .unwrap_or_default();
         match target {
             None => {
                 self.settle_drop(offer, false);
@@ -2318,14 +2734,21 @@ impl CockpitApp {
                 self.toast("Drop files from other apps onto a regular folder");
             }
             Some(dest_dir) if alt => {
-                self.submit(OpRequest::Link { sources, dest_dir });
+                let job = self.ops.submit(OpRequest::Link { sources, dest_dir });
+                if let Some(p) = placement {
+                    self.landing_jobs.insert(job, p);
+                }
                 self.settle_drop(offer, false);
             }
             Some(dest_dir) if !move_ && self.cfg.drop_action == config::DropChoice::Copy => {
-                self.submit(OpRequest::Copy { sources, dest_dir });
+                let job = self.ops.submit(OpRequest::Copy { sources, dest_dir });
+                if let Some(p) = placement {
+                    self.landing_jobs.insert(job, p);
+                }
                 self.settle_drop(offer, true);
             }
             Some(dest_dir) => self.actions.push(Action::AskDrop {
+                placement,
                 sources,
                 dest_dir,
                 offer,
@@ -2335,6 +2758,7 @@ impl CockpitApp {
     }
 
     fn draw_drop_menu(&mut self, ctx: &egui::Context) {
+        use ui::menu::{self, Row};
         use ui::views::DropOp;
         let Some(m) = &self.drop_menu else { return };
         let t = &self.theme;
@@ -2362,6 +2786,7 @@ impl CockpitApp {
             .constrain(true);
         ctx.memory_mut(|m| m.set_modal_layer(menu.layer()));
         let area = menu.show(ctx, |ui| {
+            menu::style(ui.style_mut());
             egui::Frame::menu(ui.style()).show(ui, |ui| {
                 ui.set_width(220.0);
                 ui.add(
@@ -2407,24 +2832,13 @@ impl CockpitApp {
                     (DropOp::Copy, egui_phosphor::regular::COPY, "Copy Here"),
                     (DropOp::Link, egui_phosphor::regular::LINK, "Link Here"),
                 ] {
-                    if ui
-                        .add(
-                            egui::Button::new(format!("{icon}  {text}"))
-                                .frame(false)
-                                .min_size(egui::vec2(ui.available_width(), 0.0)),
-                        )
-                        .clicked()
-                    {
+                    if ui.add(Row::new(icon, text)).clicked() {
                         pick = Some(Some(op));
                     }
                 }
-                ui.separator();
+                menu::separator(ui);
                 if ui
-                    .add(
-                        egui::Button::new(format!("{}  Cancel", egui_phosphor::regular::X))
-                            .frame(false)
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
-                    )
+                    .add(Row::new(egui_phosphor::regular::X, "Cancel"))
                     .clicked()
                 {
                     pick = Some(None);
@@ -2455,11 +2869,14 @@ impl CockpitApp {
         self.drop_menu = self.queued_menus.pop_front();
         if let Some(op) = op {
             let dest_dir = m.dest_dir;
-            self.submit_selected(m.sources, |sources| match op {
+            let job = self.ops.submit_selected(m.sources, |sources| match op {
                 DropOp::Copy => OpRequest::Copy { sources, dest_dir },
                 DropOp::Move => OpRequest::Move { sources, dest_dir },
                 DropOp::Link => OpRequest::Link { sources, dest_dir },
             });
+            if let Some(p) = m.placement {
+                self.landing_jobs.insert(job, p);
+            }
         }
         self.settle_drop(m.offer, op == Some(DropOp::Copy));
     }
@@ -2527,11 +2944,11 @@ impl eframe::App for CockpitApp {
             let ids: Vec<TabId> = self
                 .ws
                 .all_tabs()
-                .filter(|t| reload.contains(&t.location))
+                .filter(|t| reload.iter().any(|d| t.affected_by(d)))
                 .map(|t| t.id)
                 .collect();
             for id in ids {
-                self.load_tab(id);
+                self.refresh_tab(id);
             }
         }
         self.handle_keys(&ctx);
@@ -2549,6 +2966,9 @@ impl eframe::App for CockpitApp {
                             dest: Destination::CurrentTab,
                         })
                     }
+                    crate::automation::AutoAction::Trim(step) => {
+                        self.inspector.automation_trim(step)
+                    }
                     crate::automation::AutoAction::Play(playing) => {
                         self.inspector.automation_play(playing)
                     }
@@ -2556,7 +2976,7 @@ impl eframe::App for CockpitApp {
                         let report = serde_json::json!({"location": self.ws.tab().location,
                             "cursor": self.ws.tab().cursor, "filter": self.ws.tab().query.text, "visible": self.ws.tab().visible.order.len(),
                             "inspector": self.cfg.show_inspector,
-                            "preview": self.inspector.preview_kind(), "image_zoom": self.inspector.zoom, "image_fit": self.inspector.fit,
+                            "preview": self.inspector.preview_kind(), "playhead": self.inspector.playhead(), "trim": self.inspector.trimming(), "image_zoom": self.inspector.zoom, "image_fit": self.inspector.fit,
                             "image_dimensions": self.ws.tab().cursor.as_ref().and_then(|p| self.assets.image_dims(p)),
                             "location_edit": self.ws.tab().location_edit.as_ref().map(|(text, _)| text),
                             "goto_popup": matches!(self.popup, Some(Popup::GoTo(_))),
@@ -2689,7 +3109,10 @@ impl eframe::App for CockpitApp {
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {
-                                ui.monospace(line);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(line).monospace())
+                                        .extend(),
+                                );
                             }
                         })
                         .response
@@ -2770,16 +3193,37 @@ fn tilde(path: &Path) -> String {
 }
 
 /// A drop from another app released but not read yet: its target and modifiers at release.
+#[derive(Clone, Debug)]
+pub(crate) struct DropPlacement {
+    dir: PathBuf,
+    seed: Arc<Canvas>,
+    point: crate::fs::canvas::Point,
+}
+
+pub(crate) struct ExternalTarget {
+    dir: PathBuf,
+    placement: Option<DropPlacement>,
+}
+impl From<PathBuf> for ExternalTarget {
+    fn from(dir: PathBuf) -> Self {
+        Self {
+            dir,
+            placement: None,
+        }
+    }
+}
+
 struct PendingDrop {
     pos: egui::Pos2,
     id: u64,
-    target: Option<PathBuf>,
+    target: Option<ExternalTarget>,
     shift: bool,
     alt: bool,
 }
 
 /// Pending drop waiting for the user to pick Move / Copy / Link.
 struct DropMenu {
+    placement: Option<DropPlacement>,
     sources: SelectedSources,
     dest_dir: PathBuf,
     pos: egui::Pos2,
@@ -2804,6 +3248,9 @@ fn plural(n: usize) -> &'static str {
 }
 
 fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
+    t.canvas = None;
+    t.canvas_index = None;
+    t.canvas_geometry = None;
     t.prefs = prefs;
     t.prefs_dirty = false;
     t.query.text.clear();
@@ -2933,3 +3380,7 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
     }
     key.name().eq_ignore_ascii_case(name) || key.symbol_or_name().eq_ignore_ascii_case(name)
 }
+
+#[cfg(test)]
+#[path = "app/refresh_tests.rs"]
+mod refresh_tests;

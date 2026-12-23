@@ -12,6 +12,7 @@ use crate::fs::search::Fuzzy;
 use crate::fs::templates::TemplateNode;
 use crate::model::Entry;
 use crate::ui::goto::{display_path, fmt_size};
+use crate::ui::menu;
 use crate::ui::palette::{self, row_colors};
 use crate::ui::{Popup, Shared, Theme, icons};
 use crate::workspace::{Destination, Workspace};
@@ -126,7 +127,13 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
     }
 }
 
-fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: egui::Color32) {
+pub(super) fn title_row(
+    ui: &mut egui::Ui,
+    theme: &Theme,
+    icon: &str,
+    title: &str,
+    color: egui::Color32,
+) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(icon).size(18.0).color(color));
         ui.label(RichText::new(title).heading().color(theme.text));
@@ -134,7 +141,11 @@ fn title_row(ui: &mut egui::Ui, theme: &Theme, icon: &str, title: &str, color: e
     ui.add_space(6.0);
 }
 
-fn accent_button(text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Button<'static> {
+pub(super) fn accent_button(
+    text: &str,
+    fill: egui::Color32,
+    fg: egui::Color32,
+) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(fg))
         .fill(fill)
         .min_size(vec2(84.0, 26.0))
@@ -497,14 +508,17 @@ fn compress(
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Format").color(theme.text));
-            egui::ComboBox::from_id_salt(id.with("format"))
-                .selected_text(format.label())
-                .width(220.0)
-                .show_ui(ui, |ui| {
+            menu::combo(
+                ui,
+                egui::ComboBox::from_id_salt(id.with("format"))
+                    .selected_text(format.label())
+                    .width(220.0),
+                |ui| {
                     for f in &formats {
-                        ui.selectable_value(format, *f, f.label());
+                        menu::select_value(ui, format, *f, f.label());
                     }
-                });
+                },
+            );
         });
         // the format may just have changed
         valid = validate_compress(dir, name, *format);

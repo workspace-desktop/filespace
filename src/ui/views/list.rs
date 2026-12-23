@@ -71,7 +71,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         let text_x = icon_rect.right() + 10.0;
                         let text_w = (rect.right() - text_x - 8.0).max(8.0);
                         let cut = env.is_cut(&e.path);
-                        let name = env.display_name(e);
+                        let name = env.label(e, &resp, &env.font, text_w, 1, None);
                         let pre = painter.layout_job(env.name_job(
                             name,
                             theme.text,
@@ -98,7 +98,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                             drop: out.drop_ok,
                             alt: false,
                         };
-                        paint_item_bg(&painter, rect, look, env.focused, theme, 6.0);
+                        let painter = paint_item(ui, tab, e, (rect, 6.0), look, env.focused, theme);
                         let mut ip = painter.clone();
                         if cut {
                             ip.multiply_opacity(0.45);
@@ -137,7 +137,21 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
 
                 rename_housekeeping(ui, sh, tab, &items);
 
-                drop_logic(ui, sh, tab, env, clip, hovered_dir.as_deref());
+                flow_drop(
+                    ui,
+                    sh,
+                    tab,
+                    env,
+                    clip,
+                    hovered_dir.as_deref(),
+                    Flow {
+                        first: rect_of(0).translate(origin.to_vec2()),
+                        stride: vec2(col_w, row_h),
+                        wrap: rows_per_col,
+                        horizontal: false,
+                    },
+                    &items,
+                );
                 let hit = |r: Rect| -> Vec<usize> {
                     if n == 0 {
                         return Vec::new();

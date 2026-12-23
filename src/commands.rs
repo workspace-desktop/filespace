@@ -67,6 +67,13 @@ commands! {
     ZoomIn => ("View", "Zoom In", "Increase icon size", ["Ctrl+Plus", "Ctrl+Equals"]),
     ZoomOut => ("View", "Zoom Out", "Decrease icon size", ["Ctrl+Minus"]),
     ZoomReset => ("View", "Reset Zoom", "Reset icon size", ["Ctrl+0"]),
+    FreePlacement => ("View", "Free placement", "Switch between flowing and hand-placed icons", []),
+    SnapIcons => ("View", "Snap to grid", "Align hand-placed icons to free cells", []),
+    CleanIcons => ("View", "Clean up", "Snap icons to their nearest free cells", []),
+    CleanIconsByName => ("View", "Clean up by name", "Arrange icons by name in rows", []),
+    SortManual => ("View", "Manual order", "Arrange this folder by hand", []),
+    MoveEarlier => ("View", "Move item earlier", "Move the selection earlier in manual order", ["Ctrl+Shift+Up"]),
+    MoveLater => ("View", "Move item later", "Move the selection later in manual order", ["Ctrl+Shift+Down"]),
     SortByName => ("View", "Sort By Name", "Sort by name (toggle direction)", []),
     SortBySize => ("View", "Sort By Size", "Sort by size (toggle direction)", []),
     SortByModified => ("View", "Sort By Date Modified", "Sort by modification date (toggle direction)", []),
@@ -76,15 +83,33 @@ commands! {
     GroupByDate => ("View", "Group By Date", "Group items by modification date", []),
     GroupBySize => ("View", "Group By Size", "Group items by size", []),
     ToggleHidden => ("View", "Toggle Hidden Files", "Show or hide dotfiles", ["Ctrl+H"]),
+    ToggleHighlightNewFiles => ("View", "Toggle Highlight New Files", "Briefly highlight files added to an open folder", []),
     ToggleFoldersFirst => ("View", "Toggle Folders First", "Sort folders before files", []),
     ToggleExtensions => ("View", "Toggle File Extension", "Show or hide file extensions", []),
+    ToggleSharedBeginnings => ("View", "Shorten Shared Name Beginnings", "Toggle shortening of repeated beginnings in long names", []),
+    ToggleLongNames => ("View", "Long Names: Toggle Cut End / Cut Middle", "Switch how long names are shortened", []),
+    SharedBeginningThresholds => ("View", "Shared Beginning: Minimum Files and Length", "Edit the minimum group size and prefix length in Options", []),
     ToggleFiles => ("View", "Toggle Files", "Show or hide files", []),
     ToggleFolders => ("View", "Toggle Folders", "Show or hide folders", []),
     ToggleInspector => ("View", "Toggle Inspector", "Show or hide the Inspector preview", ["Space"]),
     AudioViewNone => ("View", "Audio: No visualization", "Hide the audio visualization", []),
     AudioViewWaveform => ("View", "Audio: Waveform", "Show track amplitude and playhead", []),
     AudioViewSpectrogram => ("View", "Audio: Spectrogram", "Show track frequencies and playhead", []),
+    ModuleViewPattern => ("View", "Module: Pattern", "Show the scrolling pattern of a tracker module", []),
+    ModuleViewSamples => ("View", "Module: Samples and instruments", "List a tracker module's sample or instrument names and its message", []),
+    ModuleViewAudio => ("View", "Module: Audio visualization", "Show the waveform or spectrogram of a tracker module", []),
+    ToggleModuleCompact => ("View", "Module: Compact pattern columns", "Show only notes and instruments, to fit more channels", []),
+    ToggleModuleFit => ("View", "Module: Fit all channels", "Squeeze every channel of a tracker pattern into the Inspector, dropping detail when they do not fit", []),
+    ToggleOrientationGizmo => ("View", "Inspector: Show orientation gizmo", "Show or hide the navigation sphere in the 3D model preview", []),
+    ToggleInspectorFollowPlayhead => ("View", "Inspector: Follow playhead", "Center the zoomed audio picture on the playhead", []),
     ToggleInspectorKeepPlaying => ("View", "Inspector: Keep playing when switching files", "Carry playback state to the next selected media file", []),
+    ToggleInspectorKeepView => ("View", "Inspector: Keep view when switching files", "Preserve zoom, pan, follow state, and 3D view when selecting another file", []),
+    TogglePreloadAudioViews => ("Cache", "Preload: Alternate audio views", "Preload waveform, spectrogram, and cover for the selected audio file", []),
+    TogglePreloadAudioNeighbors => ("Cache", "Preload: Neighboring audio files", "Preload waveforms, spectrograms, and covers for nearby audio files", []),
+    TogglePreloadOnHover => ("Cache", "Preload: On pointer hover", "Preload previews for the item under the pointer after a brief pause", []),
+    TogglePreloadAroundCursor => ("Cache", "Preload: Around keyboard cursor", "Preload previews for items around the selected item when moving with arrow keys", []),
+    TogglePreloadFolderPreviews => ("Cache", "Preload: Folder previews", "Generate 4-thumbnail collage previews for folders in Icons view", []),
+    ToggleInspectorTrim => ("View", "Inspector: Trim or convert", "Edit the previewed audio or video file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),
     SaveFolderView => ("View", "Save View For Folder", "Remember the current view settings for this folder", []),
@@ -121,6 +146,7 @@ commands! {
     Duplicate => ("Edit", "Duplicate", "Duplicate items in place", ["Ctrl+D"]),
     ExtractHere => ("Edit", "Extract Here", "Extract the selected archives into the current folder", []),
     ExtractToOtherPanel => ("Edit", "Extract To Other Panel", "Extract the selected archives into the other panel's folder", []),
+    ConvertMedia => ("Edit", "Convert / Compress…", "Convert audio and video or save a smaller copy", []),
     Compress => ("Edit", "Compress…", "Create an archive (zip, tar.gz, 7z…) of the selected items", []),
     Properties => ("Edit", "Properties", "Show item properties", ["Alt+Enter"]),
     Undo => ("Edit", "Undo", "Undo the last file operation (rename, move, trash)", ["Ctrl+Z"]),
@@ -145,6 +171,16 @@ commands! {
 #[derive(Clone, Debug)]
 pub enum Action {
     Run(CommandId),
+    SetCanvas {
+        tab: TabId,
+        dir: PathBuf,
+        canvas: std::sync::Arc<crate::fs::canvas::Canvas>,
+    },
+    Reorder {
+        tab: TabId,
+        paths: Vec<PathBuf>,
+        before: Option<PathBuf>,
+    },
     /// Navigate the given tab (or the focused tab when `None`).
     Navigate {
         tab: Option<TabId>,
@@ -232,6 +268,12 @@ pub enum Action {
         archives: Vec<PathBuf>,
         dest_dir: PathBuf,
     },
+    ConvertMedia {
+        selected: crate::fs::ops::SelectedSources,
+        jobs: Vec<crate::fs::media_edit::Job>,
+        /// Set only when saving preferences from the Convert / Compress dialog.
+        settings: Option<crate::ui::convert::Settings>,
+    },
     /// Create the archive `dest` from `sources` (a tracked job).
     Compress {
         sources: Vec<PathBuf>,
@@ -249,6 +291,7 @@ pub enum Action {
     /// Files dropped inside Cockpit without a chosen operation: ask Move / Copy / Link.
     /// `offer`: the source app's drop, held open until an operation is picked.
     AskDrop {
+        placement: Option<crate::app::DropPlacement>,
         pos: Option<egui::Pos2>,
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,

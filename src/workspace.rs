@@ -68,7 +68,52 @@ pub struct VisibleItems {
 pub struct BrowserColumn {
     pub path: PathBuf,
     pub entries: std::sync::Arc<Vec<crate::model::Entry>>,
-    pub state: crate::model::ScanState,
+    pub source: std::sync::Arc<ColumnSource>,
+}
+
+/// Retain the projection used by an ancestor column when its directory is rescanned.
+#[derive(Debug)]
+pub struct ColumnSource {
+    pub listing: Listing,
+    prefs: ViewPrefs,
+    query: Query,
+    collapsed: HashSet<String>,
+}
+
+impl BrowserColumn {
+    pub fn from_tab(tab: &Tab, visible: &VisibleItems) -> Self {
+        Self {
+            path: tab.location.clone(),
+            entries: std::sync::Arc::new(
+                visible
+                    .order
+                    .iter()
+                    .map(|&i| tab.listing.entries[i].clone())
+                    .collect(),
+            ),
+            source: std::sync::Arc::new(ColumnSource {
+                listing: tab.listing.clone(),
+                prefs: tab.prefs.clone(),
+                query: tab.query.clone(),
+                collapsed: tab.collapsed_groups.clone(),
+            }),
+        }
+    }
+
+    pub fn refresh(
+        &mut self,
+        listing: Listing,
+        cfg: &crate::config::Config,
+        stats: &dyn Fn(&Path) -> Option<crate::model::DirStats>,
+        arrangements: &crate::fs::arrangements::Arrangements,
+    ) {
+        let mut tab = Tab::new(self.path.clone(), self.source.prefs.clone());
+        tab.query = self.source.query.clone();
+        tab.collapsed_groups = self.source.collapsed.clone();
+        tab.listing = listing;
+        let visible = crate::query::compute_visible(&tab, cfg, stats, arrangements);
+        *self = Self::from_tab(&tab, &visible);
+    }
 }
 
 #[derive(Debug)]
@@ -87,13 +132,22 @@ pub struct Tab {
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
     pub location_edit: Option<(String, bool)>,
+    pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
     pub visible: VisibleItems,
+    /// Includes hidden names. Initialized from the viewport only for a new free layout.
+    pub canvas: Option<std::sync::Arc<crate::fs::canvas::Canvas>>,
+    pub type_prefix: Option<(String, std::time::Instant)>,
+    pub canvas_geometry: Option<crate::ui::views::grid::Geometry>,
+    pub canvas_index: Option<(u64, std::sync::Arc<crate::fs::canvas::SpatialIndex>)>,
     pub visible_dirty: bool,
+    /// A complete directory snapshot still needs to be reconciled after filters or file jobs.
+    pub arrangement_scan: bool,
     /// Bumped whenever `visible` is recomputed (sorting or grouping may reorder in place).
     pub visible_gen: u64,
+    pub(crate) label_cache: crate::ui::file_labels::ListingCache,
     /// Group labels collapsed by the user.
     pub collapsed_groups: HashSet<String>,
     // --- selection contract (design doc 6.4): cursor, selection and anchor are independent ---
@@ -110,7 +164,7 @@ pub struct Tab {
     /// Listings of expanded tree folders (keyed by folder path).
     pub tree_children: std::collections::HashMap<PathBuf, Listing>,
     pub locked: bool,
-    /// Paths to select once the next completed listing arrives (after create/paste/rename).
+    /// Paths explicitly targeted by column navigation or a new-from-template editor.
     pub pending_select: Vec<PathBuf>,
     /// Start an inline rename on the single `pending_select` item (new from template).
     pub pending_rename: bool,
@@ -138,10 +192,12 @@ impl Tab {
     pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
         if crate::fs::recent::is_recent(&location) {
             prefs.mode = crate::model::ViewMode::Grid;
-            prefs.sort = crate::model::SortSpec {
-                key: crate::model::SortKey::Activity,
-                ascending: false,
-            };
+            if prefs.sort.key != crate::model::SortKey::Manual {
+                prefs.sort = crate::model::SortSpec {
+                    key: crate::model::SortKey::Activity,
+                    ascending: false,
+                };
+            }
         }
         Tab {
             id: TabId(next_id()),
@@ -156,11 +212,18 @@ impl Tab {
             query: Query::default(),
             focus_filter: false,
             location_edit: None,
+            new_files: Default::default(),
             listing: Listing::default(),
             generation: 0,
             visible: VisibleItems::default(),
+            canvas: None,
+            canvas_index: None,
+            canvas_geometry: None,
+            type_prefix: None,
             visible_dirty: true,
+            arrangement_scan: true,
             visible_gen: 0,
+            label_cache: Default::default(),
             collapsed_groups: HashSet::new(),
             cursor: None,
             selection: HashSet::new(),
@@ -180,8 +243,59 @@ impl Tab {
         }
     }
 
+    pub fn select_prefix(&mut self, typed: &str, now: std::time::Instant) {
+        let typed = typed.to_lowercase();
+        let prefix = self
+            .type_prefix
+            .take()
+            .filter(|(_, t)| now.saturating_duration_since(*t) < std::time::Duration::from_secs(1))
+            .map(|(s, _)| s)
+            .unwrap_or_default();
+        let extend = !prefix.is_empty() && prefix != typed;
+        let needle = if extend { prefix + &typed } else { typed };
+        let order = &self.visible.order;
+        let start = order
+            .iter()
+            .position(|&i| self.cursor.as_ref() == Some(&self.listing.entries[i].path))
+            .map_or(0, |p| p + usize::from(!extend));
+        for &idx in order.iter().cycle().skip(start).take(order.len()) {
+            let item = &self.listing.entries[idx];
+            if item.name.to_lowercase().starts_with(&needle) {
+                self.cursor = Some(item.path.clone());
+                self.anchor = self.cursor.clone();
+                self.selection = [item.path.clone()].into_iter().collect();
+                self.scroll_to_cursor = true;
+                break;
+            }
+        }
+        self.type_prefix = Some((needle, now));
+    }
+
+    pub fn free_requested(&self) -> bool {
+        self.prefs.mode == crate::model::ViewMode::Grid && self.prefs.free_placement
+    }
+
+    pub fn free_active(&self) -> bool {
+        self.free_requested() && crate::fs::arrangements::unavailable(self).is_none()
+    }
+
     pub fn columns_active(&self) -> bool {
         self.prefs.mode == crate::model::ViewMode::Columns && !self.query.flatten
+    }
+
+    pub fn watched_children(&self) -> impl Iterator<Item = &PathBuf> {
+        self.tree_expanded.iter().chain(
+            self.column_ancestors
+                .iter()
+                .filter(|_| self.columns_active())
+                .map(|c| &c.path),
+        )
+    }
+
+    pub fn affected_by(&self, dir: &Path) -> bool {
+        self.location == dir
+            || self.watched_children().any(|d| d == dir)
+            || (self.query.flatten && dir.starts_with(&self.location))
     }
 
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.

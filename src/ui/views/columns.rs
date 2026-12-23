@@ -3,22 +3,42 @@
 use super::*;
 use crate::{config::Config, fs::dirload::DirService, workspace::BrowserColumn};
 
-pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
+pub fn prepare(
+    tab: &mut Tab,
+    cfg: &Config,
+    dirs: &DirService,
+    changed: bool,
+    arrangements: &crate::fs::arrangements::Arrangements,
+) {
     if !tab.columns_active() {
         return;
     }
     if changed || tab.column_current.is_none() {
-        tab.column_current = Some(BrowserColumn {
-            path: tab.location.clone(),
-            entries: Arc::new(
-                tab.visible
-                    .order
-                    .iter()
-                    .map(|&i| tab.listing.entries[i].clone())
-                    .collect(),
-            ),
-            state: tab.listing.state.clone(),
-        });
+        if tab.prefs.sort.key == crate::model::SortKey::Manual {
+            let enabled = crate::fs::arrangements::unavailable(tab).is_none();
+            for column in &mut tab.column_ancestors {
+                let ranks = if enabled && column.entries.len() <= crate::fs::arrangements::MAX_ITEMS
+                {
+                    arrangements.ranks(&column.path)
+                } else {
+                    Default::default()
+                };
+                let rank = |e: &Entry| {
+                    e.path
+                        .file_name()
+                        .and_then(|n| ranks.get(Path::new(n)))
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                };
+                Arc::make_mut(&mut column.entries).sort_by(|a, b| {
+                    rank(a)
+                        .cmp(&rank(b))
+                        .then_with(|| crate::query::natural_cmp(&a.name, &b.name))
+                        .then_with(|| a.path.cmp(&b.path))
+                });
+            }
+        }
+        tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
     }
     let next = tab
         .cursor_entry()
@@ -47,21 +67,14 @@ pub fn prepare(tab: &mut Tab, cfg: &Config, dirs: &DirService, changed: bool) {
     {
         let mut child = Tab::new(path.clone(), tab.prefs.clone());
         child.listing = listing.clone();
+        if tab.prefs.sort.key == crate::model::SortKey::Manual {
+            child.query.text.clone_from(&tab.query.text);
+        }
         child.query.show_files = tab.query.show_files;
         child.query.show_folders = tab.query.show_folders;
         child.query.types = tab.query.types.clone();
-        let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p));
-        tab.column_preview = Some(BrowserColumn {
-            path,
-            entries: Arc::new(
-                visible
-                    .order
-                    .iter()
-                    .map(|&i| listing.entries[i].clone())
-                    .collect(),
-            ),
-            state: listing.state.clone(),
-        });
+        let visible = crate::query::compute_visible(&child, cfg, &|p| dirs.stats(p), arrangements);
+        tab.column_preview = Some(BrowserColumn::from_tab(&child, &visible));
     }
 }
 
@@ -109,22 +122,10 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                         egui::Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(260.);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(
-                                        column
-                                            .path
-                                            .file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy(),
-                                    )
-                                    .strong(),
-                                )
-                                .truncate(),
-                            );
+                            file_labels::column_heading(ui, &column.path, sh.cfg);
                             ui.separator();
                             let items = column.entries.iter().collect::<Vec<_>>();
-                            match &column.state {
+                            match &column.source.listing.state {
                                 ScanState::Error(error) => {
                                     ui.colored_label(sh.theme.error, error);
                                 }
@@ -195,18 +196,19 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 .get(index + 1)
                                                 .is_some_and(|next| next.path == entry.path)
                                         };
-                                        let p = ui.painter();
-                                        if selected || response.hovered() {
-                                            p.rect_filled(
-                                                rect,
-                                                4.,
-                                                if selected {
-                                                    sh.theme.selection
-                                                } else {
-                                                    sh.theme.hover
-                                                },
-                                            );
-                                        }
+                                        let p = &paint_item(
+                                            ui,
+                                            tab,
+                                            entry,
+                                            (rect, 4.0),
+                                            Look {
+                                                selected,
+                                                hovered: response.hovered(),
+                                                ..Default::default()
+                                            },
+                                            true,
+                                            sh.theme,
+                                        );
                                         let icon = Rect::from_center_size(
                                             egui::pos2(rect.left() + 15., rect.center().y),
                                             vec2(20., 20.),
@@ -225,7 +227,14 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             rename_editor(ui, sh, tab, text_rect, &env.font);
                                         } else {
                                             let galley = p.layout_job(env.name_job(
-                                                env.display_name(entry),
+                                                env.label(
+                                                    entry,
+                                                    &response,
+                                                    &env.font,
+                                                    text_rect.width(),
+                                                    1,
+                                                    Some(&column.path),
+                                                ),
                                                 sh.theme.text,
                                                 sh.theme.accent,
                                                 &env.font,
@@ -243,7 +252,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             );
                                         }
                                         if entry.is_dir() {
-                                            ui.painter().text(
+                                            p.text(
                                                 egui::pos2(rect.right() - 12., rect.center().y),
                                                 egui::Align2::CENTER_CENTER,
                                                 egui_phosphor::regular::CARET_RIGHT,
@@ -253,6 +262,9 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                         }
                                     }
                                 });
+                            if index == active {
+                                rename_housekeeping(ui, sh, tab, &items);
+                            }
                         },
                     );
                 }
@@ -262,8 +274,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, BrowserColumn, Tab};
-    use crate::model::{ScanState, ViewMode, ViewPrefs};
+    use super::{BrowserColumn, Tab};
+    use crate::model::{ViewMode, ViewPrefs};
     use std::path::Path;
     #[test]
     fn column_chain_descends_rewinds_and_resets_on_jump() {
@@ -274,22 +286,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        tab.column_current = Some(BrowserColumn {
-            path: tab.location.clone(),
-            entries: Arc::new(vec![]),
-            state: ScanState::Done,
-        });
+        tab.column_current = Some(BrowserColumn::from_tab(&tab, &tab.visible));
         tab.column_navigate(Path::new("/root/child"));
         assert_eq!(tab.column_ancestors.len(), 1);
         tab.location = "/root/child".into();
         tab.column_navigate(Path::new("/root"));
         assert!(tab.column_ancestors.is_empty());
         tab.location = "/root".into();
-        tab.column_current = Some(BrowserColumn {
-            path: tab.location.clone(),
-            entries: Arc::new(vec![]),
-            state: ScanState::Done,
-        });
+        tab.column_current = Some(BrowserColumn::from_tab(&tab, &tab.visible));
         tab.column_navigate(Path::new("/elsewhere"));
         assert!(tab.column_ancestors.is_empty());
         assert!(tab.column_current.is_none());

@@ -7,17 +7,22 @@ pub mod assets;
 pub mod batch_rename;
 pub mod chrome;
 pub mod context_menu;
+pub mod convert;
 pub mod diagnostics;
 pub mod dialogs;
+pub(crate) mod file_labels;
 pub mod folder_preview;
 pub mod goto;
 pub mod icons;
 pub mod inspector;
 pub mod jobs;
 pub mod media;
+pub mod menu;
+mod name_elision;
 pub mod options;
 pub mod palette;
 pub mod panel;
+pub mod preload;
 pub mod sidebar;
 pub mod source_control;
 pub mod sysicons;
@@ -37,6 +42,28 @@ use std::path::PathBuf;
 
 pub use theme::Theme;
 
+// ---------------------------------------------------------------------- allocator
+
+/// Tune glibc's malloc to limit per-thread arenas and return large temporary buffers
+/// (image decodes, font files, audio chunks) directly to the OS instead of retaining them
+/// across fragmented thread arenas.
+pub fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 2);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024);
+    }
+}
+
+/// Ask glibc to return unused heap pages back to the OS.
+pub fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 // ---------------------------------------------------------------------- fonts
 
 /// Font family with the bold weight of the UI font (falls back to the regular chain).
@@ -48,9 +75,15 @@ pub const BOLD_FAMILY: &str = "bold";
 struct FontState {
     /// Shared with egui font definitions: cloning an owned FontData copies the entire
     /// font file (about 19 MiB for the CJK collection alone).
-    /// Per-script fallbacks (CJK, Thai, …); `None` until loaded.
-    fallback: Option<Vec<(String, std::sync::Arc<egui::FontData>)>>,
-    fallback_loading: bool,
+    /// Per-script fallbacks loaded lazily only when text using that script is displayed.
+    fallback: Vec<(String, std::sync::Arc<egui::FontData>)>,
+    /// Font `(file, index)` pairs already loaded, so shared collections (such as
+    /// NotoSansCJK) are only read once even when multiple scripts resolve to them.
+    fallback_files: Vec<(String, u32)>,
+    /// Fontconfig language tags already requested or loaded.
+    requested_langs: std::collections::HashSet<&'static str>,
+    /// Set when `fc-match` is unavailable on this machine.
+    no_fontconfig: bool,
     /// Requested desktop (UI family, mono family) and the fonts loaded for it.
     desktop_key: Option<(String, String)>,
     desktop: DesktopFonts,
@@ -71,34 +104,153 @@ fn with_font_state<R>(f: impl FnOnce(&mut FontState) -> R) -> R {
 }
 
 /// Default fonts plus Phosphor icons (the regular variant as a fallback in every
-/// proportional font, the fill variant as the named family `phosphor-fill`), the desktop's
-/// UI / monospace fonts once [`install_desktop_fonts`] has loaded them, and system fallback
-/// fonts for other scripts (CJK, Thai, Devanagari, …) located with fontconfig in the
-/// background, so startup isn't delayed by large font files.
+/// proportional font, the fill variant as the named family `phosphor-fill`) and the
+/// desktop's UI / monospace fonts once [`install_desktop_fonts`] has loaded them.
+/// Large script fallbacks (CJK, Arabic, Thai, Devanagari, …) are loaded lazily via
+/// [`ensure_fonts_for_text`] only when such text is actually displayed, avoiding tens of
+/// megabytes of unused font data in RAM at startup.
 pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(compose_fonts());
-    let start = with_font_state(|s| {
-        let start = s.fallback.is_none() && !s.fallback_loading;
-        s.fallback_loading |= start;
-        start
+    file_labels::fonts_changed(ctx);
+}
+
+/// Fontconfig language tag for a non-Latin character that may need a fallback font.
+/// ASCII and Latin characters return `None` so common Latin UIs incur no font lookup.
+pub fn script_lang_for_char(ch: char) -> Option<&'static str> {
+    let cp = ch as u32;
+    if cp < 0x0370 {
+        return None;
+    }
+    match cp {
+        0x0370..=0x03FF | 0x1F00..=0x1FFF => Some("el"),
+        0x0530..=0x058F => Some("hy"),
+        0x0590..=0x05FF => Some("he"),
+        0x0600..=0x06FF | 0x0750..=0x077F | 0x08A0..=0x08FF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFF => {
+            Some("ar")
+        }
+        0x0900..=0x097F => Some("hi"),
+        0x0980..=0x09FF => Some("bn"),
+        0x0B80..=0x0BFF => Some("ta"),
+        0x0E00..=0x0E7F => Some("th"),
+        0x10A0..=0x10FF | 0x1C90..=0x1CBF | 0x2D00..=0x2D2F => Some("ka"),
+        0x1200..=0x139F => Some("am"),
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7AF | 0xD7B0..=0xD7FF => {
+            Some("ko")
+        }
+        0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Some("ja"),
+        0x2E80..=0x303F
+        | 0x31C0..=0x31EF
+        | 0x3200..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF65
+        | 0x20000..=0x323AF => Some("zh-cn"),
+        _ => None,
+    }
+}
+
+/// Lazily load system fallback fonts for any non-Latin scripts present in `text`.
+/// Fast no-op for ASCII / Latin text.
+pub fn ensure_fonts_for_text(ctx: &egui::Context, text: &str) {
+    ensure_fonts_for_iter(ctx, std::iter::once(text));
+}
+
+/// Lazily load system fallback fonts for any non-Latin scripts present across `texts`.
+pub fn ensure_fonts_for_iter<'a>(ctx: &egui::Context, texts: impl IntoIterator<Item = &'a str>) {
+    let mut found: Vec<&'static str> = Vec::new();
+    for text in texts {
+        if text.is_ascii() {
+            continue;
+        }
+        for ch in text.chars() {
+            if let Some(lang) = script_lang_for_char(ch)
+                && !found.contains(&lang)
+            {
+                found.push(lang);
+            }
+        }
+    }
+    if found.is_empty() {
+        return;
+    }
+    let to_load: Vec<&'static str> = with_font_state(|s| {
+        if s.no_fontconfig {
+            return Vec::new();
+        }
+        found
+            .into_iter()
+            .filter(|&lang| s.requested_langs.insert(lang))
+            .collect()
     });
-    if !start {
+    if to_load.is_empty() {
         return;
     }
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let extra = system_fallback_fonts();
-        with_font_state(|s| {
-            s.fallback = Some(
-                extra
-                    .into_iter()
-                    .map(|(name, data)| (name, std::sync::Arc::new(data)))
-                    .collect(),
-            );
-            s.fallback_loading = false;
-        });
-        ctx.set_fonts(compose_fonts());
-        ctx.request_repaint();
+        let mut added = false;
+        for lang in to_load {
+            let Some(text) = crate::desktop::run(
+                "fc-match",
+                &[
+                    "-f",
+                    "%{file}\t%{index}",
+                    &format!("sans-serif:lang={lang}"),
+                ],
+            ) else {
+                with_font_state(|s| s.no_fontconfig = true);
+                break;
+            };
+            let Some((file, index)) = text.split_once('\t') else {
+                continue;
+            };
+            let index: u32 = index.trim().parse().unwrap_or(0);
+            if file.is_empty() {
+                continue;
+            }
+            let already = with_font_state(|s| {
+                s.fallback_files
+                    .iter()
+                    .any(|(f, i)| f == file && *i == index)
+            });
+            if already {
+                continue;
+            }
+            let ext = std::path::Path::new(file)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
+                continue;
+            }
+            if let Ok(bytes) = std::fs::read(file) {
+                let face = index & 0xffff;
+                if !sfnt_ok(&bytes, face) {
+                    continue;
+                }
+                let mut data = egui::FontData::from_owned(bytes);
+                data.index = face;
+                let inserted = with_font_state(|s| {
+                    if s.fallback_files
+                        .iter()
+                        .any(|(f, i)| f == file && *i == index)
+                    {
+                        return false;
+                    }
+                    s.fallback_files.push((file.to_string(), index));
+                    s.fallback
+                        .push((format!("system-fallback-{lang}"), std::sync::Arc::new(data)));
+                    true
+                });
+                added |= inserted;
+            }
+        }
+        if added {
+            ctx.set_fonts(compose_fonts());
+            file_labels::fonts_changed(&ctx);
+            ctx.request_repaint();
+        }
+        trim_heap();
     });
 }
 
@@ -135,8 +287,10 @@ pub fn install_desktop_fonts(ctx: &egui::Context, desktop: &crate::desktop::Desk
         });
         if current {
             ctx.set_fonts(compose_fonts());
+            file_labels::fonts_changed(&ctx);
             ctx.request_repaint();
         }
+        trim_heap();
     });
 }
 
@@ -149,8 +303,7 @@ fn compose_fonts() -> egui::FontDefinitions {
         "phosphor-fill",
         egui_phosphor::Variant::Fill.font_bytes(),
     );
-    let (desktop, fallback) =
-        with_font_state(|s| (s.desktop.clone(), s.fallback.clone().unwrap_or_default()));
+    let (desktop, fallback) = with_font_state(|s| (s.desktop.clone(), s.fallback.clone()));
     if let Some(ui) = desktop.ui {
         fonts.font_data.insert("system-ui".into(), ui);
         fonts
@@ -416,55 +569,6 @@ fn strip_private_use(b: &mut [u8], index: u32) {
     }
 }
 
-/// Ask fontconfig for the best font per script; returns (unique name, font data).
-fn system_fallback_fonts() -> Vec<(String, egui::FontData)> {
-    let mut seen: Vec<(String, u32)> = Vec::new();
-    let mut out = Vec::new();
-    for lang in [
-        "ja", "ko", "zh-cn", "zh-tw", "ar", "he", "th", "hi", "bn", "ta", "el", "hy", "ka", "am",
-    ] {
-        let Some(text) = crate::desktop::run(
-            "fc-match",
-            &[
-                "-f",
-                "%{file}\t%{index}",
-                &format!("sans-serif:lang={lang}"),
-            ],
-        ) else {
-            if lang == "ja" {
-                return out; // no fontconfig
-            }
-            continue;
-        };
-        let Some((file, index)) = text.split_once('\t') else {
-            continue;
-        };
-        let index: u32 = index.trim().parse().unwrap_or(0);
-        if file.is_empty() || seen.iter().any(|(f, i)| f == file && *i == index) {
-            continue;
-        }
-        seen.push((file.to_string(), index));
-        let ext = std::path::Path::new(file)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if !matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
-            continue;
-        }
-        if let Ok(bytes) = std::fs::read(file) {
-            let face = index & 0xffff;
-            if !sfnt_ok(&bytes, face) {
-                continue;
-            }
-            let mut data = egui::FontData::from_owned(bytes);
-            data.index = face;
-            out.push((format!("system-fallback-{lang}"), data));
-        }
-    }
-    out
-}
-
 /// Everything UI code may read, plus the outgoing action queue.
 pub struct Shared<'a> {
     pub cfg: &'a Config,
@@ -518,14 +622,18 @@ pub fn shortcut_text(cfg: &Config, id: CommandId) -> String {
 pub enum Popup {
     GoTo(goto::GoToState),
     Palette(palette::PaletteState),
-    Options(options::OptionsState),
+    Options(Box<options::OptionsState>),
     BatchRename(batch_rename::BatchRenameState),
+    Convert(convert::Dialog),
     Dialog(dialogs::Dialog),
 }
 
 /// Payload for internal drag-and-drop of files (egui `dnd_set_drag_payload`).
 #[derive(Clone, Debug)]
 pub struct FileDrag {
+    pub anchor_path: PathBuf,
+    pub grab_fraction: egui::Vec2,
+    pub from_tab: crate::workspace::TabId,
     pub paths: Vec<PathBuf>,
     pub from_panel: PanelId,
 }
@@ -662,8 +770,24 @@ mod font_tests {
             assert_eq!(a, b);
         }
     }
+
+    #[test]
+    fn lazy_fallback_script_detection() {
+        for ch in "Hello, world! 0123 éüñ".chars() {
+            assert_eq!(super::script_lang_for_char(ch), None);
+        }
+        assert_eq!(super::script_lang_for_char('あ'), Some("ja"));
+        assert_eq!(super::script_lang_for_char('漢'), Some("zh-cn"));
+        assert_eq!(super::script_lang_for_char('한'), Some("ko"));
+        assert_eq!(super::script_lang_for_char('م'), Some("ar"));
+        assert_eq!(super::script_lang_for_char('ש'), Some("he"));
+        assert_eq!(super::script_lang_for_char('ก'), Some("th"));
+        assert_eq!(super::script_lang_for_char('अ'), Some("hi"));
+        assert_eq!(super::script_lang_for_char('Ω'), Some("el"));
+    }
 }
 
 pub mod audio_visual;
+pub mod tracker_view;
 
 pub mod model_preview;

@@ -6,6 +6,7 @@ use crate::commands::{Chord, CommandId};
 use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{GroupBy, SortKey};
+use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme};
 use egui::{Id, Key, RichText, Ui, vec2};
@@ -17,15 +18,17 @@ use std::sync::LazyLock;
 pub enum Category {
     Appearance,
     Files,
+    Cache,
     Layout,
     Integration,
     KeyBindings,
 }
 
 impl Category {
-    pub const ALL: [Category; 5] = [
+    pub const ALL: [Category; 6] = [
         Category::Appearance,
         Category::Files,
+        Category::Cache,
         Category::Layout,
         Category::Integration,
         Category::KeyBindings,
@@ -34,6 +37,7 @@ impl Category {
         match self {
             Category::Appearance => "Appearance",
             Category::Files => "Files & Folders",
+            Category::Cache => "Cache & Preloading",
             Category::Layout => "Layout",
             Category::Integration => "Integration",
             Category::KeyBindings => "Key Bindings",
@@ -43,6 +47,7 @@ impl Category {
         match self {
             Category::Appearance => ph::PALETTE,
             Category::Files => ph::FOLDERS,
+            Category::Cache => ph::HARD_DRIVES,
             Category::Layout => ph::SQUARES_FOUR,
             Category::Integration => ph::TERMINAL_WINDOW,
             Category::KeyBindings => ph::KEYBOARD,
@@ -93,6 +98,7 @@ fn s(category: Category, label: &'static str, description: &'static str, kind: K
 /// The table of every user-facing `Config` field (`schema_version` is internal; `keymap` is
 /// edited in the Key Bindings section).
 pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
+    use crate::config::LongNames;
     use Category::*;
     vec![
         // ---------------- appearance
@@ -229,12 +235,6 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         // ---------------- files
         s(
             Files,
-            "Performance overlay",
-            "Process RAM, tracked content memory, and rendered FPS",
-            Kind::Bool(|c| c.show_diagnostics, |c, v| c.show_diagnostics = v),
-        ),
-        s(
-            Files,
             "Show hidden files",
             "Show dotfiles and other hidden items",
             Kind::Bool(|c| c.show_hidden, |c, v| c.show_hidden = v),
@@ -244,6 +244,45 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Show file extensions",
             "Show extensions in file names",
             Kind::Bool(|c| c.show_extensions, |c, v| c.show_extensions = v),
+        ),
+        s(
+            Files,
+            "Shorten shared name beginnings",
+            "Make room for the distinguishing part when a group of names starts alike",
+            Kind::Bool(
+                |c| c.shorten_shared_beginnings,
+                |c, v| c.shorten_shared_beginnings = v,
+            ),
+        ),
+        s(
+            Files,
+            "Long names",
+            "Choose which part to keep when a name overflows",
+            Kind::Choice(
+                |c| c.long_names as usize,
+                |c, v| c.long_names = [LongNames::CutEnd, LongNames::CutMiddle][v],
+                &["Cut the end", "Cut the middle (keep extension)"],
+            ),
+        ),
+        s(
+            Files,
+            "Shared beginning: minimum files",
+            "Number of matching names needed to shorten their shared beginning",
+            Kind::Custom(|ui, c, _| {
+                ui.add(
+                    egui::DragValue::new(&mut c.shared_beginning_min_files).range(2..=usize::MAX),
+                );
+            }),
+        ),
+        s(
+            Files,
+            "Shared beginning: minimum length",
+            "Minimum number of shared characters before shortening",
+            Kind::Custom(|ui, c, _| {
+                ui.add(
+                    egui::DragValue::new(&mut c.shared_beginning_min_length).range(1..=usize::MAX),
+                );
+            }),
         ),
         s(
             Files,
@@ -262,6 +301,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Compact paths",
             "Shorten long paths in the breadcrumb header (…/parent/folder)",
             Kind::Bool(|c| c.compact_paths, |c, v| c.compact_paths = v),
+        ),
+        s(
+            Files,
+            "Highlight new files",
+            "Fade in new entries with the accent colour when an open folder changes",
+            Kind::Bool(|c| c.highlight_new_files, |c, v| c.highlight_new_files = v),
         ),
         s(
             Files,
@@ -364,18 +409,57 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                 |c, v| c.show_recent_locations = v,
             ),
         ),
+        // ---------------- cache & preloading
         s(
-            Files,
-            "Asset cache size",
-            "Memory budget for thumbnails and previews",
-            Kind::Slider {
-                get: |c| c.asset_cache_mb as f32,
-                set: |c, v| c.asset_cache_mb = v.round() as u32,
-                min: 32.0,
-                max: 4096.0,
-                step: 32.0,
-                suffix: " MB",
-            },
+            Cache,
+            "Keep max content in RAM",
+            "Memory allowance for cached thumbnails, previews, and audio visuals in the cockpit-preload process. Larger budgets preload more surrounding files automatically.",
+            Kind::Custom(content_ram_control),
+        ),
+        s(
+            Cache,
+            "Preload alternate audio views",
+            "Render the other audio view (waveform, spectrogram, or cover art) for the selected song ahead of switching tabs",
+            Kind::Bool(|c| c.preload_audio_views, |c, v| c.preload_audio_views = v),
+        ),
+        s(
+            Cache,
+            "Preload neighboring audio files",
+            "Pre-render waveforms, spectrograms, and covers for nearby audio files so stepping through a music folder feels instant",
+            Kind::Bool(
+                |c| c.preload_audio_neighbors,
+                |c, v| c.preload_audio_neighbors = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Preload on hover",
+            "Start preloading an item's preview after the pointer rests on it briefly",
+            Kind::Bool(|c| c.preload_on_hover, |c, v| c.preload_on_hover = v),
+        ),
+        s(
+            Cache,
+            "Preload around cursor",
+            "Preload previews for files around the selected item (up, down, left, right, and nearby items scaled by the RAM allowance)",
+            Kind::Bool(
+                |c| c.preload_around_cursor,
+                |c, v| c.preload_around_cursor = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Preload folder previews",
+            "Build 4-thumbnail collage previews for folders in Icons view",
+            Kind::Bool(
+                |c| c.preload_folder_previews,
+                |c, v| c.preload_folder_previews = v,
+            ),
+        ),
+        s(
+            Cache,
+            "Performance overlay",
+            "Show app RAM, helper process RAM (preload & media), tracked content cache, and rendered FPS",
+            Kind::Bool(|c| c.show_diagnostics, |c, v| c.show_diagnostics = v),
         ),
         s(
             Files,
@@ -425,6 +509,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     SortKey::Created => 3,
                     SortKey::Type => 4,
                     SortKey::Activity => 5,
+                    SortKey::Manual => 6,
                 },
                 |c, v| {
                     c.default_view.sort.key = [
@@ -434,7 +519,11 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         SortKey::Created,
                         SortKey::Type,
                         SortKey::Activity,
-                    ][v]
+                        SortKey::Manual,
+                    ][v];
+                    if c.default_view.sort.key == SortKey::Manual {
+                        c.default_view.group = GroupBy::None;
+                    }
                 },
                 &[
                     "Name",
@@ -443,6 +532,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                     "Date created",
                     "Type",
                     "Recent activity",
+                    "Manual",
                 ],
             ),
         ),
@@ -472,7 +562,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
                         GroupBy::Type,
                         GroupBy::Modified,
                         GroupBy::Size,
-                    ][v]
+                    ][v];
+                    if c.default_view.group != GroupBy::None
+                        && c.default_view.sort.key == SortKey::Manual
+                    {
+                        c.default_view.sort = Default::default();
+                    }
                 },
                 &["None", "Type", "Date modified", "Size"],
             ),
@@ -518,12 +613,63 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Layout,
+            "MIDI SoundFont",
+            "Path to an SF2 instrument bank for MIDI playback. Leave empty to use a nearby or installed SoundFont, or the built-in synth.",
+            Kind::Text {
+                field: |c| &mut c.midi_soundfont,
+                hint: "/path/to/instruments.sf2",
+            },
+        ),
+        s(
+            Layout,
+            "Compact tracker patterns",
+            "Show only notes and instruments in the pattern view of tracker modules (MOD, XM, S3M, IT), so that more channels fit.",
+            Kind::Bool(
+                |c| c.inspector_module_compact,
+                |c, v| c.inspector_module_compact = v,
+            ),
+        ),
+        s(
+            Layout,
+            "Fit all tracker channels",
+            "Squeeze every channel of a tracker pattern into the Inspector instead of scrolling sideways. Detail is dropped as the room runs out: first effects and volume, then instruments, then the text shrinks, and very wide songs show their notes as ticks.",
+            Kind::Bool(
+                |c| c.inspector_module_fit,
+                |c, v| c.inspector_module_fit = v,
+            ),
+        ),
+        s(
+            Layout,
+            "Show orientation gizmo",
+            "Show the axis sphere for rotating, rolling and snapping the 3D model preview.",
+            Kind::Bool(
+                |c| c.show_orientation_gizmo,
+                |c, v| c.show_orientation_gizmo = v,
+            ),
+        ),
+        s(
+            Layout,
+            "Follow playhead",
+            "Center the zoomed waveform or spectrogram during playback. Pan to suspend following until the next seek, or until selecting another file when views reset.",
+            Kind::Bool(
+                |c| c.inspector_follow_playhead,
+                |c, v| c.inspector_follow_playhead = v,
+            ),
+        ),
+        s(
+            Layout,
             "Keep playing when switching files",
             "While playing in the Inspector, start each selected media file automatically. Pause to stop. Non-media files stop sound but keep your playback preference.",
             Kind::Bool(
                 |c| c.inspector_keep_playing,
                 |c, v| c.inspector_keep_playing = v,
             ),
+        ),
+        s(
+            Layout,
+            "Keep view when switching files",
+            "Preserve audio zoom and follow state, image zoom and pan, and 3D camera and wireframe when selecting another file.",
+            Kind::Bool(|c| c.inspector_keep_view, |c, v| c.inspector_keep_view = v),
         ),
         s(
             Layout,
@@ -616,14 +762,17 @@ pub fn scheme_names() -> Vec<String> {
 }
 
 fn scheme_combo(ui: &mut Ui, salt: &str, value: &mut String) {
-    egui::ComboBox::from_id_salt(salt)
-        .selected_text(value.as_str())
-        .width(200.0)
-        .show_ui(ui, |ui| {
+    menu::combo(
+        ui,
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(value.as_str())
+            .width(200.0),
+        |ui| {
             for n in scheme_names() {
-                ui.selectable_value(value, n.clone(), n);
+                menu::select_value(ui, value, n.clone(), n);
             }
-        });
+        },
+    );
 }
 
 /// Render `fmt` with chrono without panicking on invalid specifiers.
@@ -644,6 +793,36 @@ fn places_control(ui: &mut Ui, c: &mut Config, _theme: &Theme) {
     {
         c.hidden_places.clear();
     }
+}
+
+fn content_ram_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
+    let mut mb = c.asset_cache_mb.clamp(16, 4096);
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            let slider = ui.add(
+                egui::Slider::new(&mut mb, 16..=4096)
+                    .logarithmic(true)
+                    .show_value(false),
+            );
+            let drag = ui.add(
+                egui::DragValue::new(&mut mb)
+                    .range(16..=4096)
+                    .speed(16.0)
+                    .suffix(" MB"),
+            );
+            if slider.changed() || drag.changed() {
+                c.asset_cache_mb = mb;
+            }
+        });
+        let (audio_slots, neighbors) = c.audio_preload_limits();
+        ui.label(
+            RichText::new(format!(
+                "Up to {neighbors} nearby audio files ({audio_slots} cached visuals) in cockpit-preload"
+            ))
+            .small()
+            .color(theme.text_dim),
+        );
+    });
 }
 
 fn date_format_control(ui: &mut Ui, c: &mut Config, theme: &Theme) {
@@ -951,10 +1130,10 @@ pub fn show(
         ui.horizontal_top(|ui| {
             // ---- category list
             ui.allocate_ui_with_layout(
-                vec2(170.0, body_h),
+                vec2(190.0, body_h),
                 egui::Layout::top_down_justified(egui::Align::Min),
                 |ui| {
-                    ui.set_width(170.0);
+                    ui.set_width(190.0);
                     for cat in Category::ALL {
                         let count = if q.is_empty() {
                             None
@@ -1146,14 +1325,17 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                     Kind::Choice(get, set, options) => {
                         let cur = get(cfg).min(options.len() - 1);
                         let mut v = cur;
-                        egui::ComboBox::from_id_salt("choice")
-                            .selected_text(options[cur])
-                            .width(200.0)
-                            .show_ui(ui, |ui| {
+                        menu::combo(
+                            ui,
+                            egui::ComboBox::from_id_salt("choice")
+                                .selected_text(options[cur])
+                                .width(200.0),
+                            |ui| {
                                 for (i, o) in options.iter().enumerate() {
-                                    ui.selectable_value(&mut v, i, *o);
+                                    menu::select_value(ui, &mut v, i, *o);
                                 }
-                            });
+                            },
+                        );
                         if v != cur {
                             set(cfg, v);
                         }

@@ -18,6 +18,7 @@ use crate::commands::{Action, CommandId};
 use crate::config::{ClickMode, DropChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
+use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
@@ -199,6 +200,7 @@ pub(crate) fn internal_drop_action(
     Some(match DropOp::chosen(mods, cfg.drop_action) {
         Some(op) => op.action(sources, dest_dir),
         None => Action::AskDrop {
+            placement: None,
             pos: None,
             sources,
             dest_dir,
@@ -344,13 +346,17 @@ pub struct ViewEnv {
     pub font: FontId,
     pub small: FontId,
     pub row_h: f32,
-    pub show_ext: bool,
+    show_ext: bool,
+    tooltips: bool,
+    long_names: crate::config::LongNames,
+    groups: Arc<Groups>,
     pub drag: Option<Arc<FileDrag>>,
     pub modifiers: Modifiers,
+    pub manual_drag: bool,
 }
 
 impl ViewEnv {
-    pub fn new(ui: &Ui, sh: &Shared, tab: &Tab, focused: bool, panel: PanelId) -> ViewEnv {
+    pub fn new(ui: &Ui, sh: &Shared, tab: &mut Tab, focused: bool, panel: PanelId) -> ViewEnv {
         let cut = match sh.clipboard.peek() {
             Some(c) if c.cut => c.paths.iter().cloned().collect(),
             _ => HashSet::new(),
@@ -358,7 +364,23 @@ impl ViewEnv {
         let font = egui::TextStyle::Body.resolve(ui.style());
         let small = FontId::proportional((font.size * 0.9).round());
         let pattern = tab.query.text.trim().to_string();
+        let drag = egui::DragAndDrop::payload::<FileDrag>(ui.ctx());
+        let manual_drag = !tab.free_requested()
+            && tab.prefs.sort.key == crate::model::SortKey::Manual
+            && matches!(
+                tab.prefs.mode,
+                crate::model::ViewMode::Details
+                    | crate::model::ViewMode::List
+                    | crate::model::ViewMode::Grid
+            )
+            && drag.as_ref().is_some_and(|d| {
+                d.from_tab == tab.id
+                    && d.from_panel == panel
+                    && d.paths.first().and_then(|p| p.parent()) == Some(&tab.location)
+            })
+            && crate::fs::arrangements::unavailable(tab).is_none();
         ViewEnv {
+            manual_drag,
             panel,
             focused,
             cut,
@@ -372,7 +394,10 @@ impl ViewEnv {
             small,
             row_h: row_height(sh),
             show_ext: sh.cfg.show_extensions,
-            drag: egui::DragAndDrop::payload::<FileDrag>(ui.ctx()),
+            tooltips: sh.cfg.show_tooltips,
+            long_names: sh.cfg.long_names,
+            groups: ListingCache::for_tab(ui.ctx(), tab, sh.cfg),
+            drag,
             modifiers: ui.input(|i| i.modifiers),
         }
     }
@@ -381,15 +406,25 @@ impl ViewEnv {
         !self.cut.is_empty() && self.cut.contains(p)
     }
 
-    /// Name as displayed (extension hidden for files when extensions are off).
-    pub fn display_name<'e>(&self, e: &'e Entry) -> &'e str {
-        if self.show_ext || e.is_dir() {
-            return &e.name;
-        }
-        match e.name.rfind('.') {
-            Some(i) if i > 0 => &e.name[..i],
-            _ => &e.name,
-        }
+    pub fn label<'a>(
+        &self,
+        e: &'a Entry,
+        resp: &Response,
+        font: &FontId,
+        width: f32,
+        rows: usize,
+        column: Option<&Path>,
+    ) -> Label<'a> {
+        let label = Label::new(
+            &resp.ctx,
+            e,
+            Space { font, width, rows },
+            self.groups.prefix(e, column),
+            self.long_names,
+            self.show_ext,
+        );
+        label.describe(resp, self.tooltips);
+        label
     }
 
     /// Matched char indices of the filter pattern in `text` (for highlighting).
@@ -408,7 +443,7 @@ impl ViewEnv {
     #[allow(clippy::too_many_arguments)]
     pub fn name_job(
         &self,
-        text: &str,
+        name: Label<'_>,
         color: Color32,
         accent: Color32,
         font: &FontId,
@@ -416,47 +451,24 @@ impl ViewEnv {
         max_rows: usize,
         halign: Align,
     ) -> LayoutJob {
-        let idx = self.match_indices(text);
-        let mut job = LayoutJob {
-            wrap: TextWrapping {
-                max_width: width.max(1.0),
-                max_rows,
-                break_anywhere: max_rows <= 1,
-                overflow_character: Some('…'),
-            },
-            halign,
-            ..Default::default()
+        let idx = self.match_indices(name.full);
+        let mut job = if idx.is_empty() {
+            LayoutJob::simple(name.cuts.text(name.text), font.clone(), color, width)
+        } else {
+            let mut job = LayoutJob::default();
+            let plain = TextFormat::simple(font.clone(), color);
+            let hl = TextFormat {
+                color: accent,
+                underline: Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                ..plain.clone()
+            };
+            name.highlight(&idx, |part, matched| {
+                job.append(part, 0.0, if matched { hl.clone() } else { plain.clone() })
+            });
+            job
         };
-        let plain = TextFormat {
-            font_id: font.clone(),
-            color,
-            ..Default::default()
-        };
-        if idx.is_empty() {
-            job.append(text, 0.0, plain);
-            return job;
-        }
-        let hl = TextFormat {
-            font_id: font.clone(),
-            color: accent,
-            underline: Stroke::new(1.0, accent.gamma_multiply(0.6)),
-            ..Default::default()
-        };
-        let set: HashSet<usize> = idx.into_iter().collect();
-        let mut buf = String::new();
-        let mut cur_hl = false;
-        for (ci, ch) in text.chars().enumerate() {
-            let h = set.contains(&ci);
-            if h != cur_hl && !buf.is_empty() {
-                job.append(&buf, 0.0, if cur_hl { hl.clone() } else { plain.clone() });
-                buf.clear();
-            }
-            cur_hl = h;
-            buf.push(ch);
-        }
-        if !buf.is_empty() {
-            job.append(&buf, 0.0, if cur_hl { hl } else { plain });
-        }
+        job.wrap = file_labels::wrapping(width, max_rows);
+        job.halign = halign;
         job
     }
 }
@@ -535,26 +547,46 @@ pub struct Look {
     pub alt: bool,
 }
 
-pub fn paint_item_bg(
-    painter: &egui::Painter,
-    rect: Rect,
+/// Paint the normal interaction layers above any arrival tint. Only the returned
+/// foreground painter fades, so selection, hover, and the rename editor stay legible.
+fn paint_item(
+    ui: &Ui,
+    tab: &Tab,
+    entry: &Entry,
+    shape: (Rect, f32),
     look: Look,
     focused: bool,
     theme: &Theme,
-    radius: f32,
-) {
+) -> egui::Painter {
+    let (rect, radius) = shape;
+    let mut painter = ui.painter().clone();
     if look.alt && !look.selected {
         painter.rect_filled(rect, radius, theme.alt_row);
     }
-    if look.selected {
-        let c = if focused {
+    let fill = if look.selected {
+        Some(if focused {
             theme.selection
         } else {
             theme.selection.gamma_multiply(0.7)
-        };
-        painter.rect_filled(rect, radius, c);
-    } else if look.hovered {
-        painter.rect_filled(rect, radius, theme.hover);
+        })
+    } else {
+        look.hovered.then_some(theme.hover)
+    };
+    let effect = ui
+        .is_rect_visible(rect)
+        .then(|| tab.new_files.sample(&entry.path, std::time::Instant::now()))
+        .flatten();
+    if let Some(effect) = &effect {
+        let covered = painter.opacity() == 1.0 && fill.is_some_and(|c| c.a() == 255);
+        if !covered {
+            painter.rect_filled(rect, radius, theme.accent.gamma_multiply(effect.tint));
+        }
+        if effect.opacity < 1.0 || (!covered && theme.accent.a() > 0) {
+            ui.ctx().request_repaint_after(effect.repaint_after);
+        }
+    }
+    if let Some(fill) = fill {
+        painter.rect_filled(rect, radius, fill);
     }
     if look.drop {
         painter.rect(
@@ -578,6 +610,10 @@ pub fn paint_item_bg(
             StrokeKind::Inside,
         );
     }
+    if let Some(effect) = effect {
+        painter.multiply_opacity(effect.opacity);
+    }
+    painter
 }
 
 /// Text color for an item.
@@ -722,13 +758,23 @@ pub fn keyboard(
     focused: bool,
     step: &dyn Fn(usize, Nav) -> Option<usize>,
 ) {
+    keyboard_keys(ui, tab, items, focused, step);
+    update_neighbors(tab, items, step);
+}
+
+fn keyboard_keys(
+    ui: &Ui,
+    tab: &mut Tab,
+    items: &[&Entry],
+    focused: bool,
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
     if keyboard_allowed(ui, tab, focused) {
         handle_escape(ui, tab);
         for (nav, m) in take_nav_keys(ui) {
             nav_to(tab, items, nav, m, step);
         }
     }
-    update_neighbors(tab, items, step);
 }
 
 /// Record the items that Up/Down/Left/Right would move the cursor to. The cursor is only
@@ -737,6 +783,20 @@ pub fn update_neighbors(
     tab: &mut Tab,
     items: &[&Entry],
     step: &dyn Fn(usize, Nav) -> Option<usize>,
+) {
+    update_neighbors_layout(
+        tab,
+        items,
+        step,
+        [Nav::Down, Nav::Right].map(|nav| step(0, nav)),
+    );
+}
+
+fn update_neighbors_layout(
+    tab: &mut Tab,
+    items: &[&Entry],
+    step: &dyn Fn(usize, Nav) -> Option<usize>,
+    layout: impl std::hash::Hash,
 ) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -747,8 +807,7 @@ pub fn update_neighbors(
         items.last().map(|e| *e as *const Entry as usize),
     )
         .hash(&mut h);
-    // layout signature: where the steps go from the first item
-    [Nav::Down, Nav::Right].map(|nav| step(0, nav)).hash(&mut h);
+    layout.hash(&mut h);
     let key = h.finish();
     if tab.nav_neighbors.key == key {
         return;
@@ -881,6 +940,12 @@ pub fn item_interact(
                 FileDrag {
                     paths,
                     from_panel: env.panel,
+                    from_tab: tab.id,
+                    anchor_path: e.path.clone(),
+                    grab_fraction: egui::vec2(
+                        (press.x - resp.rect.left()) / resp.rect.width(),
+                        (press.y - resp.rect.top()) / resp.rect.height(),
+                    ),
                 },
             );
         } else {
@@ -892,12 +957,28 @@ pub fn item_interact(
         && resp.contains_pointer()
         && let Some(d) = &env.drag
     {
-        out.drop_ok = can_drop(&d.paths, &e.path);
+        let mut target = resp.rect;
+        if env.manual_drag {
+            let margin = if tab.prefs.mode == crate::model::ViewMode::Grid {
+                vec2(target.width() * 0.22, 0.)
+            } else {
+                vec2(0., target.height() * 0.22)
+            };
+            target = target.shrink2(margin);
+        }
+        out.drop_ok = (!env.manual_drag
+            || ui
+                .ctx()
+                .pointer_latest_pos()
+                .is_some_and(|p| target.contains(p)))
+            && can_drop(&d.paths, &e.path);
     }
 
     {
         let tab_ref: &Tab = tab;
-        resp.context_menu(|ui| crate::ui::context_menu::item_menu(ui, sh, tab_ref));
+        crate::ui::menu::context(resp, |ui| {
+            crate::ui::context_menu::item_menu(ui, sh, tab_ref)
+        });
     }
     out
 }
@@ -928,7 +1009,9 @@ pub fn background_interact(
     }
     {
         let tab_ref: &Tab = tab;
-        resp.context_menu(|ui| crate::ui::context_menu::background_menu(ui, sh, tab_ref));
+        crate::ui::menu::context(&resp, |ui| {
+            crate::ui::context_menu::background_menu(ui, sh, tab_ref)
+        });
     }
     resp
 }
@@ -999,6 +1082,97 @@ pub fn hovered_file(ctx: &egui::Context, dwell: f64) -> Option<Entry> {
     Some(h.entry)
 }
 
+/// The first tile, stride and wrap count describe all three flowing views.
+/// List flows down then right, Grid flows right then down. Details is one long column.
+struct Flow {
+    first: Rect,
+    stride: Vec2,
+    wrap: usize,
+    horizontal: bool,
+}
+
+impl Flow {
+    fn insertion(&self, p: Pos2, n: usize) -> Option<(usize, [Pos2; 2])> {
+        if n == 0 {
+            return None;
+        }
+        let delta = p - self.first.min;
+        let col = (delta.x / self.stride.x).floor().max(0.) as usize;
+        let row = (delta.y / self.stride.y).floor().max(0.) as usize;
+        let (major, minor) = if self.horizontal {
+            (row, col)
+        } else {
+            (col, row)
+        };
+        let idx = (major
+            .saturating_mul(self.wrap)
+            .saturating_add(minor.min(self.wrap - 1)))
+        .min(n - 1);
+        let (major, minor) = (idx / self.wrap, idx % self.wrap);
+        let (col, row) = if self.horizontal {
+            (minor, major)
+        } else {
+            (major, minor)
+        };
+        let r = self
+            .first
+            .translate(vec2(col as f32 * self.stride.x, row as f32 * self.stride.y));
+        let after = if self.horizontal {
+            p.y >= r.top() + self.stride.y || p.x >= r.center().x
+        } else {
+            p.x >= r.left() + self.stride.x || p.y >= r.center().y
+        };
+        let line = match (self.horizontal, after) {
+            (true, false) => [r.left_top(), r.left_bottom()],
+            (true, true) => [r.right_top(), r.right_bottom()],
+            (false, false) => [r.left_top(), r.right_top()],
+            (false, true) => [r.left_bottom(), r.right_bottom()],
+        };
+        Some((idx + usize::from(after), line))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flow_drop(
+    ui: &Ui,
+    sh: &mut Shared,
+    tab: &Tab,
+    env: &ViewEnv,
+    clip: Rect,
+    folder: Option<&Path>,
+    flow: Flow,
+    items: &[&Entry],
+) {
+    if !env.manual_drag || folder.is_some() {
+        drop_logic(ui, sh, tab, env, clip, folder);
+        return;
+    }
+    let Some(p) = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|&p| clip.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
+    else {
+        return;
+    };
+    let Some((gap, line)) = flow.insertion(p, items.len()) else {
+        return;
+    };
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new("arrange_preview"), (pass, "Reorder")));
+    ui.painter()
+        .line_segment(line, Stroke::new(3., sh.theme.accent));
+    if ui.input(|i| i.pointer.any_released())
+        && let Some(d) = egui::DragAndDrop::take_payload::<FileDrag>(ui.ctx())
+    {
+        sh.act(Action::Reorder {
+            tab: tab.id,
+            paths: d.paths.clone(),
+            before: items.get(gap).map(|e| e.path.clone()),
+        });
+    }
+}
+
 /// File drops into the view: onto `hovered_dir` when it accepts, else into the current folder.
 /// Paints the background highlight. Call after the rows were interacted.
 pub fn drop_logic(
@@ -1046,7 +1220,13 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, default: DropChoic
         return;
     };
     let mods = ctx.input(|i| i.modifiers);
-    let op = DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label);
+    let op = ctx
+        .data(|d| d.get_temp::<(u64, &'static str)>(Id::new("arrange_preview")))
+        .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
+        .map_or_else(
+            || DropOp::chosen(&mods, default).map_or("Move or Copy…", DropOp::label),
+            |(_, label)| label,
+        );
     let what = if d.paths.len() == 1 {
         d.paths[0]
             .file_name()
@@ -1202,8 +1382,30 @@ pub fn scroll_to_cursor(
 
 // ============================================================================ inline rename
 
+#[derive(Clone)]
+struct DrawnRename {
+    frame: u64,
+    displaced: bool,
+    visible_gen: u64,
+    rect: Rect,
+    font: FontId,
+}
+
 /// Inline rename editor over `rect` (screen). Enter/focus loss commits, Escape cancels.
 pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, font: &FontId) {
+    let drawn = DrawnRename {
+        frame: ui.ctx().cumulative_frame_nr(),
+        displaced: false,
+        visible_gen: tab.visible_gen,
+        rect,
+        font: font.clone(),
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab.id)), drawn));
+    draw_rename_editor(ui, sh, tab, rect, font);
+}
+
+fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, font: &FontId) {
     let tab_id = tab.id;
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
@@ -1226,9 +1428,6 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
         ui.ctx().memory_mut(|m| m.request_focus(id));
         r.just_started = false;
     }
-    let frame = ui.ctx().cumulative_frame_nr();
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(Id::new(("inline_rename_drawn", tab_id)), frame));
     let theme = sh.theme;
     ui.painter().rect(
         rect,
@@ -1269,17 +1468,18 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
 
 /// Call once per frame after the rows were drawn: an inline rename whose editor was not drawn
 /// (scrolled away) commits like a focus loss; one whose item vanished is cancelled.
-pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&Entry]) {
+pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &[&Entry]) {
     let Some(r) = &tab.rename else { return };
     let frame = ui.ctx().cumulative_frame_nr();
-    let drawn = ui
-        .ctx()
-        .data(|d| d.get_temp::<u64>(Id::new(("inline_rename_drawn", tab.id))))
-        == Some(frame);
-    if drawn {
+    let id = Id::new(("inline_rename_drawn", tab.id));
+    let drawn = ui.ctx().data(|d| d.get_temp::<DrawnRename>(id));
+    if drawn.as_ref().is_some_and(|last| last.frame == frame) {
         return;
     }
-    if !items.iter().any(|e| e.path == r.path) {
+    let already_checked = drawn
+        .as_ref()
+        .is_some_and(|last| last.displaced && last.visible_gen == tab.visible_gen);
+    if !already_checked && !items.iter().any(|e| e.path == r.path) {
         if !matches!(tab.listing.state, ScanState::Loading | ScanState::Partial) {
             tab.rename = None;
         }
@@ -1287,6 +1487,21 @@ pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&En
     }
     if r.just_started {
         return; // scrolling into view this frame
+    }
+    if let Some(mut last) =
+        drawn.filter(|last| last.displaced || last.visible_gen != tab.visible_gen)
+    {
+        // A sorted insertion can push the edited row off screen. Keep the same widget
+        // alive (keyboard focus, draft and caret), without scrolling to it or painting it.
+        let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(last.rect));
+        clipped.set_clip_rect(Rect::NOTHING);
+        draw_rename_editor(&mut clipped, sh, tab, last.rect, &last.font);
+        if !already_checked {
+            last.displaced = true;
+            last.visible_gen = tab.visible_gen;
+            ui.ctx().data_mut(|d| d.insert_temp(id, last));
+        }
+        return;
     }
     if let Some(r) = tab.rename.take() {
         let text = r.text.trim().to_string();
@@ -1297,6 +1512,9 @@ pub fn rename_housekeeping(ui: &Ui, sh: &mut Shared, tab: &mut Tab, items: &[&En
 }
 
 // ============================================================================ tests
+
+#[cfg(test)]
+mod drop_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1311,6 +1529,27 @@ mod tests {
             .iter()
             .map(|s| p(s))
             .collect()
+    }
+
+    #[test]
+    fn insertion_geometry_wraps_in_reading_order_and_accepts_the_trailing_gap() {
+        let mut flow = Flow {
+            first: Rect::from_min_size(Pos2::ZERO, vec2(80., 30.)),
+            stride: vec2(90., 40.),
+            wrap: 3,
+            horizontal: true,
+        };
+        let gap = |flow: &Flow, x, y| flow.insertion(egui::pos2(x, y), 5).unwrap().0;
+        assert_eq!(gap(&flow, 1., 1.), 0);
+        assert_eq!(gap(&flow, 70., 1.), 1);
+        assert_eq!(gap(&flow, 2., 43.), 3);
+        assert_eq!(gap(&flow, 200., 43.), 5);
+        assert_eq!(gap(&flow, 5., 120.), 5);
+        flow.horizontal = false;
+        assert_eq!(gap(&flow, 100., 2.), 3);
+        assert_eq!(gap(&flow, 100., 65.), 5);
+        assert_eq!(gap(&flow, 190., 5.), 5);
+        assert!(flow.insertion(Pos2::ZERO, 0).is_none());
     }
 
     #[test]

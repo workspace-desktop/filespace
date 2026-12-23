@@ -40,12 +40,15 @@ use std::time::{Duration, Instant};
 
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::ops_ident::{self as ident, Ident, XEnd};
-use crate::fs::templates;
+use crate::fs::{media_edit, templates};
 
 pub type JobId = u64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum OpRequest {
+    Convert {
+        jobs: Vec<media_edit::Job>,
+    },
     Copy {
         sources: Vec<PathBuf>,
         dest_dir: PathBuf,
@@ -144,6 +147,8 @@ pub struct JobStatus {
     /// Human title, e.g. "Copying 12 items to Documents".
     pub title: String,
     pub state: JobState,
+    /// Encoded fraction of the current media item.
+    pub item_fraction: Option<f32>,
     pub total_bytes: u64,
     pub done_bytes: u64,
     pub total_items: u64,
@@ -178,12 +183,14 @@ pub enum UndoRecord {
     /// Exact trash entries created by the op (trash jobs); undo restores exactly these,
     /// never merely the newest entry with the same original path.
     TrashEntries(Vec<TrashRef>),
-    /// A copy/move that overwrote existing items (whose old versions went to the Trash).
-    /// Undo moves `moves` back and trashes `created` first, then restores `replaced`.
+    /// A copy/move/replacement that overwrote or replaced existing items (whose old versions
+    /// went to the Trash). Undo moves `moves` back and trashes `created` first, then restores
+    /// `replaced`. `remapped` holds `(new, old)` path changes for replacements whose path changed.
     Replaced {
         moves: Vec<(PathBuf, PathBuf)>,
         created: Vec<(PathBuf, Ident)>,
         replaced: Vec<TrashRef>,
+        remapped: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -196,6 +203,7 @@ pub enum OpEvent {
         touched_dirs: Vec<PathBuf>,
         /// Newly created paths (cursor/select them after a refresh).
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     },
 }
@@ -216,11 +224,12 @@ enum Task {
     MoveBack(Vec<(PathBuf, PathBuf)>),
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
-    /// Undo of an overwriting copy/move (see `UndoRecord::Replaced`).
+    /// Undo of an overwriting copy/move/replacement (see `UndoRecord::Replaced`).
     UndoReplaced {
         moves: Vec<(PathBuf, PathBuf)>,
         created: Vec<PathBuf>,
         replaced: Vec<TrashRef>,
+        remapped: Vec<(PathBuf, PathBuf)>,
     },
 }
 
@@ -263,6 +272,7 @@ fn capture_selection(task: &Task) -> Selection {
             | OpRequest::Link { sources, .. }
             | OpRequest::Duplicate { sources }
             | OpRequest::Compress { sources, .. } => sources.iter().collect(),
+            OpRequest::Convert { jobs } => jobs.iter().map(|j| &j.source).collect(),
             OpRequest::Extract { archives, .. } => archives.iter().collect(),
             OpRequest::Trash { paths } | OpRequest::Delete { paths } => paths.iter().collect(),
             OpRequest::Rename { items } => items.iter().map(|(p, _)| p).collect(),
@@ -314,6 +324,7 @@ pub struct OpService {
     tx: Option<Sender<Job>>,
     events: Receiver<OpEvent>,
     next_id: JobId,
+    pending_completions: usize,
 }
 
 impl OpService {
@@ -342,6 +353,7 @@ impl OpService {
                             state,
                             touched_dirs: Vec::new(),
                             created: Vec::new(),
+                            remapped: Vec::new(),
                             undo: None,
                         });
                         crate::ui::wake::request(&ctx);
@@ -354,6 +366,7 @@ impl OpService {
             tx: Some(tx),
             events: erx,
             next_id: 1,
+            pending_completions: 0,
         }
     }
 
@@ -361,12 +374,14 @@ impl OpService {
         let title = title_for(&task, !record_undo);
         let id = self.next_id;
         self.next_id += 1;
+        self.pending_completions += 1;
         let cancel = Arc::new(AtomicBool::new(false));
         let (dtx, drx) = unbounded();
         let status = JobStatus {
             id,
             title,
             state: JobState::Preparing,
+            item_fraction: None,
             total_bytes: 0,
             done_bytes: 0,
             total_items: 0,
@@ -454,6 +469,7 @@ impl OpService {
                 moves,
                 created,
                 replaced,
+                remapped,
             } => {
                 let paths = created.iter().map(|(path, _)| path.clone()).collect();
                 pinned = created;
@@ -461,6 +477,7 @@ impl OpService {
                     moves,
                     created: paths,
                     replaced,
+                    remapped,
                 }
             }
         };
@@ -510,9 +527,16 @@ impl OpService {
             .retain(|s| !(s.status.id == id && s.status.state.is_finished()));
     }
 
+    /// Folder arrangements must wait until all operation remaps have been delivered.
+    pub fn has_pending_completions(&self) -> bool {
+        self.pending_completions != 0
+    }
+
     /// Drain completion events. Called once per frame.
     pub fn poll(&mut self) -> Vec<OpEvent> {
-        self.events.try_iter().collect()
+        let events: Vec<_> = self.events.try_iter().collect();
+        self.pending_completions -= events.len();
+        events
     }
 }
 
@@ -524,6 +548,18 @@ impl Drop for OpService {
             let _ = s.decide.send((ConflictChoice::Cancel, false));
         }
         self.tx = None;
+        // Give a running encoder time to reap its process group and unlink its staging
+        // file on ordinary shutdown. A hung filesystem must not hold the window open.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self
+            .shared
+            .lock()
+            .iter()
+            .any(|s| s.status.item_fraction.is_some() && !s.status.state.is_finished())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -575,6 +611,10 @@ fn title_for(task: &Task, undo: bool) -> String {
                 format!("Creating “{}”", display_name(template))
             }
             OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
+            OpRequest::Convert { jobs } => match jobs.as_slice() {
+                [one] => format!("Converting “{}”", display_name(&one.source)),
+                many => format!("Converting {} files", many.len()),
+            },
             OpRequest::Compress { sources, dest, .. } => {
                 format!("Compressing {} to “{}”", what(sources), display_name(dest))
             }
@@ -741,6 +781,8 @@ struct Runner<'a> {
     undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
+    /// Non-move path remappings `(new, old)` (e.g. replacement conversions changing extension).
+    remapped: Vec<(PathBuf, PathBuf)>,
     /// Old destinations that an overwrite moved to the trash.
     undo_replaced: Vec<TrashRef>,
     trashed: Vec<TrashRef>,
@@ -770,6 +812,7 @@ impl<'a> Runner<'a> {
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
             undo_renames: Vec::new(),
+            remapped: Vec::new(),
             undo_replaced: Vec::new(),
             trashed: Vec::new(),
             progressed: false,
@@ -826,6 +869,12 @@ impl<'a> Runner<'a> {
             state,
             touched_dirs: touched,
             created,
+            remapped: r
+                .undo_moves
+                .into_iter()
+                .chain(r.undo_renames)
+                .chain(r.remapped)
+                .collect(),
             undo,
         });
         crate::ui::wake::request(ctx);
@@ -958,6 +1007,7 @@ impl<'a> Runner<'a> {
             moves: self.undo_moves.clone(),
             created: self.undo_created.clone(),
             replaced: self.undo_replaced.clone(),
+            remapped: self.remapped.clone(),
         };
         let rec = match task {
             Task::Req(OpRequest::Copy { .. })
@@ -967,6 +1017,7 @@ impl<'a> Runner<'a> {
             | Task::Req(OpRequest::CreateFile { .. })
             | Task::Req(OpRequest::FromTemplate { .. })
             | Task::Req(OpRequest::Extract { .. })
+            | Task::Req(OpRequest::Convert { .. })
             | Task::Req(OpRequest::Compress { .. }) => {
                 if self.undo_replaced.is_empty() {
                     UndoRecord::Created(self.undo_created.clone())
@@ -997,6 +1048,7 @@ impl<'a> Runner<'a> {
                 moves,
                 created,
                 replaced,
+                ..
             } => moves.is_empty() && created.is_empty() && replaced.is_empty(),
         };
         (!empty).then_some(rec)
@@ -1054,6 +1106,10 @@ impl<'a> Runner<'a> {
             Task::Req(OpRequest::Extract { archives, dest_dir }) => {
                 self.extract_all(&archives, &dest_dir)
             }
+            Task::Req(OpRequest::Convert { jobs }) => {
+                self.convert(&jobs);
+                None
+            }
             Task::Req(OpRequest::Compress {
                 sources,
                 dest,
@@ -1071,6 +1127,7 @@ impl<'a> Runner<'a> {
                 moves,
                 created,
                 replaced,
+                remapped,
             } => {
                 // vacate the destinations first, then bring the replaced items back
                 self.move_back(&moves);
@@ -1080,6 +1137,11 @@ impl<'a> Runner<'a> {
                 if !self.canceled() {
                     let rev: Vec<TrashRef> = replaced.into_iter().rev().collect();
                     self.restore_exact(&rev);
+                }
+                for (new, old) in remapped {
+                    if !exists_nofollow(&new) && exists_nofollow(&old) {
+                        self.remapped.push((old, new));
+                    }
                 }
                 None
             }
@@ -2065,8 +2127,24 @@ impl<'a> Runner<'a> {
     /// Move `p` to the trash and identify the exact entry created for it. `Ok(None)`: it is
     /// in the trash, but which entry is ours could not be determined.
     fn trash_one(&mut self, p: &Path) -> Result<Option<TrashRef>, String> {
+        self.trash_one_checked(p, None)
+    }
+
+    fn trash_one_checked(
+        &mut self,
+        p: &Path,
+        expected: Option<Ident>,
+    ) -> Result<Option<TrashRef>, String> {
         let original = trash_path_of(p);
         let before = trash_bk::list().map(|v| trash_ids(&v));
+        if let Some(expected) = expected {
+            if let Err(e) = &before {
+                return Err(format!("Cannot read Trash ({e})"));
+            }
+            if !fs::symlink_metadata(p).is_ok_and(|m| expected.unchanged(&m)) {
+                return Err("Source changed during conversion".into());
+            }
+        }
         trash_bk::delete(p)?;
         let (Ok(before), Ok(after)) = (before, trash_bk::list()) else {
             return Ok(None);
@@ -2264,6 +2342,110 @@ impl<'a> Runner<'a> {
         self.progressed = true;
         self.created.push(p.clone());
         self.note_created(&p);
+    }
+
+    fn convert(&mut self, jobs: &[media_edit::Job]) {
+        self.st.total_items = jobs.len() as u64;
+        self.set_state(JobState::Running);
+        for job in jobs {
+            if self.canceled() {
+                break;
+            }
+            self.st.item_fraction = Some(0.);
+            self.set_current(&job.source);
+            self.flush(true);
+            let result = self.convert_one(job);
+            match result {
+                Ok((path, id)) => {
+                    self.touch(path.parent());
+                    self.progressed = true;
+                    self.undo_created.push((path.clone(), id));
+                    if let Some(dir) = path.parent()
+                        && let Err(e) = ident::sync_dir(dir)
+                    {
+                        self.err(
+                            dir,
+                            format!("Converted file published; could not sync its folder ({e})"),
+                        );
+                    }
+                    self.created.push(path);
+                }
+                Err(message) if !self.canceled() => self.err(&job.source, message),
+                Err(_) => break,
+            }
+            self.st.item_fraction = Some(0.);
+            self.item_done();
+        }
+    }
+
+    fn convert_one(&mut self, job: &media_edit::Job) -> Result<(PathBuf, Ident), String> {
+        let id = self
+            .selected
+            .get(&job.source)
+            .copied()
+            .flatten()
+            .ok_or(CHANGED_MSG)?;
+        let stage = media_edit::encode(job, id, &self.cancel.clone(), |fraction| {
+            self.st.item_fraction = Some(fraction);
+            self.flush(false);
+        })?;
+        if self.canceled() {
+            return Err("Canceled".into());
+        }
+        let output_id = stage.output_identity().map_err(|e| io_msg(&e))?;
+        if job.save == media_edit::Save::ReplaceOriginal {
+            let dest = job.replace_path();
+            let replacement = if dest != job.source && exists_nofollow(&dest) {
+                Err("The destination name is occupied".into())
+            } else {
+                self.trash_one_checked(&job.source, Some(stage.source_id))
+            };
+            match replacement {
+                Ok(receipt) => {
+                    self.progressed = true;
+                    self.touch(job.source.parent());
+                    if let Err(e) = stage.restore_source_permissions()
+                        && !ident::lacks_unix_perms(stage.path())
+                    {
+                        self.err(
+                            &dest,
+                            format!("Permissions could not be preserved: {}", io_msg(&e)),
+                        );
+                    }
+                    let published = stage.publish(&dest);
+                    if let Some(r) = receipt {
+                        if published.is_ok() || self.restore_ref(&r).is_err() {
+                            self.undo_replaced.push(r);
+                        }
+                    } else {
+                        self.err(&job.source,"Original is in the Trash; restore it manually because its entry could not be identified");
+                    }
+                    match published {
+                        Ok(()) => {
+                            if dest != job.source {
+                                self.remapped.push((dest.clone(), job.source.clone()));
+                            }
+                            return Ok((dest, output_id));
+                        }
+                        Err(e) => {
+                            let _ = stage.make_private();
+                            self.err(
+                                &dest,
+                                format!("Could not publish replacement ({e}); saving a new copy"),
+                            );
+                        }
+                    }
+                }
+                Err(e) => self.err(
+                    &job.source,
+                    format!("{e}. Original kept; saving a new copy"),
+                ),
+            }
+        }
+        stage
+            .publish_copy(job)
+            .map(|p| (p, output_id))
+            .map_err(|e| io_msg(&e))
     }
 
     fn extract_all(&mut self, archives: &[PathBuf], dest_dir: &Path) -> Option<String> {
@@ -2728,6 +2910,7 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod media;
     use super::*;
     use std::os::unix::fs::symlink;
 
@@ -2774,6 +2957,7 @@ mod tests {
         status: JobStatus,
         touched: Vec<PathBuf>,
         created: Vec<PathBuf>,
+        remapped: Vec<(PathBuf, PathBuf)>,
         undo: Option<UndoRecord>,
     }
 
@@ -2808,6 +2992,7 @@ mod tests {
                         touched_dirs,
                         created,
                         undo,
+                        remapped,
                     } = ev;
                     if eid == id {
                         return Done {
@@ -2815,6 +3000,7 @@ mod tests {
                             status,
                             touched: touched_dirs,
                             created,
+                            remapped,
                             undo,
                         };
                     }
@@ -3077,6 +3263,13 @@ mod tests {
         assert!(!t.p("a/one.txt").exists() && !t.p("a/dir").exists());
         assert_eq!(read(&t.p("b/dir/two.txt")), "2");
         assert_eq!(d.created, vec![t.p("b/one.txt"), t.p("b/dir")]);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("b/one.txt"), t.p("a/one.txt")),
+                (t.p("b/dir"), t.p("a/dir"))
+            ]
+        );
         let undo = d.undo.expect("undo");
         assert_eq!(
             undo,
@@ -3088,6 +3281,13 @@ mod tests {
         let id = s.undo(undo);
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.state, JobState::Completed);
+        assert_eq!(
+            d.remapped,
+            vec![
+                (t.p("a/dir"), t.p("b/dir")),
+                (t.p("a/one.txt"), t.p("b/one.txt"))
+            ]
+        );
         assert!(d.undo.is_none());
         assert_eq!(read(&t.p("a/one.txt")), "1");
         assert_eq!(read(&t.p("a/dir/two.txt")), "2");
@@ -3146,6 +3346,7 @@ mod tests {
             moves,
             created,
             replaced,
+            ..
         }) = d.undo.clone()
         else {
             panic!("{:?}", d.undo)
@@ -3657,6 +3858,7 @@ mod tests {
             id: 0,
             title: String::new(),
             state: JobState::Running,
+            item_fraction: None,
             total_bytes: 0,
             done_bytes: 0,
             total_items: 0,
@@ -3969,6 +4171,7 @@ mod tests {
             moves,
             created,
             replaced,
+            ..
         }) = d.undo.clone()
         else {
             panic!("{:?}", d.undo)

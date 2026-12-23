@@ -76,6 +76,13 @@ pub enum InspectorDock {
     Bottom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LongNames {
+    #[default]
+    CutEnd,
+    CutMiddle,
+}
+
 /// User options. Every field has a serde default so old/partial files keep loading.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,7 +102,19 @@ pub struct Config {
     pub scroll_speed: f32,
     pub inspector_font_size: f32,
     pub inspector_keep_playing: bool,
+    pub inspector_keep_view: bool,
+    pub midi_soundfont: String,
+    #[serde(default)]
+    pub media_convert: crate::ui::convert::Settings,
+    pub inspector_follow_playhead: bool,
+    pub show_orientation_gizmo: bool,
     pub inspector_audio_view: crate::ui::audio_visual::AudioView,
+    /// View for tracker modules (MOD, XM, S3M, IT, …).
+    pub inspector_module_view: crate::ui::audio_visual::ModuleView,
+    /// Show only notes and instruments in the pattern view.
+    pub inspector_module_compact: bool,
+    /// Squeeze all channels of a pattern into the panel instead of scrolling sideways.
+    pub inspector_module_fit: bool,
     /// 0 = compact, 1 = normal, 2 = comfortable.
     pub density: u8,
     pub rounded_corners: bool,
@@ -108,10 +127,15 @@ pub struct Config {
     // files
     pub show_hidden: bool,
     pub show_extensions: bool,
+    pub shorten_shared_beginnings: bool,
+    pub long_names: LongNames,
+    pub shared_beginning_min_files: usize,
+    pub shared_beginning_min_length: usize,
     pub folders_first: bool,
     pub compact_paths: bool,
     /// Open GoTo instead of editing the path inline when clicking the path bar.
     pub breadcrumb_popup: bool,
+    pub highlight_new_files: bool,
     pub show_thumbnails: bool,
     pub click_mode: ClickMode,
     pub background_double_click_up: bool,
@@ -125,8 +149,18 @@ pub struct Config {
     pub show_recent_locations: bool,
     /// Plain drops inside Cockpit: ask, move or copy.
     pub drop_action: DropChoice,
-    /// Asset (thumbnail/preview) cache budget in megabytes.
+    /// Asset (thumbnail/preview/audio visual) content RAM budget in megabytes.
     pub asset_cache_mb: u32,
+    /// Preload alternate audio views (waveform, spectrogram, cover) for the current song.
+    pub preload_audio_views: bool,
+    /// Preload waveforms, spectrograms, and covers for neighboring audio files.
+    pub preload_audio_neighbors: bool,
+    /// Preload previews for the item under the pointer after a brief hover pause.
+    pub preload_on_hover: bool,
+    /// Preload previews for files adjacent to the keyboard cursor (up/down/left/right).
+    pub preload_around_cursor: bool,
+    /// Generate 4-thumbnail collage previews for folders in Icons view.
+    pub preload_folder_previews: bool,
     pub default_view: ViewPrefs,
     /// "Display newly opened folders as": keep the current view or always use one mode.
     pub new_folder_view: NewFolderView,
@@ -163,6 +197,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             schema_version: SCHEMA_VERSION,
+            media_convert: Default::default(),
             theme: ThemeChoice::FollowSystem,
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
@@ -171,7 +206,14 @@ impl Default for Config {
             scroll_speed: 1.0,
             inspector_font_size: 13.0,
             inspector_keep_playing: false,
+            inspector_keep_view: true,
+            midi_soundfont: String::new(),
+            inspector_follow_playhead: true,
+            show_orientation_gizmo: true,
             inspector_audio_view: Default::default(),
+            inspector_module_view: Default::default(),
+            inspector_module_compact: true,
+            inspector_module_fit: false,
             density: 1,
             rounded_corners: true,
             animations: true,
@@ -181,9 +223,14 @@ impl Default for Config {
             show_diagnostics: false,
             show_hidden: false,
             show_extensions: true,
+            shorten_shared_beginnings: true,
+            long_names: LongNames::CutEnd,
+            shared_beginning_min_files: 3,
+            shared_beginning_min_length: 8,
             folders_first: true,
             compact_paths: false,
             breadcrumb_popup: false,
+            highlight_new_files: true,
             show_thumbnails: true,
             click_mode: ClickMode::Double,
             background_double_click_up: true,
@@ -196,6 +243,11 @@ impl Default for Config {
             show_recent_locations: false,
             drop_action: DropChoice::Ask,
             asset_cache_mb: 256,
+            preload_audio_views: true,
+            preload_audio_neighbors: true,
+            preload_on_hover: true,
+            preload_around_cursor: true,
+            preload_folder_previews: true,
             default_view: ViewPrefs::default(),
             new_folder_view: NewFolderView::KeepCurrent,
             show_sidebar: true,
@@ -224,6 +276,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// `(max_cached_audio_pictures, max_neighbor_prefetches)` scaled from `asset_cache_mb`.
+    pub fn audio_preload_limits(&self) -> (usize, usize) {
+        let mb = self.asset_cache_mb.clamp(16, 4096);
+        match mb {
+            0..=64 => (6, 1),
+            65..=192 => (12, 3),
+            193..=512 => (20, 6),
+            513..=1024 => (36, 10),
+            _ => (64, 16),
+        }
+    }
+
     /// One-time upgrade of configs saved before the native-look defaults: the old default
     /// schemes become "System" and the old default font size (13) follows the desktop.
     /// Returns true if anything changed.
@@ -426,10 +490,48 @@ mod tests {
     fn partial_config_loads_with_defaults() {
         let c: Config = serde_json::from_str(r#"{"show_hidden": true}"#).unwrap();
         assert!(c.show_hidden);
+        assert!(c.inspector_follow_playhead);
+        assert!(c.show_orientation_gizmo);
         assert_eq!(c.drop_action, DropChoice::Ask);
         assert!(!c.show_recent_locations);
         assert!(c.hidden_places.is_empty());
+        assert!(c.preload_audio_views);
+        assert!(c.preload_audio_neighbors);
+        assert!(c.preload_on_hover);
+        assert!(c.preload_around_cursor);
+        assert!(c.preload_folder_previews);
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn audio_preload_limits_scale_with_ram_allowance() {
+        let mut c = Config {
+            asset_cache_mb: 32,
+            ..Default::default()
+        };
+        let low = c.audio_preload_limits();
+        c.asset_cache_mb = 256;
+        let mid = c.audio_preload_limits();
+        c.asset_cache_mb = 1000;
+        let high = c.audio_preload_limits();
+        c.asset_cache_mb = 2048;
+        let max = c.audio_preload_limits();
+        assert!(low.0 < mid.0 && mid.0 < high.0 && high.0 < max.0);
+        assert!(low.1 < mid.1 && mid.1 < high.1 && high.1 < max.1);
+    }
+
+    #[test]
+    fn disabling_follow_playhead_survives_reload() {
+        let config = Config {
+            inspector_follow_playhead: false,
+            ..Config::default()
+        };
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(
+            !serde_json::from_str::<Config>(&saved)
+                .unwrap()
+                .inspector_follow_playhead
+        );
     }
 
     #[test]

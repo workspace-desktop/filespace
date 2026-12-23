@@ -36,6 +36,27 @@ a release requirement.
 - **Views**: Details (sortable columns plus background-computed folder sizes), List,
   Icons with thumbnails, an inline Tree, and Finder-style Columns (Ctrl+5). Grouping by type, date, or size. Zoom. Each
   folder or folder hierarchy can remember its own view preferences.
+- **Highlight new files** briefly tints new and renamed entries in open folders with the theme accent (Options → Files).
+- **Manual order** in View & Sort lets you drag between items in Details, List and Icons.
+  Drop on the middle of a folder to put files inside it. Ctrl+Shift+Up and Ctrl+Shift+Down
+  move the selection earlier or later. Tree and Columns display each folder’s saved order.
+  Manual turns grouping off and ignores Folders first. Choosing a group restores Name sort.
+  Filtered and virtual listings use name order. A folder starts in natural name order and
+  gets a saved arrangement after its first reorder. New names appear at the end.
+  The view choice follows the existing new-folder preference and saved folder view rules.
+- **Free placement** in Icons → View & Sort keeps icons where you drop them. Drag a
+  selection together. The outlined tiles show the landing positions. Drop on a
+  folder’s icon or label to put files inside it. Snap to grid starts on and chooses
+  a nearby free cell. Turn it off for fractional positions and overlapping icons.
+  **Clean up** resolves overlaps around their current positions. **Clean up by name**
+  lays out fresh rows. Shift-click follows reading order, arrows move spatially, and
+  typing selects a name by prefix. Icon coordinates are stored in 1/256-cell units
+  using the initial tile proportions, so zoom scales the layout and resizing preserves it.
+  Newly arrived files take free cells after the existing rows. A drop from another app
+  onto the canvas uses the release position once the copy, move or link completes.
+- **Long file names** in the egui views can give more room to the part that identifies
+  a file. For example, a narrow tile can show `[Gr…mo 2] Go Race.mp3`. Hover over a
+  shortened label for the full name. Renaming and searching use the original name.
 - **Search**: fuzzy filtering as you type. **Expand** (Ctrl+E) flattens the whole tree
   below the current folder. Type filter with counts, and independent file and folder
   toggles.
@@ -46,7 +67,8 @@ a release requirement.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
   are supported; external linked assets are not loaded. 3D models (OBJ, ASCII/binary STL,
-  PLY, glTF/GLB, 3MF and STEP) support drag-to-rotate, wheel zoom, Shift-drag pan, reset
+  PLY, glTF/GLB, 3MF and STEP) support drag-to-rotate, wheel zoom, Shift-drag pan, an
+  interactive orientation gizmo for view-space orbit/roll and axis snaps, reset
   and wireframe. A "Show 3D model" checkbox (on by default, also in the toolbar) switches
   between the 3D preview and the file's contents. Previews show geometry without
   materials/textures (32 MiB, 100,000 vertices, 20,000 triangles maximum; polygons use
@@ -59,9 +81,15 @@ a release requirement.
   their saved thumbnail, including gzip/zstd-compressed files and old/new headers;
   this is not an interactive Blender scene, and files saved without a preview cannot
   display one. Blender itself is not needed.
+  Tracker modules (MOD, XM, S3M, IT and related formats) play with a scrolling pattern
+  view: the playing row stays in the middle, each channel has a level meter and can be
+  muted by clicking its header, and clicking a position in the order list jumps there.
+  A Samples (or Instruments) tab lists the names, which often carry the author's message.
+  Standard MIDI files play with a SoundFont or the built-in synth.
   OTF, TTF and WOFF (version 1) fonts show a specimen with family/style information,
   letters, numbers and sample sentences without installing the font. Symbol fonts
   show their available characters. Font previews run in the background with a 32 MiB limit.
+- **Convert / Compress** audio and video from the file menu or command palette. Save a smaller video, extract its audio, or convert several tracks in one background operation.
 - **File operations**: copy, move, link, duplicate, trash, and delete run in the
   background with progress, conflict resolution, and undo. Clipboard interop with other
   file managers uses `x-special/gnome-copied-files`, so copy and paste work both ways
@@ -107,10 +135,42 @@ a release requirement.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle.
 
-Enable **Performance overlay** in the main menu or Options to see process RAM (RSS),
-estimated content/cache memory, and rendered FPS. The content estimate includes decoded
-textures, file metadata, and preview text; it excludes GPU/decoder overhead and helper
-processes. FPS measures actual redraws, so it is deliberately low while idle.
+Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
+separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus
+estimated content/cache memory and rendered FPS. Decoding, thumbnailing, and audio visual
+preloading run in the dedicated `cockpit-preload` helper process bounded by **Keep max
+content in RAM** (16–4096 MB), while active media playback runs in an on-demand
+`cockpit-media` process that exits when playback stops. Individual toggles under **Options
+→ Cache & Preloading** control preloading alternate audio views, neighboring audio files,
+hover previews, cursor-adjacent items, and folder preview collages. FPS measures actual
+redraws, so it is deliberately low while idle.
+
+### File name display
+
+In **Options → Files & Folders**, **Shorten shared name beginnings** is on by default.
+It takes effect only when a label overflows. Grid uses both lines. List and Tree rows,
+the Details Name column and each Finder-style column use their available width.
+**Shared beginning: minimum files** defaults to **3**, and **Shared beginning: minimum
+length** to **8** graphemes. The command palette can toggle shortening, switch modes
+or open the two minimum settings.
+
+Cockpit uses the longest beginning shared by the minimum number of visible names. It
+prefers a break after whitespace, `-`, `_`, `.`, `]` or `)`, or between letters and digits.
+A partially shared number stays with the title, including leading zeroes. Short prefixes
+like `IMG_` and `Track ` fall below the default minimum. Alternate extensions of the
+same stem alone do not trigger a shared stub. Tree siblings and individual columns
+form separate groups.
+
+The stub keeps two graphemes at either end, or three if the complete title still fits.
+It also keeps surrounding brackets, separators and a trailing bracketed number. In
+a very narrow space the prefix can shrink to a single ellipsis to leave room for the
+title. These stub sizes are fixed.
+
+**Long names** defaults to **Cut the end**. **Cut the middle (keep extension)** retains
+the beginning and ending. Both modes reserve room for the extension on names whose
+shared beginning was shortened. Hidden extensions stay hidden. Right-to-left and mixed
+right-to-left names use the general rule, as do tab titles and the Inspector header.
+Filter matches inside an ellipsis are hidden. Visible matches keep their highlighting.
 
 ## Experimental GPUI edition
 
@@ -187,8 +247,9 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config libxkbcommon-devel \
 ```
 
 Optional tools, used only when present: `bsdtar` (libarchive), `tar`, `zip`, `unzip`,
-`7z` and `unrar` for archives; libmpv for embedded playback; `ffmpeg` for audio
-visualizations and video thumbnails; `pdftotext` (Poppler) for PDF text; freedesktop
+`7z` and `unrar` for archives; libmpv for embedded playback; libopenmpt for tracker
+modules; `ffmpeg` for audio visualizations and video thumbnails, and both `ffmpeg` and
+`ffprobe` for media conversion; `pdftotext` (Poppler) for PDF text; freedesktop
 thumbnailers for document previews; `git`, `jj`, `brz` or `hg` for source-control status.
 
 ### Build
@@ -209,6 +270,11 @@ Configuration lives in `~/.config/cockpit/`:
 
 Saves are atomic, and a `.bak` copy of the previous version is kept.
 
+Folder arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
+`~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with
+up to 20,000 items each. The oldest arrangements expire first under the overall budget
+of 200,000 name records and 24 MiB of encoded names and folder paths.
+
 ## Safety
 
 - Operations re-check each item's identity (device and inode) before changing it. If
@@ -222,13 +288,47 @@ Saves are atomic, and a `.bak` copy of the previous version is kept.
   devices) are never opened. Opt-in source control runs only the tools you installed and
   configured, never commands named by a repository's own config.
 
+## Convert / Compress
+
+Select one or more regular audio or video files, then choose **Convert / Compress…**
+in the right-click menu or command palette. For video, choose H.264 or HEVC in MP4,
+AV1 in WebM, or **Audio only**. MP3, Opus, FLAC and WAV are available for audio.
+A mixed audio/video selection offers audio output. The dialog shows the encoders
+installed with FFmpeg and remembers the settings used for your last conversion.
+
+The resolution limit never enlarges a video. **Keep as is** copies every audio track.
+If the container cannot hold the tracks or their codec, choose another format or
+re-encode. MP3 and FLAC preserve embedded artwork. Opus can retain one cover up
+to 16 MiB. WAV omits artwork. FLAC is lossless and WAV uses 16-bit PCM.
+
+For a single file, the egui Inspector’s scissors button opens **Trim or convert**.
+**Fast, no quality loss** copies the selected range into the source container. It cuts
+at packet boundaries, so video can begin at the preceding keyframe. **Exact, re-encode**
+cuts at the requested time and offers the same format, quality, resolution and audio
+controls as Convert / Compress. Cockpit selects Exact when Fast cannot retain the
+source streams. Both modes require `ffmpeg` and `ffprobe`.
+
+Conversions run one at a time in the file-operations panel. Cancel stops the active
+encoder and skips the remaining files. Each completed file is synced before Cockpit
+publishes it beside its source. New copies use numbered names when needed.
+**Replace the original** rechecks the original file's identity, size and modification
+time and moves it to the Trash. If the source changed, the new extension would
+collide, or the Trash is unavailable, Cockpit keeps the original and saves a separate
+copy. Undo trashes unchanged outputs and restores the original from its recorded
+Trash entry.
+
 ## Inspector previews
 
 The inspector previews images, UTF-8 and BOM-marked UTF-16 text/source files, folders,
 unknown binary files (hex), and these additional formats:
 
 - **Video and audio**: an embedded player with Play/Pause, seeking, elapsed time and volume.
-  Files load paused by default.
+  Files load paused by default. With the audio view set to **None**, the cover stored in
+  the file is shown, if the desktop has an audio thumbnailer (such as ffmpegthumbnailer).
+- **MIDI** files (`.mid`, `.midi`, `.kar`, and RIFF `.rmi`) play with the same transport
+  and volume controls. The Inspector names the active instrument bank.
+- **Tracker modules**: MOD, XM, S3M, IT, MPTM and the other formats libopenmpt reads, with
+  pattern, sample and instrument views (see below).
 - **PDF**: a desktop thumbnail and extracted text from the first ten pages (no OCR).
 - **Archives**: entry names without extracting files, including ZIP, tar, 7z, RAR, JAR,
   APK and EPUB where supported by `bsdtar`.
@@ -239,12 +339,54 @@ Embedded playback requires **libmpv** (`libmpv.so.2`, usually supplied by the mp
 libmpv package). It is loaded at runtime; other previews work without it. The player
 uses a bounded software-rendered video surface (up to 960 × 640) and system audio.
 
+To trim ordinary audio or video, click the scissors in the Inspector toolbar. Drag
+either handle, enter a time such as `1:23.4`, or seek and click **Set start** or
+**Set end**. Dragging a handle pauses the player at that frame. Audio shows its
+waveform while editing, including when another audio view is selected. **Play**
+previews the kept range and pauses at its end.
+
+**Save ⌄** saves in place or via **Save as copy** (`clip (trimmed).mp4` beside the source).
+Replacing the original moves the previous file to the Trash and lets Undo restore it. The
+options drawer shows a live estimated output size before encoding. Cancel, Esc, closing the
+Inspector or changing the previewed file discards the edit.
+
+Turn on **Keep view when switching files** in **Options → Layout** (on by default) to
+preserve audio zoom and playhead-follow state, image zoom and pan, and 3D camera settings
+when moving between files.
+
 Turn on **Keep playing when switching files** below the player or in Preferences →
 Layout to audition a folder with arrow keys or clicks. Press Play once: each selected
 media file then starts from the beginning. Press Pause to keep subsequent files paused.
 Selecting a non-media file stops the previous sound but remembers the play state;
 closing the inspector stops playback and resets it. The setting persists across app
 restarts, but playback always starts paused in a new session.
+
+To choose MIDI instruments, enter an SF2 file path in **Options → Layout → MIDI
+SoundFont**. Otherwise Cockpit tries an SF2 with the same stem beside the song,
+then the only SF2 in that folder, then installed banks in `soundfonts`, `sounds/sf2`,
+and `sf2` under the XDG data directories and `/usr/share`. If none loads, the
+built-in synth supplies simple melodic sounds and percussion. MIDI playback
+accepts scores up to 16 MiB and 60 minutes, plus a two-second release tail.
+The player keeps up to 220 MiB of the opening audio (about ten minutes) in an
+anonymous file under `$XDG_CACHE_HOME/cockpit`, using sparse storage for rests.
+Later audio streams directly. Rewinding beyond the cached prefix re-renders from
+the start. If disk caching is unavailable, playback and seeking still work.
+Closing the stream releases its cache.
+
+Tracker modules need **libopenmpt** (`libopenmpt.so.0`) as well as libmpv. It is loaded at
+runtime: libopenmpt renders the song and libmpv plays the result, so the pattern view shows
+exactly the row you hear, through tempo changes and pattern jumps. The **Pattern** tab shows note and instrument for every channel; **Compact** and **Fit**
+sit on the right of the top tab row alongside the view tabs. Switch **Compact** off to add
+the volume and effect columns (the volume column stays hidden for songs that never use it).
+**Fit** squeezes every channel into the panel instead of scrolling sideways: it drops the
+instruments, then shrinks the text, and songs with very many channels show their notes as
+ticks. The **Samples** / **Instruments** tab flows into multiple columns automatically
+without a vertical scrollbar. Row, order, pattern and instrument numbers are decimal, as in
+OpenMPT.
+Waveform and Spectrogram remain available as tabs. Modules are recognized by their file
+header, so `go.mod` opens as text and a camcorder `.mod` stays a video. Files up to 64 MiB
+are loaded; without libopenmpt, mpv plays the formats its FFmpeg build supports and the
+pattern view is unavailable.
 
 PDF text requires `pdftotext` (Poppler); archive listings require `bsdtar` (libarchive).
 Document thumbnails use installed desktop thumbnailers. Missing helpers and unreadable
@@ -301,14 +443,17 @@ Steps include command ids, `wait:N`, `select:NAME`, `filter:TEXT`, `key:ctrl+C`,
 Audio inspectors in both editions offer **None**, **Waveform**, and **Spectrogram**.
 The view choice is remembered. A white playhead follows playback; click the picture
 to seek (egui also supports dragging). In egui, scroll over the picture to zoom the time
-axis around the pointer, Shift+scroll to pan, and double-click (or the reset button) to
+axis, Shift+scroll to pan, and double-click (or the reset button) to
 show the whole track; once the view settles, the visible window is re-rendered sharply
-at the picture's pixel width (while playing, the next page is rendered ahead, so following
-the playhead stays sharp). A scroll bar under the zoomed picture pans it.
-egui caches up to six whole-track pictures, including the current track, the audio file
-under the pointer and the files one arrow-key press away (up/down in Details, all four
-directions in Icons). Spare slots keep recently viewed tracks. Selecting a file with a cached picture displays
-it immediately. Pictures cover the whole track. The spectrogram
+at the picture's pixel width. A scroll bar under the zoomed picture pans it.
+**Follow playhead** is on by default and centers the zoomed view during playback. Panning suspends it until you click the toggle, seek, or select another file.
+The egui Inspector loads the selected view first, then prepares the track’s other views.
+**None** shows embedded cover art when available. The file under the pointer and the
+files one arrow-key press away (up/down in Details, all four directions in Icons)
+are prefetched in the selected view only. The eight picture slots include these
+neighbors and the current track. On a cache miss the previous picture stays dimmed
+until the new view is ready. Tracker and MIDI files are skipped during prefetch. Explicit tracker waveform and
+spectrogram views use libopenmpt PCM and the same cache and zoom controls. The spectrogram
 uses logarithmic frequency and intensity, with low frequencies at the bottom.
 Analysis uses a mono mix at 22.05 kHz (frequencies up to 11.025 kHz); waveform
 amplitude uses a square-root scale to make quiet passages easier to see.

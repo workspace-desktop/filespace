@@ -772,6 +772,7 @@ impl Cockpit {
         if e.is_dir()
             && size >= crate::ui::folder_preview::MIN_PREVIEW_ICON
             && self.core.cfg.show_thumbnails
+            && self.core.cfg.preload_folder_previews
         {
             if let crate::ui::assets::FolderPreview::Ready { thumbs, .. } =
                 self.core.assets.folder_preview(&e.path, e.modified)
