@@ -120,7 +120,10 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
 }
 
 /// The first of `mounts` that is the folder `root` or below it.
-fn mount_inside(root: &Path, mounts: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+pub(super) fn mount_inside(
+    root: &Path,
+    mounts: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
     mounts.iter().find(|m| m.starts_with(root)).cloned()
 }
 

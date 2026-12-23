@@ -4675,6 +4675,16 @@ mod tests {
         fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    #[test]
+    fn mounts_inside_a_folder_are_found_by_whole_names() {
+        let m = ["/", "/a/bc", "/a/b/x y/z"].map(PathBuf::from);
+        let inside = |root: &str| ident::mount_inside(Path::new(root), &m);
+        assert_eq!(inside("/a/b"), Some(PathBuf::from("/a/b/x y/z")));
+        assert_eq!(inside("/a/bc"), Some(PathBuf::from("/a/bc")));
+        assert_eq!(inside("/a/b/x"), None);
+        assert_eq!(inside("/a/b/x y/z/deeper"), None);
+    }
+
     /// A bind mount of the same drive has the same device number as the folder around it.
     /// Runs again inside a private mount namespace, where the test may mount things.
     #[test]
