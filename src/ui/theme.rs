@@ -786,7 +786,10 @@ fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) 
         let [r, g, b] = desktop.accent;
         let accent = Color32::from_rgb(r, g, b);
         t = match &desktop.shell_theme {
-            Some(shell) if cfg.match_workspace => shell.theme(t.dark, accent),
+            Some(shell) if cfg.match_workspace && cfg.theme == ThemeChoice::FollowSystem => {
+                shell.theme(t.dark, accent)
+            }
+            Some(shell) if cfg.match_workspace => shell.theme_in(t.dark, accent),
             _ => Theme::system(t.dark, accent),
         };
     }
@@ -815,10 +818,10 @@ pub fn resolve_dark(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings
 /// Resolve the theme for the current config + desktop settings and apply egui visuals, font
 /// sizes, spacing (density), rounding and wheel scroll speed. Called when either changes.
 ///
-/// egui keeps separate dark and light styles: the dark one receives `cfg.dark_scheme`, the
-/// light one `cfg.light_scheme`, and the active egui theme is set to the resolved choice so
-/// popups/menus and the main window always agree. The "System" scheme takes the desktop's
-/// accent color, and on Workspace its whole theme; every scheme takes the desktop's
+/// Dark mode takes `cfg.dark_scheme` and light mode `cfg.light_scheme`. egui keeps separate
+/// dark and light styles, and the active one is set to that of the scheme, so popups/menus and
+/// the main window always agree. The "System" scheme takes the desktop's accent color, and on
+/// Workspace its whole theme, which can be light in dark mode; every scheme takes the desktop's
 /// window-button layout.
 pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Theme {
     let dark = resolve_dark(ctx, cfg, desktop);
@@ -829,20 +832,15 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
         fs - 0.5
     }
     .clamp(8.0, 40.0);
-    let dark_t = with_metrics(find_scheme(&cfg.dark_scheme, true), cfg, desktop, fs);
-    let light_t = with_metrics(find_scheme(&cfg.light_scheme, false), cfg, desktop, fs);
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
-        configure_style(s, cfg, &dark_t, fs, mono)
-    });
-    ctx.style_mut_of(egui::Theme::Light, |s| {
-        configure_style(s, cfg, &light_t, fs, mono)
-    });
-    ctx.set_theme(if dark {
-        egui::Theme::Dark
+    let name = if dark {
+        &cfg.dark_scheme
     } else {
-        egui::Theme::Light
-    });
-    let t = if dark { dark_t } else { light_t };
+        &cfg.light_scheme
+    };
+    let t = with_metrics(find_scheme(name, dark), cfg, desktop, fs);
+    let egui_theme = egui::Theme::from_dark_mode(t.dark);
+    ctx.style_mut_of(egui_theme, |s| configure_style(s, cfg, &t, fs, mono));
+    ctx.set_theme(egui_theme);
     crate::ui::glass::apply(ctx, &t);
     let step = wheel_step(t.row_height, cfg.scroll_speed);
     ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
@@ -948,5 +946,49 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(effective_font_size(&cfg, &desktop), 20.0);
+    }
+
+    #[test]
+    fn a_light_workspace_theme_is_light_in_dark_mode_too() {
+        let css = ".theshell-settings { background: #ffffea; color: #000000; }";
+        let desktop = DesktopSettings {
+            prefer_dark: Some(true),
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        let paper = Color32::from_rgb(0xff, 0xff, 0xea);
+        let system = Config::default();
+        let ctx = egui::Context::default();
+        for (cfg, light) in [
+            (system.clone(), true),
+            (
+                Config {
+                    theme: ThemeChoice::Dark,
+                    ..system.clone()
+                },
+                false,
+            ),
+            (
+                Config {
+                    match_workspace: false,
+                    ..system.clone()
+                },
+                false,
+            ),
+            (
+                Config {
+                    dark_scheme: "Cockpit Dark".into(),
+                    ..system.clone()
+                },
+                false,
+            ),
+            (system, true),
+        ] {
+            let t = apply(&ctx, &cfg, &desktop);
+            assert_eq!((t.dark, t.bg == paper), (!light, light));
+            // egui's own parts go along.
+            let visuals = &ctx.global_style().visuals;
+            assert_eq!((visuals.dark_mode, visuals.panel_fill), (t.dark, t.bg));
+        }
     }
 }

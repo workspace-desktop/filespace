@@ -722,9 +722,9 @@ pub fn read() -> DesktopSettings {
 /// Re-reads settings in the background and publishes changes.
 ///
 /// Changes are noticed through `gsettings monitor` (GNOME-family desktops), `gdbus monitor`
-/// on the portal (accent / color scheme on any desktop) and mtime polling of the settings
-/// files (KDE, XFCE, LXQt, GTK). Without a monitor the settings are re-read every 5 s;
-/// with one, every 30 s as a safety net.
+/// on the portal (accent / color scheme on any desktop), mtime polling of the settings
+/// files (KDE, XFCE, LXQt, GTK) and a watch on the theme file of Workspace. Without a monitor
+/// the settings are re-read every 5 s; with one, every 30 s as a safety net.
 pub struct DesktopWatcher {
     rx: crossbeam_channel::Receiver<DesktopSettings>,
     stop: Arc<AtomicBool>,
@@ -788,6 +788,24 @@ fn spawn_monitor(cmd: &str, args: &[&str], notify: crossbeam_channel::Sender<()>
     Some(child)
 }
 
+/// Pings `notify` as soon as `file` changes, also when another file takes its place.
+fn watch_file(
+    file: PathBuf,
+    notify: crossbeam_channel::Sender<()>,
+) -> Option<notify::RecommendedWatcher> {
+    use notify::Watcher as _;
+    let dir = file.parent()?.to_path_buf();
+    let changed = move |event: notify::Result<notify::Event>| {
+        if event.is_ok_and(|e| crate::fs::dirload::relevant(&e) && e.paths.contains(&file)) {
+            let _ = notify.send(());
+        }
+    };
+    let mut watcher = notify::recommended_watcher(changed).ok()?;
+    let mode = notify::RecursiveMode::NonRecursive;
+    watcher.watch(&dir, mode).ok()?;
+    Some(watcher)
+}
+
 fn mtimes(files: &[PathBuf]) -> Vec<Option<SystemTime>> {
     files
         .iter()
@@ -846,6 +864,11 @@ fn watch_loop(
         ],
         ntx.clone(),
     ));
+    // Polling below finds the changes that this misses, such as those behind a link.
+    let theme_file = (desktop == Desktop::Workspace).then(|| shell_theme::path(&config_home()));
+    let _theme_watcher = theme_file
+        .clone()
+        .and_then(|file| watch_file(file, ntx.clone()));
     drop(ntx);
     // the file-based desktops are covered by mtime polling; gsettings ones need a monitor
     let monitored = gsettings_ok || schemas.is_empty();
@@ -884,6 +907,15 @@ fn watch_loop(
         std::thread::sleep(Duration::from_millis(150));
         while nrx.try_recv().is_ok() {}
         last_full = Instant::now();
+        // The commands that `read` runs can take a second, so a new theme comes first.
+        let theme = theme_file.as_deref().map(ShellTheme::load);
+        if theme != last.shell_theme {
+            last.shell_theme = theme;
+            if tx.send(last.clone()).is_err() {
+                break;
+            }
+            crate::ui::wake::request(&ctx);
+        }
         let s = read();
         if s != last {
             last = s.clone();
@@ -902,6 +934,36 @@ fn watch_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_file_is_noticed_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("theme.css");
+        let other = dir.path().join("other.css");
+        std::fs::write(&file, "old").unwrap();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let _watcher = watch_file(file.clone(), tx).unwrap();
+        let soon = Duration::from_secs(1);
+        // As Workspace does it: a new file takes the place of the old one.
+        std::fs::write(&other, "new").unwrap();
+        std::fs::rename(&other, &file).unwrap();
+        rx.recv_timeout(soon).unwrap();
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        std::fs::write(&file, "in place").unwrap();
+        rx.recv_timeout(soon).unwrap();
+        while rx.recv_timeout(Duration::from_millis(100)).is_ok() {}
+        // Reading it, or a change to its neighbors, is no change.
+        std::fs::read(&file).unwrap();
+        std::fs::write(&other, "x").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(
+            watch_file(
+                dir.path().join("none/theme.css"),
+                crossbeam_channel::unbounded().0
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn font_desc() {

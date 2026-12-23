@@ -140,8 +140,9 @@ a release requirement.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
   density, fonts, and an animation toggle. On the Workspace desktop, the default System
   scheme reads the Workspace theme itself, also one you wrote: colors, gradients, borders,
-  light and corners of its windows, cards, menus and buttons. It follows the theme when you
-  switch (Options → Appearance).
+  light and corners of its windows, cards, menus and buttons. It follows the theme as soon as
+  you switch, and is light with a light theme in dark mode too, like Workspace's own windows
+  (Options → Appearance).
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
 separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus

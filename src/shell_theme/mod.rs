@@ -169,11 +169,29 @@ impl ShellTheme {
         Self(Arc::new(Sheet::parse(css)))
     }
 
+    /// The theme in dark or in light mode. Its window has the last word, as in Workspace: that
+    /// of Plan 9 is light in dark mode too.
     pub fn theme(&self, dark: bool, accent: Color32) -> Theme {
+        let (theme, fits) = self.on(dark, dark, accent);
+        if fits {
+            return theme;
+        }
+        let (other, fits) = self.on(!dark, dark, accent);
+        if fits { other } else { theme }
+    }
+
+    /// The theme in this mode, whatever its window looks like.
+    pub fn theme_in(&self, dark: bool, accent: Color32) -> Theme {
+        self.on(dark, dark, accent).0
+    }
+
+    /// The theme on a dark or a light window, and whether its own window is that. `mode` is the
+    /// one it chooses its colors for: dark or not.
+    fn on(&self, dark: bool, mode: bool, accent: Color32) -> (Theme, bool) {
         let rgb = Color32::from_rgb;
         let own = Contract {
             sheets: vec![&self.0],
-            dark,
+            dark: mode,
         };
         let token = |name: &str| own.named(name).filter(|c| c.0[3] == 1.0).map(color32);
         // The colors that Workspace gives apps. It uses a dark theme such as Nord only in dark
@@ -233,11 +251,11 @@ impl ShellTheme {
         above.name("--theshell-accent", &hex(accent));
         let stock = Contract {
             sheets: vec![&STOCK, &below, &above],
-            dark,
+            dark: mode,
         };
         let themed = Contract {
             sheets: vec![&STOCK, &below, &self.0, &above],
-            dark,
+            dark: mode,
         };
 
         // Text has to be read on a surface, and on a button of the stock look that is on it.
@@ -252,7 +270,7 @@ impl ShellTheme {
         let carries_cards =
             |text, surface| carries(text, surface) && carries(text, on(stock_card, surface));
 
-        // A theme for the other mode has no window to offer.
+        // All else here is for a dark or a light window, so it has to be that.
         let window = themed.look(WINDOW);
         let (back, front) = (on(window.flat(), view), color32(window.color));
         let hard = hardest(front, &window, view);
@@ -407,7 +425,7 @@ impl ShellTheme {
         }
         theme.rounding = f32::from(theme.corner_radius) / usual;
         theme.parts = Some(Arc::new(parts));
-        theme
+        (theme, fits)
     }
 }
 
@@ -615,12 +633,44 @@ mod tests {
         }
         let theme = ShellTheme::parse(css);
         // This window is for light mode only.
-        let dark = theme.theme(true, BLUE);
+        let dark = theme.theme_in(true, BLUE);
         assert_eq!(dark.bg, stock.theme(true, BLUE).bg);
         assert_eq!(hex(dark.popup), "#101010");
     }
 
     /// The window alone would be dark enough for it.
+    #[test]
+    fn the_window_of_the_theme_decides_between_light_and_dark() {
+        let paper = ".theshell-settings { background: #ffffea; color: #000000; }";
+        let night = ".theshell-settings { background: #101820; color: #ffffff; }";
+        let mode = ":root { --theshell-accent: light-dark(#d05050, #5080d0); }";
+        for (css, dark, bg) in [(paper, false, "#ffffea"), (night, true, "#101820")] {
+            let theme = ShellTheme::parse(&format!("{css} {mode}"));
+            for scheme in [true, false] {
+                let followed = theme.theme(scheme, BLUE);
+                assert_eq!((followed.dark, hex(followed.bg).as_str()), (dark, bg));
+                // Its other colors stay those for the mode that is set.
+                let accent = if scheme { "#5080d0" } else { "#d05050" };
+                assert_eq!(hex(followed.accent), accent);
+                // Unless Cockpit itself is set to one of them.
+                assert_eq!(theme.theme_in(scheme, BLUE).dark, scheme);
+            }
+        }
+        // These say nothing about the window, or nothing that can be read.
+        for css in [
+            "",
+            ":root { --theshell-panel-tint: #ffffea; }",
+            ".theshell-menu { background: #ffffea; color: #000000; }",
+            ".theshell-settings { background: #ffffea; color: #ffff00; }",
+            ".theshell-settings { background: light-dark(#ffffea, #101820); color: light-dark(#000000, #ffffff); }",
+        ] {
+            for scheme in [true, false] {
+                let theme = ShellTheme::parse(css).theme(scheme, BLUE);
+                assert_eq!(theme.dark, scheme, "{css}");
+            }
+        }
+    }
+
     #[test]
     fn a_field_has_to_be_readable_on_cards_too() {
         let field = |card: &str| {
