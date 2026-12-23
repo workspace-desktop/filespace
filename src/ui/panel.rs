@@ -1063,6 +1063,9 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     );
     if area.width() > 40.0 {
         breadcrumbs(ui, tab, sh, area);
+    } else {
+        // no room to type: it must not keep waiting for the keyboard
+        tab.location_edit = None;
     }
 }
 

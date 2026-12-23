@@ -5,6 +5,8 @@
 //! preceded by one of a key that no keyboard has, which egui passes on in its place among the
 //! others, and [`return_keys`] turns it into the key that was meant.
 
+use std::sync::Mutex;
+
 use eframe::UserEvent;
 use egui::{Event, Key};
 use winit::application::ApplicationHandler;
@@ -13,6 +15,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{
     Key as WinitKey, KeyCode, ModifiersState, NamedKey, NativeKeyCode, PhysicalKey,
 };
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::window::WindowId;
 
 /// The keys that egui keeps, and what stands in for them.
@@ -28,11 +31,41 @@ pub fn run(
     options: eframe::NativeOptions,
     create: eframe::AppCreator<'_>,
 ) -> eframe::Result {
-    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    if log::set_logger(&LAST_ERROR).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+    let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let app = eframe::create_native(name, options, create, &event_loop);
     let modifiers = ModifiersState::empty();
-    event_loop.run_app(&mut Window { app, modifiers })?;
-    Ok(())
+    // As in `run_native`, the window is gone before the connection to the desktop.
+    event_loop.run_app_on_demand(&mut Window { app, modifiers })?;
+    match LAST_ERROR.0.lock().unwrap().take() {
+        Some(error) => Err(eframe::Error::AppCreation(error.into())),
+        None => Ok(()),
+    }
+}
+
+/// The error that ended eframe, for example because there is no OpenGL. An app from
+/// [`eframe::create_native`] only logs it.
+struct LastError(Mutex<Option<String>>);
+
+static LAST_ERROR: LastError = LastError(Mutex::new(None));
+
+impl log::Log for LastError {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() == log::Level::Error && metadata.target().starts_with("eframe::")
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata())
+            && let message = record.args().to_string()
+            && let Some(error) = message.strip_prefix("Exiting because of error: ")
+        {
+            *self.0.lock().unwrap() = Some(error.to_string());
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// Call from `App::raw_input_hook`.
@@ -47,23 +80,19 @@ pub fn return_keys(raw: &mut egui::RawInput) {
     }
 }
 
-/// The key that egui keeps for itself, and what stands in for it.
-fn kept(
-    logical: &WinitKey,
-    physical: PhysicalKey,
-    held: ModifiersState,
-) -> Option<(Key, NamedKey)> {
+/// What stands in for the key, if egui keeps it for itself.
+fn kept(logical: &WinitKey, physical: PhysicalKey, held: ModifiersState) -> Option<NamedKey> {
     let WinitKey::Character(c) = logical else {
         return None;
     };
     // Without Latin letters on the keyboard, the place of the key counts.
     let letter = Key::from_name(c);
-    let (key, _, stand_in, _) = KEPT.into_iter().find(|(key, code, ..)| {
+    let (_, _, stand_in, _) = KEPT.into_iter().find(|(key, code, ..)| {
         letter.map_or(physical == PhysicalKey::Code(*code), |letter| {
             letter == *key
         })
     })?;
-    held.control_key().then_some((key, stand_in))
+    held.control_key().then_some(stand_in)
 }
 
 struct Window<'a> {
@@ -81,26 +110,27 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
                 event: pressed,
                 is_synthetic: false,
             } if pressed.state.is_pressed() => {
-                if let Some((key, stand_in)) =
+                if let Some(stand_in) =
                     kept(&pressed.logical_key, pressed.physical_key, self.modifiers)
                 {
-                    if !pressed.repeat {
-                        let mut event = pressed.clone();
-                        event.physical_key = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
-                        event.logical_key = WinitKey::Named(stand_in);
-                        event.text = None;
-                        let stand_in = WindowEvent::KeyboardInput {
-                            device_id: *device_id,
-                            event,
-                            is_synthetic: false,
-                        };
-                        self.app.window_event(event_loop, id, stand_in);
-                    }
-                    // With Shift or Alt it is another shortcut, which doesn't copy text.
-                    let other = self.modifiers.shift_key() || self.modifiers.alt_key();
-                    if other && key != Key::V {
+                    if pressed.repeat {
+                        // Files are never pasted again, only text. And copying once is enough:
+                        // egui would copy the text, whichever shortcut is held.
+                        if stand_in == NamedKey::F35 {
+                            self.app.window_event(event_loop, id, event);
+                        }
                         return;
                     }
+                    let mut event = pressed.clone();
+                    event.physical_key = PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+                    event.logical_key = WinitKey::Named(stand_in);
+                    event.text = None;
+                    let stand_in = WindowEvent::KeyboardInput {
+                        device_id: *device_id,
+                        event,
+                        is_synthetic: false,
+                    };
+                    self.app.window_event(event_loop, id, stand_in);
                 }
             }
             _ => {}
@@ -110,8 +140,6 @@ impl ApplicationHandler<UserEvent> for Window<'_> {
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
         self.app.exiting(event_loop);
-        // As `eframe::run_native` does, while the connection to the desktop is still open.
-        std::process::exit(0);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -168,7 +196,10 @@ mod tests {
             ("a", KeyCode::KeyA, ctrl, None),
         ] {
             let kept = kept(&character(logical), PhysicalKey::Code(physical), held);
-            assert_eq!(kept.map(|(key, _)| key), key, "{logical}");
+            let meant = KEPT
+                .iter()
+                .find(|(_, _, stand_in, _)| kept == Some(*stand_in));
+            assert_eq!(meant.map(|(key, ..)| *key), key, "{logical}");
         }
     }
 
