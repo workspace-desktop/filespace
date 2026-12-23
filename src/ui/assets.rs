@@ -711,18 +711,20 @@ impl AssetCache {
             }
         };
         let mut thumbs = Vec::with_capacity(MAX_CARDS.min(items.len()));
-        let mut loading = false;
+        let mut loading = 0;
         for (p, m, tilt) in items.iter() {
-            if thumbs.len() >= MAX_CARDS {
+            // A picture that is still loading takes a place too, so that no picture is decoded
+            // that will not be shown. One that fails leaves its place to the next candidate.
+            if thumbs.len() + loading >= MAX_CARDS {
                 break;
             }
             match self.thumbnail(p, *m, px) {
                 Asset::Ready { tex, .. } => thumbs.push((tex, *tilt)),
-                Asset::Loading => loading = true,
+                Asset::Loading => loading += 1,
                 Asset::None | Asset::Failed(_) => {}
             }
         }
-        if loading && thumbs.len() < MAX_CARDS {
+        if loading > 0 {
             return FolderPreview::Loading;
         }
         FolderPreview::Ready { thumbs, count }
@@ -1845,6 +1847,38 @@ mod tests {
             panic!("refresh dropped the thumbnail")
         };
         assert_eq!(tex.id(), original);
+    }
+
+    #[test]
+    fn a_folder_preview_decodes_only_the_pictures_it_shows() {
+        // How many of the eight pictures are damaged, and how many get requested for three cards.
+        for (damaged, requested) in [(0, 3), (2, 5), (6, 8)] {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..FOLDER_CANDIDATES {
+                let path = dir.path().join(format!("{i}.png"));
+                if i < damaged {
+                    std::fs::write(path, "not a picture").unwrap();
+                } else {
+                    image::RgbaImage::from_pixel(40, 30, image::Rgba([9, 99, 199, 255]))
+                        .save(path)
+                        .unwrap();
+                }
+            }
+            let mut assets = AssetCache::with_cache(egui::Context::default(), 64, None);
+            let start = Instant::now();
+            let thumbs = loop {
+                assets.poll();
+                if let FolderPreview::Ready { thumbs, .. } =
+                    assets.folder_preview(dir.path(), None, 128)
+                {
+                    break thumbs;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(thumbs.len(), MAX_CARDS.min(FOLDER_CANDIDATES - damaged));
+            assert_eq!(assets.slots.len(), requested, "{damaged} damaged");
+        }
     }
 
     /// End-to-end through the worker threads with a temporary cache:
