@@ -36,7 +36,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::fs::launch::find_in_path;
-use crate::fs::ops::rename_noreplace;
+use crate::fs::ops::{CHANGED_MSG, rename_noreplace};
+use crate::fs::ops_ident::Ident;
 use crate::fs::templates;
 
 /// Error string returned by [`extract`] / [`compress`] when `cancel` was set.
@@ -209,14 +210,21 @@ pub fn default_archive_stem(sources: &[PathBuf]) -> String {
 }
 
 /// Extract `archive` into `dest_parent` (see the module docs for the naming rules) and return
-/// the created file or folder. On failure or cancellation nothing is left behind.
-pub fn extract(archive: &Path, dest_parent: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
-    extract_with(available_tools(), archive, dest_parent, cancel)
+/// the created file or folder. On failure or cancellation nothing is left behind. `chosen`: the
+/// file that the user chose, if it is known.
+pub fn extract(
+    archive: &Path,
+    chosen: Option<Ident>,
+    dest_parent: &Path,
+    cancel: &AtomicBool,
+) -> Result<PathBuf, String> {
+    extract_with(available_tools(), archive, chosen, dest_parent, cancel)
 }
 
 fn extract_with(
     tools: &Tools,
     archive: &Path,
+    chosen: Option<Ident>,
     dest_parent: &Path,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
@@ -238,7 +246,7 @@ fn extract_with(
         return Err(format!("“{}” is not a folder", dest_parent.display()));
     }
     let stem = archive_stem(&archive);
-    let split = split_set(&archive)?;
+    let split = split_set(&archive, chosen)?;
     let volumes = Tools {
         sevenz: tools.sevenz.clone(),
         unrar: tools.unrar.clone(),
@@ -520,8 +528,8 @@ impl Split {
     }
 }
 
-/// Look for the other parts beside `archive`. `Ok(None)`: it isn't split.
-fn split_set(archive: &Path) -> Result<Option<Split>, String> {
+/// Look for the other parts beside `archive`, the file `chosen`. `Ok(None)`: it isn't split.
+fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, String> {
     type PartOf = fn(&str) -> Option<(&str, u32)>;
     let Some(name) = archive.file_name().and_then(OsStr::to_str) else {
         return Ok(None);
@@ -560,6 +568,13 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
     }
     if zip && !parts.contains_key(&1) {
         return Ok(None);
+    }
+    // Someone else could have put another folder in the place of the one it was chosen in.
+    if let Some(chosen) = chosen {
+        let found = fs::symlink_metadata(inside(&folder).join(name)).map_err(unreadable)?;
+        if !chosen.same_object(&found) {
+            return Err(CHANGED_MSG.into());
+        }
     }
     // Someone else could have put a link to a file here that only the user may read.
     if let Some((link, _)) = parts.values().find(|(_, link)| *link) {
@@ -1312,6 +1327,23 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
+    fn extract(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
+        super::extract(from, None, to, cancel)
+    }
+
+    fn extract_with(
+        tools: &Tools,
+        from: &Path,
+        to: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<PathBuf, String> {
+        super::extract_with(tools, from, None, to, cancel)
+    }
+
+    fn split_set(archive: &Path) -> Result<Option<Split>, String> {
+        super::split_set(archive, None)
+    }
+
     fn tmpdir(tag: &str) -> PathBuf {
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1893,14 +1925,18 @@ mod tests {
             fs::create_dir(d.join(folder)).unwrap();
             fs::write(d.join(folder).join("b.zip.001"), text).unwrap();
         }
-        let split = split_set(&d.join("shared/b.zip.001")).unwrap().unwrap();
+        let chosen = d.join("shared/b.zip.001");
+        let was = Ident::lstat(&chosen).ok();
+        let split = super::split_set(&chosen, was).unwrap().unwrap();
         fs::rename(d.join("shared"), d.join("moved")).unwrap();
         std::os::unix::fs::symlink("private", d.join("shared")).unwrap();
         let whole = split.whole(&d.join("out"), &no).unwrap();
         assert_eq!(fs::read_to_string(&whole.file).unwrap(), "mine");
         drop(whole);
+        let split = super::split_set(&chosen, was);
+        assert_eq!(split.err().as_deref(), Some(CHANGED_MSG));
         // but a folder that is reached through a link is as good as any
-        let split = split_set(&d.join("shared/b.zip.001"));
+        let split = super::split_set(&chosen, Ident::lstat(&chosen).ok());
         assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
         fs::remove_dir_all(&d).unwrap();
     }
@@ -2050,7 +2086,7 @@ mod tests {
         }
         let set = |first: &str, last: &str| Ok(Some((first.into(), last.into())));
         let split_set = |archive: &Path| {
-            super::split_set(archive).map(|split| {
+            super::split_set(archive, None).map(|split| {
                 split.map(|split| match split {
                     Split::Volumes(_, mut parts, first) => (first, parts.pop().unwrap()),
                     pieces => panic!("{pieces:?}"),

@@ -220,7 +220,7 @@ const AUTO_EXPIRE: Duration = Duration::from_secs(6);
 /// Minimum interval between progress publications (~30 Hz).
 const FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const COPY_BUF: usize = 1 << 20;
-const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
+pub(super) const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
 const CHANGED_UNDO_MSG: &str = "This item changed after the operation; Undo left it alone";
 
 /// Internal work items (requests plus undo-only tasks).
@@ -2592,7 +2592,8 @@ impl<'a> Runner<'a> {
             if self.verify(a, false) {
                 // the job's cancel flag is the tool runner's: canceling kills the running tool
                 let cancel = self.cancel.clone();
-                match archive::extract(a, dest_dir, &cancel) {
+                let chosen = self.selected.get(a).copied().flatten();
+                match archive::extract(a, chosen, dest_dir, &cancel) {
                     Ok(p) => self.note_produced(p),
                     Err(_) if self.canceled() => break,
                     Err(e) => self.err(a, e),
