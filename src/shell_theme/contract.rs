@@ -215,12 +215,12 @@ fn slope(degrees: f32, aspect: f32) -> (f32, f32) {
 }
 
 fn between(stops: &[(f32, Rgba)], position: f32) -> Rgba {
-    let next = stops.iter().position(|(stop, _)| *stop >= position);
-    match next {
+    let next = stops.partition_point(|(stop, _)| *stop < position);
+    match stops.get(next) {
         None => stops.last().map_or(Rgba::CLEAR, |(_, color)| *color),
-        Some(0) => stops[0].1,
-        Some(next) => {
-            let ((from, a), (to, b)) = (stops[next - 1], stops[next]);
+        Some((_, first)) if next == 0 => *first,
+        Some(&(to, b)) => {
+            let (from, a) = stops[next - 1];
             a.toward(b, (position - from) / (to - from).max(f32::EPSILON))
         }
     }
@@ -474,10 +474,14 @@ impl Contract<'_> {
             .collect()
     }
 
-    /// `value` with its `var()` replaced.
+    /// `value` with its `var()` replaced. None if that is longer than any theme needs, which would
+    /// take long to read and to draw.
     fn filled(&self, value: &str) -> Option<String> {
         let mut value = value.to_owned();
         for _ in 0..DEPTH * 4 {
+            if value.len() > 4096 {
+                return None;
+            }
             let Some(start) = value.to_ascii_lowercase().find("var(") else {
                 return Some(value);
             };
@@ -488,9 +492,6 @@ impl Contract<'_> {
             };
             let new = self.value(name.trim()).or(other)?;
             value = format!("{}{new}{after}", &value[..start]);
-            if value.len() > 4096 {
-                return None;
-            }
         }
         None
     }
@@ -1063,6 +1064,9 @@ mod tests {
             part,
         );
         look(&"(".repeat(99999), part);
+        let long = format!("linear-gradient({}#fff)", "#fff, ".repeat(9999));
+        let long = format!("button {{ background: {long}; }}");
+        assert_eq!(look(&long, part).flat(), Rgba::CLEAR);
         let two = "button:not(.a .b), button:not(.a > .b) { background: red; }";
         assert_eq!(look(two, part).flat(), Rgba::CLEAR);
     }
