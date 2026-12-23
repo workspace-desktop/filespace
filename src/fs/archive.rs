@@ -24,8 +24,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read, Seek};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -247,7 +247,7 @@ fn extract_with(
         Some(Split::Volumes { first, .. }) => (&volumes, first, "7-Zip"),
         _ => (tools, &archive, "bsdtar/libarchive or 7-Zip"),
     };
-    let tmp = make_temp_dir(&dest_parent, "extract")?;
+    let tmp = make_temp_dir(&dest_parent, "extract", 0o777)?;
     let single_out = tmp.join(&stem);
     let plans = |a: &Path| extract_plans(tools, kind, a, &tmp, &single_out);
     if plans(first).is_empty() {
@@ -511,9 +511,16 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         let Ok(e) = e else { continue };
         if let Some((b, n)) = e.file_name().to_str().and_then(part_of)
             && b == base
-            && fs::metadata(e.path()).is_ok_and(|m| m.is_file())
+            && let Ok(kind) = e.file_type()
         {
-            parts.insert(n, e.path());
+            // Someone else could have put a link to a file here that only the user may read.
+            if kind.is_symlink() {
+                let link = e.file_name();
+                return Err(format!("“{}” is only a link", link.to_string_lossy()));
+            }
+            if kind.is_file() {
+                parts.insert(n, e.path());
+            }
         }
     }
     if zip && !parts.contains_key(&1) {
@@ -560,7 +567,7 @@ impl Joined {
         let name = parts[0].file_name().and_then(OsStr::to_str);
         let whole = name.and_then(numbered_part).map_or("", |(whole, _)| whole);
         let failed = |e: io::Error| format!("Could not join the parts: {e}");
-        let folder = make_temp_dir(dir, "joined")?;
+        let folder = make_temp_dir(dir, "joined", 0o700)?;
         let joined = Joined {
             file: folder.join(whole),
             made: super::ops_ident::made_dir(&folder).map_err(failed)?,
@@ -574,7 +581,14 @@ impl Joined {
             .open(&joined.file)
             .map_err(failed)?;
         for p in parts {
-            let part = super::launch::open_regular_file(p).map_err(failed)?;
+            let part = File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(p)
+                .map_err(failed)?;
+            if !part.metadata().map_err(failed)?.is_file() {
+                return Err(format!("“{}” is not a file", p.display()));
+            }
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -582,17 +596,100 @@ impl Joined {
                 }
             }
         }
-        // Two empty blocks end a tar. Without them the programs only see fewer files.
-        let mut end = [1; 1024];
-        if kind == Kind::Tar(Comp::None)
-            && (out.seek(io::SeekFrom::End(-1024)).is_err()
-                || out.read_exact(&mut end).is_err()
-                || end != [0; 1024])
-        {
+        // (with some of the last parts missing, the programs only see fewer files)
+        if kind == Kind::Tar(Comp::None) && tar_is_cut(&out, cancel).map_err(failed)? {
             return Err(format!("“{whole}” is not complete"));
         }
         Ok(joined)
     }
+}
+
+/// Whether a tar stops before the empty block that ends it. `false` too if it can't be told, because
+/// the file isn't understood.
+fn tar_is_cut(tar: &File, cancel: &AtomicBool) -> io::Result<bool> {
+    const BLOCK: u64 = 512;
+    let len = tar.metadata()?.len();
+    let octal = |field: &[u8]| {
+        let text = std::str::from_utf8(field).ok()?;
+        let text = text.trim_matches([' ', '\0']);
+        u64::from_str_radix(if text.is_empty() { "0" } else { text }, 8).ok()
+    };
+    let mut at = 0;
+    // from an extended header, for the next file
+    let mut long_size = None;
+    while !cancel.load(Ordering::Relaxed) {
+        let mut header = [0; BLOCK as usize];
+        if at + BLOCK > len {
+            return Ok(true);
+        }
+        tar.read_exact_at(&mut header, at)?;
+        at += BLOCK;
+        if header.iter().all(|b| *b == 0) {
+            return Ok(false);
+        }
+        let sum: u64 = header.iter().map(|b| u64::from(*b)).sum();
+        let field: u64 = header[148..156].iter().map(|b| u64::from(*b)).sum();
+        if octal(&header[148..156]) != Some(sum - field + 8 * u64::from(b' ')) {
+            return Ok(false);
+        }
+        let size = match &header[124..136] {
+            // too large for octal digits
+            [0x80, high @ .., _, _, _, _, _, _, _, _] if high.iter().all(|b| *b == 0) => {
+                Some(u64::from_be_bytes(header[128..136].try_into().unwrap()))
+            }
+            digits => octal(digits),
+        };
+        let Some(mut size) = size else {
+            return Ok(false);
+        };
+        match header[156] {
+            b'x' if size <= 1 << 20 => {
+                let mut text = vec![0; size as usize];
+                if at + size > len {
+                    return Ok(true);
+                }
+                tar.read_exact_at(&mut text, at)?;
+                long_size = extended_size(&text);
+            }
+            // other extra headers: the size of a file may still be to come
+            b'x' | b'g' | b'L' | b'K' => {}
+            // links, devices and folders have no content
+            b'1'..=b'6' => (size, long_size) = (0, None),
+            kind => {
+                size = long_size.take().unwrap_or(size);
+                // The map of a file with holes can go on in more blocks.
+                let mut more = kind == b'S' && header[482] != 0;
+                while more {
+                    let mut flag = [0];
+                    if at + BLOCK > len {
+                        return Ok(true);
+                    }
+                    tar.read_exact_at(&mut flag, at + 504)?;
+                    at += BLOCK;
+                    more = flag != [0];
+                }
+            }
+        }
+        at = match size.checked_next_multiple_of(BLOCK) {
+            Some(size) if size <= len.saturating_sub(at) => at + size,
+            _ => return Ok(true),
+        };
+    }
+    Ok(false)
+}
+
+/// The size in an extended header, which has lines like "20 size=9663676416".
+fn extended_size(mut text: &[u8]) -> Option<u64> {
+    let mut size = None;
+    while let Some(space) = text.iter().position(|b| *b == b' ') {
+        let len: usize = std::str::from_utf8(&text[..space]).ok()?.parse().ok()?;
+        let line = text.get(space + 1..len)?.strip_suffix(b"\n")?;
+        if let Some(value) = line.strip_prefix(b"size=") {
+            size = Some(std::str::from_utf8(value).ok()?.parse().ok()?);
+        }
+        text = &text[len..];
+    }
+    size
 }
 
 impl Drop for Joined {
@@ -1005,10 +1102,10 @@ fn temp_path(dir: &Path, tag: &str, ext: &str) -> PathBuf {
     }
 }
 
-fn make_temp_dir(parent: &Path, tag: &str) -> Result<PathBuf, String> {
+fn make_temp_dir(parent: &Path, tag: &str, mode: u32) -> Result<PathBuf, String> {
     for _ in 0..100 {
         let p = temp_path(parent, tag, "");
-        match fs::create_dir(&p) {
+        match fs::DirBuilder::new().mode(mode).create(&p) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => {
@@ -1086,6 +1183,7 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -1527,6 +1625,136 @@ mod tests {
         fs::write(d.join("set.tar.002"), &bytes[second..]).unwrap();
         let got = extract(&first, &d.join("out"), &no).unwrap();
         assert_eq!(names(&got), ["a", "b"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Cut after every block, archives in all common formats.
+    #[test]
+    fn the_end_of_a_tar_is_found_behind_everything() {
+        let d = tmpdir("tar-cut");
+        let no = AtomicBool::new(false);
+        let Some(tar) = find_in_path("tar") else {
+            return;
+        };
+        let from = d.join("from");
+        fs::create_dir_all(from.join("folder")).unwrap();
+        fs::write(from.join("a"), "a").unwrap();
+        fs::hard_link(from.join("a"), from.join("hard link")).unwrap();
+        std::os::unix::fs::symlink("a", from.join("link")).unwrap();
+        fs::write(from.join("empty"), "").unwrap();
+        fs::write(from.join("nothing but zeros"), [0; 2048]).unwrap();
+        let holes = File::create(from.join("holes")).unwrap();
+        holes.set_len(4 << 20).unwrap();
+        for n in 0..40 {
+            holes.write_all_at(b"data", n * 100_000).unwrap();
+        }
+        fs::write(from.join("n".repeat(90)), "b").unwrap();
+        for format in ["v7", "ustar", "oldgnu", "gnu", "posix"] {
+            let long = from.join("n".repeat(200));
+            if matches!(format, "gnu" | "posix") {
+                fs::write(&long, "c").unwrap();
+            }
+            let whole = d.join(format);
+            let mut cmd = Command::new(&tar);
+            cmd.arg(format!("--format={format}")).arg("-cf").arg(&whole);
+            if format != "v7" && format != "ustar" {
+                cmd.arg("-S");
+            }
+            let last = d.join("last");
+            fs::write(&last, "x").unwrap();
+            cmd.arg("-C").arg(&d).arg("from").arg("last");
+            if !cmd.output().unwrap().status.success() {
+                continue; // (another tar)
+            }
+            let bytes = fs::read(&whole).unwrap();
+            let end = bytes.iter().rposition(|b| *b != 0).unwrap() / 512 + 1;
+            assert!(end > 20 && bytes.len() >= (end + 2) * 512, "{format}");
+            let file = File::options().write(true).read(true).open(&whole).unwrap();
+            for blocks in (0..=end + 2).rev() {
+                file.set_len(blocks as u64 * 512).unwrap();
+                let cut = tar_is_cut(&file, &no).unwrap();
+                assert_eq!(cut, blocks <= end, "{format}: {blocks} of {end}");
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_tar_is_found_behind_very_large_files() {
+        let d = tmpdir("tar-large");
+        let no = AtomicBool::new(false);
+        let header = |kind: u8, size: &[u8]| {
+            let mut h = [0; 512];
+            h[..4].copy_from_slice(b"name");
+            h[124..124 + size.len()].copy_from_slice(size);
+            h[156] = kind;
+            h[148..156].fill(b' ');
+            let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+            h[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+            h
+        };
+        let size: u64 = 9 << 30;
+        let mut binary = vec![0x80, 0, 0, 0];
+        binary.extend(size.to_be_bytes());
+        let line = format!("19 size={size}\n");
+        assert_eq!(line.len(), 19);
+        let mut extended = header(b'x', b"00000000023\0").to_vec();
+        extended.extend(line.as_bytes());
+        extended.resize(1024, 0);
+        extended.extend(header(b'0', b"00000000000\0"));
+        for (n, start) in [header(b'0', &binary).to_vec(), extended]
+            .into_iter()
+            .enumerate()
+        {
+            let file = File::create_new(d.join(n.to_string())).unwrap();
+            file.write_all_at(&start, 0).unwrap();
+            let end = start.len() as u64 + size;
+            for (len, cut) in [
+                (start.len() as u64, true),
+                (end - 512, true),
+                (end, true),
+                (end + 1024, false),
+            ] {
+                file.set_len(len).unwrap();
+                let file = File::open(d.join(n.to_string())).unwrap();
+                assert_eq!(tar_is_cut(&file, &no).unwrap(), cut, "{n}: {len}");
+            }
+        }
+        // something else is left to the programs
+        fs::write(d.join("other"), [7; 4096]).unwrap();
+        let other = File::open(d.join("other")).unwrap();
+        assert!(!tar_is_cut(&other, &no).unwrap());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// In a shared folder, someone else could add a link to a file that only the user may read.
+    #[test]
+    fn a_part_that_is_a_link_is_not_extracted() {
+        let d = tmpdir("split-link");
+        let no = AtomicBool::new(false);
+        fs::create_dir(d.join("out")).unwrap();
+        fs::write(d.join("secret"), "secret").unwrap();
+        for name in ["x.tar.001", "x.tar.003", "y.part1.rar", "z.zip"] {
+            fs::write(d.join(name), "x").unwrap();
+        }
+        for (archive, link) in [
+            ("x.tar.001", "x.tar.002"),
+            ("y.part1.rar", "y.part2.rar"),
+            ("z.zip", "z.z01"),
+        ] {
+            std::os::unix::fs::symlink("secret", d.join(link)).unwrap();
+            let e = extract(&d.join(archive), &d.join("out"), &no).unwrap_err();
+            assert_eq!(e, format!("“{link}” is only a link"));
+        }
+        // nor when it takes the place of a part afterwards
+        let parts = [d.join("x.tar.001"), d.join("x.tar.002")];
+        let tar = Kind::Tar(Comp::None);
+        assert!(Joined::new(&parts, tar, &d.join("out"), &no).is_err());
+        assert!(names(&d.join("out")).is_empty());
+        let joined = Joined::new(&parts[..1], Kind::Zip, &d.join("out"), &no).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
+        assert_eq!((mode(&joined.folder), mode(&joined.file)), (0o700, 0o600));
+        drop(joined);
         fs::remove_dir_all(&d).unwrap();
     }
 
