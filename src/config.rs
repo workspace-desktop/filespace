@@ -432,7 +432,7 @@ pub trait Merge {
 }
 
 impl Merge for Config {
-    /// Field by field: only the options this process changed override the file.
+    /// Only the options this process changed override the file.
     fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
         merge_fields(base, ours, theirs)
     }
@@ -461,22 +461,48 @@ impl Merge for Session {
     }
 }
 
-/// Top-level fields `ours` changed since `base` replace those of `theirs`.
+/// `theirs` with what `ours` changed since `base`, see [`merge_value`].
 fn merge_fields<T: Serialize + DeserializeOwned + Clone>(base: &T, ours: &T, theirs: &T) -> T {
-    use serde_json::Value;
-    let (Ok(Value::Object(base)), Ok(Value::Object(changed)), Ok(Value::Object(mut out))) = (
+    let (Ok(base), Ok(changed), Ok(out)) = (
         serde_json::to_value(base),
         serde_json::to_value(ours),
         serde_json::to_value(theirs),
     ) else {
         return ours.clone();
     };
-    for (k, v) in changed {
-        if base.get(&k) != Some(&v) {
-            out.insert(k, v);
+    serde_json::from_value(merge_value(&base, changed, out)).unwrap_or_else(|_| ours.clone())
+}
+
+/// Objects merge key by key at every depth, so that windows changing different parts of the
+/// default view, or the shortcuts of different commands, keep both. Lists merge by item (those in
+/// the options are sets). Of anything else changed on both sides, ours stays.
+fn merge_value(
+    base: &serde_json::Value,
+    ours: serde_json::Value,
+    theirs: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::Value;
+    match (base, ours, theirs) {
+        (Value::Object(base), Value::Object(ours), Value::Object(mut out)) => {
+            // removed here, like the shortcut of a command that is back to its default
+            out.retain(|k, _| ours.contains_key(k) || !base.contains_key(k));
+            for (k, v) in ours {
+                let merged = match (base.get(&k), out.remove(&k)) {
+                    (Some(old), Some(theirs)) => merge_value(old, v, theirs),
+                    // removed there, and not changed here since
+                    (Some(old), None) if *old == v => continue,
+                    _ => v,
+                };
+                out.insert(k, merged);
+            }
+            Value::Object(out)
         }
+        (Value::Array(base), Value::Array(ours), Value::Array(theirs)) => {
+            Value::Array(merge_list(base, &ours, &theirs))
+        }
+        (base, ours, theirs) if *base == ours => theirs,
+        (_, ours, _) => ours,
     }
-    serde_json::from_value(Value::Object(out)).unwrap_or_else(|_| ours.clone())
 }
 
 /// Set-like list merge: an item from `base` stays only if neither side removed it; items
@@ -1142,6 +1168,66 @@ mod tests {
             merged,
             [("keep", 9), ("edit", 4), ("new", 5), ("theirs", 6)].into()
         );
+    }
+
+    #[test]
+    fn options_inside_others_merge_one_by_one() {
+        use crate::commands::CommandId;
+        use crate::model::SortKey;
+        let keys = |k: &str| vec![k.to_owned()];
+        let mut base = Config::default();
+        base.keymap.overrides = [
+            (CommandId::Copy, keys("Ctrl+1")),
+            (CommandId::Cut, keys("Ctrl+2")),
+            (CommandId::Paste, keys("Ctrl+3")),
+        ]
+        .into();
+        base.hidden_places = vec!["/shown again".into(), "/hidden".into()];
+
+        let mut ours = base.clone();
+        ours.default_view.zoom = 160.0;
+        ours.keymap
+            .overrides
+            .insert(CommandId::Copy, keys("Ctrl+4"));
+        ours.keymap.overrides.remove(&CommandId::Cut);
+        ours.keymap
+            .overrides
+            .insert(CommandId::Rename, keys("Ctrl+5"));
+        ours.hidden_places.push("/ours".into());
+        let mut theirs = base.clone();
+        theirs.default_view.sort.key = SortKey::Size;
+        theirs.default_view.sort.ascending = !base.default_view.sort.ascending;
+        theirs.keymap.overrides.remove(&CommandId::Paste);
+        theirs
+            .keymap
+            .overrides
+            .insert(CommandId::Undo, keys("Ctrl+6"));
+        theirs.hidden_places = vec!["/hidden".into(), "/theirs".into()];
+
+        let mut both = theirs.clone();
+        both.default_view.zoom = 160.0;
+        both.keymap.overrides = [
+            (CommandId::Copy, keys("Ctrl+4")),
+            (CommandId::Rename, keys("Ctrl+5")),
+            (CommandId::Undo, keys("Ctrl+6")),
+        ]
+        .into();
+        both.hidden_places = vec!["/hidden".into(), "/ours".into(), "/theirs".into()];
+        assert_eq!(Config::merge(&base, &ours, &theirs), both);
+        // the other way round only the order of what both added differs
+        both.hidden_places = vec!["/hidden".into(), "/theirs".into(), "/ours".into()];
+        assert_eq!(Config::merge(&base, &theirs, &ours), both);
+
+        // changed in both windows: the one that saves last wins
+        theirs.default_view.zoom = 48.0;
+        assert_eq!(
+            Config::merge(&base, &ours, &theirs).default_view.zoom,
+            160.0
+        );
+        // removed there, but changed here
+        theirs.keymap.overrides.remove(&CommandId::Copy);
+        let merged = Config::merge(&base, &ours, &theirs);
+        assert_eq!(merged.keymap.overrides[&CommandId::Copy], keys("Ctrl+4"));
     }
 
     #[test]
