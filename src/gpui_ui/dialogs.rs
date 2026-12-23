@@ -19,7 +19,7 @@ pub(super) enum Modal {
 impl Cockpit {
     pub(super) fn consume_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_none() {
-            self.core.next_appimage_prompt();
+            self.core.next_program_prompt();
         }
         if let Some(popup) = self.core.popup.take() {
             let (modal, text) = match popup {
@@ -96,7 +96,7 @@ impl Cockpit {
         !matches!(
             &self.modal,
             Some(Modal::Dialog(Dialog::Confirm {
-                then: Action::RunProgram(_) | Action::RunAppImage(..),
+                then: Action::RunProgram(_) | Action::EnableAndRun(..),
                 ..
             }))
         )

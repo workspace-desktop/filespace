@@ -150,11 +150,83 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
-/// `*.AppImage` (any case) that is not a folder.
-pub fn is_appimage(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"))
-        && !path.is_dir()
+/// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
+/// compiled programs whose name doesn't claim to be another kind of file. (A program called
+/// `photo.jpg` opens like any `.jpg`, a script in the text editor.)
+fn is_program(path: &Path) -> bool {
+    let has_ending = |e: &str| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
+    if has_ending("AppImage") {
+        return !path.is_dir();
+    }
+    // (the table knows `.run`, the usual ending of installers, but not what is in one)
+    let kind = mime_guess::from_path(path).first_raw();
+    (kind.is_none_or(|k| k == "application/octet-stream") || has_ending("run"))
+        && open_regular_file(path).is_ok_and(|f| is_elf_program(&f).unwrap_or(false))
+}
+
+/// Machine numbers of the programs this computer runs, 32-bit ones included. Empty: not known.
+const MACHINES: &[u64] = if cfg!(target_arch = "x86_64") {
+    &[62, 3]
+} else if cfg!(target_arch = "aarch64") {
+    &[183, 40]
+} else {
+    &[]
+};
+
+/// Whether `f` is an ELF file made to be started on this computer. Most programs have the same
+/// type as shared libraries, so they can be loaded anywhere; unlike those they name the loader
+/// that starts them, or carry a flag if they need none.
+fn is_elf_program(f: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    const EXEC: u64 = 2;
+    const DYN: u64 = 3;
+    const PT_DYNAMIC: u64 = 2;
+    const PT_INTERP: u64 = 3;
+    const DT_FLAGS_1: u64 = 0x6fff_fffb;
+    const DF_1_PIE: u64 = 0x0800_0000;
+
+    // up to `len` bytes from `at` (both may come from the file; real ones are far below the limit)
+    let read = |at: u64, len: u64| -> std::io::Result<Vec<u8>> {
+        let mut buf = vec![0; len.min(64 * 1024) as usize];
+        let n = f.read_at(&mut buf, at)?;
+        buf.truncate(n);
+        Ok(buf)
+    };
+    // the little-endian number of `len` bytes at `at`, 0 where the data ends
+    let num = |b: &[u8], at: usize, len: usize| {
+        let bytes = b.get(at..at + len).unwrap_or_default();
+        bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b))
+    };
+    let head = read(0, 64)?;
+    if !head.starts_with(b"\x7fELF")
+        || !(MACHINES.is_empty() || MACHINES.contains(&num(&head, 18, 2)))
+    {
+        return Ok(false);
+    }
+    match num(&head, 16, 2) {
+        EXEC => return Ok(true),
+        DYN => {}
+        _ => return Ok(false),
+    }
+    // the size of addresses; where the list of segments is, the size of an entry and their number
+    let (word, list, size, count) = if num(&head, 4, 1) == 2 {
+        (8, num(&head, 32, 8), num(&head, 54, 2), num(&head, 56, 2))
+    } else {
+        (4, num(&head, 28, 4), num(&head, 42, 2), num(&head, 44, 2))
+    };
+    for segment in read(list, size * count)?.chunks(size.max(1) as usize) {
+        match num(segment, 0, 4) {
+            PT_INTERP => return Ok(true),
+            PT_DYNAMIC => {
+                let (at, len) = (num(segment, word, word), num(segment, word * 4, word));
+                return Ok(read(at, len)?
+                    .chunks(word * 2)
+                    .any(|e| num(e, 0, word) == DT_FLAGS_1 && num(e, word, word) & DF_1_PIE != 0));
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Identity and version of a regular file (device, inode, size, mtime, ctime), to tie a
@@ -184,11 +256,11 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
     ))
 }
 
-/// Make the AppImage the user confirmed executable and run exactly that file: the opened
+/// Make the program the user confirmed executable and run exactly that file: the opened
 /// descriptor must still match `expected` (same file, unchanged); it is then chmodded
 /// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
 /// Returns the stamp of the file that was run, so it is not asked about again.
-pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramStamp>, String> {
+pub fn enable_and_run(path: &Path, expected: FileStamp) -> Result<Option<ProgramStamp>, String> {
     let f = open_regular_file(path).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if FileStamp::of(&m) != expected {
@@ -314,19 +386,22 @@ impl ApprovedPrograms {
     }
 }
 
-/// Run AppImages directly, but only once `approved` holds them; open other files with the default
-/// application. Never waits for the child. Returns the stamp to ask the user about, without
-/// running anything, when an AppImage has not been approved.
-pub fn open_default(
-    path: &Path,
-    approved: &ApprovedPrograms,
-) -> Result<Option<ProgramStamp>, String> {
-    if is_appimage(path) {
+/// What the user has to agree to before a program runs.
+#[derive(Debug, PartialEq)]
+pub enum Ask {
+    Run(ProgramStamp),
+    /// It lacks the execute bit, like most downloaded programs.
+    EnableAndRun(FileStamp),
+}
+
+/// Run programs directly (see [`is_program`]), but only once `approved` holds them; open other
+/// files with the default application. Never waits for the child. When there is something to ask
+/// first, nothing runs.
+pub fn open_default(path: &Path, approved: &ApprovedPrograms) -> Result<Option<Ask>, String> {
+    if is_program(path) {
         if !is_executable(path) {
-            return Err(
-                "AppImage is not executable. Enable Execute in Properties → Permissions first."
-                    .into(),
-            );
+            let id = file_id(path).ok_or("it can't be read as a regular file")?;
+            return Ok(Some(Ask::EnableAndRun(id)));
         }
         // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
         // An absolute program path is essential when also setting its working directory.
@@ -337,7 +412,7 @@ pub fn open_default(
         let f = open_regular_file(&path).map_err(failed)?;
         let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?);
         if !approved.contains(&stamp) {
-            return Ok(Some(stamp));
+            return Ok(Some(Ask::Run(stamp)));
         }
         return run_open_file(&f, &path).map(|()| None);
     }
@@ -1966,14 +2041,13 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         let mut approved = ApprovedPrograms::default();
-        assert!(
-            open_default(&app, &approved)
-                .unwrap_err()
-                .contains("not executable")
-        );
         // the confirmed file runs through its descriptor, with its own path and folder
         let id = file_id(&app).unwrap();
-        run_appimage(&app, id).unwrap();
+        assert_eq!(
+            open_default(&app, &approved),
+            Ok(Some(Ask::EnableAndRun(id)))
+        );
+        enable_and_run(&app, id).unwrap();
         assert_eq!(
             std::fs::metadata(&app).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -1991,14 +2065,14 @@ mod tests {
         let id = file_id(&app).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&app, "#!/bin/sh\ntouch rewritten\n").unwrap();
-        assert!(run_appimage(&app, id).unwrap_err().contains("changed"));
+        assert!(enable_and_run(&app, id).unwrap_err().contains("changed"));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("rewritten").exists());
         // a file swapped in after the prompt is not run
         let other = dir.join("other");
         std::fs::write(&other, "#!/bin/sh\ntouch swapped\n").unwrap();
         std::fs::rename(&other, &app).unwrap();
-        assert!(run_appimage(&app, id).unwrap_err().contains("changed"));
+        assert!(enable_and_run(&app, id).unwrap_err().contains("changed"));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("swapped").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2010,7 +2084,9 @@ mod tests {
         assert!(!dir.join("launched").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Not approved yet: nothing runs, the caller gets the stamp to ask about.
-        let stamp = open_default(&app, &approved).unwrap().unwrap();
+        let Ok(Some(Ask::Run(stamp))) = open_default(&app, &approved) else {
+            panic!("not asked");
+        };
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("launched").exists());
         approved.approve(stamp);
@@ -2023,6 +2099,108 @@ mod tests {
             std::fs::read_to_string(dir.join("launched")).unwrap(),
             format!("{}\n0\n/proc/self/fd\n", dir.display())
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An ELF file of the given type and machine that names a loader, or has a dynamic section
+    /// with these flags.
+    fn elf(wide: bool, machine: u64, kind: u64, loader: bool, flags: Option<u64>) -> Vec<u8> {
+        let (word, head, entry) = if wide { (8, 64, 56) } else { (4, 52, 32) };
+        let number = |v: &mut Vec<u8>, at: usize, len: usize, n: u64| {
+            v[at..at + len].copy_from_slice(&n.to_le_bytes()[..len]);
+        };
+        let mut v = vec![0; head + 3 * entry];
+        v[..6].copy_from_slice(&[0x7f, b'E', b'L', b'F', if wide { 2 } else { 1 }, 1]);
+        number(&mut v, 16, 2, kind);
+        number(&mut v, 18, 2, machine);
+        number(&mut v, if wide { 32 } else { 28 }, word, head as u64);
+        number(&mut v, if wide { 54 } else { 42 }, 2, entry as u64);
+        number(&mut v, if wide { 56 } else { 44 }, 2, 3);
+        // first a segment to load, which says nothing
+        number(&mut v, head, 4, 1);
+        number(&mut v, head + entry, 4, if loader { 3 } else { 1 });
+        let dynamic = head + 2 * entry;
+        number(&mut v, dynamic, 4, 2);
+        let at = v.len() as u64;
+        number(&mut v, dynamic + word, word, at);
+        number(&mut v, dynamic + word * 4, word, 3 * 2 * word as u64);
+        for (tag, value) in [(1, 7), (0x6fff_fffb, flags.unwrap_or(0)), (0, 0)] {
+            let at = v.len();
+            v.resize(at + 2 * word, 0);
+            number(&mut v, at, word, if flags.is_none() { 1 } else { tag });
+            number(&mut v, at + word, word, value);
+        }
+        v
+    }
+
+    #[test]
+    fn programs_are_told_by_name_and_contents() {
+        const NOW: Option<u64> = Some(1);
+        const NOW_PIE: Option<u64> = Some(0x0800_0001);
+        let dir = std::env::temp_dir().join(format!("cockpit-programs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            is_program(&path)
+        };
+        let ours = |wide: bool| match (MACHINES, wide) {
+            ([wide, _], true) => *wide,
+            ([_, narrow], false) => *narrow,
+            _ => 62,
+        };
+        for wide in [true, false] {
+            let elf = |kind, loader, flags| elf(wide, ours(wide), kind, loader, flags);
+            assert!(program("fixed address", &elf(2, false, None)));
+            assert!(program("any address", &elf(3, true, NOW)));
+            assert!(program("static, any address", &elf(3, false, NOW_PIE)));
+            assert!(!program("library", &elf(3, false, NOW)));
+            assert!(!program("library.so.6", &elf(3, false, None)));
+            assert!(!program("module.ko", &elf(1, false, None)));
+            assert!(!program("core", &elf(4, false, None)));
+            // damaged ones are not programs, or are taken for one, but nothing worse
+            let whole = elf(3, false, NOW_PIE);
+            for i in 0..whole.len() {
+                program("cut", &whole[..i]);
+                let mut wrong = whole.clone();
+                wrong[i] = 0xff;
+                program("damaged", &wrong);
+            }
+            assert!(!program("cut", &whole[..whole.len() / 2]));
+        }
+        if !MACHINES.is_empty() {
+            // a game for a console, which its emulator opens
+            assert!(!program("game.elf", &elf(false, 8, 2, false, None)));
+        }
+
+        let tool = elf(true, ours(true), 2, false, None);
+        for name in [
+            "Tool",
+            "tool-1.2.3",
+            "game.x86_64",
+            "setup.run",
+            "setup.bin",
+        ] {
+            assert!(program(name, &tool), "{name}");
+        }
+        for name in ["photo.jpg", "invoice.pdf", "notes.txt", "page.html"] {
+            assert!(!program(name, &tool), "{name}");
+        }
+        assert!(!program("script", b"#!/bin/sh\n"));
+        assert!(!program("installer.run", b"#!/bin/sh\n"));
+        assert!(!program("empty", b""));
+        assert!(program("any.AppImage", b"#!/bin/sh\n"));
+        std::os::unix::fs::symlink("Tool", dir.join("link")).unwrap();
+        assert!(is_program(&dir.join("link")));
+        assert!(is_program(&std::env::current_exe().unwrap()));
+        let folder = dir.join("folder.AppImage");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(!is_program(&folder) && !is_program(&dir) && !is_program(&dir.join("missing")));
+        // nobody writes into this pipe: opening it would wait forever
+        let pipe = std::ffi::CString::new(dir.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o700) }, 0);
+        assert!(!is_program(&dir.join("pipe")));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

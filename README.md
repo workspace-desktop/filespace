@@ -113,8 +113,9 @@ a release requirement.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
-- **AppImages** run directly. If one is not executable yet, Cockpit asks whether to make it
-  executable and run it.
+- **Programs**: AppImages and compiled programs run directly, after a warning the first time
+  you open one. If one is not marked as executable yet, Cockpit does that as well. Scripts
+  open in your text editor.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and

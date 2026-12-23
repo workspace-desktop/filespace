@@ -78,7 +78,7 @@ pub struct CockpitApp {
     pub clipboard: FileClipboard,
     pub inspector: InspectorState,
     pub popup: Option<Popup>,
-    appimage_prompts: std::collections::VecDeque<Dialog>,
+    program_prompts: std::collections::VecDeque<Dialog>,
     /// Move / Copy / Link menu at the pointer after a drop ([`Action::AskDrop`]).
     drop_menu: Option<DropMenu>,
     /// Further drop menus waiting (drops from other apps can arrive while one is open).
@@ -195,7 +195,7 @@ impl CockpitApp {
                 ..Default::default()
             },
             popup: None,
-            appimage_prompts: Default::default(),
+            program_prompts: Default::default(),
             drop_menu: None,
             queued_menus: Default::default(),
             pending_drops: Vec::new(),
@@ -1466,46 +1466,34 @@ impl CockpitApp {
     }
 
     fn open_file(&mut self, p: &Path) {
-        // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
-        if launch::is_appimage(p) && !launch::is_executable(p) {
-            let Some(id) = launch::file_id(p) else {
-                self.toast_err(format!("Could not open {} as a regular file", p.display()));
+        let (what, then) = match launch::open_default(p, &self.user.approved_programs) {
+            Ok(None) => return,
+            Ok(Some(launch::Ask::Run(stamp))) => ("is a program.", Action::RunProgram(stamp)),
+            Ok(Some(launch::Ask::EnableAndRun(id))) => (
+                "is a program, but not marked as executable yet. Cockpit will mark it first.",
+                Action::EnableAndRun(p.to_path_buf(), id),
+            ),
+            Err(e) => {
+                self.toast_err(format!("Could not open {}: {e}", p.display()));
                 return;
-            };
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.egui_ctx.request_repaint();
-            self.appimage_prompts.push_back(Dialog::Confirm {
-                title: "Run AppImage".into(),
-                message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Action::RunAppImage(p.to_path_buf(), id),
-            });
-            return;
-        }
-        match launch::open_default(p, &self.user.approved_programs) {
-            Ok(None) => {}
-            Ok(Some(stamp)) => {
-                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-                self.egui_ctx.request_repaint();
-                // (queued: several programs opened together are asked about one after another)
-                self.appimage_prompts.push_back(Dialog::Confirm {
-                    title: "Run Program".into(),
-                    message: format!(
-                        "\u{201c}{name}\u{201d} is a program. It will run with access to everything your account can reach.\n\n\
-                         Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
-                    ),
-                    then: Action::RunProgram(stamp),
-                });
             }
-            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
-        }
+        };
+        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        self.egui_ctx.request_repaint();
+        // (queued: several programs opened together are asked about one after another)
+        self.program_prompts.push_back(Dialog::Confirm {
+            title: "Run Program".into(),
+            message: format!(
+                "\u{201c}{name}\u{201d} {what} It will run with access to everything your account can reach.\n\n\
+                 Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
+            ),
+            then,
+        });
     }
 
-    pub(crate) fn next_appimage_prompt(&mut self) {
+    pub(crate) fn next_program_prompt(&mut self) {
         if self.popup.is_none() {
-            self.popup = self.appimage_prompts.pop_front().map(Popup::Dialog);
+            self.popup = self.program_prompts.pop_front().map(Popup::Dialog);
         }
     }
 
@@ -1788,7 +1776,7 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::RunAppImage(p, id) => match launch::run_appimage(&p, id) {
+            Action::EnableAndRun(p, id) => match launch::enable_and_run(&p, id) {
                 Ok(Some(stamp)) => {
                     self.user.approved_programs.approve(stamp);
                     self.user_dirty = true;
@@ -2546,7 +2534,7 @@ impl CockpitApp {
     // ------------------------------------------------------------------ drawing
 
     fn draw(&mut self, ui: &mut egui::Ui) {
-        self.next_appimage_prompt();
+        self.next_program_prompt();
         let ctx = ui.ctx().clone();
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
@@ -3452,3 +3440,7 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
 #[cfg(test)]
 #[path = "app/refresh_tests.rs"]
 mod refresh_tests;
+
+#[cfg(test)]
+#[path = "app/program_tests.rs"]
+mod program_tests;
