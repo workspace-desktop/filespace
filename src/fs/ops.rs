@@ -2877,7 +2877,12 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let base: String = base.chars().take(100).collect();
+    // counted in bytes, as the limit for a file name (255) is
+    let base: String = base
+        .char_indices()
+        .take_while(|(i, c)| i + c.len_utf8() <= 100)
+        .map(|(_, c)| c)
+        .collect();
     loop {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let p = dir.join(format!(".{base}.cockpit-{}-{n}", std::process::id()));
@@ -4673,6 +4678,16 @@ mod tests {
             assert_eq!(read(&t.p("e/sibling")), "s");
         }
         fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn staging_names_fit_for_long_names() {
+        let t = TempDir::new("longname");
+        // 240 bytes: a valid name, but too long with anything added
+        for name in ["漢".repeat(80), "x".repeat(255), "short".into()] {
+            let tmp = temp_name(&t.0, Path::new(&name));
+            fs::write(&tmp, "").unwrap();
+        }
     }
 
     #[test]

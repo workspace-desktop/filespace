@@ -174,8 +174,11 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
         percent_encode_path(&item),
         Local::now().format("%Y-%m-%dT%H:%M:%S")
     );
+    // Names in the Trash leave room for ".10000" and ".trashinfo" within the 255 bytes of a
+    // file name; the full name is in the record.
+    let short = OsString::from_vec(name.as_bytes()[..name.len().min(239)].to_vec());
     for n in 1..=10_000u32 {
-        let mut stored = name.to_os_string();
+        let mut stored = short.clone();
         if n > 1 {
             stored.push(format!(".{n}"));
         }
@@ -950,6 +953,22 @@ mod tests {
             fs::read_to_string(home.join("files/a b%.txt.2")).unwrap(),
             "a2"
         );
+
+        // the longest possible name: stored shortened, restored in full
+        let long = base.join("漢".repeat(85));
+        fs::write(&long, "long").unwrap();
+        put_with(&long, &home, &mounts, me).unwrap();
+        assert!(!long.exists());
+        let info = fs::read_dir(home.join("info"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.as_os_str().len() > 200)
+            .unwrap();
+        let it = item_from_info(&home, &info).unwrap();
+        assert_eq!(it.original_path, long);
+        restore(std::slice::from_ref(&it)).unwrap();
+        assert_eq!(fs::read_to_string(&long).unwrap(), "long");
 
         // on another "mount" → its own .Trash-$UID (a folder, moved whole)
         fs::create_dir_all(vol.join("d/sub")).unwrap();
