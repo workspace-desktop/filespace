@@ -447,10 +447,10 @@ pub fn online_tip(hosts: &[String]) -> String {
     format!("You're connected to the web to view this\n{}", place(hosts))
 }
 
-/// A line above a text whose pictures are on the web. Returns whether to load them.
+/// Above a text whose pictures are on the web. Returns whether to load them.
 pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]) -> bool {
     let pictures = if count == 1 { "picture" } else { "pictures" };
-    let text = format!("{}  {count} {pictures} from {}", ph::GLOBE, place(hosts));
+    let text = format!("{}  {count} {pictures} from the web", ph::GLOBE);
     let mut clicked = false;
     egui::Frame::new()
         .fill(t.surface)
@@ -465,13 +465,18 @@ pub fn pictures_bar(ui: &mut egui::Ui, t: &Theme, count: usize, hosts: &[String]
                     .clicked();
                 let left = egui::Layout::left_to_right(egui::Align::Center);
                 ui.with_layout(left, |ui| {
-                    let label = RichText::new(text).color(t.text_dim);
-                    ui.add(egui::Label::new(label).truncate())
-                        .on_hover_ui(|ui| {
-                            ui.label(hosts.join("\n"));
-                        });
+                    ui.add(egui::Label::new(RichText::new(text).color(t.text)).truncate());
                 });
             });
+            // All of them in full: pressing the button agrees to every one.
+            egui::ScrollArea::vertical()
+                .id_salt("picture-servers")
+                .max_height(84.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let names = RichText::new(hosts.join("\n")).small().color(t.text_dim);
+                    ui.add(egui::Label::new(names).wrap());
+                });
         });
     clicked
 }
