@@ -317,17 +317,36 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
 /// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
 /// same place `on` writable. Each is opened first, so nothing that takes its place is changed.
 fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
-    let Ok(m) = dir.metadata() else { return };
-    let _ = fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(m.permissions().mode() | 0o700),
-    );
+    let Ok(mode) = mode_now(dir) else { return };
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
         {
             make_dirs_writable(&sub, &path, on);
         }
+    }
+}
+
+/// The permissions of the open file, asked for anew on a network drive. The kernel goes by the
+/// last answer of an SMB server: a folder that was made read-only a moment ago still counts as
+/// writable, and making it writable again would do nothing.
+fn mode_now(f: &File) -> io::Result<u32> {
+    // SAFETY: all fields of `statx` are plain numbers.
+    let mut now: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the empty path is a C string, and `now` can be written to.
+    let r = unsafe {
+        libc::statx(
+            f.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            &mut now,
+        )
+    };
+    match r {
+        0 => Ok(now.stx_mode.into()),
+        _ => f.metadata().map(|m| m.permissions().mode()),
     }
 }
 
