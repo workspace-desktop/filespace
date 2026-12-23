@@ -2104,10 +2104,11 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
     let (fill, border) = chrome::field(theme, theme.bg, Stroke::new(1.0, theme.separator));
-    let border = if has_focus {
-        Stroke::new(1.0, theme.accent)
-    } else {
-        border
+    let border = match &theme.parts {
+        _ if !has_focus => border,
+        // that of egui's own fields, which the theme has a look for
+        Some(_) => ui.visuals().selection.stroke,
+        None => Stroke::new(1.0, theme.accent),
     };
     ui.painter()
         .rect(fbox, 8.0, fill, border, StrokeKind::Inside);

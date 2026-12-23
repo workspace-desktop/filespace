@@ -416,6 +416,16 @@ impl ShellTheme {
         let below = [surfaces, field_backs].concat();
         theme.text_dim = readable(mix(text, back, 0.45), &below, text);
         theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
+        // Fainter, if the names of chosen files could not be read on it. But it has to be seen.
+        let chosen = |strength| theme.selection.gamma_multiply(strength);
+        let carries_names = |strength: &f32| {
+            let on_it = |below| on(rgba(chosen(*strength)), below);
+            surfaces
+                .iter()
+                .all(|below| contrast(text, on_it(*below)) >= 4.5)
+        };
+        let mut strengths = (4..=10).rev().map(|tenths| tenths as f32 / 10.0);
+        theme.selection = chosen(strengths.find(carries_names).unwrap_or(0.3));
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
@@ -788,6 +798,30 @@ mod tests {
                 assert_eq!(part.flat.a(), 255);
             }
         }
+    }
+
+    #[test]
+    fn names_of_chosen_files_can_be_read() {
+        let stock = ShellTheme::parse("");
+        for name in [
+            "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "slate",
+        ] {
+            let [r, g, b] = crate::desktop::gnome_accent(name).unwrap();
+            let accent = Color32::from_rgb(r, g, b);
+            for dark in [true, false] {
+                let usual = Theme::system(dark, accent).selection;
+                assert_eq!(stock.theme(dark, accent).selection, usual, "{name}");
+            }
+        }
+        // The accent is lighter than the text.
+        let css = ".theshell-settings { background: #000000; color: #959595; }";
+        let theme = ShellTheme::parse(css).theme(true, Color32::WHITE);
+        let chosen = |selection| on(rgba(selection), theme.bg);
+        let usual = chosen(Theme::system(true, Color32::WHITE).selection);
+        assert!(contrast(theme.selection_text, usual) < 3.0);
+        let chosen = chosen(theme.selection);
+        assert!(contrast(theme.selection_text, chosen) >= 4.5, "{chosen:?}");
+        assert!(contrast(chosen, theme.bg) > 1.2, "{chosen:?} is seen");
     }
 
     #[test]

@@ -82,6 +82,75 @@ fn typing_while_a_free_placement_folder_shrinks() {
     }
 }
 
+/// On Workspace the filter shows the keyboard like the fields that egui draws.
+#[test]
+fn the_filter_shows_that_it_has_the_keyboard() {
+    const PROFILE: &str = "COCKPIT_TEST_FILTER_FOCUS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::the_filter_shows_that_it_has_the_keyboard",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile), false);
+    // a button with the pointer on it has the border that shows the keyboard elsewhere
+    let css = "
+        .settings-card button:hover { border: 1px solid #ff0000; }
+        entry { border: 1px solid #00ff00; }";
+    app.desktop.accent = [255, 0, 0];
+    for glass in [false, true] {
+        app.desktop.shell_theme = glass.then(|| crate::shell_theme::ShellTheme::parse(css));
+        app.theme = crate::ui::theme::apply(&ctx, &app.cfg, &app.desktop);
+        let accent = app.theme.accent;
+        let shown = match glass {
+            false => egui::Stroke::new(1.0, accent),
+            true => egui::Stroke::new(2.0, accent.gamma_multiply(0.65)),
+        };
+        for focused in [false, true] {
+            let filter = egui::Id::new(("filter", app.ws.tab().id));
+            ctx.memory_mut(|m| match focused {
+                true => m.request_focus(filter),
+                false => m.surrender_focus(filter),
+            });
+            let size = egui::vec2(1100.0, 650.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+            output.textures_delta.clear();
+            fn strokes(shape: &egui::Shape, found: &mut Vec<egui::Stroke>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| strokes(s, found)),
+                    egui::Shape::Rect(r) if r.rect.height() == 28.0 => found.push(r.stroke),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            output
+                .shapes
+                .iter()
+                .for_each(|s| strokes(&s.shape, &mut found));
+            assert_eq!(found.contains(&shown), focused, "{glass} {found:?}");
+        }
+    }
+}
+
 #[test]
 fn watched_and_owned_changes_preserve_open_views() {
     // The controller normally reads the desktop profile. Isolate that initialization
