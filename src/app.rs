@@ -2284,6 +2284,12 @@ impl CockpitApp {
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
         let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
         let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
+        // Selected text is copied instead, for example in the Inspector. egui does so for Ctrl+X
+        // too.
+        let text_selected =
+            ctx.with_plugin(|labels: &mut egui::text_selection::LabelSelectionState| {
+                labels.has_selection()
+            }) == Some(true);
         let mut fired: Vec<CommandId> = Vec::new();
         let mut typed = String::new();
         let bindings = &self.bindings;
@@ -2314,6 +2320,7 @@ impl CockpitApp {
                         if let Some((_, id)) = hit
                             && !widget_activation
                             && (!restricted || allowed_while_typing(*id))
+                            && !(text_selected && matches!(id, CommandId::Copy | CommandId::Cut))
                         {
                             consumed = true;
                             key_consumed = true;
@@ -3167,6 +3174,7 @@ impl eframe::App for CockpitApp {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         ui::chrome::release_after_grab(ctx, raw_input);
+        crate::window::return_keys(raw_input);
         if let Some(dnd) = &self.native_dnd {
             dnd.inject(ctx, raw_input);
         }

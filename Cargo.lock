@@ -1229,6 +1229,7 @@ dependencies = [
  "walkdir",
  "wayland-backend",
  "wayland-client",
+ "winit",
  "zip",
  "zstd",
 ]

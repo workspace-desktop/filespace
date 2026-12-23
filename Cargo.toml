@@ -64,6 +64,8 @@ trash = "5.2.9"
 truck-meshalgo = { version = "0.4.0", default-features = false, features = ["tessellation"] }
 truck-stepio = "0.3.0"
 walkdir = "2.5.0"
+# the same as eframe's, to see keys before egui does
+winit = { version = "0.30", default-features = false }
 zip = { version = "9.7.0", default-features = false, features = ["deflate-flate2"] }
 # native Wayland drag and drop (winit 0.30 has none); shares winit's wl_display
 raw-window-handle = "0.6"

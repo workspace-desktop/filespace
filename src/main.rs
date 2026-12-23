@@ -12,6 +12,7 @@ mod native_dnd;
 mod new_files;
 mod query;
 mod ui;
+mod window;
 mod workspace;
 
 use std::path::PathBuf;
@@ -55,7 +56,7 @@ fn main() -> eframe::Result {
         ),
         ..Default::default()
     };
-    eframe::run_native(
+    window::run(
         "Cockpit",
         options,
         Box::new(move |cc| {

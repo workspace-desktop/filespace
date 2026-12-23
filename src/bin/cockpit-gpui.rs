@@ -24,6 +24,8 @@ mod new_files;
 mod query;
 #[path = "../ui/mod.rs"]
 mod ui;
+#[path = "../window.rs"]
+mod window;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {

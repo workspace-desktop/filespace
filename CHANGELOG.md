@@ -59,6 +59,8 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
+  copy their paths. Before, only the menu did.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
