@@ -1,5 +1,6 @@
 //! Drawing the icons of files and folders, and naming their types.
 
+use crate::fs::archive::numbered_part;
 use crate::model::{Entry, EntryKind};
 use crate::ui::file_icon::FileIcon;
 use crate::ui::folder_preview::Front;
@@ -378,6 +379,11 @@ pub fn type_label(entry: &Entry) -> String {
                 } else {
                     "File".into()
                 }
+            } else if let Some((whole, n)) = numbered_part(&entry.name) {
+                let ext = whole.rsplit('.').next().unwrap_or_default();
+                let label = type_label_ext(&ext.to_lowercase());
+                // (short, so that the number fits into the column)
+                format!("{} part {n}", label.trim_end_matches(" archive"))
             } else {
                 type_label_ext(&ext)
             }

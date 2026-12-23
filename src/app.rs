@@ -1308,6 +1308,7 @@ impl CockpitApp {
                     .into_iter()
                     .filter(|p| archive::is_archive(p) && !t.entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir()))
                     .collect();
+                let archives = archive::one_per_set(archives);
                 if archives.is_empty() {
                     self.toast("Select an archive to extract");
                     return;

@@ -5,6 +5,9 @@
 //!   hidden temp folder inside the destination, then a single top-level entry is moved out
 //!   as-is, while several entries keep the temp folder, renamed after the archive. Names are
 //!   made unique ("photos (2)") and nothing existing is ever overwritten.
+//! * Archives split into numbered pieces ("photos.zip.001", …) or by RAR ("photos.part1.rar") are
+//!   extracted from any of their parts, and those split by Zip (.z01, …) from the .zip. 7-Zip
+//!   reads most of them in place; otherwise the pieces are joined in a hidden temp file first.
 //! * [`compress`] runs the tool in the sources' common parent with relative names (clean member
 //!   paths), writes a temp file and renames it into place on success.
 //!
@@ -22,6 +25,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -145,7 +149,8 @@ pub fn available_tools() -> &'static Tools {
 }
 
 /// Does the file name look like an archive or a compressed file we can open
-/// (zip, tar, tar.gz/tgz, tar.xz/txz, tar.bz2/tbz2, tar.zst, 7z, rar, iso, gz/xz/bz2/zst)?
+/// (zip, tar, tar.gz/tgz, tar.xz/txz, tar.bz2/tbz2, tar.zst, 7z, rar, iso, gz/xz/bz2/zst), or like
+/// a part of one ("photos.zip.002")?
 pub fn is_archive(path: &Path) -> bool {
     kind_of(path).is_some()
 }
@@ -231,13 +236,50 @@ fn extract_with(
         return Err(format!("“{}” is not a folder", dest_parent.display()));
     }
     let stem = archive_stem(&archive);
+    let split = split_set(&archive)?;
     let tmp = make_temp_dir(&dest_parent)?;
     let single_out = tmp.join(&stem);
-    let plans = extract_plans(tools, kind, &archive, &tmp, &single_out);
+    let plans = |tools: &Tools, a: &Path| extract_plans(tools, kind, a, &tmp, &single_out);
+    let mut joined = None;
+    let (plans, install) = match &split {
+        None => (plans(tools, &archive), "bsdtar/libarchive or 7-Zip"),
+        Some(Split::Volumes { first, .. }) => {
+            // (bsdtar and unzip read only one volume)
+            let tools = Tools {
+                sevenz: tools.sevenz.clone(),
+                unrar: tools.unrar.clone(),
+                ..Default::default()
+            };
+            (plans(&tools, first), "7-Zip")
+        }
+        Some(Split::Pieces(parts)) => {
+            let sevenz = Tools {
+                sevenz: tools.sevenz.clone(),
+                ..Default::default()
+            };
+            let mut v = Vec::new();
+            // 7-Zip joins pieces itself, but unpacks only the outer layer of a .tar.gz
+            if parts[0].extension() == Some(s("001"))
+                && matches!(kind, Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::Iso)
+            {
+                v = plans(&sevenz, &parts[0]);
+            }
+            if v.is_empty() && !plans(tools, &archive).is_empty() {
+                match Joined::new(parts, &dest_parent, cancel) {
+                    Ok(j) => v = plans(tools, &joined.insert(j).0),
+                    Err(e) => {
+                        let _ = fs::remove_dir(&tmp);
+                        return Err(e);
+                    }
+                }
+            }
+            (v, "bsdtar/libarchive or 7-Zip")
+        }
+    };
     if plans.is_empty() {
         let _ = fs::remove_dir(&tmp);
         return Err(format!(
-            "No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"
+            "No program to extract “{display}” was found (install {install})"
         ));
     }
     let made = super::ops_ident::made_dir(&tmp).map_err(|e| {
@@ -254,7 +296,14 @@ fn extract_with(
     if result.is_err() {
         let _ = super::ops_ident::remove_dir_tree(&tmp, Some(made), true);
     }
-    result
+    // (that the last part is missing can't be seen from the names)
+    match split.as_ref().and_then(Split::last) {
+        Some(last) => result.map_err(|e| match e.as_str() {
+            CANCELED => e,
+            _ => format!("{e}. The last part found is “{last}”; are there more?"),
+        }),
+        None => result,
+    }
 }
 
 /// Create `dest` (made unique if it exists) as a `format` archive of `sources`, which must all
@@ -374,13 +423,166 @@ const SUFFIXES: &[(&str, Kind)] = &[
     (".zst", Kind::Single(Comp::Zst)),
 ];
 
-/// Archive kind and the byte length of the matched suffix.
+/// Archive kind and the byte length of the matched suffix (with the number of a part).
 fn kind_of(path: &Path) -> Option<(Kind, usize)> {
-    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let name = path.file_name()?;
+    if let Some(n) = name.to_str() {
+        if let Some((whole, _)) = numbered_part(n) {
+            return kind_of_name(whole).map(|(k, len)| (k, len + n.len() - whole.len()));
+        }
+        if let Some((base, _)) = rar_part(n) {
+            return Some((Kind::Rar, n.len() - base.len()));
+        }
+    }
+    kind_of_name(&name.to_string_lossy())
+}
+
+fn kind_of_name(name: &str) -> Option<(Kind, usize)> {
+    let name = name.to_ascii_lowercase();
     SUFFIXES
         .iter()
         .find(|(s, _)| name.len() > s.len() && name.ends_with(s))
         .map(|&(s, k)| (k, s.len()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Split archives
+
+/// "photos.zip.002" → ("photos.zip", 2): a piece of an archive that was simply cut up, as 7-Zip,
+/// HJSplit and `split` do.
+pub fn numbered_part(name: &str) -> Option<(&str, u32)> {
+    let (whole, digits) = name.rsplit_once('.')?;
+    let n = digits.parse().ok()?;
+    (format!("{n:03}") == digits && kind_of_name(whole).is_some()).then_some((whole, n))
+}
+
+/// "photos.part2.rar" → ("photos", 2): a volume written by RAR.
+fn rar_part(name: &str) -> Option<(&str, u32)> {
+    let lower = name.to_ascii_lowercase();
+    let (base, digits) = lower.strip_suffix(".rar")?.rsplit_once(".part")?;
+    let number = digits.bytes().all(|b| b.is_ascii_digit());
+    (number && !base.is_empty()).then_some((&name[..base.len()], digits.parse().ok()?))
+}
+
+/// Only one part of each split archive: any of them stands for all.
+pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    archives.retain(|p| {
+        let name = p.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        let numbered = numbered_part(name);
+        let set = numbered.or_else(|| rar_part(name));
+        set.is_none_or(|(base, _)| seen.insert((numbered.is_some(), p.with_file_name(base))))
+    });
+    archives
+}
+
+/// The parts of a split archive.
+#[derive(Debug, PartialEq)]
+enum Split {
+    /// Pieces of one file, in order.
+    Pieces(Vec<PathBuf>),
+    /// Volumes, which a program that knows them finds by itself from the first one.
+    Volumes { first: PathBuf, last: PathBuf },
+}
+
+impl Split {
+    fn last(&self) -> Option<String> {
+        let last = match self {
+            Split::Pieces(parts) => parts.last()?,
+            Split::Volumes { last, .. } => last,
+        };
+        Some(last.file_name()?.to_string_lossy().into_owned())
+    }
+}
+
+/// Look for the other parts beside `archive`. `Ok(None)`: it isn't split.
+fn split_set(archive: &Path) -> Result<Option<Split>, String> {
+    let Some(name) = archive.file_name().and_then(OsStr::to_str) else {
+        return Ok(None);
+    };
+    let is_file = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file());
+    let numbered = numbered_part(name);
+    let Some((base, _)) = numbered.or_else(|| rar_part(name)) else {
+        // Zip keeps the name for the last volume; the others are .z01, .z02, … (Those aren't taken
+        // for archives by themselves: .z64 and .z80 are also games.)
+        let volume = archive.with_extension("z01");
+        let split = kind_of_name(name).is_some_and(|(k, _)| k == Kind::Zip) && is_file(&volume);
+        return Ok(split.then(|| Split::Volumes {
+            first: archive.to_path_buf(),
+            last: archive.to_path_buf(),
+        }));
+    };
+    let part_of: fn(&str) -> Option<(&str, u32)> = match numbered {
+        Some(_) => numbered_part,
+        None => rar_part,
+    };
+    let mut parts = std::collections::BTreeMap::new();
+    let dir = archive.parent().unwrap_or(Path::new("/"));
+    for e in fs::read_dir(dir).map_err(|e| format!("Could not look for the other parts: {e}"))? {
+        let Ok(e) = e else { continue };
+        if let Some((b, n)) = e.file_name().to_str().and_then(part_of)
+            && b == base
+            && is_file(&e.path())
+        {
+            parts.insert(n, e.path());
+        }
+    }
+    // (`split` counts from 0 unless told otherwise)
+    let start = match parts.first_key_value() {
+        Some((0, _)) if numbered.is_some() => 0,
+        _ => 1,
+    };
+    if let Some(n) = (start..).zip(parts.keys()).find(|(n, k)| n != *k) {
+        return Err(match numbered {
+            Some(_) => format!("“{base}.{:03}” is missing", n.0),
+            None => format!("Part {} of “{base}” is missing", n.0),
+        });
+    }
+    let parts: Vec<PathBuf> = parts.into_values().collect();
+    Ok(match (numbered, parts.as_slice()) {
+        (_, []) => return Err(format!("“{name}” is not a file")),
+        (Some(_), _) => Some(Split::Pieces(parts)),
+        (None, [first, ..]) => Some(Split::Volumes {
+            first: first.clone(),
+            last: parts[parts.len() - 1].clone(),
+        }),
+    })
+}
+
+/// The pieces of a split archive joined in a hidden file, which is deleted when this is dropped.
+struct Joined(PathBuf);
+
+impl Joined {
+    fn new(parts: &[PathBuf], dir: &Path, cancel: &AtomicBool) -> Result<Joined, String> {
+        let name = parts[0].file_name().and_then(OsStr::to_str);
+        let whole = name.and_then(numbered_part).map_or("", |(whole, _)| whole);
+        let suffix = kind_of_name(whole).map_or("", |(_, len)| &whole[whole.len() - len..]);
+        let path = temp_path(dir, "joined", suffix);
+        let failed = |e: io::Error| format!("Could not join the parts: {e}");
+        let mut out = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(failed)?;
+        let joined = Joined(path);
+        for p in parts {
+            let part = super::launch::open_regular_file(p).map_err(failed)?;
+            // in steps, so that it can be canceled
+            while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELED.into());
+                }
+            }
+        }
+        Ok(joined)
+    }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -936,6 +1138,50 @@ mod tests {
     }
 
     #[test]
+    fn names_of_parts() {
+        for (n, part) in [
+            ("a.zip.001", Some(("a.zip", 1))),
+            ("a.tar.gz.012", Some(("a.tar.gz", 12))),
+            ("A.7Z.1000", Some(("A.7Z", 1000))),
+            ("a.zip.01", None),
+            ("a.zip.0001", None),
+            ("a.zip.+01", None),
+            ("a.txt.001", None),
+            ("version.001", None),
+            (".zip.001", None),
+        ] {
+            assert_eq!(numbered_part(n), part, "{n}");
+            assert_eq!(is_archive(Path::new(n)), part.is_some(), "{n}");
+        }
+        assert_eq!(rar_part("My.Part.Part07.RAR"), Some(("My.Part", 7)));
+        assert_eq!(rar_part("a.part.rar"), None);
+        assert_eq!(rar_part("a.rar"), None);
+        assert_eq!(archive_stem(Path::new("/x/photos.tar.gz.003")), "photos");
+        assert_eq!(archive_stem(Path::new("Photos.part02.rar")), "Photos");
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            one_per_set(paths(&[
+                "/x/a.zip.002",
+                "/x/a.zip.001",
+                "/x/b.zip",
+                "/y/a.zip.001",
+                "/x/a.zip",
+                "/x/c.part1.rar",
+                "/x/c.part2.rar",
+                "/x/a.zip.part1.rar",
+            ])),
+            paths(&[
+                "/x/a.zip.002",
+                "/x/b.zip",
+                "/y/a.zip.001",
+                "/x/a.zip",
+                "/x/c.part1.rar",
+                "/x/a.zip.part1.rar",
+            ])
+        );
+    }
+
+    #[test]
     fn stems_and_names() {
         assert_eq!(archive_stem(Path::new("/x/photos.tar.gz")), "photos");
         assert_eq!(archive_stem(Path::new("photos.TGZ")), "photos");
@@ -1160,6 +1406,128 @@ mod tests {
             );
             fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    /// Cut `whole` into pieces "….001", "….002", … (counted from `first`) in `dir`.
+    fn cut(whole: &Path, dir: &Path, pieces: usize, first: usize) -> Vec<PathBuf> {
+        let bytes = fs::read(whole).unwrap();
+        let name = whole.file_name().unwrap().to_str().unwrap();
+        let parts = bytes.chunks(bytes.len().div_ceil(pieces)).enumerate();
+        parts
+            .map(|(i, b)| {
+                let p = dir.join(format!("{name}.{:03}", i + first));
+                fs::write(&p, b).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    #[test]
+    fn split_archives() {
+        let tools = available_tools();
+        let without_7z = Tools {
+            sevenz: None,
+            ..tools.clone()
+        };
+        let no = AtomicBool::new(false);
+        let d = tmpdir("split");
+        let noise: Vec<u8> = (0..200_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        fs::create_dir_all(d.join("src/photos")).unwrap();
+        fs::write(d.join("src/photos/a.bin"), &noise).unwrap();
+        fs::write(d.join("src/photos/b.txt"), "b").unwrap();
+        for f in [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::TarGz,
+            ArchiveFormat::Tar,
+        ] {
+            if !tools.can_compress(f) {
+                continue;
+            }
+            let ext = f.extension();
+            let sources = [d.join("src/photos")];
+            let whole = compress(&sources, &d.join(format!("set{ext}")), f, &no).unwrap();
+            for (tools, first) in [(tools, 1), (&without_7z, 1), (tools, 0)] {
+                if !tools.can_extract(&whole) {
+                    continue;
+                }
+                let dir = d.join(format!("{ext}-{first}-{}", tools.sevenz.is_some()));
+                let out = dir.join("out");
+                fs::create_dir_all(&out).unwrap();
+                let parts = cut(&whole, &dir, 3, first);
+                // (another set beside it)
+                fs::write(dir.join(format!("other{ext}.004")), "x").unwrap();
+                assert!(tools.can_extract(&parts[1]));
+                let got = extract_with(tools, &parts[1], &out, &no).unwrap();
+                assert_eq!(got, out.join("photos"), "{ext}");
+                assert!(fs::read(got.join("a.bin")).unwrap() == noise, "{ext}");
+                assert_eq!(names(&out), ["photos"]);
+
+                let canceled = AtomicBool::new(true);
+                let e = extract_with(tools, &parts[0], &out, &canceled).unwrap_err();
+                assert_eq!(e, CANCELED);
+                // the last one is missing, then also the one before it
+                fs::rename(&parts[2], dir.join("last")).unwrap();
+                let e = extract_with(tools, &parts[0], &out, &no).unwrap_err();
+                let last = parts[1].file_name().unwrap().to_str().unwrap();
+                assert!(e.contains(last) && e.ends_with("are there more?"), "{e}");
+                fs::rename(dir.join("last"), &parts[2]).unwrap();
+                fs::remove_file(&parts[1]).unwrap();
+                let e = extract_with(tools, &parts[2], &out, &no).unwrap_err();
+                assert_eq!(e, format!("“{last}” is missing"));
+                assert_eq!(names(&out), ["photos"], "nothing left behind");
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn volumes() {
+        let d = tmpdir("volumes");
+        let p = |n: &str| d.join(n);
+        for n in ["a.part01.rar", "a.part02.rar", "b.part1.rar", "c.rar"] {
+            fs::write(p(n), "x").unwrap();
+        }
+        let set = |first: &str, last: &str| {
+            Ok(Some(Split::Volumes {
+                first: p(first),
+                last: p(last),
+            }))
+        };
+        assert_eq!(
+            split_set(&p("a.part02.rar")),
+            set("a.part01.rar", "a.part02.rar")
+        );
+        assert_eq!(
+            split_set(&p("b.part1.rar")),
+            set("b.part1.rar", "b.part1.rar")
+        );
+        assert_eq!(split_set(&p("c.rar")), Ok(None));
+        fs::remove_file(p("a.part01.rar")).unwrap();
+        assert_eq!(
+            split_set(&p("a.part02.rar")),
+            Err("Part 1 of “a” is missing".into())
+        );
+
+        // written by Info-ZIP: a.z01, a.z02, …, a.zip
+        let tools = available_tools();
+        if let (Some(zip), Some(_)) = (&tools.zip, &tools.sevenz) {
+            let noise: Vec<u8> = (0..200_000u32)
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            fs::write(p("noise"), &noise).unwrap();
+            let mut cmd = Command::new(zip);
+            cmd.args(["-q", "-0", "-s", "64k", "a.zip", "noise"]);
+            assert!(cmd.current_dir(&d).status().unwrap().success());
+            assert!(p("a.z01").is_file());
+            fs::create_dir(p("out")).unwrap();
+            let no = AtomicBool::new(false);
+            let got = extract(&p("a.zip"), &p("out"), &no).unwrap();
+            assert!(fs::read(got).unwrap() == noise);
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

@@ -63,7 +63,7 @@ First public version (0.1.0), not yet tagged.
   the selected track. Neighboring tracks preload only the selected view.
 - Follow playhead in the egui Inspector keeps zoomed waveforms and spectrograms centered during playback.
 - Background file operations with conflict resolution, undo, and identity checks;
-  trash integration; archive extract and compress; batch rename.
+  trash integration; archive extract (also split archives) and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.
 - Opt-in Git, Jujutsu, Breezy and Mercurial status.
 - Experimental GPUI edition behind the `gpui-ui` feature.

@@ -113,6 +113,8 @@ a release requirement.
 - **Archives**: Extract Here (smart: a single top-level item is extracted as-is, otherwise
   into a folder) and Compress… (zip, tar.gz, tar.xz, tar.zst, 7z) using the installed
   `bsdtar`, `tar`, `zip`, `unzip` or `7z`. These run as cancellable background jobs.
+  Split archives (`photos.zip.001`, `photos.part1.rar`) are extracted from any of their
+  parts, and a `.zip` with `.z01` from the `.zip`, as long as all parts are in one folder.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
