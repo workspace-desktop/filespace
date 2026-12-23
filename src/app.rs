@@ -1854,7 +1854,7 @@ impl CockpitApp {
                 self.toast(format!("Saved layout \"{name}\""));
             }
             Action::RunProgram(stamp) => {
-                let path = PathBuf::from(&stamp.path);
+                let path = stamp.path.clone();
                 if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
                     self.toast_err(format!(
                         "{} changed after you were asked; open it again to confirm",

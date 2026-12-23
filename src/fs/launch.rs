@@ -204,7 +204,7 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramSt
         .map_err(|e| e.to_string())?;
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     // (read again: changing the permissions changed its time)
-    let stamp = f.metadata().ok().and_then(|m| ProgramStamp::new(&path, &m));
+    let stamp = f.metadata().ok().map(|m| ProgramStamp::new(&path, &m));
     run_open_file(&f, &path)?;
     Ok(stamp)
 }
@@ -246,7 +246,7 @@ fn run_open_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
 /// change time, so a moved, replaced or modified file (even with its mtime reset) asks again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramStamp {
-    pub path: String,
+    pub path: PathBuf,
     pub dev: u64,
     pub ino: u64,
     pub ctime: i64,
@@ -254,30 +254,35 @@ pub struct ProgramStamp {
 }
 
 impl ProgramStamp {
-    /// `None` when the file is missing or its path is not UTF-8 (such files are never remembered).
+    /// `None` when the file is missing.
     pub fn of(path: &Path) -> Option<Self> {
         let path = std::path::absolute(path).ok()?;
-        Self::new(&path, &std::fs::metadata(&path).ok()?)
+        Some(Self::new(&path, &std::fs::metadata(&path).ok()?))
     }
 
-    fn new(absolute: &Path, m: &std::fs::Metadata) -> Option<Self> {
+    fn new(absolute: &Path, m: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        Some(ProgramStamp {
-            path: absolute.to_str()?.to_owned(),
+        ProgramStamp {
+            path: absolute.to_owned(),
             dev: m.dev(),
             ino: m.ino(),
             ctime: m.ctime(),
             ctime_nsec: m.ctime_nsec(),
-        })
+        }
     }
 }
 
 /// Programs the user has confirmed running, oldest first, bounded to [`MAX_APPROVED`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct ApprovedPrograms(Vec<ProgramStamp>);
+pub struct ApprovedPrograms(#[serde(serialize_with = "savable")] Vec<ProgramStamp>);
 
 const MAX_APPROVED: usize = 256;
+
+/// JSON can't hold a path that is not UTF-8: such a program is asked about again next time.
+fn savable<S: serde::Serializer>(programs: &[ProgramStamp], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(programs.iter().filter(|p| p.path.to_str().is_some()))
+}
 
 impl ApprovedPrograms {
     pub fn contains(&self, stamp: &ProgramStamp) -> bool {
@@ -330,8 +335,7 @@ pub fn open_default(
         // executable, replaced or modified since the user was asked has a different stamp.
         let failed = |e: std::io::Error| format!("{}: {e}", path.display());
         let f = open_regular_file(&path).map_err(failed)?;
-        let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?)
-            .ok_or("Programs whose path is not valid UTF-8 can't be run from Cockpit")?;
+        let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?);
         if !approved.contains(&stamp) {
             return Ok(Some(stamp));
         }
@@ -1589,6 +1593,7 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -1951,7 +1956,9 @@ mod tests {
     fn executable_appimage_runs_directly_with_literal_path_and_parent_cwd() {
         let dir = std::env::temp_dir().join(format!("cockpit-appimage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
+        let app = dir.join(OsStr::from_bytes(
+            b"My app $(not-a-command); 'caf\xe9'.aPpImAgE",
+        ));
         std::fs::write(
             &app,
             "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"${0%/*}\" > launched.tmp && mv launched.tmp launched\n",
@@ -2041,6 +2048,16 @@ mod tests {
             approved
         );
 
+        // A path that JSON can't hold counts until Cockpit is closed; the others are still saved.
+        let mut odd = approved.clone();
+        let stamp = ProgramStamp {
+            path: dir.join(OsStr::from_bytes(b"caf\xe9.AppImage")),
+            ..stamp
+        };
+        odd.approve(stamp.clone());
+        assert!(odd.contains(&stamp));
+        assert_eq!(serde_json::to_string(&odd).unwrap(), json);
+
         // Modified in place (ctime changes), or replaced by another file at the same path: ask again.
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&app, "#!/bin/sh\necho changed\n").unwrap();
@@ -2057,7 +2074,7 @@ mod tests {
         // Bounded, dropping the oldest approvals first.
         for i in 0..MAX_APPROVED + 10 {
             approved.approve(ProgramStamp {
-                path: format!("/x/{i}"),
+                path: format!("/x/{i}").into(),
                 dev: 0,
                 ino: i as u64,
                 ctime: 0,
@@ -2065,14 +2082,14 @@ mod tests {
             });
         }
         assert_eq!(approved.0.len(), MAX_APPROVED);
-        assert_eq!(approved.0[0].path, "/x/10");
+        assert_eq!(approved.0[0].path, Path::new("/x/10"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn program_approvals_merge_across_windows() {
         let s = |i: u64| ProgramStamp {
-            path: format!("/x/{i}"),
+            path: format!("/x/{i}").into(),
             dev: 0,
             ino: i,
             ctime: 0,
