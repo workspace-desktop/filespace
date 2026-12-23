@@ -717,11 +717,18 @@ impl<T: Storable> Store<T> {
             problems.push(format!("could not be locked ({e})"));
         }
         let mut rewrite = false;
+        let backup = read_backup(&path).and_then(|b| Some(parse_lenient::<T>(&b, None).ok()?.0));
         let value = match std::fs::read(&path) {
-            Ok(text) => match parse_lenient::<T>(&text, None) {
+            Ok(text) => match parse_lenient(&text, backup.as_ref()) {
                 Ok((value, false)) => value,
                 Ok((value, true)) => {
-                    problems.push("had entries that were not recognized and were reset".into());
+                    let now = match &backup {
+                        Some(_) => "taken from the backup",
+                        None => "reset",
+                    };
+                    problems.push(format!(
+                        "had entries that were not recognized and were {now}"
+                    ));
                     if writable {
                         match keep_aside(&path) {
                             Ok(aside) => {
@@ -739,8 +746,6 @@ impl<T: Storable> Store<T> {
                 }
                 Err(e) => {
                     problems.push(format!("could not be read ({e})"));
-                    let backup =
-                        read_backup(&path).and_then(|b| Some(parse_lenient::<T>(&b, None).ok()?.0));
                     problems.push(
                         if backup.is_some() {
                             "the backup was loaded"
@@ -863,21 +868,16 @@ fn write_merged<T: Storable>(
     let _lock = lock_file(path)?;
     let mut damaged = false;
     let theirs = match std::fs::read(path) {
-        // fields this version cannot read count as unchanged, not as removed
-        Ok(text) => match parse_lenient::<T>(&text, Some(base)) {
-            Ok((v, lossy)) => {
-                if lossy {
-                    // keep what we cannot read before the .bak copy replaces the backup
-                    keep_aside(path)?;
-                }
-                Some(v)
-            }
-            Err(_) => {
+        Ok(text) => {
+            // what this version cannot read counts as it last was, not as removed
+            let good = left.last_good(path);
+            let (theirs, lossy) = parse_lenient(&text, Some(&good)).unwrap_or((good, true));
+            if lossy {
                 keep_aside(path)?;
                 damaged = true;
-                Some(left.last_good(path))
             }
-        },
+            Some(theirs)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -1419,6 +1419,28 @@ mod tests {
     }
 
     #[test]
+    fn damaged_entries_come_from_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("userdata.json");
+        let starred = |path: &str| UserData {
+            starred: vec![path.into()],
+            ..Default::default()
+        };
+        save_json(&path, &starred("/kept")).unwrap();
+        save_json(&path, &UserData::default()).unwrap(); // the starred version becomes .bak
+        std::fs::write(&path, r#"{"starred": 7, "recents": ["/r"]}"#).unwrap();
+        let (mut store, loaded) = Store::<UserData>::open(path.clone(), &Writer::spawn(), true);
+        assert!(loaded.rewrite && loaded.message.unwrap().contains("backup"));
+        let expected = UserData {
+            recents: vec!["/r".into()],
+            ..starred("/kept")
+        };
+        assert_eq!(loaded.value, expected);
+        save_now(&mut store, &loaded.value);
+        assert_eq!(on_disk::<UserData>(&path), expected);
+    }
+
+    #[test]
     fn unreadable_file_is_never_overwritten() {
         let dir = temp_dir("eio");
         let p = dir.join("userdata.json");
@@ -1538,32 +1560,33 @@ mod tests {
             starred.sort();
             starred
         };
-        let dir = temp_dir("damaged-meanwhile");
-        let file = dir.join("userdata.json");
-        let ((mut a, _, user_a, _), (mut b, _, user_b, _)) =
-            (Stores::open(&dir), Stores::open(&dir));
-        let (mut user_a, mut user_b) = (user_a.value, user_b.value);
-        star(&mut b, &mut user_b, "/b1");
-        star(&mut a, &mut user_a, "/a1");
+        for damaged in ["{ damaged", r#"{"starred": 7}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let file = dir.join("userdata.json");
+            let ((mut a, _, user_a, _), (mut b, _, user_b, _)) =
+                (Stores::open(dir), Stores::open(dir));
+            let (mut user_a, mut user_b) = (user_a.value, user_b.value);
+            star(&mut b, &mut user_b, "/b1");
+            star(&mut a, &mut user_a, "/a1");
 
-        // this window saved last, so the backup is older than what it knows
-        std::fs::write(&file, "{ damaged").unwrap();
-        star(&mut a, &mut user_a, "/a2");
-        assert_eq!(starred(&dir), ["/a1", "/a2", "/b1"].map(PathBuf::from));
+            // this window saved last, so the backup is older than what it knows
+            std::fs::write(&file, damaged).unwrap();
+            star(&mut a, &mut user_a, "/a2");
+            assert_eq!(starred(dir), ["/a1", "/a2", "/b1"].map(PathBuf::from));
 
-        // the other one saved since: the backup has what it saved before the damage
-        star(&mut b, &mut user_b, "/b2");
-        star(&mut b, &mut user_b, "/b3");
-        std::fs::write(&file, "{ damaged").unwrap();
-        star(&mut a, &mut user_a, "/a3");
-        let known = ["/a1", "/a2", "/a3", "/b1", "/b2"];
-        assert_eq!(starred(&dir), known.map(PathBuf::from));
+            // the other one saved since: the backup has what it saved before the damage
+            star(&mut b, &mut user_b, "/b2");
+            star(&mut b, &mut user_b, "/b3");
+            std::fs::write(&file, damaged).unwrap();
+            star(&mut a, &mut user_a, "/a3");
+            let known = ["/a1", "/a2", "/a3", "/b1", "/b2"];
+            assert_eq!(starred(dir), known.map(PathBuf::from));
 
-        // both damaged files were kept, and neither became the backup
-        assert_eq!(kept_aside(&dir).len(), 2);
-        let backup = std::fs::read(file.with_extension("json.bak")).unwrap();
-        assert!(parse_lenient::<UserData>(&backup, None).is_ok());
-        let _ = std::fs::remove_dir_all(dir);
+            // both damaged files were kept, and neither became the backup
+            assert_eq!(kept_aside(dir).len(), 2);
+            on_disk::<UserData>(&file.with_extension("json.bak"));
+        }
     }
 
     #[test]

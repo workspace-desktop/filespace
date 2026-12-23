@@ -270,8 +270,9 @@ Configuration lives in `~/.config/cockpit/`:
 | `userdata.json` | Bookmarks, recents, layouts, folder view rules |
 | `session.json` | Last workspace |
 
-Saves are atomic, and a `.bak` copy of the previous version is kept. If a file is damaged,
-Cockpit copies it to `<file>.invalid-<time>` and goes on with the `.bak` copy.
+Saves are atomic, and a `.bak` copy of the previous version is kept. If a file or an entry in it
+is damaged, Cockpit copies the file to `<file>.invalid-<time>` and takes what can't be read from
+the `.bak` copy.
 
 Several windows can change options and bookmarks at the same time: a save keeps what the
 other windows changed. Only the window opened first saves its tabs for the next start. The
