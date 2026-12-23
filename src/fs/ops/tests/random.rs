@@ -712,10 +712,10 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
                 let complete = text.lines().count() == 3 && text.ends_with('\n');
                 assert!(complete, "{log}\n  DAMAGED RECORD {p:?} {text:?}");
             }
-            assert!(
-                !p.to_string_lossy().contains(".cockpit-"),
-                "{log}\n  LEFT BEHIND {p:?}"
-            );
+            // (what an earlier run left when it was killed is an item like any other)
+            let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
+            let temporary = name.contains(".cockpit-") && name.contains(&own);
+            assert!(!temporary, "{log}\n  LEFT BEHIND {p:?}");
             // (a file another program was still writing may be copied unfinished)
             assert!(
                 !matches!(i, Item::Other(Some(n)) if had.contains(n)),
