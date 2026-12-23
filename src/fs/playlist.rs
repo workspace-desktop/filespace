@@ -2,7 +2,7 @@
 //! itself, or a list of songs or channels to choose from.
 use crate::fs::web::Address;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,8 +14,10 @@ pub const SIZE_LIMIT: usize = 8 * 1024 * 1024;
 const ENTRY_LIMIT: usize = 20_000;
 /// Hosts read from a stream. The question only names the first ones.
 pub const HOST_LIMIT: usize = 32;
-/// Local playlists read for one stream: one for each quality and language.
-const PART_LIMIT: usize = 32;
+/// Local playlists read for one stream, one for each quality and language, and their size
+/// together.
+const PART_LIMIT: usize = 500;
+const PARTS_SIZE_LIMIT: usize = 4 * SIZE_LIMIT;
 /// Named where a stream leads to a place that is not clear.
 const UNKNOWN_HOST: &str = "an unknown address";
 /// Longest `name:password@host:port` read from a stream.
@@ -88,15 +90,16 @@ pub fn is_playlist_name(path: &Path) -> bool {
 
 /// Read a playlist file. `None` when it is not one, or lists nothing.
 pub fn read(path: &Path) -> Option<Playlist> {
-    read_each(path, |_, _| ())
+    Some(read_each(path, |_, _| ())?.0)
 }
 
-/// [`read`], which also hands over the playlists of a stream as they were read, itself first.
-fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<Playlist> {
+/// [`read`], which also hands over the playlists of a stream as they were read, itself first,
+/// and tells whether there was more than the limits allow.
+fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<(Playlist, bool)> {
     if !is_playlist_name(path) {
         return None;
     }
-    let (bytes, cut) = read_start(path)?;
+    let (bytes, mut cut) = read_start(path, SIZE_LIMIT)?;
     let origin = Origin::Folder(path.parent()?);
     let mut playlist = parse(&bytes, origin)?;
     match &mut playlist {
@@ -108,11 +111,16 @@ fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<Playlis
         Playlist::Stream(hosts) => {
             let text = decode(&bytes);
             stream(path, &text);
-            for part in stream_parts(&text, origin) {
-                if let Some((bytes, _)) = read_start(&part) {
+            let parts = stream_parts(&text, origin);
+            cut |= parts.len() > PART_LIMIT;
+            let mut left = PARTS_SIZE_LIMIT;
+            for part in parts.iter().take(PART_LIMIT) {
+                if let Some((bytes, more)) = read_start(part, left.min(SIZE_LIMIT)) {
+                    cut |= more;
+                    left -= bytes.len();
                     let text = decode(&bytes);
                     stream_hosts(&text, hosts);
-                    stream(&part, &text);
+                    stream(part, &text);
                 }
             }
             // The player reads on to the end. (A stream without hosts plays without the web at
@@ -122,21 +130,25 @@ fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<Playlis
             }
         }
     }
-    Some(playlist)
+    Some((playlist, cut))
 }
 
 /// Copy the playlists of a stream for the player, which reads them again and again. What the
 /// user agreed to connect to then holds, whatever happens to the files. Returns the copy, which
-/// lasts as long as its folder. `None` when the file names no servers.
+/// lasts as long as its folder. `None` when the file names no servers: such a stream plays from
+/// its own files, so a recording that still grows goes on.
 pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, PathBuf)>, String> {
     let mut files = Vec::new();
     let playlist = read_each(path, |path, text| {
         files.push((path.to_path_buf(), text.to_owned()));
     });
     match playlist {
-        Some(Playlist::Stream(hosts)) if !hosts.is_empty() => {
+        Some((Playlist::Stream(hosts), cut)) if !hosts.is_empty() => {
             if hosts != agreed {
                 return Err("It leads to other servers than before. Select it again.".into());
+            }
+            if cut {
+                return Err("It is too long to check where it leads".into());
             }
         }
         _ => return Ok(None),
@@ -153,35 +165,36 @@ pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, Pa
         0 => folder.path().join(path.file_name().unwrap_or_default()),
         _ => parts.join(format!("{n}.m3u8")),
     };
+    let names = files.iter().enumerate();
+    let numbers: HashMap<&Path, usize> = names.map(|(n, (file, _))| (&**file, n)).collect();
     for (n, (file, text)) in files.iter().enumerate() {
         let origin = Origin::Folder(file.parent().unwrap_or(Path::new("/")));
-        let text = with_full_paths(text, origin, |target, playlist| {
-            match files.iter().position(|(file, _)| file == target) {
-                Some(n) => copy(n),
-                // Not read, so nobody knows where it leads.
-                None if playlist => parts.join("unread.m3u8"),
-                None => target.to_path_buf(),
-            }
+        let text = with_full_paths(text, origin, |playlist| match numbers.get(playlist) {
+            Some(n) => copy(*n),
+            // Not found, or deeper than a stream goes. Nobody knows where it would lead.
+            None => parts.join("unread.m3u8"),
         });
-        let text = text.ok_or("Cannot play a stream from a folder with such a name")?;
+        let mut text = text.ok_or("Cannot play a stream from a folder with such a name")?;
+        // A copy does not grow, so the player need not wait for more.
+        text += "#EXT-X-ENDLIST\n";
         std::fs::write(copy(n), text).map_err(failed)?;
     }
     let first = copy(0);
     Ok(Some((folder, first)))
 }
 
-/// A stream that can be read from another folder. `to` gets each file it names, and whether
-/// that is a playlist. `None` when a playlist cannot hold a path.
-fn with_full_paths(
-    text: &str,
-    origin: Origin,
-    to: impl Fn(&Path, bool) -> PathBuf,
-) -> Option<String> {
+/// A stream that can be read from another folder, with the other playlists it names replaced by
+/// what `copy` says. `None` when a playlist cannot hold a path.
+fn with_full_paths(text: &str, origin: Origin, copy: impl Fn(&Path) -> PathBuf) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     for (line, target) in stream_lines(text) {
         match target.map(|(target, playlist)| (target, playlist, locate(target, origin))) {
             Some((target, playlist, Source::File(path))) => {
-                let path = to(&path, playlist || is_playlist_name(&path));
+                let path = if playlist || is_playlist_name(&path) {
+                    copy(&path).into()
+                } else {
+                    path
+                };
                 // Anything else could end the line or the quotes, and go on with an address.
                 let path = path
                     .to_str()
@@ -200,30 +213,33 @@ fn with_full_paths(
     Some(out)
 }
 
-/// The whole lines in the first [`SIZE_LIMIT`] of a file, and whether there are more.
-fn read_start(path: &Path) -> Option<(Vec<u8>, bool)> {
+/// The whole lines in the first `limit` bytes of a file, and whether there are more.
+fn read_start(path: &Path, limit: usize) -> Option<(Vec<u8>, bool)> {
     let mut bytes = Vec::new();
     crate::fs::launch::open_regular_file(path)
         .ok()?
-        .take(SIZE_LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    let cut = bytes.len() > SIZE_LIMIT;
+    let cut = bytes.len() > limit;
     if cut {
         let end = bytes.iter().rposition(|b| matches!(b, b'\n' | b'\r'));
-        bytes.truncate(end.unwrap_or(SIZE_LIMIT));
+        bytes.truncate(end.unwrap_or(limit));
     }
     Some((bytes, cut))
 }
 
-/// The local playlists that a stream is made of.
-fn stream_parts(text: &str, origin: Origin) -> Vec<PathBuf> {
+/// The local playlists that a stream is made of, up to one more than [`PART_LIMIT`].
+fn stream_parts(text: &str, origin: Origin) -> Vec<Box<Path>> {
+    let mut known = HashSet::new();
     let targets = stream_lines(text).filter_map(|(_, target)| target);
     let parts = targets.filter_map(|(target, playlist)| match locate(target, origin) {
-        Source::File(path) if playlist || is_playlist_name(&path) => Some(path.into()),
+        Source::File(path) if playlist || is_playlist_name(&path) => {
+            known.insert(path.clone()).then_some(path)
+        }
         _ => None,
     });
-    parts.take(PART_LIMIT).collect()
+    parts.take(PART_LIMIT + 1).collect()
 }
 
 /// The lines of a stream with what each one leads to, and whether its tag calls that another
@@ -657,7 +673,7 @@ mod tests {
                  #EXT-X-STREAM-INF:BANDWIDTH=1\n{}\n{unread}\n\
                  #EXT-X-STREAM-INF:BANDWIDTH=2\n# with any name\n{}\n\
                  #EXT-X-STREAM-INF:BANDWIDTH=3\n{unread}\n\
-                 #EXTINF:4,1.ts\n{dir}/1.ts\nhttps://cdn.test/2.ts\n",
+                 #EXTINF:4,1.ts\n{dir}/1.ts\nhttps://cdn.test/2.ts\n#EXT-X-ENDLIST\n",
                 part("1.m3u8"),
                 part("2.m3u8"),
                 part("3.m3u8"),
@@ -666,7 +682,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read_to_string(part("2.m3u8")).unwrap(),
-            format!("{dir}/low/../3.ts\nhttp://low.test/4.ts\n")
+            format!("{dir}/low/../3.ts\nhttp://low.test/4.ts\n#EXT-X-ENDLIST\n")
         );
         assert_eq!(read(&copy), Some(Playlist::Stream(hosts.to_vec())));
 
@@ -676,6 +692,39 @@ mod tests {
         std::fs::write(&main, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n1.ts\n").unwrap();
         assert!(copy_stream(&main, &hosts).unwrap().is_none());
         assert!(copy_stream(&at("none.m3u8"), &hosts).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stream_of_many_parts_plays_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("a.m3u8");
+        let write = |parts: usize, size: u64| {
+            let mut text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n".to_owned();
+            for n in 0..parts {
+                text += &format!("#EXT-X-STREAM-INF:BANDWIDTH={n}\n{n}\n{n}\n");
+                let part = dir.path().join(n.to_string());
+                std::fs::write(&part, "http://a.test/1.ts\n").unwrap();
+                let part = std::fs::File::options().write(true).open(part).unwrap();
+                if size > 0 {
+                    part.set_len(size).unwrap();
+                }
+            }
+            std::fs::write(&main, text).unwrap();
+            let Some(Playlist::Stream(hosts)) = read(&main) else {
+                panic!("not a stream")
+            };
+            (copy_stream(&main, &hosts), hosts)
+        };
+        let known = ["a.test".to_owned()];
+        let (copy, hosts) = write(PART_LIMIT, 0);
+        assert_eq!(hosts, known);
+        let (_folder, copy) = copy.unwrap().unwrap();
+        assert!(!std::fs::read_to_string(copy).unwrap().contains("unread"));
+        for (parts, size) in [(PART_LIMIT + 1, 0), (5, 7 << 20)] {
+            let (copy, hosts) = write(parts, size);
+            assert_eq!(hosts, [known[0].as_str(), UNKNOWN_HOST]);
+            assert!(copy.unwrap_err().contains("too long"));
+        }
     }
 
     #[test]
