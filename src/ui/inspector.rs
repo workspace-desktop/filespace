@@ -1871,7 +1871,8 @@ fn web_item(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared) {
             state.playback.player = None;
             let gate = match sh.cfg.web_access {
                 WebAccess::Off => Gate::Off,
-                _ => Gate::Ask,
+                WebAccess::Allow => Gate::Press,
+                WebAccess::Ask => Gate::Ask,
             };
             match state.web.ask(ui, sh, rect, &hosts, Some(&address), gate) {
                 Some(Choice::Connect) => state.web.connect(&ctx),
@@ -1951,7 +1952,7 @@ fn show_list_online(state: &mut InspectorState) {
 }
 
 /// A formatted Markdown file. Pictures from the web wait for a click, except those from the
-/// address the user opened.
+/// address the user opened, unless web media was turned off since.
 fn markdown_view(
     ui: &mut egui::Ui,
     state: &mut InspectorState,
@@ -1977,7 +1978,8 @@ fn markdown_view(
         document.disconnect(&ctx, text, origin);
     } else if document.web().waiting > 0 {
         let mut hosts = document.web().hosts.clone();
-        if let Some(address) = &address {
+        let stopped = state.web.item.as_ref().is_some_and(|item| item.stopped);
+        if let Some(address) = address.as_ref().filter(|_| !stopped) {
             let own = address.host();
             if sh.cfg.web_access == WebAccess::Allow {
                 document.load_from(&ctx, text, origin, &hosts);

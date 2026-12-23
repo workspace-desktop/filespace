@@ -26,6 +26,8 @@ pub struct Item {
     stream: bool,
     /// How often one server led to the next.
     moves: usize,
+    /// Web media was turned off while it was open. Turned on again, it waits for a click.
+    pub stopped: bool,
 }
 
 pub enum Step {
@@ -55,6 +57,7 @@ impl Item {
             step: Step::Ask,
             stream: false,
             moves: 0,
+            stopped: false,
         }
     }
 
@@ -187,9 +190,10 @@ impl WebState {
             self.started = None;
         }
         let item = self.item.as_mut()?;
+        item.stopped |= cfg.web_access == WebAccess::Off;
         item.poll();
         match (&item.step, cfg.web_access) {
-            (Step::Ask, WebAccess::Allow) => item.connect(ctx),
+            (Step::Ask, WebAccess::Allow) if !item.stopped => item.connect(ctx),
             // Turned off meanwhile: end the connection, and offer no new one after an error.
             // A finished download needs none.
             (
@@ -208,6 +212,7 @@ impl WebState {
 
     pub fn connect(&mut self, ctx: &egui::Context) {
         if let Some(item) = &mut self.item {
+            item.stopped = false;
             item.connect(ctx);
         }
     }
@@ -558,6 +563,23 @@ mod tests {
             cfg.web_access = WebAccess::Ask;
             assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press, "a new click");
         }
+
+        // Even where addresses connect without a question.
+        web.open(Address::parse("https://example.test/a.mp4").unwrap());
+        for (access, playing) in [
+            (WebAccess::Allow, true),
+            (WebAccess::Off, false),
+            (WebAccess::Allow, false),
+        ] {
+            cfg.web_access = access;
+            web.advance(&ctx, &cfg);
+            let step = &web.item.as_ref().unwrap().step;
+            assert_eq!(matches!(step, Step::Ready(Ok(Fetched::Media))), playing);
+        }
+        web.connect(&ctx);
+        web.advance(&ctx, &cfg);
+        let item = web.item.as_ref().unwrap();
+        assert!(matches!(item.step, Step::Ready(Ok(Fetched::Media))) && !item.stopped);
     }
 
     #[test]
