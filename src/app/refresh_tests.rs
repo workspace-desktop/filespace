@@ -690,6 +690,32 @@ fn keys_are_for_the_dialog_in_front() {
     frame(&mut app, text("p"));
     assert_eq!(path(&app), "/tmp");
 
+    // a field that opens together with a dialog, or behind it, is ready to be typed in afterwards
+    for (rename, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+        if behind {
+            open(&mut app);
+        }
+        let tab = app.ws.tab_mut();
+        tab.location_edit = (!rename).then(|| ("/".into(), true));
+        tab.rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        if behind {
+            frame(&mut app, None);
+        } else {
+            open(&mut app);
+        }
+        close(&mut app);
+        frame(&mut app, text("x"));
+        match &app.ws.tab().rename {
+            Some(name) => assert_eq!(name.text, "x.txt", "behind: {behind}"),
+            None => assert_eq!(path(&app), "x", "behind: {behind}"),
+        }
+    }
+    app.ws.tab_mut().rename = None;
+
     // with a path field open in two panels, the one that had the keyboard gets it back
     let tab = Tab::new(app.ws.tab().location.clone(), app.ws.tab().prefs.clone());
     let tabs = [app.ws.tab().id, tab.id];

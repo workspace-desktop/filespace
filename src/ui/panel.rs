@@ -1085,7 +1085,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let id = Id::new(("location-text", tid));
         let waits = views::waits_for_dialog(ui, id);
         let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut response = egui::TextEdit::singleline(&mut text)
+        let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
             .margin(vec2(10., 0.))
@@ -1093,12 +1093,8 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
         if first {
-            response.response.request_focus();
-            response.state.cursor.set_char_range(Some(CCursorRange::two(
-                CCursor::new(0),
-                CCursor::new(text.chars().count()),
-            )));
-            response.state.store(ui.ctx(), id);
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
         }
         let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {

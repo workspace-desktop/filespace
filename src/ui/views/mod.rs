@@ -677,22 +677,44 @@ fn behind_dialog(ui: &Ui) -> bool {
     !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
 }
 
-/// Does the text field `id` have to wait for a dialog in front of it? egui takes the focus away
-/// from the field then. If it had the focus before, it gets it back here after that.
+/// What a text field gets back once the dialog in front of it is gone: whether it had the focus,
+/// and while it waits, its selection. egui takes both away from it.
+type BeforeDialog = (bool, Option<egui::text_edit::TextEditState>);
+
+/// Does the text field `id` have to wait for a dialog in front of it? Call this in every frame,
+/// before it is drawn: it also gives the keyboard back to the field after that.
 pub fn waits_for_dialog(ui: &Ui, id: Id) -> bool {
     let waits = behind_dialog(ui);
     let has_focus = ui.memory(|m| m.has_focus(id));
-    let gets_it_back = ui.data_mut(|d| {
-        let (waited, had_focus) = d.get_temp_mut_or_default::<(bool, bool)>(id.with("waits"));
-        if !waits {
-            *had_focus = has_focus || (*waited && *had_focus);
+    let state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    let back = ui.data_mut(|d| {
+        let (focus, before): &mut BeforeDialog = d.get_temp_mut_or_default(id.with("waits"));
+        if waits {
+            before.get_or_insert(state);
+            return None;
         }
-        std::mem::replace(waited, waits) && !waits && *had_focus
+        *focus = has_focus || (before.is_some() && *focus);
+        before.take().filter(|_| *focus)
     });
-    if gets_it_back {
+    if let Some(state) = back {
         ui.memory_mut(|m| m.request_focus(id));
+        state.store(ui.ctx(), id);
     }
     waits
+}
+
+/// Give the text field `id` the keyboard, with this selected: now, or once the dialog in front of
+/// it is gone.
+pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    state.cursor.set_char_range(Some(selected));
+    let waits = behind_dialog(ui);
+    let before: BeforeDialog = (true, waits.then(|| state.clone()));
+    ui.data_mut(|d| d.insert_temp(id.with("waits"), before));
+    if !waits {
+        ui.memory_mut(|m| m.request_focus(id));
+        state.store(ui.ctx(), id);
+    }
 }
 
 /// Consume navigation key presses (arrows, PageUp/Down, Home/End) in order.
@@ -1453,11 +1475,8 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
                 _ => n,
             }
         };
-        let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
-        egui::TextEdit::store_state(ui.ctx(), id, st);
-        ui.ctx().memory_mut(|m| m.request_focus(id));
+        let stem = CCursorRange::two(CCursor::new(0), CCursor::new(stem));
+        give_keyboard(ui, id, stem);
         r.just_started = false;
     }
     let theme = sh.theme;
