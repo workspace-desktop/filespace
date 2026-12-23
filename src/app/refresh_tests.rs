@@ -689,6 +689,31 @@ fn keys_are_for_the_dialog_in_front() {
     frame(&mut app, None);
     frame(&mut app, text("p"));
     assert_eq!(path(&app), "/tmp");
+
+    // with a path field open in two panels, the one that had the keyboard gets it back
+    let tab = Tab::new(app.ws.tab().location.clone(), app.ws.tab().prefs.clone());
+    let tabs = [app.ws.tab().id, tab.id];
+    let axis = crate::workspace::Axis::Horizontal;
+    app.ws.split(app.ws.focused, tab, axis, false);
+    for typed in tabs {
+        for id in tabs {
+            app.tab_mut(id).unwrap().location_edit = Some(("/".into(), false));
+        }
+        frame(&mut app, None);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("location-text", typed))));
+        frame(&mut app, None);
+        open(&mut app);
+        close(&mut app);
+        frame(&mut app, text("x"));
+        let path = |t: &Tab| t.location_edit.clone().unwrap_or_default().0;
+        let typed_in: Vec<_> = app
+            .ws
+            .all_tabs()
+            .filter(|t| path(t).contains('x'))
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(typed_in, [typed]);
+    }
 }
 
 /// The offers to delete what cannot go to the Trash come by themselves, at any time, as do the

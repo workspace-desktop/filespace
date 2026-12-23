@@ -678,14 +678,18 @@ fn behind_dialog(ui: &Ui) -> bool {
 }
 
 /// Does the text field `id` have to wait for a dialog in front of it? egui takes the focus away
-/// from the field then. It gets it back here after that.
+/// from the field then. If it had the focus before, it gets it back here after that.
 pub fn waits_for_dialog(ui: &Ui, id: Id) -> bool {
     let waits = behind_dialog(ui);
-    let before = ui.data_mut(|d| {
-        let waited = d.get_temp_mut_or_default::<bool>(id.with("waits"));
-        std::mem::replace(waited, waits)
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    let gets_it_back = ui.data_mut(|d| {
+        let (waited, had_focus) = d.get_temp_mut_or_default::<(bool, bool)>(id.with("waits"));
+        if !waits {
+            *had_focus = has_focus || (*waited && *had_focus);
+        }
+        std::mem::replace(waited, waits) && !waits && *had_focus
     });
-    if before && !waits {
+    if gets_it_back {
         ui.memory_mut(|m| m.request_focus(id));
     }
     waits
