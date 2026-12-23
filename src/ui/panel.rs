@@ -1083,7 +1083,8 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let tid = tab.id;
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
-        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let waits = views::waits_for_dialog(ui, id);
+        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let mut response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
@@ -1099,14 +1100,14 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             )));
             response.state.store(ui.ctx(), id);
         }
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }
         if escape {
             response.response.surrender_focus();
         }
-        if !escape && (first || !response.response.clicked_elsewhere()) {
+        if !escape && (first || waits || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
             if enter && let Some(address) = crate::fs::web::Address::parse(&text) {
                 tab.location_edit = None;

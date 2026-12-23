@@ -574,6 +574,123 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     assert!(!from.join("cut").exists());
 }
 
+#[test]
+fn keys_are_for_the_dialog_in_front() {
+    const PROFILE: &str = "COCKPIT_TEST_DIALOG_KEYS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::keys_are_for_the_dialog_in_front",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let dir = profile.join("listing");
+    fs::create_dir(&dir).unwrap();
+    let [first, second] = ["1.txt", "2.txt"].map(|name| dir.join(name));
+    for path in [&first, &second] {
+        fs::write(path, "x").unwrap();
+    }
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 2);
+    app.egui_fonts = true;
+    crate::ui::install_fonts(&ctx);
+    app.bindings = app.cfg.keymap.bindings();
+    let tab = app.ws.tab_mut();
+    tab.selection.insert(first.clone());
+    tab.cursor = Some(first.clone());
+
+    let frame = |app: &mut CockpitApp, event: Option<egui::Event>| {
+        let input = egui::RawInput {
+            events: event.into_iter().collect(),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            app.draw(ui);
+        });
+        output.textures_delta.clear();
+        std::mem::take(&mut app.actions)
+    };
+    let press = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let open = |app: &mut CockpitApp| {
+        app.popup = Some(Popup::Dialog(Dialog::Message {
+            title: "Done".into(),
+            message: String::new(),
+        }));
+        frame(app, None);
+        assert!(frame(app, None).is_empty());
+    };
+    let close = |app: &mut CockpitApp| {
+        assert!(frame(app, Some(press(Key::Escape))).is_empty());
+        assert!(app.popup.is_none(), "Escape closes the dialog");
+        frame(app, None);
+    };
+    use egui::Key;
+
+    // the list has the arrow keys and Escape, but not while a dialog is open
+    frame(&mut app, None);
+    open(&mut app);
+    frame(&mut app, Some(press(Key::ArrowDown)));
+    close(&mut app);
+    assert_eq!(app.ws.tab().cursor.as_ref(), Some(&first));
+    assert!(app.ws.tab().selection.contains(&first));
+    frame(&mut app, Some(press(Key::ArrowDown)));
+    assert_eq!(app.ws.tab().cursor.as_ref(), Some(&second));
+
+    // a dialog that comes while a name is typed doesn't finish it
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: second.clone(),
+        text: "2.txt".into(),
+        just_started: true,
+    });
+    let text = |text: &str| Some(egui::Event::Text(text.into()));
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    open(&mut app);
+    close(&mut app);
+    frame(&mut app, text("w"));
+    let actions = frame(&mut app, Some(press(Key::Enter)));
+    let [Action::RenameMany(renamed)] = &actions[..] else {
+        panic!("{} actions", actions.len());
+    };
+    assert_eq!(renamed[..], [(second, "new.txt".to_string())]);
+
+    // nor do its Escape and Enter close the path field or go there
+    let path = |app: &CockpitApp| app.ws.tab().location_edit.clone().unwrap_or_default().0;
+    app.ws.tab_mut().location_edit = Some(("/".into(), true));
+    frame(&mut app, None);
+    frame(&mut app, text("/tm"));
+    open(&mut app);
+    close(&mut app);
+    open(&mut app);
+    assert!(frame(&mut app, Some(press(Key::Enter))).is_empty());
+    assert!(app.popup.is_none(), "Enter closes the dialog");
+    frame(&mut app, None);
+    frame(&mut app, text("p"));
+    assert_eq!(path(&app), "/tmp");
+}
+
 /// The offers to delete what cannot go to the Trash come by themselves, at any time, as do the
 /// questions of a running job.
 #[test]

@@ -663,12 +663,32 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 // ============================================================================ keyboard
 
 /// Keyboard input goes to the view only when its panel is focused, no text field has focus,
-/// no popup/menu is open and no inline rename is active.
+/// no dialog/popup/menu is open and no inline rename is active.
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
     focused
         && tab.rename.is_none()
         && !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
+        && !behind_dialog(ui)
+}
+
+/// Is a dialog open in front of this? The keys are for the dialog then.
+fn behind_dialog(ui: &Ui) -> bool {
+    !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+}
+
+/// Does the text field `id` have to wait for a dialog in front of it? egui takes the focus away
+/// from the field then. It gets it back here after that.
+pub fn waits_for_dialog(ui: &Ui, id: Id) -> bool {
+    let waits = behind_dialog(ui);
+    let before = ui.data_mut(|d| {
+        let waited = d.get_temp_mut_or_default::<bool>(id.with("waits"));
+        std::mem::replace(waited, waits)
+    });
+    if before && !waits {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    waits
 }
 
 /// Consume navigation key presses (arrows, PageUp/Down, Home/End) in order.
@@ -1417,6 +1437,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
     let first = r.just_started;
+    let waits = waits_for_dialog(ui, id);
     if first {
         let is_dir = r.path.is_dir();
         let n = r.text.chars().count();
@@ -1460,7 +1481,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
         )
         .inner;
     let resp = out.response.response;
-    if !first && resp.lost_focus() {
+    if !first && !waits && resp.lost_focus() {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         if let Some(r) = tab.rename.take() {
             let text = r.text.trim().to_string();
