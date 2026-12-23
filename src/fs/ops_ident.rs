@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
@@ -125,6 +125,88 @@ pub(super) fn mount_inside(
     mounts: &[std::path::PathBuf],
 ) -> Option<std::path::PathBuf> {
     mounts.iter().find(|m| m.starts_with(root)).cloned()
+}
+
+/// Identity (device, inode) of the folder just created at `p`. In a folder others can write to,
+/// something else could have taken the name already: only an empty folder can be ours.
+pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
+    let (dir, inside) = pin_dir(p)?;
+    if fs::read_dir(&inside)?.next().is_some() {
+        return Err(taken());
+    }
+    dir.metadata().map(|m| (m.dev(), m.ino()))
+}
+
+/// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,
+/// inode). In a folder others can write to, another folder of the user could get its name at any
+/// moment: the folder is opened once, and everything is deleted through the open folder. Refused
+/// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
+pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
+    let (dir, inside) = pin_dir(p)?;
+    let m = dir.metadata()?;
+    let id = (m.dev(), m.ino());
+    if expected.is_some_and(|e| e != id) {
+        return Err(taken());
+    }
+    // The whole tree is checked for mounts before anything goes. With `force`, folders are then
+    // made writable (on the item's own file system only) unless a mount (or another error) was
+    // found, and the check is repeated over the folders that were unreadable before.
+    match super::ops::refuse_other_fs(p) {
+        Err(e) if force && e.kind() == ErrorKind::PermissionDenied => {}
+        r => r?,
+    }
+    if force {
+        make_dirs_writable(&inside, &m);
+        super::ops::refuse_other_fs(p)?;
+    }
+    if !fs::symlink_metadata(p).is_ok_and(|m| (m.dev(), m.ino()) == id) {
+        return Err(taken()); // (the check may have been about something else)
+    }
+    for e in fs::read_dir(&inside)? {
+        let e = e?;
+        let gone = if e.file_type()?.is_dir() {
+            fs::remove_dir_all(e.path())
+        } else {
+            fs::remove_file(e.path())
+        };
+        match gone {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            r => r?,
+        }
+    }
+    // (never removes a folder that has something in it)
+    fs::remove_dir(p)
+}
+
+/// Open the folder `p` (not through a symlink) and return it with a path that leads to exactly
+/// this folder, whatever `p` names later.
+fn pin_dir(p: &Path) -> io::Result<(File, std::path::PathBuf)> {
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(p)?;
+    let inside = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
+    Ok((dir, inside))
+}
+
+fn taken() -> io::Error {
+    io::Error::other("Another item has taken its place; nothing was deleted")
+}
+
+/// Make `p` (with metadata `m`) and the folders below it on the same file system writable.
+fn make_dirs_writable(p: &Path, m: &fs::Metadata) {
+    let _ = fs::set_permissions(
+        p,
+        fs::Permissions::from_mode(m.permissions().mode() | 0o700),
+    );
+    for e in fs::read_dir(p).into_iter().flatten().flatten() {
+        if let Ok(sub) = fs::symlink_metadata(e.path())
+            && sub.is_dir()
+            && sub.dev() == m.dev()
+        {
+            make_dirs_writable(&e.path(), &sub);
+        }
+    }
 }
 
 /// fsync a directory so the entries created in it are durable.

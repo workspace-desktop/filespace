@@ -673,43 +673,12 @@ fn summarize(errors: Vec<String>) -> Result<(), String> {
 }
 
 /// Remove a file, symlink or folder tree (never following symlinks), making read-only
-/// folders writable when needed.
+/// folders writable when needed (they are common in trashed trees).
 pub(super) fn remove_tree_force(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
-    if !m.is_dir() {
+    if !fs::symlink_metadata(p)?.is_dir() {
         return fs::remove_file(p);
     }
-    // The whole tree is checked for mounts before anything goes. Unless a mount (or another
-    // error) was found, folders are then made writable (on the item's own file system only;
-    // read-only folders are common in trashed trees) and the check is repeated over the
-    // folders that were unreadable before.
-    match super::ops::refuse_other_fs(p) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
-        Err(e) => return Err(e),
-    }
-    make_dirs_writable(p, m.dev());
-    super::ops::refuse_other_fs(p)?;
-    fs::remove_dir_all(p)
-}
-
-/// Make the folders under `p` that are on file system `dev` writable (never another one).
-fn make_dirs_writable(p: &Path, dev: u64) {
-    let Ok(m) = fs::symlink_metadata(p) else {
-        return;
-    };
-    if !m.is_dir() || m.dev() != dev {
-        return;
-    }
-    let _ = fs::set_permissions(
-        p,
-        fs::Permissions::from_mode(m.permissions().mode() | 0o700),
-    );
-    if let Ok(rd) = fs::read_dir(p) {
-        for e in rd.flatten() {
-            make_dirs_writable(&e.path(), dev);
-        }
-    }
+    super::ops_ident::remove_dir_tree(p, None, true)
 }
 
 #[cfg(test)]

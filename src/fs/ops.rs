@@ -744,6 +744,9 @@ struct Copied {
 #[derive(Default)]
 struct Manifest {
     entries: Vec<Copied>,
+    /// Identity of the folder created for the copy, if the source is one. Without it a failed
+    /// copy isn't cleaned up.
+    folder: Option<(u64, u64)>,
 }
 
 struct CopyOut {
@@ -1466,7 +1469,7 @@ impl<'a> Runner<'a> {
         if !out.complete {
             // the source stays untouched; the partial copy is ours alone and goes away
             if out.created_root
-                && let Err(e) = remove_staging(&tmp)
+                && let Err(e) = remove_staging(&tmp, &out)
             {
                 self.err(
                     &tmp,
@@ -1476,7 +1479,7 @@ impl<'a> Runner<'a> {
             return Placed::failed();
         }
         if let Err(e) = rename_noreplace(&tmp, dst) {
-            let _ = remove_staging(&tmp);
+            let _ = remove_staging(&tmp, &out);
             if e.kind() == ErrorKind::AlreadyExists && !self.canceled() {
                 // appeared while copying: go through conflict resolution again
                 return self.transfer(src, dst, mv);
@@ -1613,14 +1616,14 @@ impl<'a> Runner<'a> {
         let out = self.copy_tree(src, &tmp, mv);
         if !out.complete {
             if out.created_root {
-                let _ = remove_staging(&tmp); // our own staging copy
+                let _ = remove_staging(&tmp, &out); // our own staging copy
             }
             return Placed::failed();
         }
         let swap = match self.swap_in(&tmp, dst, &old, permanent) {
             Ok(s) => s,
             Err(e) => {
-                let _ = remove_staging(&tmp);
+                let _ = remove_staging(&tmp, &out);
                 self.io_err(src, &e);
                 return Placed::failed();
             }
@@ -1720,7 +1723,7 @@ impl<'a> Runner<'a> {
                         let _ = rename_noreplace(&backup, dst);
                         return Err(e);
                     }
-                    if let Err(e) = remove_tree(&backup) {
+                    if let Err(e) = remove_tree(&backup, Some(*old)) {
                         self.err(
                             &backup,
                             format!("Could not remove the replaced item: {}", io_msg(&e)),
@@ -1776,6 +1779,9 @@ impl<'a> Runner<'a> {
             if let Err(e) = fs::create_dir(dst) {
                 self.io_err(src, &e);
                 return (false, false);
+            }
+            if rel.as_os_str().is_empty() {
+                man.folder = ident::made_dir(dst).ok();
             }
             // make sure we can fill it even if the source folder is read-only
             let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o700));
@@ -2253,7 +2259,8 @@ impl<'a> Runner<'a> {
             self.set_current(p);
             self.touch(p.parent());
             if self.verify(p, true) {
-                match remove_tree(p) {
+                let selected = self.selected.get(p).copied().flatten();
+                match remove_tree(p, selected) {
                     Ok(()) => self.progressed = true,
                     Err(e) => self.io_err(p, &e),
                 }
@@ -2707,21 +2714,23 @@ fn trash_msg(e: &trash::Error) -> String {
     }
 }
 
-/// Remove a file, symlink or folder tree. A folder that is, or contains, another mounted file
-/// system is refused: deleting through it would erase that file system's contents.
-fn remove_tree(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
-    if !m.is_dir() {
+/// Remove a file, symlink or folder tree; a folder only if it is still the `expected` one. A
+/// folder that is, or contains, another mounted file system is refused: deleting through it
+/// would erase that file system's contents.
+fn remove_tree(p: &Path, expected: Option<Ident>) -> io::Result<()> {
+    if !fs::symlink_metadata(p)?.is_dir() {
         return fs::remove_file(p);
     }
-    refuse_other_fs(p)?;
-    fs::remove_dir_all(p)
+    ident::remove_dir_tree(p, expected.map(|i| (i.dev, i.ino)), false)
 }
 
-/// Remove our own unfinished copy. It has the permissions of the original already, so its
-/// folders may be read-only.
-fn remove_staging(tmp: &Path) -> io::Result<()> {
-    super::trash::remove_tree_force(tmp)
+/// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
+/// already, so its folders may be read-only.
+fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
+    match out.man.folder {
+        Some(id) => ident::remove_dir_tree(tmp, Some(id), true),
+        None => fs::remove_file(tmp), // (never removes a folder)
+    }
 }
 
 /// Error if the folder `p` is or contains a mount point (see `ops_ident::other_fs_inside`).
@@ -4677,16 +4686,85 @@ mod tests {
             let e = refuse_other_fs(shm).unwrap_err();
             assert!(e.to_string().contains("mounted file system"), "{e}");
         }
-        assert!(remove_tree(&t.p("d")).is_ok() && !t.p("d").exists());
+        assert!(remove_tree(&t.p("d"), None).is_ok() && !t.p("d").exists());
         // an unreadable folder could hide a mount: nothing is deleted before it is checked
         write(&t.p("e/sibling"), "s");
         fs::create_dir(t.p("e/locked")).unwrap();
         fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o000)).unwrap();
         if fs::read_dir(t.p("e/locked")).is_err() {
-            assert!(remove_tree(&t.p("e")).is_err());
+            assert!(remove_tree(&t.p("e"), None).is_err());
             assert_eq!(read(&t.p("e/sibling")), "s");
         }
         fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn only_the_expected_folder_is_deleted() {
+        let t = TempDir::new("pinned");
+        let (tmp, theirs) = (t.p("tmp"), t.p("theirs"));
+        write(&theirs.join("sub/f"), "keep");
+        assert!(ident::made_dir(&theirs).is_err()); // (not empty: not the one just created)
+        fs::create_dir(&tmp).unwrap();
+        let id = ident::made_dir(&tmp).unwrap();
+        write(&tmp.join("ro/f"), "ours");
+        fs::set_permissions(tmp.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        // something else has the name now
+        fs::rename(&tmp, t.p("aside")).unwrap();
+        fs::rename(&theirs, &tmp).unwrap();
+        assert!(ident::remove_dir_tree(&tmp, Some(id), true).is_err());
+        fs::rename(&tmp, &theirs).unwrap();
+        symlink(&theirs, &tmp).unwrap();
+        assert!(ident::remove_dir_tree(&tmp, None, true).is_err());
+        assert_eq!(read(&theirs.join("sub/f")), "keep");
+        ident::remove_dir_tree(&t.p("aside"), Some(id), true).unwrap();
+        assert!(!t.p("aside").exists());
+    }
+
+    /// Another user of a shared folder can exchange the names of two folders at any moment.
+    #[test]
+    fn a_folder_exchanged_while_deleting_survives() {
+        let count = |dir: &Path, content: &[u8]| {
+            walkdir::WalkDir::new(dir)
+                .into_iter()
+                .flatten()
+                .filter(|e| e.file_type().is_file())
+                .filter(|e| fs::read(e.path()).is_ok_and(|c| c == content))
+                .count()
+        };
+        let mut deleted = 0;
+        for _ in 0..150 {
+            let t = TempDir::new("exchange");
+            let (tmp, theirs) = (t.p("tmp"), t.p("theirs"));
+            for i in 0..20 {
+                write(&tmp.join(format!("d{i}/f")), "ours");
+                write(&theirs.join(format!("d{i}/f")), "keep");
+            }
+            let m = fs::symlink_metadata(&tmp).unwrap();
+            let (a, b) = (cstr(&tmp).unwrap(), cstr(&theirs).unwrap());
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        // SAFETY: valid NUL-terminated strings that outlive the call
+                        unsafe {
+                            libc::renameat2(
+                                libc::AT_FDCWD,
+                                a.as_ptr(),
+                                libc::AT_FDCWD,
+                                b.as_ptr(),
+                                libc::RENAME_EXCHANGE,
+                            )
+                        };
+                    }
+                });
+                std::thread::sleep(Duration::from_micros(200)); // (the exchanging has begun)
+                let _ = ident::remove_dir_tree(&tmp, Some((m.dev(), m.ino())), true);
+                stop.store(true, Ordering::Relaxed);
+            });
+            assert_eq!(count(&t.0, b"keep"), 20);
+            deleted += usize::from(count(&t.0, b"ours") == 0);
+        }
+        assert!(deleted > 0, "never deleted anything");
     }
 
     #[test]
@@ -4719,7 +4797,9 @@ mod tests {
             let dev = |p: &Path| fs::metadata(p).unwrap().dev();
             assert_eq!(dev(&d), dev(&d.join("sub/mnt")));
             assert_eq!(ident::other_fs_inside(&d).unwrap(), Some(d.join("sub/mnt")));
-            assert!(remove_tree(&d).is_err() && remove_tree(&d.join("sub/mnt")).is_err());
+            assert!(
+                remove_tree(&d, None).is_err() && remove_tree(&d.join("sub/mnt"), None).is_err()
+            );
             assert_eq!(read(&kept.join("f")), "keep");
             assert_eq!(read(&d.join("sibling")), "s");
             return;
@@ -4750,7 +4830,7 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         }
         assert_eq!(read(&t.p("kept/f")), "keep");
         // without the mount the folder is an ordinary one again
-        assert!(remove_tree(&t.p("d")).is_ok());
+        assert!(remove_tree(&t.p("d"), None).is_ok());
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------

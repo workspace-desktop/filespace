@@ -22,7 +22,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -241,10 +240,13 @@ fn extract_with(
             "No program to extract “{display}” was found (install bsdtar/libarchive or 7-Zip)"
         ));
     }
+    let made = super::ops_ident::made_dir(&tmp);
     let result = run_plans(&plans, cancel, || clear_dir(&tmp), false)
         .and_then(|()| place_extracted(&tmp, &dest_parent, &stem));
-    if result.is_err() {
-        let _ = remove_tree_force(&tmp);
+    if result.is_err()
+        && let Ok(id) = made
+    {
+        let _ = super::ops_ident::remove_dir_tree(&tmp, Some(id), true);
     }
     result
 }
@@ -861,37 +863,7 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 fn clear_dir(dir: &Path) {
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
-            let _ = remove_tree_force(&e.path());
-        }
-    }
-}
-
-/// Remove a file or folder tree without following symlinks, fixing up read-only folders
-/// (common in extracted archives) when removal is denied.
-fn remove_tree_force(p: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(p)?;
-    if !m.is_dir() {
-        return fs::remove_file(p);
-    }
-    fs::remove_dir_all(p).or_else(|_| {
-        make_dirs_writable(p);
-        fs::remove_dir_all(p)
-    })
-}
-
-fn make_dirs_writable(p: &Path) {
-    let Ok(m) = fs::symlink_metadata(p) else {
-        return;
-    };
-    if m.is_dir() {
-        let _ = fs::set_permissions(
-            p,
-            fs::Permissions::from_mode(m.permissions().mode() | 0o700),
-        );
-        if let Ok(rd) = fs::read_dir(p) {
-            for e in rd.flatten() {
-                make_dirs_writable(&e.path());
-            }
+            let _ = super::trash::remove_tree_force(&e.path());
         }
     }
 }
