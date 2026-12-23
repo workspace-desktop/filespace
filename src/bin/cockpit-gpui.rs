@@ -26,6 +26,8 @@ mod query;
 mod shell_theme;
 #[path = "../ui/mod.rs"]
 mod ui;
+#[path = "../window.rs"]
+mod window;
 #[path = "../workspace.rs"]
 mod workspace;
 fn main() {
