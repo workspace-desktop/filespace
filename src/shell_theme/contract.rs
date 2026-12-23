@@ -129,10 +129,8 @@ impl Look {
         let colors = self.images.iter().rev().map(|image| match image {
             Paint::Color(color) => *color,
             Paint::Gradient(degrees, stops) => {
-                let (right, up) = degrees.to_radians().sin_cos();
-                let (right, down) = (right * aspect, -up);
-                let along = (x - 0.5) * right + (y - 0.5) * down;
-                between(stops, along / (right.abs() + down.abs()) + 0.5)
+                let (right, down) = slope(*degrees, aspect);
+                between(stops, (x - 0.5) * right + (y - 0.5) * down + 0.5)
             }
         });
         colors.fold(self.background, |below, color| color.over(below))
@@ -168,17 +166,52 @@ impl Look {
         }
     }
 
-    /// Its colors from edge to edge.
+    /// Its colors from edge to edge, also those between stops that are close together.
     pub fn colors(&self) -> impl Iterator<Item = Rgba> {
-        const STEPS: usize = 16;
-        let steps = if self.is_flat() { 0 } else { STEPS };
-        let at = |step| step as f32 / STEPS as f32;
-        (0..=steps).flat_map(move |x| (0..=steps).map(move |y| self.at(at(x), at(y), 1.0)))
+        let across = || (0..=16).map(|step| step as f32 / 16.0);
+        let mut points = vec![(0.5, 0.5)];
+        if !self.is_flat() {
+            points.extend(across().flat_map(|x| across().map(move |y| (x, y))));
+        }
+        for image in &self.images {
+            let Paint::Gradient(degrees, stops) = image else {
+                continue;
+            };
+            let (right, down) = slope(*degrees, 1.0);
+            for ends in stops.windows(2) {
+                let (from, to) = (ends[0].0, ends[1].0);
+                // Two colors can meet right at a stop.
+                for part in [0.001, 0.25, 0.5, 0.75, 0.999] {
+                    let along = from + (to - from) * part - 0.5;
+                    // The points that are this far along are on one line.
+                    points.extend(across().map(|at| {
+                        let on_line = |by, along_line| 0.5 + (along - (at - 0.5) * along_line) / by;
+                        if down.abs() > right.abs() {
+                            (at, on_line(down, right))
+                        } else {
+                            (on_line(right, down), at)
+                        }
+                    }));
+                }
+            }
+        }
+        let inside = |at: f32| (0.0..=1.0).contains(&at);
+        points.retain(|(x, y)| inside(*x) && inside(*y));
+        points.into_iter().map(|(x, y)| self.at(x, y, 1.0))
     }
 
     pub fn is_flat(&self) -> bool {
         self.images.is_empty()
     }
+}
+
+/// How far a way across a part goes along a CSS angle: to the right, and down. The way from
+/// corner to corner is 1.
+fn slope(degrees: f32, aspect: f32) -> (f32, f32) {
+    let (right, up) = degrees.to_radians().sin_cos();
+    let (right, down) = (right * aspect, -up);
+    let whole = right.abs() + down.abs();
+    (right / whole, down / whole)
 }
 
 fn between(stops: &[(f32, Rgba)], position: f32) -> Rgba {

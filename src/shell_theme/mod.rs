@@ -272,7 +272,9 @@ impl ShellTheme {
 
         // All else here is for a dark or a light window, so it has to be that.
         let window = themed.look(WINDOW);
-        let (back, front) = (on(window.flat(), view), color32(window.color));
+        let back = on(window.flat(), view);
+        // Text that one can see through is as strong as it looks.
+        let front = on(window.color, back);
         let hard = hardest(front, &window, view);
         let fits =
             is_dark(back) == dark && contrast(front, back) >= 7.0 && carries_cards(front, hard);
@@ -282,7 +284,8 @@ impl ShellTheme {
         // Its edge is that of the real window, which is not drawn here.
         window.border = [NO_BORDER; 4];
         window.shadows.clear();
-        let (back, text) = (color32(window.flat()), color32(window.color));
+        let back = color32(window.flat());
+        let text = on(window.color, back);
         let hard = hardest(text, &window, view);
 
         // Cockpit has one color of text for all, so a part that hides it stays as it was. If that
@@ -346,7 +349,7 @@ impl ShellTheme {
             .into_iter()
             .find_map(|theme| {
                 let looks = main(theme);
-                let own = color32(looks[0].color);
+                let own = on(looks[0].color, on(looks[0].flat(), back));
                 let label = [own, Color32::WHITE, Color32::BLACK]
                     .into_iter()
                     .find(|&label| {
@@ -606,6 +609,21 @@ mod tests {
     }
 
     #[test]
+    fn faint_text_counts_as_what_is_seen_of_it() {
+        let theme = |part: &str, back: &str, alpha: f32| {
+            let look = format!("background: {back}; color: rgba(0, 0, 0, {alpha});");
+            ShellTheme::parse(&format!("{part} {{ {look} }}")).theme(false, BLUE)
+        };
+        let stock = ShellTheme::parse("").theme(false, BLUE);
+        let window = |alpha| theme(".theshell-settings", "#ffffff", alpha);
+        assert_eq!(window(0.01), stock);
+        assert_eq!(hex(window(0.8).text), "#333333");
+        let label = |alpha| theme("button.suggested-action", "#ffff00", alpha).on_accent;
+        assert_eq!(label(0.01), Color32::BLACK);
+        assert_eq!(hex(label(0.8)), "#333300");
+    }
+
+    #[test]
     fn a_part_that_hides_the_text_stays_as_it_was() {
         let css = "
             .theshell-settings { background: #ffffea; color: #000000; }
@@ -618,17 +636,33 @@ mod tests {
         let menu = |theme: &Theme| theme.parts.as_ref().unwrap().menu.look.flat();
         assert_eq!(menu(&light), menu(&stock.theme(false, BLUE)));
         assert_ne!(hex(light.parts.unwrap().card.flat), "#101010");
-        // Dark in the middle, but not everywhere.
-        let half = "background: linear-gradient(#ffffff 40%, #000000 45%); color: #ffffff;";
-        for part in [".theshell-settings", ".theshell-menu", ".settings-card"] {
-            let theme = ShellTheme::parse(&format!("{part} {{ {half} }}"));
-            let [parts, stock] = [&theme, &stock].map(|t| t.theme(true, BLUE).parts.unwrap());
-            for (part, stock) in [
-                (&parts.window, &stock.window),
-                (&parts.menu, &stock.menu),
-                (&parts.card, &stock.card),
-            ] {
-                assert_eq!(part.look, stock.look, "{css}");
+        // Readable in the middle, but not everywhere.
+        for (color, stops) in [
+            ("#ffffff", "#ffffff 40%, #000000 45%"),
+            ("#ffffff", "#000 44%, #fff 45%, #fff 46%, #000 47%"),
+            (
+                "#ffffff",
+                "90deg, #000 45%, #fff 45%, #fff 45.2%, #000 45.2%",
+            ),
+            ("#ffffff", "20deg, #000 44%, #fff 45%, #fff 46%, #000 47%"),
+            // Only right after a stop, and only right before one.
+            ("#ffffff", "#000 45%, #787878 45%, #000 46%"),
+            ("#ffffff", "#000 44%, #787878 45%, #000 45%"),
+            // The colors at both ends are light enough, but not what is between them.
+            ("#000000", "90deg, #ff30ff 44%, #00c000 49%"),
+        ] {
+            for part in [".theshell-settings", ".theshell-menu", ".settings-card"] {
+                let look = format!("background: linear-gradient({stops}); color: {color};");
+                let theme = ShellTheme::parse(&format!("{part} {{ {look} }}"));
+                let dark = color == "#ffffff";
+                let [parts, stock] = [&theme, &stock].map(|t| t.theme(dark, BLUE).parts.unwrap());
+                for (part, stock) in [
+                    (&parts.window, &stock.window),
+                    (&parts.menu, &stock.menu),
+                    (&parts.card, &stock.card),
+                ] {
+                    assert_eq!(part.look, stock.look, "{look}");
+                }
             }
         }
         let theme = ShellTheme::parse(css);
