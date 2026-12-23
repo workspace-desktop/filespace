@@ -13,6 +13,8 @@ First public version (0.1.0), not yet tagged.
   flattened search (Expand), Recent and Starred collections, and session restore.
 - Cockpit's own folder icon in the desktop accent color, with nine fixed colors and the
   desktop theme's folder as options (Options → Appearance → Folder icons).
+- File icons in the style of the folder icon, for 26 kinds of files and 40 languages and
+  formats, with the desktop theme's as an option.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.

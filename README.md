@@ -65,6 +65,9 @@ a release requirement.
   renames/moves performed in Cockpit. External renames are path-based and require starring the item again.
 - **Folder icons** in your accent color, or in a fixed color or your desktop theme's own
   folders (Options → Appearance → Folder icons).
+- **File icons** in the same style, with their own for about forty languages and formats,
+  3D models, books, playlists and more. Files with a thumbnail show that instead. Options →
+  Appearance → Cockpit's file icons switches back to your desktop theme's.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images

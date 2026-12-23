@@ -10,6 +10,7 @@ pub mod context_menu;
 pub mod convert;
 pub mod diagnostics;
 pub mod dialogs;
+pub mod file_icon;
 pub(crate) mod file_labels;
 pub mod folder_icon;
 pub mod folder_preview;

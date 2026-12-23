@@ -148,6 +148,12 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Appearance,
+            "Cockpit's file icons",
+            "Draw files with Cockpit's own icons. When off, they come from your desktop's icon theme.",
+            Kind::Bool(|c| c.own_file_icons, |c, v| c.own_file_icons = v),
+        ),
+        s(
+            Appearance,
             "Use system font size",
             "Follow the interface font size set in the desktop's settings",
             Kind::Bool(
