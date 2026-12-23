@@ -421,7 +421,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     let paste = key(egui::Key::V, ctrl);
     let none = egui::Modifiers::NONE;
-    let frame = |app: &mut CockpitApp, mut events: Vec<egui::Event>| {
+    let released = |mut events: Vec<egui::Event>| {
         for i in 0..events.len() {
             let mut release = events[i].clone();
             if let egui::Event::Key { pressed, .. } = &mut release {
@@ -429,6 +429,10 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
                 events.push(release);
             }
         }
+        events
+    };
+    let frame = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+        let events = released(events);
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -511,6 +515,60 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     if let Some(id) = ctx.memory(|m| m.focused()) {
         ctx.memory_mut(|m| m.surrender_focus(id));
     }
+    // The text of a label that was clicked is copied instead of the file, until an arrow key goes
+    // on with the files.
+    let copy = released(vec![key(egui::Key::C, ctrl), egui::Event::Copy]);
+    for arrow in [false, true] {
+        let at = std::cell::Cell::new(egui::Pos2::ZERO);
+        let run = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.handle_keys(ui.ctx());
+                at.set(ui.label("words").rect.center());
+                crate::ui::views::take_nav_keys(ui);
+                app.execute_all(ui.ctx());
+            });
+            output.textures_delta.clear();
+            let text = |c: &_| matches!(c, egui::OutputCommand::CopyText(t) if t == "words");
+            output.platform_output.commands.iter().any(text)
+        };
+        run(&mut app, vec![]);
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton {
+                pos: at.get(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: none,
+            };
+            run(&mut app, vec![egui::Event::PointerMoved(at.get()), click]);
+        }
+        if arrow {
+            run(&mut app, vec![key(egui::Key::ArrowDown, none)]);
+        }
+        assert_eq!(run(&mut app, copy.clone()), !arrow);
+        assert_eq!(app.clipboard.peek().unwrap().cut, !arrow);
+    }
+    // Nothing runs behind a question about another operation.
+    app.clipboard.set(vec![from.join("cut")], true);
+    let mut asked = None;
+    for events in [vec![], released(vec![paste.clone()])] {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            egui::Modal::new("question".into()).show(ui.ctx(), |ui| ui.label("Replace?"));
+            app.execute_all(ui.ctx());
+        });
+        output.textures_delta.clear();
+        asked = Some(app.ops.jobs().len());
+    }
+    assert_eq!(asked, Some(0));
+    frame(&mut app, vec![]);
     frame(&mut app, vec![paste]);
     until(&mut app, |a| a.ws.tab().entry(&to.join("cut")).is_some());
     assert!(!from.join("cut").exists());

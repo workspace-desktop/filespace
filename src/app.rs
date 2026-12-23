@@ -1526,6 +1526,7 @@ impl CockpitApp {
                 let taken = self.popup.is_some()
                     || self.drop_menu.is_some()
                     || egui::Popup::is_any_open(ctx)
+                    || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
                     || ctx.text_edit_focused()
                     || tab.rename.is_some()
                     || tab.focus_filter

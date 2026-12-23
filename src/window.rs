@@ -5,6 +5,7 @@
 //! preceded by one of a key that no keyboard has, which egui passes on in its place among the
 //! others, and [`return_keys`] turns it into the key that was meant.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use eframe::UserEvent;
@@ -36,9 +37,12 @@ pub fn run(
     }
     let mut event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let app = eframe::create_native(name, options, create, &event_loop);
-    let modifiers = ModifiersState::empty();
     // As in `run_native`, the window is gone before the connection to the desktop.
-    event_loop.run_app_on_demand(&mut Window { app, modifiers })?;
+    event_loop.run_app_on_demand(&mut Window {
+        app,
+        modifiers: ModifiersState::empty(),
+        held: Held::default(),
+    })?;
     match LAST_ERROR.0.lock().unwrap().take() {
         Some(error) => Err(eframe::Error::AppCreation(error.into())),
         None => Ok(()),
@@ -46,7 +50,8 @@ pub fn run(
 }
 
 /// The error that ended eframe, for example because there is no OpenGL. An app from
-/// [`eframe::create_native`] only logs it.
+/// [`eframe::create_native`] only logs it, so this depends on eframe's words: look at
+/// `handle_event_result` in its `native/run.rs` after an update.
 struct LastError(Mutex<Option<String>>);
 
 static LAST_ERROR: LastError = LastError(Mutex::new(None));
@@ -95,25 +100,50 @@ fn kept(logical: &WinitKey, physical: PhysicalKey, held: ModifiersState) -> Opti
     held.control_key().then_some(stand_in)
 }
 
+/// Keys that were already down when the window got the keyboard. X11 reports them once more, and
+/// winit doesn't mark the first of their repeats as one.
+#[derive(Default)]
+struct Held(HashSet<PhysicalKey>);
+
+impl Held {
+    /// Takes note of the key, and tells whether it is held on instead of pressed.
+    fn holds(&mut self, key: PhysicalKey, pressed: bool, synthetic: bool) -> bool {
+        if !pressed {
+            self.0.remove(&key);
+        } else if synthetic {
+            self.0.insert(key);
+        }
+        self.0.contains(&key)
+    }
+}
+
 struct Window<'a> {
     app: eframe::EframeWinitApplication<'a>,
     modifiers: ModifiersState,
+    held: Held,
 }
 
 impl ApplicationHandler<UserEvent> for Window<'_> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match &event {
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::Focused(false) => self.modifiers = ModifiersState::empty(),
+            WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
+                self.held.0.clear();
+            }
             WindowEvent::KeyboardInput {
                 device_id,
                 event: pressed,
-                is_synthetic: false,
-            } if pressed.state.is_pressed() => {
-                if let Some(stand_in) =
-                    kept(&pressed.logical_key, pressed.physical_key, self.modifiers)
+                is_synthetic,
+            } => {
+                let down = pressed.state.is_pressed();
+                let held = self.held.holds(pressed.physical_key, down, *is_synthetic);
+                if down
+                    && !is_synthetic
+                    && let Some(stand_in) =
+                        kept(&pressed.logical_key, pressed.physical_key, self.modifiers)
                 {
-                    if pressed.repeat {
+                    if pressed.repeat || held {
                         // Files are never pasted again, only text. And copying once is enough:
                         // egui would copy the text, whichever shortcut is held.
                         if stand_in == NamedKey::F35 {
@@ -201,6 +231,23 @@ mod tests {
                 .find(|(_, _, stand_in, _)| kept == Some(*stand_in));
             assert_eq!(meant.map(|(key, ..)| *key), key, "{logical}");
         }
+    }
+
+    #[test]
+    fn a_key_held_since_before_the_focus_is_not_a_press() {
+        let mut held = Held::default();
+        let [v, c] = [KeyCode::KeyV, KeyCode::KeyC].map(PhysicalKey::Code);
+        assert!(!held.holds(v, true, false));
+        assert!(!held.holds(v, false, false));
+        held.holds(v, true, true); // the window gets the keyboard
+        assert!(held.holds(v, true, false));
+        assert!(!held.holds(c, true, false));
+        assert!(held.holds(v, true, false));
+        assert!(!held.holds(v, false, false));
+        assert!(!held.holds(v, true, false));
+        held.holds(v, true, true);
+        held.holds(v, false, true); // the window loses it again
+        assert!(!held.holds(v, true, false));
     }
 
     #[test]
