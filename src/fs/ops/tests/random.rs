@@ -308,6 +308,19 @@ impl World {
                 }
             }
         }
+        // An item and the folder around it can both be selected in a flat list or a tree.
+        if self.rng.chance(15)
+            && let Some(around) = out.first().and_then(|p| p.parent())
+            && self
+                .areas
+                .iter()
+                .any(|a| around != a && around.starts_with(a))
+        {
+            let around = around.to_path_buf();
+            if !out.contains(&around) {
+                out.push(around);
+            }
+        }
         out
     }
 

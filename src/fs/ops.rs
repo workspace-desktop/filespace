@@ -194,7 +194,7 @@ pub enum UndoRecord {
     /// never merely the newest entry with the same original path.
     TrashEntries(Vec<TrashRef>),
     /// A copy/move/replacement that overwrote or replaced existing items (whose old versions
-    /// went to the Trash). Undo creates `folders`, moves `moves` back and trashes `created` first,
+    /// went to the Trash). Undo moves `moves` back, creating `folders`, and trashes `created` first,
     /// then restores `replaced`. `remapped` holds `(new, old)` path changes for replacements whose path changed.
     Replaced {
         moves: Vec<(PathBuf, PathBuf)>,
@@ -205,9 +205,14 @@ pub enum UndoRecord {
     },
 }
 
-/// An emptied folder that was removed after its contents were merged into another one, and who
-/// had access to it.
-type GoneFolder = (PathBuf, ident::Access);
+/// An emptied folder that was removed after its contents were merged into another one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GoneFolder {
+    path: PathBuf,
+    access: ident::Access,
+    /// How many of the moves were done before.
+    after: usize,
+}
 
 #[derive(Clone, Debug)]
 pub enum OpEvent {
@@ -237,7 +242,7 @@ enum Task {
     Req(OpRequest),
     /// Rename (current → original, same folder) back; names are kept byte for byte.
     RenameBack(Vec<(PathBuf, PathBuf)>),
-    /// Create these folders again and move (current → original) back.
+    /// Move (current → original) back and create these folders again, last things first.
     MoveBack(Vec<(PathBuf, PathBuf)>, Vec<GoneFolder>),
     /// Restore exactly these trash entries.
     RestoreExact(Vec<TrashRef>),
@@ -635,7 +640,7 @@ fn title_for(task: &Task, undo: bool) -> String {
         }
         Task::MoveBack(pairs, folders) => {
             let folders = folders.iter().filter(|_| pairs.is_empty());
-            let folders = folders.map(|(p, _)| p.clone());
+            let folders = folders.map(|f| f.path.clone());
             let p: Vec<PathBuf> = pairs
                 .iter()
                 .map(|(c, _)| c.clone())
@@ -1642,7 +1647,11 @@ impl<'a> Runner<'a> {
             match fs::remove_dir(src) {
                 Ok(()) => {
                     self.progressed = true;
-                    self.undo_folders.push((src.to_path_buf(), access));
+                    self.undo_folders.push(GoneFolder {
+                        path: src.to_path_buf(),
+                        access,
+                        after: self.undo_moves.len(),
+                    });
                 }
                 Err(e) if is_not_empty(&e) => self.err(
                     src,
@@ -2418,48 +2427,32 @@ impl<'a> Runner<'a> {
         }
     }
 
+    /// Undo moves and merges in the exact reverse order: a folder that was removed must be back
+    /// before its contents, but only after a folder above it that was moved away later.
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
-        // first the folders merges have removed (they noted a parent after what was in it), as
-        // closed to others as they were
-        for (p, access) in folders.iter().rev() {
-            if self.canceled() {
-                break;
-            }
-            match fs::symlink_metadata(p) {
-                Ok(m) if m.is_dir() => continue,
-                Ok(_) => {
-                    self.err(
-                        p,
-                        "The folder could not be restored: another item has its name",
-                    );
-                    continue;
+        let mut folders = folders.iter().rev().peekable();
+        let mut lost: Vec<&Path> = Vec::new();
+        for done in (0..=pairs.len()).rev() {
+            while let Some(folder) = folders.next_if(|f| f.after >= done) {
+                if self.canceled() {
+                    return;
                 }
-                Err(_) => {}
+                if !self.bring_back(folder) {
+                    lost.push(&folder.path);
+                }
             }
-            self.touch(p.parent());
-            if let Some(par) = p.parent() {
-                let _ = fs::create_dir_all(par);
-            }
-            let made = fs::DirBuilder::new()
-                .mode(0o700)
-                .create(p)
-                .and_then(|()| access.give_to(&open_dir(p)?));
-            match made {
-                Ok(()) => self.progressed = true,
-                Err(e) => self.io_err(p, &e),
-            }
-        }
-        // reverse order so nested moves (from merges) unwind cleanly
-        for (cur, orig) in pairs.iter().rev() {
-            if self.canceled() {
+            if done == 0 || self.canceled() {
                 break;
             }
+            let (cur, orig) = &pairs[done - 1];
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
-            if exists_nofollow(orig) {
+            if lost.iter().any(|folder| orig.starts_with(folder)) {
+                self.err(cur, "Left here, because its folder could not be restored");
+            } else if exists_nofollow(orig) {
                 self.err(cur, format!("“{}” already exists", display_name(orig)));
             } else if !exists_nofollow(cur) {
                 self.err(cur, "No such file or folder");
@@ -2473,6 +2466,45 @@ impl<'a> Runner<'a> {
             }
             self.item_done();
         }
+    }
+
+    /// Create a folder that a merge has removed, as closed to others as it was. Returns whether
+    /// its contents may go back into it.
+    fn bring_back(&mut self, GoneFolder { path, access, .. }: &GoneFolder) -> bool {
+        self.touch(path.parent());
+        if exists_nofollow(path) {
+            // Someone else's, or one that lets others in, must not get what was in this one.
+            let same = open_dir(path).is_ok_and(|dir| {
+                // SAFETY: always succeeds.
+                let me = unsafe { libc::geteuid() };
+                dir.metadata().is_ok_and(|m| m.uid() == me)
+                    && ident::Access::of(&dir).is_ok_and(|now| now == *access)
+            });
+            if !same {
+                self.err(
+                    path,
+                    "The folder could not be restored: another item has its name",
+                );
+            }
+            return same;
+        }
+        if let Some(par) = path.parent() {
+            let _ = fs::create_dir_all(par);
+        }
+        let made = fs::DirBuilder::new().mode(0o700).create(path);
+        if let Err(e) = made {
+            self.io_err(path, &e);
+            return false;
+        }
+        self.progressed = true;
+        if let Err(e) = open_dir(path).and_then(|dir| access.give_to(&dir)) {
+            // (it is only open to the user then)
+            self.err(
+                path,
+                format!("Permissions could not be preserved: {}", io_msg(&e)),
+            );
+        }
+        true
     }
 
     // ----- rename ------------------------------------------------------------------------
@@ -3255,7 +3287,7 @@ mod tests {
                 .as_nanos();
             let p = std::env::temp_dir()
                 .join(format!("cockpit-ops-{tag}-{}-{n}-{t}", std::process::id()));
-            fs::create_dir_all(&p).unwrap();
+            fs::create_dir(&p).unwrap();
             TempDir(fs::canonicalize(&p).unwrap())
         }
         fn p(&self, rel: &str) -> PathBuf {
@@ -4959,6 +4991,28 @@ mod tests {
             assert!(t.p("dst/d/private/empty").is_dir() && !t.p("dst/d/private/f").exists());
             assert_eq!((access("src/d/private"), access("src/none")), before);
         }
+        // It is there again: with the same access it gets its contents back, but not when it lets
+        // others in (or is theirs).
+        let around = access("src/d");
+        for (mode, fits) in [(0o700, true), (0o755, false)] {
+            let id = s.submit(OpRequest::Move {
+                sources: vec![t.p("src/d")],
+                dest_dir: t.p("dst"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+            for (p, access) in [("src/d", &around), ("src/d/private", &before.0)] {
+                fs::create_dir(t.p(p)).unwrap();
+                access.give_to(&open_dir(&t.p(p)).unwrap()).unwrap();
+            }
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(t.p("src/d/private"), mode).unwrap();
+            let id = s.undo(d.undo.unwrap());
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(d.state == JobState::Completed, fits, "{:?}", d.state);
+            let at = if fits { "src" } else { "dst" };
+            assert_eq!(read(&t.p(&format!("{at}/d/private/f"))), "secret");
+        }
+        assert!(!t.p("src/d/private/f").exists());
         // a file has taken the name of the removed folder
         let id = s.submit(OpRequest::Move {
             sources: vec![t.p("src/none")],
@@ -4970,6 +5024,31 @@ mod tests {
         let d = wait_with(&mut s, id, &[]);
         assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
         assert_eq!(read(&t.p("src/none")), "new");
+    }
+
+    /// The merged folder was in one that was moved as a whole after it.
+    #[test]
+    fn undoing_a_merge_waits_for_the_folder_around_it() {
+        let t = TempDir::new("mergeorder");
+        write(&t.p("src/parent/child/a"), "A");
+        write(&t.p("src/parent/b"), "B");
+        write(&t.p("dst/child/c"), "C");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/parent/child"), t.p("src/parent")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("dst/child/a")), "A");
+        assert_eq!(read(&t.p("dst/parent/b")), "B");
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("src/parent/child/a")), "A");
+        assert_eq!(read(&t.p("src/parent/b")), "B");
+        assert_eq!(read(&t.p("dst/child/c")), "C");
+        assert!(!t.p("dst/parent").exists() && !t.p("dst/child/a").exists());
     }
 
     #[test]

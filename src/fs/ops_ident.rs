@@ -479,10 +479,13 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
 const ACL: &CStr = c"system.posix_acl_access";
 const DEFAULT_ACL: &CStr = c"system.posix_acl_default";
 
-/// Who may do what with a file or folder: permission bits and access control lists.
+/// Who may do what with a file or folder: permission bits, the group they mean, and access control
+/// lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Access {
     pub mode: u32,
+    /// `None`: nobody but the owner has access.
+    group: Option<u32>,
     acl: Option<Vec<u8>>,
     /// (what new items in a folder get)
     default_acl: Option<Vec<u8>>,
@@ -495,8 +498,10 @@ impl Access {
             Err(e) if no_acl(&e) => Ok(None),
             Err(e) => Err(e),
         };
+        let meta = f.metadata()?;
         Ok(Access {
-            mode: f.metadata()?.permissions().mode() & 0o7777,
+            mode: meta.mode() & 0o7777,
+            group: Some(meta.gid()),
             acl: read(ACL)?,
             default_acl: read(DEFAULT_ACL)?,
         })
@@ -506,30 +511,54 @@ impl Access {
     pub fn private() -> Access {
         Access {
             mode: 0o700,
+            group: None,
             acl: None,
             default_acl: None,
         }
     }
 
-    /// Give the new, still private `f` exactly this access, also without the lists it may have got
-    /// from its folder. It stays private if a list can't be set.
+    /// Give `f` exactly this access, also without the lists it may have got from its folder. When
+    /// a part of it can't be kept, `f` is left with narrower permissions, never with wider ones,
+    /// and the reason is returned.
     pub fn give_to(&self, f: &File) -> io::Result<()> {
-        let fd = f.as_raw_fd();
+        let chmod = |mode| f.set_permissions(fs::Permissions::from_mode(mode));
+        // private until everything is in place (this also masks a list from the folder)
+        let owner = self.mode & 0o700;
+        chmod(owner | 0o600)?;
+        let only_owner = |e: io::Error| chmod(owner).and(Err(e));
+
+        let group = match self.group {
+            Some(group) if f.metadata()?.gid() != group => {
+                std::os::unix::fs::fchown(f, None, Some(group))
+            }
+            _ => Ok(()),
+        };
+        let group = match group {
+            // (the lists have rights for the group, too)
+            Err(e) if self.acl.is_some() || self.default_acl.is_some() => return only_owner(e),
+            group => group,
+        };
         for (name, list) in [(DEFAULT_ACL, &self.default_acl), (ACL, &self.acl)] {
             let done = match list {
-                Some(v) => set(XEnd::Fd(fd), name, v),
-                // SAFETY: valid fd and NUL-terminated name.
-                None => match unsafe { libc::fremovexattr(fd, name.as_ptr()) } {
+                Some(list) => set(XEnd::Fd(f.as_raw_fd()), name, list),
+                // SAFETY: valid open descriptor and NUL-terminated name.
+                None => match unsafe { libc::fremovexattr(f.as_raw_fd(), name.as_ptr()) } {
                     0 => Ok(()),
                     _ => Err(io::Error::last_os_error()),
                 },
             };
             match done {
-                Err(e) if list.is_none() && no_acl(&e) => {}
-                r => r?,
+                Err(e) if list.is_some() || !no_acl(&e) => return only_owner(e),
+                _ => {}
             }
         }
-        f.set_permissions(fs::Permissions::from_mode(self.mode))
+        match group {
+            Err(e) if without_group(self.mode) != self.mode => {
+                chmod(without_group(self.mode)).and(Err(e))
+            }
+            // (or it could do no more and no less than everyone)
+            _ => chmod(self.mode),
+        }
     }
 }
 
@@ -594,8 +623,8 @@ mod tests {
     fn access_rules_are_kept_and_never_widened() {
         const ANY: u32 = u32::MAX;
         const ACCESS: &str = "system.posix_acl_access";
-        let dir = std::env::temp_dir().join(format!("cockpit-access-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         let make = |p: &Path, mode| {
             let _ = fs::remove_file(p);
@@ -631,7 +660,7 @@ mod tests {
                 assert_eq!(mode(&d), 0o640);
 
                 // a folder that lets an extra user in by default: not for this file
-                set_xattr_for_test(&dir, "system.posix_acl_default", &named).unwrap();
+                set_xattr_for_test(dir, "system.posix_acl_default", &named).unwrap();
                 let (s, d) = (make(&src, 0o600), make(&dst, 0o600));
                 assert!(get_xattr_for_test(&dst, ACCESS).is_ok());
                 // SAFETY: valid descriptor and name.
@@ -643,12 +672,69 @@ mod tests {
                 assert_eq!(mode(&d), 0o640);
             }
         }
-        fs::remove_dir_all(&dir).unwrap();
 
         // the group could not be kept
         assert_eq!(without_group(0o640), 0o600);
         assert_eq!(without_group(0o644), 0o644);
         assert_eq!(without_group(0o604), 0o600);
         assert_eq!(without_group(0o775), 0o755);
+    }
+
+    /// A group that the user is in, but that new files don't get, and one that they are not in.
+    fn other_groups(own: u32) -> (Option<u32>, u32) {
+        let mut groups = [0; 256];
+        // SAFETY: the array has room for as many as it is told.
+        let n = unsafe { libc::getgroups(256, groups.as_mut_ptr()) };
+        let mut groups = groups[..usize::try_from(n).unwrap()].to_vec();
+        let member = groups.iter().copied().find(|g| *g != own);
+        // SAFETY: always succeeds.
+        groups.extend([own, unsafe { libc::getegid() }]);
+        (member, (0..).find(|g| !groups.contains(g)).unwrap())
+    }
+
+    #[test]
+    fn a_copy_is_readable_by_the_group_of_the_source_or_by_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = |name: &str| {
+            let mut options = File::options();
+            let options = options.create_new(true).write(true).mode(0o600);
+            options.open(dir.path().join(name)).unwrap()
+        };
+        let now = |f: &File| f.metadata().map(|m| (m.gid(), m.mode() & 0o777)).unwrap();
+        let own = now(&new("own")).0;
+        let (member, foreign) = other_groups(own);
+        if let Some(other) = member {
+            let source = new("source");
+            std::os::unix::fs::fchown(&source, None, Some(other)).unwrap();
+            source
+                .set_permissions(fs::Permissions::from_mode(0o640))
+                .unwrap();
+            let copy = new("copy");
+            copy_access(&source, &copy).unwrap();
+            assert_eq!(now(&copy), (other, 0o640));
+        }
+        // SAFETY: always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // may set any group
+        }
+        // One that the user is not in: everyone gets only what both that group and others had.
+        for (mode, is) in [
+            (0o640, 0o600),
+            (0o604, 0o600),
+            (0o775, 0o755),
+            (0o2755, 0o755),
+            (0o644, 0o644),
+            (0o600, 0o600),
+        ] {
+            let access = Access {
+                mode,
+                group: Some(foreign),
+                acl: None,
+                default_acl: None,
+            };
+            let copy = new(&format!("{mode:o}"));
+            assert_eq!(access.give_to(&copy).is_ok(), is == mode, "{mode:o}");
+            assert_eq!(now(&copy), (own, is), "{mode:o}");
+        }
     }
 }
