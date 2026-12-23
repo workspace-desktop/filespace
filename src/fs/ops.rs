@@ -1578,8 +1578,7 @@ impl<'a> Runner<'a> {
             }
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                // appeared since we looked: go through conflict resolution again
-                return self.transfer(src, dst, mv);
+                return self.transfer_again(src, dst, mv);
             }
             Err(e) => {
                 self.io_err(src, &e);
@@ -1607,8 +1606,7 @@ impl<'a> Runner<'a> {
         if let Err(e) = rename_noreplace(&tmp, dst) {
             let _ = remove_staging(&tmp, &out);
             if e.kind() == ErrorKind::AlreadyExists && !self.canceled() {
-                // appeared while copying: go through conflict resolution again
-                return self.transfer(src, dst, mv);
+                return self.transfer_again(src, dst, mv);
             }
             self.io_err(src, &e);
             return Placed::failed();
@@ -1624,6 +1622,23 @@ impl<'a> Runner<'a> {
         }
         self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
         Placed { complete: true, at }
+    }
+
+    /// An item appeared at `dst` since we looked: go through conflict resolution again.
+    fn transfer_again(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
+        // A server keeps the name of a deleted file while somebody still has the file open, but
+        // shows nothing there. That can last, and every try could mean to copy everything again.
+        if !exists_nofollow(dst) {
+            self.err(
+                src,
+                format!(
+                    "“{}” cannot be used as the name: it was deleted, but seems to be open somewhere",
+                    display_name(dst)
+                ),
+            );
+            return Placed::failed();
+        }
+        self.transfer(src, dst, mv)
     }
 
     /// Add `src`'s bytes to the total unless the preflight already counted it (moves only
@@ -2992,6 +3007,10 @@ fn cstr(p: &Path) -> io::Result<CString> {
 /// Rename that never replaces an existing destination: `renameat2(RENAME_NOREPLACE)`, or on
 /// file systems without that flag (NFS, sshfs and other FUSE file systems) the fallback below.
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::is_kept(to) {
+        return Err(io::Error::from_raw_os_error(libc::EEXIST));
+    }
     let cf = cstr(from)?;
     let ct = cstr(to)?;
     // SAFETY: both pointers are valid NUL-terminated C strings for the duration of the call.
@@ -4751,6 +4770,47 @@ mod tests {
         // the destination folder is missing: the error is reported, the source stays
         assert!(rename_noreplace_fallback(&t.p("e"), &t.p("missing/e")).is_err());
         assert!(t.p("e/inner").exists());
+    }
+
+    /// Stand in for the names of deleted files that a server keeps.
+    static KEPT_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    pub(super) fn is_kept(p: &Path) -> bool {
+        KEPT_NAMES.lock().unwrap().iter().any(|k| k == p)
+    }
+
+    #[test]
+    fn a_name_kept_by_the_server_is_given_up() {
+        let t = TempDir::new("kept");
+        write(&t.p("src/f"), "new");
+        write(&t.p("src/g"), "other");
+        let mut places = vec![tempfile::tempdir_in(&t.0).unwrap()];
+        // (on another drive the file is copied first)
+        places.extend(tempfile::tempdir_in("/dev/shm"));
+        let mut s = svc();
+        for dst in places.iter().map(|d| d.path()) {
+            KEPT_NAMES.lock().unwrap().push(dst.join("f"));
+            let sources = vec![t.p("src/f"), t.p("src/g")];
+            let d = run(
+                &mut s,
+                OpRequest::Move {
+                    sources,
+                    dest_dir: dst.to_path_buf(),
+                },
+            );
+            let [(at, why)] = &d.status.errors[..] else {
+                panic!("{:?}", d.status.errors);
+            };
+            assert!(
+                *at == t.p("src/f") && why.contains("open somewhere"),
+                "{why}"
+            );
+            assert_eq!(read(&t.p("src/f")), "new");
+            // the others are moved, and no copy stays behind
+            assert_eq!(fs::read_dir(dst).unwrap().count(), 1);
+            fs::rename(dst.join("g"), t.p("src/g"))
+                .or_else(|_| fs::copy(dst.join("g"), t.p("src/g")).map(drop))
+                .unwrap();
+        }
     }
 
     // ----- 12. extended attributes -----------------------------------------------------------------

@@ -625,7 +625,8 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
     let mut asked: Option<Conflict> = None;
     let mut questions = 0;
     let done = loop {
-        assert!(started.elapsed() < Duration::from_secs(30), "{log}: hangs");
+        // (an SMB server waits 35 s before it gives up on a client that doesn't answer it)
+        assert!(started.elapsed() < Duration::from_secs(120), "{log}: hangs");
         if cancel_after.is_some_and(|t| started.elapsed() > t) {
             s.cancel(id);
         }
