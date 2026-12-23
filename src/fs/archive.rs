@@ -25,6 +25,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -270,8 +271,8 @@ fn extract_with(
         place_extracted(&tmp, &dest_parent, &stem)
     };
     let result = match &split {
-        Some(Split::Pieces(parts)) => {
-            Joined::new(parts, kind, &dest_parent, cancel).and_then(|j| extract(&j.file))
+        Some(Split::Pieces(folder, parts)) => {
+            Joined::new(folder, parts, kind, &dest_parent, cancel).and_then(|j| extract(&j.file))
         }
         _ => extract(first),
     };
@@ -467,10 +468,11 @@ pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// The parts of a split archive.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum Split {
-    /// Pieces of one file, in order.
-    Pieces(Vec<PathBuf>),
+    /// Pieces of one file, in order: their names, and the folder they were found in. It is held
+    /// open, as another folder could get its name before they are read.
+    Pieces(File, Vec<OsString>),
     /// Volumes, which a program that knows them finds by itself from the first one.
     Volumes { first: PathBuf, last: PathBuf },
 }
@@ -478,10 +480,10 @@ enum Split {
 impl Split {
     fn last(&self) -> Option<String> {
         let last = match self {
-            Split::Pieces(parts) => parts.last()?,
-            Split::Volumes { last, .. } => last,
+            Split::Pieces(_, parts) => parts.last()?,
+            Split::Volumes { last, .. } => last.file_name()?,
         };
-        Some(last.file_name()?.to_string_lossy().into_owned())
+        Some(last.to_string_lossy().into_owned())
     }
 }
 
@@ -500,9 +502,15 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         _ => return Ok(None),
     };
     let zip = numbered.is_none() && rar.is_none();
+    // number → name, and whether it is a link
     let mut parts = std::collections::BTreeMap::new();
-    let entries = match fs::read_dir(archive.parent().unwrap_or(Path::new("/"))) {
-        Ok(entries) => entries,
+    let found = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(archive.parent().unwrap_or(Path::new("/")))
+        .and_then(|folder| Ok((fs::read_dir(inside(&folder))?, folder)));
+    let (entries, folder) = match found {
+        Ok(found) => found,
         // (an ordinary .zip doesn't need its folder)
         Err(_) if zip => return Ok(None),
         Err(e) => return Err(format!("Could not look for the other parts: {e}")),
@@ -512,19 +520,17 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         if let Some((b, n)) = e.file_name().to_str().and_then(part_of)
             && b == base
             && let Ok(kind) = e.file_type()
+            && (kind.is_file() || kind.is_symlink())
         {
-            // Someone else could have put a link to a file here that only the user may read.
-            if kind.is_symlink() {
-                let link = e.file_name();
-                return Err(format!("“{}” is only a link", link.to_string_lossy()));
-            }
-            if kind.is_file() {
-                parts.insert(n, e.path());
-            }
+            parts.insert(n, (e.file_name(), kind.is_symlink()));
         }
     }
     if zip && !parts.contains_key(&1) {
         return Ok(None);
+    }
+    // Someone else could have put a link to a file here that only the user may read.
+    if let Some((link, _)) = parts.values().find(|(_, link)| *link) {
+        return Err(format!("“{}” is only a link", link.to_string_lossy()));
     }
     // (`split` counts from 0 unless told otherwise)
     let start = match parts.first_key_value() {
@@ -538,15 +544,20 @@ fn split_set(archive: &Path) -> Result<Option<Split>, String> {
             _ => format!("Part {n} of “{base}” is missing"),
         });
     }
-    let parts: Vec<PathBuf> = parts.into_values().collect();
+    let parts: Vec<OsString> = parts.into_values().map(|(name, _)| name).collect();
     Ok(match parts.as_slice() {
         [] => return Err(format!("“{name}” is not a file")),
-        _ if numbered.is_some() => Some(Split::Pieces(parts)),
+        _ if numbered.is_some() => Some(Split::Pieces(folder, parts)),
         [first, .., last] | [first @ last] => Some(Split::Volumes {
-            first: if zip { archive } else { first }.to_path_buf(),
-            last: last.clone(),
+            first: archive.with_file_name(if zip { OsStr::new(name) } else { first }),
+            last: archive.with_file_name(last),
         }),
     })
+}
+
+/// A path that leads to exactly this open folder, whatever its name leads to by now.
+fn inside(folder: &File) -> PathBuf {
+    format!("/proc/self/fd/{}", folder.as_raw_fd()).into()
 }
 
 /// The pieces of a split archive joined in a hidden folder, which is deleted when this is dropped.
@@ -558,14 +569,16 @@ struct Joined {
 }
 
 impl Joined {
+    /// Join the files `parts` in the folder `from`, in a new folder in `dir`.
     fn new(
-        parts: &[PathBuf],
+        from: &File,
+        parts: &[OsString],
         kind: Kind,
         dir: &Path,
         cancel: &AtomicBool,
     ) -> Result<Joined, String> {
-        let name = parts[0].file_name().and_then(OsStr::to_str);
-        let whole = name.and_then(numbered_part).map_or("", |(whole, _)| whole);
+        let name = parts[0].to_str().and_then(numbered_part);
+        let whole = name.map_or("", |(whole, _)| whole);
         let failed = |e: io::Error| format!("Could not join the parts: {e}");
         let folder = make_temp_dir(dir, "joined", 0o700)?;
         let joined = Joined {
@@ -580,14 +593,14 @@ impl Joined {
             .mode(0o600)
             .open(&joined.file)
             .map_err(failed)?;
-        for p in parts {
+        for name in parts {
             let part = File::options()
                 .read(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-                .open(p)
+                .open(inside(from).join(name))
                 .map_err(failed)?;
             if !part.metadata().map_err(failed)?.is_file() {
-                return Err(format!("“{}” is not a file", p.display()));
+                return Err(format!("“{}” is not a file", name.to_string_lossy()));
             }
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
@@ -1747,14 +1760,32 @@ mod tests {
             assert_eq!(e, format!("“{link}” is only a link"));
         }
         // nor when it takes the place of a part afterwards
-        let parts = [d.join("x.tar.001"), d.join("x.tar.002")];
-        let tar = Kind::Tar(Comp::None);
-        assert!(Joined::new(&parts, tar, &d.join("out"), &no).is_err());
+        let parts = ["x.tar.001".into(), "x.tar.002".into()];
+        let (from, tar) = (File::open(&d).unwrap(), Kind::Tar(Comp::None));
+        assert!(Joined::new(&from, &parts, tar, &d.join("out"), &no).is_err());
         assert!(names(&d.join("out")).is_empty());
-        let joined = Joined::new(&parts[..1], Kind::Zip, &d.join("out"), &no).unwrap();
+        let joined = Joined::new(&from, &parts[..1], Kind::Zip, &d.join("out"), &no).unwrap();
         let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o777;
         assert_eq!((mode(&joined.folder), mode(&joined.file)), (0o700, 0o600));
         drop(joined);
+
+        // nor when their folder is replaced by a link to another one
+        for (folder, text) in [("shared", "mine"), ("private", "secret")] {
+            fs::create_dir(d.join(folder)).unwrap();
+            fs::write(d.join(folder).join("b.zip.001"), text).unwrap();
+        }
+        let split = split_set(&d.join("shared/b.zip.001")).unwrap();
+        let Some(Split::Pieces(from, parts)) = split else {
+            panic!("{split:?}");
+        };
+        fs::rename(d.join("shared"), d.join("moved")).unwrap();
+        std::os::unix::fs::symlink("private", d.join("shared")).unwrap();
+        let joined = Joined::new(&from, &parts, Kind::Zip, &d.join("out"), &no).unwrap();
+        assert_eq!(fs::read_to_string(&joined.file).unwrap(), "mine");
+        drop(joined);
+        // but a folder that is reached through a link is as good as any
+        let split = split_set(&d.join("shared/b.zip.001"));
+        assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -1792,11 +1823,14 @@ mod tests {
         for n in ["a.part01.rar", "a.part02.rar", "b.part1.rar", "c.rar"] {
             fs::write(p(n), "x").unwrap();
         }
-        let set = |first: &str, last: &str| {
-            Ok(Some(Split::Volumes {
-                first: p(first),
-                last: p(last),
-            }))
+        let set = |first: &str, last: &str| Ok(Some((p(first), p(last))));
+        let split_set = |archive: &Path| {
+            super::split_set(archive).map(|split| {
+                split.map(|split| match split {
+                    Split::Volumes { first, last } => (first, last),
+                    pieces => panic!("{pieces:?}"),
+                })
+            })
         };
         assert_eq!(
             split_set(&p("a.part02.rar")),
@@ -1816,6 +1850,8 @@ mod tests {
             fs::write(p(n), "x").unwrap();
         }
         assert_eq!(split_set(&p("g.zip")), Ok(None), "beside a game");
+        std::os::unix::fs::symlink("g.z64", p("g.z80")).unwrap();
+        assert_eq!(split_set(&p("g.zip")), Ok(None), "beside a link to one");
         assert_eq!(split_set(&p("z.zip")), Err("“z.z02” is missing".into()));
         fs::write(p("z.z02"), "x").unwrap();
         assert_eq!(split_set(&p("z.zip")), set("z.zip", "z.z03"));
