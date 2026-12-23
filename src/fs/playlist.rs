@@ -23,6 +23,8 @@ const PARTS_SIZE_LIMIT: usize = 4 * SIZE_LIMIT;
 const UNKNOWN_HOST: &str = "an unknown address";
 /// Longest `name:password@host:port` read from a stream.
 const AUTHORITY_LIMIT: usize = 512;
+/// Bytes that FFmpeg reads of a line in a stream. It leaves out the rest.
+const LINE_LIMIT: usize = 4095;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Playlist {
@@ -190,6 +192,7 @@ pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, Pa
 fn with_full_paths(text: &str, origin: Origin, copy: impl Fn(&Path) -> PathBuf) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     for (line, target) in stream_lines(text) {
+        let (start, leads) = (out.len(), target.is_some());
         let mut rest = line;
         if let Some(target) = target {
             if !target.clear {
@@ -199,7 +202,8 @@ fn with_full_paths(text: &str, origin: Origin, copy: impl Fn(&Path) -> PathBuf) 
                 let playlist = target.playlist || is_playlist_name(&path);
                 let path = if playlist { copy(&path).into() } else { path };
                 // A short key can stand in the playlist itself.
-                if playlist || !target.name.starts_with("data:") {
+                let inside = !playlist && target.name.starts_with("data:");
+                if !inside && !target.name.is_empty() {
                     // Anything else could end the line or the quotes, and go on with an address.
                     let path = path
                         .to_str()
@@ -215,6 +219,9 @@ fn with_full_paths(text: &str, origin: Origin, copy: impl Fn(&Path) -> PathBuf) 
             }
         }
         out += rest;
+        if leads && out.len() - start > LINE_LIMIT {
+            return None;
+        }
         out.push('\n');
     }
     Some(out)
@@ -529,6 +536,8 @@ fn stream_hosts(text: &str, hosts: &mut Vec<String>) {
             continue;
         }
         for host in remote_hosts(line) {
+            // The player could see a shorter name.
+            let host = host.filter(|_| line.len() <= LINE_LIMIT);
             let known = host.is_some();
             let host = host.unwrap_or_else(|| UNKNOWN_HOST.to_owned());
             if !hosts.contains(&host) {
@@ -670,6 +679,10 @@ mod tests {
         }
         let long = format!("http://{}@evil.test/a", "a".repeat(AUTHORITY_LIMIT));
         assert_eq!(hosts(&long), [unknown]);
+        let line = |padding| format!("#EXT-X-KEY:X={},URI=http://a.test", "a".repeat(padding));
+        let fits = LINE_LIMIT - line(0).len();
+        assert_eq!(hosts(&line(fits)), ["a.test"]);
+        assert_eq!(hosts(&line(fits + 1)), [unknown]);
 
         // Nor behind more text than is read.
         let dir = tempfile::tempdir().unwrap();
@@ -707,6 +720,7 @@ mod tests {
             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n\
             #EXT-X-KEY:METHOD=AES-128,URI=\"data:;base64,AAAA\",IV=0x1\n\
             #EXT-X-KEY:URI=key.bin,METHOD=AES-128\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,URI=\"\"\n\
             #EXT-X-MEDIA:TYPE=AUDIO,NAME=\"\\\"URI=\",URI=\"sound\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\ngone.m3u8\n\
             #EXT-X-STREAM-INF:BANDWIDTH=2\n# with any name\nhigh\n\
@@ -738,6 +752,7 @@ mod tests {
                  #EXT-X-KEY:METHOD=AES-128,URI=\"{dir}/key.bin\",IV=0x1\n\
                  #EXT-X-KEY:METHOD=AES-128,URI=\"data:;base64,AAAA\",IV=0x1\n\
                  #EXT-X-KEY:URI=\"{dir}/key.bin\",METHOD=AES-128\n\
+                 #EXT-X-MEDIA:TYPE=AUDIO,URI=\"\"\n\
                  #EXT-X-MEDIA:TYPE=AUDIO,NAME=\"\\\"URI=\",URI=\"{}\"\n\
                  #EXT-X-STREAM-INF:BANDWIDTH=1\n{}\n{unread}\n\
                  #EXT-X-STREAM-INF:BANDWIDTH=2\n# with any name\n{}\n\
@@ -832,6 +847,8 @@ mod tests {
             format!("#EXT-X-MEDIA:URI=\"a\",URI=\"{b}\""),
             format!("#EXT-X-MEDIA:URI=\"a\"URI={b}"),
             "#EXT-X-MAP:URI=\"ht\\tp:evil.test/a\"".to_owned(),
+            // Cut off, it is another name.
+            format!("{}b.m3u8z", "./".repeat(LINE_LIMIT / 2)),
         ] {
             let (copy, _) = read_and_copy(&tag);
             assert!(copy.unwrap_err().contains("not clear"), "{tag}");
