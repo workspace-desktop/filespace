@@ -155,11 +155,11 @@ pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, Pa
     };
     for (n, (file, text)) in files.iter().enumerate() {
         let origin = Origin::Folder(file.parent().unwrap_or(Path::new("/")));
-        let text = with_full_paths(text, origin, |target| {
+        let text = with_full_paths(text, origin, |target, playlist| {
             match files.iter().position(|(file, _)| file == target) {
                 Some(n) => copy(n),
                 // Not read, so nobody knows where it leads.
-                None if is_playlist_name(target) => parts.join("unread.m3u8"),
+                None if playlist => parts.join("unread.m3u8"),
                 None => target.to_path_buf(),
             }
         });
@@ -170,25 +170,23 @@ pub fn copy_stream(path: &Path, agreed: &[String]) -> Result<Option<(TempDir, Pa
     Ok(Some((folder, first)))
 }
 
-/// A stream that can be read from another folder. `None` when a playlist cannot hold a path.
-fn with_full_paths(text: &str, origin: Origin, to: impl Fn(&Path) -> PathBuf) -> Option<String> {
+/// A stream that can be read from another folder. `to` gets each file it names, and whether
+/// that is a playlist. `None` when a playlist cannot hold a path.
+fn with_full_paths(
+    text: &str,
+    origin: Origin,
+    to: impl Fn(&Path, bool) -> PathBuf,
+) -> Option<String> {
     let mut out = String::with_capacity(text.len());
-    for line in lines(text.trim_start_matches('\u{feff}')) {
-        let tag = line.strip_prefix('#');
-        let target = match tag {
-            Some(tag) => tag
-                .strip_prefix("EXT-X-")
-                .and_then(|tag| attribute(tag, "URI")),
-            None => Some(line),
-        };
-        match target.map(|target| (target, locate(target, origin))) {
-            Some((target, Source::File(path))) => {
-                let path = to(&path);
+    for (line, target) in stream_lines(text) {
+        match target.map(|(target, playlist)| (target, playlist, locate(target, origin))) {
+            Some((target, playlist, Source::File(path))) => {
+                let path = to(&path, playlist || is_playlist_name(&path));
                 // Anything else could end the line or the quotes, and go on with an address.
                 let path = path
                     .to_str()
                     .filter(|path| !path.contains(|c: char| c == '"' || c.is_control()))?;
-                if tag.is_some() {
+                if line.starts_with('#') {
                     let uri = |target| format!("URI=\"{target}\"");
                     out += &line.replace(&uri(target), &uri(path));
                 } else {
@@ -220,15 +218,29 @@ fn read_start(path: &Path) -> Option<(Vec<u8>, bool)> {
 
 /// The local playlists that a stream is made of.
 fn stream_parts(text: &str, origin: Origin) -> Vec<PathBuf> {
-    let targets = lines(text).filter_map(|line| match line.strip_prefix('#') {
-        Some(tag) => attribute(tag.strip_prefix("EXT-X-")?, "URI"),
-        None => Some(line),
-    });
-    let parts = targets.filter_map(|target| match locate(target, origin) {
-        Source::File(path) if is_playlist_name(&path) => Some(path.into()),
+    let targets = stream_lines(text).filter_map(|(_, target)| target);
+    let parts = targets.filter_map(|(target, playlist)| match locate(target, origin) {
+        Source::File(path) if playlist || is_playlist_name(&path) => Some(path.into()),
         _ => None,
     });
     parts.take(PART_LIMIT).collect()
+}
+
+/// The lines of a stream with what each one leads to, and whether its tag calls that another
+/// playlist, which can have any name.
+fn stream_lines(text: &str) -> impl Iterator<Item = (&str, Option<(&str, bool)>)> {
+    let mut quality = false;
+    lines(text.trim_start_matches('\u{feff}')).map(move |line| {
+        let Some(tag) = line.strip_prefix('#') else {
+            return (line, Some((line, std::mem::take(&mut quality))));
+        };
+        quality |= tag.starts_with("EXT-X-STREAM-INF:");
+        let target = tag
+            .strip_prefix("EXT-X-")
+            .and_then(|tag| attribute(tag, "URI"));
+        let language = tag.starts_with("EXT-X-MEDIA:");
+        (line, target.map(|target| (target, language)))
+    })
 }
 
 pub fn parse(bytes: &[u8], origin: Origin) -> Option<Playlist> {
@@ -612,16 +624,22 @@ mod tests {
         let main = at("live.m3u8");
         let text = "\u{feff}#EXTM3U\r\n#EXT-X-TARGETDURATION:4\n\
             #EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\",IV=0x1\n\
+            #EXT-X-MEDIA:TYPE=AUDIO,URI=\"sound\"\n\
             #EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8\ngone.m3u8\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=2\n# with any name\nhigh\n\
+            #EXT-X-STREAM-INF:BANDWIDTH=3\ngone\n\
             #EXTINF:4,1.ts\n1.ts\nhttps://cdn.test/2.ts\n";
         std::fs::write(&main, text).unwrap();
         std::fs::write(at("low/index.m3u8"), "../3.ts\nhttp://low.test/4.ts\n").unwrap();
-        let hosts = ["cdn.test".to_owned(), "low.test".to_owned()];
+        for name in ["sound", "high"] {
+            std::fs::write(at(name), format!("http://{name}.test/5.ts\n")).unwrap();
+        }
+        let hosts = ["cdn", "sound", "low", "high"].map(|name| format!("{name}.test"));
         let (folder, copy) = copy_stream(&main, &hosts).unwrap().unwrap();
         assert_eq!(copy.file_name(), main.file_name());
 
         // Later changes reach neither the copy nor what it names.
-        for name in ["live.m3u8", "low/index.m3u8"] {
+        for name in ["live.m3u8", "low/index.m3u8", "sound", "high"] {
             std::fs::write(
                 at(name),
                 "#EXTM3U\n#EXT-X-TARGETDURATION:4\nhttp://evil.test/\n",
@@ -629,20 +647,25 @@ mod tests {
             .unwrap();
         }
         let (parts, dir) = (folder.path().join("parts"), dir.path().display());
-        let part = parts.join("1.m3u8");
+        let part = |name: &str| parts.join(name).display().to_string();
         assert_eq!(
             std::fs::read_to_string(&copy).unwrap(),
             format!(
                 "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
                  #EXT-X-KEY:METHOD=AES-128,URI=\"{dir}/key.bin\",IV=0x1\n\
-                 #EXT-X-STREAM-INF:BANDWIDTH=1\n{}\n{}\n\
+                 #EXT-X-MEDIA:TYPE=AUDIO,URI=\"{}\"\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=1\n{}\n{unread}\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=2\n# with any name\n{}\n\
+                 #EXT-X-STREAM-INF:BANDWIDTH=3\n{unread}\n\
                  #EXTINF:4,1.ts\n{dir}/1.ts\nhttps://cdn.test/2.ts\n",
-                part.display(),
-                parts.join("unread.m3u8").display(),
+                part("1.m3u8"),
+                part("2.m3u8"),
+                part("3.m3u8"),
+                unread = part("unread.m3u8"),
             )
         );
         assert_eq!(
-            std::fs::read_to_string(part).unwrap(),
+            std::fs::read_to_string(part("2.m3u8")).unwrap(),
             format!("{dir}/low/../3.ts\nhttp://low.test/4.ts\n")
         );
         assert_eq!(read(&copy), Some(Playlist::Stream(hosts.to_vec())));
