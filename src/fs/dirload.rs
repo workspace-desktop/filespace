@@ -95,10 +95,12 @@ impl Out {
 
 enum Job {
     Load {
+        run: u64,
         req: LoadRequest,
         latest: Arc<AtomicU64>,
     },
     Children {
+        run: u64,
         tab: TabId,
         generation: u64,
         dir: PathBuf,
@@ -111,18 +113,11 @@ enum Job {
 type InFlight<T> = Mutex<HashMap<(TabId, PathBuf), Running<T>>>;
 
 struct Running<T> {
+    /// Tells it from one that hung, whose place it took, and that may still end.
+    run: u64,
     since: Instant,
     /// The newest request that arrived meanwhile.
     next: Option<T>,
-}
-
-impl<T> Running<T> {
-    fn new() -> Self {
-        Running {
-            since: Instant::now(),
-            next: None,
-        }
-    }
 }
 
 #[derive(Default)]
@@ -138,16 +133,22 @@ struct LoadShared {
     inflight: InFlight<(LoadRequest, Arc<AtomicU64>)>,
     /// (With the generation of the request.)
     children_inflight: InFlight<(u64, Arc<AtomicU64>)>,
+    last_run: AtomicU64,
     pool: Mutex<LoadPool>,
     /// Tree/Columns folders still expanded; children jobs for anything else are skipped.
     children_wanted: Mutex<HashSet<(TabId, PathBuf)>>,
 }
 
 impl LoadShared {
-    /// Let `next` run right after the load of this folder in flight. Gives it back if it has to be
-    /// started now: there is none, or it hangs. (It is superseded, and would have stopped. Its
-    /// drive may have been connected anew, which it never notices.)
-    fn park<T>(&self, inflight: &InFlight<T>, folder: (TabId, PathBuf), next: T) -> Option<T> {
+    /// Let `next` run right after the load of this folder in flight. Gives it back, with a number,
+    /// if it has to be started now: there is none, or it hangs. (It is superseded, and would have
+    /// stopped. Its drive may have been connected anew, which it never notices.)
+    fn park<T>(
+        &self,
+        inflight: &InFlight<T>,
+        folder: (TabId, PathBuf),
+        next: T,
+    ) -> Option<(u64, T)> {
         // a drive that stays gone must not take the workers of all others
         let few_left = self.pool.lock().jobs >= LOAD_WORKERS_MAX / 2;
         let mut inflight = inflight.lock();
@@ -157,14 +158,20 @@ impl LoadShared {
             running.next = Some(next);
             return None;
         }
-        inflight.insert(folder, Running::new());
-        Some(next)
+        let run = self.last_run.fetch_add(1, Ordering::Relaxed);
+        let running = Running {
+            run,
+            since: Instant::now(),
+            next: None,
+        };
+        inflight.insert(folder, running);
+        Some((run, next))
     }
 
-    /// A load of this folder is over: the one to run now, if any.
-    fn unpark<T>(&self, inflight: &InFlight<T>, folder: &(TabId, PathBuf)) -> Option<T> {
+    /// The load `run` of this folder is over: the one to run now, if any.
+    fn unpark<T>(&self, inflight: &InFlight<T>, folder: &(TabId, PathBuf), run: u64) -> Option<T> {
         let mut inflight = inflight.lock();
-        let running = inflight.get_mut(folder)?;
+        let running = inflight.get_mut(folder).filter(|r| r.run == run)?;
         running.since = Instant::now();
         let next = running.next.take();
         if next.is_none() {
@@ -278,8 +285,8 @@ impl DirService {
         };
         let folder = (req.tab, req.path.clone());
         let now = self.loads.park(&self.loads.inflight, folder, (req, latest));
-        if let Some((req, latest)) = now {
-            self.submit(Job::Load { req, latest });
+        if let Some((run, (req, latest))) = now {
+            self.submit(Job::Load { run, req, latest });
         }
     }
 
@@ -306,9 +313,10 @@ impl DirService {
         self.loads.children_wanted.lock().insert((tab, dir.clone()));
         let inflight = &self.loads.children_inflight;
         let folder = (tab, dir.clone());
-        if let Some((generation, latest)) = self.loads.park(inflight, folder, (generation, latest))
-        {
+        let now = self.loads.park(inflight, folder, (generation, latest));
+        if let Some((run, (generation, latest))) = now {
             self.submit(Job::Children {
+                run,
                 tab,
                 generation,
                 dir,
@@ -487,17 +495,19 @@ fn contained<T>(load: impl FnOnce() -> T) -> Option<T> {
 fn run_job(job: Job, out: &Out, loads: &LoadShared) {
     match job {
         Job::Load {
+            run,
             mut req,
             mut latest,
         } => loop {
             contained(|| run_load(&req, &latest, out));
             // pick up a newer request for the same folder that arrived while this one ran
-            match loads.unpark(&loads.inflight, &(req.tab, req.path)) {
+            match loads.unpark(&loads.inflight, &(req.tab, req.path), run) {
                 Some(next) => (req, latest) = next,
                 None => return,
             }
         },
         Job::Children {
+            run,
             tab,
             mut generation,
             dir,
@@ -520,7 +530,7 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
                     });
                 }
             });
-            match loads.unpark(&loads.children_inflight, &key) {
+            match loads.unpark(&loads.children_inflight, &key, run) {
                 Some(next) => (generation, latest) = next,
                 None => return,
             }
@@ -1335,6 +1345,15 @@ mod tests {
         wait_until(|| svc.loads.inflight.lock().is_empty());
     }
 
+    /// A load that never ends.
+    fn hangs<T>(since: Instant) -> Running<T> {
+        Running {
+            run: u64::MAX,
+            since,
+            next: None,
+        }
+    }
+
     #[test]
     fn repeated_children_requests_share_a_slot() {
         let t = TempDir::new("childdedupe");
@@ -1342,7 +1361,6 @@ mod tests {
         let mut svc = DirService::new(egui::Context::default());
         let key = (TabId(9), t.0.join("a"));
         // as if a job for this folder hung
-        let hangs = |since| Running { since, next: None };
         let mut inflight = svc.loads.children_inflight.lock();
         inflight.insert(key.clone(), hangs(Instant::now()));
         drop(inflight);
@@ -1375,10 +1393,10 @@ mod tests {
             // as if both had hung for a while
             let since = Instant::now() - FORGIVEN;
             let mut inflight = svc.loads.inflight.lock();
-            inflight.insert((tab, t.0.clone()), Running { since, next: None });
+            inflight.insert((tab, t.0.clone()), hangs(since));
             drop(inflight);
             let mut inflight = svc.loads.children_inflight.lock();
-            inflight.insert((tab, sub.clone()), Running { since, next: None });
+            inflight.insert((tab, sub.clone()), hangs(since));
             drop(inflight);
             svc.load(req(tab, generation, &t.0, false));
             svc.load_children(tab, generation, sub.clone(), false);
@@ -1402,6 +1420,24 @@ mod tests {
                 .next
                 .is_some()
         );
+    }
+
+    #[test]
+    fn a_hung_load_that_ends_leaves_the_new_one_alone() {
+        let (loads, inflight) = (LoadShared::default(), InFlight::default());
+        let folder = (TabId(1), PathBuf::from("/slow"));
+        let park = |next| loads.park(&inflight, folder.clone(), next);
+        let (hung, first) = park("first").unwrap();
+        assert_eq!((first, park("second")), ("first", None));
+        inflight.lock().get_mut(&folder).unwrap().since -= FORGIVEN;
+        let (again, third) = park("third").unwrap();
+        assert_eq!((third, park("fourth")), ("third", None));
+
+        assert_eq!(loads.unpark(&inflight, &folder, hung), None);
+        assert_eq!(park("fifth"), None, "the third is still running");
+        assert_eq!(loads.unpark(&inflight, &folder, again), Some("fifth"));
+        assert_eq!(loads.unpark(&inflight, &folder, again), None);
+        assert!(inflight.lock().is_empty());
     }
 
     #[test]
@@ -1449,6 +1485,7 @@ mod tests {
         let hang = loads.children_wanted.lock();
         for i in 0..2 * LOAD_WORKERS as u64 {
             svc.submit(Job::Children {
+                run: i,
                 tab: TabId(10 + i),
                 generation: 1,
                 dir: t.0.join("a"),
@@ -1483,6 +1520,7 @@ mod tests {
         let loads = LoadShared::default();
         let dir = t.0.join("a");
         let job = |generation: u64, latest: u64| Job::Children {
+            run: 0,
             tab: TabId(7),
             generation,
             dir: dir.clone(),
