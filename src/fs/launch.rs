@@ -189,8 +189,6 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
 /// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
 /// Returns the stamp of the file that was run, so it is not asked about again.
 pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramStamp>, String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
     let f = open_regular_file(path).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if FileStamp::of(&m) != expected {
@@ -207,6 +205,15 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramSt
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     // (read again: changing the permissions changed its time)
     let stamp = f.metadata().ok().and_then(|m| ProgramStamp::new(&path, &m));
+    run_open_file(&f, &path)?;
+    Ok(stamp)
+}
+
+/// Run the program `f`, opened from the absolute `path`, through its descriptor: exactly the file
+/// that was checked, whatever `path` names by now.
+fn run_open_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
     // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
     // started with one closed, the file itself could have been opened as 0, 1 or 2)
     // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
@@ -218,7 +225,7 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramSt
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
     let fd = owned.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
-    cmd.arg0(&path);
+    cmd.arg0(path);
     if let Some(parent) = path.parent() {
         cmd.current_dir(parent);
     }
@@ -232,8 +239,7 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramSt
             Ok(())
         });
     }
-    spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(stamp)
+    spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Identity of a program file the user agreed to run: its absolute path plus device, inode and
@@ -320,20 +326,16 @@ pub fn open_default(
         // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
         // An absolute program path is essential when also setting its working directory.
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        // Checked right before spawning, after the execute bit: a file made executable, replaced or
-        // modified since the user was asked has a different stamp and is not run.
-        let stamp = ProgramStamp::of(&path)
+        // Checked on the open file, after the execute bit, and that same file is run: one made
+        // executable, replaced or modified since the user was asked has a different stamp.
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let f = open_regular_file(&path).map_err(failed)?;
+        let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?)
             .ok_or("Programs whose path is not valid UTF-8 can't be run from Cockpit")?;
         if !approved.contains(&stamp) {
             return Ok(Some(stamp));
         }
-        let mut cmd = Command::new(&path);
-        if let Some(parent) = path.parent() {
-            cmd.current_dir(parent);
-        }
-        return spawn_command(cmd)
-            .map(|()| None)
-            .map_err(|e| format!("{}: {e}", path.display()));
+        return run_open_file(&f, &path).map(|()| None);
     }
     open_with_desktop(&path.to_string_lossy()).map(|()| None)
 }
@@ -1952,7 +1954,7 @@ mod tests {
         let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"${0%/*}\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
@@ -1975,7 +1977,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(dir.join("launched")).unwrap(),
-            format!("{}\n0\n", dir.display())
+            format!("{}\n0\n/proc/self/fd\n", dir.display())
         );
         std::fs::remove_file(dir.join("launched")).unwrap();
         // a file rewritten in place after the prompt is not run
@@ -1995,7 +1997,7 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"${0%/*}\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         assert!(!dir.join("launched").exists());
@@ -2012,7 +2014,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(dir.join("launched")).unwrap(),
-            format!("{}\n0\n", dir.display())
+            format!("{}\n0\n/proc/self/fd\n", dir.display())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
