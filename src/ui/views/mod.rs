@@ -1414,11 +1414,12 @@ pub fn rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, fo
 
 fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, font: &FontId) {
     let tab_id = tab.id;
+    let entry = tab.rename.as_ref().and_then(|r| tab.entry(&r.path));
+    let is_dir = entry.is_some_and(|e| e.is_dir());
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
     let first = r.just_started;
     if first {
-        let is_dir = r.path.is_dir();
         let n = r.text.chars().count();
         let stem = if is_dir {
             n

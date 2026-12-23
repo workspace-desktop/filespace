@@ -850,15 +850,13 @@ impl CockpitApp {
             },
             OpenItem => {
                 let targets = self.targets();
-                if targets.len() == 1 && targets[0].is_dir() {
-                    self.navigate(None, targets[0].clone(), Destination::CurrentTab);
-                } else {
-                    for p in targets {
-                        if p.is_dir() {
-                            self.navigate(None, p, Destination::BackgroundTab);
-                        } else {
-                            self.open_file(&p);
-                        }
+                let dest = if targets.len() == 1 { Destination::CurrentTab } else { Destination::BackgroundTab };
+                let Some(dirs) = self.are_dirs(&targets) else { return };
+                for (p, is_dir) in targets.into_iter().zip(dirs) {
+                    if is_dir {
+                        self.navigate(None, p, dest);
+                    } else {
+                        self.open_file(&p);
                     }
                 }
             }
@@ -870,7 +868,8 @@ impl CockpitApp {
                     _ => Destination::NewWindow,
                 };
                 let mut target = self.ws.tab().cursor.clone().unwrap_or_else(|| self.current_dir());
-                if !target.is_dir() {
+                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&target)) else { return };
+                if is_dir == [false] {
                     target = target.parent().map(Path::to_path_buf).unwrap_or(target);
                 }
                 self.navigate(None, target, dest);
@@ -1255,7 +1254,7 @@ impl CockpitApp {
             Rename => {
                 let targets = self.targets();
                 if targets.len() > 1 {
-                    self.popup = Some(Popup::BatchRename(ui::batch_rename::BatchRenameState::new(targets)));
+                    self.batch_rename(targets);
                 } else if let Some(p) = targets.into_iter().next() {
                     if p.file_name().is_some_and(|n| n.to_str().is_none()) {
                         self.toast_err("This name is not valid UTF-8 and cannot be edited here");
@@ -1276,7 +1275,7 @@ impl CockpitApp {
                     targets = t.visible.order.iter().map(|&i| t.listing.entries[i].path.clone()).collect();
                 }
                 if !targets.is_empty() {
-                    self.popup = Some(Popup::BatchRename(ui::batch_rename::BatchRenameState::new(targets)));
+                    self.batch_rename(targets);
                 }
             }
             Trash => {
@@ -1412,12 +1411,18 @@ impl CockpitApp {
             CommandPalette => self.popup = Some(Popup::Palette(Default::default())),
             OpenTerminal => {
                 let dir = self.current_dir();
+                if !self.answers(&dir) {
+                    return;
+                }
                 if let Err(e) = launch::open_terminal(&dir, &self.cfg.terminal) {
                     self.toast_err(format!("Could not open a terminal: {e}"));
                 }
             }
             OpenWith => {
-                let paths: Vec<PathBuf> = self.targets().into_iter().filter(|p| !p.is_dir()).collect();
+                let targets = self.targets();
+                let Some(dirs) = self.are_dirs(&targets) else { return };
+                let files = targets.into_iter().zip(dirs).filter(|(_, is_dir)| !is_dir);
+                let paths: Vec<PathBuf> = files.map(|(p, _)| p).collect();
                 if !paths.is_empty() {
                     self.popup = Some(Popup::Dialog(Dialog::OpenWith { paths, show_all: false, filter: String::new() }));
                 }
@@ -1506,7 +1511,38 @@ impl CockpitApp {
         }
     }
 
+    /// To ask before this thread reads something at `path`. If the drive is gone, says so.
+    fn answers(&mut self, path: &Path) -> bool {
+        mounts::answers(path).map_err(|e| self.toast_err(e)).is_ok()
+    }
+
+    /// Which of `paths` are folders. The listing knows those in it; if there are others and their
+    /// drive doesn't answer, says so.
+    fn are_dirs(&mut self, paths: &[PathBuf]) -> Option<Vec<bool>> {
+        let tab = self.ws.tab();
+        let listings = std::iter::once(&tab.listing).chain(tab.tree_children.values());
+        let listed: std::collections::HashMap<&Path, bool> = listings
+            .flat_map(|l| l.entries.iter())
+            .map(|e| (&*e.path, e.is_dir()))
+            .collect();
+        let known: Option<Vec<bool>> = paths.iter().map(|p| listed.get(&**p).copied()).collect();
+        known.or_else(|| {
+            let looked = mounts::look(paths, Path::is_dir);
+            looked.map_err(|e| self.toast_err(e)).ok()
+        })
+    }
+
+    fn batch_rename(&mut self, targets: Vec<PathBuf>) {
+        match ui::batch_rename::BatchRenameState::new(targets) {
+            Ok(state) => self.popup = Some(Popup::BatchRename(state)),
+            Err(e) => self.toast_err(e),
+        }
+    }
+
     fn open_file(&mut self, p: &Path) {
+        if !self.answers(p) {
+            return;
+        }
         // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
         if launch::is_appimage(p) && !launch::is_executable(p) {
             let Some(id) = launch::file_id(p) else {
@@ -1617,7 +1653,10 @@ impl CockpitApp {
                 }
             }
             Action::Open { path, dest } => {
-                if path.is_dir() {
+                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&path)) else {
+                    return;
+                };
+                if is_dir == [true] {
                     self.navigate(None, path, dest);
                 } else {
                     self.open_file(&path);
@@ -1675,6 +1714,9 @@ impl CockpitApp {
             Action::RunScript(script) => {
                 let targets = self.targets();
                 let dir = self.current_dir();
+                if !self.answers(&dir) {
+                    return;
+                }
                 if let Err(e) = crate::fs::scripts::run(&script, &targets, &dir) {
                     self.toast_err(format!("Could not run {}: {e}", script.display()));
                 }
@@ -1848,6 +1890,9 @@ impl CockpitApp {
                 }
             }
             Action::RunAppImage(p, id) => {
+                if !self.answers(&p) {
+                    return;
+                }
                 if let Err(e) = launch::run_appimage(&p, id) {
                     self.toast_err(format!("Could not run {}: {e}", p.display()));
                 }
@@ -3498,36 +3543,22 @@ fn probe_dir(path: &Path) -> Result<bool, String> {
 
 /// `probe_dir` for several paths in parallel, sharing one 400 ms deadline.
 fn probe_dirs(paths: &[PathBuf]) -> Vec<Result<bool, String>> {
-    let pending: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            if crate::fs::starred::is_virtual(path) {
-                return None;
+    let probe = |path: &Path| {
+        if crate::fs::starred::is_virtual(path) {
+            return Ok(true);
+        }
+        let is_dir = std::fs::metadata(path).map(|m| m.is_dir());
+        let listed = |dir: bool| {
+            if dir {
+                std::fs::read_dir(path)?;
             }
-            let p = path.clone();
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            std::thread::spawn(move || {
-                let r = match std::fs::metadata(&p) {
-                    Ok(m) if m.is_dir() => std::fs::read_dir(&p)
-                        .map(|_| true)
-                        .map_err(|e| e.to_string()),
-                    Ok(_) => Ok(false),
-                    Err(e) => Err(e.to_string()),
-                };
-                let _ = tx.send(r);
-            });
-            Some(rx)
-        })
-        .collect();
-    let deadline = Instant::now() + Duration::from_millis(400);
-    pending
-        .into_iter()
-        .map(|rx| match rx {
-            None => Ok(true),
-            Some(rx) => rx
-                .recv_deadline(deadline)
-                .unwrap_or_else(|_| Err(NOT_RESPONDING.into())),
-        })
+            Ok(dir)
+        };
+        is_dir.and_then(listed).map_err(|e| e.to_string())
+    };
+    let answers = mounts::look_each(paths, probe).into_iter();
+    answers
+        .map(|answer| answer.unwrap_or_else(|| Err(NOT_RESPONDING.into())))
         .collect()
 }
 

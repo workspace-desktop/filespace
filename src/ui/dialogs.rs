@@ -8,6 +8,7 @@
 use crate::commands::{Action, CommandId};
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::launch::{self, DesktopApp};
+use crate::fs::mounts;
 use crate::fs::search::Fuzzy;
 use crate::fs::templates::TemplateNode;
 use crate::model::Entry;
@@ -262,6 +263,12 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
 
 // ------------------------------------------------------------------ Prompt
 
+/// Whether something is at `path`, or that the drive of its folder doesn't answer.
+fn exists(path: &Path) -> Result<bool, String> {
+    mounts::answers(path.parent().unwrap_or(path))?;
+    Ok(path.symlink_metadata().is_ok())
+}
+
 /// Validate a prompt value. `Err` blocks submitting; `Ok(Some(_))` is a non-blocking warning.
 pub fn validate_prompt(
     kind: &PromptKind,
@@ -286,7 +293,7 @@ pub fn validate_prompt(
             if name.len() > 255 {
                 return Err("Name is too long (max 255 bytes)".into());
             }
-            if dir.join(name).symlink_metadata().is_ok() {
+            if exists(&dir.join(name))? {
                 return Err(format!("\"{name}\" already exists here"));
             }
             if name.starts_with('.') {
@@ -441,7 +448,7 @@ pub fn validate_compress(dir: &Path, name: &str, format: ArchiveFormat) -> Resul
         return Err("Name is too long (max 255 bytes)".into());
     }
     let path = dir.join(&file);
-    if path.symlink_metadata().is_ok() {
+    if exists(&path)? {
         return Err(format!("\"{file}\" already exists here"));
     }
     Ok(path)

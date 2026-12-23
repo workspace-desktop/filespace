@@ -1130,7 +1130,8 @@ mod smoke {
     fn batch_rename_commit() {
         let d = tmp("br");
         let mut env = Env::new(&d);
-        let mut st = batch_rename::BatchRenameState::new(vec![d.join("Alpha"), d.join("beta.txt")]);
+        let mut st =
+            batch_rename::BatchRenameState::new(vec![d.join("Alpha"), d.join("beta.txt")]).unwrap();
         assert!(env.frame(vec![], |c, sh, _| batch_rename::show(c, &mut st, sh)));
         // nothing changed: Ctrl+Enter keeps the dialog open
         assert!(

@@ -1,8 +1,67 @@
 //! Drives and well-known places for Quick Access / GoTo.
 
 use crate::model::Mount;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+/// A drive that takes longer than this for one answer counts as gone.
+pub(crate) const PATIENCE: Duration = Duration::from_millis(400);
+
+/// Look at `paths` one after the other for the UI thread, on a helper thread: a file access on a
+/// network mount that is gone never returns. `Err` says which one doesn't answer. Many items on
+/// a slow drive may take longer together.
+pub fn look<T: Send + 'static>(
+    paths: &[PathBuf],
+    at: impl Fn(&Path) -> T + Send + 'static,
+) -> Result<Vec<T>, String> {
+    // what earlier helpers still wait for: asking again would only leave another one behind
+    static SILENT: Mutex<Vec<(PathBuf, Weak<()>)>> = Mutex::new(Vec::new());
+    let mut silent = SILENT.lock();
+    silent.retain(|(_, helper)| helper.strong_count() > 0);
+    let known = paths.iter().find(|p| silent.iter().any(|(s, _)| s == *p));
+    drop(silent);
+    let gone = |path: &PathBuf| format!("{} is not responding", path.display());
+    if let Some(path) = known {
+        return Err(gone(path));
+    }
+
+    let (asked, helper) = (paths.to_vec(), Arc::new(()));
+    let waiting = Arc::downgrade(&helper);
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        let _helper = helper;
+        asked.iter().all(|path| tx.send(at(path)).is_ok())
+    });
+    let answer = |path: &PathBuf| {
+        rx.recv_timeout(PATIENCE).map_err(|_| {
+            SILENT.lock().push((path.clone(), waiting.clone()));
+            gone(path)
+        })
+    };
+    paths.iter().map(answer).collect()
+}
+
+/// Whether the drive that holds `path` answers. It is asked for its free space: the system never
+/// remembers that for a network drive, and a disk that sleeps needn't wake up for it.
+pub fn answers(path: &Path) -> Result<(), String> {
+    look(&[path.to_path_buf()], statvfs).map(|_| ())
+}
+
+/// [`look`] at a few paths at once, each on a thread of its own. `None` if one doesn't answer.
+pub fn look_each<T: Send + 'static>(paths: &[PathBuf], at: fn(&Path) -> T) -> Vec<Option<T>> {
+    let ask = |path: &PathBuf| {
+        let (path, (tx, rx)) = (path.clone(), crossbeam_channel::bounded(1));
+        std::thread::spawn(move || tx.send(at(&path)));
+        rx
+    };
+    let asked: Vec<_> = paths.iter().map(ask).collect();
+    let deadline = Instant::now() + PATIENCE;
+    let answer = |rx: crossbeam_channel::Receiver<T>| rx.recv_deadline(deadline).ok();
+    asked.into_iter().map(answer).collect()
+}
 
 /// One parsed line of /proc/self/mountinfo.
 #[derive(Clone, Debug, PartialEq)]
@@ -203,7 +262,7 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
 }
 
 /// (total, free-for-unprivileged) bytes.
-fn statvfs(p: &Path) -> Option<(u64, u64)> {
+pub(crate) fn statvfs(p: &Path) -> Option<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -270,7 +329,7 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
             _ => None,
         }
     };
-    let mut out = vec![("Home".to_string(), home.clone())];
+    let mut places = Vec::new();
     for (key, label) in [
         ("DESKTOP", "Desktop"),
         ("DOCUMENTS", "Documents"),
@@ -286,23 +345,26 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
             .cloned()
             .or_else(|| fallback(key))
             .or_else(|| Some(home.join(label)));
-        if let Some(p) = path {
-            // xdg-user-dirs sets disabled entries to $HOME itself
-            if p != home && p.is_dir() {
-                out.push((label.to_string(), p));
-            }
+        // xdg-user-dirs sets disabled entries to $HOME itself
+        if let Some(p) = path.filter(|p| *p != home) {
+            places.push((label.to_string(), p));
         }
     }
     #[cfg(target_os = "linux")]
-    if home.join("Applications").is_dir() {
-        out.push(("Applications".into(), home.join("Applications")));
-    }
-    let trash = dirs::data_dir()
-        .unwrap_or_else(|| home.join(".local/share"))
-        .join("Trash/files");
-    if trash.is_dir() {
-        out.push(("Trash".to_string(), trash));
-    }
+    places.push(("Applications".into(), home.join("Applications")));
+    let data = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
+    places.push(("Trash".into(), data.join("Trash/files")));
+    let paths: Vec<PathBuf> = places.iter().map(|(_, path)| path.clone()).collect();
+    // one on a drive that doesn't answer stays: opening it says so
+    let there = look_each(&paths, Path::is_dir).into_iter();
+    let there = there.map(|is_dir| is_dir.unwrap_or(true));
+    let mut out = vec![("Home".to_string(), home)];
+    out.extend(
+        places
+            .into_iter()
+            .zip(there)
+            .filter_map(|(place, there)| there.then_some(place)),
+    );
     out
 }
 
@@ -423,6 +485,43 @@ mod tests {
 71 26 0:120 / /home/u/remote rw shared:44 - fuse.sshfs u@host: rw
 72 26 0:25 / /tmp rw shared:45 - tmpfs tmpfs rw
 ";
+
+    #[test]
+    fn a_drive_that_does_not_answer_is_given_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let paths = ["/drives/here", "/drives/gone", "/drives/later"].map(PathBuf::from);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (back, gone) = crossbeam_channel::bounded::<()>(0);
+        let count = asked.clone();
+        let at = move |path: &Path| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if path.ends_with("gone") {
+                let _ = gone.recv();
+            }
+            path.to_path_buf()
+        };
+        let silent = "/drives/gone is not responding";
+        assert_eq!(look(&paths, at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // known by now: nobody waits for it once more, and the others can still be used
+        assert_eq!(look(&paths, at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(look(&paths[..1], at.clone()).unwrap(), paths[..1]);
+        // it is back
+        drop(back);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while look(&paths, at.clone()).as_deref() != Ok(&paths[..]) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let at = |path: &Path| {
+            if path.ends_with("gone") {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        };
+        assert_eq!(look_each(&paths, at), [Some(()), None, Some(())]);
+    }
 
     #[test]
     fn unescape_octal() {

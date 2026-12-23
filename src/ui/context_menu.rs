@@ -126,7 +126,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let single_dir = n <= 1 && cursor.as_ref().is_some_and(|e| e.is_dir());
     let files: Vec<PathBuf> = targets
         .iter()
-        .filter(|p| tab.entry(p).map(|e| !e.is_dir()).unwrap_or(!p.is_dir()))
+        .filter(|p| !tab.entry(p).map_or_else(|| p.is_dir(), |e| e.is_dir()))
         .cloned()
         .collect();
     let all_files = !files.is_empty() && files.len() == n;
