@@ -12,6 +12,7 @@
 //! drop requests that were not re-requested within [`STALE_AFTER`] (scrolled out of view).
 
 use crate::fs::thumbnailer::{self, FileStamp, ThumbCache, ThumbSize};
+use crate::ui::folder_preview::{MAX_CARDS, tilt};
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
@@ -42,10 +43,11 @@ pub enum FolderPreview {
     /// The folder could not be listed.
     None,
     Loading,
-    /// `thumbs`: up to 4 thumbnails of previewable children (may be empty);
+    /// `thumbs`: up to [`MAX_CARDS`] thumbnails of previewable children (may be empty), each with the
+    /// [`tilt`](crate::ui::folder_preview::tilt) of its name;
     /// `count`: number of non-hidden children.
     Ready {
-        thumbs: Vec<egui::TextureHandle>,
+        thumbs: Vec<(egui::TextureHandle, f32)>,
         count: usize,
     },
 }
@@ -67,11 +69,9 @@ const WORKERS: usize = 3;
 const EXTERNAL_WORKERS: usize = 2;
 const THUMB_BUCKETS: [u32; 4] = [64, 128, 256, 512];
 const MAX_FAILED: usize = 4096;
-/// Folder previews: thumbnail size, children scanned, candidates kept, thumbnails shown.
-const FOLDER_THUMB_PX: u32 = 128;
+/// Folder previews: children scanned, candidates kept.
 const FOLDER_SCAN_LIMIT: usize = 100_000;
 const FOLDER_CANDIDATES: usize = 8;
-const FOLDER_THUMBS: usize = 4;
 const MAX_FOLDERS: usize = 4096;
 /// Cap on GPU textures retained in the main `cockpit` process when `cockpit-preload` holds
 /// the full configured RAM cache. Active on-screen textures are never evicted.
@@ -99,7 +99,8 @@ enum Slot {
     Failed(String),
 }
 
-type Children = Arc<[(PathBuf, Option<SystemTime>)]>;
+/// Path, modification time and tilt.
+type Children = Arc<[(PathBuf, Option<SystemTime>, f32)]>;
 
 enum FolderSlot {
     Listing {
@@ -616,11 +617,15 @@ impl AssetCache {
     }
 
     /// Content preview of folder `dir` whose mtime is `mtime` (from its `Entry`): the folder is
-    /// listed on a worker (non-recursive, hidden entries skipped) and up to 4 previewable
-    /// children (images first, then videos, documents, …) are thumbnailed at 128 px through
-    /// the same pipeline. Cached per (dir, mtime); a new mtime starts over. Never blocks.
-    #[allow(dead_code)] // consumed by the views
-    pub fn folder_preview(&mut self, dir: &Path, mtime: Option<SystemTime>) -> FolderPreview {
+    /// listed on a worker (non-recursive, hidden entries skipped) and up to
+    /// [`MAX_CARDS`] previewable children (images first, then videos, documents, …) are
+    /// thumbnailed for `px` physical pixels through the same pipeline. Cached per (dir, mtime); a new mtime starts over. Never blocks.
+    pub fn folder_preview(
+        &mut self,
+        dir: &Path,
+        mtime: Option<SystemTime>,
+        px: u32,
+    ) -> FolderPreview {
         let tick = self.tick;
         let now = self.queue.now_ms();
         let (count, items) = match self.folders.get_mut(dir) {
@@ -705,19 +710,21 @@ impl AssetCache {
                 return FolderPreview::Loading;
             }
         };
-        let mut thumbs = Vec::new();
-        let mut loading = false;
-        for (p, m) in items.iter() {
-            if thumbs.len() >= FOLDER_THUMBS {
+        let mut thumbs = Vec::with_capacity(MAX_CARDS.min(items.len()));
+        let mut loading = 0;
+        for (p, m, tilt) in items.iter() {
+            // A picture that is still loading takes a place too, so that no picture is decoded
+            // that will not be shown. One that fails leaves its place to the next candidate.
+            if thumbs.len() + loading >= MAX_CARDS {
                 break;
             }
-            match self.thumbnail(p, *m, FOLDER_THUMB_PX) {
-                Asset::Ready { tex, .. } => thumbs.push(tex),
-                Asset::Loading => loading = true,
+            match self.thumbnail(p, *m, px) {
+                Asset::Ready { tex, .. } => thumbs.push((tex, *tilt)),
+                Asset::Loading => loading += 1,
                 Asset::None | Asset::Failed(_) => {}
             }
         }
-        if loading && thumbs.len() < FOLDER_THUMBS {
+        if loading > 0 {
             return FolderPreview::Loading;
         }
         FolderPreview::Ready { thumbs, count }
@@ -866,7 +873,14 @@ impl AssetCache {
                             let slot = FolderSlot::Listed {
                                 mtime,
                                 count: l.count,
-                                items: l.items.into(),
+                                items: l
+                                    .items
+                                    .into_iter()
+                                    .map(|(path, mtime)| {
+                                        let tilt = tilt(&path);
+                                        (path, mtime, tilt)
+                                    })
+                                    .collect(),
                                 last_used,
                             };
                             self.folders.insert(dir, slot);
@@ -1835,6 +1849,38 @@ mod tests {
         assert_eq!(tex.id(), original);
     }
 
+    #[test]
+    fn a_folder_preview_decodes_only_the_pictures_it_shows() {
+        // How many of the eight pictures are damaged, and how many get requested for three cards.
+        for (damaged, requested) in [(0, 3), (2, 5), (6, 8)] {
+            let dir = tempfile::tempdir().unwrap();
+            for i in 0..FOLDER_CANDIDATES {
+                let path = dir.path().join(format!("{i}.png"));
+                if i < damaged {
+                    std::fs::write(path, "not a picture").unwrap();
+                } else {
+                    image::RgbaImage::from_pixel(40, 30, image::Rgba([9, 99, 199, 255]))
+                        .save(path)
+                        .unwrap();
+                }
+            }
+            let mut assets = AssetCache::with_cache(egui::Context::default(), 64, None);
+            let start = Instant::now();
+            let thumbs = loop {
+                assets.poll();
+                if let FolderPreview::Ready { thumbs, .. } =
+                    assets.folder_preview(dir.path(), None, 128)
+                {
+                    break thumbs;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "timed out");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(thumbs.len(), MAX_CARDS.min(FOLDER_CANDIDATES - damaged));
+            assert_eq!(assets.slots.len(), requested, "{damaged} damaged");
+        }
+    }
+
     /// End-to-end through the worker threads with a temporary cache:
     /// `COCKPIT_THUMB_DIR=/dir/with/media cargo test end_to_end -- --ignored --nocapture`
     #[test]
@@ -1868,7 +1914,7 @@ mod tests {
                 let m = std::fs::metadata(f).unwrap().modified().ok();
                 let _ = assets.thumbnail(f, m, 256);
             }
-            let p = assets.folder_preview(&media, mtime);
+            let p = assets.folder_preview(&media, mtime, 128);
             if let FolderPreview::Ready { .. } = p
                 && !assets
                     .slots

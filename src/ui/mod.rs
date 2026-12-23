@@ -11,6 +11,7 @@ pub mod convert;
 pub mod diagnostics;
 pub mod dialogs;
 pub(crate) mod file_labels;
+pub mod folder_icon;
 pub mod folder_preview;
 pub mod goto;
 pub mod icons;

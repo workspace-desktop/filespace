@@ -6,6 +6,7 @@ use crate::commands::{Chord, CommandId};
 use crate::config::{ClickMode, Config, DropChoice, InspectorDock, NewFolderView, ThemeChoice};
 use crate::fs::search::Fuzzy;
 use crate::model::{GroupBy, SortKey};
+use crate::ui::folder_icon::FolderIcons;
 use crate::ui::menu;
 use crate::ui::palette;
 use crate::ui::{Shared, Theme};
@@ -133,6 +134,16 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
             "Light color scheme",
             "Color scheme used in light mode",
             Kind::Custom(|ui, c, _| scheme_combo(ui, "light_scheme", &mut c.light_scheme)),
+        ),
+        s(
+            Appearance,
+            "Folder icons",
+            "Color of Cockpit's folder icon in the file views. “Desktop icon theme” uses your desktop's folders instead.",
+            Kind::Choice(
+                |c| c.folder_icons as usize,
+                |c, v| c.folder_icons = FolderIcons::ALL[v],
+                FolderIcons::LABELS,
+            ),
         ),
         s(
             Appearance,
@@ -449,7 +460,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Cache,
             "Preload folder previews",
-            "Build 4-thumbnail collage previews for folders in Icons view",
+            "Show up to three of a folder's files in its icon in Icons view",
             Kind::Bool(
                 |c| c.preload_folder_previews,
                 |c, v| c.preload_folder_previews = v,

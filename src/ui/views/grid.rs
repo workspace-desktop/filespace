@@ -3,6 +3,7 @@
 use super::*;
 use crate::fs::canvas::{Canvas, MovePlan, Point, SpatialIndex, UNIT};
 use crate::ui::assets::Asset;
+use crate::ui::folder_preview::{MIN_PREVIEW_ICON, paint_folder_preview, picture_px};
 use crate::ui::icons;
 
 /// Margin around the grid.
@@ -316,24 +317,23 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                         Color32::WHITE,
                     );
                     if e.is_symlink {
-                        icons::paint_link_overlay(&ip, r.left_bottom(), zoom.min(32.0), theme);
+                        icons::paint_link_badge(&ip, r, zoom.min(32.0), theme);
                     }
                     drew = true;
                 }
                 if !drew {
-                    icons::paint_entry_icon(&ip, icon_rect, e, sh, zoom);
+                    let (drawn, front) = icons::paint_entry_shape(&ip, icon_rect, e, sh, zoom);
                     // folders show a peek of what's inside (thumbnails of their first images/videos)
-                    if thumbs && sh.cfg.preload_folder_previews && e.is_dir() && zoom >= 48.0 {
-                        let preview = sh.assets.folder_preview(&e.path, e.modified);
-                        let folder_tex = sh.assets.icons.for_entry(e, zoom);
-                        crate::ui::folder_preview::paint_folder_preview(
-                            &ip,
-                            icon_rect,
-                            &preview,
-                            folder_tex.as_ref(),
-                            theme,
-                        );
+                    if thumbs
+                        && sh.cfg.preload_folder_previews
+                        && e.is_dir()
+                        && zoom >= MIN_PREVIEW_ICON
+                    {
+                        let px = picture_px(zoom * ppp);
+                        let preview = sh.assets.folder_preview(&e.path, e.modified, px);
+                        paint_folder_preview(&ip, drawn, &preview, front, theme);
                     }
+                    icons::paint_entry_marks(&ip, drawn, front, e, sh, zoom);
                 }
 
                 let name_rect = Rect::from_min_size(

@@ -9,6 +9,7 @@ PREFIX="${PREFIX:-$HOME/.local}"
 install -Dm755 target/release/cockpit "$PREFIX/bin/cockpit"
 install -Dm644 packaging/cockpit.desktop "$PREFIX/share/applications/cockpit.desktop"
 install -Dm644 packaging/cockpit.svg "$PREFIX/share/icons/hicolor/scalable/apps/cockpit.svg"
+install -m644 packaging/icons/*.svg "$PREFIX/share/icons/hicolor/scalable/apps/"
 install -Dm644 packaging/cockpit.metainfo.xml \
     "$PREFIX/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
 case "$PREFIX" in

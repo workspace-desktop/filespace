@@ -81,6 +81,7 @@ jobs:
           brz --version
           cargo test --locked
           python3 scripts/test-benchmark-media.py
+          python3 scripts/accent-icons.py --check
       - name: Lint
         if: matrix.toolchain == '1.96.0'
         run: cargo clippy --locked --all-targets -- -D warnings

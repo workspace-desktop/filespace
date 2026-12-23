@@ -95,6 +95,7 @@ jobs:
           install -m755 target/release/cockpit "$STAGE/cockpit"
           install -m644 packaging/cockpit.desktop "$STAGE/cockpit.desktop"
           install -m644 packaging/cockpit.svg "$STAGE/cockpit.svg"
+          install -Dm644 -t "$STAGE/icons" packaging/icons/*.svg
           install -m644 packaging/cockpit.metainfo.xml "$STAGE/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
           install -m644 LICENSE "$STAGE/LICENSE"
           install -m644 README.md "$STAGE/README.md"

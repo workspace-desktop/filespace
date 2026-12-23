@@ -25,6 +25,7 @@ package() {
   install -Dm755 cockpit "$pkgdir/usr/bin/cockpit"
   install -Dm644 cockpit.desktop "$pkgdir/usr/share/applications/cockpit.desktop"
   install -Dm644 cockpit.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+  install -m644 icons/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml \
     "$pkgdir/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

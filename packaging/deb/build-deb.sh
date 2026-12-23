@@ -27,6 +27,7 @@ mkdir -p "$ROOT/DEBIAN" \
 install -m755 "$BIN" "$ROOT/usr/bin/cockpit"
 install -m644 "$REPO/packaging/cockpit.desktop" "$ROOT/usr/share/applications/cockpit.desktop"
 install -m644 "$REPO/packaging/cockpit.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/cockpit.svg"
+install -m644 "$REPO"/packaging/icons/*.svg "$ROOT/usr/share/icons/hicolor/scalable/apps/"
 install -m644 "$REPO/packaging/cockpit.metainfo.xml" \
     "$ROOT/usr/share/metainfo/io.github.silas_vogt_softwaresystem.Cockpit.metainfo.xml"
 install -m644 "$REPO/LICENSE" "$ROOT/usr/share/doc/$PKG/copyright"

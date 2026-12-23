@@ -108,7 +108,7 @@ commands! {
     TogglePreloadAudioNeighbors => ("Cache", "Preload: Neighboring audio files", "Preload waveforms, spectrograms, and covers for nearby audio files", []),
     TogglePreloadOnHover => ("Cache", "Preload: On pointer hover", "Preload previews for the item under the pointer after a brief pause", []),
     TogglePreloadAroundCursor => ("Cache", "Preload: Around keyboard cursor", "Preload previews for items around the selected item when moving with arrow keys", []),
-    TogglePreloadFolderPreviews => ("Cache", "Preload: Folder previews", "Generate 4-thumbnail collage previews for folders in Icons view", []),
+    TogglePreloadFolderPreviews => ("Cache", "Preload: Folder previews", "Show up to three of a folder's files in its icon in Icons view", []),
     ToggleInspectorTrim => ("View", "Inspector: Trim or convert", "Edit the previewed audio or video file", []),
     ToggleInspectorDock => ("View", "Inspector: Dock Bottom/Side", "Move the Inspector between side and bottom", []),
     ToggleSidebar => ("View", "Toggle Quick Access", "Show or hide the Quick Access sidebar", ["Ctrl+B"]),
