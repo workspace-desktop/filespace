@@ -521,6 +521,9 @@ fn run_job(job: Job, out: &Out, loads: &LoadShared) {
             contained(|| {
                 if !stale()
                     && let Some(listing) = list_dir(&dir, &stale)
+                    // One that hung may have an old list, after the load that took its place.
+                    && let inflight = loads.children_inflight.lock()
+                    && inflight.get(&key).is_some_and(|r| r.run == run)
                 {
                     out.send(DirEvent::TreeChildren {
                         tab,
@@ -1519,17 +1522,24 @@ mod tests {
         let (out, rx) = test_out();
         let loads = LoadShared::default();
         let dir = t.0.join("a");
-        let job = |generation: u64, latest: u64| Job::Children {
-            run: 0,
-            tab: TabId(7),
-            generation,
-            dir: dir.clone(),
-            latest: Arc::new(AtomicU64::new(latest)),
+        let folder = (TabId(7), dir.clone());
+        let job = |generation: u64, latest: u64| {
+            let latest = Arc::new(AtomicU64::new(latest));
+            let next = (generation, latest);
+            let next = loads.park(&loads.children_inflight, folder.clone(), next);
+            let (run, (generation, latest)) = next.unwrap();
+            Job::Children {
+                run,
+                tab: folder.0,
+                generation,
+                dir: dir.clone(),
+                latest,
+            }
         };
         // not wanted (folder collapsed / Columns cursor moved on)
         run_job(job(1, 1), &out, &loads);
         assert!(rx.try_recv().is_err());
-        loads.children_wanted.lock().insert((TabId(7), dir.clone()));
+        loads.children_wanted.lock().insert(folder.clone());
         // tab reloaded meanwhile
         run_job(job(1, 2), &out, &loads);
         assert!(rx.try_recv().is_err());
@@ -1538,6 +1548,26 @@ mod tests {
             rx.try_recv(),
             Ok(DirEvent::TreeChildren { generation: 2, .. })
         ));
+        // it hung, and another load took its place: before it ends, and after that has ended
+        for ended in [false, true] {
+            let hung = job(3, 3);
+            let mut inflight = loads.children_inflight.lock();
+            inflight.get_mut(&folder).unwrap().since -= FORGIVEN;
+            drop(inflight);
+            let again = job(3, 3);
+            if ended {
+                run_job(again, &out, &loads);
+                assert!(rx.try_recv().is_ok());
+                run_job(hung, &out, &loads);
+            } else {
+                run_job(hung, &out, &loads);
+                assert!(rx.try_recv().is_err());
+                run_job(again, &out, &loads);
+                assert!(rx.try_recv().is_ok());
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(loads.children_inflight.lock().is_empty());
+        }
     }
 
     #[test]
