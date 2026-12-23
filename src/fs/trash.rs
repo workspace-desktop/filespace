@@ -155,6 +155,12 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     } else {
         home
     };
+    // on a volume relative to its top folder: it may be mounted somewhere else next time
+    let recorded = if on_volume {
+        item.strip_prefix(top).unwrap_or(&item)
+    } else {
+        &item
+    };
     let files = trash.join("files");
     let info = trash.join("info");
     for d in [&files, &info] {
@@ -172,7 +178,7 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     }
     let record = format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        percent_encode_path(&item),
+        percent_encode_path(recorded),
         Local::now().format("%Y-%m-%dT%H:%M:%S")
     );
     // Names in the Trash leave room for ".10000" and ".trashinfo" within the 255 bytes of a
@@ -407,7 +413,9 @@ fn percent_encode_path(p: &Path) -> String {
     let mut out = String::new();
     for c in p.components() {
         if let Component::Normal(n) = c {
-            out.push('/');
+            if !out.is_empty() || p.is_absolute() {
+                out.push('/');
+            }
             for &b in n.as_bytes() {
                 if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
                     out.push(b as char);
@@ -999,6 +1007,16 @@ mod tests {
             fs::metadata(&vt).unwrap().permissions().mode() & 0o777,
             0o700
         );
+
+        // restored on the drive, also when it is mounted somewhere else by then
+        let record = fs::read_to_string(vt.join("info/d.trashinfo")).unwrap();
+        assert!(record.contains("\nPath=d\n"), "{record}");
+        let moved = base.join("mounted elsewhere");
+        fs::rename(&vol, &moved).unwrap();
+        let vt = moved.join(format!(".Trash-{me}"));
+        let it = item_from_info(&vt, &vt.join("info/d.trashinfo")).unwrap();
+        restore(std::slice::from_ref(&it)).unwrap();
+        assert!(moved.join("d/sub").is_dir() && !vol.exists());
 
         // a planted `.Trash-$UID` (here a symlink) is not used
         let v2 = base.join("v2");
