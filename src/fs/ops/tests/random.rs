@@ -448,9 +448,15 @@ fn disturb(
     written
 }
 
-/// The contents that must exist, for the next start after this process was killed.
-fn save_expected(root: &Path, expected: &BTreeSet<u64>) {
-    let text: String = expected.iter().map(|n| format!("{n}\n")).collect();
+const COPYING: &str = "copying";
+
+/// The contents that must exist, for the next start after this process was killed, and whether
+/// it was `copying`.
+fn save_expected(root: &Path, expected: &BTreeSet<u64>, copying: bool) {
+    let mut text: String = expected.iter().map(|n| format!("{n}\n")).collect();
+    if copying {
+        text += COPYING;
+    }
     let tmp = root.join("expected.new");
     fs::write(&tmp, text).unwrap();
     fs::rename(tmp, root.join("expected")).unwrap();
@@ -506,10 +512,14 @@ fn random_operations_lose_nothing() {
         if !hidden.is_empty() {
             println!("only under a temporary name after being killed: {hidden:?}");
         }
-        // (what the other program was writing when it was killed too, or had no room for, is its own)
+        // A copy has its name from the start. Its original is still there, unlike that of a move.
+        // (What the other program was writing when it was killed too, or had no room for, is its own.)
+        let copying = text.ends_with(COPYING);
         for (p, i) in &tree {
             assert!(
-                !matches!(i, Item::Other(Some(n)) if expected.contains(n)) || temporary(p),
+                !matches!(i, Item::Other(Some(n)) if expected.contains(n))
+                    || temporary(p)
+                    || copying,
                 "seed {seed}: incomplete file under its final name after being killed: {p:?}"
             );
         }
@@ -575,7 +585,8 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
     }
     let expect = |may_go: &BTreeSet<u64>| {
         if killed {
-            save_expected(&w.root, &had.difference(may_go).copied().collect());
+            let copying = matches!(req, OpRequest::Copy { .. } | OpRequest::Duplicate { .. });
+            save_expected(&w.root, &had.difference(may_go).copied().collect(), copying);
         }
     };
     expect(&may_go);
@@ -765,7 +776,7 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
     };
     if killed {
         let now: BTreeSet<u64> = numbers(after.values());
-        save_expected(&w.root, &must.intersection(&now).copied().collect());
+        save_expected(&w.root, &must.intersection(&now).copied().collect(), false);
     }
     log += &format!("\n  undo {undo:?}");
     let id = s.undo(undo);
