@@ -443,18 +443,11 @@ impl Merge for UserData {
         let mut bookmarks = merge_list(&base.bookmarks, &ours.bookmarks, &theirs.bookmarks);
         let mut seen = std::collections::HashSet::new();
         bookmarks.retain(|b| seen.insert(b.path.clone()));
-        // what either window visited since comes first, so a full list drops the oldest
-        let (mut recents, known): (Vec<_>, Vec<_>) =
-            merge_list(&base.recents, &ours.recents, &theirs.recents)
-                .into_iter()
-                .partition(|r| !base.recents.contains(r));
-        recents.extend(known);
-        recents.truncate(MAX_RECENTS);
         UserData {
             schema_version: ours.schema_version,
             bookmarks,
             starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
-            recents,
+            recents: merge_recents(&base.recents, &ours.recents, &theirs.recents),
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
         }
@@ -502,6 +495,34 @@ fn merge_list<T: PartialEq + Clone>(base: &[T], ours: &[T], theirs: &[T]) -> Vec
             out.push(x.clone());
         }
     }
+    out
+}
+
+/// Merge two lists of recent folders, latest first: what either side visited since `base` comes
+/// before the rest, so a full list drops the oldest. A folder missing from a full list only made
+/// room for others; missing from a shorter one, it was cleared.
+fn merge_recents(base: &[PathBuf], ours: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf> {
+    // a visit moves the folder to the front, so what follows the visits is still in `base`'s order
+    let visited = |list: &[PathBuf]| {
+        let mut older = base.iter().rev();
+        let mut n = list.len();
+        while n > 0 && older.any(|b| *b == list[n - 1]) {
+            n -= 1;
+        }
+        n
+    };
+    let keeps = |list: &[PathBuf], r: &PathBuf| list.len() >= MAX_RECENTS || list.contains(r);
+    let mut out: Vec<PathBuf> = vec![];
+    for r in ours[..visited(ours)]
+        .iter()
+        .chain(&theirs[..visited(theirs)])
+        .chain(base.iter().filter(|r| keeps(ours, r) && keeps(theirs, r)))
+    {
+        if !out.contains(r) {
+            out.push(r.clone());
+        }
+    }
+    out.truncate(MAX_RECENTS);
     out
 }
 
@@ -1336,5 +1357,26 @@ mod tests {
         let merged = UserData::merge(&base, &visit(&base, "/ours"), &visit(&base, "/theirs"));
         assert_eq!(merged.recents.len(), MAX_RECENTS);
         assert_eq!(merged.recents[..2], ["/ours", "/theirs"].map(PathBuf::from));
+
+        // the oldest folder visited again here, while it made room for another one there
+        let (again, other) = (visit(&base, "/0"), visit(&base, "/theirs"));
+        assert!(!other.recents.contains(&PathBuf::from("/0")));
+        for (ours, theirs, first) in [
+            (&again, &other, ["/0", "/theirs"]),
+            (&other, &again, ["/theirs", "/0"]),
+        ] {
+            let merged = UserData::merge(&base, ours, theirs);
+            assert_eq!(merged.recents[..2], first.map(PathBuf::from));
+            assert_eq!(merged.recents.len(), MAX_RECENTS);
+            assert!(!merged.recents.contains(&PathBuf::from("/1")));
+        }
+
+        // cleared here: only what the other window visited since is left
+        let mut cleared = base.clone();
+        cleared.recents.clear();
+        let merged = UserData::merge(&base, &cleared, &other);
+        assert_eq!(merged.recents, [PathBuf::from("/theirs")]);
+        // nothing changed here: the other list as it is
+        assert_eq!(UserData::merge(&base, &base, &again).recents, again.recents);
     }
 }
