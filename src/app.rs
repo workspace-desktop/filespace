@@ -1440,7 +1440,7 @@ impl CockpitApp {
                 });
             }
             ClearRecents => {
-                self.user.recents.clear();
+                self.user.clear_recents();
                 self.user_dirty = true;
                 self.toast("Recent locations cleared");
             }

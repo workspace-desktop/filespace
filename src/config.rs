@@ -360,6 +360,10 @@ pub struct UserData {
     pub starred: Vec<PathBuf>,
     /// Most recent first.
     pub recents: Vec<PathBuf>,
+    /// How often they were cleared here. An empty list doesn't tell: it may never have had what
+    /// other windows added to the file.
+    #[serde(skip)]
+    pub recents_cleared: u32,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
 }
@@ -371,6 +375,7 @@ impl Default for UserData {
             bookmarks: vec![],
             starred: vec![],
             recents: vec![],
+            recents_cleared: 0,
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
         }
@@ -382,6 +387,12 @@ impl UserData {
         self.recents.retain(|r| r != p);
         self.recents.insert(0, p.to_path_buf());
         self.recents.truncate(MAX_RECENTS);
+    }
+
+    /// For all windows, once this is saved.
+    pub fn clear_recents(&mut self) {
+        self.recents.clear();
+        self.recents_cleared += 1;
     }
 
     /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
@@ -450,7 +461,11 @@ impl Merge for UserData {
             schema_version: ours.schema_version,
             bookmarks,
             starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
-            recents: merge_recents(&base.recents, &ours.recents, &theirs.recents),
+            recents: match ours.recents_cleared == base.recents_cleared {
+                true => merge_recents(&base.recents, &ours.recents, &theirs.recents),
+                false => ours.recents.clone(),
+            },
+            recents_cleared: ours.recents_cleared,
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
         }
@@ -527,30 +542,19 @@ fn merge_list<T: PartialEq + Clone>(base: &[T], ours: &[T], theirs: &[T]) -> Vec
     out
 }
 
-/// Merge two lists of recent folders, latest first: what either side visited since `base` comes
-/// before the rest, so a full list drops the oldest. A folder missing from a full list only made
-/// room for others; missing from a shorter one, it was cleared.
+/// Merge two lists of recent folders, latest first: `theirs`, with what was visited here since
+/// `base` moved to the front. (What another window cleared, or what no longer fitted, isn't in
+/// `theirs` any more.)
 fn merge_recents(base: &[PathBuf], ours: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf> {
     // a visit moves the folder to the front, so what follows the visits is still in `base`'s order
-    let visited = |list: &[PathBuf]| {
-        let mut older = base.iter().rev();
-        let mut n = list.len();
-        while n > 0 && older.any(|b| *b == list[n - 1]) {
-            n -= 1;
-        }
-        n
-    };
-    let keeps = |list: &[PathBuf], r: &PathBuf| list.len() >= MAX_RECENTS || list.contains(r);
-    let mut out: Vec<PathBuf> = vec![];
-    for r in ours[..visited(ours)]
-        .iter()
-        .chain(&theirs[..visited(theirs)])
-        .chain(base.iter().filter(|r| keeps(ours, r) && keeps(theirs, r)))
-    {
-        if !out.contains(r) {
-            out.push(r.clone());
-        }
+    let mut older = base.iter().rev();
+    let mut visited = ours.len();
+    while visited > 0 && older.any(|b| *b == ours[visited - 1]) {
+        visited -= 1;
     }
+    let visited = &ours[..visited];
+    let mut out = visited.to_vec();
+    out.extend(theirs.iter().filter(|r| !visited.contains(r)).cloned());
     out.truncate(MAX_RECENTS);
     out
 }
@@ -1711,12 +1715,49 @@ mod tests {
             assert!(!merged.recents.contains(&PathBuf::from("/1")));
         }
 
-        // cleared here: only what the other window visited since is left
-        let mut cleared = base.clone();
-        cleared.recents.clear();
-        let merged = UserData::merge(&base, &cleared, &other);
-        assert_eq!(merged.recents, [PathBuf::from("/theirs")]);
         // nothing changed here: the other list as it is
         assert_eq!(UserData::merge(&base, &base, &again).recents, again.recents);
+    }
+
+    #[test]
+    fn cleared_recents_stay_cleared() {
+        let dir = temp_dir("recents");
+        let (a, _, user_a, _) = Stores::open(&dir);
+        let (b, _, user_b, _) = Stores::open(&dir);
+        let mut a = (a.user, user_a.value);
+        let mut b = (b.user, user_b.value);
+        let saved = |(store, user): &mut (Store<UserData>, UserData)| {
+            save_now(store, user);
+            on_disk::<UserData>(&dir.join("userdata.json")).recents
+        };
+        a.1.push_recent(Path::new("/a"));
+        assert_eq!(saved(&mut a), [PathBuf::from("/a")]);
+        b.1.push_recent(Path::new("/b"));
+        assert_eq!(saved(&mut b), ["/b", "/a"].map(PathBuf::from));
+
+        // also what this window never had in its own list
+        b.1.clear_recents();
+        assert!(saved(&mut b).is_empty());
+        // the other window still shows its folder, and doesn't bring it back
+        a.1.push_recent(Path::new("/c"));
+        assert_eq!(a.1.recents, ["/c", "/a"].map(PathBuf::from));
+        assert_eq!(saved(&mut a), [PathBuf::from("/c")]);
+
+        // with nothing of its own to clear
+        b.1.clear_recents();
+        assert!(saved(&mut b).is_empty());
+        // back at the same folder before it is saved
+        b.1.push_recent(Path::new("/d"));
+        a.1.push_recent(Path::new("/e"));
+        saved(&mut b);
+        assert_eq!(saved(&mut a), ["/e", "/d"].map(PathBuf::from));
+        b.1.clear_recents();
+        b.1.push_recent(Path::new("/d"));
+        assert_eq!(saved(&mut b), [PathBuf::from("/d")]);
+        // only once: what is visited from then on stays
+        a.1.push_recent(Path::new("/f"));
+        saved(&mut a);
+        b.1.push_recent(Path::new("/g"));
+        assert_eq!(saved(&mut b), ["/g", "/f", "/d"].map(PathBuf::from));
     }
 }
