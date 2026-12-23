@@ -4,14 +4,14 @@ use crate::commands::Action;
 use crate::config::Config;
 use crate::fs::playlist::{HOST_LIMIT, Source};
 use crate::fs::web::{
-    Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, WebAccess, keeps_redirecting,
+    Address, Client, DOWNLOAD_LIMIT, Fetched, REDIRECT_LIMIT, Stop, WebAccess, keeps_redirecting,
 };
 use crate::ui::{Shared, Theme};
 use egui::{Rect, RichText, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 type Answer = Result<Fetched, String>;
@@ -41,11 +41,11 @@ pub enum Step {
 }
 
 /// Ends the download when nothing waits for it anymore.
-pub struct StopOnDrop(Arc<AtomicBool>);
+pub struct StopOnDrop(Stop);
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.stop();
     }
 }
 
@@ -76,7 +76,7 @@ impl Item {
             return;
         }
         let answer = Arc::new(Mutex::new(None));
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Stop::default();
         let (address, out, stop, ctx) = (
             self.address.clone(),
             answer.clone(),
@@ -87,8 +87,8 @@ impl Item {
             .name("web-fetch".into())
             .spawn(move || {
                 let left = AtomicUsize::new(DOWNLOAD_LIMIT);
-                let result = Client::new()
-                    .and_then(|client| client.fetch(&address, DOWNLOAD_LIMIT, &left, &stop));
+                let result = Client::new(stop)
+                    .and_then(|client| client.fetch(&address, DOWNLOAD_LIMIT, &left));
                 *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
                 crate::ui::wake::request(&ctx);
             });
@@ -525,7 +525,7 @@ mod tests {
             "asks first"
         );
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Stop::default();
         web.item.as_mut().unwrap().step = Step::Loading {
             answer: Default::default(),
             _stop: StopOnDrop(cancel.clone()),
@@ -533,7 +533,7 @@ mod tests {
         cfg.web_access = WebAccess::Off;
         web.advance(&ctx, &cfg);
         assert!(matches!(web.item.as_ref().unwrap().step, Step::Ask));
-        assert!(cancel.load(Ordering::Relaxed), "the download stops");
+        assert!(cancel.stopped(), "the download stops");
 
         for answer in [Ok(Fetched::Media), Err("It did not answer".to_owned())] {
             web.item.as_mut().unwrap().step = Step::Ready(answer);
@@ -549,7 +549,7 @@ mod tests {
                 web.close();
             }
             web.start(file, &hosts);
-            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel = Stop::default();
             let mut entry = Item::new(Address::parse("https://example.test/station").unwrap());
             entry.step = Step::Loading {
                 answer: Default::default(),
@@ -558,11 +558,11 @@ mod tests {
             web.entry = Some((target.to_path_buf(), entry));
             cfg.web_access = WebAccess::Ask;
             web.advance(&ctx, &cfg);
-            assert!(!cancel.load(Ordering::Relaxed));
+            assert!(!cancel.stopped());
             assert_eq!(web.gate(file, &hosts, &cfg), Gate::Open);
             cfg.web_access = WebAccess::Off;
             web.advance(&ctx, &cfg);
-            assert!(cancel.load(Ordering::Relaxed), "the request stops");
+            assert!(cancel.stopped(), "the request stops");
             cfg.web_access = WebAccess::Ask;
             assert_eq!(web.gate(file, &hosts, &cfg), Gate::Press, "a new click");
         }

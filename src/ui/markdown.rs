@@ -5,7 +5,7 @@
 //! a file or connect to the web by itself.
 use crate::commands::Action;
 use crate::fs::playlist::Origin;
-use crate::fs::web::{Address, Client, Fetched, decode_name};
+use crate::fs::web::{Address, Client, Fetched, Stop, decode_name};
 use crate::ui::Shared;
 use crate::ui::assets::{Asset, AssetCache, natural_size};
 use egui::load::{LoadError, SizedTexture, TexturePoll};
@@ -13,7 +13,7 @@ use egui::{TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -46,7 +46,7 @@ pub struct Document {
     cache: egui_commonmark::CommonMarkCache,
     found: Option<(Sender<Found>, Receiver<Found>)>,
     /// Ends the work on pictures when the file is left.
-    stop: Arc<AtomicBool>,
+    stop: Stop,
     /// Bytes that may still be downloaded.
     left: Arc<AtomicUsize>,
     /// The size laid out last. A new one makes the viewer lay out the whole file once.
@@ -55,7 +55,7 @@ pub struct Document {
 
 impl Drop for Document {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         self.loader.reset(0);
     }
 }
@@ -188,7 +188,7 @@ impl Document {
         if !self.pictures.iter().any(|p| web(p) && loading(p)) {
             return;
         }
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         self.stop = Default::default();
         self.found = None;
         for picture in self.pictures.iter_mut().filter(|p| loading(p)) {
@@ -227,7 +227,7 @@ impl Document {
                     loop {
                         let job = jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                         let Some((n, source)) = job else { return };
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.stopped() {
                             return;
                         }
                         let outcome = get(source, &client, &stop, &left);
@@ -400,14 +400,16 @@ impl Picture {
 fn get(
     source: Source,
     client: &OnceLock<Option<Client>>,
-    stop: &AtomicBool,
+    stop: &Stop,
     left: &AtomicUsize,
 ) -> Option<Outcome> {
     let (path, folder) = match source {
         Source::File(path) => (path, None),
         Source::Web(address) => {
-            let client = client.get_or_init(|| Client::new().ok()).as_ref()?;
-            match client.fetch(&address, DOWNLOAD_LIMIT, left, stop).ok()? {
+            let client = client
+                .get_or_init(|| Client::new(stop.clone()).ok())
+                .as_ref()?;
+            match client.fetch(&address, DOWNLOAD_LIMIT, left).ok()? {
                 Fetched::File { path, folder, .. } => (path, Some(folder)),
                 Fetched::Moved(to) => return Some(Outcome::Moved(to)),
                 _ => return None,
@@ -866,7 +868,7 @@ mod tests {
         assert_eq!(document.web().connected, ["x.test"]);
         let stop = document.stop.clone();
         document.disconnect(&ctx, text, origin);
-        assert!(stop.load(Ordering::Relaxed) && !document.stop.load(Ordering::Relaxed));
+        assert!(stop.stopped() && !document.stop.stopped());
         assert!(matches!(document.pictures[0].state, State::Ready(_)));
         assert_eq!(document.web().waiting, 1);
         assert!(document.web().connected.is_empty());

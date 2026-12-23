@@ -29,7 +29,8 @@ const LINE_LIMIT: usize = 4095;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Playlist {
     /// One recording or broadcast in parts (HLS). Names the hosts it connects to in order of
-    /// appearance, up to [`HOST_LIMIT`]; none when everything is local.
+    /// appearance; none when everything is local. One above [`HOST_LIMIT`] means that there may be
+    /// more.
     Stream(Vec<String>),
     List(Arc<List>),
 }
@@ -126,6 +127,8 @@ fn read_each(path: &Path, mut stream: impl FnMut(&Path, &str)) -> Option<(Playli
                     stream(part, &text);
                 }
             }
+            // Those beyond the limit are not known either.
+            cut |= hosts.len() > HOST_LIMIT;
             // The player reads on to the end. (A stream without hosts plays without the web at
             // all.)
             if cut && !hosts.is_empty() {
@@ -541,7 +544,7 @@ fn stream_hosts(text: &str, hosts: &mut Vec<String>) {
             let known = host.is_some();
             let host = host.unwrap_or_else(|| UNKNOWN_HOST.to_owned());
             if !hosts.contains(&host) {
-                if hosts.len() >= HOST_LIMIT {
+                if hosts.len() > HOST_LIMIT {
                     return;
                 }
                 hosts.push(host);
@@ -804,6 +807,17 @@ mod tests {
         assert_eq!(hosts, known);
         let (_folder, copy) = copy.unwrap().unwrap();
         assert!(!std::fs::read_to_string(copy).unwrap().contains("unread"));
+        // More servers than are compared could be exchanged unseen.
+        for (count, plays) in [(HOST_LIMIT, true), (HOST_LIMIT + 1, false)] {
+            let mut text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n".to_owned();
+            text.extend((0..count).map(|n| format!("http://{n}.test/\n")));
+            std::fs::write(&main, text).unwrap();
+            let Some(Playlist::Stream(hosts)) = read(&main) else {
+                panic!("not a stream")
+            };
+            assert_eq!(hosts.contains(&UNKNOWN_HOST.to_owned()), !plays);
+            assert_eq!(copy_stream(&main, &hosts).is_ok(), plays);
+        }
         for (parts, size) in [(PART_LIMIT + 1, 0), (5, 7 << 20)] {
             let (copy, hosts) = write(parts, size);
             assert_eq!(hosts, [known[0].as_str(), UNKNOWN_HOST]);
@@ -977,7 +991,7 @@ mod tests {
         ] {
             let started = std::time::Instant::now();
             match parse(&text.as_bytes()[..text.len().min(SIZE_LIMIT)], here) {
-                Some(Playlist::Stream(hosts)) => assert!(hosts.len() <= HOST_LIMIT),
+                Some(Playlist::Stream(hosts)) => assert!(hosts.len() <= HOST_LIMIT + 1),
                 Some(Playlist::List(list)) => {
                     assert!(list.cut && list.entries.len() == ENTRY_LIMIT)
                 }

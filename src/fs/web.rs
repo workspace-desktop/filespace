@@ -6,8 +6,8 @@
 use crate::fs::playlist::{self, List, Origin, Playlist};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// Largest picture or text file downloaded for the Inspector.
@@ -180,13 +180,41 @@ pub enum Fetched {
     Other(String),
 }
 
+/// Ends the requests of the clients made with it: running ones at once, also where a server says
+/// nothing, and no new ones start.
+#[derive(Clone, Default)]
+pub struct Stop(Arc<(AtomicBool, Mutex<Vec<Weak<ureq::Agent>>>)>);
+
+impl Stop {
+    pub fn stop(&self) {
+        let (stopped, agents) = &*self.0;
+        stopped.store(true, Ordering::SeqCst);
+        // A client that is made later finds the mark above before its first request.
+        let agents = std::mem::take(&mut *agents.lock().unwrap_or_else(|e| e.into_inner()));
+        for agent in agents.iter().filter_map(Weak::upgrade) {
+            ureq::Agent::clone(&agent).shutdown();
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Fetches one or several addresses. Blocks; use it on a worker thread, after the user agreed
 /// to connect.
-pub struct Client(ureq::Agent);
+pub struct Client {
+    agent: Arc<ureq::Agent>,
+    stop: Stop,
+}
 
 impl Client {
-    pub fn new() -> Result<Self, String> {
-        agent().map(Self)
+    pub fn new(stop: Stop) -> Result<Self, String> {
+        let agent = Arc::new(agent()?);
+        let mut agents = stop.0.1.lock().unwrap_or_else(|e| e.into_inner());
+        agents.push(Arc::downgrade(&agent));
+        drop(agents);
+        Ok(Self { agent, stop })
     }
 
     /// Ask an address what it is and download it if it is a playlist, or a picture or text of
@@ -196,7 +224,6 @@ impl Client {
         address: &Address,
         limit: usize,
         left: &AtomicUsize,
-        cancel: &AtomicBool,
     ) -> Result<Fetched, String> {
         if address.is_media() {
             return Ok(Fetched::Media);
@@ -205,10 +232,10 @@ impl Client {
         let mut origin = address.clone();
         let mut redirects = 0;
         let mut response = loop {
-            if cancel.load(Ordering::Relaxed) {
+            if self.stop.stopped() {
                 return Err("Cancelled".to_owned());
             }
-            let response = match self.0.get(origin.as_str()).call() {
+            let response = match self.agent.get(origin.as_str()).call() {
                 Ok(response) => response,
                 // Older radio servers answer `ICY 200 OK`, which is not HTTP. The player knows
                 // it.
@@ -260,7 +287,7 @@ impl Client {
             let mut chunk = vec![0; 64 * 1024];
             let mut len = 0;
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if self.stop.stopped() {
                     return Err("Cancelled".to_owned());
                 }
                 let n = body
@@ -677,7 +704,6 @@ mod tests {
 
     #[test]
     fn fetch_downloads_pictures_and_text_only() {
-        let go = AtomicBool::new(false);
         let (base, server) = serve(vec![
             response(
                 "200 OK\r\nContent-Type: text/markdown; charset=utf-8",
@@ -703,9 +729,9 @@ mod tests {
             response("302 Found\r\nLocation: /film.mp4", b""),
             response("200 OK\r\nContent-Type: application/octet-stream", b"xx"),
         ]);
-        let client = Client::new().unwrap();
+        let client = Client::new(Stop::default()).unwrap();
         let left = AtomicUsize::new(1000);
-        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left, &go);
+        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left);
         let Ok(Fetched::File { path, folder, .. }) = get("/README.md") else {
             panic!("markdown should be downloaded");
         };
@@ -749,9 +775,9 @@ mod tests {
             b"",
         )]);
         let file = address(&format!("{base}/x"));
-        let client = Client::new().unwrap();
+        let client = Client::new(Stop::default()).unwrap();
         let left = AtomicUsize::new(100);
-        let result = client.fetch(&file, 100, &left, &AtomicBool::new(false));
+        let result = client.fetch(&file, 100, &left);
         assert!(result.is_err());
         server.join().unwrap();
     }
@@ -778,9 +804,10 @@ mod tests {
             response("200 OK\r\nContent-Type: text/plain", &[b'x'; 60]),
             response("200 OK\r\nContent-Type: text/plain", &[b'x'; 60]),
         ]);
-        let client = Client::new().unwrap();
-        let (left, go) = (AtomicUsize::new(150), AtomicBool::new(false));
-        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left, &go);
+        let stop = Stop::default();
+        let client = Client::new(stop.clone()).unwrap();
+        let left = AtomicUsize::new(150);
+        let get = |path: &str| client.fetch(&address(&format!("{base}{path}")), 100, &left);
         // The other server is gone: contacting it would be an error.
         let Ok(Fetched::Moved(to)) = get("/a.png") else {
             panic!("it should ask");
@@ -795,13 +822,45 @@ mod tests {
         assert!(get("/a.txt").is_ok());
         assert!(get("/b.txt").is_err_and(|e| e.contains("Too large")));
         assert_eq!(server.join().unwrap(), 10);
-        go.store(true, Ordering::Relaxed);
+        stop.stop();
         assert!(get("/c.txt").is_err_and(|e| e == "Cancelled"), "no request");
 
         let site = |a: &str, b: &str| address(a).same_site(&address(b));
         assert!(site("http://a.test/x", "https://www.a.test/y"));
         assert!(!site("https://a.test", "https://a.test:8443"));
         assert!(!site("https://a.test", "https://b.a.test"));
+    }
+
+    #[test]
+    fn a_silent_server_does_not_keep_a_stopped_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        // Silent from the start, and in the middle of an answer.
+        for start in [
+            "",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nx",
+        ] {
+            let stop = Stop::default();
+            let client = Client::new(stop.clone()).unwrap();
+            let address = address(&format!("{base}/a.txt"));
+            let request = std::thread::spawn(move || {
+                let result = client.fetch(&address, 100, &AtomicUsize::new(100));
+                (result.is_err(), std::time::Instant::now())
+            });
+            let (mut server, _) = listener.accept().unwrap();
+            assert!(server.read(&mut [0; 4096]).unwrap() > 0);
+            server.write_all(start.as_bytes()).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!request.is_finished());
+            let stopped = std::time::Instant::now();
+            stop.stop();
+            let (failed, ended) = request.join().unwrap();
+            assert!(failed && ended - stopped < Duration::from_secs(5));
+            assert!(
+                matches!(server.read(&mut [0; 1]), Ok(0) | Err(_)),
+                "hung up"
+            );
+        }
     }
 
     #[test]
