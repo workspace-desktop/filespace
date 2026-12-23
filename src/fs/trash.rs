@@ -121,8 +121,8 @@ pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result
 }
 
 /// Error text of [`put`] when the item's drive has no usable Trash: the item would have to be
-/// copied to the Trash on another drive. The item is untouched; the UI offers to delete it
-/// permanently instead (as other file managers do).
+/// copied to the Trash on another drive. The item is untouched; when it was to be moved to the
+/// Trash, the UI offers to delete it permanently instead (as other file managers do).
 pub const NO_TRASH_ON_DRIVE: &str = "Cannot move to Trash on this drive";
 
 /// Move `p` into the trash. The trash folder is chosen as the `trash` crate does (so its
@@ -183,7 +183,7 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     );
     // Names in the Trash leave room for ".10000" and ".trashinfo" within the 255 bytes of a
     // file name; the full name is in the record.
-    let short = OsString::from_vec(name.as_bytes()[..name.len().min(239)].to_vec());
+    let short = OsString::from_vec(shortened(name.as_bytes(), 239).to_vec());
     for n in 1..=10_000u32 {
         let mut stored = short.clone();
         if n > 1 {
@@ -226,6 +226,17 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
         }
     }
     Err("Could not find a free name in the Trash".into())
+}
+
+/// At most `max` bytes of `name`, without half a character at the end: some drives refuse those.
+fn shortened(name: &[u8], max: usize) -> &[u8] {
+    if name.len() <= max {
+        return name;
+    }
+    // (a character has up to four bytes, and all but the first look like this)
+    let inside = |i: &usize| name[*i] & 0xC0 == 0x80;
+    let end = (max.saturating_sub(3)..=max).rev().find(|i| !inside(i));
+    &name[..end.unwrap_or(max)]
 }
 
 /// Whether [`put`] can be expected to work for `p`: asked before something is replaced, so the
@@ -956,6 +967,12 @@ mod tests {
         fs::write(&long, "long").unwrap();
         put_with(&long, &home, &mounts, me).unwrap();
         assert!(!long.exists());
+        for e in fs::read_dir(home.join("files")).unwrap() {
+            assert!(
+                e.unwrap().file_name().to_str().is_some(),
+                "half a character"
+            );
+        }
         let info = fs::read_dir(home.join("info"))
             .unwrap()
             .flatten()
