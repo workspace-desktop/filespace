@@ -65,6 +65,9 @@ a release requirement.
   renames/moves performed in Cockpit. External renames are path-based and require starring the item again.
 - **Folder icons** in your accent color, or in a fixed color or your desktop theme's own
   folders (Options → Appearance → Folder icons).
+- **File icons** in the same style, with their own for about forty languages and formats,
+  3D models, books, playlists and more. Files with a thumbnail show that instead. Options →
+  Appearance → Cockpit's file icons switches back to your desktop theme's.
 - **Inspector** (Space): image preview with fit, 1:1, zoom, pan, and EXIF orientation.
   Also text, hex, and folder previews, plus a properties table.
   SVG/SVGZ images rasterize again as you zoom (up to a 4096-pixel preview). Embedded images
@@ -271,7 +274,13 @@ Configuration lives in `~/.config/cockpit/`:
 | `userdata.json` | Bookmarks, recents, layouts, folder view rules |
 | `session.json` | Last workspace |
 
-Saves are atomic, and a `.bak` copy of the previous version is kept.
+Saves are atomic, and a `.bak` copy of the previous version is kept. If a file or an entry in it
+is damaged, Cockpit copies the file to `<file>.invalid-<time>` and takes what can't be read from
+the `.bak` copy.
+
+Several windows can change options and bookmarks at the same time: a save keeps what the
+other windows changed. Only the window opened first saves its tabs for the next start. The
+`.lock` files keep windows from saving at the same moment.
 
 Folder arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
 `~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with

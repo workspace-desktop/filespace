@@ -172,6 +172,9 @@ commands! {
 #[derive(Clone, Debug)]
 pub enum Action {
     Run(CommandId),
+    /// [`Action::Run`] for keys that a text field has as well: not if one, or a menu or dialog, has
+    /// taken the keyboard since they were pressed.
+    RunOnFiles(CommandId),
     SetCanvas {
         tab: TabId,
         dir: PathBuf,

@@ -2,14 +2,17 @@
 //! state live in separate JSON files under `$XDG_CONFIG_HOME/cockpit/`. Saves run on a
 //! background thread, merge with what other Cockpit windows saved meanwhile, and go
 //! through a temp file + atomic rename keeping a `.bak` of the previous version. Files that
-//! fail to parse are preserved as `*.invalid-<timestamp>` and the `.bak` or defaults loaded.
+//! fail to parse are copied to `*.invalid-<timestamp>` and the `.bak` or defaults loaded.
 
 use crate::commands::Keymap;
 use crate::model::ViewPrefs;
 use crate::workspace::Layout;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -108,6 +111,8 @@ pub struct Config {
     /// Which folder icon the file views draw.
     #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
+    /// Draw files with Cockpit's own icons instead of the desktop's icon theme.
+    pub own_file_icons: bool,
     /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
     /// to the desktop font size, so readers can always use it as the effective size.
     pub ui_font_size: f32,
@@ -221,6 +226,7 @@ impl Default for Config {
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
             folder_icons: Default::default(),
+            own_file_icons: true,
             ui_font_size: 13.0,
             ui_font_follow_system: true,
             scroll_speed: 1.0,
@@ -357,6 +363,10 @@ pub struct UserData {
     pub starred: Vec<PathBuf>,
     /// Most recent first.
     pub recents: Vec<PathBuf>,
+    /// How often they were cleared here. An empty list doesn't tell: it may never have had what
+    /// other windows added to the file.
+    #[serde(skip)]
+    pub recents_cleared: u32,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
     /// Programs the user confirmed running from Cockpit (asked once per file).
@@ -371,6 +381,7 @@ impl Default for UserData {
             bookmarks: vec![],
             starred: vec![],
             recents: vec![],
+            recents_cleared: 0,
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
             approved_programs: Default::default(),
@@ -383,6 +394,12 @@ impl UserData {
         self.recents.retain(|r| r != p);
         self.recents.insert(0, p.to_path_buf());
         self.recents.truncate(MAX_RECENTS);
+    }
+
+    /// For all windows, once this is saved.
+    pub fn clear_recents(&mut self) {
+        self.recents.clear();
+        self.recents_cleared += 1;
     }
 
     /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
@@ -451,7 +468,11 @@ impl Merge for UserData {
             schema_version: ours.schema_version,
             bookmarks,
             starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
-            recents: merge_recents(&base.recents, &ours.recents, &theirs.recents),
+            recents: match ours.recents_cleared == base.recents_cleared {
+                true => merge_recents(&base.recents, &ours.recents, &theirs.recents),
+                false => ours.recents.clone(),
+            },
+            recents_cleared: ours.recents_cleared,
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
             approved_programs: crate::fs::launch::ApprovedPrograms::merge(
@@ -533,30 +554,19 @@ fn merge_list<T: PartialEq + Clone>(base: &[T], ours: &[T], theirs: &[T]) -> Vec
     out
 }
 
-/// Merge two lists of recent folders, latest first: what either side visited since `base` comes
-/// before the rest, so a full list drops the oldest. A folder missing from a full list only made
-/// room for others; missing from a shorter one, it was cleared.
+/// Merge two lists of recent folders, latest first: `theirs`, with what was visited here since
+/// `base` moved to the front. (What another window cleared, or what no longer fitted, isn't in
+/// `theirs` any more.)
 fn merge_recents(base: &[PathBuf], ours: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf> {
     // a visit moves the folder to the front, so what follows the visits is still in `base`'s order
-    let visited = |list: &[PathBuf]| {
-        let mut older = base.iter().rev();
-        let mut n = list.len();
-        while n > 0 && older.any(|b| *b == list[n - 1]) {
-            n -= 1;
-        }
-        n
-    };
-    let keeps = |list: &[PathBuf], r: &PathBuf| list.len() >= MAX_RECENTS || list.contains(r);
-    let mut out: Vec<PathBuf> = vec![];
-    for r in ours[..visited(ours)]
-        .iter()
-        .chain(&theirs[..visited(theirs)])
-        .chain(base.iter().filter(|r| keeps(ours, r) && keeps(theirs, r)))
-    {
-        if !out.contains(r) {
-            out.push(r.clone());
-        }
+    let mut older = base.iter().rev();
+    let mut visited = ours.len();
+    while visited > 0 && older.any(|b| *b == ours[visited - 1]) {
+        visited -= 1;
     }
+    let visited = &ours[..visited];
+    let mut out = visited.to_vec();
+    out.extend(theirs.iter().filter(|r| !visited.contains(r)).cloned());
     out.truncate(MAX_RECENTS);
     out
 }
@@ -586,15 +596,15 @@ fn merge_map<K: Ord + Clone, V: PartialEq + Clone>(
 /// by a newer version), those come from `fallback` (else their defaults) and the result is
 /// flagged lossy.
 fn parse_lenient<T: Serialize + DeserializeOwned>(
-    text: &str,
+    text: &[u8],
     fallback: Option<&T>,
 ) -> serde_json::Result<(T, bool)> {
     use serde_json::Value;
-    let err = match serde_json::from_str::<T>(text) {
+    let err = match serde_json::from_slice::<T>(text) {
         Ok(v) => return Ok((v, false)),
         Err(e) => e,
     };
-    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) else {
+    let Ok(Value::Object(fields)) = serde_json::from_slice::<Value>(text) else {
         return Err(err);
     };
     let fallback = match fallback.map(serde_json::to_value) {
@@ -616,9 +626,26 @@ fn parse_lenient<T: Serialize + DeserializeOwned>(
         .map_err(|_| err)
 }
 
-fn aside_path(path: &Path) -> PathBuf {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    path.with_extension(format!("json.invalid-{stamp}"))
+/// Copy a file that this version can't read (completely) before it is replaced.
+fn keep_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S%.3f");
+    let aside = path.with_extension(format!("json.invalid-{stamp}"));
+    let copied = std::fs::copy(path, &aside).and_then(|_| std::fs::File::open(&aside)?.sync_all());
+    if copied.is_err() {
+        let _ = std::fs::remove_file(&aside);
+    }
+    copied.map(|()| aside)
+}
+
+fn open_backup(path: &Path) -> Option<File> {
+    File::open(path.with_extension("json.bak")).ok()
+}
+
+/// What of the `backup` can be read, with the rest from `fallback`.
+fn read_backup<T: Storable>(mut backup: &File, fallback: Option<&T>) -> Option<T> {
+    let mut text = Vec::new();
+    std::io::Read::read_to_end(&mut backup, &mut text).ok()?;
+    Some(parse_lenient(&text, fallback).ok()?.0)
 }
 
 /// A store file as read at startup.
@@ -659,21 +686,49 @@ impl Writer {
     }
 }
 
+/// A file and its backup as this process last left them, in case the file gets damaged.
+#[derive(Clone)]
+struct Left<T> {
+    value: T,
+    /// Held open, so that no other file gets its inode number.
+    backup: Option<Arc<File>>,
+}
+
+impl<T: Storable> Left<T> {
+    fn new(path: &Path, value: T) -> Self {
+        let backup = open_backup(path).map(Arc::new);
+        Self { value, backup }
+    }
+
+    /// The newest version known to be good. Every save makes a new file of the backup: another one
+    /// than was left is from another process, and newer than what this one left. (The text doesn't
+    /// tell. It can be the same again after two saves.)
+    fn last_good(&self, path: &Path) -> T {
+        let id = |f: &File| f.metadata().ok().map(|m| (m.dev(), m.ino()));
+        let left = self.backup.as_deref().map(id);
+        open_backup(path)
+            .filter(|backup| Some(id(backup)) != left)
+            .and_then(|backup| read_backup(&backup, Some(&self.value)))
+            .unwrap_or_else(|| self.value.clone())
+    }
+}
+
 /// One persisted JSON file. Writes run on the [`Writer`] thread and merge with changes
 /// other Cockpit processes saved meanwhile (see [`Merge`]).
 pub struct Store<T> {
     path: PathBuf,
-    /// The version this process last read from or wrote to disk.
+    /// What this process last read or saved, without what others changed since it started.
     base: T,
+    left: Left<T>,
     /// False when the file exists but could not be read: saving would replace it.
     writable: bool,
     /// Value being written and the writer's reply.
-    pending: Option<(T, std::sync::mpsc::Receiver<std::io::Result<()>>)>,
+    pending: Option<(T, std::sync::mpsc::Receiver<std::io::Result<Left<T>>>)>,
     writer: Writer,
 }
 
 impl<T: Storable> Store<T> {
-    /// Read `path`. A damaged file is kept aside as `*.invalid-<timestamp>` and the `.bak`
+    /// Read `path`. A damaged file is copied to `*.invalid-<timestamp>` and the `.bak`
     /// (else defaults) restored; an unreadable one (permissions, I/O error) makes the store
     /// read-only for this session so it is never overwritten with defaults. With
     /// `may_write` false the file is only read, never repaired or saved.
@@ -691,15 +746,21 @@ impl<T: Storable> Store<T> {
             problems.push(format!("could not be locked ({e})"));
         }
         let mut rewrite = false;
-        let value = match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_lenient::<T>(&text, None) {
+        let backup = open_backup(&path).and_then(|b| read_backup::<T>(&b, None));
+        let value = match std::fs::read(&path) {
+            Ok(text) => match parse_lenient(&text, backup.as_ref()) {
                 Ok((value, false)) => value,
                 Ok((value, true)) => {
-                    problems.push("had entries that were not recognized and were reset".into());
+                    let now = match &backup {
+                        Some(_) => "taken from the backup",
+                        None => "reset",
+                    };
+                    problems.push(format!(
+                        "had entries that were not recognized and were {now}"
+                    ));
                     if writable {
-                        let aside = aside_path(&path);
-                        match std::fs::copy(&path, &aside) {
-                            Ok(_) => {
+                        match keep_aside(&path) {
+                            Ok(aside) => {
                                 problems
                                     .push(format!("the original was kept as {}", aside.display()));
                                 rewrite = true;
@@ -714,10 +775,6 @@ impl<T: Storable> Store<T> {
                 }
                 Err(e) => {
                     problems.push(format!("could not be read ({e})"));
-                    let backup = std::fs::read_to_string(path.with_extension("json.bak"))
-                        .ok()
-                        .and_then(|t| parse_lenient::<T>(&t, None).ok())
-                        .map(|(v, _)| v);
                     problems.push(
                         if backup.is_some() {
                             "the backup was loaded"
@@ -728,25 +785,22 @@ impl<T: Storable> Store<T> {
                     );
                     let value = backup.unwrap_or_default();
                     if writable {
-                        let aside = aside_path(&path);
-                        match std::fs::rename(&path, &aside) {
-                            Ok(()) => {
+                        match keep_aside(&path) {
+                            // restored now, and in one step: if Cockpit stopped with no file in
+                            // place, the next start would load defaults
+                            Ok(aside) => {
                                 problems.push(format!(
                                     "the damaged file was saved as {}",
                                     aside.display()
                                 ));
-                                // restore now: if Cockpit stops before its next save, the
-                                // missing file would otherwise load as defaults
-                                if let Err(e) = save_json(&path, &value) {
-                                    // put the damaged file back so the next start retries
-                                    let _ = std::fs::rename(&aside, &path);
+                                if let Err(e) = write_json(&path, &value, false) {
                                     writable = false;
                                     problems.push(format!("could not be restored ({e})"));
                                 }
                             }
                             Err(e) => {
                                 writable = false;
-                                problems.push(format!("could not be moved aside ({e})"));
+                                problems.push(format!("could not be kept aside ({e})"));
                             }
                         }
                     }
@@ -760,6 +814,7 @@ impl<T: Storable> Store<T> {
                 T::default()
             }
         };
+        let left = Left::new(&path, value.clone());
         drop(lock);
         let message = (!problems.is_empty()).then(|| {
             let saved = if may_write && !writable {
@@ -773,6 +828,7 @@ impl<T: Storable> Store<T> {
             Store {
                 path,
                 base: value.clone(),
+                left,
                 writable,
                 pending: None,
                 writer: writer.clone(),
@@ -797,8 +853,9 @@ impl<T: Storable> Store<T> {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let (path, base, ours) = (self.path.clone(), self.base.clone(), value.clone());
+        let left = self.left.clone();
         let job: Job = Box::new(move || {
-            let _ = tx.send(write_merged(&path, &base, &ours));
+            let _ = tx.send(write_merged(&path, &base, &ours, &left));
         });
         if self.writer.0.send(job).is_err() {
             return false;
@@ -822,65 +879,84 @@ impl<T: Storable> Store<T> {
         };
         let (value, _) = self.pending.take()?;
         let result = reply.unwrap_or_else(|| Err(std::io::Error::other("the save thread stopped")));
-        if result.is_ok() {
+        Some(result.map(|left| {
             self.base = value;
-        }
-        Some(result)
+            self.left = left;
+        }))
     }
 }
 
 /// Merge `ours` into the file as it is now (another window may have saved since `base`)
 /// and write the result. Runs on the writer thread under a lock shared by all processes.
-fn write_merged<T: Storable>(path: &Path, base: &T, ours: &T) -> std::io::Result<()> {
+fn write_merged<T: Storable>(
+    path: &Path,
+    base: &T,
+    ours: &T,
+    left: &Left<T>,
+) -> std::io::Result<Left<T>> {
     let _lock = lock_file(path)?;
-    let mut damaged = None;
-    let theirs = match std::fs::read_to_string(path) {
-        // fields this version cannot read count as unchanged, not as removed
-        Ok(text) => match parse_lenient::<T>(&text, Some(base)) {
-            Ok((v, lossy)) => {
-                if lossy {
-                    // keep what we cannot read before the .bak copy replaces the backup
-                    std::fs::copy(path, aside_path(path))?;
-                }
-                Some(v)
+    let mut damaged = false;
+    let theirs = match std::fs::read(path) {
+        Ok(text) => {
+            // what this version cannot read counts as it last was, not as removed
+            let good = left.last_good(path);
+            let (theirs, lossy) = parse_lenient(&text, Some(&good)).unwrap_or((good, true));
+            if lossy {
+                keep_aside(path)?;
+                damaged = true;
             }
-            Err(_) => {
-                // damaged: keep it aside instead of letting it replace the good .bak
-                let aside = aside_path(path);
-                std::fs::rename(path, &aside)?;
-                damaged = Some(aside);
-                None
-            }
-        },
+            Some(theirs)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    let saved = match theirs {
-        Some(theirs) if theirs != *base => save_json(path, &T::merge(base, ours, &theirs)),
-        _ => save_json(path, ours),
+    let value = match theirs {
+        Some(theirs) if theirs != *base => T::merge(base, ours, &theirs),
+        _ => ours.clone(),
     };
-    if let (Err(_), Some(aside)) = (&saved, damaged) {
-        // with no file at all the next start would load defaults, with a damaged one the backup
-        let _ = std::fs::rename(aside, path);
-    }
-    saved
+    write_json(path, &value, !damaged)?;
+    Ok(Left::new(path, value))
 }
 
 /// Advisory lock serializing read-merge-write cycles on `path` across processes. `None`
-/// where the file system cannot lock at all; saves then run unlocked as before.
-fn lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+/// where nothing can be locked; saves then run unlocked as before.
+fn lock_file(path: &Path) -> std::io::Result<Option<File>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let f = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("json.lock"))?;
-    match f.lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(e) if locking_unsupported(&e) => Ok(None),
-        Err(e) => Err(e),
+    let lock = path.with_extension("json.lock");
+    locked(&lock, dirs::runtime_dir(), File::lock)
+}
+
+/// Lock the file `path` with `take`. If its file system has no locks, a file in the folder
+/// `local` takes its place: the windows on this computer still take turns.
+fn locked(
+    path: &Path,
+    local: Option<PathBuf>,
+    take: impl Fn(&File) -> std::io::Result<()>,
+) -> std::io::Result<Option<File>> {
+    let open = |path: &Path| {
+        let mut options = File::options();
+        match options.create(true).truncate(false).write(true).open(path) {
+            // reading is enough, e.g. for a file that Cockpit made as root
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => File::open(path),
+            file => file,
+        }
+    };
+    let file = open(path)?;
+    match take(&file) {
+        Err(e) if locking_unsupported(&e) => {
+            let m = file.metadata()?;
+            let name = format!("cockpit-{:x}-{:x}.lock", m.dev(), m.ino());
+            let Some(file) = local.and_then(|dir| open(&dir.join(name)).ok()) else {
+                return Ok(None);
+            };
+            match take(&file) {
+                Err(e) if locking_unsupported(&e) => Ok(None),
+                taken => taken.map(|()| Some(file)),
+            }
+        }
+        taken => taken.map(|()| Some(file)),
     }
 }
 
@@ -895,7 +971,7 @@ pub struct Stores {
     pub user: Store<UserData>,
     pub session: Store<Session>,
     /// Held while this process owns the session.
-    _session_lock: Option<std::fs::File>,
+    _session_lock: Option<File>,
 }
 
 impl Stores {
@@ -905,18 +981,12 @@ impl Stores {
         let writer = Writer::spawn();
         let _ = std::fs::create_dir_all(dir);
         let lock_path = dir.join("session.lock");
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path);
-        use std::fs::TryLockError;
-        let (owner, session_lock, problem) = match lock.map(|f| (f.try_lock(), f)) {
-            Ok((Ok(()), f)) => (true, Some(f), None),
-            Ok((Err(TryLockError::WouldBlock), _)) => (false, None, None),
-            // no locking on this file system: behave like a single window
-            Ok((Err(TryLockError::Error(e)), _)) if locking_unsupported(&e) => (true, None, None),
-            Ok((Err(TryLockError::Error(e)), _)) | Err(e) => (false, None, Some(e)),
+        let lock = locked(&lock_path, dirs::runtime_dir(), |f| Ok(f.try_lock()?));
+        let (owner, session_lock, problem) = match lock {
+            // without any lock: behave like a single window
+            Ok(lock) => (true, lock, None),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (false, None, None),
+            Err(e) => (false, None, Some(e)),
         };
         let (config, cfg) = Store::open(dir.join("config.json"), &writer, true);
         let (user, userdata) = Store::open(dir.join("userdata.json"), &writer, true);
@@ -944,6 +1014,12 @@ impl Stores {
 
 /// Atomic save: write `<path>.tmp`, fsync, back up the old file to `.bak`, rename into place.
 pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    write_json(path, value, true)
+}
+
+/// See [`save_json`]. A damaged file is replaced without `back_up`, as it must not take the
+/// place of the good one.
+fn write_json<T: Serialize>(path: &Path, value: &T, back_up: bool) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -958,8 +1034,14 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
         f.write_all(&data)?;
         f.sync_all()?;
     }
-    if path.exists() {
-        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+    if back_up && path.exists() {
+        // always a new file, see `Left::last_good`
+        let new = path.with_extension(format!("json.{}.bak", std::process::id()));
+        let backup = path.with_extension("json.bak");
+        let copied = std::fs::copy(path, &new).and_then(|_| std::fs::rename(&new, &backup));
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&new);
+        }
     }
     std::fs::rename(&tmp, path)?;
     if let Some(dir) = path.parent()
@@ -1111,6 +1193,17 @@ mod tests {
         store.finish(true).unwrap().unwrap();
     }
 
+    fn inode(path: &Path) -> u64 {
+        std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(path).unwrap())
+    }
+
+    /// The copies of files that couldn't be read.
+    fn kept_aside(dir: &Path) -> Vec<PathBuf> {
+        let mut files = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path());
+        let aside = |p: &PathBuf| p.to_string_lossy().contains(".invalid-");
+        files.by_ref().filter(aside).collect()
+    }
+
     fn on_disk<T: Storable>(path: &Path) -> T {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -1132,7 +1225,7 @@ mod tests {
         assert!(back.message.is_some() && !back.rewrite);
         assert!(
             p.exists(),
-            "defaults are written back after a damaged file is moved aside"
+            "defaults are written back after a damaged file is kept aside"
         );
         assert_eq!(back.value, UserData::default());
         let _ = std::fs::remove_dir_all(dir);
@@ -1308,7 +1401,7 @@ mod tests {
     #[test]
     fn nested_fields_may_be_missing_or_unknown() {
         let text = r#"{"starred": ["/s"], "folder_rules": {"/a": {"prefs": {"mode": "Grid", "sort": {"key": "Size"}, "future": 1}}}}"#;
-        let (u, lossy) = parse_lenient::<UserData>(text, None).unwrap();
+        let (u, lossy) = parse_lenient::<UserData>(text.as_bytes(), None).unwrap();
         assert!(!lossy);
         let rule = &u.folder_rules[Path::new("/a")];
         assert_eq!(rule.prefs.mode, crate::model::ViewMode::Grid);
@@ -1319,7 +1412,7 @@ mod tests {
         // a value from a newer version only resets its own top-level field
         let text =
             r#"{"starred": ["/s"], "folder_rules": {"/a": {"prefs": {"mode": "Hologram"}}}}"#;
-        let (u, lossy) = parse_lenient::<UserData>(text, None).unwrap();
+        let (u, lossy) = parse_lenient::<UserData>(text.as_bytes(), None).unwrap();
         assert!(lossy);
         assert_eq!(u.starred, vec![PathBuf::from("/s")]);
         assert!(u.folder_rules.is_empty());
@@ -1335,11 +1428,18 @@ mod tests {
         };
         save_json(&p, &u).unwrap();
         save_json(&p, &UserData::default()).unwrap(); // the starred version becomes .bak
-        std::fs::write(&p, "{\"starred\": [").unwrap();
+        // (not even text, as after a crash of the computer)
+        std::fs::write(&p, b"{\"starred\": [\"\xff\0").unwrap();
+        let damaged = inode(&p);
         let writer = Writer::spawn();
         let (mut store, loaded) = Store::<UserData>::open(p.clone(), &writer, true);
         assert!(!loaded.rewrite && loaded.message.is_some());
         assert_eq!(loaded.value.starred, vec![PathBuf::from("/kept")]);
+        // a copy was kept: the file itself stayed in its place until the restored one replaced
+        // it, as with none there the next start would load defaults
+        let aside = kept_aside(&dir);
+        assert_eq!(aside.len(), 1);
+        assert_ne!(inode(&aside[0]), damaged);
         // restored on disk right away, not only at the next save
         assert_eq!(
             on_disk::<UserData>(&p).starred,
@@ -1353,6 +1453,28 @@ mod tests {
             vec![PathBuf::from("/kept")]
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn damaged_entries_come_from_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("userdata.json");
+        let starred = |path: &str| UserData {
+            starred: vec![path.into()],
+            ..Default::default()
+        };
+        save_json(&path, &starred("/kept")).unwrap();
+        save_json(&path, &UserData::default()).unwrap(); // the starred version becomes .bak
+        std::fs::write(&path, r#"{"starred": 7, "recents": ["/r"]}"#).unwrap();
+        let (mut store, loaded) = Store::<UserData>::open(path.clone(), &Writer::spawn(), true);
+        assert!(loaded.rewrite && loaded.message.unwrap().contains("backup"));
+        let expected = UserData {
+            recents: vec!["/r".into()],
+            ..starred("/kept")
+        };
+        assert_eq!(loaded.value, expected);
+        save_now(&mut store, &loaded.value);
+        assert_eq!(on_disk::<UserData>(&path), expected);
     }
 
     #[test]
@@ -1391,11 +1513,8 @@ mod tests {
             disk.recents,
             vec![PathBuf::from("/ours"), PathBuf::from("/theirs")]
         );
-        let kept_aside = std::fs::read_dir(&dir).unwrap().flatten().any(|e| {
-            e.file_name().to_string_lossy().contains("invalid-")
-                && std::fs::read_to_string(e.path()).unwrap().contains("123")
-        });
-        assert!(kept_aside);
+        let aside = kept_aside(&dir);
+        assert!(std::fs::read_to_string(&aside[0]).unwrap().contains("123"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1417,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_restore_puts_the_damaged_file_back() {
+    fn failed_restore_leaves_the_damaged_file() {
         let dir = temp_dir("restore-fail");
         let p = dir.join("userdata.json");
         save_json(
@@ -1457,11 +1576,129 @@ mod tests {
         // the temporary file cannot be created
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         std::fs::create_dir(&tmp).unwrap();
-        assert!(write_merged(&path, &good, &good).is_err());
+        let left = Left::new(&path, good.clone());
+        assert!(write_merged(&path, &good, &good, &left).is_err());
         std::fs::remove_dir(&tmp).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ damaged");
         let loaded = Store::<Config>::open(path, &Writer::spawn(), true).1;
         assert_eq!(loaded.value, good);
+    }
+
+    fn star(store: &mut Stores, user: &mut UserData, path: &str) {
+        user.starred.push(path.into());
+        save_now(&mut store.user, user);
+    }
+
+    fn starred(dir: &Path) -> Vec<PathBuf> {
+        let mut starred = on_disk::<UserData>(&dir.join("userdata.json")).starred;
+        starred.sort();
+        starred
+    }
+
+    /// The file is damaged while two windows are open. The next save has to bring back all that is
+    /// known: what this window saved and what is in the backup from the other one.
+    #[test]
+    fn a_file_damaged_meanwhile_keeps_the_changes_of_all_windows() {
+        for damaged in ["{ damaged", r#"{"starred": 7}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let file = dir.join("userdata.json");
+            let ((mut a, _, user_a, _), (mut b, _, user_b, _)) =
+                (Stores::open(dir), Stores::open(dir));
+            let (mut user_a, mut user_b) = (user_a.value, user_b.value);
+            star(&mut b, &mut user_b, "/b1");
+            star(&mut a, &mut user_a, "/a1");
+
+            // this window saved last, so the backup is older than what it knows
+            std::fs::write(&file, damaged).unwrap();
+            star(&mut a, &mut user_a, "/a2");
+            assert_eq!(starred(dir), ["/a1", "/a2", "/b1"].map(PathBuf::from));
+
+            // the other one saved since: the backup has what it saved before the damage
+            star(&mut b, &mut user_b, "/b2");
+            star(&mut b, &mut user_b, "/b3");
+            std::fs::write(&file, damaged).unwrap();
+            star(&mut a, &mut user_a, "/a3");
+            let known = ["/a1", "/a2", "/a3", "/b1", "/b2"];
+            assert_eq!(starred(dir), known.map(PathBuf::from));
+
+            // both damaged files were kept, and neither became the backup
+            assert_eq!(kept_aside(dir).len(), 2);
+            on_disk::<UserData>(&file.with_extension("json.bak"));
+        }
+    }
+
+    /// The backup has the same text again after the other window saved twice.
+    #[test]
+    fn a_newer_backup_is_not_known_by_its_text() {
+        for damaged in ["{ damaged", r#"{"starred": 7}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let file = dir.join("userdata.json");
+            let backup = || std::fs::read(file.with_extension("json.bak")).unwrap();
+            let (mut a, _, user_a, _) = Stores::open(dir);
+            let mut user_a = user_a.value;
+            star(&mut a, &mut user_a, "/x");
+            star(&mut a, &mut user_a, "/a");
+            let left = backup();
+
+            let (mut b, _, user_b, _) = Stores::open(dir);
+            let mut user_b = user_b.value;
+            user_b.starred.retain(|p| p != Path::new("/a"));
+            save_now(&mut b.user, &user_b);
+            star(&mut b, &mut user_b, "/b");
+            assert!(backup() == left);
+
+            // (what was saved last is only in the damaged file)
+            std::fs::write(&file, damaged).unwrap();
+            star(&mut a, &mut user_a, "/c");
+            assert_eq!(starred(dir), ["/c", "/x"].map(PathBuf::from));
+        }
+    }
+
+    #[test]
+    fn without_locks_the_runtime_folder_stands_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, local) = (dir.path().join("session.lock"), dir.path().join("run"));
+        std::fs::create_dir(&local).unwrap();
+        std::fs::write(&path, "").unwrap();
+        let here = inode(&path);
+        let take = |f: &File| match std::os::unix::fs::MetadataExt::ino(&f.metadata()?) == here {
+            true => Err(std::io::ErrorKind::Unsupported.into()),
+            false => Ok(f.try_lock()?),
+        };
+        let taken = |e: std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+        let first = locked(&path, Some(local.clone()), take).unwrap();
+        assert!(first.is_some());
+        let second = locked(&path, Some(local.clone()), take);
+        assert!(second.is_err_and(taken));
+        drop(first);
+        assert!(locked(&path, Some(local), take).unwrap().is_some());
+        // no such folder either, or it can't lock: go on without
+        assert!(locked(&path, None, take).unwrap().is_none());
+        let none = |_: &File| Err(std::io::ErrorKind::Unsupported.into());
+        let local = Some(dir.path().join("run"));
+        assert!(locked(&path, local, none).unwrap().is_none());
+        let missing = Some(dir.path().join("missing"));
+        assert!(locked(&path, missing, take).unwrap().is_none());
+    }
+
+    /// E.g. one that belongs to root since Cockpit ran as root.
+    #[test]
+    fn a_lock_file_that_can_only_be_read_is_enough() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let lock = path.with_extension("json.lock");
+        std::fs::write(&lock, "").unwrap();
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let held = lock_file(&path).unwrap().unwrap();
+        assert_eq!(
+            inode(&lock),
+            std::os::unix::fs::MetadataExt::ino(&held.metadata().unwrap())
+        );
+        let other = locked(&lock, None, |f| Ok(f.try_lock()?));
+        assert!(other.is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock));
     }
 
     #[test]
@@ -1490,12 +1727,49 @@ mod tests {
             assert!(!merged.recents.contains(&PathBuf::from("/1")));
         }
 
-        // cleared here: only what the other window visited since is left
-        let mut cleared = base.clone();
-        cleared.recents.clear();
-        let merged = UserData::merge(&base, &cleared, &other);
-        assert_eq!(merged.recents, [PathBuf::from("/theirs")]);
         // nothing changed here: the other list as it is
         assert_eq!(UserData::merge(&base, &base, &again).recents, again.recents);
+    }
+
+    #[test]
+    fn cleared_recents_stay_cleared() {
+        let dir = temp_dir("recents");
+        let (a, _, user_a, _) = Stores::open(&dir);
+        let (b, _, user_b, _) = Stores::open(&dir);
+        let mut a = (a.user, user_a.value);
+        let mut b = (b.user, user_b.value);
+        let saved = |(store, user): &mut (Store<UserData>, UserData)| {
+            save_now(store, user);
+            on_disk::<UserData>(&dir.join("userdata.json")).recents
+        };
+        a.1.push_recent(Path::new("/a"));
+        assert_eq!(saved(&mut a), [PathBuf::from("/a")]);
+        b.1.push_recent(Path::new("/b"));
+        assert_eq!(saved(&mut b), ["/b", "/a"].map(PathBuf::from));
+
+        // also what this window never had in its own list
+        b.1.clear_recents();
+        assert!(saved(&mut b).is_empty());
+        // the other window still shows its folder, and doesn't bring it back
+        a.1.push_recent(Path::new("/c"));
+        assert_eq!(a.1.recents, ["/c", "/a"].map(PathBuf::from));
+        assert_eq!(saved(&mut a), [PathBuf::from("/c")]);
+
+        // with nothing of its own to clear
+        b.1.clear_recents();
+        assert!(saved(&mut b).is_empty());
+        // back at the same folder before it is saved
+        b.1.push_recent(Path::new("/d"));
+        a.1.push_recent(Path::new("/e"));
+        saved(&mut b);
+        assert_eq!(saved(&mut a), ["/e", "/d"].map(PathBuf::from));
+        b.1.clear_recents();
+        b.1.push_recent(Path::new("/d"));
+        assert_eq!(saved(&mut b), [PathBuf::from("/d")]);
+        // only once: what is visited from then on stays
+        a.1.push_recent(Path::new("/f"));
+        saved(&mut a);
+        b.1.push_recent(Path::new("/g"));
+        assert_eq!(saved(&mut b), ["/g", "/f", "/d"].map(PathBuf::from));
     }
 }

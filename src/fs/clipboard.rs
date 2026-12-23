@@ -27,7 +27,10 @@ enum Backend {
 }
 
 fn backend() -> Option<Backend> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+    if cfg!(test) {
+        // tests never touch what the user has copied
+        None
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
         Some(Backend::Wayland)
     } else if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
         Some(Backend::X11)

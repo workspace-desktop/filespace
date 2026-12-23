@@ -64,12 +64,13 @@ fn a_compiled_program_runs_once_the_user_agrees() {
         fs::remove_file(&ran).is_ok()
     };
     let asked = |app: &mut CockpitApp| {
-        app.next_program_prompt();
+        app.next_prompt();
         match app.popup.take() {
             Some(Popup::Dialog(Dialog::Confirm {
                 title,
                 message,
                 then,
+                enter: false,
             })) => {
                 assert_eq!(title, "Run Program");
                 assert!(message.contains("\u{201c}Game\u{201d} is a program"));

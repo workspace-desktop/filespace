@@ -33,6 +33,9 @@ pub enum Dialog {
         title: String,
         message: String,
         then: Action,
+        /// Enter confirms. Not for a question that comes by itself: only a click of its own does
+        /// then. A key, or the second half of a double click, may be meant for something else.
+        enter: bool,
     },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
     Prompt {
@@ -96,7 +99,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
             title,
             message,
             then,
-        } => confirm(ctx, sh, title, message, then),
+            enter,
+        } => confirm(ctx, sh, title, message, then, *enter),
         Dialog::Prompt {
             title,
             text,
@@ -169,16 +173,16 @@ fn confirm(
     title: &str,
     message: &str,
     then: &Action,
+    enter: bool,
 ) -> bool {
     let theme = sh.theme.clone();
     let destructive = is_destructive(title, then);
-    let enter = !palette::take_key(ctx, Key::Enter).is_empty();
+    let entered = enter && !palette::take_key(ctx, Key::Enter).is_empty();
     let escape = !palette::take_key(ctx, Key::Escape).is_empty();
     if escape {
         return false;
     }
-    // Running a program needs a click: a held Enter (key repeat) must not confirm it.
-    if enter && !matches!(then, Action::RunProgram(_) | Action::EnableAndRun(..)) {
+    if entered {
         sh.act(then.clone());
         return false;
     }
@@ -205,11 +209,16 @@ fn confirm(
                 } else {
                     theme.accent
                 };
-                if ui
-                    .add(accent_button(label, fill, egui::Color32::WHITE))
-                    .on_hover_text("Enter")
-                    .clicked()
-                {
+                let mut button = accent_button(label, fill, egui::Color32::WHITE);
+                if !enter {
+                    // (it can't get the focus, so no key reaches it)
+                    button = button.sense(egui::Sense::CLICK);
+                }
+                let mut button = ui.add(button);
+                if enter {
+                    button = button.on_hover_text("Enter");
+                }
+                if palette::answered(&button) {
                     result = Some(true);
                 }
                 if ui
