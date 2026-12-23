@@ -83,6 +83,17 @@ pub enum LongNames {
     CutMiddle,
 }
 
+/// A choice that this version does not know, such as one of a newer version, becomes the default
+/// instead of resetting all options.
+fn known_or_default<'de, D, T>(value: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = serde_json::Value::deserialize(value)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 /// User options. Every field has a serde default so old/partial files keep loading.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,6 +105,7 @@ pub struct Config {
     pub dark_scheme: String,
     pub light_scheme: String,
     /// Which folder icon the file views draw.
+    #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
     /// UI text size in points. While `ui_font_follow_system` is on, the app keeps this equal
     /// to the desktop font size, so readers can always use it as the effective size.
@@ -504,6 +516,29 @@ mod tests {
         assert!(c.preload_around_cursor);
         assert!(c.preload_folder_previews);
         assert_eq!(c.ui_font_size, Config::default().ui_font_size);
+    }
+
+    #[test]
+    fn an_unknown_folder_icon_keeps_the_other_options() {
+        use crate::ui::folder_icon::FolderIcons;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for unknown in [r#""Brown""#, "7", "null"] {
+            let text = format!(r#"{{"show_hidden": true, "folder_icons": {unknown}}}"#);
+            std::fs::write(&path, text).unwrap();
+            let (config, message) = load_config(&path);
+            assert!(config.show_hidden);
+            assert_eq!(config.folder_icons, FolderIcons::Accent);
+            assert_eq!(message, None);
+        }
+        for icons in FolderIcons::ALL {
+            let config = Config {
+                folder_icons: icons,
+                ..Config::default()
+            };
+            save_json(&path, &config).unwrap();
+            assert_eq!(load_config(&path), (config, None));
+        }
     }
 
     #[test]
