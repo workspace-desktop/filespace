@@ -134,7 +134,7 @@ pub const NO_TRASH_ON_DRIVE: &str = "Cannot move to Trash on this drive";
 /// and delete the original, which can leave a half-deleted original and an orphaned copy.
 pub fn put(p: &Path) -> Result<(), String> {
     let home = home_trash().ok_or("Could not find the Trash folder (no home folder)")?;
-    put_with(p, &home, &mount_points(), uid())
+    put_with(p, &home, &mount_points().unwrap_or_default(), uid())
 }
 
 fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), String> {
@@ -252,10 +252,8 @@ fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
 }
 
 /// Mount points from the mount table, longest first (as the `trash` crate reads them).
-fn mount_points() -> Vec<PathBuf> {
-    let text = fs::read("/proc/mounts")
-        .or_else(|_| fs::read("/etc/mtab"))
-        .unwrap_or_default();
+pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
+    let text = fs::read("/proc/mounts").or_else(|_| fs::read("/etc/mtab"))?;
     let mut v: Vec<PathBuf> = text
         .split(|&b| b == b'\n')
         .filter_map(|line| {
@@ -266,7 +264,7 @@ fn mount_points() -> Vec<PathBuf> {
         .map(|dir| PathBuf::from(OsString::from_vec(unescape_octal(dir))))
         .collect();
     v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
-    v
+    Ok(v)
 }
 
 /// The mount point (from `mounts`, longest first) that contains `p`.

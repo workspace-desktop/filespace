@@ -74,9 +74,10 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
 
 /// The first folder at or below the folder `root` that is on another file system than its
 /// parent (an active mount point, or a btrfs subvolume), or `None`. A recursive delete would
-/// descend into such a folder and erase the other file system's contents. A folder that cannot
-/// be read is an error: it could hide a mount point, and nothing may be deleted before the
-/// whole tree has been checked.
+/// descend into such a folder and erase the other file system's contents. Bind mounts of the
+/// same file system share its device number, so the mount table is checked as well. A folder
+/// that cannot be read is an error: it could hide a mount point, and nothing may be deleted
+/// before the whole tree has been checked.
 pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
     let dev = fs::symlink_metadata(root)?.dev();
     let parent = root
@@ -85,6 +86,16 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
         .unwrap_or(Path::new("."));
     if fs::metadata(parent).is_ok_and(|m| m.dev() != dev) {
         return Ok(Some(root.to_path_buf()));
+    }
+    let mounts = super::trash::mount_points().map_err(|e| {
+        let why = super::ops::io_msg(&e);
+        io::Error::new(
+            e.kind(),
+            format!("the list of mounted drives could not be read: {why}"),
+        )
+    })?;
+    if let Some(m) = mount_inside(&fs::canonicalize(root)?, &mounts) {
+        return Ok(Some(m));
     }
     for e in walkdir::WalkDir::new(root).min_depth(1).follow_links(false) {
         let e = e.map_err(|e| {
@@ -106,6 +117,11 @@ pub fn other_fs_inside(root: &Path) -> io::Result<Option<std::path::PathBuf>> {
         }
     }
     Ok(None)
+}
+
+/// The first of `mounts` that is the folder `root` or below it.
+fn mount_inside(root: &Path, mounts: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    mounts.iter().find(|m| m.starts_with(root)).cloned()
 }
 
 /// fsync a directory so the entries created in it are durable.

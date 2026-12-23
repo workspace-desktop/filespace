@@ -4567,6 +4567,50 @@ mod tests {
         fs::set_permissions(t.p("e/locked"), fs::Permissions::from_mode(0o755)).unwrap();
     }
 
+    /// A bind mount of the same drive has the same device number as the folder around it.
+    /// Runs again inside a private mount namespace, where the test may mount things.
+    #[test]
+    fn delete_refuses_bind_mounts_of_the_same_drive() {
+        const DIR: &str = "COCKPIT_TEST_BIND_DIR";
+        if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
+            let (d, kept) = (dir.join("d"), dir.join("kept"));
+            let dev = |p: &Path| fs::metadata(p).unwrap().dev();
+            assert_eq!(dev(&d), dev(&d.join("sub/mnt")));
+            assert_eq!(ident::other_fs_inside(&d).unwrap(), Some(d.join("sub/mnt")));
+            assert!(remove_tree(&d).is_err() && remove_tree(&d.join("sub/mnt")).is_err());
+            assert_eq!(read(&kept.join("f")), "keep");
+            assert_eq!(read(&d.join("sibling")), "s");
+            return;
+        }
+        let t = TempDir::new("bind");
+        write(&t.p("kept/f"), "keep");
+        write(&t.p("d/sibling"), "s");
+        fs::create_dir_all(t.p("d/sub/mnt")).unwrap();
+        // (`starts_with` compares whole names: a mount at "d2" is not inside "d")
+        fs::create_dir(t.p("d2")).unwrap();
+        let script = r#"mount --bind "$1/d2" "$1/d2" && mount --bind "$1/kept" "$1/d/sub/mnt" || exit 77
+exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#;
+        let out = std::process::Command::new("unshare")
+            .args(["-rm", "sh", "-c", script, "sh"])
+            .arg(&t.0)
+            .arg(std::env::current_exe().unwrap())
+            .env(DIR, &t.0)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                assert!(text.contains("1 passed"), "{text}");
+            }
+            Ok(o) if String::from_utf8_lossy(&o.stdout).contains("running 1 test") => {
+                panic!("{}", String::from_utf8_lossy(&o.stdout))
+            }
+            _ => eprintln!("skipped: no private mount namespace here"),
+        }
+        assert_eq!(read(&t.p("kept/f")), "keep");
+        // without the mount the folder is an ordinary one again
+        assert!(remove_tree(&t.p("d")).is_ok());
+    }
+
     // ----- 16. archives ----------------------------------------------------------------------------
 
     /// A format some installed tool can create (zip preferred), or `None` to skip.

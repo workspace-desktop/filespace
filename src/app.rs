@@ -2160,7 +2160,7 @@ impl CockpitApp {
                 self.actions.push(Action::Confirm {
                     title: "Delete Permanently".into(),
                     message: format!("{what} cannot be moved to the Trash on this drive. Delete permanently? This cannot be undone."),
-                    then: Box::new(Action::DeletePaths(no_trash)),
+                    then: Box::new(Action::DeletePaths(SelectedSources::capture(no_trash))),
                 });
             }
             match state {
