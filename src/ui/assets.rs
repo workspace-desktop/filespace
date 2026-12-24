@@ -59,7 +59,7 @@ const MAX_DECODE_BYTES: u64 = 1 << 30;
 /// Longest side accepted by the decoders (also enforced via `image::Limits`).
 const MAX_SIDE: u32 = 65_535;
 /// Aggregate memory that all workers together may reserve for decodes in flight.
-const INFLIGHT_BUDGET: u64 = 2 * MAX_DECODE_BYTES;
+pub(crate) const INFLIGHT_BUDGET: u64 = 2 * MAX_DECODE_BYTES;
 /// Reserved from the in-flight budget while an external thumbnailer's output is decoded.
 const EXTERNAL_DECODE_RESERVE: u64 = 64 * 1024 * 1024;
 /// Requests not repeated for this long are dropped by the workers.
@@ -1913,12 +1913,16 @@ fn svg_dims(tree: &resvg::usvg::Tree) -> [u32; 2] {
     [size.width(), size.height()].map(|side| side.ceil().max(1.) as u32)
 }
 
-/// Width and height a picture is shown at, without decoding it.
-pub(crate) fn natural_size(path: &Path) -> Option<[u32; 2]> {
+/// Width and height a picture is shown at, without decoding it. An SVG has to be parsed for that,
+/// which is up to the helper: some of them crash usvg. Gives up when `stopped`.
+pub(crate) fn natural_size(path: &Path, stopped: impl Fn() -> bool) -> Option<[u32; 2]> {
     use image::{ImageDecoder, metadata::Orientation};
     let file = crate::fs::launch::open_regular_file(path).ok()?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if matches!(ext.as_str(), "svg" | "svgz") {
+        if let Some(helper) = crate::ui::preload::shared() {
+            return helper.picture_size(path, file.metadata().ok()?.modified().ok(), stopped);
+        }
         let bytes = read_svg(file, &ext).ok()?;
         let tree = parse_svg(&bytes, &svg_options()).ok()?;
         return Some(svg_dims(&tree));

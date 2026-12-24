@@ -363,10 +363,8 @@ pub struct UserData {
     pub starred: Vec<PathBuf>,
     /// Most recent first.
     pub recents: Vec<PathBuf>,
-    /// How often they were cleared here. An empty list doesn't tell: it may never have had what
-    /// other windows added to the file.
     #[serde(skip)]
-    pub recents_cleared: u32,
+    pub recent_changes: RecentChanges,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
     /// Programs the user confirmed running from Cockpit (asked once per file).
@@ -381,7 +379,7 @@ impl Default for UserData {
             bookmarks: vec![],
             starred: vec![],
             recents: vec![],
-            recents_cleared: 0,
+            recent_changes: RecentChanges::default(),
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
             approved_programs: Default::default(),
@@ -391,15 +389,17 @@ impl Default for UserData {
 
 impl UserData {
     pub fn push_recent(&mut self, p: &Path) {
-        self.recents.retain(|r| r != p);
-        self.recents.insert(0, p.to_path_buf());
-        self.recents.truncate(MAX_RECENTS);
+        self.change_recents(Some(p.to_path_buf()));
     }
 
     /// For all windows, once this is saved.
     pub fn clear_recents(&mut self) {
-        self.recents.clear();
-        self.recents_cleared += 1;
+        self.change_recents(None);
+    }
+
+    fn change_recents(&mut self, change: Option<PathBuf>) {
+        change_recents(&mut self.recents, change.as_deref());
+        self.recent_changes.add(change);
     }
 
     /// Precedence: exact folder rule → nearest recursive ancestor rule → `default`.
@@ -468,11 +468,14 @@ impl Merge for UserData {
             schema_version: ours.schema_version,
             bookmarks,
             starred: merge_list(&base.starred, &ours.starred, &theirs.starred),
-            recents: match ours.recents_cleared == base.recents_cleared {
-                true => merge_recents(&base.recents, &ours.recents, &theirs.recents),
-                false => ours.recents.clone(),
+            recents: {
+                let mut recents = theirs.recents.clone();
+                for change in ours.recent_changes.since(&base.recent_changes) {
+                    change_recents(&mut recents, change);
+                }
+                recents
             },
-            recents_cleared: ours.recents_cleared,
+            recent_changes: ours.recent_changes.clone(),
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
             approved_programs: crate::fs::launch::ApprovedPrograms::merge(
@@ -554,21 +557,47 @@ fn merge_list<T: PartialEq + Clone>(base: &[T], ours: &[T], theirs: &[T]) -> Vec
     out
 }
 
-/// Merge two lists of recent folders, latest first: `theirs`, with what was visited here since
-/// `base` moved to the front. (What another window cleared, or what no longer fitted, isn't in
-/// `theirs` any more.)
-fn merge_recents(base: &[PathBuf], ours: &[PathBuf], theirs: &[PathBuf]) -> Vec<PathBuf> {
-    // a visit moves the folder to the front, so what follows the visits is still in `base`'s order
-    let mut older = base.iter().rev();
-    let mut visited = ours.len();
-    while visited > 0 && older.any(|b| *b == ours[visited - 1]) {
-        visited -= 1;
+/// What was done to the recent folders here, oldest first, each with a number: a folder visited,
+/// or all cleared. The list doesn't tell, as visits can also bring back the order that it had.
+#[derive(Clone, Debug, Default)]
+pub struct RecentChanges(Vec<(u64, Option<PathBuf>)>);
+
+impl RecentChanges {
+    fn last(&self) -> u64 {
+        self.0.last().map_or(0, |(number, _)| *number)
     }
-    let visited = &ours[..visited];
-    let mut out = visited.to_vec();
-    out.extend(theirs.iter().filter(|r| !visited.contains(r)).cloned());
-    out.truncate(MAX_RECENTS);
-    out
+
+    fn add(&mut self, change: Option<PathBuf>) {
+        let number = self.last() + 1;
+        // the newest visit of a folder is what counts, and only the last ones have room in the list
+        self.0.retain(|(_, c)| change.is_some() && *c != change);
+        self.0.push((number, change));
+        self.0.drain(..self.0.len().saturating_sub(MAX_RECENTS));
+    }
+
+    fn since(&self, saved: &Self) -> impl Iterator<Item = Option<&Path>> {
+        let last = saved.last();
+        let new = self.0.iter().filter(move |(number, _)| *number > last);
+        new.map(|(_, change)| change.as_deref())
+    }
+}
+
+/// It isn't saved, so the data is the same with or without it. (And so comparing doesn't tell whether
+/// there is something to save: whoever changes the recent folders has to say so.)
+impl PartialEq for RecentChanges {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A folder was visited, or all cleared.
+fn change_recents(recents: &mut Vec<PathBuf>, change: Option<&Path>) {
+    let Some(visited) = change else {
+        return recents.clear();
+    };
+    recents.retain(|r| r != visited);
+    recents.insert(0, visited.to_path_buf());
+    recents.truncate(MAX_RECENTS);
 }
 
 /// Keys `ours` added, changed or removed since `base` win; everything else comes from `theirs`.
@@ -1729,6 +1758,11 @@ mod tests {
 
         // nothing changed here: the other list as it is
         assert_eq!(UserData::merge(&base, &base, &again).recents, again.recents);
+        // nothing changed there: ours
+        let ours = ["/0", "/new", "/0"];
+        let ours = ours.iter().fold(base.clone(), |u, p| visit(&u, p));
+        assert_eq!(UserData::merge(&base, &ours, &base).recents, ours.recents);
+        assert_eq!(ours.recent_changes.0.len(), MAX_RECENTS);
     }
 
     #[test]
@@ -1771,5 +1805,19 @@ mod tests {
         saved(&mut a);
         b.1.push_recent(Path::new("/g"));
         assert_eq!(saved(&mut b), ["/g", "/f", "/d"].map(PathBuf::from));
+
+        // cleared there: visits here since then count, also if they leave our list as it was
+        let ours = b.1.recents.clone();
+        for visits in [vec!["/g"], vec!["/d", "/g"]] {
+            a.1.clear_recents();
+            assert!(saved(&mut a).is_empty());
+            for p in &visits {
+                b.1.push_recent(Path::new(p));
+            }
+            assert_eq!(b.1.recents, ours);
+            let latest_first: Vec<_> = visits.iter().rev().map(PathBuf::from).collect();
+            assert_eq!(saved(&mut b), latest_first);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

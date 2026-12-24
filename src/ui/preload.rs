@@ -489,6 +489,41 @@ impl PreloadClient {
         })
     }
 
+    /// Width and height of the picture at `path`, once it is decoded. Blocks, until `stopped`.
+    pub fn picture_size(
+        &self,
+        path: &Path,
+        mtime: Option<SystemTime>,
+        stopped: impl Fn() -> bool,
+    ) -> Option<[u32; 2]> {
+        use crossbeam_channel::RecvTimeoutError::{Disconnected, Timeout};
+        const MOMENT: Duration = Duration::from_millis(100);
+        while !stopped() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let id = self.decode_asset(path.into(), mtime, 64, false, false, move |reply| {
+                let _ = tx.send(reply);
+            });
+            let reply = loop {
+                match rx.recv_timeout(MOMENT) {
+                    Ok(reply) => break reply,
+                    Err(Timeout) if stopped() => {
+                        self.cancel(id);
+                        return None;
+                    }
+                    Err(Timeout) => {}
+                    Err(Disconnected) => return None,
+                }
+            };
+            match reply {
+                AssetReply::Decoded { dims, .. } => return dims,
+                // Another file has ended the helper, which has nothing to do with this one.
+                AssetReply::Dropped => std::thread::sleep(MOMENT),
+                AssetReply::Failed(_) | AssetReply::Prefetched => return None,
+            }
+        }
+        None
+    }
+
     pub fn list_folder(
         &self,
         dir: PathBuf,
@@ -1263,6 +1298,30 @@ impl HelperState {
     }
 }
 
+/// End this process when it needs far more memory than what decoding may reserve and the cache may
+/// keep: the next allocation fails then. A few bytes of SVG can become gigabytes in usvg.
+fn limit_memory(cache_mb: u32) {
+    static INHERITED: OnceLock<libc::rlimit> = OnceLock::new();
+    let inherited = INHERITED.get_or_init(|| {
+        let mut limit = libc::rlimit {
+            rlim_cur: libc::RLIM_INFINITY,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: only writes `limit`.
+        unsafe { libc::getrlimit(libc::RLIMIT_DATA, &mut limit) };
+        limit
+    });
+    // (what is neither: threads, fonts, results on their way to Cockpit)
+    const OTHER: u64 = 1 << 30;
+    let bytes = assets::INFLIGHT_BUDGET + OTHER + (u64::from(cache_mb) << 20);
+    let limit = libc::rlimit {
+        rlim_cur: inherited.rlim_cur.min(bytes),
+        ..*inherited
+    };
+    // SAFETY: only reads `limit`.
+    unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) };
+}
+
 /// Entry point of the `cockpit-preload` child process.
 pub fn helper_main() -> i32 {
     use std::os::fd::FromRawFd;
@@ -1272,7 +1331,8 @@ pub fn helper_main() -> i32 {
     }
     // Move our binary IPC writer off fd 1 and redirect stdout to /dev/null so stray writes
     // from external thumbnailers, ffmpeg, or C libraries can never corrupt the IPC stream.
-    let ipc_fd = unsafe { libc::dup(1) };
+    // (Without a copy in those: one that outlives this process would hide its end from Cockpit.)
+    let ipc_fd = unsafe { libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 0) };
     if ipc_fd < 0 {
         return 1;
     }
@@ -1342,6 +1402,7 @@ pub fn helper_main() -> i32 {
                 if evicted {
                     crate::ui::trim_heap();
                 }
+                limit_memory(mb);
                 let mut out = state.out.lock();
                 let _ = write_stats(&mut *out, used);
             }
@@ -2044,31 +2105,35 @@ mod tests {
         assert!(state.alone.lock().is_empty());
     }
 
+    fn svg(content: &str) -> String {
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{content}</svg>"#)
+    }
+
+    const PATH: &str = r#"<path d="M0 0h9v9z"/>"#;
+
+    /// Two gradients that refer to each other: usvg follows them forever.
+    const ENDLESS: &str = r##"<linearGradient id="a" href="#b"/><linearGradient id="b" href="#a"/>
+        <linearGradient id="c" href="#a"/><path d="M0 0h9v9z" fill="url(#c)"/>"##;
+
+    /// Two filters that show each other, until the stack is full.
+    fn crashes() -> String {
+        format!(
+            r##"<filter id="a"><feImage href="#b"/></filter><g id="b" filter="url(#c)">{PATH}</g>
+                <filter id="c"><feImage href="#d"/></filter><g id="d" filter="url(#a)">{PATH}</g>
+                <g filter="url(#a)">{PATH}</g>"##
+        )
+    }
+
     #[test]
     fn files_that_end_the_helper_fail() {
         let dir = std::env::temp_dir().join(format!("cockpit-helper-dies-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let files: Vec<PathBuf> = (0..8).map(|i| dir.join(format!("{i}.svg"))).collect();
-        let svg = |content: &str| {
-            format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{content}</svg>"#
-            )
-        };
-        let path = r#"<path d="M0 0h9v9z"/>"#;
         for file in &files {
-            std::fs::write(file, svg(path)).unwrap();
+            std::fs::write(file, svg(PATH)).unwrap();
         }
-        // Two gradients that refer to each other: usvg follows them forever.
-        let endless = r##"<linearGradient id="a" href="#b"/><linearGradient id="b" href="#a"/>
-            <linearGradient id="c" href="#a"/><path d="M0 0h9v9z" fill="url(#c)"/>"##;
-        std::fs::write(&files[2], svg(endless)).unwrap();
-        // Two filters that show each other, until the stack is full.
-        let bad = format!(
-            r##"<filter id="a"><feImage href="#b"/></filter><g id="b" filter="url(#c)">{path}</g>
-                <filter id="c"><feImage href="#d"/></filter><g id="d" filter="url(#a)">{path}</g>
-                <g filter="url(#a)">{path}</g>"##
-        );
-        std::fs::write(&files[4], svg(&bad)).unwrap();
+        std::fs::write(&files[2], svg(ENDLESS)).unwrap();
+        std::fs::write(&files[4], svg(&crashes())).unwrap();
 
         let client = PreloadClient::new(16);
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -2105,5 +2170,85 @@ mod tests {
             assert_eq!(reply.as_deref(), expected, "{i}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Cockpit itself doesn't read an SVG: this test would end with it.
+    #[test]
+    fn the_helper_measures_an_svg_and_has_a_memory_limit() {
+        const DIR: &str = "COCKPIT_TEST_SVG_SIZE";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = std::env::temp_dir().join(format!("cockpit-svg-size-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let bad = [("crash", &*crashes()), ("endless", ENDLESS)];
+            for (name, content) in bad.into_iter().chain([("good", PATH), ("later", PATH)]) {
+                std::fs::write(dir.join(name).with_extension("svg"), svg(content)).unwrap();
+            }
+            let test =
+                "ui::preload::tests::the_helper_measures_an_svg_and_has_a_memory_limit".into();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact".into(), test, "--nocapture".to_string()])
+                .env(DIR, &dir)
+                .env("COCKPIT_PRELOAD_HELPER", "1")
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let size = |name, stopped: &dyn Fn() -> bool| {
+            assets::natural_size(&dir.join(name).with_extension("svg"), stopped)
+        };
+        let (start, second) = (std::time::Instant::now(), Duration::from_secs(1));
+        let wait_until = |ready: &dyn Fn() -> bool| {
+            while !ready() {
+                assert!(start.elapsed() < 60 * second);
+                std::thread::sleep(second / 100);
+            }
+        };
+        assert_eq!(size("crash", &|| false), None);
+        assert_eq!(size("good", &|| false), Some([9, 9]));
+
+        let limit = || {
+            let limits = std::fs::read_to_string(format!("/proc/{}/limits", helper_pid()?)).ok()?;
+            let line = limits.lines().find(|l| l.contains("data size"))?;
+            line.split_whitespace().nth(3)?.parse::<u64>().ok()
+        };
+        for mb in [256, 512] {
+            shared().unwrap().set_budget(mb);
+            wait_until(&|| limit() == Some((3 << 30) + (u64::from(mb) << 20)));
+        }
+
+        // What the helper starts gets no more open files than what this process starts, and so not
+        // its end of the pipe to here.
+        let passed_on = |pid| {
+            let files = std::fs::read_dir(format!("/proc/{pid}/fdinfo")).unwrap();
+            let flags = files.filter_map(|file| {
+                let info = std::fs::read_to_string(file.ok()?.path()).ok()?;
+                let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
+                i32::from_str_radix(flags.trim(), 8).ok()
+            });
+            flags.filter(|flags| flags & libc::O_CLOEXEC == 0).count()
+        };
+        let own = passed_on(std::process::id());
+        assert_eq!(passed_on(helper_pid().unwrap()), own);
+
+        // It gives up at once when the document is left. The helper goes on until the time is up.
+        let left = AtomicBool::new(false);
+        let running = || {
+            let pending = &shared().unwrap().pending;
+            pending.lock().values().filter(|job| job.running).count()
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..DECODE_WORKERS {
+                scope.spawn(|| size("endless", &|| left.load(Ordering::Relaxed)));
+            }
+            wait_until(&|| running() == DECODE_WORKERS);
+            left.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(running(), 0);
+        // So another one has to wait, until that ends the helper, and is asked for again.
+        let helper = helper_pid();
+        assert_eq!(size("later", &|| false), Some([9, 9]));
+        assert!(helper.is_some() && helper_pid() != helper);
     }
 }

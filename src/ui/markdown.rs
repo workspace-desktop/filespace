@@ -417,7 +417,7 @@ fn get(
         }
     };
     Some(Outcome::File(File {
-        size: natural_size(&path)?,
+        size: natural_size(&path, || stop.stopped())?,
         modified: std::fs::metadata(&path).ok()?.modified().ok(),
         path,
         _folder: folder,
