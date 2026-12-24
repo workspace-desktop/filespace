@@ -728,34 +728,48 @@ pub fn return_keyboard(ctx: &egui::Context) {
         let waited = typing.state.take().zip(typing.field);
         // (it may be closed by now)
         if let Some((state, id)) = waited.filter(|(_, id)| ctx.read_response(*id).is_some()) {
-            // With Escape it would lose the keyboard at once.
-            if !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            // With Escape it would lose the keyboard at once, but not with Shift+Escape.
+            let escape = |event: &egui::Event| match event {
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => !modifiers.any(),
+                _ => false,
+            };
+            if !ctx.input(|i| i.events.iter().any(escape)) {
                 ctx.memory_mut(|m| m.request_focus(id));
                 state.store(ctx, id);
             }
         } else {
             typing.field = field_with_keyboard(ctx);
         }
-        // The arrow keys are for the text. egui only knows that once the field had the keyboard for a
-        // whole frame, and would move on to another widget before.
+        // The arrow keys are for the text, unlike Tab. egui only knows that once the field had the
+        // keyboard for a whole frame, and would move on to another widget before.
         let arrows = [
             Key::ArrowUp,
             Key::ArrowDown,
             Key::ArrowLeft,
             Key::ArrowRight,
         ];
-        if typing.field.is_some() && ctx.input(|i| arrows.iter().any(|key| i.key_pressed(*key))) {
+        let only_arrows = |i: &egui::InputState| {
+            arrows.iter().any(|key| i.key_pressed(*key)) && !i.key_pressed(Key::Tab)
+        };
+        if typing.field.is_some() && ctx.input(only_arrows) {
             ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
         }
     }
     ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
 }
 
-/// Did this text field lose the keyboard? Not to a dialog, which gives it back. egui doesn't tell it
-/// of a field that got the keyboard only in this frame.
+/// Did this text field lose the keyboard? Not to a dialog, which gives it back, or to another window.
+/// egui doesn't tell it of a field that got the keyboard only in this frame.
 pub fn lost_keyboard(ui: &Ui, field: &Response) -> bool {
     let had_it = typing(ui.ctx()).field == Some(field.id);
-    !behind_dialog(ui) && (field.lost_focus() || had_it && !field.has_focus())
+    // (`Response::has_focus` also says no while another window has the keyboard)
+    let has_it = ui.memory(|m| m.has_focus(field.id));
+    !behind_dialog(ui) && (field.lost_focus() || had_it && !has_it)
 }
 
 /// Remember which text field has the keyboard. Call this after the panels, where a click or a key

@@ -620,19 +620,29 @@ fn keys_are_for_the_dialog_in_front() {
 
     let window = |height| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, height));
     let screen = std::cell::Cell::new(window(900.0));
-    let frame = |app: &mut CockpitApp, event: Option<egui::Event>| {
+    // egui can draw a frame twice, and only the first time has the keys.
+    let passes = std::cell::Cell::new(1);
+    // (is it this window that has the keyboard?)
+    let focused = std::cell::Cell::new(true);
+    let keys = |app: &mut CockpitApp, events: Vec<egui::Event>| {
         let input = egui::RawInput {
             screen_rect: Some(screen.get()),
-            events: released(event.into_iter().collect()),
+            focused: focused.get(),
+            events: released(events),
             ..Default::default()
         };
+        ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(passes.get()).unwrap());
         let mut output = ctx.run_ui(input, |ui| {
             app.handle_keys(ui.ctx());
             app.draw(ui);
+            ui.ctx().request_discard("test");
         });
+        assert_eq!(output.platform_output.num_completed_passes, passes.get());
         output.textures_delta.clear();
         std::mem::take(&mut app.actions)
     };
+    let frame =
+        |app: &mut CockpitApp, event: Option<egui::Event>| keys(app, event.into_iter().collect());
     let press = |key| egui::Event::Key {
         key,
         physical_key: None,
@@ -879,24 +889,21 @@ fn keys_are_for_the_dialog_in_front() {
     // caret, Enter and Tab end the name, and Escape drops it. (egui would go to another widget with
     // the arrows, and doesn't tell that a new field has lost the keyboard.) Only in the first frame
     // without the dialog (0) they still are for that.
-    let keys = [Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape];
     let cases = |dialog| {
+        let keys = [Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape];
         let frames = (0..4).flat_map(move |frames| keys.map(|key| (dialog, frames, key)));
         // (in the frame in which the name opens, these may have been meant for the files)
         let opens = |frames, key| frames == 0 && matches!(key, Key::Tab | Key::Escape);
         frames.filter(move |(_, frames, key)| dialog || !opens(*frames, *key))
     };
-    // egui can draw a frame twice, and only the first time has the keys. The field has the keyboard
-    // again when it is drawn for the second time without the dialog, so with a key or without one.
-    let passes = |ctx: &egui::Context, most| {
-        ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(most).unwrap());
-    };
+    // The field has the keyboard again when it is drawn for the second time without the dialog, so
+    // with a key or without one.
     for (most, (dialog, frames, key)) in [1, 2]
         .into_iter()
         .flat_map(|most| [false, true].map(|dialog| (most, dialog)))
         .flat_map(|(most, dialog)| cases(dialog).map(move |case| (most, case)))
     {
-        passes(&ctx, most);
+        passes.set(most);
         app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
             path: first.clone(),
             text: "1.txt".into(),
@@ -943,7 +950,7 @@ fn keys_are_for_the_dialog_in_front() {
         .into_iter()
         .flat_map(|most| [1, 2, 3].map(|n| (most, n)))
     {
-        passes(&ctx, most);
+        passes.set(most);
         app.run(&ctx, CommandId::Filter);
         frame(&mut app, None);
         frame(&mut app, text("1"));
@@ -962,6 +969,48 @@ fn keys_are_for_the_dialog_in_front() {
         app.recompute_visible();
         frame(&mut app, None);
     }
+
+    // A name stays open while another window has the keyboard, also if a dialog comes and goes then.
+    // Escape ends it only without Shift, right after a dialog, too. Tab ends it even together with an
+    // arrow key.
+    for most in [1, 2] {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("n"));
+        focused.set(false);
+        assert!(frame(&mut app, None).is_empty());
+        open(&mut app);
+        app.popup = None;
+        for here in [false, false, true] {
+            focused.set(here);
+            assert!(frame(&mut app, None).is_empty());
+        }
+        frame(&mut app, text("e"));
+        open(&mut app);
+        app.popup = None;
+        frame(&mut app, None);
+        let shift = egui::Modifiers::SHIFT;
+        let mut escape = press(Key::Escape);
+        if let egui::Event::Key { modifiers, .. } = &mut escape {
+            *modifiers = shift;
+        }
+        let holds = egui::Event::ModifiersChanged;
+        assert!(keys(&mut app, vec![holds(shift), escape, holds(none)]).is_empty());
+        frame(&mut app, text("w"));
+        let mut actions = keys(&mut app, vec![press(Key::ArrowLeft), press(Key::Tab)]);
+        actions.extend(frame(&mut app, None));
+        let [Action::RenameMany(renamed)] = &actions[..] else {
+            panic!("{most}: {} actions", actions.len());
+        };
+        assert_eq!(renamed[..], [(first.clone(), "new.txt".to_string())]);
+        assert!(app.ws.tab().rename.is_none());
+    }
+    passes.set(1);
 
     // nor does a name end whose row goes out of sight behind a dialog
     app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
