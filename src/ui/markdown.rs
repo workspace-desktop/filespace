@@ -8,10 +8,11 @@ use crate::fs::playlist::Origin;
 use crate::fs::web::{Address, Client, Fetched, Stop, decode_name};
 use crate::ui::Shared;
 use crate::ui::assets::{Asset, AssetCache, natural_size};
+use egui::emath::GuiRounding as _;
 use egui::load::{LoadError, SizedTexture, TexturePoll};
 use egui::{TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -20,11 +21,13 @@ use std::time::SystemTime;
 
 /// Larger files are shown as source: laying one out needs its whole text.
 pub const LIMIT: usize = 256 * 1024;
-/// Levels of indentation of all list items in a file, and the ends of lists in other lists. With
-/// more, a file is shown as source, too: the viewer lays out spaces for each level, and compares
-/// each of these ends with all those before.
-const INDENTATION_LIMIT: usize = 100_000;
-const LIST_ENDS_LIMIT: usize = 20_000;
+/// The viewer gets a text in parts that have at least this many bytes.
+const PART_SIZE: usize = 4 * 1024;
+/// How often the parser may look at an open list or quote: in each line it goes through all of them.
+/// With more, a file is shown as source, too.
+const LOOKS_LIMIT: usize = 10_000_000;
+/// The same for the levels of all list items: the viewer lays out spaces for each.
+const LEVELS_LIMIT: usize = 100_000;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
 /// Servers that may lead from one to the next for one picture.
@@ -43,8 +46,8 @@ pub fn is_markdown(path: &Path) -> bool {
 
 /// A Markdown file on show.
 pub struct Document {
-    /// What the viewer lays out, if that is not the file itself.
-    text: Option<String>,
+    /// What the viewer lays out.
+    parts: Vec<Part>,
     pictures: Vec<Picture>,
     web: OnTheWeb,
     loader: Arc<Loader>,
@@ -54,8 +57,8 @@ pub struct Document {
     stop: Stop,
     /// Bytes that may still be downloaded.
     left: Arc<AtomicUsize>,
-    /// The size laid out last. A new one makes the viewer lay out the whole file once.
-    laid_out: Option<Vec2>,
+    /// The width laid out last. For a new one all parts are laid out once.
+    laid_out: Option<f32>,
 }
 
 impl Drop for Document {
@@ -119,7 +122,7 @@ enum Outcome {
 impl Document {
     pub fn new(ctx: &egui::Context, loader: &Arc<Loader>, text: &str, origin: Origin) -> Self {
         let mut document = Self {
-            text: None,
+            parts: Vec::new(),
             pictures: Vec::new(),
             web: Default::default(),
             loader: loader.clone(),
@@ -130,7 +133,7 @@ impl Document {
             laid_out: None,
         };
         let pictures = &mut document.pictures;
-        let shown = rewrite(text, |image| {
+        let parts = split_up(text, |image| {
             if pictures.len() == PICTURE_LIMIT {
                 return None;
             }
@@ -144,7 +147,11 @@ impl Document {
             });
             file.then_some(pictures.len() - 1)
         });
-        document.text = (shown != text).then_some(shown);
+        document.parts = parts.unwrap_or_else(|| {
+            // (none of them is shown then)
+            pictures.clear();
+            source(text)
+        });
         loader.reset(document.pictures.len());
         document.load(ctx, |source| matches!(source, Source::File(_)));
         document.count();
@@ -247,7 +254,7 @@ impl Document {
     /// Write the text the viewer gets, with a description for each picture it cannot show.
     fn prepare(&mut self, text: &str, origin: Origin) {
         let mut next = 0;
-        let shown = rewrite(text, |image| {
+        let parts = split_up(text, |image| {
             // The same order and filter as in `new`.
             if next == self.pictures.len() || locate(&image.target, origin).is_none() {
                 return None;
@@ -258,8 +265,7 @@ impl Document {
                 State::Waiting | State::Failed => None,
             }
         });
-        self.text = (shown != text).then_some(shown);
-        self.cache = Default::default();
+        self.parts = parts.unwrap_or_else(|| source(text));
         self.laid_out = None;
     }
 
@@ -274,21 +280,8 @@ impl Document {
         self.take_found(text, origin);
         let before = ui.output(|o| o.commands.len());
         egui::Frame::NONE.inner_margin(12.0).show(ui, |ui| {
-            // The viewer lays out only what is in view, except in the first frame and in the
-            // one after its size changed.
-            let size = ui.available_size();
-            let all = self.laid_out.is_none();
-            let changed = self.laid_out.replace(size).is_some_and(|last| last != size);
-            egui_commonmark::CommonMarkViewer::new().show_scrollable(
-                id,
-                ui,
-                &mut self.cache,
-                self.text.as_deref().unwrap_or(text),
-            );
+            let all = self.lay_out(ui, id);
             self.fill(ui, sh, all);
-            if changed {
-                self.laid_out = None;
-            }
         });
         // Links go to the browser. Anything but a web address (a file, a script) stays put.
         let mut links = Vec::new();
@@ -303,6 +296,47 @@ impl Document {
         for address in links {
             sh.act(Action::OpenInBrowser(address));
         }
+    }
+
+    /// Draw the parts in view, and those near it, whose pictures can load before they are seen.
+    /// To know where each one is, all are laid out for a new width. Returns whether they were.
+    fn lay_out(&mut self, ui: &mut egui::Ui, id: impl egui::AsIdSalt) -> bool {
+        let area = egui::ScrollArea::vertical().id_salt(id);
+        let area = area
+            .auto_shrink([false, true])
+            .show_viewport(ui, |ui, view| {
+                let width = ui.available_width();
+                let all = self.laid_out.replace(width) != Some(width);
+                let near = view.expand2(vec2(0.0, view.height()));
+                let line = ui.text_style_height(&egui::TextStyle::Body);
+                let line = line.round_to_pixels(ui.pixels_per_point());
+                let spacing = std::mem::take(&mut ui.spacing_mut().item_spacing.y);
+                // Where the next part is, and where the last one that was drawn ends.
+                let (mut top, mut end) = (0.0, 0.0);
+                for (n, part) in self.parts.iter_mut().enumerate() {
+                    if all || top <= near.bottom() && top + part.height >= near.top() {
+                        ui.add_space(top - end);
+                        let start = ui.cursor().top();
+                        if n > 0 && !part.heading {
+                            ui.add_space(line);
+                        }
+                        // (`push_id` would also count the parts that were drawn before it)
+                        let id = egui::UiBuilder::new().id(ui.id().with(n));
+                        ui.scope_builder(id, |ui| {
+                            // (one that is too wide would make more room for those below it)
+                            ui.set_max_width(width);
+                            ui.spacing_mut().item_spacing.y = spacing;
+                            part.show(ui, &mut self.cache);
+                        });
+                        part.height = ui.cursor().top() - start;
+                        end = top + part.height;
+                    }
+                    top += part.height;
+                }
+                ui.add_space(top - end);
+                all
+            });
+        area.inner
     }
 
     fn take_found(&mut self, text: &str, origin: Origin) {
@@ -334,7 +368,6 @@ impl Document {
             self.count();
             self.prepare(text, origin);
         } else if sized {
-            self.cache.clear_scrollable();
             self.laid_out = None;
         }
     }
@@ -547,16 +580,161 @@ struct Image {
     wish: [Option<f32>; 2],
 }
 
-/// The text to lay out. `number` says which picture to show in a place; without a number it
+/// Some blocks of the text, which mean the same by themselves.
+#[derive(Default)]
+struct Part {
+    text: String,
+    /// Whether it starts with one. The viewer puts an empty line above those.
+    heading: bool,
+    /// Whether something in it only looks like an alert ("> [!NOTE]"), which the viewer can't draw.
+    no_alerts: bool,
+    /// As it was laid out last, with the empty line above it.
+    height: f32,
+}
+
+impl Part {
+    fn show(&self, ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache) {
+        let mut viewer = egui_commonmark::CommonMarkViewer::new();
+        if self.no_alerts {
+            viewer = viewer.alerts(egui_commonmark::AlertBundle::empty());
+        }
+        viewer.show(ui, cache, &self.text);
+    }
+}
+
+/// The text to lay out, in parts. `None` if the viewer must not get it, or if it takes too long: then
+/// its [`source`] is shown.
+fn split_up(text: &str, number: impl FnMut(&Image) -> Option<usize>) -> Option<Vec<Part>> {
+    split(&rewrite(text, number)?, PART_SIZE)
+}
+
+/// The text as it is, in a code block.
+fn source(text: &str) -> Vec<Part> {
+    let lines = text.replace('\r', "\n");
+    vec![Part {
+        text: lines.lines().map(|line| format!("    {line}\n")).collect(),
+        ..Default::default()
+    }]
+}
+
+/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels.
+fn split(text: &str, size: usize) -> Option<Vec<Part>> {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+    // Where each part starts, and what defines the links in it.
+    let mut parts = vec![(0, Part::default(), BTreeSet::new())];
+    let (mut open, mut lists, mut levels) = (0, 0, 0);
+    let mut name: Option<usize> = None;
+    let mut events = Parser::new_ext(text, SYNTAX).into_offset_iter();
+    // The viewer puts another space around these if they come first or last.
+    let special = |event: &Event| {
+        let end = matches!(
+            event,
+            Event::End(TagEnd::HtmlBlock | TagEnd::DefinitionList)
+        );
+        end || matches!(event, Event::Rule)
+    };
+    let mut after_special = false;
+    // Where the line with the last block starts, and up to where it was looked for.
+    let (mut start, mut seen) = (0, 0);
+    while let Some((event, range)) = events.next() {
+        let is_special = special(&event);
+        if open == 0 && !is_special && !after_special {
+            let new = text.get(seen..range.start);
+            if let Some(at) = new.and_then(|new| new.rfind(['\n', '\r'])) {
+                start = seen + at + 1;
+            }
+            seen = range.start;
+            if start >= parts[parts.len() - 1].0 + size.max(1) {
+                let heading = matches!(event, Event::Start(Tag::Heading { .. }));
+                let part = Part {
+                    heading,
+                    ..Default::default()
+                };
+                parts.push((start, part, BTreeSet::new()));
+            }
+        }
+        after_special = is_special;
+        let (_, part, links) = parts.last_mut()?;
+        // The viewer takes the name of an alert out of what comes first in a quote, up to an end or a
+        // new line. It would fail at the items of a list whose start is gone, and take long for a lot.
+        if let Some(events) = &mut name {
+            *events += 1;
+            part.no_alerts |= *events > 64 || matches!(event, Event::Start(Tag::List(_)));
+        }
+        match event {
+            Event::Start(tag) => {
+                open += 1;
+                match tag {
+                    Tag::BlockQuote(_) => name = name.or(Some(0)),
+                    Tag::List(_) => lists += 1,
+                    Tag::Item => levels += lists - 1,
+                    Tag::Link {
+                        link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                        id,
+                        ..
+                    } => {
+                        let link = events.reference_definitions().get(&id);
+                        links.extend(link.map(|link| (link.span.start, link.span.end)));
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(end) => {
+                open -= 1;
+                lists -= usize::from(matches!(end, TagEnd::List(_)));
+                name = None;
+            }
+            Event::SoftBreak | Event::HardBreak => name = None,
+            _ => {}
+        }
+        if levels > LEVELS_LIMIT {
+            return None;
+        }
+    }
+    let ends: Vec<_> = parts.iter().map(|(start, ..)| *start).skip(1).collect();
+    let mut parts: Vec<_> = parts
+        .into_iter()
+        .zip(ends.into_iter().chain([text.len()]))
+        .map(|((start, mut part, links), end)| {
+            for (from, to) in links {
+                // (in front, because the first definition of a name counts)
+                if !(start..end).contains(&from) {
+                    part.text += &text[from..to];
+                    part.text += "\n\n";
+                }
+            }
+            part.text += &text[start..end];
+            part
+        })
+        .collect();
+    // Footnotes, for example, need the rest of the file.
+    let own = parts
+        .iter()
+        .flat_map(|part| Parser::new_ext(&part.text, SYNTAX));
+    if parts.len() > 1 && !Parser::new_ext(text, SYNTAX).eq(own) {
+        let no_alerts = parts.iter().any(|part| part.no_alerts);
+        parts = vec![Part {
+            text: text.to_owned(),
+            no_alerts,
+            ..Default::default()
+        }];
+    }
+    Some(parts)
+}
+
+/// The text with only our pictures. `number` says which one to show in a place; without a number it
 /// becomes its description. HTML tags go, keeping what is between them.
-fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> String {
+fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Option<String> {
+    if is_too_deep(text) {
+        return None;
+    }
     let mut shown = replace_pictures(text, &mut |image| {
         let number = number(image);
         image.markdown(number)
     });
     // Taking a tag out can join what is around it into a new picture.
     for _ in 0..3 {
-        if !has_other_pictures(&shown) {
+        if is_too_deep(&shown) || !has_other_pictures(&shown) {
             break;
         }
         shown = replace_pictures(&shown, &mut |image| {
@@ -565,14 +743,8 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Strin
             image.markdown(number)
         });
     }
-    if !has_other_pictures(&shown) && !is_too_nested(&shown) {
-        return shown;
-    }
-    // Built to get around this: show the source, as a code block.
-    text.replace('\r', "\n")
-        .lines()
-        .map(|line| format!("    {line}\n"))
-        .collect()
+    // (some are built to get around this)
+    (!is_too_deep(&shown) && !has_other_pictures(&shown)).then_some(shown)
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -584,34 +756,37 @@ fn has_other_pictures(text: &str) -> bool {
     })
 }
 
-/// Whether the lists in lists would keep the viewer busy for long.
-fn is_too_nested(text: &str) -> bool {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    let (mut depth, mut in_item) = (0, false);
-    let (mut indentation, mut ends) = (0, 0);
-    Parser::new_ext(text, SYNTAX).any(|event| {
-        match event {
-            Event::Start(Tag::List(_)) => {
-                depth += 1;
-                in_item = false;
-            }
-            Event::Start(Tag::Item) => {
-                in_item = true;
-                indentation += depth - 1;
-            }
-            Event::End(end) => {
-                // (the viewer draws an item in one go, up to a list in it)
-                ends += usize::from(depth > 0 && !in_item);
-                match end {
-                    TagEnd::List(_) => depth -= 1,
-                    TagEnd::Item => in_item = false,
-                    _ => {}
+/// Whether the parser would be busy for long, because it goes through all open lists and quotes in each
+/// line.
+fn is_too_deep(text: &str) -> bool {
+    let depths = text.split(['\n', '\r']).map(depth);
+    let (lines, most) = depths.fold((0, 0), |(n, most), depth| (n + 1, most.max(depth)));
+    lines * most > LOOKS_LIMIT
+}
+
+/// How many lists and quotes can be open in a line at most: each needs a mark at its start, or a column
+/// of space.
+fn depth(line: &str) -> usize {
+    let (mut most, mut rest) = (0, line);
+    loop {
+        most += match rest.as_bytes() {
+            [b' ' | b'>' | b':', ..] => 1,
+            [b'\t', ..] => 4,
+            [b'-' | b'+' | b'*' | b'.' | b')'] => 1,
+            [b'-' | b'+' | b'*' | b'.' | b')', b' ' | b'\t', ..] => 1,
+            [b'-' | b'+' | b'*' | b'.' | b')' | b'0'..=b'9', ..] => 0,
+            // (more can follow the name of a footnote)
+            [b'[', b'^', ..] => match rest.split_once("]:") {
+                Some((name, _)) => {
+                    rest = &rest[name.len() + 1..];
+                    1
                 }
-            }
-            _ => {}
-        }
-        indentation > INDENTATION_LIMIT || ends > LIST_ENDS_LIMIT
-    })
+                None => return most,
+            },
+            _ => return most,
+        };
+        rest = &rest[1..];
+    }
 }
 
 impl Image {
@@ -743,6 +918,8 @@ fn without_tags(html: &str, replace: &mut dyn FnMut(&mut Image) -> String) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::time::Instant;
 
     #[test]
     fn markdown_shows_descriptions_and_no_tags() {
@@ -772,7 +949,7 @@ mod tests {
             // A letter of two bytes where `<img` would end.
             ("<div>\n<ab\u{e9}>x</div>", "\nx\n".to_owned()),
         ] {
-            assert_eq!(rewrite(text, |_| None), shown);
+            assert_eq!(rewrite(text, |_| None).unwrap(), shown);
         }
     }
 
@@ -788,32 +965,290 @@ mod tests {
             "<p>\n<<b>p>\n!<<b>b>[x](https://t.test/p.png)\n</p>",
             &format!("{nested}[x](https://t.test/p.png)"),
         ] {
-            assert!(!has_other_pictures(&rewrite(text, |_| None)), "{text}");
+            for part in split_up(text, |_| None).unwrap_or_else(|| source(text)) {
+                assert!(!has_other_pictures(&part.text), "{text}");
+            }
         }
+        // One more picture each time tags are taken out.
+        let shown = |pictures| {
+            let picture = |n| format!("!{}<b>{}[x](p.png) ", "<".repeat(n), "b>".repeat(n));
+            rewrite(&(0..pictures).map(picture).collect::<String>(), |_| None)
+        };
+        assert!(shown(3).is_some_and(|text| !has_other_pictures(&text)) && shown(4).is_none());
     }
 
     /// The viewer would need minutes and gigabytes for these.
     #[test]
     fn lists_with_very_many_levels_are_shown_as_source() {
-        let shown = |text: &str| rewrite(text, |_| None);
-        // 447 levels need 0 + 1 + … + 446 of indentation. Each of the pairs has two ends, and the
-        // list around them one.
-        for (part, most) in [
-            ("- ", 447),
-            ("1. ", 447),
-            ("-\t> ", 447),
-            ("<i>- </i>", 447),
-            ("- a\n  - b\n", 9_999),
+        let shown = |text: &str| split_up(text, |_| None);
+        // 447 levels need 0 + 1 + … + 446 of indentation.
+        for part in ["- ", "1. ", "-\t> ", "<i>- </i>"] {
+            let [fine, more] = [447, 448].map(|n| part.repeat(n) + "a");
+            assert!(shown(&fine).is_some() && shown(&more).is_none(), "{part}");
+        }
+        // The parser goes through all open ones in each line. (Some only show once the tags are gone.)
+        for (start, mark) in [("", "- "), ("[^a]: ", "- "), ("", "<b></b>- ")] {
+            let started = Instant::now();
+            let text = start.to_owned() + &mark.repeat(5_000) + &"a\n".repeat(100_000);
+            assert!(shown(&text).is_none());
+            assert!(started.elapsed().as_secs() < 5);
+        }
+        // (many blocks in one line)
+        let started = Instant::now();
+        assert!(shown(&"[^a]: ".repeat(40_000)).is_some());
+        assert!(started.elapsed().as_secs() < 5);
+        for (line, most) in [
+            ("  - 1. a - - -", 6),
+            ("\t> >:*\t[^a - b]: [^c]:+", 17),
+            ("-----", 1),
+            ("[^a - - -", 0),
+            ("", 0),
         ] {
-            let [fine, more] = [most, most + 1].map(|n| part.repeat(n) + "a");
-            assert!(shown(&fine).starts_with(['-', '1']), "{part}");
-            let source: String = more.lines().map(|line| format!("    {line}\n")).collect();
-            assert!(shown(&more) == source, "{part}");
+            assert_eq!(depth(line), most, "{line}");
         }
         // How many there are doesn't matter otherwise.
-        for many in ["- a\n", "a\n\n"] {
-            let many = many.repeat(60_000);
-            assert!(shown(&many) == many);
+        for many in ["- a\n", "- a\n  - b\n", "a\n\n", "1234567890\n"] {
+            let many = many.repeat(20_000);
+            let parts = shown(&many).unwrap();
+            assert!(parts.iter().map(|part| &*part.text).collect::<String>() == many);
+        }
+        // There is nothing to load for the source.
+        let ctx = egui::Context::default();
+        let loader = Loader::install(&ctx);
+        for (levels, waiting) in [(447, 1), (448, 0)] {
+            let text = "- ".repeat(levels) + "![a](a.png) ![b](https://x.test/b.png)";
+            let document = Document::new(&ctx, &loader, &text, Origin::Folder(Path::new("/docs")));
+            assert_eq!(document.web().waiting, waiting);
+            assert_eq!(document.pictures.len(), 2 * waiting);
+            let source = document.parts[0].text == format!("    {text}\n");
+            assert_eq!(source, waiting == 0);
+        }
+    }
+
+    /// The texts in view, and where they are in a window of this height, after scrolling `down`.
+    fn frame(
+        ctx: &egui::Context,
+        height: f32,
+        down: f32,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<(String, egui::Pos2)> {
+        fn add(shape: &egui::Shape, view: egui::Rect, texts: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, view, texts)),
+                egui::Shape::Text(shape) if view.intersects(shape.visual_bounding_rect()) => {
+                    let text = shape.galley.text().trim();
+                    if !text.is_empty() {
+                        texts.push((text.to_owned(), shape.pos));
+                    }
+                }
+                egui::Shape::LineSegment { points, .. } if view.contains(points[0]) => {
+                    texts.push(("line".to_owned(), points[0]));
+                }
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Default::default(),
+                vec2(400.0, height),
+            )),
+            events: vec![
+                egui::Event::PointerMoved(egui::pos2(200.0, 100.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -down),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, draw);
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for shape in &output.shapes {
+            add(&shape.shape, shape.clip_rect, &mut texts);
+        }
+        texts
+    }
+
+    /// Scrolling a list in a list used to end Cockpit.
+    #[test]
+    fn only_the_parts_in_view_are_laid_out() {
+        let blocks = [
+            "# Heading %",
+            "Some *text* % with `code %` and a [link %][here].",
+            "- item %\n  - inner %\n    1. deep %\n- last %",
+            "3. third %\n4. fourth %",
+            "Title %\n: definition %",
+            "> [!NOTE]\n> alert %",
+            // (with a list in it, the viewer would put all of the rest into its last item)
+            "> quote %\n>\n> more %",
+            "```rust\nlet n = %;\n```",
+            "    code block %",
+            "| head % | b |\n| --- | --- |\n| cell % | d |",
+            "---",
+            "## [Second %]",
+            "Underlined %\n---",
+            "<p>\nhtml %\n</p>",
+            "- [x] done %",
+            "[^%]: note %",
+            // (where it leads was said first in the first of these)
+            "See [this] %.\n\n[this]: https://%.test/",
+        ];
+        // Every block is after every other one once, as their number is a prime.
+        let steps = (1..blocks.len()).flat_map(|step| (0..blocks.len()).map(move |n| n * step));
+        let texts = steps.enumerate().map(|(n, block)| {
+            let block = blocks[block % blocks.len()];
+            block.replace('%', &format!("no{n}")) + "\n\n"
+        });
+        let text = texts.collect::<String>()
+            + "[here]: https://x.test/ 'x'\n[second no11]: https://y.test/\n";
+
+        // (some of them belong to the one before)
+        for (size, count) in [(0, 201), (PART_SIZE, 2)] {
+            let ctx = egui::Context::default();
+            let loader = Loader::install(&ctx);
+            let mut cache = Default::default();
+            let mut document = Document::new(&ctx, &loader, &text, Origin::Folder(Path::new("/")));
+            document.parts = split(&text, size).unwrap();
+            assert_eq!(document.parts.len(), count);
+            // It looks as if the viewer had got the whole text.
+            let whole = frame(&ctx, 30_000.0, 0.0, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    egui_commonmark::CommonMarkViewer::new().show(ui, &mut cache, &text);
+                });
+            });
+            let parts = frame(&ctx, 30_000.0, 0.0, |ui| {
+                document.lay_out(ui, ("whole", size));
+            });
+            assert_eq!(whole.len(), parts.len());
+            for (one, other) in whole.iter().zip(&parts) {
+                assert_eq!(one.0, other.0);
+                assert!(one.1.distance(other.1) < 0.5, "{one:?} {other:?}");
+            }
+            // The end can be reached at once. (egui gets there in the frame after the next one.)
+            let steps = [-1e6, 0.0, 0.0].map(|down| {
+                frame(&ctx, 500.0, 0.0, |ui| {
+                    let at_once = egui::style::ScrollAnimation::none();
+                    ui.scroll_with_delta_animation(vec2(0.0, down), at_once);
+                    document.lay_out(ui, ("end", size));
+                })
+            });
+            let last = |texts: &[(String, _)]| texts.last().unwrap().0.clone();
+            assert_eq!(last(&steps[2]), last(&whole));
+            // Everything stays where it is while scrolling.
+            let places: HashMap<_, _> = whole.iter().map(|(text, at)| (text, at.y)).collect();
+            document.laid_out = None;
+            let (mut seen, mut links) = (HashSet::new(), HashMap::new());
+            let mut last = f32::NAN;
+            for step in 0..1_000 {
+                let mut all = false;
+                let texts = frame(&ctx, 500.0, 200.0, |ui| {
+                    all = document.lay_out(ui, ("part", size))
+                });
+                assert_eq!(all, step == 0);
+                let numbered = texts.iter().filter(|(text, _)| text.contains("no"));
+                let offsets: Vec<_> = numbered.map(|(text, at)| places[text] - at.y).collect();
+                assert!(
+                    offsets.iter().all(|o| (o - offsets[0]).abs() < 0.5),
+                    "{texts:?}"
+                );
+                // (what is selected or pressed is known by its number)
+                ctx.viewport(|viewport| {
+                    let widgets = &viewport.prev_pass.widgets;
+                    let drawn: Vec<_> = widgets
+                        .layer_ids()
+                        .flat_map(|layer| widgets.get_layer(layer))
+                        .filter(|widget| widget.sense == egui::Sense::click())
+                        .collect();
+                    // (and only some of them are drawn)
+                    assert!(all || size > 0 || drawn.len() < 12, "{}", drawn.len());
+                    for link in drawn {
+                        let place = link.rect.top() + offsets[0];
+                        let known = links.entry(link.id).or_insert(place);
+                        assert!((*known - place).abs() < 0.5, "{link:?}");
+                    }
+                });
+                seen.extend(texts.into_iter().map(|(text, _)| text));
+                if step > 10 && offsets[0] == last {
+                    break;
+                }
+                last = offsets[0];
+            }
+            assert_eq!(seen.len(), places.len());
+            assert!(links.len() > 24);
+            // (the number stays the same, too: each of them has a line of its own)
+            let mut places: Vec<f32> = links.into_values().collect();
+            places.sort_by(f32::total_cmp);
+            assert!(places.windows(2).all(|two| two[1] - two[0] > 1.0));
+            // With another width all of it moves.
+            let mut all = false;
+            frame(&ctx, 500.0, 0.0, |ui| {
+                ui.set_max_width(300.0);
+                all = document.lay_out(ui, ("part", size));
+            });
+            assert!(all);
+        }
+    }
+
+    /// The viewer lets everything below something that is too wide run out of the view as well.
+    #[test]
+    fn what_is_too_wide_changes_nothing_below_it() {
+        let ctx = egui::Context::default();
+        let loader = Loader::install(&ctx);
+        let words = "word ".repeat(100);
+        let [head, line] = ["| head ", "| --- "].map(|cell| cell.repeat(60));
+        let text = format!("{words}\n\nfirst\n\n{head}|\n{line}|\n\n{words}\n\nsecond");
+        let mut document = Document::new(&ctx, &loader, &text, Origin::Folder(Path::new("/")));
+        document.parts = split(&text, 0).unwrap();
+        let texts = frame(&ctx, 2_000.0, 0.0, |ui| {
+            document.lay_out(ui, "x");
+        });
+        let at = |name: &str| {
+            let all = texts.iter().filter(|(text, _)| text == name);
+            all.map(|(_, at)| at.y).collect::<Vec<_>>()
+        };
+        let words = at(words.trim());
+        assert_eq!(at("first")[0] - words[0], at("second")[0] - words[1]);
+    }
+
+    /// Only the whole text tells what these are.
+    #[test]
+    fn footnotes_stay_with_their_text() {
+        for (text, count) in [
+            ("a[^1]\n\nb\n\n[^1]: c", 1),
+            ("a[^1]\n\nb\n\n[^2]: c", 3),
+            ("a[1]\n\nb\n\n[1]: c", 2),
+        ] {
+            assert_eq!(split(text, 0).unwrap().len(), count, "{text}");
+        }
+    }
+
+    #[test]
+    fn quotes_that_only_look_like_alerts_are_shown() {
+        let ctx = egui::Context::default();
+        let loader = Loader::install(&ctx);
+        let shown = |text: &str| {
+            let origin = Origin::Folder(Path::new("/"));
+            let mut document = Document::new(&ctx, &loader, text, origin);
+            let texts = frame(&ctx, 500.0, 0.0, |ui| {
+                document.lay_out(ui, "x");
+            });
+            texts.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        assert_eq!(shown("> [!TIP]\n> a"), ["line", "\u{1f4a1}", "Tip", "a"]);
+        let long = shown(&("> [!TIP]\n> ".to_owned() + &"[a ".repeat(100)));
+        assert_eq!(long[..3], ["line", "\u{1f4a1}", "Tip"]);
+        // This one ended Cockpit.
+        assert_eq!(
+            shown("> - [!NOTE]\n> - b"),
+            ["line", "[", "!NOTE", "]", "b"]
+        );
+        // The viewer needed seconds for each frame of these.
+        for start in [">".repeat(60_000), "> ".to_owned() + &"[^1]".repeat(60_000)] {
+            let parts = split_up(&(start + "[!NOTE]\n\n[^1]: a"), |_| None).unwrap();
+            assert!(parts[0].text.contains("[!NOTE]") && parts[0].no_alerts);
         }
     }
 
@@ -823,7 +1258,7 @@ mod tests {
                     ![no](ftp://x.test/3.png)\n\n<p align=center>\n  <IMG src=/4.png height=20px>\n</p>\n\n\
                     ![fake](cockpit-picture://7)\n";
         let mut images = Vec::new();
-        rewrite(text, |image| {
+        let _ = rewrite(text, |image| {
             images.push((image.target.clone(), image.description.clone(), image.wish));
             None
         });
@@ -848,6 +1283,7 @@ mod tests {
             (!image.target.contains("://x.test/3") && !image.target.starts_with("cockpit"))
                 .then_some(n)
         });
+        let shown = shown.unwrap();
         assert!(shown.starts_with("![a](cockpit-picture://1) ![b \\\"\\]c](cockpit-picture://2)"));
         assert!(shown.contains("![](cockpit-picture://4)"), "{shown}");
         assert!(!has_other_pictures(&shown) && !shown.contains("picture://7"));
@@ -906,7 +1342,7 @@ mod tests {
         assert_eq!(document.web().waiting, 1);
         assert_eq!(document.web().hosts, ["x.test"]);
         assert!(document.web().connected.is_empty(), "not connected");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         while document
             .pictures
             .iter()
@@ -918,7 +1354,7 @@ mod tests {
         }
         let icon = ph::IMAGE;
         assert_eq!(
-            document.text.as_deref().unwrap(),
+            document.parts[0].text,
             format!("![a](cockpit-picture://0) {icon} b {icon} gone")
         );
         assert_eq!(loader.slots.lock().unwrap()[0].size, Some(vec2(30.0, 20.0)));
@@ -932,13 +1368,27 @@ mod tests {
         assert!(matches!(document.pictures[0].state, State::Ready(_)));
         assert_eq!(document.web().waiting, 1);
         assert!(document.web().connected.is_empty());
-        // Its server leads to another one: that is a new question.
+        // Its server leads to another one: that is a new question, and a new text to lay out.
+        document.laid_out = Some(400.0);
         let (out, _) = document.found.get_or_insert_with(channel);
         let to = Address::parse("https://cdn.test/b.png").unwrap();
         out.send((1, Outcome::Moved(to))).unwrap();
         document.take_found(text, origin);
         assert_eq!(document.web().hosts, ["cdn.test"]);
         assert_eq!(document.web().waiting, 1);
+        assert!(document.laid_out.is_none());
+        // Once the size of a picture is known, everything below it moves.
+        document.laid_out = Some(400.0);
+        let (out, _) = document.found.get_or_insert_with(channel);
+        let file = File {
+            path: dir.path().join("a.png"),
+            modified: None,
+            size: [30, 20],
+            _folder: None,
+        };
+        out.send((0, Outcome::File(file))).unwrap();
+        document.take_found(text, origin);
+        assert!(document.laid_out.is_none());
         document.pictures[0].wish = [Some(60.0), None];
         assert_eq!(document.pictures[0].shown_size([30, 20]), vec2(60.0, 40.0));
     }
