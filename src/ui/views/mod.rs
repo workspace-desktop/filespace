@@ -673,44 +673,61 @@ pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
 }
 
 /// Is a dialog open in front of this? The keys are for the dialog then.
-fn behind_dialog(ui: &Ui) -> bool {
+pub fn behind_dialog(ui: &Ui) -> bool {
     !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
 }
 
-/// What a text field gets back once the dialog in front of it is gone: whether it had the focus,
-/// and while it waits, its selection. egui takes both away from it.
-type BeforeDialog = (bool, Option<egui::text_edit::TextEditState>);
+/// The text field in the window that has the keyboard. egui takes the focus and the selection away
+/// from it when a dialog comes, so this remembers which one gets them back.
+#[derive(Clone, Default)]
+struct Typing {
+    field: Option<Id>,
+    /// Only while a dialog is open.
+    state: Option<egui::text_edit::TextEditState>,
+}
 
-/// Does the text field `id` have to wait for a dialog in front of it? Call this in every frame,
-/// before it is drawn: it also gives the keyboard back to the field after that.
-pub fn waits_for_dialog(ui: &Ui, id: Id) -> bool {
-    let waits = behind_dialog(ui);
-    let has_focus = ui.memory(|m| m.has_focus(id));
-    let state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-    let back = ui.data_mut(|d| {
-        let (focus, before): &mut BeforeDialog = d.get_temp_mut_or_default(id.with("waits"));
-        if waits {
-            before.get_or_insert(state);
-            return None;
+const TYPING: &str = "typing";
+
+/// Give the keyboard back to the text field that had it before a dialog, or that was opened behind
+/// it. Call this at the start of a frame: its first keys are for the field already.
+pub fn return_keyboard(ctx: &egui::Context) {
+    let mut typing: Typing = ctx
+        .data(|d| d.get_temp(Id::new(TYPING)))
+        .unwrap_or_default();
+    let state = |id| egui::TextEdit::load_state(ctx, id);
+    if !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background())) {
+        typing.state = typing.state.or_else(|| typing.field.and_then(state));
+    } else if let Some(before) = typing.state.take() {
+        // (it may be closed by now)
+        if let Some(id) = typing.field.filter(|id| ctx.read_response(*id).is_some()) {
+            ctx.memory_mut(|m| m.request_focus(id));
+            before.store(ctx, id);
         }
-        *focus = has_focus || (before.is_some() && *focus);
-        before.take().filter(|_| *focus)
-    });
-    if let Some(state) = back {
-        ui.memory_mut(|m| m.request_focus(id));
-        state.store(ui.ctx(), id);
+    } else {
+        let focused = ctx.memory(|m| m.focused());
+        typing.field = focused.filter(|id| state(*id).is_some());
     }
-    waits
+    ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
 }
 
 /// Give the text field `id` the keyboard, with this selected: now, or once the dialog in front of
-/// it is gone.
+/// it is gone. The field that had it finds `id.with("lost")` set.
 pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(selected));
     let waits = behind_dialog(ui);
-    let before: BeforeDialog = (true, waits.then(|| state.clone()));
-    ui.data_mut(|d| d.insert_temp(id.with("waits"), before));
+    let typing = Typing {
+        field: Some(id),
+        state: waits.then(|| state.clone()),
+    };
+    ui.data_mut(|d| {
+        let before: Typing = d.get_temp(Id::new(TYPING)).unwrap_or_default();
+        if let Some(other) = before.field {
+            d.insert_temp(other.with("lost"), true);
+        }
+        d.remove_temp::<bool>(id.with("lost"));
+        d.insert_temp(Id::new(TYPING), typing);
+    });
     if !waits {
         ui.memory_mut(|m| m.request_focus(id));
         state.store(ui.ctx(), id);
@@ -1465,7 +1482,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
     let first = r.just_started;
-    let waits = waits_for_dialog(ui, id);
+    let waits = behind_dialog(ui);
     if first {
         let n = r.text.chars().count();
         let stem = if is_dir {
@@ -1505,7 +1522,12 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
         )
         .inner;
     let resp = out.response.response;
-    if !first && !waits && resp.lost_focus() {
+    if waits {
+        return;
+    }
+    // (egui doesn't notice when another field gets the keyboard right after a dialog)
+    let lost = ui.data_mut(|d| d.remove_temp::<bool>(id.with("lost")));
+    if !first && (resp.lost_focus() || lost.is_some()) {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         if let Some(r) = tab.rename.take()
             && !esc
@@ -1562,11 +1584,12 @@ pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &
     if r.just_started {
         return; // scrolling into view this frame
     }
-    if let Some(mut last) =
-        drawn.filter(|last| last.displaced || last.visible_gen != tab.visible_gen)
+    if let Some(mut last) = drawn
+        .filter(|last| last.displaced || last.visible_gen != tab.visible_gen || behind_dialog(ui))
     {
-        // A sorted insertion can push the edited row off screen. Keep the same widget
-        // alive (keyboard focus, draft and caret), without scrolling to it or painting it.
+        // A sorted insertion can push the edited row off screen, and so can what appears behind a
+        // dialog. Keep the same widget alive (keyboard focus, draft and caret), without scrolling
+        // to it or painting it.
         let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(last.rect));
         clipped.set_clip_rect(Rect::NOTHING);
         draw_rename_editor(&mut clipped, sh, tab, last.rect, &last.font);

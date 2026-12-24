@@ -614,8 +614,11 @@ fn keys_are_for_the_dialog_in_front() {
     tab.selection.insert(first.clone());
     tab.cursor = Some(first.clone());
 
+    let window = |height| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, height));
+    let screen = std::cell::Cell::new(window(900.0));
     let frame = |app: &mut CockpitApp, event: Option<egui::Event>| {
         let input = egui::RawInput {
+            screen_rect: Some(screen.get()),
             events: event.into_iter().collect(),
             ..Default::default()
         };
@@ -690,6 +693,18 @@ fn keys_are_for_the_dialog_in_front() {
     frame(&mut app, text("p"));
     assert_eq!(path(&app), "/tmp");
 
+    // the first key after the dialog is for the field, too, and not for the selected files
+    for wait in [false, true] {
+        open(&mut app);
+        frame(&mut app, Some(press(Key::Escape)));
+        if wait {
+            frame(&mut app, None);
+        }
+        let actions = frame(&mut app, Some(press(Key::Delete)));
+        assert!(actions.is_empty() && !app.ws.tab().selection.is_empty());
+    }
+    assert_eq!(path(&app), "/tmp");
+
     // a field that opens together with a dialog, or behind it, is ready to be typed in afterwards
     for (rename, behind) in [(false, false), (false, true), (true, false), (true, true)] {
         if behind {
@@ -715,6 +730,75 @@ fn keys_are_for_the_dialog_in_front() {
         }
     }
     app.ws.tab_mut().rename = None;
+
+    // one that a command from the palette opens gets the keyboard, and not the one before it
+    use CommandId::{Filter, GoTo};
+    for (rename, command) in [(true, GoTo), (true, Filter), (false, Filter)] {
+        let tab = app.ws.tab_mut();
+        tab.location_edit = (!rename).then(|| ("/".into(), true));
+        tab.rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("ne"));
+        open(&mut app);
+        assert!(frame(&mut app, Some(press(Key::Escape))).is_empty());
+        app.run(&ctx, command);
+        let mut actions = frame(&mut app, None);
+        actions.extend(frame(&mut app, text("x")));
+        let tab = app.ws.tab_mut();
+        let filter = std::mem::take(&mut tab.query.text);
+        let path = tab.location_edit.take().map(|(path, _)| path);
+        let expected = match command {
+            GoTo => (Some("x"), ""),
+            _ => ((!rename).then_some("ne"), "x"),
+        };
+        assert_eq!((path.as_deref(), &*filter), expected, "rename: {rename}");
+        // the name ends as it does when the field is opened without the palette
+        assert!(tab.rename.is_none());
+        assert_eq!(actions.len(), rename as usize);
+        for action in actions {
+            let Action::RenameMany(renamed) = action else {
+                panic!("not renamed")
+            };
+            assert_eq!(renamed, [(first.clone(), "ne.txt".to_string())]);
+        }
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // a name that is left open without the keyboard stays as it is
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "half".into(),
+        just_started: false,
+    });
+    ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+    frame(&mut app, None);
+    open(&mut app);
+    close(&mut app);
+    assert!(frame(&mut app, None).is_empty());
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "half");
+
+    // nor does one end whose row goes out of sight behind a dialog
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "1.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    open(&mut app);
+    screen.set(window(100.0));
+    frame(&mut app, None);
+    close(&mut app);
+    frame(&mut app, text("w"));
+    let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+    assert_eq!(name.as_deref(), Some("new.txt"));
+    screen.set(window(900.0));
+    frame(&mut app, None);
 
     // with a path field open in two panels, the one that had the keyboard gets it back
     let tab = Tab::new(app.ws.tab().location.clone(), app.ws.tab().prefs.clone());

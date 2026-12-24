@@ -2515,6 +2515,7 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
         }

@@ -1083,7 +1083,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let tid = tab.id;
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
-        let waits = views::waits_for_dialog(ui, id);
+        let waits = views::behind_dialog(ui);
         let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let response = egui::TextEdit::singleline(&mut text)
             .id(id)
@@ -2145,12 +2145,8 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     );
     if tab.focus_filter {
         tab.focus_filter = false;
-        let end = tab.query.text.chars().count();
-        let mut st = egui::TextEdit::load_state(ui.ctx(), fid).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
-        egui::TextEdit::store_state(ui.ctx(), fid, st);
-        ui.ctx().memory_mut(|m| m.request_focus(fid));
+        let end = CCursor::new(tab.query.text.chars().count());
+        views::give_keyboard(ui, fid, CCursorRange::one(end));
     }
     // Down arrow leaves the filter for the list
     let mut to_list = false;
