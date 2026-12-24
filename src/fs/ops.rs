@@ -1123,8 +1123,14 @@ impl<'a> Runner<'a> {
         self.flush(false);
     }
 
+    /// The path of `p` for the user and for Undo: what is in a folder that is being merged is only
+    /// reached through its handle.
+    fn named(&self, p: &Path) -> PathBuf {
+        OpenFolder::named(&self.merging, p)
+    }
+
     fn err(&mut self, p: &Path, msg: impl Into<String>) {
-        self.st.errors.push((p.to_path_buf(), msg.into()));
+        self.st.errors.push((self.named(p), msg.into()));
         self.flush(false);
     }
 
@@ -1133,7 +1139,7 @@ impl<'a> Runner<'a> {
     }
 
     fn skip(&mut self, p: &Path) {
-        self.st.skipped.push(p.to_path_buf());
+        self.st.skipped.push(self.named(p));
         self.flush(false);
     }
 
@@ -1156,12 +1162,21 @@ impl<'a> Runner<'a> {
     /// mismatch. A selected item that has since vanished passes: the operation itself then
     /// reports "No such file or folder".
     fn verify(&mut self, p: &Path, strict: bool) -> bool {
-        self.verify_as(p, fs::symlink_metadata(p).ok(), strict)
+        self.verify_as(p, fs::symlink_metadata(p).ok(), strict, None)
     }
 
-    /// [`Self::verify`] for what was found at `p` by now.
-    fn verify_as(&mut self, p: &Path, now: Option<fs::Metadata>, strict: bool) -> bool {
-        let Some(expected) = self.selected.get(p).copied() else {
+    /// [`Self::verify`] for what was found at `p` by now. An item in a folder that is merged was not
+    /// selected itself; it still has to be the one that was `seen` before the user was asked.
+    fn verify_as(
+        &mut self,
+        p: &Path,
+        now: Option<fs::Metadata>,
+        strict: bool,
+        seen: Option<Ident>,
+    ) -> bool {
+        let selected = self.selected.get(&self.named(p)).copied();
+        let strict = strict && selected.is_some();
+        let Some(expected) = selected.or(seen.map(Some)) else {
             return true;
         };
         let ok = match (expected, &now) {
@@ -1654,8 +1669,9 @@ impl<'a> Runner<'a> {
             self.err(src, "Source and destination are the same item");
             return Placed::failed();
         }
+        let seen = Ident::of(&smeta);
         let c = Conflict {
-            source: src.to_path_buf(),
+            source: self.named(src),
             dest: dst.to_path_buf(),
             source_is_dir: smeta.is_dir(),
             dest_is_dir: dmeta.is_dir(),
@@ -1678,7 +1694,7 @@ impl<'a> Runner<'a> {
         // the decision may have taken long: the source must still be what the user acted on
         // (`merge` looks at the folder that it has opened)
         let acts = matches!(choice, ConflictChoice::KeepBoth | ConflictChoice::Overwrite);
-        if acts && !self.verify(src, mv) {
+        if acts && !self.verify_as(src, fs::symlink_metadata(src).ok(), mv, Some(seen)) {
             return Placed::failed();
         }
         match choice {
@@ -1701,7 +1717,7 @@ impl<'a> Runner<'a> {
                 let new = self.place_new(src, &alt, mv);
                 self.remember(new)
             }
-            ConflictChoice::Merge => self.merge(src, dst, mv),
+            ConflictChoice::Merge => self.merge(src, dst, mv, seen),
             ConflictChoice::Overwrite => {
                 // replacing a folder that contains the source would destroy the source too
                 if dmeta.is_dir() {
@@ -1751,7 +1767,7 @@ impl<'a> Runner<'a> {
             match rename_noreplace(src, dst) {
                 Ok(()) => {
                     self.progressed = true;
-                    self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+                    self.undo_moves.push((dst.to_path_buf(), self.named(src)));
                     return Placed {
                         complete: true,
                         at: Some(dst.to_path_buf()),
@@ -1805,7 +1821,7 @@ impl<'a> Runner<'a> {
                 at,
             };
         }
-        self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+        self.undo_moves.push((dst.to_path_buf(), self.named(src)));
         Placed { complete: true, at }
     }
 
@@ -1830,29 +1846,32 @@ impl<'a> Runner<'a> {
     /// count sources on another device up front; an unexpected EXDEV — bind mounts,
     /// subvolumes — or an overwrite that must copy adds them here).
     fn count_uncounted(&mut self, src: &Path) {
-        if !self.counted.iter().any(|c| src.starts_with(c)) {
+        let name = self.named(src);
+        if !self.counted.iter().any(|c| name.starts_with(c)) {
             let n = self.tree_size(src);
             self.st.total_bytes += n;
-            self.counted.push(src.to_path_buf());
+            self.counted.push(name);
         }
     }
 
-    /// Merge folder `src` into existing folder `dst` (children may conflict in turn).
-    fn merge(&mut self, src: &Path, dst: &Path, mv: bool) -> Placed {
-        // Someone who may change the folder around it can put another one in its place.
-        let at = OpenFolder::real(&self.merging, src);
-        let opened = open_dir(&at).and_then(|dir| {
-            let inside = fs::read_dir(ident::open_path(&dir))?;
-            Ok((dir, inside))
+    /// Merge folder `src`, which was `seen` there, into existing folder `dst` (children may conflict in
+    /// turn).
+    fn merge(&mut self, src: &Path, dst: &Path, mv: bool, seen: Ident) -> Placed {
+        // Someone who may change the folder around it can put another one in its place, so what is in
+        // it is only reached through its handle.
+        let opened = open_dir(src).and_then(|dir| {
+            let from = ident::open_path(&dir);
+            let inside = fs::read_dir(&from)?;
+            Ok((dir, from, inside))
         });
-        let (dir, rd) = match opened {
+        let (dir, from, rd) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 self.io_err(src, &e);
                 return Placed::failed();
             }
         };
-        if !self.verify_as(src, dir.metadata().ok(), mv) {
+        if !self.verify_as(src, dir.metadata().ok(), mv, Some(seen)) {
             return Placed::failed();
         }
         self.merged.add(dst);
@@ -1869,16 +1888,14 @@ impl<'a> Runner<'a> {
             }
         }
         names.sort();
-        self.merging.push(OpenFolder {
-            path: src.to_path_buf(),
-            dir,
-        });
+        let path = self.named(src);
+        self.merging.push(OpenFolder { path, dir });
         for n in names {
             if self.canceled() {
                 complete = false;
                 break;
             }
-            let p = self.transfer(&src.join(&n), &dst.join(&n), mv);
+            let p = self.transfer(&from.join(&n), &dst.join(&n), mv);
             complete &= p.complete;
         }
         let merged = self.merging.pop();
@@ -1886,9 +1903,9 @@ impl<'a> Runner<'a> {
             let access = ident::Access::of(&dir).unwrap_or_else(|_| ident::Access::private());
             // Only an empty folder is removed: anything that arrived meanwhile keeps it. Another
             // folder that has its name by now stays.
-            let is_there = || is_at(&dir, &at);
+            let is_there = || is_at(&dir, src);
             let removed = if is_there() {
-                fs::remove_dir(&at)
+                fs::remove_dir(src)
             } else {
                 Ok(())
             };
@@ -1905,7 +1922,7 @@ impl<'a> Runner<'a> {
                 _ => {
                     self.progressed = true;
                     self.undo_folders.push(GoneFolder {
-                        path: src.to_path_buf(),
+                        path: self.named(src),
                         access,
                         after: self.undo_moves.len(),
                     });
@@ -1939,7 +1956,7 @@ impl<'a> Runner<'a> {
                     return match self.swap_in(&tmp, dst, &old, permanent) {
                         Ok(_) => {
                             self.progressed = true;
-                            self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+                            self.undo_moves.push((dst.to_path_buf(), self.named(src)));
                             Placed {
                                 complete: true,
                                 at: Some(dst.to_path_buf()),
@@ -1991,7 +2008,7 @@ impl<'a> Runner<'a> {
                     at: Some(dst.to_path_buf()),
                 };
             }
-            self.undo_moves.push((dst.to_path_buf(), src.to_path_buf()));
+            self.undo_moves.push((dst.to_path_buf(), self.named(src)));
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
             self.note_created(dst);
@@ -2414,7 +2431,8 @@ impl<'a> Runner<'a> {
                 if e.src.is_dir && is_not_empty(&x) {
                     // something inside was kept; only explain the folder itself if nothing
                     // inside it has been reported already
-                    if !self.st.errors.iter().any(|(q, _)| q.starts_with(&p)) {
+                    let name = self.named(&p);
+                    if !self.st.errors.iter().any(|(q, _)| q.starts_with(&name)) {
                         self.err(
                             &p,
                             "Folder kept: it contains items added after the move started",
@@ -2768,6 +2786,10 @@ impl<'a> Runner<'a> {
             return taken();
         }
         self.progressed = true;
+        // It is the user's own now, who could do all of this in it before, maybe as one of its group:
+        // nothing else could have been moved out of it.
+        let mut access = access.clone();
+        access.mode |= 0o700;
         if let Err(e) = access.give_to(&dir)
             && !ident::lacks_unix_perms(to)
         {
@@ -5610,6 +5632,28 @@ mod tests {
             assert!(t.p("dst/d/private/empty").is_dir() && !t.p("dst/d/private/f").exists());
             assert_eq!((access("src/d/private"), access("src/none")), before);
         }
+        // Another user, who only let their group write to these folders, made them. This one gets them
+        // back as their own, and can still write to them.
+        write(&t.p("src/group/sub/f"), "theirs");
+        fs::create_dir_all(t.p("dst/group/sub")).unwrap();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/group")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        let Some(UndoRecord::Moves { moves, mut folders }) = d.undo else {
+            panic!("{:?}", d.undo);
+        };
+        for (folder, mode) in folders.iter_mut().zip([0o570, 0o070]) {
+            folder.access.mode = mode;
+        }
+        let id = s.undo(UndoRecord::Moves { moves, folders });
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("src/group/sub/f")), "theirs");
+        for dir in ["src/group", "src/group/sub"] {
+            assert_eq!(access(dir).mode, 0o770);
+        }
         // It is there again: with the same access it gets its contents back, but not when it lets
         // others in (or is theirs).
         let around = access("src/d");
@@ -5709,49 +5753,103 @@ mod tests {
         }
     }
 
-    /// Someone who may change the folder around a merged one puts another in its place, which looks
-    /// the same but lets others in.
+    /// What is in a merged folder is only reached through its handle, but messages and Undo need the
+    /// path.
+    #[test]
+    fn a_merge_across_drives_tells_paths_and_can_be_undone() {
+        use ConflictChoice::{Merge, Overwrite};
+        let shm = Path::new("/dev/shm");
+        let t = TempDir::new("xdevmerge");
+        if !shm.is_dir() || fs::metadata(shm).unwrap().dev() == fs::metadata(&t.0).unwrap().dev() {
+            return; // no second filesystem available
+        }
+        let other = tempfile::tempdir_in(shm).unwrap();
+        let (from, to) = (other.path().join("d"), t.p("d"));
+        let start = |s: &mut OpService| {
+            for file in ["both", "sub/both"] {
+                write(&from.join(file), "mine");
+                write(&to.join(file), "old");
+            }
+            for file in ["new", "sub/new", "sub/whole/one", "sub/whole/two"] {
+                write(&from.join(file), "mine");
+            }
+            s.submit(OpRequest::Move {
+                sources: vec![from.clone()],
+                dest_dir: t.0.clone(),
+            })
+        };
+        let answers = [Merge, Overwrite, Merge, Overwrite].map(|choice| (choice, false));
+        let mut s = svc();
+        let id = start(&mut s);
+        let d = wait_with(&mut s, id, &answers);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!((d.status.done_bytes, d.status.total_bytes), (24, 24));
+        assert!(!from.exists());
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        for file in ["both", "sub/both", "new", "sub/new", "sub/whole/one"] {
+            assert_eq!(read(&from.join(file)), "mine", "{file}");
+        }
+        assert_eq!(read(&to.join("sub/both")), "old");
+        assert!(!to.join("sub/new").exists());
+
+        // a file that another program still writes to stays, and so do the folders that it is in
+        let open = from.join("sub/whole/one");
+        let writer = OpenOptions::new().append(true).open(&open).unwrap();
+        let id = start(&mut s);
+        let d = wait_with(&mut s, id, &answers);
+        let [(at, why)] = &d.status.errors[..] else {
+            panic!("{:?}", d.status.errors);
+        };
+        assert_eq!(*at, open);
+        assert!(why.contains("still writing"), "{why}");
+        assert!(open.exists() && !from.join("both").exists());
+        drop(writer);
+    }
+
+    /// Someone who may change the folder around a merged one, or that one itself, puts something else
+    /// in the place of what the user was asked about.
     #[test]
     fn a_folder_in_place_of_a_merged_one_is_not_used() {
-        use ConflictChoice::{Merge, Overwrite};
+        use ConflictChoice::{KeepBoth, Merge, Overwrite, Skip};
+        const FILES: [&str; 3] = ["a", "sub/b", "z"];
         let t = TempDir::new("mergeswap");
+        let has = |dir: &str, text: &str| FILES.iter().all(|f| read(&t.p(dir).join(f)) == text);
         let private = |p: &str| fs::metadata(t.p(p)).unwrap().mode() & 0o777 == 0o700;
-        let swap = || {
-            for (from, to) in [("d", "aside"), ("theirs", "d"), ("aside", "theirs")] {
-                fs::rename(t.p("src").join(from), t.p("src").join(to)).unwrap();
+        let swap = |a: &str, b: &str| {
+            for (from, to) in [(a, "aside"), (b, a), ("aside", b)] {
+                fs::rename(t.p(from), t.p(to)).unwrap();
             }
         };
-        let start = |s: &mut OpService| {
-            let _ = fs::remove_dir_all(t.p("src"));
-            for (dir, mode) in [("d", 0o700), ("theirs", 0o777)] {
-                let dir = t.p("src").join(dir);
-                for file in ["a", "sub/b", "z"] {
-                    write(
-                        &dir.join(file),
-                        if mode == 0o700 { "mine" } else { "theirs" },
-                    );
-                    write(&t.p("dst/d").join(file), "old");
+        let start = |s: &mut OpService, sources: &[&str]| {
+            for (dir, text, mode) in [
+                ("src/d", "mine", 0o700),
+                ("src/other", "other", 0o777),
+                ("dst/d", "old", 0o755),
+            ] {
+                let _ = fs::remove_dir_all(t.p(dir));
+                for file in FILES {
+                    write(&t.p(dir).join(file), text);
                 }
-                for dir in [&dir.join("sub"), &dir] {
+                for dir in [&t.p(dir).join("sub"), &t.p(dir)] {
                     fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
                 }
             }
             s.submit(OpRequest::Move {
-                sources: vec![t.p("src/d")],
+                sources: sources.iter().map(|p| t.p(p)).collect(),
                 dest_dir: t.p("dst"),
             })
         };
-        // Waits for the question about this item, and exchanges the folders before the answer.
-        let answer = |s: &OpService, id, about: &str, swaps: bool, choice| {
-            let about = t.p("src").join(about);
+        // Answers the question about this item once `before` is done.
+        let answer = |s: &OpService, id, about: &str, choice, before: &dyn Fn()| {
+            let about = t.p(about);
             let is_asked = |st: &JobState| match st {
                 JobState::AwaitingDecision(c) => c.source == about,
                 _ => false,
             };
             wait_state(s, id, is_asked);
-            if swaps {
-                swap();
-            }
+            before();
             s.resolve(id, choice, false);
         };
         let undo = |s: &mut OpService, d: Done| {
@@ -5759,51 +5857,87 @@ mod tests {
             wait_with(s, id, &[])
         };
         let mut s = svc();
-        // before anything is moved
-        let id = start(&mut s);
-        answer(&s, id, "d", true, Merge);
+
+        // before it is opened
+        let id = start(&mut s, &["src/d"]);
+        answer(&s, id, "src/d", Merge, &|| swap("src/d", "src/other"));
         let d = wait_with(&mut s, id, &[]);
         assert!(matches!(d.state, JobState::Failed(ref m) if m.contains("changed since")));
-        assert_eq!(read(&t.p("dst/d/a")), "old");
-        // before the folder in it is opened, and back before the contents of that one are moved
-        let id = start(&mut s);
-        answer(&s, id, "d", false, Merge);
-        answer(&s, id, "d/a", false, Overwrite);
-        answer(&s, id, "d/sub", true, Merge);
-        answer(&s, id, "d/sub/b", true, Overwrite);
-        answer(&s, id, "d/z", false, Overwrite);
-        let d = wait_with(&mut s, id, &[]);
-        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
-        assert!(!t.p("src/d").exists());
-        let d = undo(&mut s, d);
-        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
-        assert_eq!(read(&t.p("src/d/sub/b")), "mine");
-        assert!(private("src/d") && private("src/d/sub"));
-        // before the last file is moved; for Undo, theirs is still there or gone
+        assert!(has("dst/d", "old") && has("src/d", "other"));
+
+        // later: all that is moved is still from the first one
         for stays in [true, false] {
-            let id = start(&mut s);
-            answer(&s, id, "d", false, Merge);
-            answer(&s, id, "d/a", false, Overwrite);
-            answer(&s, id, "d/sub", false, Merge);
-            answer(&s, id, "d/sub/b", false, Overwrite);
-            if !stays {
-                // (theirs gets empty, too)
-                fs::remove_file(t.p("src/theirs/a")).unwrap();
-                fs::remove_dir_all(t.p("src/theirs/sub")).unwrap();
-            }
-            answer(&s, id, "d/z", true, Overwrite);
+            let id = start(&mut s, &["src/d"]);
+            answer(&s, id, "src/d", Merge, &|| ());
+            answer(&s, id, "src/d/a", Overwrite, &|| swap("src/d", "src/other"));
+            answer(&s, id, "src/d/sub", Merge, &|| ());
+            answer(&s, id, "src/d/sub/b", Overwrite, &|| ());
+            answer(&s, id, "src/d/z", Overwrite, &|| {
+                if !stays {
+                    // (an empty one could be removed)
+                    fs::remove_dir_all(t.p("src/d")).unwrap();
+                    fs::create_dir(t.p("src/d")).unwrap();
+                }
+            });
             let d = wait_with(&mut s, id, &[]);
             assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
-            assert!(!private("src/d"), "theirs is not removed");
+            assert!(has("dst/d", "mine") && t.p("src/d").exists());
+            assert_eq!(fs::read_dir(t.p("src/other")).unwrap().count(), 0);
+            // Undo doesn't put it into the other one, which lets everybody in.
             if !stays {
                 fs::remove_dir(t.p("src/d")).unwrap();
             }
             let d = undo(&mut s, d);
-            assert_eq!(d.state == JobState::Completed, !stays, "{:?}", d.state);
-            assert_eq!(private("src/d"), !stays);
-            let at = t.p(if stays { "dst/d" } else { "src/d" });
-            assert!(["a", "sub/b"].iter().all(|f| read(&at.join(f)) == "mine"));
+            if stays {
+                assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+                assert!(has("dst/d", "mine") && has("src/d", "other"));
+            } else {
+                assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+                assert!(has("src/d", "mine") && has("dst/d", "old"));
+                assert!(private("src/d") && private("src/d/sub"));
+            }
         }
+
+        // what is in the merged folder
+        let (folder, file) = ("src/d/sub", "src/d/z");
+        for (item, choice) in [(folder, Merge), (file, Overwrite), (file, KeepBoth)] {
+            let id = start(&mut s, &["src/d"]);
+            answer(&s, id, "src/d", Merge, &|| ());
+            answer(&s, id, "src/d/a", Skip, &|| ());
+            for asked in [folder, file] {
+                if asked == item {
+                    let other = item.replace("src/d", "src/other");
+                    answer(&s, id, item, choice, &|| swap(item, &other));
+                } else {
+                    answer(&s, id, asked, Skip, &|| ());
+                }
+            }
+            let status = wait_with(&mut s, id, &[]).status;
+            assert!(status.skipped.contains(&t.p("src/d/a")));
+            let errors = status.errors;
+            let [(at, why)] = &errors[..] else {
+                panic!("{item}: {errors:?}");
+            };
+            assert_eq!(*at, t.p(item));
+            assert!(why.contains("changed since"), "{why}");
+            assert!(has("dst/d", "old"), "{item}");
+            assert_eq!(fs::read_dir(t.p("dst/d")).unwrap().count(), 3);
+        }
+
+        // one that was selected itself as well must not even have changed
+        let id = start(&mut s, &["src/d", file]);
+        answer(&s, id, "src/d", Merge, &|| write(&t.p(file), "changed"));
+        answer(&s, id, "src/d/a", Skip, &|| ());
+        answer(&s, id, folder, Skip, &|| ());
+        answer(&s, id, file, Overwrite, &|| ());
+        let errors = wait_with(&mut s, id, &[]).status.errors;
+        let is_told =
+            |(at, why): &(PathBuf, String)| *at == t.p(file) && why.contains("changed since");
+        assert!(
+            errors.len() == 2 && errors.iter().all(is_told),
+            "{errors:?}"
+        );
+        assert!(has("dst/d", "old"));
     }
 
     /// The merged folder was in one that was moved as a whole after it.
