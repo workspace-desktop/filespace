@@ -30,6 +30,8 @@ const LOOKS_LIMIT: usize = 10_000_000;
 const LEVELS_LIMIT: usize = 100_000;
 /// The same for what is in the definitions of a list: the viewer copies it for each one around it.
 const COPIES_LIMIT: usize = 1_000_000;
+/// The same for the cells of tables: the parser fills up each row to the width of its table.
+const CELLS_LIMIT: usize = 100_000;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
 /// Servers that may lead from one to the next for one picture.
@@ -619,8 +621,8 @@ fn source(text: &str) -> Vec<Part> {
     }]
 }
 
-/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels, or if it
-/// has a table in a place where the viewer can't draw it.
+/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels, or if the
+/// viewer can't read it.
 fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
     // Where each part starts, and what defines the links in it.
@@ -629,9 +631,9 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     let (mut definitions, mut copies) = (0, 0);
     // What can be the name of an alert: its events so far, whether a list starts in it, and its text.
     let mut name: Option<(usize, bool, String)> = None;
-    // The viewer reads a quote up to the first end of one. It doesn't draw a table there, and would take
-    // what follows the quote for its rest: that has to be another part.
-    let (mut quote, mut table, mut cut) = (false, false, false);
+    // What starts in a quote, up to the first end of one, can confuse the viewer afterwards (see
+    // `is_readable`): what follows has to be another part.
+    let (mut quote, mut last) = (false, false);
     let mut events = Parser::new_ext(text, SYNTAX).into_offset_iter();
     // The viewer puts another space around these if they come first or last.
     let special = |event: &Event| {
@@ -646,24 +648,21 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     let (mut start, mut seen) = (0, 0);
     while let Some((event, range)) = events.next() {
         let is_special = special(&event);
-        if open == 0 && (table || !is_special && !after_special) {
+        if open == 0 && (last || !is_special && !after_special) {
             let new = text.get(seen..range.start);
             if let Some(at) = new.and_then(|new| new.rfind(['\n', '\r'])) {
                 start = seen + at + 1;
             }
             seen = range.start;
-            if table || start >= parts[parts.len() - 1].0 + size.max(1) {
+            if last || start >= parts[parts.len() - 1].0 + size.max(1) {
                 let heading = matches!(event, Event::Start(Tag::Heading { .. }));
                 let part = Part {
                     heading,
                     ..Default::default()
                 };
                 parts.push((start, part, BTreeSet::new()));
-                cut |= std::mem::take(&mut table);
+                last = false;
             }
-        }
-        if table && !quote {
-            return None;
         }
         after_special = is_special;
         let (_, part, links) = parts.last_mut()?;
@@ -682,12 +681,16 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
         match event {
             Event::Start(tag) => {
                 open += 1;
+                let waits = matches!(
+                    tag,
+                    Tag::DefinitionListDefinition | Tag::Item | Tag::Table(_)
+                );
+                last |= quote && waits;
                 match tag {
                     Tag::BlockQuote(_) => {
                         name = name.or(Some(Default::default()));
-                        quote = true;
+                        quote |= open == 1;
                     }
-                    Tag::Table(_) => table = quote,
                     Tag::List(_) => lists += 1,
                     Tag::Item => levels += lists - 1,
                     Tag::DefinitionListDefinition => definitions += 1,
@@ -738,9 +741,6 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
         .iter()
         .flat_map(|part| Parser::new_ext(&part.text, SYNTAX));
     if parts.len() > 1 && !Parser::new_ext(text, SYNTAX).eq(own) {
-        if cut {
-            return None;
-        }
         let no_alerts = parts.iter().any(|part| part.no_alerts);
         parts = vec![Part {
             text: text.to_owned(),
@@ -748,13 +748,85 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
             ..Default::default()
         }];
     }
-    Some(parts)
+    let readable = parts.iter().all(|part| is_readable(&part.text));
+    readable.then_some(parts)
+}
+
+/// Whether the viewer gets all of a part right. This takes the events as it does: for a definition, an
+/// item or a table those up to its end, and for a quote those up to the first end of one. But what
+/// starts in a quote still waits for its content after that, and gets what comes next. If that is the
+/// start of another quote or a table, the viewer leaves something out, or fails.
+fn is_readable(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    /// What waits for its content.
+    #[derive(Default)]
+    struct Waiting {
+        definition: bool,
+        item: bool,
+        table: bool,
+    }
+    fn start(event: &Event, waiting: &mut Waiting) {
+        match event {
+            Event::Start(Tag::DefinitionListDefinition) => waiting.definition = true,
+            Event::Start(Tag::Item) => waiting.item = true,
+            Event::Start(Tag::Table(_)) => waiting.table = true,
+            _ => {}
+        }
+    }
+    /// Take the events up to this end.
+    fn content<'a>(events: &mut &'a [Event<'a>], is_end: fn(&Event) -> bool) -> &'a [Event<'a>] {
+        let end = events.iter().position(is_end);
+        let (content, rest) = events.split_at(end.map_or(events.len(), |end| end + 1));
+        *events = rest;
+        content
+    }
+    fn read<'a>(mut events: &'a [Event<'a>], waiting: &mut Waiting) -> Option<()> {
+        while let Some((event, rest)) = events.split_first() {
+            events = rest;
+            let is_quote = matches!(event, Event::Start(Tag::BlockQuote(_)));
+            if is_quote && (waiting.definition || waiting.item) {
+                return None;
+            }
+            start(event, waiting);
+            // (in the viewer's order)
+            if std::mem::take(&mut waiting.definition) {
+                let content = content(&mut events, |event| {
+                    matches!(event, Event::End(TagEnd::DefinitionListDefinition))
+                });
+                read(content, waiting)?;
+            }
+            if std::mem::take(&mut waiting.item) {
+                // (a list in it starts anew)
+                let content = content(&mut events, |event| {
+                    matches!(event, Event::End(TagEnd::Item) | Event::Start(Tag::List(_)))
+                });
+                read(content, waiting)?;
+            }
+            if std::mem::take(&mut waiting.table) {
+                if !matches!(event, Event::Start(Tag::Table(_))) {
+                    return None;
+                }
+                content(&mut events, |event| {
+                    matches!(event, Event::End(TagEnd::Table))
+                });
+            }
+            if is_quote {
+                let content = content(&mut events, |event| {
+                    matches!(event, Event::End(TagEnd::BlockQuote(_)))
+                });
+                content.iter().for_each(|event| start(event, waiting));
+            }
+        }
+        Some(())
+    }
+    let events: Vec<_> = Parser::new_ext(text, SYNTAX).collect();
+    read(&events, &mut Waiting::default()).is_some()
 }
 
 /// The text with only our pictures. `number` says which one to show in a place; without a number it
 /// becomes its description. HTML tags go, keeping what is between them.
 fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Option<String> {
-    if is_too_deep(text) {
+    if takes_long(text) {
         return None;
     }
     let mut shown = replace_pictures(text, &mut |image| {
@@ -763,7 +835,7 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Optio
     });
     // Taking a tag out can join what is around it into a new picture.
     for _ in 0..3 {
-        if is_too_deep(&shown) || !has_other_pictures(&shown) {
+        if takes_long(&shown) || !has_other_pictures(&shown) {
             break;
         }
         shown = replace_pictures(&shown, &mut |image| {
@@ -773,7 +845,7 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Optio
         });
     }
     // (some are built to get around this)
-    (!is_too_deep(&shown) && !has_other_pictures(&shown)).then_some(shown)
+    (!takes_long(&shown) && !has_other_pictures(&shown)).then_some(shown)
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -786,11 +858,32 @@ fn has_other_pictures(text: &str) -> bool {
 }
 
 /// Whether the parser would be busy for long, because it goes through all open lists and quotes in each
-/// line.
-fn is_too_deep(text: &str) -> bool {
+/// line, and fills up tables.
+fn takes_long(text: &str) -> bool {
     let depths = text.split(['\n', '\r']).map(depth);
     let (lines, most) = depths.fold((0, 0), |(n, most), depth| (n + 1, most.max(depth)));
-    lines * most > LOOKS_LIMIT
+    lines * most > LOOKS_LIMIT || cells(text) > CELLS_LIMIT
+}
+
+/// How many cells the tables can have at most.
+fn cells(text: &str) -> usize {
+    let lines = text.split('\n').flat_map(|line| {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        line.split('\r')
+    });
+    let mut columns = 0;
+    let row = |line: &str| {
+        let has_only = |marks: &str| line.chars().all(|c| marks.contains(c));
+        if has_only(" \t>") {
+            columns = 0;
+        } else if has_only(" \t>|-:") {
+            // the line below the head, which says how many there are, or just another row
+            let marked = line.split('|').filter(|cell| cell.contains(['-', ':']));
+            columns = columns.max(marked.count());
+        }
+        columns
+    };
+    lines.map(row).sum()
 }
 
 /// How many lists and quotes can be open in a line at most: each needs a mark at its start, or a column
@@ -1297,9 +1390,9 @@ mod tests {
         (texts, document.parts.len())
     }
 
-    /// The viewer would leave out what follows the quote, or end Cockpit.
+    /// The viewer would leave out what follows such a quote, or end Cockpit.
     #[test]
-    fn nothing_after_a_table_in_a_quote_gets_lost() {
+    fn nothing_after_a_quote_gets_lost() {
         let table = "> | a |\n> |---|\n> | b |\n";
         for (rest, texts, count) in [
             ("", &["line", "a", "b"][..], 1),
@@ -1314,6 +1407,38 @@ mod tests {
                 (texts.iter().map(|t| t.to_string()).collect(), count)
             );
         }
+        // Items and definitions there would take the start of the next quote or table away.
+        for (text, texts, count) in [
+            (
+                "> t\n> : d\n\n>\n\n- [!NOTE]\n- b",
+                "line t d line [ !NOTE ] b",
+                2,
+            ),
+            (
+                "> t\n> : d\n\n> |a|\n> |-|\n>\n> - [!NOTE]\n> - b",
+                "line t d line a [ !NOTE ] b",
+                2,
+            ),
+            (
+                "> - a\n\n>\n\n|b|\n|-|\n\nc\n\n- d\n- e",
+                "line a line b c d e",
+                2,
+            ),
+            ("> - a\n\n> [!TIP]\n> b", "line a line \u{1f4a1} Tip b", 2),
+            ("> - a\n\n|b|\n|-|", "line a b", 2),
+            ("- > - a\n\nb", "line a b", 1),
+            ("- > |a|\n  > |-|\n\n  |b|\n  |-|", "line a b", 1),
+            // (a list in an item doesn't belong to the quote, and none of the item's either)
+            ("- a\n  > - b\n\n  > c", "a line b line c", 1),
+            (
+                "- a\n  - b\n\n  > - c\n\n> - |d|\n>   |-|",
+                "a b line c line d",
+                1,
+            ),
+        ] {
+            let (all, parts) = shown(text);
+            assert_eq!((&*all.join(" "), parts), (texts, count), "{text}");
+        }
         // Where something else goes on after the quote, there can't be another part.
         let is_source = |text: &str| split_up(text, |_| None).is_none();
         for text in [
@@ -1321,12 +1446,63 @@ mod tests {
             "> - | a |\n>   |---|\n>\n> > b\n>\n> c\n\n- d",
             "> > | a |\n> > |---|\n\nb",
             "a[^1]\n\n> | b |\n> |---|\n\n[^1]: c",
+            "a[^1]\n\n> - b\n\n> c\n\n[^1]: d",
+            "> > - a\n>\n> |b|\n> |-|",
+            "> > t\n> > : d\n>\n> >\n>\n> - [!NOTE]\n> - b",
+            "- > t\n  > : d\n\n  > b",
+            "|a|\n|-|\n\n> > - b\n>\n> > c",
+            // the definition ends in the quote, and so does what the item waits for
+            "t\n: > |a|\n  > |-|\n  >\n  > t\n  > : d\n\nb",
+            "> t\n> : d\n>\n> > - a\n>\n> ---\n>\n> > b",
         ] {
             assert!(is_source(text), "{text}");
             assert_eq!(shown(text).1, 1);
         }
-        for text in ["> > a\n>\n> | b |\n> |---|\n\nc", "- | a |\n  |---|\n\nb"] {
+        for text in [
+            "> > a\n>\n> | b |\n> |---|\n\nc",
+            "- | a |\n  |---|\n\nb",
+            "> > - a\n>\n> b\n>\n> > c",
+            "a[^1]\n\n> - b\n\nc\n\n> d\n\n[^1]: e",
+            "- > - a\n  > - b\n- > - c\n\n  |d|\n  |-|",
+        ] {
             assert!(!is_source(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn tables_with_very_many_cells_are_shown_as_source() {
+        let shown = |text: &str| split_up(text, |_| None).is_some();
+        // Three thousand bytes that took half a gigabyte.
+        let (head, line) = ("|a".repeat(362), "|-".repeat(362));
+        let table = format!("{head}\n{line}\n{}\n", "b\n".repeat(724));
+        let started = Instant::now();
+        for text in [
+            table.clone(),
+            table.replace('\n', "\r\n"),
+            table.replace('\n', "\r"),
+            table.replace("b\n", "--\n"),
+            table.replace("b\n", "|-|\n"),
+            table.replace("|-", "|<b>-</b>"),
+            format!("> {}", table.trim().replace('\n', "\n> ")),
+            table.repeat(80),
+        ] {
+            assert!(!shown(&text), "{}", &text[..20]);
+        }
+        assert!(started.elapsed().as_secs() < 5);
+        for (rows, is_shown) in [(999, true), (1_000, false)] {
+            let (head, line) = ("|a".repeat(100), "|:-:".repeat(100));
+            let text = format!("{head}\n{line}\n{}", "b\n".repeat(rows));
+            assert_eq!(shown(&text), is_shown, "{rows}");
+        }
+        for (text, most) in [
+            ("|a|b|\n|-|-|\n|c|d|", 4),
+            ("a|b\n-|:\n--\nc\n\nd", 6),
+            ("> a|b\r\n> -|-\r\n> c\r\n>\r\n> d\r\n", 4),
+            ("a|b\r\t-|-\rc\r\rd", 4),
+            ("a\n---\nb", 2),
+            ("a | b", 0),
+        ] {
+            assert_eq!(cells(text), most, "{text}");
         }
     }
 
