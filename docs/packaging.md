@@ -25,8 +25,10 @@ The primary `egui` binary (`target/release/filespace`) links only standard C/GCC
 
 Display and media backends are loaded at runtime via `dlopen`, so packaging tools don't find them:
 
-- Display, required by every package: `libEGL.so.1`, `libGL.so.1`, `libwayland-client.so.0`, `libwayland-egl.so.1`, `libX11.so.6`, `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`
+- Display, required by the `.deb`, `.rpm` and Arch packages: `libEGL.so.1`, `libGL.so.1`, `libwayland-client.so.0`, `libwayland-egl.so.1`, `libX11.so.6`, `libX11-xcb.so.1`, `libXcursor.so.1`, `libXi.so.6`, `libxkbcommon.so.0`, `libxkbcommon-x11.so.0`
 - Media, optional: `libmpv.so.2`, `libopenmpt.so.0`
+
+The tarball and the AppImage don't bring any of them. The common desktops have them, but a window also needs a graphics driver (Mesa or the vendor's), which no package can ask for in general.
 
 Because of this, a single release binary compiled on **Ubuntu 22.04 (glibc 2.35)** runs natively across Ubuntu 22.04+, Debian 12+, Fedora 38+, openSUSE Leap/Tumbleweed, Arch Linux, Linux Mint, Pop!_OS, and derivatives. Do **not** build portable release binaries on rolling distros such as Arch (glibc 2.40+), which would fail on older LTS releases.
 
@@ -45,7 +47,7 @@ Everything in Filespace works without these; installing them enables optional pr
 
 ## 3. Automated GitHub Releases
 
-Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml) on `ubuntu-22.04`, which validates `filespace.desktop` and `filespace.metainfo.xml`, builds the stripped release binary, and publishes:
+Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml). It stops if the tag isn't the version in `Cargo.toml`, validates `filespace.desktop` and `filespace.metainfo.xml`, builds the stripped release binary in an `ubuntu:22.04` container, and publishes:
 
 - `filespace-<ver>-linux-x86_64.tar.gz` — portable archive with binary, desktop entry, icon, metainfo, and license
 - `filespace_<ver>_amd64.deb` — Debian / Ubuntu / Mint / Pop!_OS package (`dpkg-deb`)
@@ -53,13 +55,15 @@ Pushing a semver tag (`git tag v0.1.0 && git push origin v0.1.0`) triggers [`.gi
 - `filespace-<ver>-x86_64.AppImage` — zero-install portable AppImage
 - `SHA256SUMS.txt` — checksums for all artifacts
 
+Every package has the license of Filespace and `THIRD-PARTY-LICENSES.txt`, with those of all crates that are built into the program. `scripts/third-party-licenses.py` writes that file, and fails for a crate with an unknown license or without its text. CI runs it for every change.
+
 You can also trigger a dry run manually via **Actions → Release → Run workflow** to build and inspect the workflow artifacts without creating a GitHub Release.
 
 ## 4. Distribution Channels
 
 ### Arch Linux (AUR)
 
-Two ready-to-publish `PKGBUILD` files are included:
+Two `PKGBUILD` files are included:
 
 - [`packaging/arch/PKGBUILD`](../packaging/arch/PKGBUILD) — `filespace` (builds from the tagged source archive)
 - [`packaging/arch/PKGBUILD-bin`](../packaging/arch/PKGBUILD-bin) — `filespace-bin` (installs the prebuilt GitHub Release tarball)
@@ -78,7 +82,7 @@ After tagging a release on GitHub:
 
 - Direct install from GitHub Releases: `sudo dnf install ./filespace-<ver>-1.x86_64.rpm`
 - Local build: `./packaging/rpm/build-rpm.sh 0.1.0 target/release/filespace dist x86_64`
-- For automatic updates later: publish [`packaging/rpm/filespace.spec`](../packaging/rpm/filespace.spec) on **Fedora COPR** (or openSUSE **OBS**, which can simultaneously build RPMs and DEBs for multiple distros).
+- For automatic updates later: **Fedora COPR** or openSUSE **OBS**, which can build RPMs and DEBs for several distributions. Both build from source, and [`packaging/rpm/filespace.spec`](../packaging/rpm/filespace.spec) packs a finished binary, so it would need a `%build` section and the source code as `Source0` first.
 
 ### Portable AppImage
 
@@ -92,11 +96,11 @@ A manifest template is provided at [`packaging/flatpak/org.workspacedesktop.File
 Before submitting to Flathub:
 1. Generate offline Rust crate sources with `flatpak-cargo-generator Cargo.lock -o packaging/flatpak/cargo-sources.json` and uncomment `- cargo-sources.json` in the manifest.
 2. Bundle optional runtime libraries (`libmpv`, `libopenmpt`, `ffmpeg`) as Flatpak modules if you want media playback and waveforms inside the sandbox without relying on host binaries.
-3. Expect Flathub review questions regarding `--filesystem=host` (standard for general-purpose file managers, but reviewers verify clear justification and safe handling of host files) and note that launching host applications / `Open Terminal Here` / Nautilus scripts behaves differently inside a Flatpak sandbox than in native packages (`.deb`, `.rpm`, AUR, AppImage).
+3. Expect Flathub review questions regarding `--filesystem=host` (standard for general-purpose file managers, but reviewers verify clear justification and safe handling of host files) and note that launching host applications / `Open Terminal Here` / Nautilus scripts behaves differently inside a Flatpak sandbox than in native packages (`.deb`, `.rpm`, AUR, AppImage). Two running instances can also show each other's unfinished copies: both can have the same process number there, which is how Filespace recognizes its own.
 
 ### Nix / NixOS
 
-A ready-to-use flake lives at [`packaging/nix/flake.nix`](../packaging/nix/flake.nix). It wraps the binary with the required `dlopen` libraries (Wayland, X11, GL, xkbcommon, `mpv-unwrapped`, `libopenmpt`) and helper tools (`ffmpeg`, `poppler_utils`, `libarchive`).
+A flake lives at [`packaging/nix/flake.nix`](../packaging/nix/flake.nix) (not tried on NixOS yet). It wraps the binary with the required `dlopen` libraries (Wayland, X11, GL, xkbcommon, `mpv-unwrapped`, `libopenmpt`) and helper tools (`ffmpeg`, `poppler_utils`, `libarchive`).
 
 ```sh
 nix build ./packaging/nix
