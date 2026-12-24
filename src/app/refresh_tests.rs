@@ -838,9 +838,134 @@ fn keys_are_for_the_dialog_in_front() {
     assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "new.txt");
     frame(&mut app, None);
 
-    // nor does one end whose row goes out of sight behind a dialog
+    // the keys of its second frame are for the dialog already, and not for the name
     app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
-        path: last,
+        path: first.clone(),
+        text: "1.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    app.popup = message();
+    frame(&mut app, None);
+    assert!(frame(&mut app, text("zz")).is_empty());
+    close(&mut app);
+    frame(&mut app, text("w"));
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "new.txt");
+    frame(&mut app, None);
+
+    // nor for the filter
+    for key in [Key::ArrowDown, Key::Enter, Key::Escape] {
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        frame(&mut app, text("1"));
+        app.recompute_visible();
+        app.ws.tab_mut().cursor = Some(last.clone());
+        app.popup = message();
+        frame(&mut app, None);
+        assert!(frame(&mut app, Some(press(key))).is_empty());
+        assert_eq!(app.popup.is_none(), key != Key::ArrowDown);
+        app.popup = None;
+        frame(&mut app, None);
+        frame(&mut app, text("x"));
+        let tab = app.ws.tab_mut();
+        assert_eq!(std::mem::take(&mut tab.query.text), "1x", "{key:?}");
+        assert_eq!(tab.cursor.as_ref(), Some(&last), "{key:?}");
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // A field that has just got the keyboard, or got it back, treats keys as always: arrows move the
+    // caret, Enter and Tab end the name, and Escape drops it. (egui would go to another widget with
+    // the arrows, and doesn't tell that a new field has lost the keyboard.) Only in the first frame
+    // without the dialog (0) they still are for that.
+    let keys = [Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape];
+    let cases = |dialog| {
+        let frames = (0..4).flat_map(move |frames| keys.map(|key| (dialog, frames, key)));
+        // (in the frame in which the name opens, these may have been meant for the files)
+        let opens = |frames, key| frames == 0 && matches!(key, Key::Tab | Key::Escape);
+        frames.filter(move |(_, frames, key)| dialog || !opens(*frames, *key))
+    };
+    // egui can draw a frame twice, and only the first time has the keys. The field has the keyboard
+    // again when it is drawn for the second time without the dialog, so with a key or without one.
+    let passes = |ctx: &egui::Context, most| {
+        ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(most).unwrap());
+    };
+    for (most, (dialog, frames, key)) in [1, 2]
+        .into_iter()
+        .flat_map(|most| [false, true].map(|dialog| (most, dialog)))
+        .flat_map(|(most, dialog)| cases(dialog).map(move |case| (most, case)))
+    {
+        passes(&ctx, most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        if dialog {
+            frame(&mut app, None);
+            frame(&mut app, text("ne"));
+            open(&mut app);
+            app.popup = None;
+        }
+        for _ in 0..frames {
+            frame(&mut app, None);
+        }
+        let mut actions = Vec::new();
+        for event in [Some(press(key)), None, None] {
+            actions.extend(frame(&mut app, event));
+        }
+        let case = format!("{most} {dialog} {frames} {key:?}");
+        let stays = key == Key::ArrowDown || dialog && frames == 0;
+        if stays {
+            frame(&mut app, text("w"));
+        }
+        let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+        let expected = match (dialog, key) {
+            (true, Key::ArrowDown) if frames > 0 => "ne.txtw",
+            (true, _) => "new.txt",
+            (false, _) => "1.txtw",
+        };
+        assert_eq!(name.as_deref(), stays.then_some(expected), "{case}");
+        let applied = dialog && !stays && key != Key::Escape;
+        assert_eq!(actions.len(), applied as usize, "{case}");
+        for action in actions {
+            let Action::RenameMany(renamed) = action else {
+                panic!("not renamed: {case}")
+            };
+            assert_eq!(renamed, [(first.clone(), "ne.txt".to_string())], "{case}");
+        }
+        frame(&mut app, None);
+    }
+
+    // and Enter in the filter goes to the first of the files
+    for (most, frames) in [1, 2]
+        .into_iter()
+        .flat_map(|most| [1, 2, 3].map(|n| (most, n)))
+    {
+        passes(&ctx, most);
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        frame(&mut app, text("1"));
+        app.recompute_visible();
+        app.ws.tab_mut().cursor = Some(last.clone());
+        open(&mut app);
+        app.popup = None;
+        for _ in 0..frames {
+            frame(&mut app, None);
+        }
+        assert!(frame(&mut app, Some(press(Key::Enter))).is_empty());
+        let tab = app.ws.tab_mut();
+        assert_eq!(tab.cursor.as_ref(), Some(&first), "{most} {frames}");
+        assert_eq!(std::mem::take(&mut tab.query.text), "1");
+        tab.visible_dirty = true;
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // nor does a name end whose row goes out of sight behind a dialog
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: last.clone(),
         text: "9.txt".into(),
         just_started: true,
     });
@@ -863,7 +988,14 @@ fn keys_are_for_the_dialog_in_front() {
     let axis = crate::workspace::Axis::Horizontal;
     let mut next = Some(tab);
     let panel = app.ws.focused;
-    for (tab, rename) in [(0, false), (0, true), (1, true), (1, false)] {
+    // (the last one is quick enough to close the dialog with the button still down)
+    for (tab, rename, quick) in [
+        (0, false, false),
+        (0, true, false),
+        (1, true, false),
+        (1, false, false),
+        (1, true, true),
+    ] {
         if tab == 1
             && let Some(next) = next.take()
         {
@@ -893,8 +1025,11 @@ fn keys_are_for_the_dialog_in_front() {
         frame(&mut app, Some(egui::Event::PointerMoved(pos)));
         app.popup = message();
         let mut actions = frame(&mut app, mouse(true));
-        actions.extend(frame(&mut app, mouse(false)));
-        for event in [Some(press(Key::Escape)), None, text("x")] {
+        let mut then = [mouse(false), Some(press(Key::Escape))];
+        if quick {
+            then.reverse();
+        }
+        for event in then.into_iter().chain([None, text("x")]) {
             actions.extend(frame(&mut app, event));
         }
         assert!(app.popup.is_none());

@@ -2189,7 +2189,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         tab.visible_dirty = true;
         tab.scroll_to_cursor = true;
     }
-    if resp.lost_focus() {
+    if views::lost_keyboard(ui, &resp) {
         let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         if esc && !tab.query.text.is_empty() {
             tab.query.text.clear();
