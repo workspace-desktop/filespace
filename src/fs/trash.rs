@@ -11,12 +11,13 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::ops::{is_own, open_dir};
 use chrono::{Local, NaiveDateTime, TimeZone};
 
 /// One item in a trash folder.
@@ -258,7 +259,7 @@ fn shortened(name: &[u8], max: usize) -> &[u8] {
 }
 
 /// Whether [`put`] can be expected to work for `p`: asked before something is replaced, so the
-/// user can be told when the old item would be gone for good. Changes nothing.
+/// user can be told when the old item would be gone for good. Leaves nothing changed.
 pub fn can_put(p: &Path) -> bool {
     home_trash()
         .is_some_and(|home| can_put_with(p, &home, &mount_points().unwrap_or_default(), uid()))
@@ -325,9 +326,10 @@ fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
 }
 
 /// The user's trash folders on the volume mounted at `topdir`, the one to use first. Each must be
-/// a real folder owned by the user (another user could have planted it, e.g. as a symlink to a
+/// a real folder of the user ([`is_own`]; another user could have planted it, e.g. as a symlink to a
 /// folder they can read), and so must `files` and `info` in it be real ones: Empty Trash deletes
-/// what is in there, wherever a link leads.
+/// what is in there, wherever a link leads. [`volume_trash`] must not create one that isn't found
+/// here: Undo and Empty Trash look here too.
 fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = PathBuf> {
     shared_trash(topdir)
         .map(|admin| admin.join(uid.to_string()))
@@ -338,9 +340,7 @@ fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = PathBuf> {
                 Ok(m) => m.is_dir(),
                 Err(e) => e.kind() == ErrorKind::NotFound,
             };
-            fs::symlink_metadata(trash).is_ok_and(|m| m.is_dir() && m.uid() == uid)
-                && inside("files")
-                && inside("info")
+            inside("files") && inside("info") && open_dir(trash).is_ok_and(|dir| is_own(&dir, uid))
         })
 }
 
@@ -605,7 +605,7 @@ fn parse_deletion_date(s: &str) -> Option<SystemTime> {
     }
 }
 
-fn uid() -> u32 {
+pub(super) fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
@@ -652,7 +652,17 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
 }
 
 fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
-    let text = fs::read(info_path).ok()?;
+    // (reading a pipe somebody has put there would never end)
+    let mut file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(info_path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
     parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
 }
 
@@ -867,6 +877,61 @@ mod tests {
         let info = own.join("info/good.trashinfo");
         fs::write(&info, "[Trash Info]\nPath=a\nDeletionDa").unwrap();
         assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        // nor does something that isn't a file hold anything up
+        let pipe = own.join("info/pipe.trashinfo");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let link = own.join("info/link.trashinfo");
+        std::os::unix::fs::symlink(&info, &link).unwrap();
+        for other in [&pipe, &link, &own.join("info")] {
+            assert_eq!(read_info(&own, other), None, "{}", other.display());
+        }
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// On some drives, all that the user makes belongs to somebody else: to "nobody" on a server
+    /// that knows only one user, or to root on a stick that was mounted without `uid=`.
+    #[test]
+    fn a_drive_where_everything_has_another_owner() {
+        let t = fs::canonicalize(tmpdir("owners")).unwrap();
+        let home = t.join("home/Trash");
+        // (the user in this test has another number than all they make)
+        let me = uid() + 1;
+        for shared in [false, true] {
+            let vol = t.join(format!("vol {shared}"));
+            let trash = if shared {
+                fs::create_dir_all(vol.join(".Trash")).unwrap();
+                let mode = fs::Permissions::from_mode(0o1777);
+                fs::set_permissions(vol.join(".Trash"), mode).unwrap();
+                vol.join(format!(".Trash/{me}"))
+            } else {
+                fs::create_dir(&vol).unwrap();
+                vol.join(format!(".Trash-{me}"))
+            };
+            let mounts = [vol.clone(), PathBuf::from("/")];
+            // the second one finds the folder that the first one has made
+            for name in ["a", "b"] {
+                fs::write(vol.join(name), name).unwrap();
+                assert!(can_put_with(&vol.join(name), &home, &mounts, me));
+                put_with(&vol.join(name), &home, &mounts, me).unwrap();
+                assert_eq!(
+                    fs::read_to_string(trash.join("files").join(name)).unwrap(),
+                    name
+                );
+            }
+            // so do Undo and Empty Trash
+            assert_eq!(
+                trash_folders(None, &mounts, me, false),
+                std::slice::from_ref(&trash)
+            );
+            // and what tells who the owner is doesn't stay there
+            assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
+            // Where it can't be told, the folder may be somebody else's.
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(uid() == 0 || trash_folders(None, &mounts, me, false).is_empty());
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::remove_dir_all(&t).unwrap();
     }
 

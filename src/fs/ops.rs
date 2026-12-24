@@ -2635,6 +2635,7 @@ impl<'a> Runner<'a> {
     /// or [`OpenFolder::real`]). Returns it if its contents may go back into it.
     fn bring_back(&mut self, folder: &GoneFolder, to: &Path) -> Option<File> {
         let GoneFolder { path, access, .. } = folder;
+        let me = crate::fs::trash::uid();
         self.touch(path.parent());
         let mut taken = || {
             let why = "The folder could not be restored: another item has its name";
@@ -2644,7 +2645,9 @@ impl<'a> Runner<'a> {
         if exists_nofollow(to) {
             // Someone else's, or one that lets others in, must not get what was in this one.
             return match open_dir(to) {
-                Ok(dir) if ident::Access::of(&dir).is_ok_and(|a| a == *access) && is_own(&dir) => {
+                Ok(dir)
+                    if ident::Access::of(&dir).is_ok_and(|a| a == *access) && is_own(&dir, me) =>
+                {
                     Some(dir)
                 }
                 _ => taken(),
@@ -2663,11 +2666,13 @@ impl<'a> Runner<'a> {
         };
         // Another user may have put something else there already.
         let empty = fs::read_dir(ident::open_path(&dir)).is_ok_and(|mut i| i.next().is_none());
-        if !empty || !is_own(&dir) {
+        if !empty || !is_own(&dir, me) {
             return taken();
         }
         self.progressed = true;
-        if let Err(e) = access.give_to(&dir) {
+        if let Err(e) = access.give_to(&dir)
+            && !ident::lacks_unix_perms(to)
+        {
             // (it is only open to the user then)
             self.err(
                 path,
@@ -3259,13 +3264,12 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     }
 }
 
-/// Does this open folder belong to the user? On some network drives, everything of theirs has another
-/// owner; a file that is created in it for a moment tells which.
-fn is_own(dir: &File) -> bool {
+/// Does this open folder belong to the user with the number `user`? On some drives, everything of
+/// theirs has another owner; a file that is created in it for a moment tells which.
+pub(super) fn is_own(dir: &File, user: u32) -> bool {
     let owner = |f: &File| f.metadata().map(|m| m.uid());
     let Ok(uid) = owner(dir) else { return false };
-    // SAFETY: always succeeds.
-    if uid == unsafe { libc::geteuid() } {
+    if uid == user {
         return true;
     }
     let probe = temp_name(&ident::open_path(dir), Path::new("owner"));
@@ -3279,7 +3283,7 @@ fn is_own(dir: &File) -> bool {
 }
 
 /// Open the folder `p` itself, not one that a symlink leads to.
-fn open_dir(p: &Path) -> io::Result<File> {
+pub(super) fn open_dir(p: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -4354,16 +4358,13 @@ mod tests {
         found.sort();
         assert_eq!(found, ["one", "three", "three", "two", "two"]);
 
-        // merged into the old folder, then "Overwrite" for the rest: the merged one stays too
+        // the first folder is merged into the old one, which nothing replaces after that: the others
+        // get a number, without a question
         let id = s.submit(OpRequest::Move {
             sources: sources("notrash"),
             dest_dir: t.p("dst"),
         });
-        let answers = [
-            (ConflictChoice::Merge, false),
-            (ConflictChoice::Overwrite, true),
-        ];
-        let d = wait_with(&mut s, id, &answers);
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, false)]);
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         for f in [
             "notrash/old",
@@ -5219,7 +5220,8 @@ mod tests {
         for (p, m) in [("src/d/private", 0o700), ("src/none", 0o750)] {
             fs::set_permissions(t.p(p), fs::Permissions::from_mode(m)).unwrap();
         }
-        // a list that lets user 12345 in; the folder above must not hand it down when it is restored
+        // A list that lets user 12345 in. "none" has it and must get it back. "src" gives it to all
+        // that is created in it from now on, but the others didn't have it and must not keep it.
         let mut acl = 2u32.to_le_bytes().to_vec();
         for (tag, mode, id) in [
             (1u16, 7u16, u32::MAX),
@@ -5342,16 +5344,21 @@ mod tests {
     #[test]
     fn a_folder_of_someone_else_is_not_the_users() {
         let t = TempDir::new("owner");
-        let own = |p: &Path| is_own(&open_dir(p).unwrap());
-        assert!(own(&t.p("")));
-        // SAFETY: always succeeds.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // these belong to root
+        let me = crate::fs::trash::uid();
+        // (for a user with another number, this is a drive where all they make belongs to `me`)
+        for user in [me, me + 1] {
+            let own = |p: &Path| is_own(&open_dir(p).unwrap(), user);
+            assert!(own(&t.p("")));
+            if me == 0 {
+                return; // these belong to root
+            }
+            assert!(!own(Path::new("/")) && !own(Path::new("/tmp")));
         }
-        assert!(!own(Path::new("/")) && !own(Path::new("/tmp")));
         let probe = format!(".owner.cockpit-{}-", std::process::id());
-        let mut left = fs::read_dir("/tmp").unwrap().flatten();
-        assert!(!left.any(|e| e.file_name().to_string_lossy().starts_with(&probe)));
+        for dir in [&t.p(""), Path::new("/tmp")] {
+            let mut left = fs::read_dir(dir).unwrap().flatten();
+            assert!(!left.any(|e| e.file_name().to_string_lossy().starts_with(&probe)));
+        }
     }
 
     /// The merged folder was in one that was moved as a whole after it.

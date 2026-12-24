@@ -255,11 +255,20 @@ impl World {
     }
 
     fn reset(&mut self) {
-        for i in 0..4 {
-            let area = self.areas[i].clone();
-            wipe(&area);
+        // (A network drive can keep a file that a killed program was writing for a little longer.)
+        let mut dirs = self.areas[..4].to_vec();
+        dirs.push(self.root.join("home/.local"));
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            dirs.iter().for_each(|dir| wipe(dir));
+            let mut left = scan(&dirs);
+            left.retain(|_, i| *i != Item::Folder);
+            if left.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < end, "still there: {left:?}");
+            std::thread::sleep(Duration::from_millis(5));
         }
-        wipe(&self.root.join("home/.local"));
         let info = self.root.join("home/.local/share/Trash/info");
         fs::create_dir_all(&info).unwrap();
         fs::write(info.join(DAMAGED), "[Trash Info]\nPath").unwrap();
@@ -624,6 +633,7 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
     let started = Instant::now();
     let mut asked: Option<Conflict> = None;
     let mut questions = 0;
+    let mut to_trash = matches!(req, OpRequest::Trash { .. });
     let done = loop {
         // (an SMB server waits 35 s before it gives up on a client that doesn't answer it)
         assert!(started.elapsed() < Duration::from_secs(120), "{log}: hangs");
@@ -647,6 +657,7 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
                 }
                 let choice = *w.rng.pick(&choices);
                 let all = w.rng.chance(30);
+                to_trash |= choice == ConflictChoice::Overwrite && !c.permanent;
                 if c.permanent && choice == ConflictChoice::Overwrite {
                     may_go.extend(subtree(&c.dest));
                     gone.push(c.dest.clone());
@@ -772,6 +783,14 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         }
     }
 
+    // Undo can bring back what went to the Trash.
+    let lost_there = |(_, why): &(PathBuf, String)| why.contains("could not be identified");
+    assert!(
+        disturbed
+            || !status.errors.iter().any(lost_there)
+                && (!to_trash || status.state != JobState::Completed || undo.is_some()),
+        "{log}\n  NOT FOUND IN THE TRASH"
+    );
     let Some(undo) = undo.filter(|_| w.rng.chance(50)) else {
         return;
     };
@@ -790,6 +809,11 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         .copied()
         .collect();
     check(&undone, &log, &BTreeSet::new(), &must);
+    let not_kept = |(_, why): &(PathBuf, String)| why.contains("could not be preserved");
+    assert!(
+        disturbed || !status.errors.iter().chain(&d.status.errors).any(not_kept),
+        "{log}\n  PERMISSIONS NOT KEPT"
+    );
     let clean = status.state == JobState::Completed && d.state == JobState::Completed;
     // (what was replaced for good can't come back)
     if clean && gone.is_empty() && !disturbed {
