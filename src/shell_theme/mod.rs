@@ -277,9 +277,8 @@ impl ShellTheme {
         let themed = Contract::new(vec![&STOCK, &below, &self.0, &above], mode);
 
         // What is chosen has this color, or a fainter one where that would hide the text.
-        let usual = Theme::system(dark, accent).selection;
-        let chosen = |tenths: u8| usual.gamma_multiply(f32::from(tenths) / 10.0);
-        let when_chosen = |tenths, below| on(rgba(chosen(tenths)), below);
+        let chosen = Theme::system(dark, accent).selection;
+        let share = |color: Color32, tenths: u8| color.gamma_multiply(f32::from(tenths) / 10.0);
 
         // Text has to be read on a surface, also when it is chosen there, and on a button of the
         // stock look that is on it.
@@ -287,7 +286,8 @@ impl ShellTheme {
         let stock_button = stock.look(&button("button.text-button")).flat();
         let stock_card = stock.look(CARD).flat();
         let can_be_chosen = |text, below| {
-            let both = [below, when_chosen(FAINTEST, below)];
+            let when_chosen = on(rgba(share(chosen, FAINTEST)), below);
+            let both = [below, when_chosen];
             both.iter().all(|below| contrast(text, *below) >= 4.5)
         };
         let carries = |text, surface: Color32| {
@@ -364,11 +364,15 @@ impl ShellTheme {
         });
         let field_backs = surfaces.map(|below| hardest(text, &field, below));
         let all_backs = [surfaces, field_backs].concat();
-        let chosen_on = |below: &[Color32]| {
-            let on_it = |tenths, below| contrast(text, when_chosen(tenths, below)) >= 4.5;
-            let can_be_read = |tenths: &u8| below.iter().all(|below| on_it(*tenths, *below));
-            let strongest = (FAINTEST..=10).rev().find(can_be_read);
-            chosen(strongest.unwrap_or(FAINTEST))
+        // As much of a color as lets the text be read on it, whatever of `below` it is on.
+        let faint = |color: Color32, below: &[Color32]| {
+            let can_be_read = |color: &Color32| {
+                let on_it = |below| contrast(text, on(rgba(*color), below)) >= 4.5;
+                below.iter().all(|below| on_it(*below))
+            };
+            let mut shares = (FAINTEST..=10).rev().map(|tenths| share(color, tenths));
+            let strongest = shares.find(can_be_read);
+            strongest.unwrap_or_else(|| share(color, FAINTEST))
         };
         // Much is drawn flat in a share of the text color.
         const SHARES: usize = 100;
@@ -379,8 +383,9 @@ impl ShellTheme {
             let flat = below.map_or_else(|| color32(flat), |below| on(flat, below));
             Part::new(unlike(flat, &mut taken), look)
         };
+        // Even the row of the stock look can hide the text on a part that the theme has changed.
         let row = |theme: &Contract, part: &str, below: &[Color32]| {
-            color32(look(theme, part, below, 4.5).flat())
+            faint(color32(look(theme, part, below, 4.5).flat()), below)
         };
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
@@ -445,7 +450,7 @@ impl ShellTheme {
                 &[menu_back],
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
-            chosen_text: chosen_on(&all_backs),
+            chosen_text: faint(chosen, &all_backs),
             menu: part(menu, None),
         };
         // Its border tells a button in the accent color that the pointer is on it.
@@ -466,7 +471,7 @@ impl ShellTheme {
         theme.selection_text = unlike(text, &mut borders);
         theme.text_dim = readable(mix(text, back, 0.45), &all_backs, text);
         theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
-        theme.selection = chosen_on(&surfaces);
+        theme.selection = faint(chosen, &surfaces);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
@@ -828,6 +833,51 @@ mod tests {
         ] {
             assert!(alpha(part, "#000000") > 0.39, "{part}");
             assert!(alpha(part, "#505050") < 0.19, "{part}");
+        }
+    }
+
+    /// Text can be read on all of these, but not always on the rows that the stock look has there.
+    #[test]
+    fn the_rows_of_the_stock_look_have_to_be_readable_too() {
+        let window = ".theshell-settings { background: #000000; color: #ffffff; }";
+        for (css, sidebar, menu, stays) in [
+            ("", "#101010", "#101010", true),
+            ("", "#686868", "#101010", false),
+            ("", "#101010", "#5e5e5e", false),
+            // These come from the stock look themselves.
+            (":root { --theshell-panel-tint: #595959; }", "", "", false),
+        ] {
+            let css = if css.is_empty() {
+                format!(
+                    "{window}
+                    .titlebar {{ background: #000000; }}
+                    .settings-sidebar {{ background: {sidebar}; }}
+                    .theshell-menu {{ background: {menu}; }}"
+                )
+            } else {
+                css.to_owned()
+            };
+            let theme = ShellTheme::parse(&css).theme(true, Color32::WHITE);
+            let parts = theme.parts.as_ref().unwrap();
+            let backs = [&parts.sidebar, &parts.menu].map(|part| color32(part.look.flat()));
+            for (back, expected) in backs.iter().zip([sidebar, menu]) {
+                assert!(expected.is_empty() || hex(*back) == expected, "{back:?}");
+            }
+            let [sidebar, menu] = backs;
+            for (row, back) in [
+                (parts.sidebar_row_hovered, sidebar),
+                (parts.sidebar_row_chosen, sidebar),
+                (parts.sidebar_row_chosen, menu),
+                (parts.menu_row_hovered, menu),
+                (theme.hover, sidebar),
+                (theme.hover, menu),
+            ] {
+                let row = on(rgba(row), back);
+                assert!(contrast(theme.text, row) >= 4.5, "{row:?} on {back:?}");
+                assert!(contrast(row, back) > 1.05, "{row:?} on {back:?} is seen");
+            }
+            let share = f32::from(parts.sidebar_row_chosen.a()) / 255.0;
+            assert_eq!((share - 0.18).abs() < 0.01, stays, "{css}: {share}");
         }
     }
 
