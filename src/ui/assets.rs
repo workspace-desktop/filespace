@@ -1818,27 +1818,34 @@ pub(crate) fn parse_svg(
     resvg::usvg::Tree::from_data(bytes, options).map_err(|e| e.to_string())
 }
 
-/// Render an SVG so that its longest side is `side`, or shorter if that would take too much.
-pub(crate) fn render_svg(
-    tree: &resvg::usvg::Tree,
-    mut side: u32,
-) -> Result<resvg::tiny_skia::Pixmap, String> {
-    use resvg::tiny_skia::{Pixmap, Transform};
+/// The scale, and the size of the picture, at which the longest side of an SVG is `side`, or shorter
+/// if that would take too much.
+fn svg_scale(tree: &resvg::usvg::Tree, mut side: u32) -> Result<(f32, [u32; 2]), String> {
     let size = [tree.size().width(), tree.size().height()];
     loop {
         let scale = side as f32 / size[0].max(size[1]);
-        let [w, h] = size.map(|s| (s * scale).round().clamp(1., side as f32) as u32);
-        if svg_render_bounded(tree, scale, [w, h]) {
-            let mut pixmap = Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
-            let transform = Transform::from_scale(scale, scale);
-            resvg::render(tree, transform, &mut pixmap.as_mut());
-            return Ok(pixmap);
+        let on = size.map(|s| (s * scale).round().clamp(1., side as f32) as u32);
+        if svg_render_bounded(tree, scale, on) {
+            return Ok((scale, on));
         }
         side /= 2;
         if side < 64 {
             return Err("SVG too complex to preview".into());
         }
     }
+}
+
+/// Render an SVG at the size of [`svg_scale`].
+pub(crate) fn render_svg(
+    tree: &resvg::usvg::Tree,
+    side: u32,
+) -> Result<resvg::tiny_skia::Pixmap, String> {
+    use resvg::tiny_skia::{Pixmap, Transform};
+    let (scale, [w, h]) = svg_scale(tree, side)?;
+    let mut pixmap = Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
+    let transform = Transform::from_scale(scale, scale);
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    Ok(pixmap)
 }
 
 fn decode_svg(
@@ -2146,13 +2153,14 @@ mod tests {
     /// Everything that resvg gives a picture of its own counts, as large as it is there.
     #[test]
     fn svg_memory_is_bounded() {
-        let side = |content: &str, side: u32| {
+        let tree = |content: &str| {
             let svg = format!(
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{content}</svg>"##
             );
-            let tree = parse_svg(svg.as_bytes(), &svg_options()).unwrap();
-            render_svg(&tree, side).map(|p| p.width())
+            parse_svg(svg.as_bytes(), &svg_options()).unwrap()
         };
+        let side =
+            |content: &str, side: u32| svg_scale(&tree(content), side).map(|(_, [width, _])| width);
         let refused = || Err("SVG too complex to preview".to_string());
         // A pattern has tiles as large as it says, for a fill or a stroke, also inside of another.
         let tile = r##"<pattern id="p" width="1e6" height="1e6" patternUnits="userSpaceOnUse"><path d="M0 0h1v1z"/></pattern>"##;
@@ -2163,6 +2171,10 @@ mod tests {
         }
         let nested = format!(r##"{tile}{inner}<path d="M0 0h9v9z" fill="url(#q)"/>"##);
         assert_eq!(side(&nested, 64), refused());
+        // One that is only too large at 128 is drawn at 64.
+        let large = tile.replace("1e6", "1e3");
+        let large = tree(&format!(r##"{large}<path d="M0 0h9v9z" fill="url(#p)"/>"##));
+        assert_eq!(render_svg(&large, 128).unwrap().width(), 64);
         // Many small ones are fine.
         let small = tile.replace("1e6", "2");
         let paths = r##"<path d="M0 0h9v9z" fill="url(#p)"/>"##.repeat(1000);
@@ -2203,9 +2215,7 @@ mod tests {
             );
         }
         // An SVG in one gets a picture as large as the layer, and layers five times as large as that.
-        let inner = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><g opacity=".9"><rect x="-1e3" y="-1e3" width="2e3" height="2e3"/></g></svg>"##
-        );
+        let inner = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><g opacity=".9"><rect x="-1e3" y="-1e3" width="2e3" height="2e3"/></g></svg>"##;
         let image = format!(
             r##"<image width="1" height="1" style="overflow:visible" href="{}"/>"##,
             data_uri("image/svg+xml", inner.as_bytes())
