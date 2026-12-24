@@ -719,13 +719,18 @@ fn flatten_scan_max(
             };
             let name_os = de.file_name();
             let name = name_os.to_string_lossy();
-            if !req.show_hidden && name.starts_with('.') {
+            let leave_out = !req.show_hidden && name.starts_with('.');
+            // (only for these the name doesn't tell everything)
+            if leave_out && super::ops::temp_name_owner(&name).is_none() {
                 continue;
             }
             let Some(e) = entry_from_dirent(&de, Some(&rel)) else {
                 errors += 1;
                 continue;
             };
+            if leave_out && e.hidden {
+                continue;
+            }
             if e.kind == EntryKind::Dir
                 && !e.is_symlink
                 && e.dev_ino.0 == root_dev
@@ -1169,6 +1174,13 @@ mod tests {
     fn flatten_listing() {
         let t = TempDir::new("flat");
         tree(&t.0);
+        // left behind by a process with this number, which is not Cockpit
+        let leftover = ".photos.cockpit-1-7";
+        fs::create_dir(t.0.join("a").join(leftover)).unwrap();
+        fs::write(t.0.join("a").join(leftover).join("photo"), "").unwrap();
+        // one of a copy that is still being made
+        let id = std::process::id();
+        fs::write(t.0.join(format!("a/.new.cockpit-{id}-7")), "").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
         let evs = wait_for(
@@ -1196,9 +1208,11 @@ mod tests {
             ("", "dangling"),
             ("", "node_modules"),
             ("", "top.txt"),
+            ("a", leftover),
             ("a", "b"),
             ("a", "loop"),
             ("a", "one.rs"),
+            (&format!("a/{leftover}"), "photo"),
             ("a/b", "deep.rs"),
         ]
         .iter()

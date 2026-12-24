@@ -294,7 +294,8 @@ of 200,000 name records and 24 MiB of encoded names and folder paths.
   that changed during the copy is kept.
 - A copy gets its name once it is whole. Until then it is hidden, under a name like
   `.photo.jpg.cockpit-1234-5`. If Cockpit or the computer crashes meanwhile, what is left
-  under such a name is shown like any other file.
+  under such a name is shown like any other file. On a network drive it can also belong to a
+  copy that another computer is still making.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.

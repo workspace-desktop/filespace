@@ -968,6 +968,8 @@ struct Runner<'a> {
     counted: Vec<PathBuf>,
     /// What `can_rename` found for a folder, for files and for folders in it.
     renames: HashMap<(PathBuf, bool), bool>,
+    /// Whether a finished copy didn't get its name, although it was tried for a while.
+    refused: bool,
     /// fsync every copied file (copies that are the first half of a cross-device move).
     durable: bool,
     buf: Vec<u8>,
@@ -1000,6 +1002,7 @@ impl<'a> Runner<'a> {
             progressed: false,
             counted: Vec::new(),
             renames: HashMap::new(),
+            refused: false,
             durable: false,
             buf: Vec::new(),
         }
@@ -1563,7 +1566,7 @@ impl<'a> Runner<'a> {
         }
         let mut tries = 0;
         while tmp != dst
-            && let Err(e) = rename_noreplace(&tmp, &dst)
+            && let Err(e) = self.name_copy(&tmp, &dst)
         {
             // (somebody else has just taken that name)
             if e.kind() != ErrorKind::AlreadyExists || tries == 10 {
@@ -1600,6 +1603,27 @@ impl<'a> Runner<'a> {
         })
     }
 
+    /// Give the finished copy `tmp` its name. A Windows server refuses that while something, such
+    /// as a virus scanner, has a file in it open. That mostly passes, and all would have to be
+    /// copied again otherwise.
+    fn name_copy(&mut self, tmp: &Path, dst: &Path) -> io::Result<()> {
+        const LONGEST: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+        let started = Instant::now();
+        loop {
+            let named = rename_noreplace(tmp, dst);
+            let refused = named.as_ref().is_err_and(|e| {
+                let refusals = [libc::EACCES, libc::EPERM, libc::EBUSY, libc::ETXTBSY];
+                e.raw_os_error().is_some_and(|e| refusals.contains(&e))
+            });
+            if !refused || self.canceled() || self.refused {
+                return named;
+            }
+            // (no need to wait like that for each of many files)
+            self.refused = started.elapsed() > LONGEST;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     /// Can a new file or `folder` in `dir` get another name there, without a loss?
     fn can_rename(&mut self, dir: &Path, folder: bool) -> bool {
         let key = (dir.to_path_buf(), folder);
@@ -1614,7 +1638,8 @@ impl<'a> Runner<'a> {
                 File::create_new(&from).map(drop)
             };
             if made.is_err() {
-                return true; // (copying will say why)
+                // (copying will say why, unless the drive only refuses hidden names)
+                return false;
             }
             let can = rename_noreplace(&from, &to).is_ok();
             let at = if can { to } else { from };
@@ -1800,7 +1825,7 @@ impl<'a> Runner<'a> {
             return Placed::failed();
         }
         if tmp != dst
-            && let Err(e) = rename_noreplace(&tmp, dst)
+            && let Err(e) = self.name_copy(&tmp, dst)
         {
             self.discard(&tmp, &out);
             if e.kind() == ErrorKind::AlreadyExists && !self.canceled() {
@@ -3388,6 +3413,8 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    // (Samba can be set up to refuse all names that start with "._", which macOS gives)
+    let base = base.trim_start_matches(['.', '_']);
     // counted in bytes, as the limit for a file name (255) is
     let base: String = base
         .char_indices()
@@ -3403,13 +3430,18 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     }
 }
 
+/// The number of the process that gave something this name, if it is one of [`temp_name`].
+pub(crate) fn temp_name_owner(name: &str) -> Option<u32> {
+    let (_, numbers) = name.rsplit_once(".cockpit-")?;
+    let (pid, n) = numbers.split_once('-')?;
+    n.parse::<u64>().ok()?;
+    pid.parse().ok()
+}
+
 /// Whether `name` is a temporary one that was never changed back, because Cockpit crashed or the
 /// computer did. It can be all there is of a file that was being replaced.
 pub(crate) fn is_leftover(name: &str, meta: &fs::Metadata) -> bool {
-    let numbers = name.rsplit_once(".cockpit-").map(|(_, numbers)| numbers);
-    let numbers = numbers.and_then(|numbers| numbers.split_once('-'));
-    let numbers = numbers.map(|(pid, n)| (pid.parse::<u32>(), n.parse::<u64>()));
-    let Some((Ok(pid), Ok(_))) = numbers else {
+    let Some(pid) = temp_name_owner(name) else {
         return false;
     };
     if pid == std::process::id() {
@@ -3427,13 +3459,15 @@ static STARTED: LazyLock<i64> = LazyLock::new(|| {
 });
 
 /// Whether what is made in the folder `dir` should have its final name from the start. gvfs renames
-/// files on phones and cameras by copying them once more. And with SELinux, items get a label by
-/// their name when they are made in the home folder, without which “.ssh” doesn't work, for example.
+/// files on phones, cameras and OneDrive by copying them once more. And with SELinux, items get a
+/// label by their name when they are made in the home folder, without which “.ssh” doesn't work, for
+/// example.
 fn names_matter(dir: &Path) -> bool {
     let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
     let on_device = dir.iter().any(|part| {
         let part = part.as_bytes();
-        part.starts_with(b"mtp:host=") || part.starts_with(b"gphoto2:host=")
+        let kinds = ["mtp:host=", "gphoto2:host=", "onedrive:host="];
+        kinds.iter().any(|kind| part.starts_with(kind.as_bytes()))
     });
     let is_home = || dirs::home_dir().and_then(|home| fs::canonicalize(home).ok()) == Some(dir);
     on_device || Path::new("/sys/fs/selinux/enforce").exists() && is_home()
@@ -5209,18 +5243,23 @@ mod tests {
         assert_eq!((read(&t.p("g")), read(&t.p("h"))), ("A".into(), "H".into()));
     }
 
-    /// Stand in for the names of deleted files that a server keeps.
-    static KEPT_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    /// Stand in for names that a server doesn't give to anything, with its error and how often.
+    static KEPT_NAMES: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(vec![]);
     /// Stand in for folders where things can be made, but not renamed.
     static NO_RENAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// The error of a rename there.
     pub(super) fn no_rename(from: &Path, to: &Path) -> Option<i32> {
-        let is_in =
-            |all: &Mutex<Vec<PathBuf>>, p: &Path| all.lock().unwrap().iter().any(|k| k == p);
-        if is_in(&KEPT_NAMES, to) {
-            return Some(libc::EEXIST);
+        let mut kept = KEPT_NAMES.lock().unwrap();
+        let kept = kept
+            .iter_mut()
+            .find(|(name, _, times)| name == to && *times > 0);
+        if let Some((_, error, times)) = kept {
+            *times -= 1;
+            return Some(*error);
         }
-        is_in(&NO_RENAMES, from.parent()?).then_some(libc::EPERM)
+        let dir = from.parent()?;
+        let none = NO_RENAMES.lock().unwrap();
+        none.iter().any(|p| p == dir).then_some(libc::EPERM)
     }
 
     #[test]
@@ -5298,10 +5337,84 @@ mod tests {
         symlink(&phone, t.p("link")).unwrap();
         assert!(names_matter(&phone) && names_matter(&t.p("link")));
         assert!(!names_matter(&t.p("gvfs")));
+        let cloud = t.p("gvfs/onedrive:host=example.org,user=a");
+        fs::create_dir(&cloud).unwrap();
+        assert!(names_matter(&cloud));
         let (shared, ctx) = (Shared::default(), egui::Context::default());
         let mut r = test_runner(&shared, &ctx);
         for folder in [false, true] {
             assert!(!r.can_rename(&phone, folder) && r.can_rename(&t.p("gvfs"), folder));
+        }
+    }
+
+    #[test]
+    fn copies_are_made_in_place_where_no_other_name_fits() {
+        let t = TempDir::new("deep");
+        write(&t.p("src/f"), "f");
+        write(&t.p("src/d/g"), "g");
+        // the longest path has 4,095 bytes: "d/g" fits, but nothing longer
+        let mut dst = t.0.clone();
+        while dst.as_os_str().len() < 4_090 {
+            let left = 4_090 - dst.as_os_str().len();
+            dst.push("x".repeat(if left > 250 { 200 } else { left }));
+            fs::create_dir(&dst).unwrap();
+        }
+        let request = OpRequest::Copy {
+            sources: vec![t.p("src/f"), t.p("src/d")],
+            dest_dir: dst.clone(),
+        };
+        let d = run(&mut svc(), request);
+        assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+        assert_eq!(
+            (read(&dst.join("f")), read(&dst.join("d/g"))),
+            ("f".into(), "g".into())
+        );
+    }
+
+    #[test]
+    fn a_finished_copy_waits_for_its_name() {
+        let t = TempDir::new("refused");
+        write(&t.p("src/folder/a"), "a");
+        write(&t.p("src/f"), "f");
+        let sources = || vec![t.p("src/folder"), t.p("src/f")];
+        let mut places = vec![tempfile::tempdir_in(&t.0).unwrap()];
+        places.extend(tempfile::tempdir_in("/dev/shm"));
+        let mut s = svc();
+        for dst in places.iter().map(|d| d.path()) {
+            let refuse = |times| {
+                let names = ["folder", "f"].map(|name| (dst.join(name), libc::EACCES, times));
+                KEPT_NAMES.lock().unwrap().extend(names);
+            };
+            // something has a file in them open for a moment
+            refuse(3);
+            let dest_dir = dst.to_path_buf();
+            let request = OpRequest::Copy {
+                sources: sources(),
+                dest_dir,
+            };
+            let d = run(&mut s, request.clone());
+            assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+            assert_eq!(
+                (read(&dst.join("folder/a")), read(&dst.join("f"))),
+                ("a".into(), "f".into())
+            );
+            let kept = (dst.join("f (copy)"), libc::EBUSY, 3);
+            KEPT_NAMES.lock().unwrap().push(kept);
+            let sources = vec![dst.join("f")];
+            let d = run(&mut s, OpRequest::Duplicate { sources });
+            assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
+            assert_eq!(read(&dst.join("f (copy)")), "f");
+            for name in ["f", "f (copy)", "folder/a"] {
+                fs::remove_file(dst.join(name)).unwrap();
+            }
+            fs::remove_dir(dst.join("folder")).unwrap();
+            // it stays that way: only the first one waits, and no copy stays behind
+            refuse(usize::MAX);
+            let started = Instant::now();
+            let d = run(&mut s, request);
+            assert!(started.elapsed() < Duration::from_millis(1_900));
+            assert_eq!(d.status.errors.len(), 2, "{:?}", d.status.errors);
+            assert_eq!(fs::read_dir(dst).unwrap().count(), 0);
         }
     }
 
@@ -5319,7 +5432,8 @@ mod tests {
             .map(|d| d.path())
             .flat_map(|d| [(d, false), (d, true)])
         {
-            KEPT_NAMES.lock().unwrap().push(dst.join("f"));
+            let kept = (dst.join("f"), libc::EEXIST, usize::MAX);
+            KEPT_NAMES.lock().unwrap().push(kept);
             let sources = vec![t.p("src/f"), t.p("src/g")];
             let dest_dir = dst.to_path_buf();
             let request = if mv {
@@ -5341,7 +5455,8 @@ mod tests {
             fs::remove_file(dst.join("g")).unwrap();
             write(&t.p("src/g"), "other");
         }
-        KEPT_NAMES.lock().unwrap().push(t.p("src/f (copy)"));
+        let kept = (t.p("src/f (copy)"), libc::EEXIST, usize::MAX);
+        KEPT_NAMES.lock().unwrap().push(kept);
         let sources = vec![t.p("src/f")];
         let d = run(&mut s, OpRequest::Duplicate { sources });
         assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
@@ -6309,12 +6424,17 @@ mod tests {
     }
 
     #[test]
-    fn staging_names_fit_for_long_names() {
+    fn temporary_names_can_be_used_everywhere() {
         let t = TempDir::new("longname");
         // 240 bytes: a valid name, but too long with anything added
-        for name in ["漢".repeat(80), "x".repeat(255), "short".into()] {
+        let long = ["漢".repeat(80), "x".repeat(255)];
+        let short = ["short", "_config.yml", "__", "._a", ".a"].map(String::from);
+        for name in long.into_iter().chain(short) {
             let tmp = temp_name(&t.0, Path::new(&name));
             fs::write(&tmp, "").unwrap();
+            let tmp = tmp.file_name().unwrap().to_str().unwrap();
+            assert!(tmp.starts_with('.') && !tmp.starts_with("._"), "{tmp}");
+            assert_eq!(temp_name_owner(tmp), Some(std::process::id()));
         }
     }
 
