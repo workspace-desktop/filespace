@@ -610,20 +610,25 @@ fn split_up(text: &str, number: impl FnMut(&Image) -> Option<usize>) -> Option<V
 
 /// The text as it is, in a code block.
 fn source(text: &str) -> Vec<Part> {
-    let lines = text.replace('\r', "\n");
+    let lines = text.replace("\r\n", "\n").replace('\r', "\n");
     vec![Part {
         text: lines.lines().map(|line| format!("    {line}\n")).collect(),
         ..Default::default()
     }]
 }
 
-/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels.
+/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels, or if it
+/// has a table in a place where the viewer can't draw it.
 fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
     // Where each part starts, and what defines the links in it.
     let mut parts = vec![(0, Part::default(), BTreeSet::new())];
     let (mut open, mut lists, mut levels) = (0, 0, 0);
-    let mut name: Option<usize> = None;
+    // What can be the name of an alert: its events so far, whether a list starts in it, and its text.
+    let mut name: Option<(usize, bool, String)> = None;
+    // The viewer reads a quote up to the first end of one. It doesn't draw a table there, and would take
+    // what follows the quote for its rest: that has to be another part.
+    let (mut quote, mut table, mut cut) = (false, false, false);
     let mut events = Parser::new_ext(text, SYNTAX).into_offset_iter();
     // The viewer puts another space around these if they come first or last.
     let special = |event: &Event| {
@@ -638,34 +643,48 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     let (mut start, mut seen) = (0, 0);
     while let Some((event, range)) = events.next() {
         let is_special = special(&event);
-        if open == 0 && !is_special && !after_special {
+        if open == 0 && (table || !is_special && !after_special) {
             let new = text.get(seen..range.start);
             if let Some(at) = new.and_then(|new| new.rfind(['\n', '\r'])) {
                 start = seen + at + 1;
             }
             seen = range.start;
-            if start >= parts[parts.len() - 1].0 + size.max(1) {
+            if table || start >= parts[parts.len() - 1].0 + size.max(1) {
                 let heading = matches!(event, Event::Start(Tag::Heading { .. }));
                 let part = Part {
                     heading,
                     ..Default::default()
                 };
                 parts.push((start, part, BTreeSet::new()));
+                cut |= std::mem::take(&mut table);
             }
+        }
+        if table && !quote {
+            return None;
         }
         after_special = is_special;
         let (_, part, links) = parts.last_mut()?;
         // The viewer takes the name of an alert out of what comes first in a quote, up to an end or a
         // new line. It would fail at the items of a list whose start is gone, and take long for a lot.
-        if let Some(events) = &mut name {
+        if let Some((events, list, text)) = &mut name {
             *events += 1;
-            part.no_alerts |= *events > 64 || matches!(event, Event::Start(Tag::List(_)));
+            *list |= matches!(event, Event::Start(Tag::List(_)));
+            if let Event::Text(more) = &event
+                && text.len() < 2
+            {
+                *text += more;
+            }
+            part.no_alerts |= (*events > 64 || *list) && text.starts_with("[!");
         }
         match event {
             Event::Start(tag) => {
                 open += 1;
                 match tag {
-                    Tag::BlockQuote(_) => name = name.or(Some(0)),
+                    Tag::BlockQuote(_) => {
+                        name = name.or(Some(Default::default()));
+                        quote = true;
+                    }
+                    Tag::Table(_) => table = quote,
                     Tag::List(_) => lists += 1,
                     Tag::Item => levels += lists - 1,
                     Tag::Link {
@@ -682,6 +701,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
             Event::End(end) => {
                 open -= 1;
                 lists -= usize::from(matches!(end, TagEnd::List(_)));
+                quote &= !matches!(end, TagEnd::BlockQuote(_));
                 name = None;
             }
             Event::SoftBreak | Event::HardBreak => name = None,
@@ -712,6 +732,9 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
         .iter()
         .flat_map(|part| Parser::new_ext(&part.text, SYNTAX));
     if parts.len() > 1 && !Parser::new_ext(text, SYNTAX).eq(own) {
+        if cut {
+            return None;
+        }
         let no_alerts = parts.iter().any(|part| part.no_alerts);
         parts = vec![Part {
             text: text.to_owned(),
@@ -776,13 +799,19 @@ fn depth(line: &str) -> usize {
             [b'-' | b'+' | b'*' | b'.' | b')', b' ' | b'\t', ..] => 1,
             [b'-' | b'+' | b'*' | b'.' | b')' | b'0'..=b'9', ..] => 0,
             // (more can follow the name of a footnote)
-            [b'[', b'^', ..] => match rest.split_once("]:") {
-                Some((name, _)) => {
-                    rest = &rest[name.len() + 1..];
-                    1
+            [b'[', b'^', ..] => {
+                let mut escaped = false;
+                let end = rest.bytes().position(|byte| {
+                    let is_end = byte == b']' && !escaped;
+                    escaped = byte == b'\\' && !escaped;
+                    is_end
+                });
+                rest = &rest[end.map_or(rest.len(), |end| end + 1)..];
+                if !rest.starts_with(':') {
+                    return most;
                 }
-                None => return most,
-            },
+                1
+            }
             _ => return most,
         };
         rest = &rest[1..];
@@ -987,7 +1016,12 @@ mod tests {
             assert!(shown(&fine).is_some() && shown(&more).is_none(), "{part}");
         }
         // The parser goes through all open ones in each line. (Some only show once the tags are gone.)
-        for (start, mark) in [("", "- "), ("[^a]: ", "- "), ("", "<b></b>- ")] {
+        for (start, mark) in [
+            ("", "- "),
+            ("[^a]: ", "- "),
+            ("[^\\]:a]: ", "> "),
+            ("", "<b></b>- "),
+        ] {
             let started = Instant::now();
             let text = start.to_owned() + &mark.repeat(5_000) + &"a\n".repeat(100_000);
             assert!(shown(&text).is_none());
@@ -1002,6 +1036,9 @@ mod tests {
             ("\t> >:*\t[^a - b]: [^c]:+", 17),
             ("-----", 1),
             ("[^a - - -", 0),
+            ("[^a] - - -", 0),
+            ("[^\\]:a]:> >", 4),
+            ("[^\\\\]:> >", 4),
             ("", 0),
         ] {
             assert_eq!(depth(line), most, "{line}");
@@ -1023,6 +1060,7 @@ mod tests {
             let source = document.parts[0].text == format!("    {text}\n");
             assert_eq!(source, waiting == 0);
         }
+        assert_eq!(source("a\r\nb\rc")[0].text, "    a\n    b\n    c\n");
     }
 
     /// The texts in view, and where they are in a window of this height, after scrolling `down`.
@@ -1225,19 +1263,60 @@ mod tests {
         }
     }
 
-    #[test]
-    fn quotes_that_only_look_like_alerts_are_shown() {
+    /// All texts of a short document, and how many parts it has.
+    fn shown(text: &str) -> (Vec<String>, usize) {
         let ctx = egui::Context::default();
         let loader = Loader::install(&ctx);
-        let shown = |text: &str| {
-            let origin = Origin::Folder(Path::new("/"));
-            let mut document = Document::new(&ctx, &loader, text, origin);
-            let texts = frame(&ctx, 500.0, 0.0, |ui| {
-                document.lay_out(ui, "x");
-            });
-            texts.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
-        };
-        assert_eq!(shown("> [!TIP]\n> a"), ["line", "\u{1f4a1}", "Tip", "a"]);
+        let mut document = Document::new(&ctx, &loader, text, Origin::Folder(Path::new("/")));
+        let texts = frame(&ctx, 500.0, 0.0, |ui| {
+            document.lay_out(ui, "x");
+        });
+        let texts = texts.into_iter().map(|(text, _)| text).collect();
+        (texts, document.parts.len())
+    }
+
+    /// The viewer would leave out what follows the quote, or end Cockpit.
+    #[test]
+    fn nothing_after_a_table_in_a_quote_gets_lost() {
+        let table = "> | a |\n> |---|\n> | b |\n";
+        for (rest, texts, count) in [
+            ("", &["line", "a", "b"][..], 1),
+            ("\n- c\n- d", &["line", "a", "b", "c", "d"], 2),
+            ("\n---\n\nc", &["line", "a", "b", "line", "c"], 2),
+            (">\n> c\n\n> d", &["line", "a", "b", "c", "line", "d"], 2),
+            ("\n| c |\n|---|\n\nd", &["line", "a", "b", "c", "d"], 2),
+        ] {
+            let text = table.to_owned() + rest;
+            assert_eq!(
+                shown(&text),
+                (texts.iter().map(|t| t.to_string()).collect(), count)
+            );
+        }
+        // Where something else goes on after the quote, there can't be another part.
+        let is_source = |text: &str| split_up(text, |_| None).is_none();
+        for text in [
+            "- > | a |\n  > |---|\n\n  b\n\n  - c\n- d",
+            "> - | a |\n>   |---|\n>\n> > b\n>\n> c\n\n- d",
+            "> > | a |\n> > |---|\n\nb",
+            "a[^1]\n\n> | b |\n> |---|\n\n[^1]: c",
+        ] {
+            assert!(is_source(text), "{text}");
+            assert_eq!(shown(text).1, 1);
+        }
+        for text in ["> > a\n>\n> | b |\n> |---|\n\nc", "- | a |\n  |---|\n\nb"] {
+            assert!(!is_source(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn quotes_that_only_look_like_alerts_are_shown() {
+        let shown = |text: &str| shown(text).0;
+        let tip = ["line", "\u{1f4a1}", "Tip", "a"];
+        assert_eq!(shown("> [!TIP]\n> a"), tip);
+        // (what else is in the same part doesn't matter)
+        for quote in ["- b", "- b [!NOTE]", &"b_".repeat(100)] {
+            assert_eq!(shown(&format!("> [!TIP]\n> a\n\n> {quote}"))[..4], tip);
+        }
         let long = shown(&("> [!TIP]\n> ".to_owned() + &"[a ".repeat(100)));
         assert_eq!(long[..3], ["line", "\u{1f4a1}", "Tip"]);
         // This one ended Cockpit.
@@ -1247,7 +1326,7 @@ mod tests {
         );
         // The viewer needed seconds for each frame of these.
         for start in [">".repeat(60_000), "> ".to_owned() + &"[^1]".repeat(60_000)] {
-            let parts = split_up(&(start + "[!NOTE]\n\n[^1]: a"), |_| None).unwrap();
+            let parts = split_up(&(start + "*[!NOTE]*\n\n[^1]: a"), |_| None).unwrap();
             assert!(parts[0].text.contains("[!NOTE]") && parts[0].no_alerts);
         }
     }
