@@ -400,7 +400,7 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme.separator))
         .fill(theme.surface)
-        .corner_radius(3)
+        .corner_radius(theme.round(3.0))
         .inner_margin(egui::Margin::symmetric(4, 0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().color(theme.text_dim))
@@ -416,7 +416,7 @@ pub fn paint_chip(ui: &Ui, theme: &Theme, right: f32, cy: f32, text: &str, color
     let rect = Rect::from_min_size(egui::pos2(right - size.x, cy - size.y / 2.0), size);
     ui.painter().rect(
         rect,
-        3,
+        theme.round(3.0),
         theme.surface,
         Stroke::new(1.0, theme.separator),
         egui::StrokeKind::Inside,

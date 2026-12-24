@@ -480,7 +480,7 @@ impl Glass {
         );
         Self {
             fills,
-            track: (theme.selection, parts.slider),
+            track: (theme.chosen_text(), parts.slider),
             thumbs: (
                 [&widgets.inactive, &widgets.hovered, &widgets.active]
                     .map(|look| (look.bg_fill, look.fg_stroke))
@@ -743,7 +743,9 @@ mod tests {
                 };
                 let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
                 assert_eq!(parts(&ctx), theme.parts);
-                let widgets = &ctx.global_style().visuals.widgets;
+                let visuals = &ctx.global_style().visuals;
+                assert_eq!(visuals.selection.bg_fill, theme.chosen_text());
+                let widgets = &visuals.widgets;
                 assert_ne!(
                     widgets.hovered.bg_stroke.color,
                     widgets.inactive.bg_stroke.color
@@ -766,10 +768,12 @@ mod tests {
                     parts.sidebar_row_hovered,
                     parts.sidebar_row_chosen,
                     parts.menu_row_hovered,
+                    parts.chosen_text,
                     theme.hover,
                     theme.alt_row,
                     theme.selection,
                     theme.separator,
+                    theme.text.gamma_multiply(0.08),
                 ] {
                     let part = glass.fills.iter().position(|fill| fill.color == flat);
                     assert_eq!(part, None, "{flat:?} {css}");
@@ -1053,31 +1057,43 @@ mod tests {
 
     #[test]
     fn a_slider_is_not_filled_behind_its_thumb() {
-        let ctx = egui::Context::default();
-        let css = ".settings-card button { border-radius: 99px; }";
-        let desktop = crate::desktop::DesktopSettings {
-            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
-            ..Default::default()
-        };
-        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
-        let slider = theme.parts.unwrap().slider;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
-        });
-        output.textures_delta.clear();
-        let (mut end, mut thumb) = (None, None);
-        for shape in output.shapes {
-            match shape.shape {
-                Shape::Rect(rect) if rect.fill == slider => end = Some(rect.rect.right()),
-                Shape::Circle(circle) => thumb = Some((circle.center.x, circle.radius)),
-                _ => {}
+        // egui fills it with the color behind chosen text, which isn't always the one behind files.
+        let other = ".theshell-settings { background: #000000; color: #ffffff; }
+            .theshell-menu, .titlebar, .settings-sidebar { background: #000000; }
+            entry { background: #606060; }";
+        let blue = crate::desktop::DesktopSettings::default().accent;
+        for (css, accent, same) in [
+            (".settings-card button { border-radius: 99px; }", blue, true),
+            (other, [255; 3], false),
+        ] {
+            let ctx = egui::Context::default();
+            let desktop = crate::desktop::DesktopSettings {
+                accent,
+                prefer_dark: Some(true),
+                shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+            assert_eq!(theme.chosen_text() == theme.selection, same);
+            let slider = theme.parts.unwrap().slider;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            });
+            output.textures_delta.clear();
+            let (mut end, mut thumb) = (None, None);
+            for shape in output.shapes {
+                match shape.shape {
+                    Shape::Rect(rect) if rect.fill == slider => end = Some(rect.rect.right()),
+                    Shape::Circle(circle) => thumb = Some((circle.center.x, circle.radius)),
+                    _ => {}
+                }
             }
+            let (end, (middle, radius)) = (end.unwrap(), thumb.unwrap());
+            assert!(
+                (middle..middle + radius).contains(&end),
+                "{end} {middle} {radius}"
+            );
         }
-        let (end, (middle, radius)) = (end.unwrap(), thumb.unwrap());
-        assert!(
-            (middle..middle + radius).contains(&end),
-            "{end} {middle} {radius}"
-        );
     }
 
     #[test]

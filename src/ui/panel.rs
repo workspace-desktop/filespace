@@ -1847,6 +1847,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().slider_width = slider_r.width();
+                // (not that of the rows)
+                ui.visuals_mut().selection.bg_fill = theme.chosen_text();
                 ui.add(
                     egui::Slider::new(&mut z, 16.0..=256.0)
                         .logarithmic(true)
@@ -2110,7 +2112,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         None => Stroke::new(1.0, theme.accent),
     };
     ui.painter()
-        .rect(fbox, 8.0, fill, border, StrokeKind::Inside);
+        .rect(fbox, theme.round(8.0), fill, border, StrokeKind::Inside);
     let active_filter = !tab.query.text.is_empty();
     ui.painter().text(
         pos2(fbox.left() + 15.0, cy),
@@ -2546,6 +2548,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
                 ui.label(RichText::new("No types in this folder").color(theme.text_dim));
             }

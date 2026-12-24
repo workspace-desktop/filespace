@@ -1468,7 +1468,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
     if let Some((id, chord, others)) = state.pending_bind.clone() {
         egui::Frame::new()
             .stroke(egui::Stroke::new(1.0, theme.warning))
-            .corner_radius(4)
+            .corner_radius(theme.round(4.0))
             .inner_margin(8)
             .show(ui, |ui| {
                 let names: Vec<&str> = others.iter().map(|o| o.label()).collect();
@@ -1575,7 +1575,7 @@ fn key_bindings(ui: &mut Ui, state: &mut OptionsState, theme: &Theme, q: &str) {
                                 },
                             ))
                             .fill(theme.surface)
-                            .corner_radius(3)
+                            .corner_radius(theme.round(3.0))
                             .inner_margin(egui::Margin::symmetric(5, 1))
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;

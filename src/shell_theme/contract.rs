@@ -567,7 +567,7 @@ impl<'a> Contract<'a> {
         if let Some((name, inside)) = function(text) {
             let all: Vec<_> = split(inside, ',').collect();
             let color = |i: usize| self.color(all.get(i)?, current, depth);
-            let number = |i: usize| all.get(i)?.trim().parse::<f32>().ok();
+            let number = |i: usize| number(all.get(i)?.trim());
             match name.as_str() {
                 "light-dark" => return color(usize::from(self.dark)),
                 "alpha" => {
@@ -699,10 +699,7 @@ impl<'a> Contract<'a> {
         let mut words = split(text, ' ').filter(|word| !word.is_empty());
         let color = self.color(words.next()?, current, DEPTH)?;
         let percent = words.next().and_then(|word| word.strip_suffix('%'));
-        Some((
-            percent.and_then(|p| Some(p.parse::<f32>().ok()? / 100.0)),
-            color,
-        ))
+        Some((percent.and_then(|p| Some(number(p)? / 100.0)), color))
     }
 
     fn shadow(&self, text: &str, current: Rgba) -> Option<BoxShadow> {
@@ -790,13 +787,18 @@ fn direction(text: &str) -> Option<f32> {
     }
     let units = [("deg", 1.0), ("grad", 0.9), ("turn", 360.0)];
     let unit = units.iter().find(|(unit, _)| text.ends_with(unit))?;
-    Some(text.strip_suffix(unit.0)?.parse::<f32>().ok()? * unit.1)
+    let degrees = number(text.strip_suffix(unit.0)?)? * unit.1;
+    degrees.is_finite().then_some(degrees)
 }
 
 fn length(text: &str) -> Option<f32> {
     let number = text.strip_suffix("px");
-    let length = number.or((text == "0").then_some(text))?.parse::<f32>();
-    length.ok().filter(|length| length.is_finite())
+    self::number(number.or((text == "0").then_some(text))?)
+}
+
+/// Not "nan" or "inf", which Rust would take.
+fn number(text: &str) -> Option<f32> {
+    text.parse().ok().filter(|number: &f32| number.is_finite())
 }
 
 /// The name in small letters and the inside of `name(inside)`.
@@ -1055,6 +1057,23 @@ mod tests {
         }
         // Nothing takes away what is there.
         assert_eq!(Rgba::CLEAR.on_top_of(color(0xffffffff)), Rgba::CLEAR);
+    }
+
+    #[test]
+    fn only_a_number_counts_as_one() {
+        for not in ["nan", "-inf", "1e99"] {
+            for made in ["alpha(#fff", "shade(#fff", "mix(#fff, #000"] {
+                let css = format!("a {{ background: {made}, {not}); }}");
+                assert_eq!(look(&css, "a").flat(), Rgba::CLEAR, "{css}");
+            }
+        }
+        for turns in ["nan", "inf", "1e38"] {
+            let css = format!("a {{ background: linear-gradient({turns}turn, #000 nan%, #fff); }}");
+            let Paint::Gradient(angle, stops) = &look(&css, "a").images[0] else {
+                panic!("no gradient");
+            };
+            assert_eq!((*angle, stops[0].0), (180.0, 0.0), "{turns}");
+        }
     }
 
     #[test]

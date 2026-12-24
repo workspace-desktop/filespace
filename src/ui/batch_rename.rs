@@ -874,7 +874,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             ui.push_id(("step", i), |ui| {
                 egui::Frame::new()
                     .fill(theme.surface)
-                    .corner_radius(4)
+                    .corner_radius(theme.round(4.0))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {

@@ -24,6 +24,9 @@ const CARD: &str = "window.theshell-settings > box.settings-card";
 const MENU: &str = "popover.theshell-menu";
 const LAUNCHER_ROW: &str = "window.theshell-launcher > list > row:hover";
 
+/// Tenths of the usual color for what is chosen. With less it could hardly be seen.
+const FAINTEST: u8 = 2;
+
 /// How those look before a theme changes them, like the style sheets of Workspace's programs.
 /// Cockpit gives the names with `--cockpit` their values.
 static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
@@ -142,6 +145,8 @@ pub struct Parts {
     pub sidebar_row_chosen: Color32,
     pub menu_row_hovered: Color32,
     pub menu_line: Color32,
+    /// Of text, also in a field. Files that are chosen can have a stronger color.
+    pub chosen_text: Color32,
 }
 
 pub fn path(config_home: &Path) -> PathBuf {
@@ -271,13 +276,22 @@ impl ShellTheme {
         let stock = Contract::new(vec![&STOCK, &below, &above], mode);
         let themed = Contract::new(vec![&STOCK, &below, &self.0, &above], mode);
 
-        // Text has to be read on a surface, and on a button of the stock look that is on it.
+        // What is chosen has this color, or a fainter one where that would hide the text.
+        let usual = Theme::system(dark, accent).selection;
+        let chosen = |tenths: u8| usual.gamma_multiply(f32::from(tenths) / 10.0);
+        let when_chosen = |tenths, below| on(rgba(chosen(tenths)), below);
+
+        // Text has to be read on a surface, also when it is chosen there, and on a button of the
+        // stock look that is on it.
         let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
         let stock_button = stock.look(&button("button.text-button")).flat();
         let stock_card = stock.look(CARD).flat();
+        let can_be_chosen = |text, below| {
+            let both = [below, when_chosen(FAINTEST, below)];
+            both.iter().all(|below| contrast(text, *below) >= 4.5)
+        };
         let carries = |text, surface: Color32| {
-            let both = [surface, on(stock_button, surface)];
-            both.iter().all(|color| contrast(text, *color) >= 4.5)
+            can_be_chosen(text, surface) && contrast(text, on(stock_button, surface)) >= 4.5
         };
         // The window has cards on it, and so do dialogs, which look like menus.
         let carries_cards =
@@ -344,9 +358,22 @@ impl ShellTheme {
             }
         };
         let control = |name: &str, least| look(windows, &button(name), &surfaces, least);
-        let field = control("entry", 4.5);
+        let field = surface(windows, &button("entry"), &|look| {
+            let on_it = |below: &Color32| can_be_chosen(text, hardest(text, look, *below));
+            surfaces.iter().all(on_it)
+        });
         let field_backs = surfaces.map(|below| hardest(text, &field, below));
-        let mut taken = vec![accent];
+        let all_backs = [surfaces, field_backs].concat();
+        let chosen_on = |below: &[Color32]| {
+            let on_it = |tenths, below| contrast(text, when_chosen(tenths, below)) >= 4.5;
+            let can_be_read = |tenths: &u8| below.iter().all(|below| on_it(*tenths, *below));
+            let strongest = (FAINTEST..=10).rev().find(can_be_read);
+            chosen(strongest.unwrap_or(FAINTEST))
+        };
+        // Much is drawn flat in a share of the text color.
+        const SHARES: usize = 100;
+        let shares = (1..=SHARES).map(|percent| text.gamma_multiply(percent as f32 / 100.0));
+        let mut taken: Vec<_> = shares.chain([accent]).collect();
         let mut part = |look: Look, below: Option<Color32>| {
             let flat = look.flat();
             let flat = below.map_or_else(|| color32(flat), |below| on(flat, below));
@@ -418,6 +445,7 @@ impl ShellTheme {
                 &[menu_back],
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
+            chosen_text: chosen_on(&all_backs),
             menu: part(menu, None),
         };
         // Its border tells a button in the accent color that the pointer is on it.
@@ -436,28 +464,20 @@ impl ShellTheme {
         theme.text = text;
         // It is also the border of the field that has the keyboard, which tells it from others.
         theme.selection_text = unlike(text, &mut borders);
-        let below = [surfaces, field_backs].concat();
-        theme.text_dim = readable(mix(text, back, 0.45), &below, text);
+        theme.text_dim = readable(mix(text, back, 0.45), &all_backs, text);
         theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
-        // Fainter, if the names of chosen files could not be read on it. But it has to be seen.
-        let chosen = |strength| theme.selection.gamma_multiply(strength);
-        let carries_names = |strength: &f32| {
-            let on_it = |below| on(rgba(chosen(*strength)), below);
-            surfaces
-                .iter()
-                .all(|below| contrast(text, on_it(*below)) >= 4.5)
-        };
-        let mut strengths = (2..=10).rev().map(|tenths| tenths as f32 / 10.0);
-        theme.selection = chosen(strengths.find(carries_names).unwrap_or(0.2));
+        theme.selection = chosen_on(&surfaces);
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
         // The light goes by colors, so what stays flat must not have that of a part.
+        taken.drain(..SHARES);
         for flat in [
             &mut parts.switch_thumb,
             &mut parts.sidebar_row_hovered,
             &mut parts.sidebar_row_chosen,
             &mut parts.menu_row_hovered,
+            &mut parts.chosen_text,
             &mut theme.hover,
             &mut theme.alt_row,
             &mut theme.selection,
@@ -850,7 +870,9 @@ mod tests {
             let accent = Color32::from_rgb(r, g, b);
             for dark in [true, false] {
                 let usual = Theme::system(dark, accent).selection;
-                assert_eq!(stock.theme(dark, accent).selection, usual, "{name}");
+                let theme = stock.theme(dark, accent);
+                assert_eq!(theme.selection, usual, "{name}");
+                assert_eq!(theme.chosen_text(), usual, "{name}");
             }
         }
         // The accent is lighter than the text, or just as light.
@@ -863,6 +885,46 @@ mod tests {
             let chosen = chosen(theme.selection);
             assert!(contrast(theme.selection_text, chosen) >= 4.5, "{chosen:?}");
             assert!(contrast(chosen, theme.bg) > 1.2, "{chosen:?} is seen");
+        }
+    }
+
+    #[test]
+    fn chosen_text_in_a_field_can_be_read() {
+        let usual = Theme::system(true, Color32::WHITE).selection;
+        // Text can be read on the last one, but not when it is chosen.
+        for (back, stays, fainter) in [
+            ("#101010", true, false),
+            ("#606060", true, true),
+            ("#707070", false, false),
+        ] {
+            let css = format!(
+                ".theshell-settings {{ background: #000000; color: #ffffff; }}
+                .theshell-menu, .titlebar, .settings-sidebar {{ background: #000000; }}
+                entry {{ background: {back}; }}"
+            );
+            let theme = ShellTheme::parse(&css).theme(true, Color32::WHITE);
+            let field = on(theme.parts.as_ref().unwrap().field.look.flat(), theme.bg);
+            assert_eq!(hex(field) == back, stays);
+            let chosen = on(rgba(theme.chosen_text()), field);
+            assert!(contrast(theme.text, chosen) >= 4.5, "{back}: {chosen:?}");
+            assert!(contrast(chosen, field) > 1.05, "{back}: {chosen:?} is seen");
+            // The files are not in a field.
+            assert_eq!(theme.selection, usual);
+            assert_eq!(theme.chosen_text() != usual, fainter, "{back}");
+        }
+        // Text can be read on this card, and on a button there. In a field of the stock look it could
+        // just not be read when it is chosen, so that has the color of the window.
+        let css = ".theshell-settings, .theshell-menu { background: #000000; color: #ffffff; }
+            .settings-card { background: #686868; }";
+        let theme = ShellTheme::parse(css).theme(true, Color32::WHITE);
+        let parts = theme.parts.as_ref().unwrap();
+        let card = Color32::from_gray(0x68);
+        assert_eq!(parts.card.look.flat(), rgba(card));
+        assert_eq!(parts.field.look.flat(), rgba(Color32::BLACK));
+        for below in [Color32::BLACK, card] {
+            let chosen = on(rgba(theme.chosen_text()), below);
+            assert!(contrast(theme.text, chosen) >= 4.5, "{chosen:?}");
+            assert!(contrast(chosen, below) > 1.05, "{chosen:?} is seen");
         }
     }
 

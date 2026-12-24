@@ -89,6 +89,12 @@ impl Theme {
         parts.map_or(self.selection, |parts| parts.sidebar_row_chosen)
     }
 
+    /// Behind text that is chosen, and in the part of a slider before its thumb.
+    pub fn chosen_text(&self) -> Color32 {
+        let parts = self.parts.as_ref();
+        parts.map_or(self.selection, |parts| parts.chosen_text)
+    }
+
     pub fn cockpit_dark() -> Theme {
         Theme {
             name: "Cockpit Dark".into(),
@@ -662,7 +668,7 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.hyperlink_color = t.accent;
     v.warn_fg_color = t.warning;
     v.error_fg_color = t.error;
-    v.selection.bg_fill = t.selection;
+    v.selection.bg_fill = t.chosen_text();
     v.selection.stroke = Stroke::new(1.0, t.selection_text);
     v.text_cursor.stroke = Stroke::new(2.0, t.cursor);
     v.striped = cfg.alternating_rows;
