@@ -743,9 +743,11 @@ pub fn show_on_windows(p: &Path) {
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
 /// `system.*` attributes. `security.*` (SELinux/SMACK labels, capabilities) and `trusted.*`
 /// are attempted but failures are expected for unprivileged users and policy-dependent, so
-/// they are not reported.
+/// they are not reported. Nor are the ACLs of NFS 4: a server lists one for every file, even if
+/// it only says what the permission bits do, and other drives don't take them.
 fn matters(name: &[u8]) -> bool {
-    name.starts_with(b"user.") || name.starts_with(b"system.")
+    let is_from_nfs = name.starts_with(b"system.nfs4_");
+    name.starts_with(b"user.") || name.starts_with(b"system.") && !is_from_nfs
 }
 
 /// Copy all extended attributes from `src` to `dst`. Returns a human-readable warning per
@@ -1156,6 +1158,18 @@ pub mod tests {
         OUTDATED.lock().unwrap().push(gone);
         let error = LastLook::default().at(&a).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn only_a_real_loss_is_reported() {
+        for (name, is_reported) in [
+            ("user.comment", true),
+            ("system.posix_acl_access", true),
+            ("system.nfs4_acl", false),
+            ("security.selinux", false),
+        ] {
+            assert_eq!(matters(name.as_bytes()), is_reported, "{name}");
+        }
     }
 
     #[test]
