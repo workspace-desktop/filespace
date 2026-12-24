@@ -25,6 +25,7 @@
 //! terminal, no input but the archive) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -247,8 +248,12 @@ fn extract_with(
     if !fs::metadata(&dest_parent).is_ok_and(|m| m.is_dir()) {
         return Err(format!("“{}” is not a folder", dest_parent.display()));
     }
-    let stem = archive_stem(&archive);
     let split = split_set(&archive, chosen)?;
+    let stem = match (&split, rar_part(&display)) {
+        // (it is only called like a volume)
+        (None, Some((before, number, _))) => format!("{before}{number}"),
+        _ => archive_stem(&archive),
+    };
     let volumes = Tools {
         sevenz: tools.sevenz.clone(),
         unrar: tools.unrar.clone(),
@@ -505,6 +510,48 @@ fn rar_part(name: &str) -> Option<(&str, &str, &str)> {
 }
 const PART: &str = ".part";
 
+/// How many digits the numbers of a set have at least, if this one tells: "12" can be from the one
+/// with "1" and from the one with "01".
+fn least_digits(number: &str) -> Option<usize> {
+    (number.len() == 1 || number.starts_with('0')).then_some(number.len())
+}
+
+/// Whether this is an archive by itself that is only called like a volume.
+fn is_single(rar: &Path) -> bool {
+    let file = super::launch::open_regular_file(rar);
+    file.is_ok_and(|file| is_volume(&file) == Some(false))
+}
+
+/// Whether RAR wrote this file as one of several, if its first header tells. That can be encrypted.
+fn is_volume(rar: &File) -> Option<bool> {
+    let mut start = [0; 100];
+    let len = rar.read_at(&mut start, 0).ok()?;
+    let start = &start[..len];
+    // up to RAR 4: a checksum, the type of the header, and what it says about the archive
+    if let Some(header) = start.strip_prefix(b"Rar!\x1a\x07\0") {
+        return match header {
+            [_, _, 0x73, about, ..] => Some(about & 1 != 0),
+            _ => None,
+        };
+    }
+    // after another one: numbers with 7 bits in each byte, and whether more follow
+    let mut header = start.strip_prefix(b"Rar!\x1a\x07\x01\0")?.get(4..)?;
+    let mut number = || {
+        let last = header.iter().position(|b| b & 0x80 == 0)?;
+        let (bytes, rest) = header.split_at(last + 1);
+        header = rest;
+        let bits = bytes.iter().rev().map(|b| u64::from(b & 0x7f));
+        Some(bits.fold(0, |n, bits| n << 7 | bits))
+    };
+    let (_size, kind, has) = (number()?, number()?, number()?);
+    if has & 1 != 0 {
+        // the size of what follows this header
+        number()?;
+    }
+    let about = number()?;
+    (kind == 1).then_some(about & 1 != 0)
+}
+
 /// Only one part of each split archive: any of them stands for all.
 pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
     // What all names of a set have, and how many digits the numbers in them have at least.
@@ -512,10 +559,8 @@ pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
         let name = p.file_name()?.to_str()?;
         let (all_have, digits) = match (numbered_part(name), rar_part(name)) {
             (Some((whole, _)), _) => (format!("{whole}/"), Some(3)),
-            (_, Some((before, digits, after))) => {
-                // ("part12" can be from the set with "part1" and from the one with "part01")
-                let least = (digits.len() == 1 || digits.starts_with('0')).then_some(digits.len());
-                (format!("{before}/{after}"), least)
+            (_, Some((before, number, after))) if !is_single(p) => {
+                (format!("{before}/{after}"), least_digits(number))
             }
             _ => return None,
         };
@@ -536,9 +581,6 @@ pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
     archives
 }
 
-/// The files in a folder that can be parts, and whether they are links.
-type Files = std::collections::HashMap<String, bool>;
-
 /// How the parts of an archive are called: a number with so many digits, or more, between these. A
 /// program that has one of them finds the next one by that.
 #[derive(Clone, Copy)]
@@ -558,11 +600,6 @@ impl Names<'_> {
         let rest = name.strip_prefix(self.before)?;
         let n = rest.strip_suffix(self.after)?.parse().ok()?;
         (self.name(n) == name).then_some(n)
-    }
-
-    fn of(self, files: &Files) -> impl Iterator<Item = (u32, &String)> {
-        let parts = files.keys().map(move |file| (self.number(file), file));
-        parts.filter_map(|(n, file)| Some((n?, file)))
     }
 }
 
@@ -598,6 +635,10 @@ impl Split {
                         return Err(CANCELED.into());
                     }
                     let (part, private) = open_part(from, name)?;
+                    // (a program that starts with it wouldn't miss the others)
+                    if is_volume(&part) == Some(false) {
+                        return Err(format!("“{}” is another archive", name.to_string_lossy()));
+                    }
                     whole.private |= private;
                     whole.add(name, part)?;
                 }
@@ -615,19 +656,12 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
     let (numbered, rar) = (numbered_part(name), rar_part(name));
     let zip = numbered.is_none() && rar.is_none();
     let (before, digits, after) = match (numbered, rar, kind_of_name(name)) {
-        (Some((whole, _)), ..) => (&name[..whole.len() + ".".len()], 3..=3, ""),
-        // "part12" is from a set that starts with "part1", or with "part01".
-        (_, Some((before, number, after)), _) => {
-            let least = if number.starts_with('0') {
-                number.len()
-            } else {
-                1
-            };
-            (before, least..=number.len(), after)
-        }
+        (Some((whole, _)), ..) => (&name[..whole.len() + ".".len()], Some(3), ""),
+        (_, Some(_), _) if is_single(archive) => return Ok(None),
+        (_, Some((before, number, after)), _) => (before, least_digits(number), after),
         // "photos.z01", …, "photos.zip"
         // (.z01 isn't taken for an archive by itself: .z64 and .z80 are also games)
-        (.., Some((Kind::Zip, _))) => (&name[..name.len() - "ip".len()], 2..=2, ""),
+        (.., Some((Kind::Zip, _))) => (&name[..name.len() - "ip".len()], Some(2), ""),
         _ => return Ok(None),
     };
     let names = |digits| Names {
@@ -651,35 +685,54 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
         // (to ask a network drive about each file can take long)
         let kind = (name.starts_with(before) && name.ends_with(after)).then(|| e.file_type());
         let kind = kind?.ok()?;
-        (kind.is_file() || kind.is_symlink()).then_some((name, kind.is_symlink()))
+        (kind.is_file() || kind.is_symlink()).then_some(name)
     };
-    let files: Files = entries.flatten().filter_map(can_be_part).collect();
-    let first = |names: &Names| files.contains_key(&names.name(1));
-    let sets = digits.map(names);
-    let mut there = sets.clone().filter(first);
-    let set = match (there.next(), there.next()) {
-        (Some(one), Some(other)) => {
-            let [one, other] = [one, other].map(|names| names.name(1));
+    let files: BTreeSet<String> = entries.flatten().filter_map(can_be_part).collect();
+    // The sets of volumes there, by how many digits the numbers of each have at least, with the
+    // first name that tells.
+    let mut sets = BTreeMap::new();
+    for file in &files {
+        if let Some((start, number, end)) = rar_part(file)
+            && let Some(digits) = least_digits(number)
+            && (start, end) == (before, after)
+        {
+            sets.entry(digits).or_insert(file);
+        }
+    }
+    let most = rar.map_or(0, |(_, number, _)| number.len());
+    let mut can_be = sets.range(..=most);
+    let digits = match (digits, can_be.next(), can_be.next()) {
+        (Some(digits), ..) => digits,
+        (_, Some((_, one)), Some((_, other))) => {
             return Err(format!(
-                "“{one}” and “{other}” are the first parts of two archives. Choose one of them"
+                "“{one}” and “{other}” are parts of two archives. Choose one of them"
             ));
         }
-        (Some(only), _) => only,
-        _ => sets.max_by_key(|names| names.of(&files).count()).unwrap(),
+        (_, Some((digits, _)), _) => *digits,
+        _ => most,
     };
+    let set = names(digits);
     // (`split` counts from 0 unless told otherwise)
-    let start = u32::from(numbered.is_none() || !files.contains_key(&set.name(0)));
-    let parts = set.of(&files).filter(|(n, _)| *n >= start);
-    let mut parts: std::collections::BTreeMap<_, _> = parts.collect();
+    let start = u32::from(numbered.is_none() || !files.contains(&set.name(0)));
+    let numbers = files
+        .iter()
+        .filter_map(|file| Some((set.number(file)?, file)));
+    let mut parts: BTreeMap<_, _> = numbers.filter(|(n, _)| *n >= start).collect();
+    let missing = |n| Err(format!("“{}” is missing", set.name(n)));
     if zip {
-        // (an old .z01 can be beside a whole .zip)
-        let whole = || {
-            let own = super::launch::open_regular_file(&inside(&folder).join(name));
-            let end = own.and_then(|file| zip_end(&file)).ok().flatten();
-            end.is_some_and(|end| end[4..6] == [0, 0])
-        };
-        if !parts.contains_key(&1) || whole() {
-            return Ok(None);
+        let own = super::launch::open_regular_file(&inside(&folder).join(name));
+        match own.and_then(|file| zip_end(&file)).ok().flatten() {
+            // (an old .z01 can be beside it)
+            Some(ZipEnd { disk: 0, .. }) => return Ok(None),
+            // It says how many are before it, unless they were put together to this one.
+            Some(ZipEnd { disk, own: true }) if disk != u16::MAX => {
+                let mut before = 1..=disk.into();
+                if let Some(n) = before.find(|n| !parts.contains_key(n)) {
+                    return missing(n);
+                }
+            }
+            _ if !parts.contains_key(&1) => return Ok(None),
+            _ => {}
         }
     }
     // Someone else could have put another folder in the place of the one it was chosen in.
@@ -692,16 +745,11 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
     let gap = (start..).zip(&parts).find(|(n, (k, _))| n != *k);
     if let Some((n, (_, next))) = gap {
         // What comes then can be from another set: "part10" from the one with "part01".
-        let mut others = (1..10).filter(|digits| *digits != set.digits).map(names);
-        let from = |other: Names| first(&other) && other.number(next).is_some();
-        if rar.is_none() || !others.any(from) {
-            return Err(format!("“{}” is missing", set.name(n)));
+        let mut others = sets.keys().filter(|other| **other != digits);
+        if !others.any(|other| names(*other).number(next).is_some()) {
+            return missing(n);
         }
         parts.split_off(&n);
-    }
-    // Someone else could have put a link to a file here that only the user may read.
-    if let Some(link) = parts.values().find(|part| files[**part]) {
-        return Err(format!("“{link}” is only a link"));
     }
     let parts: Vec<OsString> = parts.into_values().map(Into::into).collect();
     if !zip && !parts.iter().any(|part| part == name) {
@@ -834,7 +882,10 @@ fn open_part(from: &File, name: &OsStr) -> Result<(File, bool), String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(inside(from).join(name))
-        .map_err(unreadable)?;
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => format!("“{}” is only a link", name.to_string_lossy()),
+            _ => unreadable(e),
+        })?;
     let meta = part.metadata().map_err(unreadable)?;
     // (what was in an empty one, after a failed download for example, isn't always missed)
     if !meta.is_file() || meta.len() == 0 {
@@ -900,24 +951,33 @@ fn unreadable(e: io::Error) -> String {
     format!("Could not read the parts: {e}")
 }
 
-/// The record that ends a zip. Without it, bsdtar doesn't miss the list of files before it, which also
-/// says which of them are links or programs.
-fn zip_end(zip: &File) -> io::Result<Option<[u8; 22]>> {
+/// The record that ends a zip.
+#[derive(Debug, PartialEq)]
+struct ZipEnd {
+    /// Which volume this is, from 0.
+    disk: u16,
+    /// Its list of files is where the record says. It isn't after volumes were put together.
+    own: bool,
+}
+
+/// How a zip ends. If it doesn't, bsdtar doesn't miss the list of files, which also says which of them
+/// are links or programs.
+fn zip_end(zip: &File) -> io::Result<Option<ZipEnd>> {
     let len = zip.metadata()?.len();
     // (a comment can follow it, whose length is its last field)
     let mut end = vec![0; len.min(22 + u64::from(u16::MAX)) as usize];
     let start = len - end.len() as u64;
     zip.read_exact_at(&mut end, start)?;
     let mut records = end.array_windows().enumerate().rev();
-    let own = |&(at, record): &(usize, &[u8; 22])| {
-        let number = |at: usize| u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
-        let comment = u16::from_le_bytes([record[20], record[21]]);
-        // One in the middle is from another zip in this one, unless the list ends right before it.
-        let list_ends = u64::from(number(12)) + u64::from(number(16));
-        record.starts_with(b"PK\x05\x06")
-            && (at + 22 + usize::from(comment) == end.len() || list_ends == start + at as u64)
-    };
-    Ok(records.find(own).map(|(_, record)| *record))
+    Ok(records.find_map(|(at, record): (usize, &[u8; 22])| {
+        let short = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
+        let long = |at: usize| u64::from(short(at)) | u64::from(short(at + 2)) << 16;
+        let own = long(12) + long(16) == start + at as u64;
+        // One in the middle is from another zip in this one, unless its list ends right before it.
+        let ends = own || at + 22 + usize::from(short(20)) == end.len();
+        let disk = short(4);
+        (record.starts_with(b"PK\x05\x06") && ends).then_some(ZipEnd { disk, own })
+    }))
 }
 
 /// Whether a tar stops before the empty block that ends it. `false` too if it can't be told, because
@@ -1010,14 +1070,15 @@ fn extended_size(mut text: &[u8]) -> Option<u64> {
 
 impl Drop for Whole {
     fn drop(&mut self) {
-        let remove = |folder: &Path, made| {
-            let _ = super::ops_ident::remove_dir_tree(folder, Some(made), true);
-        };
-        remove(&self.folder, self.made);
-        if let Some((folder, made)) = &self.joined {
+        if self.joined.is_some() {
             // (nothing of it stays if someone else moved the folder)
             let _ = self.files.first().map(|file| file.set_len(0));
-            remove(folder, *made);
+        }
+        // A network drive keeps a file that is still open under another name, and so the folder.
+        self.files.clear();
+        let joined = self.joined.as_ref().map(|(folder, made)| (folder, *made));
+        for (folder, made) in joined.into_iter().chain([(&self.folder, self.made)]) {
+            let _ = super::ops_ident::remove_dir_tree(folder, Some(made), true);
         }
     }
 }
@@ -2365,6 +2426,117 @@ mod tests {
           \x02\xd7\xd3%x\0\x01\x08trip.txto three\x19\xb2:5\x03\x05\0\0",
     ];
 
+    /// Two that are no volumes: "one.txt", and "two.txt" with "three.txt".
+    const SINGLE_RARS: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\x01\0\xc5\x1a32\x03\x01\0\0q6\xe1\xa7\x16\x02\x02\x03\x04\x03\xa4\x83\
+          \x02\xf1\x86lz\0\x01\x07one.txtone\x19\xb2:5\x03\x05\0\0",
+        b"Rar!\x1a\x07\x01\0\xc5\x1a32\x03\x01\0\0\x86u\xd9R\x16\x02\x02\x03\x04\x03\xa4\x83\
+          \x02f\x8a\xca\x11\0\x01\x07two.txttwo\xfa\xc9\xa1\xf1\x18\x02\x02\x05\x04\x05\xa4\x83\
+          \x02\xf5\xd8\xc5F\0\x01\x09three.txtthree\x19\xb2:5\x03\x05\0\0",
+    ];
+
+    /// "trip.part1.rar" can also be what someone called the first of two archives.
+    #[test]
+    fn archives_called_like_volumes_are_extracted_by_themselves() {
+        let d = tmpdir("single-rars");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        let both = ["trip.part1.rar", "trip.part2.rar"].map(|name| d.join(name));
+        fs::create_dir(&out).unwrap();
+        for (path, rar) in both.iter().zip(SINGLE_RARS) {
+            fs::write(path, rar).unwrap();
+        }
+        assert_eq!(one_per_set(both.to_vec()), both);
+        let all = available_tools();
+        for (sevenz, unrar) in [(all.sevenz.clone(), None), (None, all.unrar.clone())] {
+            let tools = Tools {
+                sevenz,
+                unrar,
+                ..Default::default()
+            };
+            if !tools.can_extract(&both[0]) {
+                continue;
+            }
+            for (path, found) in both.iter().zip(["one.txt", "trip.part2"]) {
+                let got = extract_with(&tools, path, &out, &no).unwrap();
+                assert_eq!(got, out.join(found));
+            }
+            assert_eq!(names(&out.join("trip.part2")), ["three.txt", "two.txt"]);
+            fs::remove_dir_all(&out).unwrap();
+            fs::create_dir(&out).unwrap();
+        }
+        for (path, rar) in both.iter().zip(RAR) {
+            fs::write(path, rar).unwrap();
+        }
+        assert_eq!(one_per_set(both.to_vec()), both[..1]);
+        let [one, two] = &both;
+        fs::write(one, SINGLE_RARS[0]).unwrap();
+        let e = split_set(two).unwrap().unwrap().whole(&out, &no).err();
+        assert_eq!(e.as_deref(), Some("“trip.part1.rar” is another archive"));
+
+        for (start, volume) in [
+            (RAR[0], Some(true)),
+            (RAR[1], Some(true)),
+            (SINGLE_RARS[0], Some(false)),
+            // with more behind the header, 128 bytes long
+            (
+                b"Rar!\x1a\x07\x01\0----\x05\x01\x01\x80\x01\x01",
+                Some(true),
+            ),
+            (
+                b"Rar!\x1a\x07\x01\0----\x05\x01\x01\x80\x01\x04",
+                Some(false),
+            ),
+            // encrypted
+            (b"Rar!\x1a\x07\x01\0----\x21\x04\0\0\0\x0f", None),
+            // RAR 4
+            (b"Rar!\x1a\x07\0Zns\x11\x01\x0d\0\0\0\0\0\0\0", Some(true)),
+            (
+                b"Rar!\x1a\x07\0\xcf\x90s\x10\x01\x0d\0\0\0\0\0\0\0",
+                Some(false),
+            ),
+            (b"Rar!\x1a\x07\0--t\x11\x01", None),
+            // cut, or something else
+            (b"Rar!\x1a\x07\x01\0----\x03\x01", None),
+            (b"Rar!\x1a\x07\x01\0----\x03\x01\0\x81", None),
+            (b"Rar!\x1a\x07\0--s", None),
+            (b"Rar!", None),
+            (b"", None),
+        ] {
+            fs::write(one, start).unwrap();
+            assert_eq!(is_volume(&File::open(one).unwrap()), volume, "{start:?}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A network drive keeps a deleted file that is still open under another name, and the folder
+    /// that it is in could not be deleted.
+    #[test]
+    fn joined_parts_are_closed_before_they_are_deleted() {
+        use notify::event::{AccessKind, AccessMode, EventKind};
+        use notify::{RecursiveMode, Watcher};
+        let d = tmpdir("closed-first");
+        fs::write(d.join("a.tar.001"), "x").unwrap();
+        let (from, parts) = (File::open(&d).unwrap(), ["a.tar.001".into()]);
+        let whole = Whole::joined(&from, &parts, &d, &AtomicBool::new(false)).unwrap();
+        let (joined, _) = whole.joined.clone().unwrap();
+        let (sender, events) = std::sync::mpsc::channel();
+        let mut watcher = notify::recommended_watcher(sender).unwrap();
+        watcher.watch(&joined, RecursiveMode::NonRecursive).unwrap();
+        drop(whole);
+        let mut closed = false;
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(30)).unwrap();
+            match event.unwrap().kind {
+                EventKind::Access(AccessKind::Close(AccessMode::Write)) => closed = true,
+                EventKind::Remove(_) => break,
+                _ => {}
+            }
+        }
+        assert!(closed);
+        assert_eq!(names(&d), ["a.tar.001"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn volumes_are_read_as_they_were_found() {
         let d = tmpdir("rar-volumes");
@@ -2531,11 +2703,23 @@ mod tests {
         assert_eq!(split_set(&p("z.zip")), Err("“z.z02” is missing".into()));
         fs::write(p("z.z02"), "x").unwrap();
         assert_eq!(split_set(&p("z.zip")), set("z.zip", "z.z03"));
-        // the .zip is the last volume, or a whole one beside an old volume
-        for (disk, expected) in [(1, set("w.zip", "w.z01")), (0, Ok(None))] {
+        // the last volume says how many are before it
+        let missing = |name| Err(format!("“{name}” is missing"));
+        for (disk, list_end, alone, beside_one) in [
+            // (an old .z01 can be beside a whole one)
+            (0, 0, Ok(None), Ok(None)),
+            (1, 0, missing("w.z01"), set("w.zip", "w.z01")),
+            (2, 0, missing("w.z01"), missing("w.z02")),
+            // put together to one: its list isn't where it says any more
+            (1, 1, Ok(None), set("w.zip", "w.z01")),
+            // the number is somewhere else
+            (u16::MAX, 0, Ok(None), set("w.zip", "w.z01")),
+        ] {
+            fs::write(p("w.zip"), end_of_zip(disk, list_end, "")).unwrap();
+            assert_eq!(split_set(&p("w.zip")), alone, "{disk} {list_end}");
             fs::write(p("w.z01"), "x").unwrap();
-            fs::write(p("w.zip"), end_of_zip(disk, 0, "")).unwrap();
-            assert_eq!(split_set(&p("w.zip")), expected, "{disk}");
+            assert_eq!(split_set(&p("w.zip")), beside_one, "{disk} {list_end}");
+            fs::remove_file(p("w.z01")).unwrap();
         }
         // a folder that can be entered, but not listed
         let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
@@ -2561,6 +2745,10 @@ mod tests {
             let no = AtomicBool::new(false);
             let got = extract(&p("a.zip"), &p("out"), &no).unwrap();
             assert!(fs::read(got).unwrap() == noise);
+            for name in ["a.z03", "a.z01"] {
+                fs::remove_file(p(name)).unwrap();
+                assert_eq!(split_set(&p("a.zip")), missing(name));
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -2568,8 +2756,8 @@ mod tests {
     /// After splitting an archive once more, there can be two sets with the same numbers.
     #[test]
     fn sets_with_similar_names_are_not_mixed() {
-        let two = "“a.part1.rar” and “a.part01.rar” are the first parts of two archives. \
-                   Choose one of them";
+        let two = "“a.part1.rar” and “a.part01.rar” are parts of two archives. Choose one of them";
+        let cut = "“a.part1.rar” and “a.part02.rar” are parts of two archives. Choose one of them";
         for (there, chosen, expected) in [
             ("1 2 01 02", "1", Ok("1 2")),
             ("1 2 01 02", "01", Ok("01 02")),
@@ -2578,6 +2766,13 @@ mod tests {
             // "10" can be from both
             ("1 2 01 02 03 04 05 06 07 08 09 10", "1", Ok("1 2")),
             ("1 2 01 02 03 04 05 06 07 08 09 10", "10", Err(two)),
+            // also without the first one of the second
+            (
+                "1 2 3 4 5 6 7 8 9 02 03 04 05 06 07 08 09 10",
+                "10",
+                Err(cut),
+            ),
+            ("1 02 03 04 05 06 07 08 09 10", "1", Ok("1")),
             (
                 "01 02 03 04 05 06 07 08 09 10",
                 "10",
@@ -2590,6 +2785,7 @@ mod tests {
                 "10",
                 Err("“a.part01.rar” is missing"),
             ),
+            ("10 11", "10", Err("“a.part01.rar” is missing")),
             ("1 2 10", "10", Err("“a.part3.rar” is missing")),
             // and "3" only from the first
             ("1 3 01 02 10", "1", Err("“a.part2.rar” is missing")),
@@ -2616,9 +2812,10 @@ mod tests {
     }
 
     /// The last record of a zip that has its list of files in front of it, up to `list_end`.
-    fn end_of_zip(disk: u8, list_end: u32, comment: &str) -> Vec<u8> {
+    fn end_of_zip(disk: u16, list_end: u32, comment: &str) -> Vec<u8> {
         let mut end = b"PK\x05\x06".to_vec();
-        end.extend([disk, 0, 0, 0, 0, 0, 0, 0]);
+        end.extend(disk.to_le_bytes());
+        end.extend([0; 6]);
         end.extend(list_end.min(1).to_le_bytes());
         end.extend((list_end - list_end.min(1)).to_le_bytes());
         end.extend((comment.len() as u16).to_le_bytes());
@@ -2668,12 +2865,14 @@ mod tests {
             ("", "more", 100),
             ("a comment", "more", 100_000),
         ] {
-            let end = end_of_zip(0, before, comment);
-            let zip = [&vec![b'x'; before as usize][..], &end, behind.as_bytes()].concat();
-            assert_eq!(found(&zip).as_ref().map(|end| &end[..]), Some(&end[..22]));
+            let end = |own| Some(ZipEnd { disk: 0x102, own });
+            let record = end_of_zip(0x102, before, comment);
+            let zip = [&vec![b'x'; before as usize][..], &record, behind.as_bytes()].concat();
+            assert_eq!(found(&zip), end(true));
             // something in front of it can make it a program that unpacks itself
             let program = [b"x", &zip[..]].concat();
-            assert_eq!(found(&program).is_some(), behind.is_empty());
+            let fine = behind.is_empty();
+            assert_eq!(found(&program), if fine { end(false) } else { None });
             // but this is only the end of another zip in it
             assert_eq!(found(&[&program[..], b"more"].concat()), None);
         }

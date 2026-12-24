@@ -653,6 +653,10 @@ fn what(paths: &[PathBuf]) -> String {
     }
 }
 
+fn extracting(archives: &[PathBuf]) -> String {
+    format!("Extracting {}", what(archives))
+}
+
 fn title_for(task: &Task, undo: bool) -> String {
     let t = match task {
         Task::Req(r) => match r {
@@ -677,7 +681,7 @@ fn title_for(task: &Task, undo: bool) -> String {
             OpRequest::FromTemplate { template, .. } => {
                 format!("Creating “{}”", display_name(template))
             }
-            OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
+            OpRequest::Extract { archives, .. } => extracting(archives),
             OpRequest::Convert { jobs } => match jobs.as_slice() {
                 [one] => format!("Converting “{}”", display_name(&one.source)),
                 many => format!("Converting {} files", many.len()),
@@ -2677,6 +2681,9 @@ impl<'a> Runner<'a> {
                 dest_dir.display()
             ));
         }
+        // (it asks the files, which can take long)
+        let archives = archive::one_per_set(archives.to_vec());
+        self.st.title = extracting(&archives);
         self.st.total_items += archives.len() as u64;
         let sizes: Vec<u64> = archives
             .iter()
@@ -5183,6 +5190,43 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert_eq!(d.state, JobState::Completed);
         assert!(!t.p("out/Pack").exists());
         assert!(dest.exists());
+    }
+
+    #[test]
+    fn several_parts_of_an_archive_are_one() {
+        let Some(format) = archive_format() else {
+            return;
+        };
+        let t = TempDir::new("arcparts");
+        write(&t.p("one.txt"), "1");
+        fs::create_dir(t.p("out")).unwrap();
+        let mut s = svc();
+        let whole = t.p(&format!("set{}", format.extension()));
+        let compress = OpRequest::Compress {
+            sources: vec![t.p("one.txt")],
+            dest: whole.clone(),
+            format,
+        };
+        assert_eq!(run(&mut s, compress).state, JobState::Completed);
+        let bytes = fs::read(&whole).unwrap();
+        let (one, two) = bytes.split_at(bytes.len() / 2);
+        let parts = [("001", one), ("002", two)].map(|(n, bytes)| {
+            let part = t.p(&format!("set{}.{n}", format.extension()));
+            fs::write(&part, bytes).unwrap();
+            part
+        });
+        let d = run(
+            &mut s,
+            OpRequest::Extract {
+                archives: parts.to_vec(),
+                dest_dir: t.p("out"),
+            },
+        );
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(d.created, vec![t.p("out/one.txt")]);
+        assert_eq!((d.status.total_items, d.status.done_items), (1, 1));
+        let title = format!("Extracting “{}”", display_name(&parts[0]));
+        assert_eq!(d.status.title, title);
     }
 
     #[test]
