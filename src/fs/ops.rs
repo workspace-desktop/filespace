@@ -3303,6 +3303,13 @@ fn is_temp_name(p: &Path) -> bool {
     name.is_some_and(|name| temp_name_owner(name).is_some())
 }
 
+/// Whether this run of Cockpit has made that name up. Nobody else uses it then.
+fn is_own_temp_name(p: &Path) -> bool {
+    let name = p.file_name().and_then(|name| name.to_str());
+    let owner = name.and_then(temp_name_owner);
+    owner.is_some_and(|(pid, n)| pid == std::process::id() && n >= first_number())
+}
+
 /// `renameat2(RENAME_NOREPLACE)`, or on file systems without that flag (NFS, sshfs and other FUSE
 /// file systems) the fallback below.
 fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
@@ -3377,10 +3384,11 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
             _ => Err(e),
         };
     }
-    // remove the old name only if it still is the object we just linked (nobody else uses names like
-    // our temporary ones)
+    #[cfg(test)]
+    tests::meanwhile(from);
+    // remove the old name only if it still is the object we just linked
     let number = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
-    let removed = if is_temp_name(from) {
+    let removed = if is_own_temp_name(from) {
         fs::remove_file(from)
     } else {
         match (number(from), number(to)) {
@@ -3417,7 +3425,7 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
     }
     if fs::rename(&old, &new).is_err() {
         // (such as a folder, which has replaced the file)
-        if rename_to_free(&old, from).is_ok() {
+        if give_back(&old, from).is_ok() {
             let _ = fs::remove_file(&new);
         }
     } else if fs::remove_file(&old).is_ok() {
@@ -3425,9 +3433,22 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
         let _ = fs::remove_file(&new);
     } else {
         // another one, which has replaced `new`
-        let _ = rename_to_free(&new, from);
+        let _ = give_back(&new, from);
     }
     Ok(())
+}
+
+/// Give what another program has saved its name back. If that program has already saved the next version
+/// there, it gets a name like a copy has, so that it doesn't stay hidden.
+fn give_back(item: &Path, name: &Path) -> io::Result<()> {
+    match rename_to_free(item, name) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        result => return result,
+    }
+    let is_dir = fs::symlink_metadata(item)?.is_dir();
+    let dir = name.parent().unwrap_or(Path::new("/"));
+    let name = name.file_name().unwrap_or_default().to_string_lossy();
+    rename_to_free(item, &copy_name(dir, &name, is_dir))
 }
 
 /// Rename `from` to `to`, where this process has just created an empty item. If that isn't there
@@ -5332,8 +5353,20 @@ mod tests {
         fs::create_dir(t.p("c")).unwrap();
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert!(t.p("c").is_dir() && read(&t.p("c2")) == "A" && names() == "b c c2");
+        // or gets another name if its own is taken once more
+        KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 1));
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(t.p("c (copy)").is_dir() && names() == "b c (copy) c2");
+        fs::remove_dir(t.p("c (copy)")).unwrap();
+        write(&t.p("c"), "X");
+        KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 1));
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert_eq!(
+            (read(&t.p("c (copy)")), names()),
+            ("X".into(), "b c (copy) c2".into())
+        );
         // the old name can be gone already
-        fs::remove_dir(t.p("c")).unwrap();
+        fs::remove_file(t.p("c (copy)")).unwrap();
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert_eq!((read(&t.p("c2")), names()), ("A".into(), "b c2".into()));
         // it stays the only one if it can't be removed
@@ -5384,6 +5417,30 @@ mod tests {
         let e = rename_to_reserved(&t.p("g"), &t.p("h")).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::AlreadyExists);
         assert_eq!((read(&t.p("g")), read(&t.p("h"))), ("A".into(), "H".into()));
+    }
+
+    /// Stand in for another program: what it saves under these names as soon as the file has its new one.
+    static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+    pub(super) fn meanwhile(from: &Path) {
+        let all = MEANWHILE.lock().unwrap();
+        if let Some((_, text)) = all.iter().find(|(p, _)| p == from) {
+            write(&from.with_extension("new"), text);
+            fs::rename(from.with_extension("new"), from).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_saved_during_a_rename_stays() {
+        let t = TempDir::new("saved");
+        // (the second one is what another Cockpit has left behind)
+        for from in ["a.txt", ".a.txt.cockpit-1-2"].map(|name| t.p(name)) {
+            write(&from, "old");
+            MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
+            rename_noreplace_fallback(&from, &t.p("b")).unwrap();
+            assert_eq!((read(&from), read(&t.p("b"))), ("new".into(), "old".into()));
+            fs::remove_file(t.p("b")).unwrap();
+        }
+        assert!(is_own_temp_name(&temp_name(&t.0, Path::new("a"))));
     }
 
     /// Stand in for names that a server doesn't give to anything, with its error and how often.
