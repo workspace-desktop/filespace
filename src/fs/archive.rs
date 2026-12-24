@@ -25,7 +25,7 @@
 //! terminal, no input but the archive) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
@@ -609,15 +609,18 @@ impl Names<'_> {
 enum Split {
     /// Pieces of one file.
     Pieces(File, Vec<OsString>),
-    /// Volumes, and the one from which a program that knows them finds the others.
-    Volumes(File, Vec<OsString>, OsString),
+    /// Volumes, and the one from which a program that knows them finds the others by their names.
+    /// Behind the name that it looks for is the one that the file has.
+    Volumes(File, Vec<(OsString, OsString)>, OsString),
 }
 
 impl Split {
     fn last(&self) -> String {
-        let (Split::Pieces(_, parts) | Split::Volumes(_, parts, _)) = self;
-        let last = parts.last().map(|name| name.to_string_lossy());
-        last.unwrap_or_default().into_owned()
+        let last = match self {
+            Split::Pieces(_, parts) => parts.last(),
+            Split::Volumes(_, parts, _) => parts.last().map(|(_, file)| file),
+        };
+        last.map_or_else(String::new, |file| file.to_string_lossy().into_owned())
     }
 
     /// Make it readable for the programs. Takes the space of the whole in `dir` if it has to.
@@ -628,16 +631,17 @@ impl Split {
                 // (the program may open all of them as well)
                 allow_open_files(2 * parts.len() as u64);
                 let mut whole = Whole::new(first)?;
-                let names = parts.iter().filter(|name| *name != first);
+                let first = (first.clone(), first.clone());
+                let others = parts.iter().filter(|part| **part != first);
                 // (the first one of Zip isn't among them)
-                for name in names.chain([first]) {
+                for (name, file) in others.chain([&first]) {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(CANCELED.into());
                     }
-                    let (part, private) = open_part(from, name)?;
+                    let (part, private) = open_part(from, file)?;
                     // (a program that starts with it wouldn't miss the others)
                     if is_volume(&part) == Some(false) {
-                        return Err(format!("“{}” is another archive", name.to_string_lossy()));
+                        return Err(format!("“{}” is another archive", file.to_string_lossy()));
                     }
                     whole.private |= private;
                     whole.add(name, part)?;
@@ -680,18 +684,32 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
         Err(_) if zip => return Ok(None),
         Err(e) => return Err(format!("Could not look for the other parts: {e}")),
     };
-    let can_be_part = |e: fs::DirEntry| {
-        let name = e.file_name().into_string().ok()?;
+    // What a program looks for, and the name of the file.
+    let mut files = BTreeMap::new();
+    for entry in entries.flatten() {
+        let Ok(file) = entry.file_name().into_string() else {
+            continue;
+        };
+        // (beside "photos.ZIP" it looks for "photos.Z01", which some drives also find as "photos.z01")
+        let volume = file.strip_prefix(&before[..before.len() - 1]);
+        let name = match volume.and_then(|end| end.strip_prefix(['z', 'Z'])) {
+            Some(end) if zip => format!("{before}{end}"),
+            _ => file.clone(),
+        };
+        let can_be_part = name.starts_with(before) && name.ends_with(after);
         // (to ask a network drive about each file can take long)
-        let kind = (name.starts_with(before) && name.ends_with(after)).then(|| e.file_type());
-        let kind = kind?.ok()?;
-        (kind.is_file() || kind.is_symlink()).then_some(name)
-    };
-    let files: BTreeSet<String> = entries.flatten().filter_map(can_be_part).collect();
+        if can_be_part
+            && (name == file || !files.contains_key(&name))
+            && let Ok(kind) = entry.file_type()
+            && (kind.is_file() || kind.is_symlink())
+        {
+            files.insert(name, file);
+        }
+    }
     // The sets of volumes there, by how many digits the numbers of each have at least, with the
     // first name that tells.
     let mut sets = BTreeMap::new();
-    for file in &files {
+    for file in files.keys() {
         if let Some((start, number, end)) = rar_part(file)
             && let Some(digits) = least_digits(number)
             && (start, end) == (before, after)
@@ -713,10 +731,10 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
     };
     let set = names(digits);
     // (`split` counts from 0 unless told otherwise)
-    let start = u32::from(numbered.is_none() || !files.contains(&set.name(0)));
+    let start = u32::from(numbered.is_none() || !files.contains_key(&set.name(0)));
     let numbers = files
         .iter()
-        .filter_map(|file| Some((set.number(file)?, file)));
+        .filter_map(|part| Some((set.number(part.0)?, part)));
     let mut parts: BTreeMap<_, _> = numbers.filter(|(n, _)| *n >= start).collect();
     let missing = |n| Err(format!("“{}” is missing", set.name(n)));
     if zip {
@@ -745,7 +763,7 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
         }
     }
     let gap = (start..).zip(&parts).find(|(n, (k, _))| n != *k);
-    if let Some((n, (_, next))) = gap {
+    if let Some((n, (_, (next, _)))) = gap {
         // What comes then can be from another set: "part10" from the one with "part01".
         let mut others = sets.keys().filter(|other| **other != digits);
         if !others.any(|other| names(*other).number(next).is_some()) {
@@ -753,18 +771,19 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
         }
         parts.split_off(&n);
     }
-    let parts: Vec<OsString> = parts.into_values().map(Into::into).collect();
-    if !zip && !parts.iter().any(|part| part == name) {
+    if !zip && !parts.values().any(|(part, _)| *part == name) {
         return Err(format!("“{name}” is not a file"));
     }
-    Ok(Some(match (numbered, zip) {
-        (Some(_), _) => Split::Pieces(folder, parts),
-        (_, true) => Split::Volumes(folder, parts, name.into()),
-        _ => {
-            let first = parts[0].clone();
-            Split::Volumes(folder, parts, first)
-        }
-    }))
+    if numbered.is_some() {
+        let parts = parts.into_values().map(|(_, file)| file.into());
+        return Ok(Some(Split::Pieces(folder, parts.collect())));
+    }
+    let parts: Vec<_> = parts
+        .into_values()
+        .map(|(name, file)| (OsString::from(name), OsString::from(file)))
+        .collect();
+    let first = if zip { name.into() } else { parts[0].0.clone() };
+    Ok(Some(Split::Volumes(folder, parts, first)))
 }
 
 /// A path that leads to exactly this open folder, whatever its name leads to by now.
@@ -2679,7 +2698,7 @@ mod tests {
         let split_set = |archive: &Path| {
             super::split_set(archive, None).map(|split| {
                 split.map(|split| match split {
-                    Split::Volumes(_, mut parts, first) => (first, parts.pop().unwrap()),
+                    Split::Volumes(_, mut parts, first) => (first, parts.pop().unwrap().1),
                     pieces => panic!("{pieces:?}"),
                 })
             })
@@ -2730,6 +2749,12 @@ mod tests {
         }
         fs::write(p("w.zip"), end_of_zip(1, 0, "")).unwrap();
         assert_eq!(split_set(&p("w.zip")), set("w.zip", "w.z01"));
+        // only the letter is written in another way, but not if there is one that isn't
+        fs::write(p("w.ZIP"), end_of_zip(1, 0, "")).unwrap();
+        assert_eq!(split_set(&p("w.ZIP")), set("w.ZIP", "w.z01"));
+        fs::write(p("w.Z01"), "x").unwrap();
+        assert_eq!(split_set(&p("w.ZIP")), set("w.ZIP", "w.Z01"));
+        assert_eq!(split_set(&p("w.zip")), set("w.zip", "w.z01"));
         // a folder that can be entered, but not listed
         let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
         mode(0o300);
@@ -2754,6 +2779,11 @@ mod tests {
             let no = AtomicBool::new(false);
             let got = extract(&p("a.zip"), &p("out"), &no).unwrap();
             assert!(fs::read(got).unwrap() == noise);
+            // (7-Zip would look for "a.Z01")
+            fs::rename(p("a.zip"), p("a.ZIP")).unwrap();
+            let got = extract(&p("a.ZIP"), &p("out"), &no).unwrap();
+            assert!(fs::read(got).unwrap() == noise);
+            fs::rename(p("a.ZIP"), p("a.zip")).unwrap();
             for name in ["a.z03", "a.z01"] {
                 fs::remove_file(p(name)).unwrap();
                 assert_eq!(split_set(&p("a.zip")), missing(name));
@@ -2815,7 +2845,9 @@ mod tests {
                 fs::write(d.join(name(n)), "x").unwrap();
             }
             let found = split_set(&d.join(name(chosen))).map(|split| match split {
-                Some(Split::Volumes(_, parts, first)) if parts[0] == first => parts,
+                Some(Split::Volumes(_, parts, first)) if parts[0].0 == first => {
+                    parts.into_iter().map(|(_, file)| file).collect::<Vec<_>>()
+                }
                 other => panic!("{other:?}"),
             });
             let expected = expected.map(|parts| {
