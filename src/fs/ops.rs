@@ -1650,8 +1650,9 @@ impl<'a> Runner<'a> {
                 // again for the next item: a drive that is full now can have space by then.)
                 return false;
             }
-            let can = rename_noreplace(&from, &to).is_ok() && !exists_nofollow(&from);
-            for at in [from, to] {
+            let renamed = rename_noreplace(&from, &to).is_ok();
+            let can = renamed && !exists_nofollow(&from);
+            for at in [Some(from), renamed.then_some(to)].into_iter().flatten() {
                 let _ = if folder {
                     fs::remove_dir(at)
                 } else {
@@ -3376,26 +3377,57 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
             _ => Err(e),
         };
     }
-    // remove the old name only if it still is the object we just linked
-    match (fs::symlink_metadata(from), fs::symlink_metadata(to)) {
-        (Ok(a), Ok(b)) if is_same_file(&a, &b, || ident::is_fuse(to)) => {
-            if let Err(e) = fs::remove_file(from) {
-                let _ = fs::remove_file(to); // same object: undoing the link loses nothing
-                return Err(e);
+    // remove the old name only if it still is the object we just linked (nobody else uses names like
+    // our temporary ones)
+    let number = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+    let removed = if is_temp_name(from) {
+        fs::remove_file(from)
+    } else {
+        match (number(from), number(to)) {
+            (Ok(a), Ok(b)) if a == b => fs::remove_file(from),
+            (Ok(_), Ok(_)) if from.parent().is_some_and(ident::is_fuse) => {
+                remove_old_name(from, to)
             }
-            Ok(())
+            // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
+            _ => Ok(()),
         }
-        // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
-        _ => Ok(()),
+    };
+    // Undoing the link loses nothing if that was refused. (After other errors, the old name can be
+    // gone all the same: if only the answer of a server got lost.)
+    if let Err(e) = &removed
+        && e.kind() == ErrorKind::PermissionDenied
+    {
+        let _ = fs::remove_file(to);
     }
+    removed
 }
 
-/// Whether two names are of the same file. sshfs and some other FUSE file systems give each name a
-/// number of its own: there, everything else has to be the same.
-fn is_same_file(a: &fs::Metadata, b: &fs::Metadata, on_fuse: impl Fn() -> bool) -> bool {
-    let number = |m: &fs::Metadata| (m.dev(), m.ino());
-    let rest = |m: &fs::Metadata| (m.dev(), m.mode(), m.len(), m.mtime(), m.mtime_nsec());
-    number(a) == number(b) || rest(a) == rest(b) && on_fuse()
+/// Remove the old name `from` of a file that is also called `to` now, unless another program has
+/// replaced it in the meantime. On sshfs and some other FUSE file systems, each name has a number of
+/// its own, which doesn't tell. But renaming does nothing if both names are of the same file. That is
+/// tried with two temporary names, so that nothing is replaced or removed under a name of others.
+fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
+    let dir = from.parent().unwrap_or(Path::new("/"));
+    let [old, new] = [(); 2].map(|()| temp_name(dir, from));
+    fs::hard_link(to, &new)?;
+    if let Err(e) = fs::rename(from, &old) {
+        let _ = fs::remove_file(&new);
+        let is_gone = e.kind() == ErrorKind::NotFound;
+        return if is_gone { Ok(()) } else { Err(e) };
+    }
+    if fs::rename(&old, &new).is_err() {
+        // (such as a folder, which has replaced the file)
+        if rename_to_free(&old, from).is_ok() {
+            let _ = fs::remove_file(&new);
+        }
+    } else if fs::remove_file(&old).is_ok() {
+        // the same file: both names were still there
+        let _ = fs::remove_file(&new);
+    } else {
+        // another one, which has replaced `new`
+        let _ = rename_to_free(&new, from);
+    }
+    Ok(())
 }
 
 /// Rename `from` to `to`, where this process has just created an empty item. If that isn't there
@@ -5276,28 +5308,48 @@ mod tests {
         assert!(!t.p("a").exists());
         assert_eq!(read(&t.p("c")), "A");
         assert_eq!(fs::metadata(t.p("c")).unwrap().nlink(), 1);
-        // sshfs gives each name of a file a number of its own: a copy that is the same in all else
-        // counts as the same file there, and only there
-        write(&t.p("copy"), "A");
-        let meta = |name| fs::symlink_metadata(t.p(name)).unwrap();
-        let same = |fuse| is_same_file(&meta("c"), &meta("copy"), || fuse);
-        set_times_nofollow(&t.p("copy"), &meta("c")).unwrap();
-        assert!(same(true) && !same(false));
-        assert!(is_same_file(&meta("c"), &meta("c"), || unreachable!()));
-        fs::set_permissions(t.p("copy"), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(!same(true));
-        for other in ["B", "AA"] {
-            write(&t.p("copy"), other);
-            fs::set_permissions(t.p("copy"), meta("c").permissions()).unwrap();
-            if other == "AA" {
-                set_times_nofollow(&t.p("copy"), &meta("c")).unwrap();
-            } else {
-                let later = meta("c").modified().unwrap() + Duration::from_nanos(1_000);
-                let file = File::options().write(true).open(t.p("copy")).unwrap();
-                file.set_modified(later).unwrap();
-            }
-            assert!(!same(true), "{other}");
-        }
+        // where the numbers of two names don't tell whether they are of the same file
+        let names = || {
+            let mut names: Vec<_> = fs::read_dir(&t.0).unwrap().flatten().collect();
+            names.sort_by_key(|e| e.file_name());
+            let names = names.iter().map(|e| e.file_name().into_string().unwrap());
+            names.collect::<Vec<_>>().join(" ")
+        };
+        fs::hard_link(t.p("c"), t.p("c2")).unwrap();
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert_eq!((read(&t.p("c2")), names()), ("A".into(), "b c2".into()));
+        // what has replaced the old name meanwhile stays: a file that looks the same, or a folder
+        let c2 = fs::metadata(t.p("c2")).unwrap();
+        write(&t.p("c"), "X");
+        set_times_nofollow(&t.p("c"), &c2).unwrap();
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert_eq!(
+            (read(&t.p("c")), read(&t.p("c2"))),
+            ("X".into(), "A".into())
+        );
+        assert_eq!(names(), "b c c2");
+        fs::remove_file(t.p("c")).unwrap();
+        fs::create_dir(t.p("c")).unwrap();
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(t.p("c").is_dir() && read(&t.p("c2")) == "A" && names() == "b c c2");
+        // the old name can be gone already
+        fs::remove_dir(t.p("c")).unwrap();
+        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert_eq!((read(&t.p("c2")), names()), ("A".into(), "b c2".into()));
+        // it stays the only one if it can't be removed
+        write(&t.p("ro/c"), "C");
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let e = rename_noreplace_fallback(&t.p("ro/c"), &t.p("c")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        fs::hard_link(t.p("ro/c"), t.p("c")).unwrap();
+        let e = remove_old_name(&t.p("ro/c"), &t.p("c")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+        fs::set_permissions(t.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            (read(&t.p("ro/c")), names()),
+            ("C".into(), "b c c2 ro".into())
+        );
+        fs::rename(t.p("c2"), t.p("c")).unwrap();
         assert!(!ident::is_fuse(&t.0));
         symlink("nowhere", t.p("ln")).unwrap();
         rename_noreplace_fallback(&t.p("ln"), &t.p("ln2")).unwrap();
@@ -5340,6 +5392,8 @@ mod tests {
     static NO_RENAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// Stand in for folders where a file that gets another name keeps its old one as well.
     static OLD_NAMES_STAY: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    /// Stand in for folders where another program always takes a new name first.
+    static TAKEN_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// Stand in for folders on SMB shares, where a file that gets a temporary name is hidden for good.
     static SHARES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     const DOS_ATTRIBUTES: &str = "user.cifs.dosattrib";
@@ -5357,6 +5411,10 @@ mod tests {
         let is_in = |all: &Mutex<Vec<PathBuf>>| all.lock().unwrap().iter().any(|p| p == dir);
         if is_in(&OLD_NAMES_STAY) {
             return Some(fs::hard_link(from, to).map_or(libc::EPERM, |()| 0));
+        }
+        if is_in(&TAKEN_NAMES) {
+            write(to, "theirs");
+            return Some(libc::EEXIST);
         }
         if is_in(&SHARES) && is_temp_name(to) {
             fs::rename(from, to).unwrap();
@@ -5416,6 +5474,19 @@ mod tests {
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!(fs::read_dir(t.p("both")).unwrap().count(), 1);
         assert_eq!(read(&t.p("both/b")), "b");
+        // What another program has given the new name to stays.
+        fs::create_dir(t.p("taken")).unwrap();
+        TAKEN_NAMES.lock().unwrap().push(t.p("taken"));
+        let request = OpRequest::Copy {
+            sources: vec![t.p("src/b")],
+            dest_dir: t.p("taken"),
+        };
+        let d = run(&mut s, request);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        let items = fs::read_dir(t.p("taken")).unwrap().flatten();
+        let mut items: Vec<_> = items.map(|item| read(&item.path())).collect();
+        items.sort();
+        assert_eq!(items, ["b", "theirs"]);
     }
 
     #[test]
