@@ -113,6 +113,7 @@ First public version (0.1.0), not yet tagged.
 - While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
   selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - A damaged `file://` address on the command line no longer ends Cockpit.
+- On a Workspace desktop whose windows are light, Cockpit is light as well.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
 - On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),

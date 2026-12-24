@@ -186,6 +186,13 @@ pub enum Desktop {
     Other,
 }
 
+impl Desktop {
+    /// Whether its own windows are light as long as no color scheme was chosen.
+    fn is_light_by_default(self) -> bool {
+        matches!(self, Desktop::Gnome | Desktop::Workspace)
+    }
+}
+
 /// Classify `XDG_CURRENT_DESKTOP` + `DESKTOP_SESSION` (colon/space separated, any case).
 pub fn parse_desktop(s: &str) -> Desktop {
     let tokens: Vec<String> = s
@@ -704,6 +711,7 @@ fn read_file(p: &Path) -> Option<String> {
 /// Read the current desktop settings (runs gsettings/gdbus/xfconf-query; may take tens of ms).
 pub fn read() -> DesktopSettings {
     let desktop = detect_desktop();
+    let is_light = desktop.is_light_by_default();
     let c = config_home();
     let mut s = DesktopSettings::default();
     for f in ["gtk-3.0/settings.ini", "gtk-4.0/settings.ini"] {
@@ -713,7 +721,7 @@ pub fn read() -> DesktopSettings {
     }
     match desktop {
         Desktop::Gnome => {
-            apply_gnome(&mut s, true);
+            apply_gnome(&mut s, is_light);
         }
         Desktop::Cinnamon => apply_cinnamon(&mut s),
         Desktop::Mate => apply_mate(&mut s),
@@ -729,12 +737,12 @@ pub fn read() -> DesktopSettings {
             }
         }
         Desktop::Workspace => {
-            apply_gnome(&mut s, false);
+            apply_gnome(&mut s, is_light);
             s.shell_theme = Some(ShellTheme::load(&shell_theme::path(&c)));
         }
         Desktop::Other => {
             // window managers without a settings daemon: GTK apps still read gsettings
-            apply_gnome(&mut s, false);
+            apply_gnome(&mut s, is_light);
         }
     }
     apply_portal(&mut s);
@@ -1174,6 +1182,9 @@ mod tests {
         assert_eq!(parse_desktop("Budgie:GNOME"), Desktop::Gnome);
         assert_eq!(parse_desktop("Workspace"), Desktop::Workspace);
         assert_eq!(parse_desktop("sway:"), Desktop::Other);
+        let is_light = |name| parse_desktop(name).is_light_by_default();
+        assert!(is_light("GNOME") && is_light("Workspace"));
+        assert!(!is_light("sway:") && !is_light("MATE"));
     }
 
     #[test]
