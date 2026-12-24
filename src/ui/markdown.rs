@@ -20,6 +20,11 @@ use std::time::SystemTime;
 
 /// Larger files are shown as source: laying one out needs its whole text.
 pub const LIMIT: usize = 256 * 1024;
+/// Levels of indentation of all list items in a file, and the ends of lists in other lists. With
+/// more, a file is shown as source, too: the viewer lays out spaces for each level, and compares
+/// each of these ends with all those before.
+const INDENTATION_LIMIT: usize = 100_000;
+const LIST_ENDS_LIMIT: usize = 20_000;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
 /// Servers that may lead from one to the next for one picture.
@@ -552,7 +557,7 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Strin
     // Taking a tag out can join what is around it into a new picture.
     for _ in 0..3 {
         if !has_other_pictures(&shown) {
-            return shown;
+            break;
         }
         shown = replace_pictures(&shown, &mut |image| {
             let number = image.target.strip_prefix(SCHEME);
@@ -560,7 +565,7 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Strin
             image.markdown(number)
         });
     }
-    if !has_other_pictures(&shown) {
+    if !has_other_pictures(&shown) && !is_too_nested(&shown) {
         return shown;
     }
     // Built to get around this: show the source, as a code block.
@@ -576,6 +581,36 @@ fn has_other_pictures(text: &str) -> bool {
     Parser::new_ext(text, SYNTAX).any(|event| {
         matches!(event, Event::Start(Tag::Image { dest_url, .. })
             if dest_url.strip_prefix(SCHEME).is_none_or(|n| n.parse::<usize>().is_err()))
+    })
+}
+
+/// Whether the lists in lists would keep the viewer busy for long.
+fn is_too_nested(text: &str) -> bool {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    let (mut depth, mut in_item) = (0, false);
+    let (mut indentation, mut ends) = (0, 0);
+    Parser::new_ext(text, SYNTAX).any(|event| {
+        match event {
+            Event::Start(Tag::List(_)) => {
+                depth += 1;
+                in_item = false;
+            }
+            Event::Start(Tag::Item) => {
+                in_item = true;
+                indentation += depth - 1;
+            }
+            Event::End(end) => {
+                // (the viewer draws an item in one go, up to a list in it)
+                ends += usize::from(depth > 0 && !in_item);
+                match end {
+                    TagEnd::List(_) => depth -= 1,
+                    TagEnd::Item => in_item = false,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        indentation > INDENTATION_LIMIT || ends > LIST_ENDS_LIMIT
     })
 }
 
@@ -754,6 +789,31 @@ mod tests {
             &format!("{nested}[x](https://t.test/p.png)"),
         ] {
             assert!(!has_other_pictures(&rewrite(text, |_| None)), "{text}");
+        }
+    }
+
+    /// The viewer would need minutes and gigabytes for these.
+    #[test]
+    fn lists_with_very_many_levels_are_shown_as_source() {
+        let shown = |text: &str| rewrite(text, |_| None);
+        // 447 levels need 0 + 1 + … + 446 of indentation. Each of the pairs has two ends, and the
+        // list around them one.
+        for (part, most) in [
+            ("- ", 447),
+            ("1. ", 447),
+            ("-\t> ", 447),
+            ("<i>- </i>", 447),
+            ("- a\n  - b\n", 9_999),
+        ] {
+            let [fine, more] = [most, most + 1].map(|n| part.repeat(n) + "a");
+            assert!(shown(&fine).starts_with(['-', '1']), "{part}");
+            let source: String = more.lines().map(|line| format!("    {line}\n")).collect();
+            assert!(shown(&more) == source, "{part}");
+        }
+        // How many there are doesn't matter otherwise.
+        for many in ["- a\n", "a\n\n"] {
+            let many = many.repeat(60_000);
+            assert!(shown(&many) == many);
         }
     }
 
