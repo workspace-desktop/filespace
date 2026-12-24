@@ -3623,7 +3623,7 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A free hidden temporary name in `dir` derived from `like`'s file name. (Only ever used
 /// with exclusive creation / no-replace renames, so a race cannot clobber anything.)
-fn temp_name(dir: &Path, like: &Path) -> PathBuf {
+pub(super) fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     let base = like
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -5945,7 +5945,6 @@ pub mod tests {
             (own, true),
             (".a-1.txt.cockpit-7".into(), true),
             (".a-1.txt.cockpit-x-7".into(), true),
-            (".cockpit-extract-1-7-00000001".into(), true),
             (".a-1.txt".into(), true),
             ("a.cockpit-x".into(), false),
         ] {

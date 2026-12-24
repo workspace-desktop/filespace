@@ -199,14 +199,20 @@ pub(super) fn mount_inside(root: &Path, mounts: &[PathBuf]) -> Option<PathBuf> {
 
 /// The folder just created at `p`, opened, and its identity (device, inode). In a folder others can
 /// write to, something else could have taken the name already: only an empty folder can be ours.
-/// Whatever it is, it must not be used if this fails.
+/// Whatever it is, it must not be used if this fails, and goes if it is empty. (On some network drives,
+/// new folders belong to somebody else, and the user can't do anything with them.)
 pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
-    let (dir, inside) = pin_dir(p)?;
-    if fs::read_dir(&inside)?.next().is_some() {
-        return Err(io::Error::other(TAKEN));
-    }
-    let m = dir.metadata()?;
-    Ok((dir, (m.dev(), m.ino())))
+    let open = || {
+        let (dir, inside) = pin_dir(p)?;
+        if fs::read_dir(&inside)?.next().is_some() {
+            return Err(io::Error::other(TAKEN));
+        }
+        let m = dir.metadata()?;
+        Ok((dir, (m.dev(), m.ino())))
+    };
+    open().inspect_err(|_| {
+        let _ = fs::remove_dir(p);
+    })
 }
 
 /// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,

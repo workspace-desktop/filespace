@@ -2,7 +2,11 @@
 //! for Inspector trims. Submit it with OpRequest::Convert to publish and register Undo.
 mod artwork;
 mod helper;
-use super::{launch, ops::rename_noreplace, ops_ident::Ident};
+use super::{
+    launch,
+    ops::{rename_noreplace, temp_name},
+    ops_ident::Ident,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -14,7 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -807,13 +811,9 @@ pub(super) struct Staged {
 impl Staged {
     /// `source`: the opened source file, whose access rules the output takes over.
     fn new(job: &Job, source_id: Ident, source: File) -> io::Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = job.source.parent().unwrap_or(Path::new("."));
         loop {
-            let path = job.source.with_file_name(format!(
-                ".cockpit-media-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let path = temp_name(dir, &job.source);
             match OpenOptions::new()
                 .create_new(true)
                 .read(true)
