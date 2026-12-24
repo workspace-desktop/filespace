@@ -1150,9 +1150,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
 
     let font = body_font(ui);
     let inner = area.shrink2(vec2(3.0, 3.0));
-    let segs = crumbs(&tab.location);
+    let mut segs = crumbs(&tab.location);
     let sep_w = 14.0;
-    let widths: Vec<f32> = segs
+    let mut widths: Vec<f32> = segs
         .iter()
         .map(|s| {
             let tw = if s.label.is_empty() {
@@ -1176,9 +1176,17 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let n = segs.len();
     // choose which segments to show: always first and last; fill from the end
     let ell_w = 30.0 + sep_w;
+    let max_tail = if sh.cfg.compact_paths { 2 } else { usize::MAX };
+    // The first one is only its icon if there isn't room for all of them.
+    let tail = n.saturating_sub(max_tail).max(1);
+    let dots = if tail > 1 { ell_w } else { 0.0 };
+    let all: f32 = widths[tail..].iter().map(|w| w + sep_w).sum();
+    if widths[0] + dots + all > avail {
+        segs[0].label.clear();
+        widths[0] = 38.0;
+    }
     let mut shown: Vec<usize> = vec![n - 1];
     let mut used = widths[n - 1] + if n > 1 { widths[0] + sep_w } else { 0.0 };
-    let max_tail = if sh.cfg.compact_paths { 2 } else { usize::MAX };
     let mut collapsed = false;
     for i in (1..n.saturating_sub(1)).rev() {
         let need = widths[i] + sep_w;
