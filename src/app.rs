@@ -1186,7 +1186,7 @@ impl CockpitApp {
                 let id = t.id;
                 self.load_tab(id);
             }
-            TypeFilter => self.ws.tab_mut().focus_filter = true,
+            TypeFilter => self.ws.tab_mut().open_types = true,
             ClearFilter => {
                 let t = self.ws.tab_mut();
                 let was_flat = t.query.flatten;
@@ -1667,11 +1667,12 @@ impl CockpitApp {
             Action::Run(id) => self.run(ctx, id),
             Action::RunOnFiles(id) => {
                 let tab = self.ws.tab();
-                // (the last two are about to take it)
+                // (the last three are about to take it)
                 let taken = self.dialog_open(ctx)
                     || ctx.text_edit_focused()
                     || tab.rename.is_some()
                     || tab.focus_filter
+                    || tab.open_types
                     || matches!(tab.location_edit, Some((_, true)));
                 if !taken {
                     self.run(ctx, id);

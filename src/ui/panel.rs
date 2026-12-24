@@ -2098,6 +2098,7 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
 fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f32) -> f32 {
     let theme = sh.theme;
     let tid = tab.id;
+    let open_types = std::mem::take(&mut tab.open_types);
     let mut x = at.x;
     let mut slot = || {
         let r = Rect::from_center_size(pos2(x + 15.0, at.y), vec2(30.0, 28.0));
@@ -2136,6 +2137,11 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
         types_on,
         theme,
     );
+    if open_types {
+        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&tb));
+        let start = CCursorRange::one(CCursor::new(0));
+        views::give_keyboard(ui, type_search_id(tid), start);
+    }
     let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
     egui::Popup::from_toggle_button_response(&tb)
         .style(menu::style)
@@ -2518,6 +2524,10 @@ fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
     bytes
 }
 
+fn type_search_id(tab: crate::workspace::TabId) -> Id {
+    Id::new(("type_search_edit", tab))
+}
+
 fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
     let theme = sh.theme;
     let sid = Id::new(("type_search", tab.id));
@@ -2525,7 +2535,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
     let n_types = tab.visible.type_counts.len();
     let r = ui.add(
         egui::TextEdit::singleline(&mut search)
-            .id(Id::new(("type_search_edit", tab.id)))
+            .id(type_search_id(tab.id))
             .hint_text(format!("{}  Filter {n_types} types…", ph::MAGNIFYING_GLASS))
             .desired_width(f32::INFINITY),
     );

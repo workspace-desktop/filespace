@@ -585,6 +585,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
         (false, key(egui::Key::L, ctrl)),
         (true, key(egui::Key::L, ctrl)),
         (false, key(egui::Key::F, ctrl)),
+        (false, key(egui::Key::F, ctrl | egui::Modifiers::SHIFT)),
         (false, key(egui::Key::F2, none)),
         (false, key(egui::Key::P, ctrl | egui::Modifiers::SHIFT)),
         (false, egui::Event::Text("h".into())),
@@ -603,14 +604,17 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
                     || tab.location_edit.is_some()
                     || tab.rename.is_some()
                     || tab.focus_filter
+                    || tab.open_types
                     || ctx.text_edit_focused(),
                 "{first:?} opened nothing"
             );
             assert!(app.ops.jobs().is_empty(), "{first:?}, together: {together}");
             // back to the files
             app.popup = None;
+            egui::Popup::close_all(&ctx);
             let tab = app.ws.tab_mut();
-            (tab.location_edit, tab.rename, tab.focus_filter) = (None, None, false);
+            (tab.location_edit, tab.rename) = (None, None);
+            (tab.focus_filter, tab.open_types) = (false, false);
             tab.query.text.clear();
             tab.visible_dirty = true;
             ctx.memory_mut(|m| {
@@ -1268,6 +1272,35 @@ fn keys_are_for_the_dialog_in_front() {
             .map(|t| t.id)
             .collect();
         assert_eq!(typed_in, [typed]);
+    }
+    for id in tabs {
+        app.tab_mut(id).unwrap().location_edit = None;
+    }
+    frame(&mut app, None);
+
+    // the list of file types opens with its search ready for typing, whoever had the keyboard
+    for (filter, palette) in [(false, false), (true, false), (false, true), (true, true)] {
+        if filter {
+            app.run(&ctx, CommandId::Filter);
+            frame(&mut app, None);
+        }
+        if palette {
+            open(&mut app);
+            app.popup = None;
+        }
+        app.run(&ctx, CommandId::TypeFilter);
+        frame(&mut app, None);
+        frame(&mut app, text("tx"));
+        let case = format!("{filter} {palette}");
+        let tab = app.ws.tab();
+        assert_eq!(tab.query.text, "", "{case}");
+        let searched = egui::Id::new(("type_search", tab.id));
+        let searched = ctx.data_mut(|d| d.remove_temp::<String>(searched));
+        assert_eq!(searched.as_deref(), Some("tx"), "{case}");
+        assert!(egui::Popup::is_any_open(&ctx), "{case}");
+        frame(&mut app, Some(press(Key::Escape)));
+        frame(&mut app, None);
+        assert!(!egui::Popup::is_any_open(&ctx), "{case}");
     }
 }
 

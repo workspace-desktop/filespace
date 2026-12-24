@@ -132,6 +132,8 @@ pub struct Tab {
     pub query: Query,
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
+    /// Open the list of file types below the files.
+    pub open_types: bool,
     pub location_edit: Option<(String, bool)>,
     pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
@@ -216,6 +218,7 @@ impl Tab {
             prefs_dirty: false,
             query: Query::default(),
             focus_filter: false,
+            open_types: false,
             location_edit: None,
             new_files: Default::default(),
             listing: Listing::default(),
