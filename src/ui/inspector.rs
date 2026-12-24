@@ -2729,11 +2729,11 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let gutter_bg = chrome::header_bg(t);
     let line_no = t.text_dim.gamma_multiply(0.75);
 
+    ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
     let out = egui::ScrollArea::both()
         .id_salt("inspector-text")
         .auto_shrink([false, false])
         .show_rows(ui, row_h, doc.lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             let w = content_w.max(ui.available_width());
             ui.set_min_width(w);
             let clip = ui.clip_rect();
@@ -2804,11 +2804,11 @@ fn hex_view(ui: &mut egui::Ui, sh: &mut Shared, path: &Path, lines: &[String], t
     let font = FontId::monospace((sh.cfg.inspector_font_size - 1.0).clamp(6.0, 40.0));
     let (row_h, char_w) = mono_metrics(ui, &font);
     let w = 80.0 * char_w + 16.0;
+    ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
     egui::ScrollArea::both()
         .id_salt("inspector-hex")
         .auto_shrink([false, false])
         .show_rows(ui, row_h, lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
                 let (rect, _) = ui
                     .allocate_exact_size(vec2(w.max(ui.available_width()), row_h), Sense::hover());
@@ -2876,11 +2876,11 @@ fn folder_view(
         .filter(|e| show_hidden || !e.hidden)
         .collect();
     let mut clicked: Option<(PathBuf, bool)> = None;
+    ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
     egui::ScrollArea::vertical()
         .id_salt(("inspector-folder", path))
         .auto_shrink([false, false])
         .show_rows(ui, row_h, visible.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
             for i in range {
                 let e = visible[i];
                 let (rect, resp) =
@@ -4431,6 +4431,84 @@ fn group_digits(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texts that `view` writes into a preview of 500 × 900 points, and where.
+    fn written(view: impl Fn(&mut egui::Ui, &mut Shared)) -> Vec<(String, Rect)> {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = crate::config::Config::default();
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut texts = vec![];
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 900.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &Default::default(),
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &Default::default(),
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions: &mut vec![],
+                    open_popup: &mut None,
+                    focused_panel: crate::workspace::PanelId(1),
+                };
+                view(ui, &mut sh);
+            });
+            out.textures_delta.clear();
+            let text = |shape: &egui::Shape| match shape {
+                egui::Shape::Text(t) => {
+                    Some((t.galley.text().to_owned(), t.visual_bounding_rect()))
+                }
+                _ => None,
+            };
+            texts = out.shapes.iter().filter_map(|s| text(&s.shape)).collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn long_texts_and_folders_fill_the_whole_preview() {
+        let lines: Vec<String> = (0..500).map(|i| format!("{i:08x}  61 62 63")).collect();
+        let doc = decode_text(lines.join("\n").into_bytes(), false);
+        let mut sample = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        let children = (0..500).map(|i| {
+            sample.name = format!("File {i}.txt");
+            sample.clone()
+        });
+        let children: Vec<Entry> = children.collect();
+        let folder = Path::new("/demo");
+        for what in ["text", "bytes", "folder"] {
+            let row_h = std::cell::Cell::new(0.0);
+            let mut rows = written(|ui, sh| {
+                let size = sh.cfg.inspector_font_size;
+                let mono = |smaller| mono_metrics(ui, &FontId::monospace(size - smaller)).0;
+                row_h.set(match what {
+                    "text" => mono(0.0),
+                    "bytes" => mono(1.0),
+                    _ => sh.theme.row_height,
+                });
+                match what {
+                    "text" => text_view(ui, sh, &doc),
+                    "bytes" => hex_view(ui, sh, folder, &lines, 8000),
+                    _ => folder_view(ui, sh, folder, &children, false, None, (0, 500, 8000)),
+                }
+            });
+            rows.retain(|(text, _)| text.contains("61 62 63") || text.starts_with("File "));
+            let lowest = rows.last().unwrap().1.bottom();
+            assert!(lowest > 860.0, "the {what} ends at {lowest} of 900");
+            let n = rows.len();
+            assert!(n as f32 * row_h.get() > 840.0, "{what}: only {n} rows");
+        }
+    }
 
     #[test]
     fn a_playlist_names_what_it_connects_to() {

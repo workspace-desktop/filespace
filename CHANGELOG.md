@@ -118,6 +118,8 @@ First public version (0.1.0), not yet tagged.
   don't fit are left out; the view button and the panel menu are always there.
 - In a narrow path bar, Home shrinks to its icon before the names of folders are cut off.
 - In Columns, the chosen file stays in view in a long folder.
+- Previews of texts, bytes and folders in the Inspector use the whole height. The last lines of a
+  short text were only there after scrolling.
 - With the System color scheme, the small signs for folders have the color of the folder icons.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
