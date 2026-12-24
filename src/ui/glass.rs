@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{Look, NO_BORDER, Part, Parts, Rgba, color32};
+use crate::shell_theme::{EDGE, Look, NO_BORDER, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
 use egui::epaint::{
     Brush, ClippedShape, PathShape, PathStroke, RectShape, shape_transform::adjust_colors,
@@ -156,13 +156,16 @@ impl Fill {
                 (BOTTOM, TOP)
             };
             let deep = shadow.y.abs() + shadow.spread;
+            // What is inside goes on from the border.
+            let within = part.look.border[near].0;
+            let deep = deep.min(if shadow.inset { EDGE - within } else { EDGE });
             if shadow.inset && shadow.y == 0.0 {
-                new.ring = Stroke::new(shadow.spread.max(0.0), color(1.0));
+                new.ring = Stroke::new(deep.max(0.0), color(1.0));
             } else if shadow.inset {
-                for line in 0..(deep + shadow.blur).clamp(0.0, 8.0).ceil() as usize {
+                let blur = shadow.blur.min(EDGE);
+                for line in 0..(deep + blur).max(0.0).ceil() as usize {
                     let at = line as f32 + 0.5;
-                    let stroke = Stroke::new(1.0, color(faded(deep, shadow.blur, at)));
-                    let within = part.look.border[near].0;
+                    let stroke = Stroke::new(1.0, color(faded(deep, blur, at)));
                     new.lines.extend(Line::new(near, within + at, stroke));
                 }
             } else if shadow.blur == 0.0 {
@@ -432,7 +435,7 @@ impl Glass {
             // Those with a mark first: the others would take their rectangles.
             Fill {
                 marked: Some(theme.selection_text),
-                border: Some(Stroke::new(2.0, theme.accent.gamma_multiply(0.65))),
+                border: Some(Stroke::new(2.0, parts.focus)),
                 ..Fill::new(&parts.field, field.clone())
             },
             Fill {
@@ -704,6 +707,7 @@ mod tests {
     fn every_part_has_a_color_of_its_own() {
         let same = "window, headerbar, box, popover, button, entry, switch { background: #202020; color: #ffffff; }";
         let none = "headerbar, box, button, entry, switch { background: none; border-color: transparent; }";
+        let no_border = "button { border: none; }";
         for (css, dark) in [
             ("", false),
             ("", true),
@@ -711,6 +715,7 @@ mod tests {
             (same, true),
             (none, true),
             (none, false),
+            (no_border, true),
         ] {
             for accent in [[0xed, 0x5b, 0], [0x6f, 0x83, 0x96]] {
                 let ctx = egui::Context::default();
@@ -727,6 +732,8 @@ mod tests {
                     widgets.hovered.bg_stroke.color,
                     widgets.inactive.bg_stroke.color
                 );
+                // Rectangles without a border have this one.
+                assert_ne!(widgets.hovered.bg_stroke.color, Color32::TRANSPARENT);
                 let glass = ctx.plugin::<Glass>();
                 let glass = glass.lock();
                 for (i, fill) in glass.fills.iter().enumerate() {
@@ -779,6 +786,29 @@ mod tests {
             .collect();
         assert_eq!(places, [(BOTTOM, 0.5, 1.0), (BOTTOM, 2.0, 2.0)]);
         assert!(edges[0].stroke.color.a() < 0x40 && edges[1].stroke.color.a() == 0x40);
+    }
+
+    /// Text starts a little further in.
+    #[test]
+    fn nothing_covers_the_text_of_a_part() {
+        for border in ["99px", "1px"] {
+            let css = format!(
+                ".settings-card {{
+                  border: {border} solid #ff0000;
+                  box-shadow: inset 0 0 0 99px #ffffff, inset 0 99px #ffffff, inset 0 -99px 99px #ffffff;
+                }}"
+            );
+            let parts = theme(&css, true, Color32::BLUE).parts.unwrap();
+            let fill = Fill::new(&parts.card, Vec::new());
+            let border = parts.card.border.width;
+            assert!(border <= EDGE);
+            assert_eq!(border + fill.ring.width, EDGE);
+            for line in &fill.lines {
+                let end = line.inset + line.stroke.width / 2.0;
+                let is_solid = line.stroke.color.a() > 0x80;
+                assert!(end <= if is_solid { EDGE } else { 2.0 * EDGE }, "{line:?}");
+            }
+        }
     }
 
     #[test]
@@ -939,6 +969,41 @@ mod tests {
             assert!(borders.contains(&Color32::BLUE), "{borders:?}");
             assert!(!borders.contains(&Color32::RED) && !borders.contains(&Color32::YELLOW));
         }
+    }
+
+    #[test]
+    fn a_search_field_is_told_from_others_only_with_the_keyboard() {
+        let ctx = egui::Context::default();
+        let css = "entry { border: 1px solid #00ff00; }";
+        let desktop = crate::desktop::DesktopSettings {
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+        let focus = theme.parts.as_ref().unwrap().focus;
+        let [search, other] = ["search", "other"].map(egui::Id::new);
+        let mut borders = Vec::new();
+        for has_it in [true, true, false, false] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut text = String::new();
+                crate::ui::palette::search_field(ui, &theme, search, &mut text, "", has_it);
+                let other = ui.interact(Rect::NOTHING, other, egui::Sense::click());
+                if !has_it {
+                    other.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+            let border = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) => Some(rect.stroke.color),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| match shape {
+                    Shape::Rect(rect) if !rect.stroke.is_empty() => Some(rect.stroke.color),
+                    _ => None,
+                }),
+                _ => None,
+            });
+            borders.push(border);
+        }
+        assert_eq!([borders[1], borders[3]], [focus, Color32::GREEN].map(Some));
     }
 
     #[test]

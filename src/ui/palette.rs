@@ -248,10 +248,15 @@ pub fn search_field_with_icon(
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
     }
-    let field = if theme.parts.is_some() {
+    let field = if let Some(parts) = &theme.parts {
+        let typing = focus || ui.memory(|m| m.has_focus(id));
         egui::Frame::new()
-            .fill(ui.visuals().text_edit_bg_color())
-            .stroke(ui.visuals().selection.stroke)
+            .fill(parts.field.flat)
+            .stroke(if typing {
+                ui.visuals().selection.stroke
+            } else {
+                parts.field.border
+            })
             .corner_radius(theme.corner_radius)
             .inner_margin(egui::Margin::symmetric(4, 0))
     } else {

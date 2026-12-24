@@ -9,9 +9,10 @@ mod contract;
 use crate::ui::Theme;
 use crate::ui::theme::mix;
 use contract::{Contract, Sheet};
-pub use contract::{Look, NO_BORDER, Rgba};
+pub use contract::{EDGE, Look, NO_BORDER, Rgba};
 use egui::{Color32, Stroke};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
@@ -124,6 +125,8 @@ pub struct Parts {
     pub button: Part,
     pub button_hovered: Part,
     pub button_pressed: Part,
+    /// The border of the field that has the keyboard.
+    pub focus: Color32,
     /// The button that is meant to be pressed, in the accent color.
     pub main: Part,
     pub main_hovered: Part,
@@ -145,21 +148,32 @@ pub fn path(config_home: &Path) -> PathBuf {
         .map_or_else(|| config_home.join("theshell/theme.css"), PathBuf::from)
 }
 
+/// How long a theme may be, in bytes. Those that Workspace comes with have less than 15,000.
+const MOST: usize = 1 << 20;
+
+/// The text of a file, unless it is longer than any theme needs.
+fn read(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    let file = std::fs::File::open(path).ok()?;
+    file.take(MOST as u64 + 1).read_to_string(&mut text).ok()?;
+    (text.len() <= MOST).then_some(text)
+}
+
 /// `css`, or the theme that Workspace ships now if it is an old copy of that. Workspace knows
 /// those by their checksums, and lets a copy that nobody edited follow its updates.
 fn current(css: &str, workspace: &Path) -> Option<String> {
     let sum = Sha256::digest(css.as_bytes());
     let sum: String = sum.iter().map(|byte| format!("{byte:02x}")).collect();
-    let list = std::fs::read_to_string(workspace.join("the-theme/bundled.js")).ok()?;
+    let list = read(&workspace.join("the-theme/bundled.js"))?;
     let (before, _) = list.split_once(&format!("'{sum}'"))?;
     let (before, _) = before.rsplit_once("': [")?;
     let (_, file) = before.rsplit_once('\'')?;
-    std::fs::read_to_string(workspace.join("config").join(file)).ok()
+    read(&workspace.join("config").join(file))
 }
 
 impl ShellTheme {
     pub fn load(path: &Path) -> Self {
-        let css = std::fs::read_to_string(path).unwrap_or_default();
+        let css = read(path).unwrap_or_default();
         let workspace = std::env::var_os("THESHELL_ROOT").map(PathBuf::from);
         let current = workspace.and_then(|workspace| current(&css, &workspace));
         Self::parse(&current.unwrap_or(css))
@@ -188,11 +202,14 @@ impl ShellTheme {
     /// The theme on a dark or a light window, and whether its own window is that. `mode` is the
     /// one it chooses its colors for: dark or not.
     fn on(&self, dark: bool, mode: bool, accent: Color32) -> (Theme, bool) {
+        let look = self.look(dark, mode, accent);
+        look.unwrap_or_else(|| Self::parse("").on(dark, mode, accent))
+    }
+
+    /// None if this theme is too much to do.
+    fn look(&self, dark: bool, mode: bool, accent: Color32) -> Option<(Theme, bool)> {
         let rgb = Color32::from_rgb;
-        let own = Contract {
-            sheets: vec![&self.0],
-            dark: mode,
-        };
+        let own = Contract::new(vec![&self.0], mode);
         let token = |name: &str| own.named(name).filter(|c| c.0[3] == 1.0).map(color32);
         // The colors that Workspace gives apps. It uses a dark theme such as Nord only in dark
         // mode. In light mode apps get no more than its accent.
@@ -249,14 +266,8 @@ impl ShellTheme {
         }
         let mut above = Sheet::default();
         above.name("--theshell-accent", &hex(accent));
-        let stock = Contract {
-            sheets: vec![&STOCK, &below, &above],
-            dark: mode,
-        };
-        let themed = Contract {
-            sheets: vec![&STOCK, &below, &self.0, &above],
-            dark: mode,
-        };
+        let stock = Contract::new(vec![&STOCK, &below, &above], mode);
+        let themed = Contract::new(vec![&STOCK, &below, &self.0, &above], mode);
 
         // Text has to be read on a surface, and on a button of the stock look that is on it.
         let button = |name: &str| format!("{CARD} > box.settings-row > {name}");
@@ -372,6 +383,12 @@ impl ShellTheme {
             // These last for a moment, and even those of the stock look can have less than 4.5.
             button_hovered: part(control("button.text-button:hover", 3.0), None),
             button_pressed: part(control("button.text-button:hover:active", 3.0), None),
+            focus: {
+                let border = |color: Color32| color.gamma_multiply(0.65);
+                let is_seen = |below: &Color32| contrast(on(rgba(border(accent)), *below), *below);
+                let is_seen = field_backs.iter().all(|below| is_seen(below) >= 1.1);
+                border(if is_seen { accent } else { text })
+            },
             main,
             main_hovered,
             switch: part(windows.look(&button("switch")), None),
@@ -400,19 +417,20 @@ impl ShellTheme {
         };
         // Its border tells a button in the accent color that the pointer is on it.
         let border = &mut parts.button_hovered.border.color;
-        if *border == parts.button.border.color {
+        let mut others = vec![parts.button.border.color, Color32::TRANSPARENT];
+        if others.contains(border) {
             let faint = Color32::from_rgba_premultiplied(0, 0, 1, 1);
-            *border = unlike(border.blend(faint), &mut vec![*border]);
+            *border = unlike(border.blend(faint), &mut others);
         }
 
-        let field_border = parts.field.border.color;
+        let mut borders = vec![parts.field.border.color, parts.button_hovered.border.color];
         let mut theme = Theme::system(dark, accent);
         theme.bg = parts.window.flat;
         theme.surface = parts.sidebar.flat;
         theme.popup = parts.menu.flat;
         theme.text = text;
         // It is also the border of the field that has the keyboard, which tells it from others.
-        theme.selection_text = unlike(text, &mut vec![field_border]);
+        theme.selection_text = unlike(text, &mut borders);
         let below = [surfaces, field_backs].concat();
         theme.text_dim = readable(mix(text, back, 0.45), &below, text);
         theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
@@ -438,7 +456,8 @@ impl ShellTheme {
         }
         theme.rounding = f32::from(theme.corner_radius) / usual;
         theme.parts = Some(Arc::new(parts));
-        (theme, fits)
+        let too_much = own.was_too_much() || themed.was_too_much();
+        (!too_much).then_some((theme, fits))
     }
 }
 
@@ -523,6 +542,9 @@ mod tests {
     use crate::ui::theme::parse_hex;
 
     const BLUE: Color32 = Color32::from_rgb(0x35, 0x84, 0xe4);
+    const ACCENTS: [&str; 9] = [
+        "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "slate",
+    ];
 
     /// Expected colors are from Workspace's own `appPalette`.
     #[test]
@@ -803,9 +825,7 @@ mod tests {
     #[test]
     fn names_of_chosen_files_can_be_read() {
         let stock = ShellTheme::parse("");
-        for name in [
-            "blue", "teal", "green", "yellow", "orange", "red", "pink", "purple", "slate",
-        ] {
+        for name in ACCENTS {
             let [r, g, b] = crate::desktop::gnome_accent(name).unwrap();
             let accent = Color32::from_rgb(r, g, b);
             for dark in [true, false] {
@@ -826,13 +846,45 @@ mod tests {
 
     #[test]
     fn a_field_with_the_keyboard_is_told_from_others() {
-        let theme = ShellTheme::parse("entry { border: 1px solid currentColor; }");
+        let css = "entry, .settings-card button:hover { border: 1px solid currentColor; }";
+        let theme = ShellTheme::parse(css);
         for dark in [true, false] {
             let theme = theme.theme(dark, BLUE);
-            let border = theme.parts.unwrap().field.border.color;
-            assert_eq!(border, theme.text);
-            assert_ne!(border, theme.selection_text);
+            let parts = theme.parts.unwrap();
+            for part in [&parts.field, &parts.button_hovered] {
+                assert_eq!(part.border.color, theme.text);
+                assert_ne!(part.border.color, theme.selection_text);
+            }
         }
+    }
+
+    /// It has the color of the accent, unless the field has that too.
+    #[test]
+    fn the_border_of_the_field_with_the_keyboard_is_seen() {
+        let mut hidden = 0;
+        for name in ACCENTS {
+            let [r, g, b] = crate::desktop::gnome_accent(name).unwrap();
+            let accent = Color32::from_rgb(r, g, b);
+            for (css, dark) in [
+                ("", true),
+                ("", false),
+                ("entry { background: var(--theshell-accent); }", true),
+                ("entry { background: var(--theshell-accent); }", false),
+            ] {
+                let theme = ShellTheme::parse(css).theme(dark, accent);
+                let parts = theme.parts.unwrap();
+                let field = parts.field.look.flat();
+                for below in [&parts.window, &parts.sidebar, &parts.card, &parts.menu] {
+                    let field = on(field, below.flat);
+                    let border = on(rgba(parts.focus), field);
+                    assert!(contrast(border, field) >= 1.1, "{name} {dark} {css}");
+                }
+                let is_accent = parts.focus == theme.accent.gamma_multiply(0.65);
+                assert!(is_accent || !css.is_empty(), "{name} {dark}");
+                hidden += usize::from(!is_accent);
+            }
+        }
+        assert!(hidden > 0, "no field had the color of the accent");
     }
 
     #[test]
@@ -907,6 +959,34 @@ mod tests {
             assert_eq!(hex(theme.bg), "#1c1c1f", "{css}");
             assert!(contrast(theme.accent, theme.bg) >= 4.5);
         }
+    }
+
+    /// Small files, but each use of a name is replaced by its long value.
+    #[test]
+    fn a_theme_that_is_too_much_to_do_gives_plain_colors() {
+        let plain = ShellTheme::parse("").theme(true, BLUE);
+        let long = format!("{}{}", "var(--e)".repeat(64), "x".repeat(3400));
+        let colors = "a: var(--b);".repeat(100_000);
+        let long = format!(":root {{ --e:; --b: {long}; }} * {{ color: #ff0000; {colors} }}");
+        let words = format!(":root {{ --b: {}; }}", "red ".repeat(1000));
+        let words = format!("{words} * {{ {} }}", "border: var(--b);".repeat(10_000));
+        for css in [long, words] {
+            assert_eq!(ShellTheme::parse(&css).theme(true, BLUE), plain);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_too_long_gives_plain_colors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("theme.css");
+        let css = ":root { --theshell-panel-tint: #2e3440; }";
+        let bg = |length: usize| {
+            std::fs::write(&path, css.to_owned() + &" ".repeat(length - css.len())).unwrap();
+            hex(ShellTheme::load(&path).theme(true, BLUE).bg)
+        };
+        let [theme, plain] = [css, ""].map(|css| hex(ShellTheme::parse(css).theme(true, BLUE).bg));
+        assert_ne!(theme, plain);
+        assert_eq!([bg(MOST), bg(MOST + 1)], [theme, plain]);
     }
 
     #[test]

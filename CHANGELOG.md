@@ -18,6 +18,8 @@ First public version (0.1.0), not yet tagged.
 - On the Workspace desktop, the System color scheme matches the Workspace theme, shipped or
   your own, and changes with it. Options → Appearance → Match the Workspace theme turns that
   off.
+- Without rounded corners (Options → Appearance → Rounded corners), rows, buttons and
+  selections are square as well.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
