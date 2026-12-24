@@ -228,10 +228,17 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
             return Err(format!("The Trash could not be written: {}", io_msg(&e)));
         }
         drop(f);
-        match super::ops::rename_noreplace(&item, &files.join(&stored)) {
+        let stored = files.join(&stored);
+        match super::ops::rename_noreplace(&item, &stored) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let _ = fs::remove_file(&info_path);
+                // (it can be there all the same, if only the answer of a server got lost: then it
+                // needs its record)
+                let there = super::ops_ident::look_anew(&stored);
+                let is_free = there.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                if is_free || e.kind() == ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(&info_path);
+                }
                 match e.raw_os_error() {
                     Some(libc::EEXIST) => continue,
                     Some(libc::EXDEV) => {
@@ -1062,6 +1069,39 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(fs::symlink_metadata(vol.join("gone")).is_err());
         fs::remove_dir_all(&vol).unwrap();
+    }
+
+    /// After an error, the item can be in the Trash all the same: if only the answer of a server got
+    /// lost. Then it keeps its record.
+    #[test]
+    fn what_is_in_the_trash_has_a_record() {
+        use super::super::ops::tests::{ANSWERS, NOTHING, RENAMED};
+        let base = fs::canonicalize(tmpdir("answer")).unwrap();
+        let home = base.join("home/.local/share/Trash");
+        let item = base.join("a");
+        let names = |dir: &str| {
+            let dir = fs::read_dir(home.join(dir)).unwrap();
+            let names = dir.map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names.join(" ")
+        };
+        for (error, done, files, info) in [
+            (libc::EACCES, NOTHING, "", ""),
+            (libc::EIO, RENAMED, "a", "a.trashinfo"),
+        ] {
+            fs::write(&item, "a").unwrap();
+            ANSWERS.lock().unwrap().push((item.clone(), error, done));
+            put_with(&item, &home, &["/".into()], uid()).unwrap_err();
+            assert_eq!([names("files"), names("info")], [files, info]);
+        }
+        // what is there without a record isn't ours
+        fs::write(home.join("files/b"), "another").unwrap();
+        fs::write(base.join("b"), "b").unwrap();
+        put_with(&base.join("b"), &home, &["/".into()], uid()).unwrap();
+        assert_eq!(names("files"), "a b b.2");
+        assert_eq!(names("info"), "a.trashinfo b.2.trashinfo");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// `put` picks the home trash or the volume's own trash like the crate, records the

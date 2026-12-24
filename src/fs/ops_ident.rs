@@ -348,6 +348,16 @@ fn ask_anew(dir: RawFd, path: &CStr) -> Option<u32> {
     (r == 0).then_some(now.stx_mode.into())
 }
 
+/// The state of the item at `p`, asked for anew on a network drive. For some seconds, the kernel goes
+/// by a server's last answer, about what is in a folder as well.
+pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
+    // (with a dot, because the folder's own path can be a link)
+    for p in [p.parent().unwrap_or(p).join("."), p.to_path_buf()] {
+        ask_anew(libc::AT_FDCWD, &cpath(&p)?);
+    }
+    fs::symlink_metadata(p)
+}
+
 /// fsync a directory so the entries created in it are durable.
 ///
 /// EINVAL/EOPNOTSUPP mean the file system cannot sync directories at all (some FUSE
@@ -373,7 +383,12 @@ const NFS_SUPER_MAGIC: i64 = 0x6969;
 fn fs_kind(p: &Path) -> Option<i64> {
     #[cfg(test)]
     if let Some(kind) = tests::kind(p) {
-        return Some(kind);
+        let is_fuse = kind.starts_with("fuse");
+        return Some(if is_fuse {
+            FUSE_SUPER_MAGIC
+        } else {
+            NFS_SUPER_MAGIC
+        });
     }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -403,6 +418,21 @@ pub fn is_fuse(p: &Path) -> bool {
 /// Is `p` on an NFS server?
 pub fn is_nfs(p: &Path) -> bool {
     fs_kind(p) == Some(NFS_SUPER_MAGIC)
+}
+
+/// Does a file get the date that is meant for a link to it, on the drive with the folder `dir`? That is
+/// so with SFTP: these programs pass on the path of the link, and the server follows it.
+pub fn dates_follow_links(dir: &Path) -> bool {
+    if !is_fuse(dir) {
+        return false;
+    }
+    let kind = super::mounts::fs_type(dir);
+    #[cfg(test)]
+    let kind = tests::kind(dir).map(str::to_owned).or(kind);
+    matches!(
+        kind.as_deref(),
+        Some("fuse.sshfs" | "fuse.gvfsd-fuse" | "fuse.kio-fuse")
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -728,19 +758,14 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
 pub mod tests {
     use super::*;
 
-    /// Stand in for folders on drives of another kind.
-    static KINDS: std::sync::Mutex<Vec<(PathBuf, i64)>> = std::sync::Mutex::new(vec![]);
-    pub(super) fn kind(p: &Path) -> Option<i64> {
+    /// Stand in for folders on drives of another kind ("fuse…", or NFS).
+    static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn kind(p: &Path) -> Option<&'static str> {
         let kinds = KINDS.lock().unwrap();
         let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
         known.map(|(_, kind)| *kind)
     }
-    pub fn stand_in(dir: PathBuf, fuse: bool) {
-        let kind = if fuse {
-            FUSE_SUPER_MAGIC
-        } else {
-            NFS_SUPER_MAGIC
-        };
+    pub fn stand_in(dir: PathBuf, kind: &'static str) {
         KINDS.lock().unwrap().push((dir, kind));
     }
 

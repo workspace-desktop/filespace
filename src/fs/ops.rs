@@ -2394,8 +2394,9 @@ impl<'a> Runner<'a> {
         }
         let r = match files {
             Some((_, w)) => w.set_times(file_times(meta)),
-            // (sshfs would give it to the file that the link leads to, whatever it is told)
-            None if meta.is_symlink() && dst.parent().is_some_and(ident::is_fuse) => Ok(()),
+            None if meta.is_symlink() && dst.parent().is_some_and(ident::dates_follow_links) => {
+                Ok(())
+            }
             None => set_times_nofollow(dst, meta),
         };
         if let Err(e) = r {
@@ -3349,9 +3350,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, everything on drives without hard links, links on sshfs, and on NFS all that
-///   isn't a finished copy, get the new name reserved by creating an empty item there, which
-///   `rename` then replaces.
+/// - directories, everything on drives without hard links, links on sshfs, and on NFS all but
+///   copies with a temporary name, get the new name reserved by creating an empty item there,
+///   which `rename` then replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
@@ -3472,30 +3473,64 @@ fn give_back(item: &Path, name: &Path) -> io::Result<()> {
 }
 
 /// Rename `from` to `to`, where this process has just created an empty item. If that isn't there
-/// any more, or the rename fails, the name is given up again.
+/// any more, or the rename is refused, the name is given up again.
 fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(not(test))]
+    use fs::rename;
+    #[cfg(test)]
+    use tests::rename;
     let reserved = fs::symlink_metadata(to)?;
-    let still_ours = || {
-        fs::symlink_metadata(to).is_ok_and(|n| {
-            n.dev() == reserved.dev() && n.ino() == reserved.ino() && (n.is_dir() || n.len() == 0)
-        })
+    let is_ours = |now: &fs::Metadata| {
+        now.dev() == reserved.dev()
+            && now.ino() == reserved.ino()
+            && (now.is_dir() || now.len() == 0)
     };
-    let r = if still_ours() {
-        fs::rename(from, to)
-    } else {
-        Err(io::Error::new(
+    if !ident::look_anew(to).is_ok_and(|now| is_ours(&now)) {
+        return Err(io::Error::new(
             ErrorKind::AlreadyExists,
             "Another item took this name meanwhile",
-        ))
+        ));
+    }
+    let Err(e) = rename(from, to) else {
+        return Ok(());
     };
-    if r.is_err() && still_ours() {
+    // It can be done all the same: if only the answer of a server got lost.
+    let now = ident::look_anew(to);
+    if !now.as_ref().is_ok_and(is_ours) {
+        let is_gone = ident::look_anew(from).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        return if now.is_ok() && is_gone {
+            Ok(())
+        } else {
+            Err(e)
+        };
+    }
+    // Even now it can be the renamed file, as sshfs remembers the empty one for a while, or a slow
+    // server can be about to do it. So it stays, unless the error says that nothing was renamed.
+    let is_refused = {
+        use ErrorKind::*;
+        matches!(
+            e.kind(),
+            NotFound
+                | PermissionDenied
+                | AlreadyExists
+                | DirectoryNotEmpty
+                | InvalidInput
+                | Unsupported
+                | CrossesDevices
+                | ResourceBusy
+                | ReadOnlyFilesystem
+                | StorageFull
+                | QuotaExceeded
+        )
+    };
+    if is_refused {
         let _ = if reserved.is_dir() {
             fs::remove_dir(to) // (only an empty one)
         } else {
             fs::remove_file(to)
         };
     }
-    r
+    Err(e)
 }
 
 fn file_times(meta: &fs::Metadata) -> FileTimes {
@@ -3823,7 +3858,7 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     mod media;
     mod random;
     use super::*;
@@ -4600,8 +4635,9 @@ mod tests {
         let before = time("file");
         let mut s = svc();
         // (sshfs gives the time of a link to the file that it leads to)
-        ident::tests::stand_in(t.p("sshfs"), true);
-        for (dest, is_kept) in [("other", true), ("sshfs", false)] {
+        ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
+        ident::tests::stand_in(t.p("bindfs"), "fuse.bindfs");
+        for (dest, is_kept) in [("other", true), ("bindfs", true), ("sshfs", false)] {
             fs::create_dir(t.p(dest)).unwrap();
             let request = OpRequest::Copy {
                 sources: vec![t.p("src/d")],
@@ -5500,8 +5536,8 @@ mod tests {
     #[test]
     fn what_is_saved_during_a_rename_stays() {
         let t = TempDir::new("saved");
-        ident::tests::stand_in(t.p("nfs"), false);
-        ident::tests::stand_in(t.p("sshfs"), true);
+        ident::tests::stand_in(t.p("nfs"), "nfs4");
+        ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
         write(&t.p("file"), "old");
         fs::create_dir(t.p("sshfs")).unwrap();
         let own_name = temp_name(&t.0, Path::new("a"));
@@ -5543,6 +5579,78 @@ mod tests {
         assert!(!exists_nofollow(&own_name) && read(&t.p("b")) == "old");
     }
 
+    /// Stand in for servers: the error that they answer the next rename of this with, and what they have
+    /// done by then.
+    pub static ANSWERS: Mutex<Vec<(PathBuf, i32, Deed)>> = Mutex::new(vec![]);
+    type Deed = fn(&Path, &Path);
+    pub const NOTHING: Deed = |_, _| {};
+    pub const RENAMED: Deed = |from, to| fs::rename(from, to).unwrap();
+    fn answer(from: &Path, to: &Path) -> Option<i32> {
+        let mut answers = ANSWERS.lock().unwrap();
+        let i = answers.iter().position(|(p, ..)| p == from)?;
+        let (_, error, done) = answers.swap_remove(i);
+        drop(answers);
+        done(from, to);
+        Some(error)
+    }
+    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        match answer(from, to) {
+            Some(error) => Err(io::Error::from_raw_os_error(error)),
+            None => fs::rename(from, to),
+        }
+    }
+
+    #[test]
+    fn a_lost_answer_costs_no_file() {
+        fn file(item: &Path) -> PathBuf {
+            match item.is_dir() {
+                true => item.join("file"),
+                false => item.to_path_buf(),
+            }
+        }
+        const TAKEN: Deed = |_, to| write(&file(to), "theirs");
+        const GONE: Deed = |from, to| {
+            for item in [from, to] {
+                fs::rename(item, item.with_extension("gone")).unwrap();
+            }
+        };
+        for (error, done, is_ok, left) in [
+            // it is done, only the answer got lost
+            (libc::ENOENT, RENAMED, true, [None, Some("ours")]),
+            (libc::EIO, RENAMED, true, [None, Some("ours")]),
+            // it is refused: the new name is free again, unless somebody else has taken it
+            (libc::EACCES, NOTHING, false, [Some("ours"), None]),
+            (libc::EXDEV, NOTHING, false, [Some("ours"), None]),
+            (libc::EACCES, TAKEN, false, [Some("ours"), Some("theirs")]),
+            // nobody knows, and nothing is removed
+            (libc::EIO, NOTHING, false, [Some("ours"), Some("")]),
+            (libc::ENOENT, GONE, false, [None, None]),
+        ] {
+            for is_dir in [false, true] {
+                let t = TempDir::new("answer");
+                let items = [t.p("a"), t.p("b")];
+                for (item, text) in items.iter().zip(["ours", ""]) {
+                    if is_dir {
+                        fs::create_dir(item).unwrap();
+                    }
+                    if !is_dir || !text.is_empty() {
+                        write(&file(item), text);
+                    }
+                }
+                let [from, to] = &items;
+                ANSWERS.lock().unwrap().push((from.clone(), error, done));
+                let r = rename_to_reserved(from, to);
+                let text = |item: &PathBuf| {
+                    let there = exists_nofollow(item);
+                    there.then(|| fs::read_to_string(file(item)).unwrap_or_default())
+                };
+                let now = items.each_ref().map(text);
+                let left = left.map(|text| text.map(str::to_owned));
+                assert_eq!((r.is_ok(), now), (is_ok, left), "{error} {is_dir}");
+            }
+        }
+    }
+
     /// Stand in for folders on SMB shares, where a file that gets a temporary name is hidden for good.
     static SHARES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     const DOS_ATTRIBUTES: &str = "user.cifs.dosattrib";
@@ -5555,6 +5663,9 @@ mod tests {
         if let Some((_, error, times)) = kept {
             *times -= 1;
             return Some(*error);
+        }
+        if let Some(error) = answer(from, to) {
+            return Some(error);
         }
         let dir = from.parent()?;
         let is_in = |all: &Mutex<Vec<PathBuf>>| all.lock().unwrap().iter().any(|p| p == dir);
