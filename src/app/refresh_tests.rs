@@ -18,6 +18,19 @@ fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
     }
 }
 
+/// The keys of `events` go up again after they were pressed. A key that stays down only repeats when
+/// it is pressed the next time, and most keys do nothing then.
+fn released(mut events: Vec<egui::Event>) -> Vec<egui::Event> {
+    for i in 0..events.len() {
+        let mut release = events[i].clone();
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+            events.push(release);
+        }
+    }
+    events
+}
+
 #[test]
 fn typing_while_a_free_placement_folder_shrinks() {
     const PROFILE: &str = "COCKPIT_TEST_FREE_TYPING";
@@ -421,16 +434,6 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     let paste = key(egui::Key::V, ctrl);
     let none = egui::Modifiers::NONE;
-    let released = |mut events: Vec<egui::Event>| {
-        for i in 0..events.len() {
-            let mut release = events[i].clone();
-            if let egui::Event::Key { pressed, .. } = &mut release {
-                *pressed = false;
-                events.push(release);
-            }
-        }
-        events
-    };
     let frame = |app: &mut CockpitApp, events: Vec<egui::Event>| {
         let events = released(events);
         let input = egui::RawInput {
@@ -600,13 +603,14 @@ fn keys_are_for_the_dialog_in_front() {
 
     let dir = profile.join("listing");
     fs::create_dir(&dir).unwrap();
-    let [first, second] = ["1.txt", "2.txt"].map(|name| dir.join(name));
-    for path in [&first, &second] {
+    let files: [_; 9] = std::array::from_fn(|i| dir.join(format!("{}.txt", i + 1)));
+    for path in &files {
         fs::write(path, "x").unwrap();
     }
+    let [first, second, .., last] = files;
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
-    until(&mut app, |a| a.ws.tab().visible.order.len() == 2);
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 9);
     app.egui_fonts = true;
     crate::ui::install_fonts(&ctx);
     app.bindings = app.cfg.keymap.bindings();
@@ -619,7 +623,7 @@ fn keys_are_for_the_dialog_in_front() {
     let frame = |app: &mut CockpitApp, event: Option<egui::Event>| {
         let input = egui::RawInput {
             screen_rect: Some(screen.get()),
-            events: event.into_iter().collect(),
+            events: released(event.into_iter().collect()),
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
@@ -705,6 +709,18 @@ fn keys_are_for_the_dialog_in_front() {
     }
     assert_eq!(path(&app), "/tmp");
 
+    // but it is for the files if the field was closed meanwhile, or didn't have the keyboard before
+    open(&mut app);
+    app.ws.tab_mut().location_edit = None;
+    close(&mut app);
+    assert_eq!(frame(&mut app, Some(press(Key::Delete))).len(), 1);
+    app.run(&ctx, CommandId::Filter);
+    frame(&mut app, None);
+    frame(&mut app, Some(press(Key::ArrowDown)));
+    open(&mut app);
+    close(&mut app);
+    assert_eq!(frame(&mut app, Some(press(Key::Delete))).len(), 1);
+
     // a field that opens together with a dialog, or behind it, is ready to be typed in afterwards
     for (rename, behind) in [(false, false), (false, true), (true, false), (true, true)] {
         if behind {
@@ -784,8 +800,8 @@ fn keys_are_for_the_dialog_in_front() {
 
     // nor does one end whose row goes out of sight behind a dialog
     app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
-        path: first.clone(),
-        text: "1.txt".into(),
+        path: last,
+        text: "9.txt".into(),
         just_started: true,
     });
     frame(&mut app, None);
@@ -914,10 +930,10 @@ fn offers_to_delete_wait_and_need_a_click() {
         let found = texts.iter().rev().find(|(text, _)| text == label);
         found.map(|(_, at)| *at)
     };
-    let press = |key| egui::Event::Key {
+    let press = |key, pressed| egui::Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers: Default::default(),
     };
@@ -940,8 +956,10 @@ fn offers_to_delete_wait_and_need_a_click() {
         }
     }
     frame(&mut app, 1., None);
-    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete, true)));
     assert!(matches!(actions[..], [Action::Run(CommandId::Trash)]));
+    // (a key that stays down only repeats)
+    frame(&mut app, 0.05, Some(press(Key::Delete, false)));
     let id = app.ops.submit(OpRequest::Copy {
         sources: names.map(|name| src.join(name)).to_vec(),
         dest_dir: dst.clone(),
@@ -967,7 +985,7 @@ fn offers_to_delete_wait_and_need_a_click() {
     let (_, texts) = frame(&mut app, 0.05, None);
     assert!(app.popup.is_none(), "one question at a time");
     let overwrite = button(&texts, "Overwrite").unwrap();
-    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete, true)));
     assert!(actions.is_empty());
     for (wait, next) in [(1., "2"), (0.02, "2"), (0.02, "2"), (1., "3")] {
         frame(&mut app, wait, Some(egui::Event::PointerMoved(overwrite)));
@@ -982,12 +1000,12 @@ fn offers_to_delete_wait_and_need_a_click() {
     };
     for _ in 0..10 {
         if focused() != Some(true) {
-            frame(&mut app, 0.05, Some(press(Key::Tab)));
+            frame(&mut app, 0.05, Some(press(Key::Tab, true)));
         }
     }
     assert_eq!(focused(), Some(true));
     for _ in 0..5 {
-        frame(&mut app, 0.05, Some(press(Key::Enter)));
+        frame(&mut app, 0.05, Some(press(Key::Enter, true)));
     }
     asked(&app, Some("4"));
     app.ops.cancel(id);
@@ -1013,11 +1031,7 @@ fn offers_to_delete_wait_and_need_a_click() {
         frame(&mut app, 0.05, None);
         for key in std::iter::repeat_n(Key::Tab, tabs).chain([key]) {
             for down in [true, false] {
-                let mut event = press(key);
-                if let egui::Event::Key { pressed, .. } = &mut event {
-                    *pressed = down;
-                }
-                let (actions, _) = frame(&mut app, 0.05, Some(event));
+                let (actions, _) = frame(&mut app, 0.05, Some(press(key, down)));
                 assert!(accepted(actions).is_empty(), "{key:?} after {tabs} tabs");
             }
         }
