@@ -32,6 +32,9 @@ const LEVELS_LIMIT: usize = 100_000;
 const COPIES_LIMIT: usize = 1_000_000;
 /// The same for the cells of tables: the parser fills up each row to the width of its table.
 const CELLS_LIMIT: usize = 100_000;
+/// Bytes of link definitions in all parts together: each gets a copy of those it uses. A text that
+/// needs more stays in one part.
+const LINKS_LIMIT: usize = 1_000_000;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
 /// Servers that may lead from one to the next for one picture.
@@ -720,6 +723,11 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
             return None;
         }
     }
+    let no_alerts = parts.iter().any(|(_, part, _)| part.no_alerts);
+    let copied = parts.iter().flat_map(|(.., links)| links);
+    if copied.map(|(from, to)| to - from).sum::<usize>() > LINKS_LIMIT {
+        parts.clear();
+    }
     let ends: Vec<_> = parts.iter().map(|(start, ..)| *start).skip(1).collect();
     let mut parts: Vec<_> = parts
         .into_iter()
@@ -740,8 +748,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     let own = parts
         .iter()
         .flat_map(|part| Parser::new_ext(&part.text, SYNTAX));
-    if parts.len() > 1 && !Parser::new_ext(text, SYNTAX).eq(own) {
-        let no_alerts = parts.iter().any(|part| part.no_alerts);
+    if parts.len() != 1 && !Parser::new_ext(text, SYNTAX).eq(own) {
         parts = vec![Part {
             text: text.to_owned(),
             no_alerts,
@@ -1504,6 +1511,23 @@ mod tests {
         ] {
             assert_eq!(cells(text), most, "{text}");
         }
+    }
+
+    #[test]
+    fn long_definitions_of_links_are_not_copied_very_often() {
+        let texts = |text: &str| {
+            let parts = split_up(text, |_| None)?;
+            Some(parts.into_iter().map(|part| part.text).collect::<Vec<_>>())
+        };
+        let with = |blocks: String, spaces| format!("{blocks}[y]:{}u\n", " ".repeat(spaces));
+        // Each of these quotes is a part of its own: 16 KB took 8 MB, and 256 KB two gigabytes.
+        let quotes = ">- [y]\n\n".repeat(1_000);
+        assert_eq!(texts(&with(quotes.clone(), 8_000)), None);
+        let parts = texts(&with(quotes, 900)).unwrap();
+        assert!(parts.len() == 1_000 && parts.iter().all(|part| part.contains("]: ")));
+        // What the viewer can read as a whole stays one part.
+        let text = with("[y]\n\n".repeat(20_000), 100_000);
+        assert_eq!(texts(&text), Some(vec![text]));
     }
 
     #[test]
