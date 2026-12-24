@@ -660,7 +660,7 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
 
 fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
     // (reading a pipe somebody has put there would never end)
-    let mut file = fs::File::options()
+    let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(info_path)
@@ -668,8 +668,9 @@ fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    // (a path takes some kilobytes at most)
     let mut text = Vec::new();
-    file.read_to_end(&mut text).ok()?;
+    file.take(1 << 16).read_to_end(&mut text).ok()?;
     parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
 }
 
@@ -884,7 +885,10 @@ mod tests {
         let info = own.join("info/good.trashinfo");
         fs::write(&info, "[Trash Info]\nPath=a\nDeletionDa").unwrap();
         assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
-        // nor does something that isn't a file hold anything up
+        // nor does something that isn't a file hold anything up, or one that is larger than the memory
+        let file = fs::File::options().write(true).open(&info).unwrap();
+        file.set_len(1 << 40).unwrap();
+        assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
         let pipe = own.join("info/pipe.trashinfo");
         let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid C string.
