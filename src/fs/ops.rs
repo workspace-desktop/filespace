@@ -5625,7 +5625,7 @@ pub mod tests {
 
     #[test]
     fn what_another_computer_has_saved_is_not_removed() {
-        for kind in ["nfs4", "fuse.sshfs"] {
+        for kind in ["nfs", "nfs4", "fuse.sshfs"] {
             let t = TempDir::new("elsewhere");
             ident::tests::stand_in(t.0.clone(), kind);
             let (shared, ctx) = (Shared::default(), egui::Context::default());
@@ -5655,7 +5655,7 @@ pub mod tests {
             assert!(r.st.errors[0].1.starts_with("Changed after"));
             for (times, why) in [(1, CHANGED_MSG), (usize::MAX, "maybe on another")] {
                 if times > 1 && kind != "nfs4" {
-                    continue; // (sshfs knows after the first time)
+                    continue; // (the others know after the first time)
                 }
                 write(&deleted, "old");
                 let selected = Ident::lstat(&deleted).ok();

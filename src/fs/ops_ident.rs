@@ -376,13 +376,19 @@ pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
 }
 
 /// Have the kernel ask an NFS server which item is called `p`. As long as the folder hasn't changed, it
-/// goes by what it knows, and Linux 7.1 overlooks a change if the server promises, along with the folder's
-/// state, to tell about those that follow. But it does ask before something new gets a name. This always
-/// fails: a folder can't have a second name, least of all on another drive.
+/// goes by what it knows, and that can be out of date. When a file gets another name here, it takes the old
+/// one along, even if that is another file's by now. And Linux 7.1 overlooks a change if the server
+/// promises, along with the folder's state, to tell about those that follow. But it does ask before
+/// something new gets a name. This always fails: a folder can't have a second name, least of all on
+/// another drive.
 fn ask_by_name(p: &Path) -> io::Result<()> {
-    let (cwd, proc, p) = (libc::AT_FDCWD, c"/proc", cpath(p)?);
+    let (cwd, proc, c) = (libc::AT_FDCWD, c"/proc", cpath(p)?);
     // SAFETY: both paths are C strings.
-    unsafe { libc::linkat(cwd, proc.as_ptr(), cwd, p.as_ptr(), 0) };
+    unsafe { libc::linkat(cwd, proc.as_ptr(), cwd, c.as_ptr(), 0) };
+    #[cfg(test)]
+    if tests::kind(p) == Some("nfs") {
+        tests::refreshed(p);
+    }
     Ok(())
 }
 
@@ -462,8 +468,8 @@ impl LastLook {
         let drive = self.drive(p)?;
         #[cfg(test)]
         let drive = tests::kind(p).unwrap_or(drive);
-        let [is_sshfs, is_nfs4] = ["fuse.sshfs", "nfs4"].map(|kind| drive == kind);
-        if is_nfs4 {
+        let [is_sshfs, is_nfs3, is_nfs4] = ["fuse.sshfs", "nfs", "nfs4"].map(|kind| drive == kind);
+        if is_nfs3 || is_nfs4 {
             ask_by_name(p)?;
         }
         let now = look_anew(p)?;
@@ -938,8 +944,8 @@ pub mod tests {
         KINDS.lock().unwrap().push((dir, kind));
     }
 
-    /// Stand in for names that this computer takes for those of other files, until it has opened them
-    /// or listed their folder that often.
+    /// Stand in for names that this computer takes for those of other files, until it has opened them,
+    /// asked an NFS 3 server for them or listed their folder that often.
     pub static OUTDATED: std::sync::Mutex<Vec<(PathBuf, PathBuf, usize)>> =
         std::sync::Mutex::new(vec![]);
     pub(super) fn seen(p: &Path) -> PathBuf {
@@ -978,6 +984,7 @@ pub mod tests {
         let temp = tempfile::tempdir().unwrap();
         const NEVER: usize = usize::MAX;
         for (kind, times, is_found) in [
+            ("nfs", 1, true),
             ("nfs4", 1, true),
             ("nfs4", NEVER, false),
             ("fuse.sshfs", 1, true),
@@ -1007,7 +1014,7 @@ pub mod tests {
             let outdated = (other.clone(), old.clone(), NEVER);
             OUTDATED.lock().unwrap().push(outdated);
             let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
-            let other = (kind == "nfs4").then(|| is(&old));
+            let other = (kind != "fuse.sshfs").then(|| is(&old));
             let other = other.ok_or(ErrorKind::NotFound);
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
         }
