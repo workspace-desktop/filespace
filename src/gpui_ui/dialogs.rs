@@ -172,6 +172,13 @@ impl Cockpit {
                 None
             }
             Modal::Rename(path) => Some(Action::RenameMany(vec![(path, text)])),
+            Modal::Dialog(Dialog::Confirm { ref then, .. }) if !then.can_be_confirmed() => {
+                self.modal = Some(modal);
+                let text = "Waiting for the drive to answer".into();
+                self.core.actions.push(Action::Toast(text));
+                self.tick(cx);
+                return;
+            }
             Modal::Dialog(Dialog::Confirm { then, .. }) => Some(then),
             Modal::Dialog(Dialog::Prompt { title, kind, .. }) => {
                 let text = text.trim().to_owned();

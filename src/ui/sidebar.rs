@@ -552,10 +552,15 @@ fn bookmark_drop_target(
     }
     if let Some(drag) = resp.dnd_release_payload::<FileDrag>() {
         // one stat per dropped path, only on the drop frame
-        for p in drag.paths.iter().filter(|p| p.is_dir()) {
-            if !sh.user.is_bookmarked(p) {
-                sh.act(Action::AddBookmark(p.clone()));
+        match crate::fs::mounts::look(&drag.paths, Path::is_dir) {
+            Ok(dirs) => {
+                for (p, is_dir) in drag.paths.iter().zip(dirs) {
+                    if is_dir && !sh.user.is_bookmarked(p) {
+                        sh.act(Action::AddBookmark(p.clone()));
+                    }
+                }
             }
+            Err(e) => sh.act(Action::Toast(e)),
         }
     }
 }

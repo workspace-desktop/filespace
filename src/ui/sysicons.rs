@@ -752,26 +752,10 @@ pub fn rasterize(
 }
 
 fn render_svg(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
-    use resvg::tiny_skia;
     let tree = super::assets::parse_svg(data, &super::assets::svg_options())?;
-    let size = tree.size();
-    let (w, h) = (size.width(), size.height());
-    if w <= 0.0 || h <= 0.0 {
-        return Err("empty svg".into());
-    }
-    let s = px as f32 / w.max(h);
-    let (pw, ph) = (
-        ((w * s).round() as u32).clamp(1, px),
-        ((h * s).round() as u32).clamp(1, px),
-    );
-    let mut pm = tiny_skia::Pixmap::new(pw, ph).ok_or("pixmap")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(s, s),
-        &mut pm.as_mut(),
-    );
+    let pm = super::assets::render_svg(&tree, px)?;
     Ok(egui::ColorImage::from_rgba_premultiplied(
-        [pw as usize, ph as usize],
+        [pm.width() as usize, pm.height() as usize],
         pm.data(),
     ))
 }
@@ -1293,10 +1277,9 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if job.epoch < q.epoch.load(Ordering::Relaxed) {
             continue;
         }
-        let image = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let image = super::assets::contained(|| {
             rasterize(&job.key.path, job.key.px, job.key.mask, job.palette)
-        }))
-        .unwrap_or_else(|_| Err("icon renderer crashed".into()));
+        });
         if tx
             .send(Done {
                 key: job.key,
