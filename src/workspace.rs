@@ -19,6 +19,7 @@ pub struct PanelId(pub u64);
 
 /// Filter/search state of a tab. Changing any field marks the tab's visible list dirty.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Query {
     /// Fuzzy name filter text.
     pub text: String,
@@ -179,6 +180,8 @@ pub struct Tab {
     /// Items one arrow-key press away from the cursor in the current view layout (the
     /// Inspector warms their previews). Maintained by the views.
     pub nav_neighbors: NavNeighbors,
+    /// The folder changed during an expanded (flattened) scan: rescan once it finishes.
+    pub rescan_pending: bool,
 }
 
 /// Cursor neighbors plus the layout signature they were computed for.
@@ -240,6 +243,7 @@ impl Tab {
             remembered_cursor: Default::default(),
             tree_rows: Default::default(),
             nav_neighbors: Default::default(),
+            rescan_pending: false,
         }
     }
 
@@ -290,6 +294,16 @@ impl Tab {
                 .filter(|_| self.columns_active())
                 .map(|c| &c.path),
         )
+    }
+
+    /// The last listing of one of the [`watched_children`](Self::watched_children).
+    pub fn child_listing(&self, dir: &Path) -> Option<&Listing> {
+        self.column_ancestors
+            .iter()
+            .filter(|_| self.columns_active())
+            .find(|c| c.path == dir)
+            .map(|c| &c.source.listing)
+            .or_else(|| self.tree_children.get(dir))
     }
 
     pub fn affected_by(&self, dir: &Path) -> bool {
@@ -442,7 +456,9 @@ impl Tab {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TabSnapshot {
     pub location: PathBuf,
+    #[serde(default)]
     pub prefs: ViewPrefs,
+    #[serde(default)]
     pub query: Query,
     #[serde(default)]
     pub locked: bool,
@@ -774,7 +790,16 @@ impl Workspace {
             }
             panels.push(Panel {
                 id: *id,
-                tabs: lp.tabs.iter().map(Tab::from_snapshot).collect(),
+                // an expanded (flattened) view rescans the whole subtree: not on every launch
+                tabs: lp
+                    .tabs
+                    .iter()
+                    .map(|s| {
+                        let mut t = Tab::from_snapshot(s);
+                        t.query.flatten = false;
+                        t
+                    })
+                    .collect(),
                 active: lp.active.min(lp.tabs.len() - 1),
             });
         }

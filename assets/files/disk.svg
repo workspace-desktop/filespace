@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs><linearGradient id="back" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#51677d"/><stop offset="1" stop-color="#2c4154"/></linearGradient><linearGradient id="front" gradientUnits="userSpaceOnUse" x1="8" y1="40" x2="120" y2="80"><stop stop-color="#97abb9"/><stop offset="1" stop-color="#465c71"/></linearGradient></defs>
+  <path fill="url(#back)" fill-rule="evenodd" d="M64 10A54 54 0 1 0 64 118A54 54 0 1 0 64 10ZM64 22A42 42 0 1 1 64 106A42 42 0 1 1 64 22Z"/><path fill="url(#front)" fill-rule="evenodd" d="M64 29A35 35 0 1 0 64 99A35 35 0 1 0 64 29ZM64 53A11 11 0 1 1 64 75A11 11 0 1 1 64 53Z"/>
+</svg>

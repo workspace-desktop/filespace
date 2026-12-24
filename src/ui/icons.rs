@@ -1,122 +1,12 @@
-//! File-type icons using Phosphor glyphs and per-category colors.
+//! Drawing the icons of files and folders, and naming their types.
 
 use crate::model::{Entry, EntryKind};
+use crate::ui::file_icon::FileIcon;
 use crate::ui::folder_preview::Front;
+use crate::ui::sysicons::OwnIcon;
 use crate::ui::{Shared, Theme};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
-
-/// Broad file category (drives glyph and color).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Category {
-    Folder,
-    Image,
-    Video,
-    Audio,
-    Archive,
-    Pdf,
-    Code,
-    Web,
-    Text,
-    Markdown,
-    Spreadsheet,
-    Presentation,
-    Document,
-    Font,
-    DiskImage,
-    Executable,
-    Config,
-    Database,
-    Package,
-    Key,
-    BrokenLink,
-    Special,
-    Other,
-}
-
-pub fn category_of_ext(ext: &str) -> Category {
-    use Category::*;
-    match ext {
-        "png" | "jpg" | "jpeg" | "jpe" | "jfif" | "gif" | "webp" | "bmp" | "ico" | "tif"
-        | "tiff" | "tga" | "qoi" | "pbm" | "pgm" | "ppm" | "pnm" | "pam" | "exr" | "hdr"
-        | "dds" | "ff" | "svg" | "svgz" | "avif" | "heic" | "heif" | "jxl" | "raw" | "cr2"
-        | "nef" | "arw" | "dng" | "xcf" | "psd" | "kra" | "ora" => Image,
-        "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg" | "3gp"
-        | "ogv" | "ts_video" | "m3u8" => Video,
-        "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
-        | "aif" | "mid" | "midi" | "ape" | "m3u" | "pls" => Audio,
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "tbz" | "tbz2" | "xz" | "txz" | "zst" | "tzst"
-        | "7z" | "rar" | "lz" | "lzma" | "lz4" | "cab" | "ar" | "cpio" | "z" => Archive,
-        "deb" | "rpm" | "apk" | "flatpak" | "snap" | "pkg" | "whl" | "crate" | "gem" | "jar"
-        | "war" => Package,
-        "pdf" | "xps" | "djvu" => Pdf,
-        "rs" | "py" | "pyw" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "c" | "h" | "cc"
-        | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "go" | "java" | "kt" | "kts" | "scala"
-        | "swift" | "m" | "mm" | "cs" | "fs" | "vb" | "rb" | "php" | "pl" | "pm" | "lua" | "r"
-        | "jl" | "dart" | "zig" | "nim" | "hs" | "ml" | "mli" | "ex" | "exs" | "erl" | "clj"
-        | "el" | "lisp" | "scm" | "sql" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat"
-        | "cmd" | "vim" | "asm" | "s" | "glsl" | "wgsl" | "hlsl" | "vue" | "svelte" | "cmake"
-        | "mk" | "makefile" | "gradle" | "d" | "v" | "sv" | "vhd" | "tcl" | "awk" | "sed"
-        | "patch" | "diff" => Code,
-        "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "xml" | "xsl" | "wasm" => Web,
-        "txt" | "text" | "log" | "nfo" | "rst" | "tex" | "srt" | "vtt" | "sub" | "asc" | "rtf" => {
-            Text
-        }
-        "md" | "markdown" | "mdx" | "org" | "adoc" => Markdown,
-        "csv" | "tsv" | "xls" | "xlsx" | "xlsm" | "ods" | "fods" | "numbers" => Spreadsheet,
-        "ppt" | "pptx" | "odp" | "fodp" | "key" => Presentation,
-        "doc" | "docx" | "odt" | "fodt" | "pages" | "epub" | "mobi" | "azw3" | "wpd" => Document,
-        "ttf" | "otf" | "woff" | "woff2" | "pcf" | "bdf" | "pfb" => Font,
-        "iso" | "img" | "dmg" | "qcow2" | "vdi" | "vmdk" | "vhd_disk" | "vhdx" | "squashfs"
-        | "appimage" => DiskImage,
-        "exe" | "msi" | "bin" | "run" | "elf" | "so" | "dll" | "o" | "a" | "ko" | "out" => {
-            Executable
-        }
-        "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf"
-        | "config" | "env" | "properties" | "desktop" | "service" | "rules" | "lock"
-        | "editorconfig" | "gitignore" | "gitattributes" | "dockerignore" | "plist" | "reg" => {
-            Config
-        }
-        "db" | "sqlite" | "sqlite3" | "mdb" | "accdb" | "dbf" | "parquet" | "arrow" | "feather"
-        | "h5" | "hdf5" | "npy" | "npz" => Database,
-        "pem" | "crt" | "cer" | "der" | "key_file" | "pub" | "gpg" | "pgp" | "sig" | "p12"
-        | "pfx" | "kdbx" => Key,
-        _ => Other,
-    }
-}
-
-pub fn category(entry: &Entry) -> Category {
-    match entry.kind {
-        EntryKind::Dir => Category::Folder,
-        EntryKind::BrokenLink => Category::BrokenLink,
-        EntryKind::Special => Category::Special,
-        EntryKind::File => {
-            let ext = entry.ext();
-            let c = category_of_ext(&ext);
-            if c == Category::Other {
-                let lower = entry.name.to_ascii_lowercase();
-                match lower.as_str() {
-                    "makefile" | "dockerfile" | "containerfile" | "justfile" | "cmakelists.txt"
-                    | "pkgbuild" | "rakefile" => {
-                        return Category::Code;
-                    }
-                    "readme" | "license" | "licence" | "copying" | "authors" | "changelog"
-                    | "news" | "todo" => {
-                        return Category::Text;
-                    }
-                    _ => {}
-                }
-                if ext.is_empty() && entry.mode & 0o111 != 0 {
-                    return Category::Executable;
-                }
-                if lower.starts_with('.') && (lower.ends_with("rc") || lower.ends_with("profile")) {
-                    return Category::Config;
-                }
-            }
-            c
-        }
-    }
-}
 
 fn shade(c: Color32, theme: &Theme) -> Color32 {
     if theme.dark {
@@ -132,91 +22,21 @@ fn shade(c: Color32, theme: &Theme) -> Color32 {
     }
 }
 
-fn code_glyph(ext: &str) -> (&'static str, Color32) {
-    let rgb = Color32::from_rgb;
-    match ext {
-        "rs" => (ph::FILE_RS, rgb(0xde, 0xa5, 0x84)),
-        "py" | "pyw" => (ph::FILE_PY, rgb(0x5a, 0x9f, 0xd4)),
-        "js" | "mjs" | "cjs" => (ph::FILE_JS, rgb(0xe8, 0xd4, 0x4d)),
-        "jsx" => (ph::FILE_JSX, rgb(0x61, 0xda, 0xfb)),
-        "ts" => (ph::FILE_TS, rgb(0x4a, 0x8f, 0xdb)),
-        "tsx" => (ph::FILE_TSX, rgb(0x4a, 0x8f, 0xdb)),
-        "c" | "h" => (ph::FILE_C, rgb(0x7e, 0xa6, 0xd8)),
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => (ph::FILE_CPP, rgb(0x6c, 0x9e, 0xe0)),
-        "cs" => (ph::FILE_C_SHARP, rgb(0x9b, 0x7b, 0xd8)),
-        "go" => (ph::FILE_CODE, rgb(0x29, 0xbe, 0xd8)),
-        "java" | "kt" | "kts" | "scala" => (ph::FILE_CODE, rgb(0xe0, 0x8a, 0x4c)),
-        "sql" => (ph::FILE_SQL, rgb(0xe5, 0xc0, 0x7b)),
-        "vue" => (ph::FILE_VUE, rgb(0x41, 0xb8, 0x83)),
-        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => {
-            (ph::TERMINAL_WINDOW, rgb(0x8c, 0xd0, 0x6a))
-        }
-        "rb" => (ph::FILE_CODE, rgb(0xe0, 0x5a, 0x5a)),
-        "php" => (ph::FILE_CODE, rgb(0x8f, 0x93, 0xd8)),
-        "lua" => (ph::FILE_CODE, rgb(0x5d, 0x7b, 0xe0)),
-        "patch" | "diff" => (ph::FILE_CODE, rgb(0x9c, 0xc5, 0x7a)),
-        _ => (ph::FILE_CODE, rgb(0x6c, 0xb6, 0xe8)),
-    }
-}
-
-/// (glyph, color) for an entry: folders, images, video, audio, archives, code, text, docs,
-/// executables, links (link overlay handled by the caller via `is_symlink`), etc.
+/// (glyph, color) for an entry in a line of text, where [`paint_entry_icon`] would be too much.
 pub fn icon_for(entry: &Entry, theme: &Theme) -> (&'static str, Color32) {
-    use Category::*;
-    let rgb = Color32::from_rgb;
-    let ext = entry.ext();
-    let (g, c) = match category(entry) {
-        Folder => return (ph::FOLDER, theme.folder),
-        BrokenLink => return (ph::LINK_BREAK, theme.error),
-        Special => return (ph::FILE_DASHED, theme.text_dim),
-        Image => (
-            match ext.as_str() {
-                "png" => ph::FILE_PNG,
-                "jpg" | "jpeg" | "jpe" | "jfif" => ph::FILE_JPG,
-                "svg" | "svgz" => ph::FILE_SVG,
-                _ => ph::FILE_IMAGE,
-            },
-            rgb(0xc0, 0x8c, 0xe0),
-        ),
-        Video => (ph::FILE_VIDEO, rgb(0xe8, 0x6a, 0x7a)),
-        Audio => (ph::FILE_AUDIO, rgb(0x4e, 0xc9, 0xb8)),
-        Archive => (ph::FILE_ZIP, rgb(0xd8, 0x9c, 0x5a)),
-        Package => (ph::PACKAGE, rgb(0xd8, 0x9c, 0x5a)),
-        Pdf => (ph::FILE_PDF, rgb(0xe5, 0x5b, 0x55)),
-        Code => code_glyph(&ext),
-        Web => (
-            match ext.as_str() {
-                "html" | "htm" | "xhtml" => ph::FILE_HTML,
-                "css" | "scss" | "sass" | "less" => ph::FILE_CSS,
-                _ => ph::FILE_CODE,
-            },
-            match ext.as_str() {
-                "html" | "htm" | "xhtml" => rgb(0xe8, 0x74, 0x4f),
-                "css" | "scss" | "sass" | "less" => rgb(0xa0, 0x7c, 0xe0),
-                _ => rgb(0x9a, 0xb4, 0xc8),
-            },
-        ),
-        Text => (ph::FILE_TXT, rgb(0xb4, 0xbc, 0xc6)),
-        Markdown => (ph::FILE_MD, rgb(0x8a, 0xb4, 0xf0)),
-        Spreadsheet => (
-            if ext == "csv" || ext == "tsv" {
-                ph::FILE_CSV
-            } else {
-                ph::FILE_XLS
-            },
-            rgb(0x4c, 0xc0, 0x6c),
-        ),
-        Presentation => (ph::FILE_PPT, rgb(0xf0, 0x88, 0x3e)),
-        Document => (ph::FILE_DOC, rgb(0x5a, 0x92, 0xe8)),
-        Font => (ph::TEXT_AA, rgb(0xd0, 0xa8, 0xe0)),
-        DiskImage => (ph::DISC, rgb(0xa8, 0xb4, 0xc0)),
-        Executable => (ph::APP_WINDOW, rgb(0x7e, 0xd8, 0x8c)),
-        Config => (ph::GEAR_SIX, rgb(0x9c, 0xa8, 0xb6)),
-        Database => (ph::DATABASE, rgb(0xe5, 0xc0, 0x7b)),
-        Key => (ph::KEY, rgb(0xe0, 0xc0, 0x60)),
-        Other => (ph::FILE, theme.text_dim),
+    let Some(icon) = FileIcon::of(entry) else {
+        return match entry.kind {
+            EntryKind::Dir => (ph::FOLDER, theme.folder),
+            EntryKind::BrokenLink => (ph::LINK_BREAK, theme.error),
+            _ => (ph::FILE_DASHED, theme.text_dim),
+        };
     };
-    (g, shade(c, theme))
+    if icon == FileIcon::File {
+        return (ph::FILE, theme.text_dim);
+    }
+    let (glyph, color) = icon.glyph();
+    let [_, r, g, b] = color.to_be_bytes();
+    (glyph, shade(Color32::from_rgb(r, g, b), theme))
 }
 
 /// Small glyph drawn inside the folder icon for home and the XDG folders (Downloads, Music …),
@@ -243,8 +63,8 @@ fn special_folder_badge(entry: &Entry, sh: &Shared) -> Option<&'static str> {
 /// `size`×`size` square (logical px, aspect kept, pixel-snapped) centered in `rect`. While the
 /// theme icon is loading — or if the theme has none — the Phosphor glyph is drawn instead.
 /// Symlinks get an arrow badge; network mount points get `folder-remote`. No file I/O: lookups
-/// and rasterization run in the background. Folders are drawn with Cockpit's own icon by default,
-/// with a badge for XDG and network folders.
+/// and rasterization run in the background. By default folders and files have Cockpit's own icons
+/// instead, the folders with a badge for XDG and network folders.
 pub fn paint_entry_icon(painter: &Painter, rect: Rect, entry: &Entry, sh: &mut Shared, size: f32) {
     let (drawn, front) = paint_entry_shape(painter, rect, entry, sh, size);
     paint_entry_marks(painter, drawn, front, entry, sh, size);
@@ -271,10 +91,15 @@ pub fn paint_entry_shape(
     size: f32,
 ) -> (Rect, Front) {
     let theme = sh.theme;
-    if entry.is_dir()
-        && let Some(colors) = sh.cfg.folder_icons.colors(theme.accent)
-        && let Some(tex) = sh.assets.icons.folder(colors, size)
-    {
+    let own = if entry.is_dir() {
+        let colors = sh.cfg.folder_icons.colors(theme.accent);
+        colors.map(OwnIcon::Folder)
+    } else if sh.cfg.own_file_icons {
+        FileIcon::of(entry).map(OwnIcon::File)
+    } else {
+        None
+    };
+    if let Some(tex) = own.and_then(|icon| sh.assets.icons.own(icon, size)) {
         let drawn = paint_texture(painter, tex, rect.center(), size, Color32::WHITE);
         return (drawn, Front::Own(tex.id()));
     }
@@ -293,7 +118,7 @@ pub fn paint_entry_shape(
     }
 }
 
-/// The badge of Cockpit's own folder icon and the link badge, over what
+/// The badge on Cockpit's own folder icon and the link badge, over what
 /// [`paint_entry_shape`] has drawn.
 pub fn paint_entry_marks(
     painter: &Painter,
@@ -305,9 +130,14 @@ pub fn paint_entry_marks(
 ) {
     let mut shape = drawn;
     if matches!(front, Front::Own(_)) {
-        // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
         let unit = drawn.height() / 128.0;
-        shape.max.y = drawn.top() + 110.0 * unit;
+        if entry.is_dir() {
+            // The drawing spans 22..108 of its 128 units, and its front panel 56..108.
+            shape.max.y = drawn.top() + 110.0 * unit;
+        } else {
+            // The drawings of files stay 10 units away from the edges.
+            shape = drawn.shrink(8.0 * unit);
+        }
         let badge = if is_remote(entry, sh) {
             Some(ph::NETWORK)
         } else {
@@ -543,7 +373,7 @@ pub fn type_label(entry: &Entry) -> String {
         EntryKind::File => {
             let ext = entry.ext();
             if ext.is_empty() {
-                if category(entry) == Category::Executable {
+                if FileIcon::of(entry) == Some(FileIcon::App) {
                     "Program".into()
                 } else {
                     "File".into()

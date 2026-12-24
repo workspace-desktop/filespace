@@ -11,7 +11,8 @@
 //! - **Source identity.** `submit` records the `lstat` identity of every item the user acted
 //!   on. Before an item is mutated (moved, renamed, trashed, deleted, linked) the worker checks
 //!   it is still the same object, unmodified; otherwise the item is skipped ("changed since it
-//!   was selected").
+//!   was selected"). A drive that takes long to answer holds up neither the window nor
+//!   cancelling the job: a thread of its own goes on reading, and the job waits for it.
 //! - **Never replace by accident.** Every rename that is not an explicit user-chosen overwrite
 //!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink / an exclusive
 //!   `mkdir` reservation on file systems without it); every copied file/folder is created
@@ -26,7 +27,7 @@
 //! - **Overwrite is undoable.** A replaced destination goes to the Trash (exact entry recorded)
 //!   so Undo can bring it back.
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, FileTimes, OpenOptions};
@@ -36,10 +37,11 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs::archive::{self, ArchiveFormat};
+use crate::fs::mounts::{PATIENCE, statvfs};
 use crate::fs::ops_ident::{self as ident, Ident, XEnd};
 use crate::fs::{media_edit, templates};
 
@@ -287,34 +289,80 @@ enum Task {
 /// `None` = the item did not exist (or could not be examined) at that moment.
 type Selection = HashMap<PathBuf, Option<Ident>>;
 
-fn snapshot_sources<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Selection {
-    paths
-        .into_iter()
-        .map(|p| (p.clone(), Ident::lstat(p).ok()))
-        .collect()
+/// A [`Selection`] that is complete at once, except on a network mount that takes long to answer
+/// or is gone: a thread of its own is still reading that one.
+#[derive(Clone, Debug)]
+struct Reading(Arc<OnceLock<Selection>>);
+
+impl Default for Reading {
+    /// Nothing to read.
+    fn default() -> Self {
+        Self(Arc::new(OnceLock::from(Selection::new())))
+    }
+}
+
+impl Reading {
+    /// Those in `known` were recorded earlier.
+    fn start(paths: Vec<PathBuf>, known: Selection) -> Self {
+        let slot = Arc::new(OnceLock::new());
+        let reading = Self(slot.clone());
+        let (done, complete) = bounded(1);
+        std::thread::spawn(move || {
+            let read = |p: PathBuf| {
+                let identity = Ident::lstat(&p).ok();
+                (p, identity)
+            };
+            let mut selection: Selection = paths.into_iter().map(read).collect();
+            selection.extend(known);
+            let _ = slot.set(selection);
+            done.send(())
+        });
+        let _ = complete.recv_timeout(PATIENCE);
+        reading
+    }
 }
 
 /// Files offered for a later user decision, with their identities at the time of the offer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelectedSources {
     paths: Vec<PathBuf>,
-    identities: Selection,
+    identities: Reading,
 }
 
 impl SelectedSources {
     pub(crate) fn capture(paths: Vec<PathBuf>) -> Self {
         Self {
-            identities: snapshot_sources(&paths),
+            identities: Reading::start(paths.clone(), Selection::new()),
             paths,
         }
+    }
+
+    fn push(&mut self, path: PathBuf, identity: Option<Ident>) {
+        if let Some(known) = Arc::make_mut(&mut self.identities.0).get_mut() {
+            known.insert(path.clone(), identity);
+        }
+        self.paths.push(path);
     }
 
     pub(crate) fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
+
+    /// Whether it is recorded which items these are. A slow drive may still have to say so.
+    pub(crate) fn recorded(&self) -> bool {
+        self.identities.0.get().is_some()
+    }
+
+    /// Items on a drive that has not answered yet.
+    #[cfg(test)]
+    pub(crate) fn unanswered(paths: Vec<PathBuf>) -> Self {
+        let identities = Reading(Arc::default());
+        Self { paths, identities }
+    }
 }
 
-fn capture_selection(task: &Task) -> Selection {
+/// Read the identities of the items the task will act on, except those already `known`.
+fn capture_selection(task: &Task, known: Selection) -> Reading {
     let paths: Vec<&PathBuf> = match task {
         Task::Req(r) => match r {
             OpRequest::Copy { sources, .. }
@@ -340,7 +388,29 @@ fn capture_selection(task: &Task) -> Selection {
             .collect(),
         Task::RestoreExact(_) => Vec::new(),
     };
-    snapshot_sources(paths)
+    let unknown = paths.into_iter().filter(|p| !known.contains_key(*p));
+    Reading::start(unknown.cloned().collect(), known)
+}
+
+/// The folder the task will put something into (when undoing, the first one).
+fn destination(task: &Task) -> Option<&Path> {
+    match task {
+        Task::Req(
+            OpRequest::Copy { dest_dir, .. }
+            | OpRequest::Move { dest_dir, .. }
+            | OpRequest::Link { dest_dir, .. }
+            | OpRequest::Extract { dest_dir, .. }
+            | OpRequest::FromTemplate { dest_dir, .. },
+        ) => Some(dest_dir),
+        Task::Req(
+            OpRequest::CreateDir { path }
+            | OpRequest::CreateFile { path }
+            | OpRequest::Compress { dest: path, .. },
+        ) => path.parent(),
+        Task::MoveBack(moves, _) | Task::UndoReplaced { moves, .. } => moves.first()?.1.parent(),
+        Task::RestoreExact(refs) => refs.first()?.original.parent(),
+        _ => None,
+    }
 }
 
 struct Job {
@@ -348,7 +418,7 @@ struct Job {
     task: Task,
     /// Produce an undo record (false for undo jobs themselves).
     record_undo: bool,
-    selected: Selection,
+    selected: Reading,
     cancel: Arc<AtomicBool>,
     decisions: Receiver<(ConflictChoice, bool)>,
 }
@@ -423,7 +493,7 @@ impl OpService {
         }
     }
 
-    fn enqueue(&mut self, task: Task, record_undo: bool, selected: Selection) -> JobId {
+    fn enqueue(&mut self, task: Task, record_undo: bool, selected: Reading) -> JobId {
         let title = title_for(&task, !record_undo);
         let id = self.next_id;
         self.next_id += 1;
@@ -468,7 +538,7 @@ impl OpService {
     /// every source is recorded now; items that change before the job reaches them are skipped.
     pub fn submit(&mut self, req: OpRequest) -> JobId {
         let task = Task::Req(req);
-        let selected = capture_selection(&task);
+        let selected = capture_selection(&task, Selection::new());
         self.enqueue(task, true, selected)
     }
 
@@ -524,13 +594,11 @@ impl OpService {
                 }
             }
         };
-        let mut selected = capture_selection(&task);
         // Undo must use the identities recorded by the original operation.
-        selected.extend(
-            pinned
-                .into_iter()
-                .map(|(path, identity)| (path, Some(identity))),
-        );
+        let pinned = pinned
+            .into_iter()
+            .map(|(path, identity)| (path, Some(identity)));
+        let selected = capture_selection(&task, pinned.collect());
         self.enqueue(task, false, selected)
     }
 
@@ -912,7 +980,7 @@ impl<'a> Runner<'a> {
             placed: Items::default(),
             merged: Items::default(),
             record_undo: job.record_undo,
-            selected: job.selected.clone(),
+            selected: Selection::new(),
             touched: Vec::new(),
             created: Vec::new(),
             undo_created: Vec::new(),
@@ -940,10 +1008,9 @@ impl<'a> Runner<'a> {
             return;
         };
         let mut r = Runner::new(&job, shared, ctx, st);
-        let fatal = if r.canceled() {
-            None
-        } else {
-            r.execute(&job.task)
+        let fatal = match r.await_drives(&job) {
+            Ok(()) => r.execute(&job.task),
+            Err(why) => why,
         };
         let state = r.final_state(fatal);
         let undo = if job.record_undo {
@@ -990,6 +1057,43 @@ impl<'a> Runner<'a> {
 
     fn canceled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the drives the job needs have answered. One that is gone would otherwise block
+    /// this thread, and with it every other job, until it comes back. `Err` if the job must not
+    /// run: with the reason, unless the user cancels.
+    fn await_drives(&mut self, job: &Job) -> Result<(), Option<String>> {
+        let selected = job.selected.0.clone();
+        let dest = destination(&job.task).map(Path::to_path_buf);
+        let (answered, answer) = bounded(1);
+        std::thread::spawn(move || {
+            let selection = selected.wait().clone();
+            let folders: HashSet<&Path> = selection.keys().filter_map(|p| p.parent()).collect();
+            for folder in folders.into_iter().chain(dest.as_deref()) {
+                // asks the drive in any case, unlike what the system remembers about its files
+                let _ = statvfs(folder);
+            }
+            answered.send(selection)
+        });
+        while !self.canceled() {
+            match answer.recv_timeout(Duration::from_millis(50)) {
+                Err(RecvTimeoutError::Timeout) if self.st.current.is_empty() => {
+                    self.st.current = "Waiting for the drive to answer".into();
+                    self.flush(true);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(selection) => {
+                    self.selected = selection;
+                    self.st.current.clear();
+                    return Ok(());
+                }
+                // Without these nothing would notice that another file has taken a name.
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Some("The files could not be examined".into()));
+                }
+            }
+        }
+        Err(None)
     }
 
     fn flush(&mut self, force: bool) {
@@ -2422,8 +2526,7 @@ impl<'a> Runner<'a> {
                     Err(m) if m.starts_with(crate::fs::trash::NO_TRASH_ON_DRIVE) => {
                         // (what is at `p` when the user answers can be another file by then)
                         let selected = self.selected.get(p).copied().flatten();
-                        self.st.no_trash.paths.push(p.clone());
-                        self.st.no_trash.identities.insert(p.clone(), selected);
+                        self.st.no_trash.push(p.clone(), selected);
                         self.err(p, m);
                     }
                     Err(m) => self.err(p, format!("Could not move to Trash: {m}")),
@@ -4718,7 +4821,7 @@ mod tests {
             id: 0,
             task: Task::RestoreExact(Vec::new()),
             record_undo: true,
-            selected: HashMap::new(),
+            selected: Reading::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             decisions: unbounded().1,
         };
@@ -4784,6 +4887,42 @@ mod tests {
         let result = wait_with(&mut ops, job, &[]);
         assert!(matches!(result.state, JobState::Failed(msg) if msg.contains(CHANGED_MSG)));
         assert_eq!(read(&path), "replacement");
+    }
+
+    /// As on a network mount that is gone: what the job wants to know about the item doesn't come.
+    #[test]
+    fn a_job_that_waits_for_its_drive_can_be_cancelled() {
+        let t = TempDir::new("silent");
+        let file = t.p("file");
+        write(&file, "1");
+        let mut s = svc();
+        let delete = || {
+            Task::Req(OpRequest::Delete {
+                paths: vec![file.clone()],
+            })
+        };
+        let silent = Reading(Arc::new(OnceLock::new()));
+        let waiting = s.enqueue(delete(), true, silent);
+        let next = s.submit(OpRequest::CreateDir { path: t.p("next") });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !s.jobs().iter().any(|j| j.current.starts_with("Waiting")) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        s.cancel(waiting);
+        wait_state(&s, waiting, |st| *st == JobState::Canceled);
+        wait_state(&s, next, |st| *st == JobState::Completed);
+        assert!(file.exists() && t.p("next").is_dir());
+
+        // an answer that takes long: the job goes on with it
+        let slow = Reading(Arc::new(OnceLock::new()));
+        let id = s.enqueue(delete(), true, slow.clone());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(file.exists());
+        let identity = Ident::lstat(&file).ok();
+        slow.0.set([(file.clone(), identity)].into()).unwrap();
+        wait_state(&s, id, |st| *st == JobState::Completed);
+        assert!(!file.exists());
     }
 
     #[test]
@@ -5135,9 +5274,8 @@ mod tests {
             assert_eq!(read(&t.p("src/f")), "new");
             // the others get there, and no copy stays behind
             assert_eq!(fs::read_dir(dst).unwrap().count(), 1);
-            fs::rename(dst.join("g"), t.p("src/g"))
-                .or_else(|_| fs::copy(dst.join("g"), t.p("src/g")).map(drop))
-                .unwrap();
+            fs::remove_file(dst.join("g")).unwrap();
+            write(&t.p("src/g"), "other");
         }
     }
 
