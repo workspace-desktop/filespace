@@ -74,9 +74,17 @@ pub fn open_for_writing(p: &Path) -> bool {
 }
 
 fn open_to_look(p: &Path) -> io::Result<File> {
+    open_with(p, 0)
+}
+
+fn open_with(p: &Path, flags: i32) -> io::Result<File> {
+    #[cfg(test)]
+    if flags != 0 && !tests::is_open(p) && tests::seen(p) != p {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | flags)
         .open(p)
 }
 
@@ -497,6 +505,29 @@ impl LastLook {
         look_anew(p)
     }
 
+    /// The very last one, right before `p` is removed. On SMB, a file stays open for a second after it was
+    /// read here, and this computer goes by that one, whoever has its name now. The server tells about what
+    /// other computers do, but not about its own programs. If the file is opened in a way in which it wasn't
+    /// lately, this computer has to ask for the one that has the name now, and it is an error if that is
+    /// another one.
+    pub fn at_last(&mut self, p: &Path) -> io::Result<fs::Metadata> {
+        let now = self.at(p)?;
+        let drive = self.drive(p)?;
+        #[cfg(test)]
+        let drive = tests::kind(p).unwrap_or(drive);
+        if !["cifs", "smb3"].contains(&drive) || !now.is_file() {
+            return Ok(now);
+        }
+        match open_with(p, libc::O_DSYNC).map_err(|e| (e.kind(), e)) {
+            Err((ErrorKind::InvalidInput | ErrorKind::StaleNetworkFileHandle, _)) => {
+                Err(just_changed())
+            }
+            // (what can't be read wasn't open either)
+            Ok(_) | Err((ErrorKind::PermissionDenied, _)) => look_anew(p),
+            Err((_, e)) => Err(e),
+        }
+    }
+
     pub fn is_on_sshfs(&mut self, p: &Path) -> io::Result<bool> {
         #[cfg(test)]
         if let Some(kind) = tests::kind(p) {
@@ -540,12 +571,14 @@ impl LastLook {
             self.lists.insert(dir.to_path_buf(), list);
         }
         if !is_right && is_listed {
-            return Err(io::Error::other(
-                "This item has just changed, maybe on another computer; try again later",
-            ));
+            return Err(just_changed());
         }
         Ok(now)
     }
+}
+
+fn just_changed() -> io::Error {
+    io::Error::other("This item has just changed, maybe on another computer; try again later")
 }
 
 /// fsync a directory so the entries created in it are durable.
@@ -573,12 +606,9 @@ const NFS_SUPER_MAGIC: i64 = 0x6969;
 fn fs_kind(p: &Path) -> Option<i64> {
     #[cfg(test)]
     if let Some(kind) = tests::kind(p) {
-        let is_fuse = kind.starts_with("fuse");
-        return Some(if is_fuse {
-            FUSE_SUPER_MAGIC
-        } else {
-            NFS_SUPER_MAGIC
-        });
+        let kinds = [("fuse", FUSE_SUPER_MAGIC), ("nfs", NFS_SUPER_MAGIC)];
+        let known = kinds.iter().find(|(name, _)| kind.starts_with(name));
+        return known.map(|(_, number)| *number);
     }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -1004,6 +1034,16 @@ pub mod tests {
         }
     }
 
+    /// Stand in for files on SMB that are still open here, because this isn't the first time that they are
+    /// opened in this way.
+    static OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn is_open(p: &Path) -> bool {
+        let mut all = OPEN.lock().unwrap();
+        let is_open = all.iter().any(|name| name == p);
+        all.push(p.to_path_buf());
+        is_open
+    }
+
     /// Stand in for what another computer does to a file each time its folder is listed.
     static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
     type Deed = (PathBuf, fn(&Path));
@@ -1026,6 +1066,7 @@ pub mod tests {
             ("nfs4", 1, true),
             ("nfs4", NEVER, false),
             ("fuse.sshfs", 1, true),
+            ("cifs", NEVER, false),
         ] {
             let dir = temp.path().join(format!("{kind}{times}"));
             fs::create_dir(&dir).unwrap();
@@ -1036,8 +1077,11 @@ pub mod tests {
             std::os::unix::fs::symlink("gone", &link).unwrap();
             fs::create_dir(&folder).unwrap();
             let mut look = LastLook::default();
-            let mut number = |p: &Path| look.at(p).map(|m| m.ino());
+            let mut number = |p: &Path| look.at_last(p).map(|m| m.ino());
             let is = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+            // (some don't let us open them)
+            let locked = std::os::unix::fs::PermissionsExt::from_mode(0o0);
+            fs::set_permissions(&old, locked).unwrap();
             for p in [&a, &old, &link, &folder] {
                 assert_eq!(number(p).unwrap(), is(p), "{kind}");
             }
@@ -1046,14 +1090,20 @@ pub mod tests {
                 .unwrap()
                 .push((a.clone(), old.clone(), times));
             assert_eq!(look_anew(&a).unwrap().ino(), is(&old));
+            // (after a second)
+            OPEN.lock().unwrap().retain(|name| *name != a);
             assert_eq!(number(&a).ok(), is_found.then(|| is(&a)), "{kind}");
-            // gone, or a name that an NFS server takes for another one (sshfs only remembers it)
+            // gone, or a name that an NFS server takes for another one (sshfs only remembers it, and on SMB
+            // it would have to be the file that was opened)
             let [gone, other] = ["b", "A"].map(|name| dir.join(name));
             let outdated = (other.clone(), old.clone(), NEVER);
             OUTDATED.lock().unwrap().push(outdated);
             let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
-            let other = (kind != "fuse.sshfs").then(|| is(&old));
-            let other = other.ok_or(ErrorKind::NotFound);
+            let other = match kind {
+                "fuse.sshfs" => Err(ErrorKind::NotFound),
+                "cifs" => Err(ErrorKind::Other),
+                _ => Ok(is(&old)),
+            };
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
         }
     }

@@ -83,8 +83,9 @@ First public version (0.1.0), not yet tagged.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
 - A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
   to, one that leads nowhere can be moved there, and links on a Mac's drive can be renamed.
-- What another computer has just saved on a network drive no longer gets lost when Cockpit gives that
-  file another name, moves it to another drive, or replaces or deletes it for good.
+- What another computer, or a program on the server, has just saved on a network drive no longer gets
+  lost when Cockpit gives that file another name, moves it to another drive, or replaces or deletes it
+  for good.
 - Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
   hides it from Windows.
 - Copies from an NFS 4 drive with access lists no longer end with a warning for each file.

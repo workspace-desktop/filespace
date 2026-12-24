@@ -2542,7 +2542,7 @@ impl<'a> Runner<'a> {
         #[cfg(test)]
         use tests::rename;
         if !self.last_look.is_on_sshfs(p)? || fs::symlink_metadata(p)?.is_dir() {
-            return Ok((p.to_path_buf(), self.last_look.at(p)?));
+            return Ok((p.to_path_buf(), self.last_look.at_last(p)?));
         }
         let aside = temp_name(p.parent().unwrap_or(Path::new("/")), p);
         let renamed = rename(p, &aside);
@@ -5724,7 +5724,7 @@ pub mod tests {
 
     #[test]
     fn what_another_computer_has_saved_is_not_removed() {
-        for kind in ["nfs", "nfs4", "fuse.sshfs"] {
+        for kind in ["nfs", "nfs4", "fuse.sshfs", "cifs"] {
             let t = TempDir::new("elsewhere");
             ident::tests::stand_in(t.0.clone(), kind);
             let (shared, ctx) = (Shared::default(), egui::Context::default());
@@ -5741,31 +5741,36 @@ pub mod tests {
                 let outdated = (p.to_path_buf(), old, times);
                 ident::tests::OUTDATED.lock().unwrap().push(outdated);
             };
-            // (sshfs doesn't always remember what it is told when a file is opened)
-            let times = if kind == "fuse.sshfs" { usize::MAX } else { 1 };
+            // (sshfs doesn't always remember what it is told when a file is opened, and on SMB, the old
+            // version is still open here)
+            let is_smb = kind == "cifs";
+            let is_known = !is_smb && kind != "fuse.sshfs";
+            let times = if is_known { 1 } else { usize::MAX };
             let [first, moved, link, log, deleted, new] =
                 ["first", "moved", "link", "log", "deleted", "new"].map(|name| t.p(name));
             // a move takes it along if it was saved before
-            write(&first, "old");
-            save(&first, 1);
-            assert!(r.copy_tree(&first, &t.p("newest"), true).complete, "{kind}");
-            assert_eq!(read(&t.p("newest")), "new", "{kind}");
+            if !is_smb {
+                write(&first, "old");
+                save(&first, 1);
+                assert!(r.copy_tree(&first, &t.p("newest"), true).complete, "{kind}");
+                assert_eq!(read(&t.p("newest")), "new", "{kind}");
+            }
             write(&moved, "old");
             write(&new, "old");
             symlink("gone", &link).unwrap();
             write(&log, "old");
             const NOT_CHECKED: &str = "The original could not be checked (This item has just";
-            for (n, (p, times, why)) in [
+            let all = [
                 (&moved, times, "Changed after"),
                 (&link, times, "Changed after"),
                 (&log, usize::MAX, NOT_CHECKED),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if why == NOT_CHECKED && kind != "nfs4" {
-                    continue; // (the others know after the first time)
-                }
+            ];
+            let all = match kind {
+                "nfs4" => &all[..],
+                "cifs" => &[(&moved, times, NOT_CHECKED)], // (a link can't be opened)
+                _ => &all[..2],                            // (these know after the first time)
+            };
+            for (n, &(p, times, why)) in all.iter().enumerate() {
                 let copy = r.copy_tree(p, &t.p(&format!("copy{n}")), true);
                 ident::tests::keep_lists(&mut r.last_look);
                 save(p, times);
@@ -5774,7 +5779,7 @@ pub mod tests {
                 assert!(r.st.errors[n].1.starts_with(why), "{:?}", r.st.errors);
             }
             for (times, why) in [(times, CHANGED_MSG), (usize::MAX, "maybe on another")] {
-                if why != CHANGED_MSG && kind != "nfs4" {
+                if kind != "nfs4" && (why == CHANGED_MSG) == is_smb {
                     continue;
                 }
                 write(&deleted, "old");
@@ -5806,7 +5811,9 @@ pub mod tests {
             for p in [&moved, &taken] {
                 assert_eq!(read(p), "new", "{kind}: {p:?}");
             }
-            assert_eq!(fs::read_link(&link).unwrap(), Path::new("new"), "{kind}");
+            if !is_smb {
+                assert_eq!(fs::read_link(&link).unwrap(), Path::new("new"), "{kind}");
+            }
             let names = fs::read_dir(&t.0).unwrap().flatten();
             assert!(names.map(|e| e.path()).all(|p| !is_temp_name(&p)));
         }
@@ -5814,7 +5821,7 @@ pub mod tests {
 
     #[test]
     fn what_has_not_changed_is_removed() {
-        for kind in ["nfs4", "fuse.sshfs"] {
+        for kind in ["nfs4", "fuse.sshfs", "cifs"] {
             let t = TempDir::new("unchanged");
             ident::tests::stand_in(t.0.clone(), kind);
             for name in ["src/notrash", "dst/notrash", "src/a", "away/a"] {
