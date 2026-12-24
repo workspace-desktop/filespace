@@ -3349,8 +3349,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, everything on drives without hard links, and on NFS all that isn't a finished
-///   copy, get the new name reserved by creating an empty item there, which `rename` then replaces.
+/// - directories, everything on drives without hard links, links on sshfs, and on NFS all that
+///   isn't a finished copy, get the new name reserved by creating an empty item there, which
+///   `rename` then replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
@@ -3379,18 +3380,21 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         tests::meanwhile(from, to);
         rename_to_reserved(from, to)
     };
+    let on = |kind: fn(&Path) -> bool| from.parent().is_some_and(kind);
     // On NFS, it takes a while until we know what another computer has saved under the old name, and it
     // would be removed with that name. A rename takes it along.
-    if !is_own_temp_name(from) && from.parent().is_some_and(ident::is_nfs) {
+    // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
+    if !is_own_temp_name(from) && on(ident::is_nfs) || m.is_symlink() && on(ident::is_fuse) {
         return reserve();
     }
     let cf = cstr(from)?;
     let ct = cstr(to)?;
     // SAFETY: valid C strings. Flags 0: a symlink is linked itself, not its target.
     if unsafe { libc::linkat(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), 0) } != 0 {
+        const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
         let e = io::Error::last_os_error();
         return match e.raw_os_error() {
-            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS) => reserve(),
+            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP) => reserve(),
             _ => Err(e),
         };
     }
@@ -3398,14 +3402,17 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     tests::meanwhile(from, to);
     // remove the old name only if it still is the object we just linked
     let number = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
+    let remove = || match fs::remove_file(from) {
+        // (somebody else has done that, or a server at our first request)
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
     let removed = if is_own_temp_name(from) {
-        fs::remove_file(from)
+        remove()
     } else {
         match (number(from), number(to)) {
-            (Ok(a), Ok(b)) if a == b => fs::remove_file(from),
-            (Ok(_), Ok(_)) if from.parent().is_some_and(ident::is_fuse) => {
-                remove_old_name(from, to)
-            }
+            (Ok(a), Ok(b)) if a == b => remove(),
+            (Ok(_), Ok(_)) if on(ident::is_fuse) => remove_old_name(from, to),
             // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
             _ => Ok(()),
         }
@@ -3451,14 +3458,17 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
 /// Give what another program has saved its name back. If that program has already saved the next version
 /// there, it gets a name like a copy has, so that it doesn't stay hidden.
 fn give_back(item: &Path, name: &Path) -> io::Result<()> {
-    match rename_to_free(item, name) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        result => return result,
-    }
-    let is_dir = fs::symlink_metadata(item)?.is_dir();
+    let is_dir = fs::symlink_metadata(item).is_ok_and(|m| m.is_dir());
     let dir = name.parent().unwrap_or(Path::new("/"));
-    let name = name.file_name().unwrap_or_default().to_string_lossy();
-    rename_to_free(item, &copy_name(dir, &name, is_dir))
+    let old = name.file_name().unwrap_or_default().to_string_lossy();
+    let mut to = name.to_path_buf();
+    for _ in 0..10 {
+        match rename_to_free(item, &to) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => to = copy_name(dir, &old, is_dir),
+            result => return result,
+        }
+    }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 /// Rename `from` to `to`, where this process has just created an empty item. If that isn't there
@@ -5397,7 +5407,8 @@ mod tests {
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert!(t.p("c").is_dir() && read(&t.p("c2")) == "A" && names() == "b c c2");
         // or gets another name if its own is taken once more
-        KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 1));
+        let taken = ["c", "c (copy)"].map(|name| (t.p(name), libc::EEXIST, 1));
+        KEPT_NAMES.lock().unwrap().extend(taken);
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert!(t.p("c (copy)").is_dir() && names() == "b c (copy) c2");
         fs::remove_dir(t.p("c (copy)")).unwrap();
@@ -5471,13 +5482,17 @@ mod tests {
     /// Stand in for folders where another program always takes a new name first.
     static TAKEN_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// Stand in for another program: what it saves under these names as soon as the new one is
-    /// taken, and what the new one shows it then.
+    /// taken ("" if it deletes the file), and what the new one shows it then.
     static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
     pub(super) fn meanwhile(from: &Path, to: &Path) {
         let mut all = MEANWHILE.lock().unwrap();
         if let Some((_, text)) = all.iter_mut().find(|(p, _)| p == from) {
-            write(&from.with_extension("new"), text);
-            fs::rename(from.with_extension("new"), from).unwrap();
+            if text.is_empty() {
+                fs::remove_file(from).unwrap();
+            } else {
+                write(&from.with_extension("new"), text);
+                fs::rename(from.with_extension("new"), from).unwrap();
+            }
             *text = read(to);
         }
     }
@@ -5487,21 +5502,29 @@ mod tests {
         let t = TempDir::new("saved");
         ident::tests::stand_in(t.p("nfs"), false);
         ident::tests::stand_in(t.p("sshfs"), true);
-        let tmp = temp_name(&t.p("nfs"), Path::new("a"));
-        let tmp = tmp.file_name().unwrap().to_str().unwrap();
+        write(&t.p("file"), "old");
+        fs::create_dir(t.p("sshfs")).unwrap();
+        let own_name = temp_name(&t.0, Path::new("a"));
+        let tmp = own_name.file_name().unwrap().to_str().unwrap();
         for (from, old, new, seen) in [
             // what is there by then gets the new name
             ("nfs/a", None, "new", ""),
             ("nfs/.a.cockpit-1-2", None, "new", ""),
+            ("sshfs/link", None, "new", ""),
             // or it stays, as it isn't the same file any more
             ("sshfs/a", Some("new"), "old", "old"),
             ("a", Some("new"), "old", "old"),
             (".a.cockpit-1-2", Some("new"), "old", "old"),
+            ("link", Some("new"), "old", "old"),
             // (nobody else saves something like that: the new name shows the whole copy at once)
             (&format!("nfs/{tmp}"), None, "old", "old"),
         ] {
             let (from, to) = (t.p(from), t.p(from).with_file_name("b"));
-            write(&from, "old");
+            if from.ends_with("link") {
+                symlink(t.p("file"), &from).unwrap();
+            } else {
+                write(&from, "old");
+            }
             MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
             rename_noreplace_fallback(&from, &to).unwrap();
             assert_eq!(fs::read_to_string(&from).ok().as_deref(), old, "{from:?}");
@@ -5512,6 +5535,12 @@ mod tests {
         }
         assert_eq!(fs::read_dir(t.p("nfs")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 1);
+        // the old name can be gone by then
+        fs::rename(t.p("file"), &own_name).unwrap();
+        let deleted = (own_name.clone(), String::new());
+        MEANWHILE.lock().unwrap().push(deleted);
+        rename_noreplace_fallback(&own_name, &t.p("b")).unwrap();
+        assert!(!exists_nofollow(&own_name) && read(&t.p("b")) == "old");
     }
 
     /// Stand in for folders on SMB shares, where a file that gets a temporary name is hidden for good.

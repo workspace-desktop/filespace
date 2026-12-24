@@ -74,7 +74,7 @@ First public version (0.1.0), not yet tagged.
   behind that looked finished. What a crash leaves under a temporary name is shown now.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
 - A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
-  to, and one that leads nowhere can be moved there.
+  to, one that leads nowhere can be moved there, and links on a Mac's drive can be renamed.
 - What another computer saves on an NFS drive just while Cockpit gives that file another name no longer
   gets lost.
 - Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
