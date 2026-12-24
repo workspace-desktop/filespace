@@ -726,10 +726,12 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
             Some(ZipEnd { disk: 0, .. }) => return Ok(None),
             // It says how many are before it, unless they were put together to this one.
             Some(ZipEnd { disk, own: true }) if disk != u16::MAX => {
-                let mut before = 1..=disk.into();
-                if let Some(n) = before.find(|n| !parts.contains_key(n)) {
+                let count = u32::from(disk);
+                if let Some(n) = (1..=count).find(|n| !parts.contains_key(n)) {
                     return missing(n);
                 }
+                // (more can be left over from another set)
+                parts.split_off(&(count + 1));
             }
             _ if !parts.contains_key(&1) => return Ok(None),
             _ => {}
@@ -2723,6 +2725,11 @@ mod tests {
             assert_eq!(split_set(&p("w.zip")), beside_one, "{disk} {list_end}");
             fs::remove_file(p("w.z01")).unwrap();
         }
+        for n in ["w.z01", "w.z03"] {
+            fs::write(p(n), "x").unwrap();
+        }
+        fs::write(p("w.zip"), end_of_zip(1, 0, "")).unwrap();
+        assert_eq!(split_set(&p("w.zip")), set("w.zip", "w.z01"));
         // a folder that can be entered, but not listed
         let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
         mode(0o300);
