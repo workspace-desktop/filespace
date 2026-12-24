@@ -235,11 +235,11 @@ impl OpenFolder {
             .unwrap_or_else(|| p.to_path_buf())
     }
 
-    /// The way back from [`OpenFolder::real`].
+    /// The way back from [`OpenFolder::real`], for each of the open folders.
     fn named(open: &[OpenFolder], p: &Path) -> PathBuf {
-        let last = open.last();
-        last.and_then(|o| Some(o.path.join(p.strip_prefix(o.open_path()).ok()?)))
-            .unwrap_or_else(|| p.to_path_buf())
+        let inside = |o: &OpenFolder| Some(o.path.join(p.strip_prefix(o.open_path()).ok()?));
+        let found = open.iter().rev().find_map(inside);
+        found.unwrap_or_else(|| p.to_path_buf())
     }
 }
 
@@ -943,8 +943,9 @@ struct Runner<'a> {
     /// What this job has put at its destination, and existing folders it added something to.
     placed: Items,
     merged: Items,
-    /// The folders whose contents are being merged into others, each in the one before.
-    merging: Vec<OpenFolder>,
+    /// The folders whose contents are being merged into others or moved back by Undo, each in the
+    /// one before.
+    open: Vec<OpenFolder>,
     record_undo: bool,
     selected: Selection,
     touched: Vec<PathBuf>,
@@ -981,7 +982,7 @@ impl<'a> Runner<'a> {
             apply_all: None,
             placed: Items::default(),
             merged: Items::default(),
-            merging: Vec::new(),
+            open: Vec::new(),
             record_undo: job.record_undo,
             selected: Selection::new(),
             touched: Vec::new(),
@@ -1123,10 +1124,10 @@ impl<'a> Runner<'a> {
         self.flush(false);
     }
 
-    /// The path of `p` for the user and for Undo: what is in a folder that is being merged is only
-    /// reached through its handle.
+    /// The path of `p` for the user and for Undo: what is in an open folder is only reached through
+    /// its handle.
     fn named(&self, p: &Path) -> PathBuf {
-        OpenFolder::named(&self.merging, p)
+        OpenFolder::named(&self.open, p)
     }
 
     fn err(&mut self, p: &Path, msg: impl Into<String>) {
@@ -1672,7 +1673,7 @@ impl<'a> Runner<'a> {
         let seen = Ident::of(&smeta);
         let c = Conflict {
             source: self.named(src),
-            dest: dst.to_path_buf(),
+            dest: self.named(dst),
             source_is_dir: smeta.is_dir(),
             dest_is_dir: dmeta.is_dir(),
             permanent: !trash_bk::can_put(dst),
@@ -1889,7 +1890,7 @@ impl<'a> Runner<'a> {
         }
         names.sort();
         let path = self.named(src);
-        self.merging.push(OpenFolder { path, dir });
+        self.open.push(OpenFolder { path, dir });
         for n in names {
             if self.canceled() {
                 complete = false;
@@ -1898,7 +1899,7 @@ impl<'a> Runner<'a> {
             let p = self.transfer(&from.join(&n), &dst.join(&n), mv);
             complete &= p.complete;
         }
-        let merged = self.merging.pop();
+        let merged = self.open.pop();
         if let Some(OpenFolder { dir, .. }) = merged.filter(|_| mv && complete) {
             let access = ident::Access::of(&dir).unwrap_or_else(|_| ident::Access::private());
             // Only an empty folder is removed: anything that arrived meanwhile keeps it. Another
@@ -1966,6 +1967,7 @@ impl<'a> Runner<'a> {
                             let mut msg = io_msg(&e);
                             if rename_noreplace(&tmp, src).is_err() {
                                 let at = show_again(&tmp, dst);
+                                let at = self.named(&at);
                                 msg = format!("{msg} (left as “{}”)", at.display());
                             }
                             self.err(src, msg);
@@ -2697,8 +2699,6 @@ impl<'a> Runner<'a> {
         // folders that could not be restored: everything in them stays as it is
         let mut lost: Vec<&Path> = Vec::new();
         let within = |p: &Path, lost: &[&Path]| lost.iter().any(|folder| p.starts_with(folder));
-        // the folders around the current item, as far as they were brought back
-        let mut open: Vec<OpenFolder> = Vec::new();
         for done in (0..=pairs.len()).rev() {
             while let Some(folder) = folders.next_if(|f| f.after >= done) {
                 if self.canceled() {
@@ -2707,9 +2707,10 @@ impl<'a> Runner<'a> {
                 if within(&folder.path, &lost) {
                     continue;
                 }
-                open.retain(|o| folder.path.starts_with(&o.path));
-                match self.bring_back(folder, &OpenFolder::real(&open, &folder.path)) {
-                    Some(dir) => open.push(OpenFolder {
+                self.open.retain(|o| folder.path.starts_with(&o.path));
+                let to = OpenFolder::real(&self.open, &folder.path);
+                match self.bring_back(folder, &to) {
+                    Some(dir) => self.open.push(OpenFolder {
                         path: folder.path.clone(),
                         dir,
                     }),
@@ -2723,8 +2724,8 @@ impl<'a> Runner<'a> {
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
-            open.retain(|o| orig.starts_with(&o.path));
-            let to = OpenFolder::real(&open, orig);
+            self.open.retain(|o| orig.starts_with(&o.path));
+            let to = OpenFolder::real(&self.open, orig);
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
             } else if exists_nofollow(&to) {
@@ -2738,13 +2739,13 @@ impl<'a> Runner<'a> {
                 let known = self.undo_moves.len();
                 let at = self.place_new(cur, &to, true).at;
                 for (now, _) in &mut self.undo_moves[known..] {
-                    *now = OpenFolder::named(&open, now);
+                    *now = OpenFolder::named(&self.open, now);
                 }
-                self.created
-                    .extend(at.map(|at| OpenFolder::named(&open, &at)));
+                self.created.extend(at.map(|at| self.named(&at)));
             }
             self.item_done();
         }
+        self.open.clear();
     }
 
     /// Create a folder that a merge has removed, as closed to others as it was, at `to` (its path
@@ -5965,6 +5966,54 @@ mod tests {
         assert_eq!(read(&t.p("src/parent/b")), "B");
         assert_eq!(read(&t.p("dst/child/c")), "C");
         assert!(!t.p("dst/parent").exists() && !t.p("dst/child/a").exists());
+    }
+
+    /// What is in a folder that is held open has another path there, which tells the user nothing.
+    #[test]
+    fn a_question_names_the_folder_and_not_its_handle() {
+        let t = TempDir::new("handles");
+        write(&t.p("a/b/f"), "taken");
+        write(&t.p("back/f"), "back");
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        let (decide, decisions) = unbounded();
+        r.decisions = decisions;
+        shared.lock().push(Slot {
+            status: r.st.clone(),
+            cancel: r.cancel.clone(),
+            decide: decide.clone(),
+            finished_at: None,
+        });
+        for name in ["a", "a/b"] {
+            let dir = open_dir(&OpenFolder::real(&r.open, &t.p(name))).unwrap();
+            let path = t.p(name);
+            r.open.push(OpenFolder { path, dir });
+        }
+        let to = OpenFolder::real(&r.open, &t.p("a/b/f"));
+        assert!(!to.starts_with(&t.0) && read(&to) == "taken");
+        let asked = std::thread::scope(|scope| {
+            let user = scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while Instant::now() < deadline {
+                    let state = shared.lock()[0].status.state.clone();
+                    if let JobState::AwaitingDecision(asked) = state {
+                        decide.send((ConflictChoice::Skip, false)).unwrap();
+                        return Some(asked);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                None
+            });
+            r.transfer(&t.p("back/f"), &to, true);
+            user.join().unwrap().expect("no question")
+        });
+        assert_eq!([asked.source, asked.dest], [t.p("back/f"), t.p("a/b/f")]);
+        // the same for a message, and for the folder around it
+        r.err(&to, "!");
+        let around = r.open[0].open_path().join("x");
+        r.err(&around, "!");
+        let names: Vec<PathBuf> = r.st.errors.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(names, [t.p("a/b/f"), t.p("a/x")]);
     }
 
     #[test]
