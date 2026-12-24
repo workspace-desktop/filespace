@@ -3491,6 +3491,12 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
             "Another item took this name meanwhile",
         ));
     }
+    // (without its number: sshfs has one for each name)
+    let looks = |m: &fs::Metadata| Ident {
+        ino: 0,
+        ..Ident::of(m)
+    };
+    let before = fs::symlink_metadata(from).map(|m| looks(&m));
     let Err(e) = rename(from, to) else {
         return Ok(());
     };
@@ -3498,11 +3504,8 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
     let now = ident::look_anew(to);
     if !now.as_ref().is_ok_and(is_ours) {
         let is_gone = ident::look_anew(from).is_err_and(|e| e.kind() == ErrorKind::NotFound);
-        return if now.is_ok() && is_gone {
-            Ok(())
-        } else {
-            Err(e)
-        };
+        let is_there = now.is_ok_and(|now| before.is_ok_and(|before| before == looks(&now)));
+        return if is_gone && is_there { Ok(()) } else { Err(e) };
     }
     // Even now it can be the renamed file, as sshfs remembers the empty one for a while, or a slow
     // server can be about to do it. So it stays, unless the error says that nothing was renamed.
@@ -5614,10 +5617,29 @@ pub mod tests {
                 fs::rename(item, item.with_extension("gone")).unwrap();
             }
         };
+        const GONE_AND_TAKEN: Deed = |from, to| {
+            fs::rename(from, from.with_extension("gone")).unwrap();
+            TAKEN(from, to);
+        };
+        const COPIED: Deed = |from, to| {
+            fs::copy(file(from), file(to)).unwrap();
+            set_times_nofollow(to, &fs::symlink_metadata(from).unwrap()).unwrap();
+        };
+        // on sshfs, it has another number with its new name
+        const RENUMBERED: Deed = |from, to| {
+            let [old, new] = ["old", "new"].map(|name| from.with_extension(name));
+            fs::rename(from, &old).unwrap();
+            if old.is_dir() {
+                fs::create_dir(&new).unwrap();
+            }
+            COPIED(&old, &new);
+            fs::rename(&new, to).unwrap();
+        };
         for (error, done, is_ok, left) in [
             // it is done, only the answer got lost
             (libc::ENOENT, RENAMED, true, [None, Some("ours")]),
             (libc::EIO, RENAMED, true, [None, Some("ours")]),
+            (libc::EIO, RENUMBERED, true, [None, Some("ours")]),
             // it is refused: the new name is free again, unless somebody else has taken it
             (libc::EACCES, NOTHING, false, [Some("ours"), None]),
             (libc::EXDEV, NOTHING, false, [Some("ours"), None]),
@@ -5625,6 +5647,9 @@ pub mod tests {
             // nobody knows, and nothing is removed
             (libc::EIO, NOTHING, false, [Some("ours"), Some("")]),
             (libc::ENOENT, GONE, false, [None, None]),
+            // what is there isn't ours, or a copy that somebody else has made
+            (libc::ENOENT, GONE_AND_TAKEN, false, [None, Some("theirs")]),
+            (libc::EACCES, COPIED, false, [Some("ours"), Some("ours")]),
         ] {
             for is_dir in [false, true] {
                 let t = TempDir::new("answer");
