@@ -367,6 +367,9 @@ pub struct UserData {
     pub recent_changes: RecentChanges,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
+    /// Programs the user confirmed running from Cockpit (asked once per file).
+    #[serde(default)]
+    pub approved_programs: crate::fs::launch::ApprovedPrograms,
 }
 
 impl Default for UserData {
@@ -379,6 +382,7 @@ impl Default for UserData {
             recent_changes: RecentChanges::default(),
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
+            approved_programs: Default::default(),
         }
     }
 }
@@ -474,6 +478,11 @@ impl Merge for UserData {
             recent_changes: ours.recent_changes.clone(),
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
+            approved_programs: crate::fs::launch::ApprovedPrograms::merge(
+                &base.approved_programs,
+                &ours.approved_programs,
+                &theirs.approved_programs,
+            ),
         }
     }
 }

@@ -187,9 +187,8 @@ pub fn file_id(path: &Path) -> Option<FileStamp> {
 /// Make the AppImage the user confirmed executable and run exactly that file: the opened
 /// descriptor must still match `expected` (same file, unchanged); it is then chmodded
 /// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
-pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
+/// Returns the stamp of the file that was run, so it is not asked about again.
+pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<Option<ProgramStamp>, String> {
     let f = open_regular_file(path).map_err(|e| e.to_string())?;
     let m = f.metadata().map_err(|e| e.to_string())?;
     if FileStamp::of(&m) != expected {
@@ -204,6 +203,17 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     f.set_permissions(std::fs::Permissions::from_mode(new))
         .map_err(|e| e.to_string())?;
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    // (read again: changing the permissions changed its time)
+    let stamp = f.metadata().ok().map(|m| ProgramStamp::new(&path, &m));
+    run_open_file(&f, &path)?;
+    Ok(stamp)
+}
+
+/// Run the program `f`, opened from the absolute `path`, through its descriptor: exactly the file
+/// that was checked, whatever `path` names by now.
+fn run_open_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
     // above the standard descriptors, which the spawn points at /dev/null (if Cockpit was
     // started with one closed, the file itself could have been opened as 0, 1 or 2)
     // SAFETY: F_DUPFD_CLOEXEC on a valid descriptor returns a new one we own
@@ -215,7 +225,7 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
     let fd = owned.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{fd}"));
-    cmd.arg0(&path);
+    cmd.arg0(path);
     if let Some(parent) = path.parent() {
         cmd.current_dir(parent);
     }
@@ -232,8 +242,85 @@ pub fn run_appimage(path: &Path, expected: FileStamp) -> Result<(), String> {
     spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Run AppImages directly; open other files with the default application. Never waits for the child.
-pub fn open_default(path: &Path) -> Result<(), String> {
+/// Identity of a program file the user agreed to run: its absolute path plus device, inode and
+/// change time, so a moved, replaced or modified file (even with its mtime reset) asks again.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProgramStamp {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+}
+
+impl ProgramStamp {
+    /// `None` when the file is missing.
+    pub fn of(path: &Path) -> Option<Self> {
+        let path = std::path::absolute(path).ok()?;
+        Some(Self::new(&path, &std::fs::metadata(&path).ok()?))
+    }
+
+    fn new(absolute: &Path, m: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        ProgramStamp {
+            path: absolute.to_owned(),
+            dev: m.dev(),
+            ino: m.ino(),
+            ctime: m.ctime(),
+            ctime_nsec: m.ctime_nsec(),
+        }
+    }
+}
+
+/// Programs the user has confirmed running, oldest first, bounded to [`MAX_APPROVED`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ApprovedPrograms(#[serde(serialize_with = "savable")] Vec<ProgramStamp>);
+
+const MAX_APPROVED: usize = 256;
+
+/// JSON can't hold a path that is not UTF-8: such a program is asked about again next time.
+fn savable<S: serde::Serializer>(programs: &[ProgramStamp], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(programs.iter().filter(|p| p.path.to_str().is_some()))
+}
+
+impl ApprovedPrograms {
+    pub fn contains(&self, stamp: &ProgramStamp) -> bool {
+        self.0.contains(stamp)
+    }
+
+    /// Remember `stamp`, replacing any earlier approval for the same path.
+    pub fn approve(&mut self, stamp: ProgramStamp) {
+        self.0.retain(|s| s.path != stamp.path);
+        self.0.push(stamp);
+        let excess = self.0.len().saturating_sub(MAX_APPROVED);
+        self.0.drain(..excess);
+    }
+
+    /// Three-way merge for `userdata.json` written by several windows: approvals either side
+    /// added survive, ones dropped by the cap on either side stay dropped, still bounded.
+    pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
+        let keep =
+            |s: &ProgramStamp| !base.0.contains(s) || (ours.0.contains(s) && theirs.0.contains(s));
+        let mut out: Vec<ProgramStamp> = theirs.0.iter().filter(|s| keep(s)).cloned().collect();
+        for s in &ours.0 {
+            if keep(s) && !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        let excess = out.len().saturating_sub(MAX_APPROVED);
+        out.drain(..excess);
+        ApprovedPrograms(out)
+    }
+}
+
+/// Run AppImages directly, but only once `approved` holds them; open other files with the default
+/// application. Never waits for the child. Returns the stamp to ask the user about, without
+/// running anything, when an AppImage has not been approved.
+pub fn open_default(
+    path: &Path,
+    approved: &ApprovedPrograms,
+) -> Result<Option<ProgramStamp>, String> {
     if is_appimage(path) {
         if !is_executable(path) {
             return Err(
@@ -244,13 +331,17 @@ pub fn open_default(path: &Path) -> Result<(), String> {
         // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
         // An absolute program path is essential when also setting its working directory.
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&path);
-        if let Some(parent) = path.parent() {
-            cmd.current_dir(parent);
+        // Checked on the open file, after the execute bit, and that same file is run: one made
+        // executable, replaced or modified since the user was asked has a different stamp.
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let f = open_regular_file(&path).map_err(failed)?;
+        let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?);
+        if !approved.contains(&stamp) {
+            return Ok(Some(stamp));
         }
-        return spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()));
+        return run_open_file(&f, &path).map(|()| None);
     }
-    open_with_desktop(&path.to_string_lossy())
+    open_with_desktop(&path.to_string_lossy()).map(|()| None)
 }
 
 /// Open a file or web address with the desktop's default application.
@@ -373,11 +464,9 @@ fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<String>, S
 /// Start a new Cockpit process showing `dir`.
 pub fn new_window(dir: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe)
-        .arg(dir)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let mut cmd = Command::new(exe);
+    cmd.arg(dir);
+    spawn_command(cmd)
 }
 
 /// Is the file executable (and not a directory)?
@@ -399,7 +488,8 @@ pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String>
     spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
 }
 
-fn spawn_command(mut cmd: Command) -> Result<(), String> {
+/// Spawn `cmd` detached (own process group, null stdio) and reap it on a tiny thread.
+pub fn spawn_command(mut cmd: Command) -> Result<(), String> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1503,6 +1593,7 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -1865,14 +1956,21 @@ mod tests {
     fn executable_appimage_runs_directly_with_literal_path_and_parent_cwd() {
         let dir = std::env::temp_dir().join(format!("cockpit-appimage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let app = dir.join("My app $(not-a-command); 'test'.aPpImAgE");
+        let app = dir.join(OsStr::from_bytes(
+            b"My app $(not-a-command); 'caf\xe9'.aPpImAgE",
+        ));
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"${0%/*}\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
-        assert!(open_default(&app).unwrap_err().contains("not executable"));
+        let mut approved = ApprovedPrograms::default();
+        assert!(
+            open_default(&app, &approved)
+                .unwrap_err()
+                .contains("not executable")
+        );
         // the confirmed file runs through its descriptor, with its own path and folder
         let id = file_id(&app).unwrap();
         run_appimage(&app, id).unwrap();
@@ -1886,7 +1984,7 @@ mod tests {
         }
         assert_eq!(
             std::fs::read_to_string(dir.join("launched")).unwrap(),
-            format!("{}\n0\n", dir.display())
+            format!("{}\n0\n/proc/self/fd\n", dir.display())
         );
         std::fs::remove_file(dir.join("launched")).unwrap();
         // a file rewritten in place after the prompt is not run
@@ -1906,21 +2004,115 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::write(
             &app,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" > launched.tmp && mv launched.tmp launched\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$#\" \"${0%/*}\" > launched.tmp && mv launched.tmp launched\n",
         )
         .unwrap();
         assert!(!dir.join("launched").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        open_default(&app).unwrap();
+        // Not approved yet: nothing runs, the caller gets the stamp to ask about.
+        let stamp = open_default(&app, &approved).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("launched").exists());
+        approved.approve(stamp);
+        assert_eq!(open_default(&app, &approved).unwrap(), None);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(
             std::fs::read_to_string(dir.join("launched")).unwrap(),
-            format!("{}\n0\n", dir.display())
+            format!("{}\n0\n/proc/self/fd\n", dir.display())
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn program_approval_is_per_file_identity() {
+        let dir = std::env::temp_dir().join(format!("cockpit-approve-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("tool.AppImage");
+        std::fs::write(&app, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut approved = ApprovedPrograms::default();
+        let stamp = ProgramStamp::of(&app).unwrap();
+        assert!(!approved.contains(&stamp));
+        approved.approve(stamp.clone());
+        approved.approve(stamp.clone());
+        assert!(approved.contains(&ProgramStamp::of(&app).unwrap()));
+        assert_eq!(approved.0.len(), 1);
+        // Survives a save/load round trip.
+        let json = serde_json::to_string(&approved).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ApprovedPrograms>(&json).unwrap(),
+            approved
+        );
+
+        // A path that JSON can't hold counts until Cockpit is closed; the others are still saved.
+        let mut odd = approved.clone();
+        let stamp = ProgramStamp {
+            path: dir.join(OsStr::from_bytes(b"caf\xe9.AppImage")),
+            ..stamp
+        };
+        odd.approve(stamp.clone());
+        assert!(odd.contains(&stamp));
+        assert_eq!(serde_json::to_string(&odd).unwrap(), json);
+
+        // Modified in place (ctime changes), or replaced by another file at the same path: ask again.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&app, "#!/bin/sh\necho changed\n").unwrap();
+        assert!(!approved.contains(&ProgramStamp::of(&app).unwrap()));
+        let other = dir.join("other");
+        std::fs::write(&other, "#!/bin/sh\n").unwrap();
+        std::fs::rename(&other, &app).unwrap();
+        assert!(!approved.contains(&ProgramStamp::of(&app).unwrap()));
+        // Re-approving replaces the stale entry for that path.
+        approved.approve(ProgramStamp::of(&app).unwrap());
+        assert_eq!(approved.0.len(), 1);
+        assert!(ProgramStamp::of(&dir.join("missing")).is_none());
+
+        // Bounded, dropping the oldest approvals first.
+        for i in 0..MAX_APPROVED + 10 {
+            approved.approve(ProgramStamp {
+                path: format!("/x/{i}").into(),
+                dev: 0,
+                ino: i as u64,
+                ctime: 0,
+                ctime_nsec: 0,
+            });
+        }
+        assert_eq!(approved.0.len(), MAX_APPROVED);
+        assert_eq!(approved.0[0].path, Path::new("/x/10"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn program_approvals_merge_across_windows() {
+        let s = |i: u64| ProgramStamp {
+            path: format!("/x/{i}").into(),
+            dev: 0,
+            ino: i,
+            ctime: 0,
+            ctime_nsec: 0,
+        };
+        let base = ApprovedPrograms(vec![s(1), s(2)]);
+        let mut ours = base.clone();
+        ours.approve(s(3));
+        let mut theirs = base.clone();
+        theirs.approve(s(4));
+        theirs.0.retain(|p| p.ino != 1);
+        let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
+        // Both windows' approvals survive; one dropped on disk stays dropped.
+        assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
+        let big = ApprovedPrograms((0..MAX_APPROVED as u64).map(s).collect());
+        let mut more = big.clone();
+        more.approve(s(9999));
+        assert_eq!(
+            ApprovedPrograms::merge(&ApprovedPrograms::default(), &more, &big)
+                .0
+                .len(),
+            MAX_APPROVED
+        );
     }
 
     #[test]

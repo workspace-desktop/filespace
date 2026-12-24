@@ -160,8 +160,10 @@ pub(super) fn accent_button(
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
-    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_))
-        || title.to_lowercase().contains("delete")
+    matches!(
+        then,
+        Action::DeletePaths(_) | Action::TrashPaths(_) | Action::RunProgram(_)
+    ) || title.to_lowercase().contains("delete")
 }
 
 fn confirm(
