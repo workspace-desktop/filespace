@@ -26,8 +26,7 @@ pub fn is_font(path: &Path) -> bool {
     })
 }
 pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
-    let data = read(path)?;
-    let (family, style, glyphs) = describe(&data)?;
+    let (family, style, glyphs) = describe(&read(path)?)?;
     // A letter can be built from others in a way that takes any amount of time and memory.
     let image = match crate::ui::preload::shared() {
         Some(helper) => {
@@ -35,7 +34,7 @@ pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
             let stopped = || cancel.load(Ordering::Relaxed);
             helper.decoded(path, mtime, WIDTH, stopped)?.0
         }
-        None => draw(data, cancel)?,
+        None => draw_file(path, cancel)?,
     };
     Ok(Specimen {
         family,
@@ -144,22 +143,36 @@ fn unpack_woff(data: &[u8]) -> Result<Vec<u8>, String> {
 fn parse(data: &[u8]) -> Result<ttf_parser::Face<'_>, String> {
     ttf_parser::Face::parse(data, 0).map_err(|e| format!("Cannot read font: {e:?}"))
 }
-/// The family, the style and how many glyphs there are.
+/// The family, the style and how many glyphs there are. Reads only the two tables with that: some of
+/// the others can keep `parse` busy for minutes.
 fn describe(data: &[u8]) -> Result<(String, String, u16), String> {
-    let face = parse(data)?;
+    use ttf_parser::{RawFace, Tag, maxp, name, name_id};
+    let font = RawFace::parse(data, 0).map_err(|e| format!("Cannot read font: {e:?}"))?;
+    let table = |tag| font.table(Tag::from_bytes(tag));
+    let sizes = table(b"maxp").and_then(maxp::Table::parse);
+    let glyphs = sizes.ok_or("Cannot read font")?.number_of_glyphs.get();
+    let names = table(b"name").and_then(name::Table::parse);
+    let names = names.unwrap_or_default().names;
+    // (there can be 65,535 names of 64 KB each)
     let name = |id| {
-        face.names()
+        names
             .into_iter()
-            .filter(|n| n.name_id == id)
-            .find_map(|n| n.to_string())
+            .filter(|n| n.name_id == id && n.is_unicode())
+            .find_map(|n| {
+                let units = n.name.as_chunks().0.iter().copied();
+                char::decode_utf16(units.map(u16::from_be_bytes))
+                    .take(200)
+                    .collect::<Result<String, _>>()
+                    .ok()
+            })
     };
-    let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let family = name(name_id::TYPOGRAPHIC_FAMILY)
+        .or_else(|| name(name_id::FAMILY))
         .unwrap_or("Font preview".into());
-    let style = name(ttf_parser::name_id::TYPOGRAPHIC_SUBFAMILY)
-        .or_else(|| name(ttf_parser::name_id::SUBFAMILY))
+    let style = name(name_id::TYPOGRAPHIC_SUBFAMILY)
+        .or_else(|| name(name_id::SUBFAMILY))
         .unwrap_or_default();
-    Ok((family, style, face.number_of_glyphs()))
+    Ok((family, style, glyphs))
 }
 /// Hide the letters that are SVG documents, so that the plain ones are drawn that a font has beside
 /// them. usvg would read such a document like any other: it can show files of the user, or lead usvg
@@ -578,17 +591,20 @@ mod tests {
         assert_eq!(specimen.pixels, expected.pixels);
     }
 
-    /// The fixture font with one more table, for the place `at` of a file.
+    /// The fixture font with this table, for the place `at` of a file.
     fn with_table(tag: &[u8; 4], table: Vec<u8>, at: usize) -> Vec<u8> {
         let font = fixture();
         let count = u16::from_be_bytes([font[4], font[5]]);
         let mut tables = vec![(tag.to_vec(), table)];
         for record in font[12..].as_chunks::<16>().0.iter().take(count.into()) {
             let [start, length] = [8, 12].map(|at| u32be(record, at).unwrap());
-            tables.push((record[..4].to_vec(), font[start..start + length].to_vec()));
+            if !record.starts_with(tag) {
+                tables.push((record[..4].to_vec(), font[start..start + length].to_vec()));
+            }
         }
         tables.sort();
-        let mut out = [&font[..4], &(count + 1).to_be_bytes(), &[0; 6]].concat();
+        let count = (tables.len() as u16).to_be_bytes();
+        let mut out = [&font[..4], &count, &[0; 6]].concat();
         let start = at + out.len() + 16 * tables.len();
         let mut contents = Vec::new();
         for (tag, table) in tables {
@@ -636,6 +652,70 @@ mod tests {
                 hide_svg_letters(&mut data);
             }
         }
+    }
+    /// 40,000 groups of letters that share 60 KB of settings, without the one that is looked for.
+    fn groups_with_long_settings() -> Vec<u8> {
+        const GROUPS: usize = 40_000;
+        const SETTINGS: usize = 60_000;
+        let number = |n: usize| [&[29][..], &(n as u32).to_be_bytes()].concat();
+        let list = 26; // where the list of groups is, and the settings behind it
+        let settings = list + 5 + (GROUPS + 1) * 4 + GROUPS * 11;
+        let mut table = vec![2, 0, 5, 0, 13];
+        table.extend([number(22), vec![17], number(list), vec![12, 36]].concat());
+        table.extend([0; 8]); // no shared parts and no letters
+        table.extend((GROUPS as u32).to_be_bytes());
+        table.push(4);
+        for group in 0..=GROUPS {
+            table.extend((1 + group as u32 * 11).to_be_bytes());
+        }
+        let group = [number(SETTINGS), number(settings), vec![18]].concat();
+        table.extend(group.repeat(GROUPS));
+        assert_eq!(table.len(), settings);
+        table.resize(settings + SETTINGS, 0);
+        with_table(b"CFF2", table, 0)
+    }
+    /// As many names as there can be, all with the same 64 KB, which end in half a letter.
+    fn endless_names(id: u16) -> Vec<u8> {
+        let mut table = [0, u16::MAX, 0].map(u16::to_be_bytes).concat();
+        let record = [3, 1, 0x409, id, u16::MAX - 1, 0].map(u16::to_be_bytes);
+        table.extend(record.concat().repeat(u16::MAX.into()));
+        table.extend([0, b'n'].repeat(usize::from(u16::MAX / 2) - 1));
+        table.extend([0xD8, 0]);
+        with_table(b"name", table, 0)
+    }
+    /// Cockpit reads the name itself.
+    #[test]
+    fn the_name_of_a_hostile_font_is_found_quickly() {
+        let (family, style, glyphs) = describe(&fixture()).unwrap();
+        let long = "n".repeat(200);
+        for (font, names) in [
+            (groups_with_long_settings(), [&*family, &*style]),
+            (endless_names(1), [&*long, ""]),
+            (endless_names(17), ["Font preview", &*long]),
+            (endless_names(9), ["Font preview", ""]),
+        ] {
+            let start = std::time::Instant::now();
+            let found = describe(&font).unwrap();
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!((names, glyphs), ([&*found.0, &*found.1], found.2));
+        }
+        // Names that can't be read don't hide the others.
+        let name = |text: &[u8]| {
+            let mut table = [0, 3, 42].map(u16::to_be_bytes).concat();
+            let mut names = Vec::new();
+            for (platform, name) in [(1, &b"Macintosh "[..]), (3, &[0xD8, 0]), (3, text)] {
+                let [length, start] = [name, &names].map(|bytes| bytes.len() as u16);
+                let record = [platform, platform / 3, 0, 1, length, start];
+                table.extend(record.map(u16::to_be_bytes).concat());
+                names.extend(name);
+            }
+            table.extend(names);
+            describe(&with_table(b"name", table, 0)).unwrap().0
+        };
+        assert_eq!(name(&[0, b'O', 0xD8, 0x3D, 0xDE, 0x00, 0]), "O\u{1F600}");
+        assert_eq!(name(&[0, b'O', 0xDE, 0x00]), "Font preview");
+        // Without a list of its letters it isn't a font.
+        assert!(describe(&with_table(b"maxp", Vec::new(), 0)).is_err());
     }
     /// An "A" of 60 layers, each of which shows the next one twice.
     fn endless() -> Vec<u8> {
