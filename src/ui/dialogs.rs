@@ -697,19 +697,29 @@ pub fn user_name(uid: u32) -> String {
 
 /// Group name for a gid (falls back to the number).
 pub fn group_name(gid: u32) -> String {
+    group(gid).map_or_else(|| gid.to_string(), |(name, _)| name)
+}
+
+/// The name of a group and those who were added to it. Users whose main group it is are not listed.
+pub fn group(gid: u32) -> Option<(String, Vec<String>)> {
     let mut buf = vec![0 as libc::c_char; 4096];
     let mut grp: libc::group = unsafe { std::mem::zeroed() };
     let mut result: *mut libc::group = std::ptr::null_mut();
     // SAFETY: as above.
     let rc = unsafe { libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr(), buf.len(), &mut result) };
-    if rc == 0 && !result.is_null() && !grp.gr_name.is_null() {
-        // SAFETY: gr_name points into `buf`, NUL-terminated.
-        unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+    if rc != 0 || result.is_null() || grp.gr_name.is_null() || grp.gr_mem.is_null() {
+        return None;
+    }
+    // SAFETY: gr_name and the entries of gr_mem point into `buf`, NUL-terminated; a null pointer ends
+    // the list.
+    let text = |p: *mut libc::c_char| {
+        unsafe { std::ffi::CStr::from_ptr(p) }
             .to_string_lossy()
             .into_owned()
-    } else {
-        gid.to_string()
-    }
+    };
+    let members = (0..).map(|i| unsafe { *grp.gr_mem.add(i) });
+    let members = members.take_while(|p| !p.is_null()).map(text).collect();
+    Some((text(grp.gr_name), members))
 }
 
 /// Format a time with the configured strftime format (never panics on bad formats).

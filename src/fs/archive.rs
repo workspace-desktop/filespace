@@ -514,14 +514,13 @@ impl Split {
                 // (the program may open all of them as well)
                 allow_open_files(2 * parts.len() as u64);
                 let mut whole = Whole::new(first)?;
-                let mut opener = Opener::new(from);
                 let names = parts.iter().filter(|name| *name != first);
                 // (the first one of Zip isn't among them)
                 for name in names.chain([first]) {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(CANCELED.into());
                     }
-                    whole.add(name, opener.open(name)?)?;
+                    whole.add(name, open_part(from, name)?)?;
                 }
                 Ok(whole)
             }
@@ -662,9 +661,8 @@ impl Whole {
             .open(&path)
             .map_err(failed)?;
         whole.joined = Some(path);
-        let mut opener = Opener::new(from);
         for name in parts {
-            let part = opener.open(name)?;
+            let part = open_part(from, name)?;
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -705,52 +703,96 @@ fn allow_open_files(more: u64) {
     }
 }
 
-/// Opens the parts of an archive, which are all in one folder.
-struct Opener<'a> {
-    folder: &'a File,
-    first: Option<Readers>,
+/// Open a part of an archive in the opened folder `from`, but no link to another file.
+fn open_part(from: &File, name: &OsStr) -> Result<File, String> {
+    let part = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(inside(from).join(name))
+        .map_err(unreadable)?;
+    let name = name.to_string_lossy();
+    if !part.metadata().map_err(unreadable)?.is_file() {
+        return Err(format!("“{name}” is not a file"));
+    }
+    // (`from` is only open as a place, which doesn't tell its ACL)
+    let folder = File::open(inside(from)).map_err(unreadable)?;
+    let [folder, file] = [&folder, &part].map(|file| Rules::of(file).map_err(unreadable));
+    if !folder?.only_changed_by_readers_of(&file?) {
+        return Err(format!(
+            "Others can change this folder, but not all of them may read “{name}”. Copy the parts to \
+             a folder of your own first"
+        ));
+    }
+    Ok(part)
 }
 
-/// Who may read a file: its owner, group, permissions and ACL. `None` if everyone may.
-type Readers = Option<(u32, u32, u32, Option<Vec<u8>>)>;
+/// Who may do what with a file or folder.
+struct Rules {
+    user: u32,
+    group: u32,
+    mode: u32,
+    /// There are more rules than those of the mode.
+    acl: bool,
+}
 
-impl Opener<'_> {
-    fn new(folder: &File) -> Opener<'_> {
-        Opener {
-            folder,
-            first: None,
-        }
+impl Rules {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            user: meta.uid(),
+            group: meta.gid(),
+            mode: meta.mode(),
+            acl: access_acl(file)?.is_some(),
+        })
     }
 
-    /// Open the next part, but no link to another file.
-    fn open(&mut self, name: &OsStr) -> Result<File, String> {
-        let part = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-            .open(inside(self.folder).join(name))
-            .map_err(unreadable)?;
-        let found = part.metadata().map_err(unreadable)?;
-        let name = name.to_string_lossy();
-        if !found.is_file() {
-            return Err(format!("“{name}” is not a file"));
-        }
-        // Someone else who can rename files here could have given this name to one that only the
-        // user may read, and what comes out of an archive has the permissions that it says.
-        let acl = access_acl(&part).map_err(unreadable)?;
-        let everyone = found.mode() & 0o004 != 0 && acl.is_none();
-        let readers = (!everyone).then(|| (found.uid(), found.gid(), found.mode() & 0o777, acl));
-        let first = self.first.get_or_insert_with(|| readers.clone());
-        let folder = self.folder.metadata().map_err(unreadable)?;
+    /// Whether all who can change this folder may read `file` in it. If not, someone could have given
+    /// it the name of a part to see what is in it: what comes out of an archive has the permissions
+    /// that the archive says.
+    fn only_changed_by_readers_of(&self, file: &Self) -> bool {
+        let may_read = |bits| file.mode & bits == bits && !file.acl;
         // SAFETY: always succeeds
-        let shared = folder.uid() != unsafe { libc::geteuid() } || folder.mode() & 0o022 != 0;
-        if shared && readers != *first {
-            return Err(format!(
-                "“{name}” has other permissions than the parts before it, and others can change \
-                 this folder. If the parts belong together, copy them to a folder of your own first"
-            ));
-        }
-        Ok(part)
+        let me = unsafe { libc::geteuid() };
+        let by_user = [0, me, file.user].contains(&self.user);
+        let by_group = self.mode & 0o020 == 0
+            || !self.acl
+                && (self.group == file.group && may_read(0o040) || is_own_group(self.group, me));
+        may_read(0o044) || by_user && by_group && self.mode & 0o002 == 0
     }
+}
+
+/// Whether nobody else is in this group of the user.
+fn is_own_group(group: u32, user: u32) -> bool {
+    use crate::ui::dialogs;
+    let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    dialogs::group(group).is_some_and(|(name, members)| {
+        only_one_in_group(
+            group,
+            &name,
+            &members,
+            user,
+            &dialogs::user_name(user),
+            &users,
+        )
+    })
+}
+
+/// Many systems give each user a group of their own, with the same name. Others can have been added
+/// to it (`members`), or have it as their main group, which only the list of `users` tells.
+fn only_one_in_group(
+    group: u32,
+    name: &str,
+    members: &[String],
+    user: u32,
+    user_name: &str,
+    users: &str,
+) -> bool {
+    let others = users.lines().any(|line| {
+        let mut ids = line.split(':').skip(2).map(|id| id.parse::<u32>().ok());
+        let (id, main_group) = (ids.next().flatten(), ids.next().flatten());
+        main_group == Some(group) && id != Some(user)
+    });
+    name == user_name && members.iter().all(|member| member == user_name) && !others
 }
 
 fn unreadable(e: io::Error) -> String {
@@ -1977,7 +2019,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// In a shared folder, someone else could give the name of a part to a file that only the user
+    /// Someone who can change the folder could give the name of a part to a file that only the user
     /// may read.
     #[test]
     fn a_private_file_among_the_parts_is_not_extracted() {
@@ -1999,17 +2041,12 @@ mod tests {
             }
             let split = split_set(&d.join(parts[2])).unwrap().unwrap();
             for (folder, modes, works) in [
-                (0o777, [0o644, 0o644, 0o644], true),
+                (0o777, [0o644, 0o664, 0o646], true),
                 (0o777, [0o644, 0o600, 0o644], false),
                 (0o777, [0o644, 0o644, 0o600], false),
                 (0o777, [0o600, 0o644, 0o644], false),
-                (0o777, [0o600, 0o640, 0o600], false),
-                (0o770, [0o644, 0o600, 0o644], false),
-                // everyone may read them anyway
-                (0o777, [0o644, 0o664, 0o604], true),
-                (0o777, [0o600, 0o600, 0o600], true),
-                // nobody else could have done it
-                (0o755, [0o644, 0o600, 0o644], true),
+                (0o777, [0o600, 0o600, 0o600], false),
+                (0o755, [0o644, 0o600, 0o640], true),
             ] {
                 mode("", folder);
                 for (name, m) in parts.into_iter().zip(modes) {
@@ -2019,7 +2056,10 @@ mod tests {
                 let case = format!("{parts:?} {folder:o} {:?}", modes.map(|m| format!("{m:o}")));
                 match &whole {
                     Ok(_) => assert!(works, "{case}"),
-                    Err(e) => assert!(!works && e.contains("other permissions"), "{case}: {e}"),
+                    Err(e) => assert!(
+                        !works && e.contains("not all of them may read"),
+                        "{case}: {e}"
+                    ),
                 }
                 drop(whole);
                 assert!(names(&out).is_empty());
@@ -2029,32 +2069,121 @@ mod tests {
                 mode(name, if name == last { 0o600 } else { 0o644 });
             }
             let e = extract(&d.join(parts[2]), &out, &no).unwrap_err();
-            assert!(e.starts_with(&format!("“{last}” has other")), "{e}");
+            assert!(e.contains(&format!("may read “{last}”")), "{e}");
             // One user may not read it, which the permission bits don't show.
             for name in parts {
                 mode(name, 0o644);
             }
-            for (nth, user, works) in [(0, 1, false), (1, 1, false), (2, 2, false), (2, 1, true)] {
-                let all = u32::MAX;
-                let rules = [
-                    (1, 6, all),
-                    (2, 0, user),
-                    (4, 4, all),
-                    (16, 4, all),
-                    (32, 4, all),
-                ];
-                let part = d.join(parts[nth]);
-                let set =
-                    set_xattr_for_test(&part, "system.posix_acl_access", &acl_for_test(&rules));
-                if set.is_err_and(|e| e.raw_os_error() == Some(libc::EOPNOTSUPP)) {
-                    eprintln!("skipped: no ACLs on this file system");
-                    break;
-                }
-                assert_eq!(fs::metadata(&part).unwrap().mode() & 0o777, 0o644);
-                assert_eq!(split.whole(&out, &no).is_ok(), works, "{part:?} {user}");
+            let all = u32::MAX;
+            let rules = [
+                (1, 6, all),
+                (2, 0, 1),
+                (4, 4, all),
+                (16, 4, all),
+                (32, 4, all),
+            ];
+            let part = d.join(last);
+            let set = set_xattr_for_test(&part, "system.posix_acl_access", &acl_for_test(&rules));
+            if set.is_err_and(|e| e.raw_os_error() == Some(libc::EOPNOTSUPP)) {
+                eprintln!("skipped: no ACLs on this file system");
+                continue;
+            }
+            assert_eq!(fs::metadata(&part).unwrap().mode() & 0o777, 0o644);
+            for (folder, works) in [(0o777, false), (0o755, true)] {
+                mode("", folder);
+                assert_eq!(split.whole(&out, &no).is_ok(), works, "{part:?} {folder:o}");
             }
         }
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn who_can_change_a_folder_may_read_the_parts() {
+        // SAFETY: these always succeed
+        let (me, mine) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if me == 0 {
+            return;
+        }
+        let (other, team) = (me + 1, 0);
+        let rules = |(user, group, mode, acl)| Rules {
+            user,
+            group,
+            mode,
+            acl,
+        };
+        let mut cases = vec![
+            // only the user can change it
+            ((me, team, 0o755, false), (me, team, 0o600, true), true),
+            ((me, team, 0o755, true), (me, team, 0o600, false), true),
+            ((0, team, 0o755, false), (me, team, 0o600, false), true),
+            // everyone
+            ((me, team, 0o777, false), (me, team, 0o644, false), true),
+            ((me, team, 0o777, false), (me, team, 0o640, false), false),
+            ((me, team, 0o777, false), (me, team, 0o604, false), false),
+            ((me, team, 0o777, false), (me, team, 0o644, true), false),
+            // a group
+            ((me, team, 0o770, false), (me, team, 0o640, false), true),
+            ((me, team, 0o770, false), (me, team, 0o600, false), false),
+            (
+                (me, team, 0o770, false),
+                (me, mine + 1, 0o640, false),
+                false,
+            ),
+            ((me, team, 0o770, false), (me, team, 0o640, true), false),
+            ((me, team, 0o770, true), (me, team, 0o640, false), false),
+            // another user
+            ((other, team, 0o755, false), (me, team, 0o644, false), true),
+            ((other, team, 0o755, false), (me, team, 0o640, false), false),
+            (
+                (other, team, 0o755, false),
+                (other, team, 0o600, false),
+                true,
+            ),
+        ];
+        if is_own_group(mine, me) {
+            // on many systems this is usual for all folders
+            cases.push(((me, mine, 0o775, false), (me, mine, 0o600, false), true));
+            cases.push(((me, mine, 0o775, true), (me, mine, 0o600, false), false));
+        }
+        for (folder, part, may) in cases {
+            let found = rules(folder).only_changed_by_readers_of(&rules(part));
+            assert_eq!(found, may, "{folder:?} {part:?}");
+        }
+    }
+
+    #[test]
+    fn a_group_of_ones_own_has_nobody_else_in_it() {
+        let users = "root:x:0:0::/root:/bin/sh\nana:x:7:8::/home/ana:/bin/sh\n+\nbroken:x\n";
+        let ben = format!("{users}ben:x:9:8::/home/ben:/bin/sh\n");
+        for (name, members, users, own) in [
+            ("ana", &[][..], users, true),
+            ("ana", &["ana"], users, true),
+            ("ana", &["ana", "ben"], users, false),
+            ("ana", &["ben"], users, false),
+            ("ana", &[], &ben, false),
+            ("staff", &[], users, false),
+        ] {
+            let members: Vec<_> = members.iter().map(|m| m.to_string()).collect();
+            let found = only_one_in_group(8, name, &members, 7, "ana", users);
+            assert_eq!(found, own, "{name} {members:?} {users}");
+        }
+        assert!(!is_own_group(0, 1) && !is_own_group(u32::MAX - 1, 1));
+        // a group that has members, if there is one here
+        let groups = fs::read_to_string("/etc/group").unwrap_or_default();
+        for line in groups.lines() {
+            let fields: Vec<_> = line.split(':').collect();
+            if let [name, _, id, members] = fields[..]
+                && let Ok(id) = id.parse()
+                && let Some((found, all)) = crate::ui::dialogs::group(id)
+                && found == name
+            {
+                let listed = members.split(',').filter(|m| !m.is_empty());
+                assert!(
+                    listed.into_iter().all(|m| all.iter().any(|a| a == m)),
+                    "{line}"
+                );
+            }
+        }
     }
 
     /// "one two three", only stored, in two volumes of RAR 5.
