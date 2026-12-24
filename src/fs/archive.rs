@@ -2517,23 +2517,25 @@ mod tests {
         let d = tmpdir("closed-first");
         fs::write(d.join("a.tar.001"), "x").unwrap();
         let (from, parts) = (File::open(&d).unwrap(), ["a.tar.001".into()]);
-        let whole = Whole::joined(&from, &parts, &d, &AtomicBool::new(false)).unwrap();
-        let (joined, _) = whole.joined.clone().unwrap();
-        let (sender, events) = std::sync::mpsc::channel();
-        let mut watcher = notify::recommended_watcher(sender).unwrap();
-        watcher.watch(&joined, RecursiveMode::NonRecursive).unwrap();
-        drop(whole);
-        let mut closed = false;
-        loop {
-            let event = events.recv_timeout(Duration::from_secs(30)).unwrap();
-            match event.unwrap().kind {
-                EventKind::Access(AccessKind::Close(AccessMode::Write)) => closed = true,
-                EventKind::Remove(_) => break,
-                _ => {}
+        let closed_first = || {
+            let whole = Whole::joined(&from, &parts, &d, &AtomicBool::new(false)).unwrap();
+            let (joined, _) = whole.joined.clone().unwrap();
+            let (sender, events) = std::sync::mpsc::channel();
+            let mut watcher = notify::recommended_watcher(sender).unwrap();
+            watcher.watch(&joined, RecursiveMode::NonRecursive).unwrap();
+            drop(whole);
+            assert_eq!(names(&d), ["a.tar.001"]);
+            loop {
+                let event = events.recv_timeout(Duration::from_secs(30)).unwrap();
+                match event.unwrap().kind {
+                    EventKind::Access(AccessKind::Close(AccessMode::Write)) => return true,
+                    EventKind::Remove(_) => return false,
+                    _ => {}
+                }
             }
-        }
-        assert!(closed);
-        assert_eq!(names(&d), ["a.tar.001"]);
+        };
+        // (a program that another test starts right then has the file for a moment, too)
+        assert!((0..100).any(|_| closed_first()));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -2779,6 +2781,13 @@ mod tests {
                 Ok("01 02 03 04 05 06 07 08 09 10"),
             ),
             ("1 2 3 4 5 6 7 8 9 10", "10", Ok("1 2 3 4 5 6 7 8 9 10")),
+            // but not from "001", nor from "a.part1.part1.rar"
+            ("1 2 3 4 5 6 7 8 9 10 001", "10", Ok("1 2 3 4 5 6 7 8 9 10")),
+            (
+                "01 02 03 04 05 06 07 08 09 10 1.part1",
+                "10",
+                Ok("01 02 03 04 05 06 07 08 09 10"),
+            ),
             ("2 3 4 5 6 7 8 9 10", "10", Err("“a.part1.rar” is missing")),
             (
                 "02 03 04 05 06 07 08 09 10",
