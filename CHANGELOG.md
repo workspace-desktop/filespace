@@ -117,6 +117,7 @@ First public version (0.1.0), not yet tagged.
 - In a narrow panel, the buttons above and below the files no longer cover each other. Those that
   don't fit are left out; the view button and the panel menu are always there.
 - In a narrow path bar, Home shrinks to its icon before the names of folders are cut off.
+- In Columns, the chosen file stays in view in a long folder.
 - With the System color scheme, the small signs for folders have the color of the folder icons.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.

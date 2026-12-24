@@ -1744,6 +1744,100 @@ mod tests {
     }
 
     #[test]
+    fn the_cursor_is_in_view_wherever_it_goes_in_a_long_folder() {
+        use crate::model::ViewMode;
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let mut sample = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        let entries = (0..400).map(|i| {
+            sample.name = format!("File {i}.txt");
+            sample.path = Path::new("/demo").join(&sample.name);
+            sample.clone()
+        });
+        let entries: Arc<Vec<Entry>> = Arc::new(entries.collect());
+        let mut now = 0.0;
+        for (mode, density) in [
+            (ViewMode::Details, 1),
+            (ViewMode::List, 1),
+            (ViewMode::Grid, 1),
+            (ViewMode::Tree, 1),
+            (ViewMode::Columns, 0),
+            (ViewMode::Columns, 1),
+            (ViewMode::Columns, 2),
+        ] {
+            let cfg = crate::config::Config {
+                density,
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+            let mut tab = Tab::new("/demo".into(), Default::default());
+            tab.prefs.mode = mode;
+            tab.listing.entries = entries.clone();
+            tab.listing.state = ScanState::Done;
+            tab.visible.order = (0..entries.len()).collect();
+            tab.tree_rows = Arc::new(entries.iter().map(|e| (0, e.clone())).collect());
+            columns::prepare(&mut tab, &cfg, &dirs, true, &Default::default());
+
+            for row in [0, 30, 60, 200, 399, 100] {
+                tab.cursor = Some(entries[row].path.clone());
+                tab.scroll_to_cursor = true;
+                let mut shapes = Vec::new();
+                for _ in 0..5 {
+                    now += 1.0; // scrolling takes a moment
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 600.))),
+                        time: Some(now),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let mut sh = Shared {
+                            cfg: &cfg,
+                            user: &Default::default(),
+                            theme: &theme,
+                            dirs: &dirs,
+                            clipboard: &Default::default(),
+                            templates: &[],
+                            mounts: &[],
+                            places: &[],
+                            assets: &mut assets,
+                            actions: &mut vec![],
+                            open_popup: &mut None,
+                            focused_panel: PanelId(1),
+                        };
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let env = ViewEnv::new(ui, &sh, &mut tab, true, PanelId(1));
+                            match mode {
+                                ViewMode::Details => {
+                                    details::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::List => list::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Grid => grid::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Columns => {
+                                    columns::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::Tree => tree::show_with(ui, &mut tab, &mut sh, &env),
+                            }
+                        });
+                    });
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                }
+                let name = &entries[row].name;
+                let in_view = shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => {
+                        shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    }
+                    _ => false,
+                });
+                assert!(in_view, "{mode:?}, density {density}, row {row}");
+            }
+        }
+    }
+
+    #[test]
     fn inline_rename_keeps_names_as_typed() {
         let r = |path: &str, text: &str| crate::workspace::InlineRename {
             path: p(path),
