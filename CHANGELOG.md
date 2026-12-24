@@ -70,6 +70,9 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- Several windows no longer overwrite each other's options, bookmarks and folder views, and only
+  the first one saves its tabs. A damaged settings file is copied aside and replaced by its
+  backup instead of the defaults.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
 - Media files can no longer make the playback process connect to the web by themselves.
