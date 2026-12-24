@@ -28,6 +28,8 @@ const PART_SIZE: usize = 4 * 1024;
 const LOOKS_LIMIT: usize = 10_000_000;
 /// The same for the levels of all list items: the viewer lays out spaces for each.
 const LEVELS_LIMIT: usize = 100_000;
+/// The same for what is in the definitions of a list: the viewer copies it for each one around it.
+const COPIES_LIMIT: usize = 1_000_000;
 /// Pictures shown of one file.
 const PICTURE_LIMIT: usize = 500;
 /// Servers that may lead from one to the next for one picture.
@@ -624,6 +626,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     // Where each part starts, and what defines the links in it.
     let mut parts = vec![(0, Part::default(), BTreeSet::new())];
     let (mut open, mut lists, mut levels) = (0, 0, 0);
+    let (mut definitions, mut copies) = (0, 0);
     // What can be the name of an alert: its events so far, whether a list starts in it, and its text.
     let mut name: Option<(usize, bool, String)> = None;
     // The viewer reads a quote up to the first end of one. It doesn't draw a table there, and would take
@@ -687,6 +690,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
                     Tag::Table(_) => table = quote,
                     Tag::List(_) => lists += 1,
                     Tag::Item => levels += lists - 1,
+                    Tag::DefinitionListDefinition => definitions += 1,
                     Tag::Link {
                         link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
                         id,
@@ -701,13 +705,15 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
             Event::End(end) => {
                 open -= 1;
                 lists -= usize::from(matches!(end, TagEnd::List(_)));
+                definitions -= usize::from(matches!(end, TagEnd::DefinitionListDefinition));
                 quote &= !matches!(end, TagEnd::BlockQuote(_));
                 name = None;
             }
             Event::SoftBreak | Event::HardBreak => name = None,
             _ => {}
         }
-        if levels > LEVELS_LIMIT {
+        copies += definitions;
+        if levels > LEVELS_LIMIT || copies > COPIES_LIMIT {
             return None;
         }
     }
@@ -793,7 +799,8 @@ fn depth(line: &str) -> usize {
     let (mut most, mut rest) = (0, line);
     loop {
         most += match rest.as_bytes() {
-            [b' ' | b'>' | b':', ..] => 1,
+            // (the last two only after the name of a footnote)
+            [b' ' | b'>' | b':' | b'\x0b' | b'\x0c', ..] => 1,
             [b'\t', ..] => 4,
             [b'-' | b'+' | b'*' | b'.' | b')'] => 1,
             [b'-' | b'+' | b'*' | b'.' | b')', b' ' | b'\t', ..] => 1,
@@ -1020,6 +1027,7 @@ mod tests {
             ("", "- "),
             ("[^a]: ", "- "),
             ("[^\\]:a]: ", "> "),
+            ("[^a]:\x0c", "> "),
             ("", "<b></b>- "),
         ] {
             let started = Instant::now();
@@ -1039,12 +1047,26 @@ mod tests {
             ("[^a] - - -", 0),
             ("[^\\]:a]:> >", 4),
             ("[^\\\\]:> >", 4),
+            ("[^a]:\x0b>\x0c>", 5),
             ("", 0),
         ] {
             assert_eq!(depth(line), most, "{line}");
         }
+        // The viewer copies what is in a definition for each one around it.
+        for (levels, is_shown) in [(20, true), (30, false)] {
+            let lines = (0..levels).map(|level| " ".repeat(level) + ":a\n");
+            let text = format!("a\n{}\n{}", lines.collect::<String>(), "]".repeat(40_000));
+            let last = text.replace(":a\n\n", ":");
+            assert_eq!(shown(&last).is_some(), is_shown, "{levels}");
+        }
         // How many there are doesn't matter otherwise.
-        for many in ["- a\n", "- a\n  - b\n", "a\n\n", "1234567890\n"] {
+        for many in [
+            "- a\n",
+            "- a\n  - b\n",
+            "a\n: b\n\n",
+            "a\n\n",
+            "1234567890\n",
+        ] {
             let many = many.repeat(20_000);
             let parts = shown(&many).unwrap();
             assert!(parts.iter().map(|part| &*part.text).collect::<String>() == many);
@@ -1313,6 +1335,7 @@ mod tests {
         let shown = |text: &str| shown(text).0;
         let tip = ["line", "\u{1f4a1}", "Tip", "a"];
         assert_eq!(shown("> [!TIP]\n> a"), tip);
+        assert_eq!(shown("> [!TIP]\n>\n> - a"), tip);
         // (what else is in the same part doesn't matter)
         for quote in ["- b", "- b [!NOTE]", &"b_".repeat(100)] {
             assert_eq!(shown(&format!("> [!TIP]\n> a\n\n> {quote}"))[..4], tip);
