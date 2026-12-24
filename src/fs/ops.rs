@@ -26,7 +26,8 @@
 //!   directory entries) before anything is removed from the source, and only entries that were
 //!   copied and are still identical (dev, inode, mtime, size) are removed, bottom-up. Anything
 //!   that changed, appeared meanwhile, or whose permissions/timestamps could not be preserved
-//!   is kept and reported.
+//!   is kept and reported. On a network drive that is up to its server, and not to what this
+//!   computer remembers (`ident::LastLook`).
 //! - **Overwrite is undoable.** A replaced destination goes to the Trash (exact entry recorded)
 //!   so Undo can bring it back.
 
@@ -968,6 +969,7 @@ struct Runner<'a> {
     counted: Vec<PathBuf>,
     /// What `can_rename` found for a folder, for files and for folders in it.
     renames: HashMap<(PathBuf, bool), bool>,
+    last_look: ident::LastLook,
     /// Whether a finished copy didn't get its name, although it was tried for a while.
     refused: bool,
     /// fsync every copied file (copies that are the first half of a cross-device move).
@@ -1002,6 +1004,7 @@ impl<'a> Runner<'a> {
             progressed: false,
             counted: Vec::new(),
             renames: HashMap::new(),
+            last_look: Default::default(),
             refused: false,
             durable: false,
             buf: Vec::new(),
@@ -2116,7 +2119,7 @@ impl<'a> Runner<'a> {
             Err(_) => {
                 // agreed to in the conflict dialog: replace without keeping the old item
                 let tmeta = fs::symlink_metadata(tmp)?;
-                let dmeta = fs::symlink_metadata(dst)?;
+                let dmeta = self.last_look.at(dst)?;
                 if !old.unchanged(&dmeta) {
                     return Err(io::Error::other(
                         "The item to be replaced changed in the meantime; nothing was replaced",
@@ -2176,7 +2179,13 @@ impl<'a> Runner<'a> {
         if self.canceled() {
             return (false, false);
         }
-        let meta = match fs::symlink_metadata(src) {
+        // (a move takes along what another computer has saved just now)
+        let looked = if self.durable {
+            self.last_look.at(src)
+        } else {
+            fs::symlink_metadata(src)
+        };
+        let meta = match looked {
             Ok(m) => m,
             Err(e) => {
                 self.io_err(src, &e);
@@ -2437,7 +2446,7 @@ impl<'a> Runner<'a> {
                 all = false; // reported when the metadata failed
                 continue;
             }
-            let m = match fs::symlink_metadata(&p) {
+            let m = match ident::look_anew(&p) {
                 Ok(m) => m,
                 Err(x) if x.kind() == ErrorKind::NotFound => continue, // already gone
                 Err(x) => {
@@ -2461,7 +2470,7 @@ impl<'a> Runner<'a> {
                 all = false;
                 continue;
             }
-            if !fs::symlink_metadata(&p).is_ok_and(|m| e.src.unchanged(&m)) {
+            if !self.last_look.at(&p).is_ok_and(|m| e.src.unchanged(&m)) {
                 self.err(&p, "Changed after it was copied; the original was kept");
                 all = false;
                 continue;
@@ -2701,7 +2710,15 @@ impl<'a> Runner<'a> {
             }
             self.set_current(p);
             self.touch(p.parent());
-            if self.verify(p, true) {
+            let now = match self.last_look.at(p) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    self.io_err(p, &e);
+                    self.item_done();
+                    continue;
+                }
+                now => now.ok(),
+            };
+            if self.verify_as(p, now, true, None) {
                 let selected = self.selected.get(p).copied().flatten();
                 match remove_tree(p, selected, false) {
                     Ok(()) => self.progressed = true,
@@ -3268,18 +3285,20 @@ fn cstr(p: &Path) -> io::Result<CString> {
 
 /// Rename that never replaces an existing destination.
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    let hidden = is_temp_name(to) && ident::is_hidden_on_windows(from);
+    let set_aside = is_temp_name(to) && !is_own_temp_name(from);
+    let hidden = set_aside && ident::is_hidden_on_windows(from);
     rename_to_free(from, to)?;
-    if hidden {
-        hidden_before().push(to.to_path_buf());
+    if set_aside {
+        items_set_aside().push((to.to_path_buf(), hidden));
     }
     got_name(from, to);
     Ok(())
 }
 
-/// The items with a temporary name that Windows didn't show before, either.
-fn hidden_before() -> MutexGuard<'static, Vec<PathBuf>> {
-    static ITEMS: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+/// What this run has given a temporary name, unlike the copies it makes under such a name, and whether
+/// Windows didn't show it before, either.
+fn items_set_aside() -> MutexGuard<'static, Vec<(PathBuf, bool)>> {
+    static ITEMS: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(vec![]);
     ITEMS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -3289,14 +3308,14 @@ fn got_name(from: &Path, to: &Path) {
     if !is_temp_name(from) {
         return;
     }
-    let mut hidden = hidden_before();
-    let before = hidden.iter().position(|p| p == from);
-    let before = before.map(|i| hidden.swap_remove(i));
-    drop(hidden);
+    let mut items = items_set_aside();
+    let item = items.iter().position(|(p, _)| p == from);
+    let item = item.map(|i| items.swap_remove(i));
+    drop(items);
     let dotted = to
         .file_name()
         .is_some_and(|name| name.as_bytes().starts_with(b"."));
-    if before.is_none() && !dotted {
+    if !item.is_some_and(|(_, hidden)| hidden) && !dotted {
         ident::show_on_windows(to);
     }
 }
@@ -3350,9 +3369,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, everything on drives without hard links, links on sshfs, and on NFS all but
-///   copies with a temporary name, get the new name reserved by creating an empty item there,
-///   which `rename` then replaces.
+/// - directories, everything on drives without hard links, links on FUSE file systems, and on NFS all
+///   but new copies get the new name reserved by creating an empty item there, which `rename` then
+///   replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
@@ -3383,9 +3402,11 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     };
     let on = |kind: fn(&Path) -> bool| from.parent().is_some_and(kind);
     // On NFS, it takes a while until we know what another computer has saved under the old name, and it
-    // would be removed with that name. A rename takes it along.
+    // would be removed with that name. A rename takes it along. (An item that was given a temporary
+    // name can already be such a newer one, and a link would still lead to the old one.)
     // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
-    if !is_own_temp_name(from) && on(ident::is_nfs) || m.is_symlink() && on(ident::is_fuse) {
+    let is_new_copy = is_own_temp_name(from) && !items_set_aside().iter().any(|(p, _)| p == from);
+    if !is_new_copy && on(ident::is_nfs) || m.is_symlink() && on(ident::is_fuse) {
         return reserve();
     }
     let cf = cstr(from)?;
@@ -3479,31 +3500,38 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
     use fs::rename;
     #[cfg(test)]
     use tests::rename;
+    // (without its number: sshfs has one for each name)
+    let looks = |m: &fs::Metadata| Ident {
+        ino: 0,
+        ..Ident::of(m)
+    };
+    let before = ident::look_anew(from).map(|m| looks(&m));
     let reserved = fs::symlink_metadata(to)?;
     let is_ours = |now: &fs::Metadata| {
         now.dev() == reserved.dev()
             && now.ino() == reserved.ino()
             && (now.is_dir() || now.len() == 0)
     };
-    if !ident::look_anew(to).is_ok_and(|now| is_ours(&now)) {
-        return Err(io::Error::new(
-            ErrorKind::AlreadyExists,
-            "Another item took this name meanwhile",
-        ));
+    match ident::look_anew(to) {
+        Ok(now) if is_ours(&now) => {}
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e), // (no connection)
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "Another item took this name meanwhile",
+            ));
+        }
     }
-    // (without its number: sshfs has one for each name)
-    let looks = |m: &fs::Metadata| Ident {
-        ino: 0,
-        ..Ident::of(m)
-    };
-    let before = fs::symlink_metadata(from).map(|m| looks(&m));
     let Err(e) = rename(from, to) else {
         return Ok(());
     };
     // It can be done all the same: if only the answer of a server got lost.
-    let now = ident::look_anew(to);
+    let mut last_look = ident::LastLook::default();
+    let now = last_look.at(to);
     if !now.as_ref().is_ok_and(is_ours) {
-        let is_gone = ident::look_anew(from).is_err_and(|e| e.kind() == ErrorKind::NotFound);
+        let is_gone = last_look
+            .at(from)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound);
         let is_there = now.is_ok_and(|now| before.is_ok_and(|before| before == looks(&now)));
         return if is_gone && is_there { Ok(()) } else { Err(e) };
     }
@@ -3521,6 +3549,7 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
                 | Unsupported
                 | CrossesDevices
                 | ResourceBusy
+                | ExecutableFileBusy
                 | ReadOnlyFilesystem
                 | StorageFull
                 | QuotaExceeded
@@ -5082,6 +5111,7 @@ pub mod tests {
         pub fn delete(p: &Path) -> Result<(), String> {
             let name = p.file_name().ok_or("no name")?.to_os_string();
             if !can_put(p) {
+                super::meanwhile(p, p);
                 return Err(format!("{} (test)", crate::fs::trash::NO_TRASH_ON_DRIVE));
             }
             if name.to_string_lossy().contains("trashfails") {
@@ -5545,10 +5575,15 @@ pub mod tests {
         fs::create_dir(t.p("sshfs")).unwrap();
         let own_name = temp_name(&t.0, Path::new("a"));
         let tmp = own_name.file_name().unwrap().to_str().unwrap();
+        write(&t.p("nfs/a"), "old");
+        let aside = temp_name(&t.p("nfs"), Path::new("a"));
+        rename_noreplace(&t.p("nfs/a"), &aside).unwrap();
+        let set_aside = aside.file_name().unwrap().to_str().unwrap();
         for (from, old, new, seen) in [
             // what is there by then gets the new name
             ("nfs/a", None, "new", ""),
             ("nfs/.a.cockpit-1-2", None, "new", ""),
+            (&format!("nfs/{set_aside}"), None, "new", ""),
             ("sshfs/link", None, "new", ""),
             // or it stays, as it isn't the same file any more
             ("sshfs/a", Some("new"), "old", "old"),
@@ -5568,18 +5603,87 @@ pub mod tests {
             rename_noreplace_fallback(&from, &to).unwrap();
             assert_eq!(fs::read_to_string(&from).ok().as_deref(), old, "{from:?}");
             assert_eq!(read(&to), new, "{from:?}");
-            let last = MEANWHILE.lock().unwrap().pop().unwrap();
-            assert_eq!(last, (from, seen.to_string()));
+            let mut all = MEANWHILE.lock().unwrap();
+            let i = all.iter().position(|(p, _)| *p == from).unwrap();
+            assert_eq!(all.swap_remove(i).1, seen);
+            drop(all);
             fs::remove_file(&to).unwrap();
         }
         assert_eq!(fs::read_dir(t.p("nfs")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 1);
+        let is_known = || items_set_aside().iter().any(|(p, _)| *p == aside);
+        assert!(is_known());
+        got_name(&aside, &t.p("nfs/b"));
+        assert!(!is_known());
         // the old name can be gone by then
         fs::rename(t.p("file"), &own_name).unwrap();
         let deleted = (own_name.clone(), String::new());
         MEANWHILE.lock().unwrap().push(deleted);
         rename_noreplace_fallback(&own_name, &t.p("b")).unwrap();
         assert!(!exists_nofollow(&own_name) && read(&t.p("b")) == "old");
+    }
+
+    #[test]
+    fn what_another_computer_has_saved_is_not_removed() {
+        for kind in ["nfs4", "fuse.sshfs"] {
+            let t = TempDir::new("elsewhere");
+            ident::tests::stand_in(t.0.clone(), kind);
+            let (shared, ctx) = (Shared::default(), egui::Context::default());
+            let mut r = test_runner(&shared, &ctx);
+            // this computer doesn't know yet that the old version has another name now
+            let save = |p: &Path, times| {
+                let old = p.with_extension("old");
+                fs::rename(p, &old).unwrap();
+                write(p, "new");
+                let outdated = (p.to_path_buf(), old, times);
+                ident::tests::OUTDATED.lock().unwrap().push(outdated);
+            };
+            let [first, moved, deleted, new] =
+                ["first", "moved", "deleted", "new"].map(|name| t.p(name));
+            // a move takes it along if it was saved before
+            write(&first, "old");
+            save(&first, 1);
+            assert!(r.copy_tree(&first, &t.p("newest"), true).complete, "{kind}");
+            assert_eq!(read(&t.p("newest")), "new", "{kind}");
+            write(&moved, "old");
+            write(&new, "old");
+            let copy = r.copy_tree(&moved, &t.p("copy"), true);
+            save(&moved, 1);
+            r.last_look = Default::default();
+            assert!(!r.finish_move(&moved, &copy.man, &t.p("copy")));
+            assert_eq!(r.st.errors.len(), 1, "{kind}");
+            assert!(r.st.errors[0].1.starts_with("Changed after"));
+            for (times, why) in [(1, CHANGED_MSG), (usize::MAX, "doesn't see yet")] {
+                if times > 1 && kind != "nfs4" {
+                    continue; // (sshfs knows after the first time)
+                }
+                write(&deleted, "old");
+                let selected = Ident::lstat(&deleted).ok();
+                r.selected.insert(deleted.clone(), selected);
+                save(&deleted, times);
+                r.last_look = Default::default();
+                r.delete_all(std::slice::from_ref(&deleted));
+                assert!(r.st.errors.last().unwrap().1.contains(why), "{kind}");
+                assert_eq!(read(&deleted), "new", "{kind}");
+            }
+
+            // (saved while Cockpit finds out that there is no Trash)
+            let taken = t.p("notrash");
+            write(&taken, "old");
+            let [seen, old] = [t.p("notrash.old"), taken.clone()];
+            fs::hard_link(&old, &seen).unwrap();
+            let old = Ident::lstat(&old).unwrap();
+            MEANWHILE
+                .lock()
+                .unwrap()
+                .push((taken.clone(), "new".into()));
+            let outdated = (taken.clone(), seen, 1);
+            ident::tests::OUTDATED.lock().unwrap().push(outdated);
+            assert!(r.swap_in(&new, &taken, &old, true).is_err());
+            for p in [&moved, &taken] {
+                assert_eq!(read(p), "new", "{kind}: {p:?}");
+            }
+        }
     }
 
     /// Stand in for servers: the error that they answer the next rename of this with, and what they have
@@ -5643,6 +5747,7 @@ pub mod tests {
             // it is refused: the new name is free again, unless somebody else has taken it
             (libc::EACCES, NOTHING, false, [Some("ours"), None]),
             (libc::EXDEV, NOTHING, false, [Some("ours"), None]),
+            (libc::ETXTBSY, NOTHING, false, [Some("ours"), None]),
             (libc::EACCES, TAKEN, false, [Some("ours"), Some("theirs")]),
             // nobody knows, and nothing is removed
             (libc::EIO, NOTHING, false, [Some("ours"), Some("")]),
@@ -5673,6 +5778,32 @@ pub mod tests {
                 let left = left.map(|text| text.map(str::to_owned));
                 assert_eq!((r.is_ok(), now), (is_ok, left), "{error} {is_dir}");
             }
+        }
+        // an NFS server can still have the empty file as well, if a program there has opened it
+        let t = TempDir::new("opened");
+        ident::tests::stand_in(t.0.clone(), "nfs4");
+        let [from, to, opened] = ["a", "b", "opened"].map(|name| t.p(name));
+        write(&from, "ours");
+        write(&to, "");
+        fs::hard_link(&to, &opened).unwrap();
+        let outdated = (to.clone(), opened, 1);
+        ident::tests::OUTDATED.lock().unwrap().push(outdated);
+        let answer = (from.clone(), libc::ENOENT, RENAMED);
+        ANSWERS.lock().unwrap().push(answer);
+        rename_to_reserved(&from, &to).unwrap();
+        assert_eq!(read(&to), "ours");
+        // no answer isn't the same as a name that is taken, or one that somebody else has removed
+        for (name, seen, kind) in [
+            ("c", "c/x", ErrorKind::NotADirectory),
+            ("d", "gone", ErrorKind::AlreadyExists),
+        ] {
+            write(&from, "ours");
+            write(&t.p(name), "");
+            let outdated = (t.p(name), t.p(seen), 1);
+            ident::tests::OUTDATED.lock().unwrap().push(outdated);
+            let e = rename_to_reserved(&from, &t.p(name)).unwrap_err();
+            assert_eq!(e.kind(), kind);
+            assert_eq!(read(&from), "ours");
         }
     }
 
@@ -5945,7 +6076,7 @@ pub mod tests {
                 check(&format!("dst/{name}"), flags, 0o644);
             }
         }
-        assert!(!hidden_before().iter().any(|p| p.starts_with(&t.0)));
+        assert!(!items_set_aside().iter().any(|(p, _)| p.starts_with(&t.0)));
         for folder in ["src/folder", "copied/folder"] {
             fs::set_permissions(t.p(folder), fs::Permissions::from_mode(0o755)).unwrap();
         }
