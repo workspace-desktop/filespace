@@ -2218,6 +2218,20 @@ mod tests {
             wait_until(&|| limit() == Some((3 << 30) + (u64::from(mb) << 20)));
         }
 
+        // What the helper starts gets no more open files than what this process starts, and so not
+        // its end of the pipe to here.
+        let passed_on = |pid| {
+            let files = std::fs::read_dir(format!("/proc/{pid}/fdinfo")).unwrap();
+            let flags = files.filter_map(|file| {
+                let info = std::fs::read_to_string(file.ok()?.path()).ok()?;
+                let flags = info.lines().find_map(|line| line.strip_prefix("flags:"))?;
+                i32::from_str_radix(flags.trim(), 8).ok()
+            });
+            flags.filter(|flags| flags & libc::O_CLOEXEC == 0).count()
+        };
+        let own = passed_on(std::process::id());
+        assert_eq!(passed_on(helper_pid().unwrap()), own);
+
         // It gives up at once when the document is left. The helper goes on until the time is up.
         let left = AtomicBool::new(false);
         let running = || {
