@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{EDGE, Look, NO_BORDER, Part, Parts, Rgba, color32};
+use crate::shell_theme::{EDGE, Look, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
 use egui::epaint::{
     Brush, ClippedShape, PathShape, PathStroke, RectShape, shape_transform::adjust_colors,
@@ -430,6 +430,7 @@ impl Glass {
         };
         let title = below(&parts.title, coat(&parts.title.look, 20.0));
         let sidebar = below(&parts.sidebar, coat(&parts.sidebar.look, 0.3));
+        let surface = below(&parts.surface, coat(&parts.surface.look, 0.3));
         let field = vec![coat(&parts.field.look, 8.0)];
         let mut fills = vec![
             // Those with a mark first: the others would take their rectangles.
@@ -453,15 +454,8 @@ impl Glass {
                 ..Fill::new(&parts.main, vec![coat(&parts.main.look, 3.0)])
             },
             Fill::new(&parts.window, vec![window.clone()]),
-            Fill {
-                // It is as wide as the window, so nothing is drawn at its sides.
-                around: NO_BORDER,
-                borders: {
-                    let [top, _, bottom, _] = parts.title.look.border;
-                    [top, NO_BORDER, bottom, NO_BORDER]
-                },
-                ..Fill::new(&parts.title, title)
-            },
+            Fill::new(&parts.title, title),
+            Fill::new(&parts.surface, surface),
             Fill::new(&parts.sidebar, sidebar),
             Fill {
                 // egui gives it that of a button.
@@ -702,12 +696,29 @@ mod tests {
         }
     }
 
-    /// Also where a theme gives all of them the same one, or none.
+    /// Also where a theme gives all of them the same one, or none. And what stays flat is not
+    /// taken for one of them.
     #[test]
     fn every_part_has_a_color_of_its_own() {
         let same = "window, headerbar, box, popover, button, entry, switch { background: #202020; color: #ffffff; }";
         let none = "headerbar, box, button, entry, switch { background: none; border-color: transparent; }";
         let no_border = "button { border: none; }";
+        let flat = |button: &str, flat: &str| {
+            format!(
+                ":root {{ --theshell-accent: #1c71d8; }}
+                .settings-card button:not(.suggested-action) {{ background: {button}; }}
+                .settings-card switch > slider, .settings-sidebar row:hover,
+                .settings-sidebar row:selected, .theshell-menu .menu-item:hover,
+                .theshell-launcher row:hover, .settings-split-sep {{ background: {flat}; }}"
+            )
+        };
+        let like_a_button = flat("#303030", "#303030");
+        let like_a_main_button = flat("#303030", "#1c71d8");
+        let like_every_second_row = flat("alpha(#ffffff, 0.02)", "#303030");
+        let like_a_chosen_row = flat("alpha(#1c71d8, 0.3)", "#303030");
+        // The thumb of a switch is white.
+        let white = ":root { --theshell-accent: #ffffff; }
+            button.suggested-action { background: #000000; color: #ffffff; }";
         for (css, dark) in [
             ("", false),
             ("", true),
@@ -716,6 +727,11 @@ mod tests {
             (none, true),
             (none, false),
             (no_border, true),
+            (&like_a_button, true),
+            (&like_a_main_button, true),
+            (&like_every_second_row, true),
+            (&like_a_chosen_row, true),
+            (white, true),
         ] {
             for accent in [[0xed, 0x5b, 0], [0x6f, 0x83, 0x96]] {
                 let ctx = egui::Context::default();
@@ -743,6 +759,20 @@ mod tests {
                         .iter()
                         .position(|f| f.color == fill.color && f.marked == fill.marked);
                     assert_eq!(first, Some(i), "{css} {dark} {accent:?}");
+                }
+                let parts = theme.parts.as_ref().unwrap();
+                for flat in [
+                    parts.switch_thumb,
+                    parts.sidebar_row_hovered,
+                    parts.sidebar_row_chosen,
+                    parts.menu_row_hovered,
+                    theme.hover,
+                    theme.alt_row,
+                    theme.selection,
+                    theme.separator,
+                ] {
+                    let part = glass.fills.iter().position(|fill| fill.color == flat);
+                    assert_eq!(part, None, "{flat:?} {css}");
                 }
             }
         }
@@ -812,21 +842,36 @@ mod tests {
     }
 
     #[test]
-    fn a_title_bar_has_no_border_at_its_sides() {
+    fn some_parts_have_no_edges() {
         let ctx = egui::Context::default();
-        let css = "window, .titlebar { border: 1px solid #ff0000; box-shadow: 0 2px 9px #ff0000; }";
+        let css = "
+            window, .titlebar { border: 1px solid #ff0000; box-shadow: 0 2px 9px #ff0000; }
+            .settings-sidebar { border-right: 1px solid #ff0000; box-shadow: inset 0 1px #ff0000; }
+            window, .titlebar, .settings-sidebar { background-clip: padding-box; }";
         let theme = theme(css, true, Color32::BLUE);
         apply(&ctx, &theme);
         let glass = ctx.plugin::<Glass>();
         let glass = glass.lock();
         let fill = |color| glass.fills.iter().find(|fill| fill.color == color).unwrap();
-        let title = fill(theme.parts.as_ref().unwrap().title.flat);
+        let parts = theme.parts.as_ref().unwrap();
+        // A title bar is as wide as the window.
+        let title = fill(parts.title.flat);
         let line = |side| Line::new(side, 0.5, Stroke::new(1.0, Color32::RED)).unwrap();
         assert_eq!(title.edges(Stroke::NONE), [line(TOP), line(BOTTOM)]);
-        // That of the window would be around everything inside of it.
-        let window = fill(theme.bg);
-        assert_eq!(window.edges(Stroke::NONE), []);
-        assert!(window.lines.is_empty() && window.glow.is_none());
+        let sidebar = fill(parts.sidebar.flat);
+        assert_eq!(sidebar.edges(Stroke::NONE), [line(RIGHT)]);
+        assert_eq!(sidebar.lines, [line(TOP)]);
+        // The background goes up to where an edge would be.
+        let inset = |fill: &Fill| fill.coats.last().unwrap().inset;
+        assert_eq!((inset(title), inset(sidebar)), ((0.0, 0.0), (1.0, 1.0)));
+        // Those of the window would be around everything inside of it, and those of the sidebar around
+        // whatever else has its color.
+        for color in [theme.bg, theme.surface] {
+            let fill = fill(color);
+            assert_eq!(fill.edges(Stroke::NONE), []);
+            assert!(fill.lines.is_empty() && fill.glow.is_none());
+            assert_eq!(inset(fill), (0.0, 0.0));
+        }
     }
 
     #[test]

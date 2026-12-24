@@ -161,6 +161,13 @@ impl Look {
         self
     }
 
+    /// This without its border and the light at it.
+    pub fn without_edges(mut self) -> Self {
+        self.border = [NO_BORDER; 4];
+        self.shadows.clear();
+        self
+    }
+
     /// The one color that stands for all of it.
     pub fn flat(&self) -> Rgba {
         self.at(0.5, 0.5, 1.0)

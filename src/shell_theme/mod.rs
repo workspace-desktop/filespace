@@ -118,6 +118,8 @@ pub struct Parts {
     pub window: Part,
     pub title: Part,
     pub sidebar: Part,
+    /// Other things that are raised a little. They have the color of the sidebar, but no edges.
+    pub surface: Part,
     /// Settings that belong together.
     pub card: Part,
     pub menu: Part,
@@ -291,10 +293,9 @@ impl ShellTheme {
             is_dark(back) == dark && contrast(front, back) >= 7.0 && carries_cards(front, hard);
         let windows = if fits { &themed } else { &stock };
         // The desktop is not to be seen through the window, nor the window through a menu.
-        let mut window = windows.look(WINDOW).over(rgba(view));
-        // Its edge is that of the real window, which is not drawn here.
-        window.border = [NO_BORDER; 4];
-        window.shadows.clear();
+        let window = windows.look(WINDOW).over(rgba(view));
+        // Its edges are those of the real window, which are not drawn here.
+        let window = window.without_edges();
         let back = color32(window.flat());
         let text = on(window.color, back);
         let hard = hardest(text, &window, view);
@@ -307,7 +308,10 @@ impl ShellTheme {
             look.unwrap_or_else(|| stock.look(part).plain(rgba(back)))
         };
         let on_window = |look: &Look| carries(text, hardest(text, look, hard));
-        let title = surface(windows, TITLE, &on_window);
+        let mut title = surface(windows, TITLE, &on_window);
+        // It is as wide as the window, so nothing is drawn at its sides.
+        let [top, _, bottom, _] = title.border;
+        title.border = [top, NO_BORDER, bottom, NO_BORDER];
         let sidebar = surface(windows, SIDEBAR, &on_window);
         let menu = surface(&themed, MENU, &|look| {
             carries_cards(text, hardest(text, look, base))
@@ -375,6 +379,7 @@ impl ShellTheme {
         let [main, main_hovered] = main.map(|look| Part::new(accent, look));
         let mut parts = Parts {
             window: part(window, None),
+            surface: part(sidebar.clone().without_edges(), Some(back)),
             sidebar: part(sidebar, Some(back)),
             title: part(title, Some(back)),
             card: part(card, Some(back)),
@@ -426,7 +431,7 @@ impl ShellTheme {
         let mut borders = vec![parts.field.border.color, parts.button_hovered.border.color];
         let mut theme = Theme::system(dark, accent);
         theme.bg = parts.window.flat;
-        theme.surface = parts.sidebar.flat;
+        theme.surface = parts.surface.flat;
         theme.popup = parts.menu.flat;
         theme.text = text;
         // It is also the border of the field that has the keyboard, which tells it from others.
@@ -447,6 +452,21 @@ impl ShellTheme {
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
+        // The light goes by colors, so what stays flat must not have that of a part.
+        for flat in [
+            &mut parts.switch_thumb,
+            &mut parts.sidebar_row_hovered,
+            &mut parts.sidebar_row_chosen,
+            &mut parts.menu_row_hovered,
+            &mut theme.hover,
+            &mut theme.alt_row,
+            &mut theme.selection,
+            &mut theme.separator,
+        ] {
+            if taken.contains(flat) {
+                *flat = unlike(*flat, &mut taken);
+            }
+        }
         let usual = f32::from(theme.corner_radius);
         let menu = parts.menu.radius();
         (theme.menu_radius, theme.dialog_radius) = (menu, menu);

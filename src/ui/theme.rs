@@ -66,6 +66,15 @@ impl Theme {
         radius * self.rounding
     }
 
+    /// Of labels and marks on the accent color that have had the color of chosen rows. Color
+    /// schemes from a file name one for those, but none for this.
+    pub fn accent_label(&self) -> Color32 {
+        match self.parts {
+            Some(_) => self.on_accent,
+            None => self.selection_text,
+        }
+    }
+
     /// The border of menus and dialogs.
     pub fn rim(&self) -> Stroke {
         match &self.parts {
