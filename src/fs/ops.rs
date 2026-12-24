@@ -2712,6 +2712,10 @@ impl<'a> Runner<'a> {
             return taken();
         }
         self.progressed = true;
+        // It is the user's own now, who could do all of this in it before, maybe as one of its group:
+        // nothing else could have been moved out of it.
+        let mut access = access.clone();
+        access.mode |= 0o700;
         if let Err(e) = access.give_to(&dir)
             && !ident::lacks_unix_perms(to)
         {
@@ -5309,6 +5313,28 @@ mod tests {
             assert!(t.p("src/d/private/empty").is_dir());
             assert!(t.p("dst/d/private/empty").is_dir() && !t.p("dst/d/private/f").exists());
             assert_eq!((access("src/d/private"), access("src/none")), before);
+        }
+        // Another user, who only let their group write to these folders, made them. This one gets them
+        // back as their own, and can still write to them.
+        write(&t.p("src/group/sub/f"), "theirs");
+        fs::create_dir_all(t.p("dst/group/sub")).unwrap();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/group")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        let Some(UndoRecord::Moves { moves, mut folders }) = d.undo else {
+            panic!("{:?}", d.undo);
+        };
+        for (folder, mode) in folders.iter_mut().zip([0o570, 0o070]) {
+            folder.access.mode = mode;
+        }
+        let id = s.undo(UndoRecord::Moves { moves, folders });
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(read(&t.p("src/group/sub/f")), "theirs");
+        for dir in ["src/group", "src/group/sub"] {
+            assert_eq!(access(dir).mode, 0o770);
         }
         // It is there again: with the same access it gets its contents back, but not when it lets
         // others in (or is theirs).
