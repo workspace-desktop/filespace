@@ -2245,6 +2245,7 @@ mod tests {
             wait_until(&|| running() == DECODE_WORKERS);
             left.store(true, Ordering::Relaxed);
         });
+        assert_eq!(running(), 0);
         // So another one has to wait, until that ends the helper, and is asked for again.
         let helper = helper_pid();
         assert_eq!(size("later", &|| false), Some([9, 9]));
