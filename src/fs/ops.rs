@@ -2394,6 +2394,8 @@ impl<'a> Runner<'a> {
         }
         let r = match files {
             Some((_, w)) => w.set_times(file_times(meta)),
+            // (sshfs would give it to the file that the link leads to, whatever it is told)
+            None if meta.is_symlink() && dst.parent().is_some_and(ident::is_fuse) => Ok(()),
             None => set_times_nofollow(dst, meta),
         };
         if let Err(e) = r {
@@ -3347,8 +3349,8 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, and everything on drives without hard links, get the new name reserved by
-///   creating an empty item there, which `rename` then replaces.
+/// - directories, everything on drives without hard links, and on NFS all that isn't a finished
+///   copy, get the new name reserved by creating an empty item there, which `rename` then replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
@@ -3369,23 +3371,31 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir(to)?;
         return rename_to_reserved(from, to);
     }
+    let reserve = || {
+        // (Here the race could cost another process the file that it puts in the place of our
+        // reservation right before the rename. No system call prevents that.)
+        File::create_new(to)?;
+        #[cfg(test)]
+        tests::meanwhile(from, to);
+        rename_to_reserved(from, to)
+    };
+    // On NFS, it takes a while until we know what another computer has saved under the old name, and it
+    // would be removed with that name. A rename takes it along.
+    if !is_own_temp_name(from) && from.parent().is_some_and(ident::is_nfs) {
+        return reserve();
+    }
     let cf = cstr(from)?;
     let ct = cstr(to)?;
     // SAFETY: valid C strings. Flags 0: a symlink is linked itself, not its target.
     if unsafe { libc::linkat(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), 0) } != 0 {
         let e = io::Error::last_os_error();
         return match e.raw_os_error() {
-            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS) => {
-                // (Here the race could cost another process the file that it puts in the place of
-                // our reservation right before the rename. No system call prevents that.)
-                File::create_new(to)?;
-                rename_to_reserved(from, to)
-            }
+            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS) => reserve(),
             _ => Err(e),
         };
     }
     #[cfg(test)]
-    tests::meanwhile(from);
+    tests::meanwhile(from, to);
     // remove the old name only if it still is the object we just linked
     let number = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
     let removed = if is_own_temp_name(from) {
@@ -4566,6 +4576,39 @@ mod tests {
     }
 
     #[test]
+    fn a_copied_link_changes_nothing_where_it_leads_to() {
+        let t = TempDir::new("links");
+        fs::create_dir_all(t.p("src/d")).unwrap();
+        write(&t.p("file"), "file");
+        symlink(t.p("file"), t.p("src/d/link")).unwrap();
+        symlink("nothing", t.p("src/d/dangling")).unwrap();
+        let old = fs::metadata("/usr").unwrap();
+        let time = |p: &str| fs::symlink_metadata(t.p(p)).unwrap().mtime();
+        for item in ["src/d/link", "src/d/dangling", "src/d"] {
+            set_times_nofollow(&t.p(item), &old).unwrap();
+        }
+        let before = time("file");
+        let mut s = svc();
+        // (sshfs gives the time of a link to the file that it leads to)
+        ident::tests::stand_in(t.p("sshfs"), true);
+        for (dest, is_kept) in [("other", true), ("sshfs", false)] {
+            fs::create_dir(t.p(dest)).unwrap();
+            let request = OpRequest::Copy {
+                sources: vec![t.p("src/d")],
+                dest_dir: t.p(dest),
+            };
+            let d = run(&mut s, request);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            for link in ["link", "dangling"] {
+                let link = format!("{dest}/d/{link}");
+                assert_eq!(time(&link) == old.mtime(), is_kept, "{link}");
+            }
+            assert_eq!(time(&format!("{dest}/d")), old.mtime());
+        }
+        assert_eq!(time("file"), before);
+    }
+
+    #[test]
     fn create_link_template() {
         let t = TempDir::new("create");
         let mut s = svc();
@@ -5419,30 +5462,6 @@ mod tests {
         assert_eq!((read(&t.p("g")), read(&t.p("h"))), ("A".into(), "H".into()));
     }
 
-    /// Stand in for another program: what it saves under these names as soon as the file has its new one.
-    static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
-    pub(super) fn meanwhile(from: &Path) {
-        let all = MEANWHILE.lock().unwrap();
-        if let Some((_, text)) = all.iter().find(|(p, _)| p == from) {
-            write(&from.with_extension("new"), text);
-            fs::rename(from.with_extension("new"), from).unwrap();
-        }
-    }
-
-    #[test]
-    fn what_is_saved_during_a_rename_stays() {
-        let t = TempDir::new("saved");
-        // (the second one is what another Cockpit has left behind)
-        for from in ["a.txt", ".a.txt.cockpit-1-2"].map(|name| t.p(name)) {
-            write(&from, "old");
-            MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
-            rename_noreplace_fallback(&from, &t.p("b")).unwrap();
-            assert_eq!((read(&from), read(&t.p("b"))), ("new".into(), "old".into()));
-            fs::remove_file(t.p("b")).unwrap();
-        }
-        assert!(is_own_temp_name(&temp_name(&t.0, Path::new("a"))));
-    }
-
     /// Stand in for names that a server doesn't give to anything, with its error and how often.
     static KEPT_NAMES: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(vec![]);
     /// Stand in for folders where things can be made, but not renamed.
@@ -5451,6 +5470,50 @@ mod tests {
     static OLD_NAMES_STAY: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// Stand in for folders where another program always takes a new name first.
     static TAKEN_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    /// Stand in for another program: what it saves under these names as soon as the new one is
+    /// taken, and what the new one shows it then.
+    static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+    pub(super) fn meanwhile(from: &Path, to: &Path) {
+        let mut all = MEANWHILE.lock().unwrap();
+        if let Some((_, text)) = all.iter_mut().find(|(p, _)| p == from) {
+            write(&from.with_extension("new"), text);
+            fs::rename(from.with_extension("new"), from).unwrap();
+            *text = read(to);
+        }
+    }
+
+    #[test]
+    fn what_is_saved_during_a_rename_stays() {
+        let t = TempDir::new("saved");
+        ident::tests::stand_in(t.p("nfs"), false);
+        ident::tests::stand_in(t.p("sshfs"), true);
+        let tmp = temp_name(&t.p("nfs"), Path::new("a"));
+        let tmp = tmp.file_name().unwrap().to_str().unwrap();
+        for (from, old, new, seen) in [
+            // what is there by then gets the new name
+            ("nfs/a", None, "new", ""),
+            ("nfs/.a.cockpit-1-2", None, "new", ""),
+            // or it stays, as it isn't the same file any more
+            ("sshfs/a", Some("new"), "old", "old"),
+            ("a", Some("new"), "old", "old"),
+            (".a.cockpit-1-2", Some("new"), "old", "old"),
+            // (nobody else saves something like that: the new name shows the whole copy at once)
+            (&format!("nfs/{tmp}"), None, "old", "old"),
+        ] {
+            let (from, to) = (t.p(from), t.p(from).with_file_name("b"));
+            write(&from, "old");
+            MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
+            rename_noreplace_fallback(&from, &to).unwrap();
+            assert_eq!(fs::read_to_string(&from).ok().as_deref(), old, "{from:?}");
+            assert_eq!(read(&to), new, "{from:?}");
+            let last = MEANWHILE.lock().unwrap().pop().unwrap();
+            assert_eq!(last, (from, seen.to_string()));
+            fs::remove_file(&to).unwrap();
+        }
+        assert_eq!(fs::read_dir(t.p("nfs")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 1);
+    }
+
     /// Stand in for folders on SMB shares, where a file that gets a temporary name is hidden for good.
     static SHARES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     const DOS_ATTRIBUTES: &str = "user.cifs.dosattrib";

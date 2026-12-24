@@ -366,8 +366,15 @@ pub fn sync_dir(p: &Path) -> io::Result<()> {
     }
 }
 
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+const NFS_SUPER_MAGIC: i64 = 0x6969;
+
 /// The number of the kind of file system that holds `p`.
 fn fs_kind(p: &Path) -> Option<i64> {
+    #[cfg(test)]
+    if let Some(kind) = tests::kind(p) {
+        return Some(kind);
+    }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: valid C string and a properly sized, writable statfs struct.
@@ -390,8 +397,12 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
 
 /// Is the file system holding `p` a program (FUSE)?
 pub fn is_fuse(p: &Path) -> bool {
-    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
+}
+
+/// Is `p` on an NFS server?
+pub fn is_nfs(p: &Path) -> bool {
+    fs_kind(p) == Some(NFS_SUPER_MAGIC)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -714,8 +725,24 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Stand in for folders on drives of another kind.
+    static KINDS: std::sync::Mutex<Vec<(PathBuf, i64)>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn kind(p: &Path) -> Option<i64> {
+        let kinds = KINDS.lock().unwrap();
+        let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
+        known.map(|(_, kind)| *kind)
+    }
+    pub fn stand_in(dir: PathBuf, fuse: bool) {
+        let kind = if fuse {
+            FUSE_SUPER_MAGIC
+        } else {
+            NFS_SUPER_MAGIC
+        };
+        KINDS.lock().unwrap().push((dir, kind));
+    }
 
     fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
         let mut v = 2u32.to_le_bytes().to_vec();

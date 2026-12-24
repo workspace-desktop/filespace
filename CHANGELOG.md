@@ -73,6 +73,10 @@ First public version (0.1.0), not yet tagged.
 - A copied file or folder gets its name once it is whole. A crash used to leave a part of it
   behind that looked finished. What a crash leaves under a temporary name is shown now.
 - Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
+- A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
+  to, and one that leads nowhere can be moved there.
+- What another computer saves on an NFS drive just while Cockpit gives that file another name no longer
+  gets lost.
 - Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
   hides it from Windows.
 - Several windows no longer overwrite each other's options, bookmarks and folder views, and only
