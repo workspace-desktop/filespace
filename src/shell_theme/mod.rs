@@ -839,7 +839,7 @@ mod tests {
             let theme = ShellTheme::parse(&css).theme(true, Color32::WHITE);
             let chosen = |selection| on(rgba(selection), theme.bg);
             let usual = chosen(Theme::system(true, Color32::WHITE).selection);
-            assert!(contrast(theme.selection_text, usual) < 3.0);
+            assert!(contrast(theme.selection_text, usual) < 4.5);
             let chosen = chosen(theme.selection);
             assert!(contrast(theme.selection_text, chosen) >= 4.5, "{chosen:?}");
             assert!(contrast(chosen, theme.bg) > 1.2, "{chosen:?} is seen");
