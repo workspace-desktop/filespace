@@ -718,12 +718,21 @@ fn keys_are_for_the_dialog_in_front() {
     app.ws.tab_mut().location_edit = None;
     close(&mut app);
     assert_eq!(frame(&mut app, Some(press(Key::Delete))).len(), 1);
-    app.run(&ctx, CommandId::Filter);
-    frame(&mut app, None);
-    frame(&mut app, Some(press(Key::ArrowDown)));
-    open(&mut app);
-    close(&mut app);
-    assert_eq!(frame(&mut app, Some(press(Key::Delete))).len(), 1);
+    // (a key can take it away just as the dialog comes)
+    for together in [false, true] {
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        if together {
+            app.popup = message();
+        }
+        frame(&mut app, Some(press(Key::ArrowDown)));
+        if !together {
+            open(&mut app);
+        }
+        close(&mut app);
+        let actions = frame(&mut app, Some(press(Key::Delete)));
+        assert_eq!(actions.len(), 1, "together: {together}");
+    }
 
     // a field that opens together with a dialog, or behind it, is ready to be typed in afterwards
     for (rename, behind) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -753,7 +762,13 @@ fn keys_are_for_the_dialog_in_front() {
 
     // one that a command from the palette opens gets the keyboard, and not the one before it
     use CommandId::{Filter, GoTo};
-    for (rename, command) in [(true, GoTo), (true, Filter), (false, Filter)] {
+    for (rename, command, wait) in [
+        (true, GoTo, false),
+        (true, Filter, false),
+        (false, Filter, false),
+        (true, GoTo, true),
+        (true, Filter, true),
+    ] {
         let tab = app.ws.tab_mut();
         tab.location_edit = (!rename).then(|| ("/".into(), true));
         tab.rename = rename.then(|| crate::workspace::InlineRename {
@@ -765,6 +780,10 @@ fn keys_are_for_the_dialog_in_front() {
         frame(&mut app, text("ne"));
         open(&mut app);
         assert!(frame(&mut app, Some(press(Key::Escape))).is_empty());
+        if wait {
+            // (the one before it has the keyboard again when the next frame starts)
+            assert!(frame(&mut app, None).is_empty());
+        }
         app.run(&ctx, command);
         let mut actions = frame(&mut app, None);
         actions.extend(frame(&mut app, text("x")));
@@ -775,9 +794,9 @@ fn keys_are_for_the_dialog_in_front() {
             GoTo => (Some("x"), ""),
             _ => ((!rename).then_some("ne"), "x"),
         };
-        assert_eq!((path.as_deref(), &*filter), expected, "rename: {rename}");
+        assert_eq!((path.as_deref(), &*filter), expected, "{rename} {wait}");
         // the name ends as it does when the field is opened without the palette
-        assert!(tab.rename.is_none());
+        assert!(tab.rename.is_none(), "{wait}");
         assert_eq!(actions.len(), rename as usize);
         for action in actions {
             let Action::RenameMany(renamed) = action else {

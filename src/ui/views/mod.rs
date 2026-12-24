@@ -682,47 +682,65 @@ pub fn behind_dialog(ui: &Ui) -> bool {
 #[derive(Clone, Default)]
 struct Typing {
     field: Option<Id>,
+    /// The one that had it at the start of the frame, for a dialog that comes in the same one.
+    before: Option<Id>,
     /// Only while a dialog is open.
     state: Option<egui::text_edit::TextEditState>,
 }
 
 const TYPING: &str = "typing";
-/// Marks the field that had the keyboard when another one gets it at a dialog: egui doesn't notice.
+/// Marks a field that lost the keyboard to another one, or gave it up, around a dialog: egui
+/// doesn't always tell it.
 const LOST: &str = "lost";
+
+fn typing(ctx: &egui::Context) -> Typing {
+    ctx.data(|d| d.get_temp(Id::new(TYPING)))
+        .unwrap_or_default()
+}
+
+fn field_with_keyboard(ctx: &egui::Context) -> Option<Id> {
+    let focused = ctx.memory(|m| m.focused());
+    focused.filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
+}
+
+fn is_dialog_open(ctx: &egui::Context) -> bool {
+    !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+}
 
 /// Give the keyboard back to the text field that had it before a dialog, or that was opened behind
 /// it. Call this at the start of a frame: its first keys are for the field already.
 pub fn return_keyboard(ctx: &egui::Context) {
-    let mut typing: Typing = ctx
-        .data(|d| d.get_temp(Id::new(TYPING)))
-        .unwrap_or_default();
-    let state = |id| egui::TextEdit::load_state(ctx, id);
-    let is_behind = |layer| !ctx.memory(|m| m.is_above_modal_layer(layer));
-    let focused = ctx.memory(|m| m.focused());
-    let focused = focused.filter(|id| state(*id).is_some());
-    if is_behind(egui::LayerId::background()) {
-        // Another one can have been clicked in the frame in which the dialog came.
-        let clicked = focused.filter(|id| {
-            let field = ctx.read_response(*id);
-            typing.state.is_none() && field.is_some_and(|field| is_behind(field.layer_id))
-        });
-        if clicked.is_some()
-            && clicked != typing.field
-            && let Some(before) = std::mem::replace(&mut typing.field, clicked)
-        {
-            ctx.data_mut(|d| d.insert_temp(before.with(LOST), true));
+    let mut typing = typing(ctx);
+    if is_dialog_open(ctx) {
+        let lost = typing.before.take().filter(|id| Some(*id) != typing.field);
+        if let Some(id) = lost {
+            ctx.data_mut(|d| d.insert_temp(id.with(LOST), true));
         }
+        let state = |id| egui::TextEdit::load_state(ctx, id);
         typing.state = typing.state.or_else(|| typing.field.and_then(state));
-    } else if let Some(before) = typing.state.take() {
+    } else if let Some(state) = typing.state.take() {
         // (it may be closed by now)
         if let Some(id) = typing.field.filter(|id| ctx.read_response(*id).is_some()) {
             ctx.memory_mut(|m| m.request_focus(id));
-            before.store(ctx, id);
+            state.store(ctx, id);
         }
     } else {
-        typing.field = focused;
+        typing.field = field_with_keyboard(ctx);
     }
     ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
+}
+
+/// Remember which text field has the keyboard. Call this after the panels, where a click or a key
+/// can have changed it just now, and before a dialog, which takes it at once.
+pub fn note_keyboard(ctx: &egui::Context) {
+    if !is_dialog_open(ctx) {
+        let typing = Typing {
+            field: field_with_keyboard(ctx),
+            before: typing(ctx).field,
+            state: None,
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
+    }
 }
 
 /// Give the text field `id` the keyboard, with this selected: now, or once the dialog in front of
@@ -731,13 +749,14 @@ pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(selected));
     let waits = behind_dialog(ui);
+    let other = typing(ui.ctx()).field;
     let typing = Typing {
         field: Some(id),
+        before: None,
         state: waits.then(|| state.clone()),
     };
     ui.data_mut(|d| {
-        let before: Typing = d.get_temp(Id::new(TYPING)).unwrap_or_default();
-        if let Some(other) = before.field {
+        if let Some(other) = other {
             d.insert_temp(other.with(LOST), true);
         }
         d.remove_temp::<bool>(id.with(LOST));
