@@ -640,11 +640,14 @@ fn keys_are_for_the_dialog_in_front() {
         repeat: false,
         modifiers: Default::default(),
     };
-    let open = |app: &mut CockpitApp| {
-        app.popup = Some(Popup::Dialog(Dialog::Message {
+    let message = || {
+        Some(Popup::Dialog(Dialog::Message {
             title: "Done".into(),
             message: String::new(),
-        }));
+        }))
+    };
+    let open = |app: &mut CockpitApp| {
+        app.popup = message();
         frame(app, None);
         assert!(frame(app, None).is_empty());
     };
@@ -654,6 +657,7 @@ fn keys_are_for_the_dialog_in_front() {
         frame(app, None);
     };
     use egui::Key;
+    let none = egui::Modifiers::NONE;
 
     // the list has the arrow keys and Escape, but not while a dialog is open
     frame(&mut app, None);
@@ -798,6 +802,23 @@ fn keys_are_for_the_dialog_in_front() {
     assert!(frame(&mut app, None).is_empty());
     assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "half");
 
+    // a dialog with a text field of its own doesn't change who gets the keyboard back
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "1.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    app.run(&ctx, CommandId::CommandPalette);
+    for event in [None, None, text("zz")] {
+        assert!(frame(&mut app, event).is_empty());
+    }
+    close(&mut app);
+    frame(&mut app, text("w"));
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "new.txt");
+    frame(&mut app, None);
+
     // nor does one end whose row goes out of sight behind a dialog
     app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
         path: last,
@@ -816,11 +837,60 @@ fn keys_are_for_the_dialog_in_front() {
     screen.set(window(900.0));
     frame(&mut app, None);
 
-    // with a path field open in two panels, the one that had the keyboard gets it back
+    // a filter that is clicked in the frame in which a dialog comes gets the keyboard afterwards, in
+    // the same panel as the list or the name that had it before, or in the next one
     let tab = Tab::new(app.ws.tab().location.clone(), app.ws.tab().prefs.clone());
     let tabs = [app.ws.tab().id, tab.id];
     let axis = crate::workspace::Axis::Horizontal;
-    app.ws.split(app.ws.focused, tab, axis, false);
+    let mut next = Some(tab);
+    let panel = app.ws.focused;
+    for (tab, rename) in [(0, false), (0, true), (1, true), (1, false)] {
+        if tab == 1
+            && let Some(next) = next.take()
+        {
+            app.ws.split(panel, next, axis, false);
+            frame(&mut app, None);
+        }
+        ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+        app.tab_mut(tabs[0]).unwrap().rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        if rename {
+            frame(&mut app, text("ne"));
+        }
+        let filter = egui::Id::new(("filter", tabs[tab]));
+        let pos = ctx.read_response(filter).unwrap().rect.center();
+        let mouse = |pressed| {
+            Some(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: none,
+            })
+        };
+        frame(&mut app, Some(egui::Event::PointerMoved(pos)));
+        app.popup = message();
+        let mut actions = frame(&mut app, mouse(true));
+        actions.extend(frame(&mut app, mouse(false)));
+        for event in [Some(press(Key::Escape)), None, text("x")] {
+            actions.extend(frame(&mut app, event));
+        }
+        assert!(app.popup.is_none());
+        let typed = std::mem::take(&mut app.tab_mut(tabs[tab]).unwrap().query.text);
+        assert_eq!(typed, "x", "{tab} {rename}");
+        assert!(app.tab_mut(tabs[0]).unwrap().rename.is_none());
+        let renamed = actions
+            .iter()
+            .filter(|a| matches!(a, Action::RenameMany(..)));
+        assert_eq!(renamed.count(), rename as usize, "{tab}");
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // with a path field open in two panels, the one that had the keyboard gets it back
     for typed in tabs {
         for id in tabs {
             app.tab_mut(id).unwrap().location_edit = Some(("/".into(), false));

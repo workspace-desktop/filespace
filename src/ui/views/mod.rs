@@ -687,6 +687,8 @@ struct Typing {
 }
 
 const TYPING: &str = "typing";
+/// Marks the field that had the keyboard when another one gets it at a dialog: egui doesn't notice.
+const LOST: &str = "lost";
 
 /// Give the keyboard back to the text field that had it before a dialog, or that was opened behind
 /// it. Call this at the start of a frame: its first keys are for the field already.
@@ -695,7 +697,21 @@ pub fn return_keyboard(ctx: &egui::Context) {
         .data(|d| d.get_temp(Id::new(TYPING)))
         .unwrap_or_default();
     let state = |id| egui::TextEdit::load_state(ctx, id);
-    if !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background())) {
+    let is_behind = |layer| !ctx.memory(|m| m.is_above_modal_layer(layer));
+    let focused = ctx.memory(|m| m.focused());
+    let focused = focused.filter(|id| state(*id).is_some());
+    if is_behind(egui::LayerId::background()) {
+        // Another one can have been clicked in the frame in which the dialog came.
+        let clicked = focused.filter(|id| {
+            let field = ctx.read_response(*id);
+            typing.state.is_none() && field.is_some_and(|field| is_behind(field.layer_id))
+        });
+        if clicked.is_some()
+            && clicked != typing.field
+            && let Some(before) = std::mem::replace(&mut typing.field, clicked)
+        {
+            ctx.data_mut(|d| d.insert_temp(before.with(LOST), true));
+        }
         typing.state = typing.state.or_else(|| typing.field.and_then(state));
     } else if let Some(before) = typing.state.take() {
         // (it may be closed by now)
@@ -704,14 +720,13 @@ pub fn return_keyboard(ctx: &egui::Context) {
             before.store(ctx, id);
         }
     } else {
-        let focused = ctx.memory(|m| m.focused());
-        typing.field = focused.filter(|id| state(*id).is_some());
+        typing.field = focused;
     }
     ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
 }
 
 /// Give the text field `id` the keyboard, with this selected: now, or once the dialog in front of
-/// it is gone. The field that had it finds `id.with("lost")` set.
+/// it is gone.
 pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
     let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
     state.cursor.set_char_range(Some(selected));
@@ -723,9 +738,9 @@ pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
     ui.data_mut(|d| {
         let before: Typing = d.get_temp(Id::new(TYPING)).unwrap_or_default();
         if let Some(other) = before.field {
-            d.insert_temp(other.with("lost"), true);
+            d.insert_temp(other.with(LOST), true);
         }
-        d.remove_temp::<bool>(id.with("lost"));
+        d.remove_temp::<bool>(id.with(LOST));
         d.insert_temp(Id::new(TYPING), typing);
     });
     if !waits {
@@ -1525,8 +1540,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
     if waits {
         return;
     }
-    // (egui doesn't notice when another field gets the keyboard right after a dialog)
-    let lost = ui.data_mut(|d| d.remove_temp::<bool>(id.with("lost")));
+    let lost = ui.data_mut(|d| d.remove_temp::<bool>(id.with(LOST)));
     if !first && (resp.lost_focus() || lost.is_some()) {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         if let Some(r) = tab.rename.take()
