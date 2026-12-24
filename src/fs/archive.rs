@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use crate::fs::launch::find_in_path;
 use crate::fs::ops::{CHANGED_MSG, rename_noreplace};
-use crate::fs::ops_ident::Ident;
+use crate::fs::ops_ident::{Ident, access_acl};
 use crate::fs::templates;
 
 /// Error string returned by [`extract`] / [`compress`] when `cancel` was set.
@@ -708,8 +708,11 @@ fn allow_open_files(more: u64) {
 /// Opens the parts of an archive, which are all in one folder.
 struct Opener<'a> {
     folder: &'a File,
-    first: Option<fs::Metadata>,
+    first: Option<Readers>,
 }
+
+/// Who may read a file: its owner, group, permissions and ACL. `None` if everyone may.
+type Readers = Option<(u32, u32, u32, Option<Vec<u8>>)>;
 
 impl Opener<'_> {
     fn new(folder: &File) -> Opener<'_> {
@@ -733,11 +736,14 @@ impl Opener<'_> {
         }
         // Someone else who can rename files here could have given this name to one that only the
         // user may read, and what comes out of an archive has the permissions that it says.
-        let first = self.first.get_or_insert_with(|| found.clone());
+        let acl = access_acl(&part).map_err(unreadable)?;
+        let everyone = found.mode() & 0o004 != 0 && acl.is_none();
+        let readers = (!everyone).then(|| (found.uid(), found.gid(), found.mode() & 0o777, acl));
+        let first = self.first.get_or_insert_with(|| readers.clone());
         let folder = self.folder.metadata().map_err(unreadable)?;
         // SAFETY: always succeeds
         let shared = folder.uid() != unsafe { libc::geteuid() } || folder.mode() & 0o022 != 0;
-        if shared && readers(&found) != readers(first) {
+        if shared && readers != *first {
             return Err(format!(
                 "“{name}” has other permissions than the parts before it, and others can change \
                  this folder. If the parts belong together, copy them to a folder of your own first"
@@ -745,12 +751,6 @@ impl Opener<'_> {
         }
         Ok(part)
     }
-}
-
-/// Who may read a file, unless everyone may.
-fn readers(file: &fs::Metadata) -> Option<(u32, u32, u32)> {
-    let everyone = file.mode() & 0o004 != 0;
-    (!everyone).then(|| (file.uid(), file.gid(), file.mode() & 0o777))
 }
 
 fn unreadable(e: io::Error) -> String {
@@ -1981,6 +1981,7 @@ mod tests {
     /// may read.
     #[test]
     fn a_private_file_among_the_parts_is_not_extracted() {
+        use crate::fs::ops_ident::{acl_for_test, set_xattr_for_test};
         use std::os::unix::fs::PermissionsExt;
         let d = tmpdir("split-private");
         let (no, out) = (AtomicBool::new(false), d.join("out"));
@@ -2029,6 +2030,29 @@ mod tests {
             }
             let e = extract(&d.join(parts[2]), &out, &no).unwrap_err();
             assert!(e.starts_with(&format!("“{last}” has other")), "{e}");
+            // One user may not read it, which the permission bits don't show.
+            for name in parts {
+                mode(name, 0o644);
+            }
+            for (nth, user, works) in [(0, 1, false), (1, 1, false), (2, 2, false), (2, 1, true)] {
+                let all = u32::MAX;
+                let rules = [
+                    (1, 6, all),
+                    (2, 0, user),
+                    (4, 4, all),
+                    (16, 4, all),
+                    (32, 4, all),
+                ];
+                let part = d.join(parts[nth]);
+                let set =
+                    set_xattr_for_test(&part, "system.posix_acl_access", &acl_for_test(&rules));
+                if set.is_err_and(|e| e.raw_os_error() == Some(libc::EOPNOTSUPP)) {
+                    eprintln!("skipped: no ACLs on this file system");
+                    break;
+                }
+                assert_eq!(fs::metadata(&part).unwrap().mode() & 0o777, 0o644);
+                assert_eq!(split.whole(&out, &no).is_ok(), works, "{part:?} {user}");
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }

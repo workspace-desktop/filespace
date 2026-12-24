@@ -438,17 +438,28 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     }
 }
 
+const ACL: &CStr = c"system.posix_acl_access";
+
+fn no_acl(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
+    )
+}
+
+/// The access ACL of an open file, if it has more access rules than its permission bits.
+pub fn access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    match get(XEnd::Fd(file.as_raw_fd()), ACL) {
+        Ok(acl) => Ok(Some(acl)),
+        Err(e) if no_acl(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Give the file `dst` the access rules of the file `src`: its group, permission bits (without
 /// setuid/setgid/sticky) and access ACL. When one of them cannot be kept, `dst` is left with
 /// narrower permissions, never with wider ones, and the reason is returned.
 pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
-    const ACL: &CStr = c"system.posix_acl_access";
-    let no_acl = |e: &io::Error| {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
-        )
-    };
     let chmod = |mode| dst.set_permissions(fs::Permissions::from_mode(mode));
     let meta = src.metadata()?;
     let mode = meta.mode() & 0o777;
@@ -456,9 +467,8 @@ pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
     chmod(0o600)?;
     let only_owner = |e: io::Error| chmod(mode & 0o700).and(Err(e));
 
-    let acl = match get(XEnd::Fd(src.as_raw_fd()), ACL) {
-        Ok(acl) => Some(acl),
-        Err(e) if no_acl(&e) => None,
+    let acl = match access_acl(src) {
+        Ok(acl) => acl,
         Err(e) => return only_owner(e),
     };
     let group = if dst.metadata()?.gid() == meta.gid() {
@@ -512,19 +522,21 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
     get(XEnd::Path(&c), &n)
 }
 
+/// An ACL with these entries (tag, permission bits, user or group).
+#[cfg(test)]
+pub fn acl_for_test(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
-        let mut v = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in entries {
-            v.extend(tag.to_le_bytes());
-            v.extend(perm.to_le_bytes());
-            v.extend(id.to_le_bytes());
-        }
-        v
-    }
 
     #[test]
     fn access_rules_are_kept_and_never_widened() {
@@ -547,7 +559,7 @@ mod tests {
         assert_eq!(mode(&d), 0o754);
 
         // the owning group is denied, one user may read: the mode alone (0640) hides that
-        let named = acl(&[
+        let named = acl_for_test(&[
             (1, 6, ANY),
             (2, 4, 65534),
             (4, 0, ANY),
