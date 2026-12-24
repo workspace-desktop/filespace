@@ -31,6 +31,7 @@ install -m644 "$REPO"/packaging/icons/*.svg "$ROOT/usr/share/icons/hicolor/scala
 install -m644 "$REPO/packaging/filespace.metainfo.xml" \
     "$ROOT/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
 install -m644 "$REPO/LICENSE" "$ROOT/usr/share/doc/$PKG/copyright"
+"$REPO/scripts/third-party-licenses.py" > "$ROOT/usr/share/doc/$PKG/THIRD-PARTY-LICENSES.txt"
 install -m644 "$REPO/README.md" "$ROOT/usr/share/doc/$PKG/README.md"
 
 INSTALLED_KB="$(du -sk "$ROOT/usr" | cut -f1)"

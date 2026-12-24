@@ -3,7 +3,7 @@
 #   flatpak-cargo-generator Cargo.lock -o packaging/flatpak/cargo-sources.json
 app-id: org.workspacedesktop.Filespace
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -27,12 +27,13 @@ build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
   env:
     CARGO_HOME: /run/build/filespace/cargo
+    CARGO_NET_OFFLINE: 'true'
 
 modules:
   - name: filespace
     buildsystem: simple
     build-commands:
-      - cargo --offline build --release --locked --bin filespace
+      - cargo build --release --locked --bin filespace
       - install -Dm755 target/release/filespace /app/bin/filespace
       - install -Dm644 packaging/filespace.desktop /app/share/applications/org.workspacedesktop.Filespace.desktop
       - sed -i 's|^Icon=filespace|Icon=org.workspacedesktop.Filespace|' /app/share/applications/org.workspacedesktop.Filespace.desktop
@@ -40,6 +41,8 @@ modules:
       - for f in packaging/icons/filespace-*.svg; do install -m644 "$f" "/app/share/icons/hicolor/scalable/apps/org.workspacedesktop.Filespace-${f#packaging/icons/filespace-}"; done
       - install -Dm644 packaging/filespace.metainfo.xml /app/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml
       - sed -i 's|<launchable type="desktop-id">filespace.desktop</launchable>|<launchable type="desktop-id">org.workspacedesktop.Filespace.desktop</launchable>|' /app/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml
+      - install -Dm644 -t /app/share/licenses/org.workspacedesktop.Filespace LICENSE
+      - scripts/third-party-licenses.py > /app/share/licenses/org.workspacedesktop.Filespace/THIRD-PARTY-LICENSES.txt
     sources:
       - type: dir
         path: ../..

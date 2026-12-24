@@ -19,7 +19,8 @@ APPDIR="$STAGE/Filespace.AppDir"
 mkdir -p "$APPDIR/usr/bin" \
     "$APPDIR/usr/share/applications" \
     "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
-    "$APPDIR/usr/share/metainfo"
+    "$APPDIR/usr/share/metainfo" \
+    "$APPDIR/usr/share/licenses/filespace"
 
 install -m755 "$BIN" "$APPDIR/usr/bin/filespace"
 install -m644 "$REPO/packaging/filespace.desktop" "$APPDIR/filespace.desktop"
@@ -30,6 +31,10 @@ install -m644 "$REPO"/packaging/icons/*.svg "$APPDIR/usr/share/icons/hicolor/sca
 ln -sf filespace.svg "$APPDIR/.DirIcon"
 install -m644 "$REPO/packaging/filespace.metainfo.xml" \
     "$APPDIR/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
+
+install -m644 "$REPO/LICENSE" "$APPDIR/usr/share/licenses/filespace/LICENSE"
+"$REPO/scripts/third-party-licenses.py" \
+    > "$APPDIR/usr/share/licenses/filespace/THIRD-PARTY-LICENSES.txt"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

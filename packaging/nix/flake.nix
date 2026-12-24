@@ -41,6 +41,7 @@
 
             nativeBuildInputs = with pkgs; [
               makeWrapper
+              python3
             ];
 
             nativeCheckInputs = with pkgs; [
@@ -53,6 +54,8 @@
               install -m644 packaging/icons/*.svg $out/share/icons/hicolor/scalable/apps/
               install -Dm644 packaging/filespace.metainfo.xml \
                 $out/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml
+              install -Dm644 -t $out/share/licenses/filespace LICENSE
+              python3 scripts/third-party-licenses.py > $out/share/licenses/filespace/THIRD-PARTY-LICENSES.txt
               wrapProgram $out/bin/filespace \
                 --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath runtimeLibs}" \
                 --prefix PATH : "${pkgs.lib.makeBinPath runtimeBins}"

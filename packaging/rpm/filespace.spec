@@ -5,7 +5,8 @@ Summary:        Fast, keyboard- and mouse-friendly file manager for Linux
 License:        Apache-2.0
 URL:            https://github.com/workspace-desktop/filespace
 
-# Binary and assets are staged by build-rpm.sh (or built from source on COPR/OBS).
+# build-rpm.sh brings the program and its files. (COPR and OBS build from source, which needs a
+# %%build section and the source code as Source0.)
 Requires:       glibc >= 2.35
 # Loaded at run time, so not found by rpm; without them Filespace can't open a window on Wayland
 # or X11. By library name: openSUSE's packages are called differently.
@@ -19,11 +20,12 @@ Requires:       libXcursor.so.1()(64bit)
 Requires:       libXi.so.6()(64bit)
 Requires:       libxkbcommon.so.0()(64bit)
 Requires:       libxkbcommon-x11.so.0()(64bit)
-Recommends:     mpv-libs
-Recommends:     libopenmpt
-Recommends:     ffmpeg-free
-Recommends:     poppler-utils
-Recommends:     bsdtar
+# (also not by package name: Fedora's ffmpeg-free can't be installed beside RPM Fusion's ffmpeg)
+Recommends:     libmpv.so.2()(64bit)
+Recommends:     libopenmpt.so.0()(64bit)
+Recommends:     /usr/bin/ffmpeg
+Recommends:     /usr/bin/pdftotext
+Recommends:     /usr/bin/bsdtar
 Suggests:       git
 Suggests:       p7zip
 Suggests:       zip
@@ -46,11 +48,12 @@ install -Dm644 "%{_sourcedir}/filespace.svg" "%{buildroot}%{_datadir}/icons/hico
 install -m644 "%{_sourcedir}"/filespace-*.svg "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps/"
 install -Dm644 "%{_sourcedir}/filespace.metainfo.xml" \
     "%{buildroot}%{_datadir}/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
-install -Dm644 "%{_sourcedir}/LICENSE" "%{buildroot}%{_licensedir}/%{name}/LICENSE"
+install -Dm644 -t "%{buildroot}%{_licensedir}/%{name}" "%{_sourcedir}/LICENSE" \
+    "%{_sourcedir}/THIRD-PARTY-LICENSES.txt"
 install -Dm644 "%{_sourcedir}/README.md" "%{buildroot}%{_docdir}/%{name}/README.md"
 
 %files
-%license %{_licensedir}/%{name}/LICENSE
+%license %{_licensedir}/%{name}
 %doc %{_docdir}/%{name}/README.md
 %{_bindir}/filespace
 %{_datadir}/applications/filespace.desktop

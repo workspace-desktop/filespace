@@ -22,6 +22,7 @@ cp "$REPO/packaging/filespace.svg" "$TOP/SOURCES/filespace.svg"
 cp "$REPO"/packaging/icons/*.svg "$TOP/SOURCES/"
 cp "$REPO/packaging/filespace.metainfo.xml" "$TOP/SOURCES/filespace.metainfo.xml"
 cp "$REPO/LICENSE" "$TOP/SOURCES/LICENSE"
+"$REPO/scripts/third-party-licenses.py" > "$TOP/SOURCES/THIRD-PARTY-LICENSES.txt"
 cp "$REPO/README.md" "$TOP/SOURCES/README.md"
 cp "$REPO/packaging/rpm/filespace.spec" "$TOP/SPECS/filespace.spec"
 

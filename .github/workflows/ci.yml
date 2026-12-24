@@ -115,3 +115,5 @@ jobs:
           echo "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f  $RUNNER_TEMP/cargo-deny.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/cargo-deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1
           "$RUNNER_TEMP/cargo-deny" --locked --all-features check --warn unmaintained
+      # Every package brings these texts along. A crate without one is noticed here, not at a release.
+      - run: ./scripts/third-party-licenses.py > /dev/null

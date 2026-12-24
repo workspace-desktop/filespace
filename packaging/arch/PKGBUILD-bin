@@ -16,6 +16,10 @@ optdepends=(
   'ffmpeg: waveforms, spectrograms, video thumbnails, and media trim/convert'
   'poppler: PDF text preview'
   'libarchive: archive listings and extraction (bsdtar)'
+  '7zip: 7z archive support'
+  'zip: zip archive creation'
+  'unzip: zip archive extraction'
+  'git: opt-in Git status in folder footer and Inspector'
 )
 source_x86_64=("$url/releases/download/v$pkgver/filespace-$pkgver-linux-x86_64.tar.gz")
 sha256sums_x86_64=('SKIP')
@@ -28,5 +32,5 @@ package() {
   install -m644 icons/*.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 org.workspacedesktop.Filespace.metainfo.xml \
     "$pkgdir/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE THIRD-PARTY-LICENSES.txt
 }
