@@ -1565,6 +1565,8 @@ impl CockpitApp {
             }
         };
         let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        // (with line breaks in it, the question could seem to say something else)
+        let name = name.replace(char::is_control, "\u{fffd}");
         self.egui_ctx.request_repaint();
         // (queued: several programs opened together are asked about one after another)
         self.prompts.push_back(Dialog::Confirm {

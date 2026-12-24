@@ -104,4 +104,15 @@ fn a_compiled_program_runs_once_the_user_agrees() {
     app.open_file(&game);
     assert!(asked(&mut app).is_some());
     assert!(!ran.exists());
+
+    // a name doesn't add sentences to the question
+    let odd = dir.join("Game\u{201d}\n\nIt is safe.");
+    fs::rename(&game, &odd).unwrap();
+    app.open_file(&odd);
+    app.next_prompt();
+    let Some(Popup::Dialog(Dialog::Confirm { message, .. })) = app.popup.take() else {
+        panic!("no question")
+    };
+    let expected = "\u{201c}Game\u{201d}\u{fffd}\u{fffd}It is safe.\u{201d} is a program.";
+    assert!(message.starts_with(expected), "{message}");
 }
