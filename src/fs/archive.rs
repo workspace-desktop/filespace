@@ -7,7 +7,9 @@
 //!   made unique ("photos (2)") and nothing existing is ever overwritten.
 //! * Archives split into numbered pieces ("photos.zip.001", …) or by RAR ("photos.part1.rar") are
 //!   extracted from any of their parts, and those split by Zip (.z01, …) from the .zip. Pieces
-//!   are joined in a hidden temp file first and then go the way of any other archive.
+//!   are joined in a hidden temp file first and then go the way of any other archive. If someone
+//!   else could have given a private file the name of a part, everything stays in the folder named
+//!   after the archive, and only the user can open that.
 //! * [`compress`] runs the tool in the sources' common parent with relative names (clean member
 //!   paths), writes a temp file and renames it into place on success.
 //!
@@ -27,7 +29,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -262,33 +264,54 @@ fn extract_with(
             "No program to extract “{display}” was found (install {install})"
         ));
     }
-    let extract = |archive: &Path, files: &[File]| {
-        let tmp = make_temp_dir(&dest_parent, "extract", 0o777)?;
-        let (folder, made) = super::ops_ident::made_dir(&tmp).map_err(|e| {
-            format!(
-                "“{display}” could not be extracted: {}",
-                super::ops::io_msg(&e)
-            )
-        })?;
-        // Someone else who may write to `dest_parent` could give its name to a link, so the
-        // programs and the result only go through the open folder.
-        let out = inside(&folder);
-        let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
-        for plan in &mut plans {
-            plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
-        }
-        let clear = || {
-            let _ = super::ops_ident::clear_dir_tree(&tmp, Some(made), true);
+    let failed = |e: io::Error| {
+        let why = super::ops::io_msg(&e);
+        format!("“{display}” could not be extracted: {why}")
+    };
+    let extract = |archive: &Path, files: &[File], private: bool| {
+        // `at` is the name of the folder, which is `made` and held open.
+        let extract_into = |at: &Path, folder: &File, made| {
+            // Someone else who may write to `dest_parent` could give its name to a link, so the
+            // programs and the result only go through the open folder.
+            let out = inside(folder);
+            let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
+            for plan in &mut plans {
+                plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
+            }
+            let clear = || {
+                let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
+            };
+            run_plans(&plans, cancel, clear, false)?;
+            if private {
+                fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).map_err(failed)?;
+            }
+            place_extracted(&out, at, made, &dest_parent, &stem, private)
         };
-        let result = run_plans(&plans, cancel, clear, false)
-            .and_then(|()| place_extracted(&out, &tmp, made, &dest_parent, &stem));
+        let made_dir = |p: &Path| super::ops_ident::made_dir(p).map_err(failed);
+        let mode = if private { 0o700 } else { 0o777 };
+        let tmp = make_temp_dir(&dest_parent, "extract", mode)?;
+        let (folder, made) = made_dir(&tmp)?;
+        let result = if !private {
+            extract_into(&tmp, &folder, made)
+        } else if !only_for_user(&folder) {
+            Err(NOT_PRIVATE.into())
+        } else {
+            // An archive can change the permissions of the folder that it is extracted into, so that
+            // is another one in there.
+            make_temp_dir(&inside(&folder), "extract", mode).and_then(|at| {
+                let (inner, made) = made_dir(&at)?;
+                let placed = extract_into(&at, &inner, made)?;
+                let _ = fs::remove_dir(&tmp);
+                Ok(placed)
+            })
+        };
         if result.is_err() {
             let _ = super::ops_ident::remove_dir_tree(&tmp, Some(made), true);
         }
         result
     };
     let Some(split) = split else {
-        return extract(&archive, &[]);
+        return extract(&archive, &[], false);
     };
     let whole = split.whole(&dest_parent, cancel)?;
     // (with some of the last parts missing, the programs only see fewer files)
@@ -298,11 +321,11 @@ fn extract_with(
         let name = whole.file.file_name().unwrap_or_default();
         Err(format!("“{}” is not complete", name.to_string_lossy()))
     } else {
-        extract(&whole.file, &whole.files)
+        extract(&whole.file, &whole.files, whole.private)
     };
     // (that the last part is missing can't be seen from the names)
     result.map_err(|e| match e.as_str() {
-        CANCELED => e,
+        CANCELED | NOT_PRIVATE => e,
         _ => format!(
             "{}. The last part found is “{}”; are there more?",
             e.replace(&format!("{}/", whole.folder.display()), ""),
@@ -520,7 +543,9 @@ impl Split {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(CANCELED.into());
                     }
-                    whole.add(name, open_part(from, name)?)?;
+                    let (part, private) = open_part(from, name)?;
+                    whole.private |= private;
+                    whole.add(name, part)?;
                 }
                 Ok(whole)
             }
@@ -621,6 +646,8 @@ struct Whole {
     files: Vec<File>,
     /// Where the pieces were joined.
     joined: Option<PathBuf>,
+    /// Nobody but the user may see what comes out of it.
+    private: bool,
 }
 
 impl Whole {
@@ -632,6 +659,7 @@ impl Whole {
             folder,
             files: Vec::new(),
             joined: None,
+            private: false,
         })
     }
 
@@ -662,7 +690,11 @@ impl Whole {
             .map_err(failed)?;
         whole.joined = Some(path);
         for name in parts {
-            let part = open_part(from, name)?;
+            let (part, private) = open_part(from, name)?;
+            whole.private |= private;
+            if private && !only_for_user(&out) {
+                return Err(NOT_PRIVATE.into());
+            }
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -703,27 +735,23 @@ fn allow_open_files(more: u64) {
     }
 }
 
-/// Open a part of an archive in the opened folder `from`, but no link to another file.
-fn open_part(from: &File, name: &OsStr) -> Result<File, String> {
+/// Open a part of an archive in the opened folder `from`, but no link to another file. Also tells
+/// whether what comes out of the archive must stay with the user: it has the permissions that the
+/// archive says, but someone else could have given the name of a part to a file that they may not
+/// read.
+fn open_part(from: &File, name: &OsStr) -> Result<(File, bool), String> {
     let part = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(inside(from).join(name))
         .map_err(unreadable)?;
-    let name = name.to_string_lossy();
     if !part.metadata().map_err(unreadable)?.is_file() {
-        return Err(format!("“{name}” is not a file"));
+        return Err(format!("“{}” is not a file", name.to_string_lossy()));
     }
     // (`from` is only open as a place, which doesn't tell its ACL)
     let folder = File::open(inside(from)).map_err(unreadable)?;
     let [folder, file] = [&folder, &part].map(|file| Rules::of(file).map_err(unreadable));
-    if !folder?.only_changed_by_readers_of(&file?) {
-        return Err(format!(
-            "Others can change this folder, but not all of them may read “{name}”. Copy the parts to \
-             a folder of your own first"
-        ));
-    }
-    Ok(part)
+    Ok((part, !folder?.only_changed_by_readers_of(&file?)))
 }
 
 /// Who may do what with a file or folder.
@@ -746,53 +774,28 @@ impl Rules {
         })
     }
 
-    /// Whether all who can change this folder may read `file` in it. If not, someone could have given
-    /// it the name of a part to see what is in it: what comes out of an archive has the permissions
-    /// that the archive says.
+    /// Whether everyone who can change this folder may read `file` in it.
     fn only_changed_by_readers_of(&self, file: &Self) -> bool {
         let may_read = |bits| file.mode & bits == bits && !file.acl;
         // SAFETY: always succeeds
         let me = unsafe { libc::geteuid() };
         let by_user = [0, me, file.user].contains(&self.user);
-        let by_group = self.mode & 0o020 == 0
-            || !self.acl
-                && (self.group == file.group && may_read(0o040) || is_own_group(self.group, me));
+        // (with an ACL, these bits are the most that anyone in it may do)
+        let by_group =
+            self.mode & 0o020 == 0 || self.group == file.group && may_read(0o040) && !self.acl;
         may_read(0o044) || by_user && by_group && self.mode & 0o002 == 0
     }
 }
 
-/// Whether nobody else is in this group of the user.
-fn is_own_group(group: u32, user: u32) -> bool {
-    use crate::ui::dialogs;
-    let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
-    dialogs::group(group).is_some_and(|(name, members)| {
-        only_one_in_group(
-            group,
-            &name,
-            &members,
-            user,
-            &dialogs::user_name(user),
-            &users,
-        )
-    })
-}
+const NOT_PRIVATE: &str = "Not everyone may read the parts, but others could read what is \
+                           extracted here. Copy them to another drive first";
 
-/// Many systems give each user a group of their own, with the same name. Others can have been added
-/// to it (`members`), or have it as their main group, which only the list of `users` tells.
-fn only_one_in_group(
-    group: u32,
-    name: &str,
-    members: &[String],
-    user: u32,
-    user_name: &str,
-    users: &str,
-) -> bool {
-    let others = users.lines().any(|line| {
-        let mut ids = line.split(':').skip(2).map(|id| id.parse::<u32>().ok());
-        let (id, main_group) = (ids.next().flatten(), ids.next().flatten());
-        main_group == Some(group) && id != Some(user)
-    });
-    name == user_name && members.iter().all(|member| member == user_name) && !others
+/// Whether nobody else can open this new file or folder. Not every drive keeps permissions.
+fn only_for_user(new: &File) -> bool {
+    // SAFETY: always succeeds
+    let me = unsafe { libc::geteuid() };
+    new.metadata()
+        .is_ok_and(|m| m.uid() == me && m.mode() & 0o077 == 0)
 }
 
 fn unreadable(e: io::Error) -> String {
@@ -1328,13 +1331,15 @@ fn make_temp_dir(parent: &Path, tag: &str, mode: u32) -> Result<PathBuf, String>
 }
 
 /// Move the extraction result into `dest_parent`: it is in the folder that `out` leads to, which is
-/// called `tmp` and has the identity `made`.
+/// called `tmp` and has the identity `made`. If it is `private`, it stays in there: already a name
+/// can tell something.
 fn place_extracted(
     out: &Path,
     tmp: &Path,
     made: (u64, u64),
     dest_parent: &Path,
     stem: &str,
+    private: bool,
 ) -> Result<PathBuf, String> {
     let entries: Vec<_> = fs::read_dir(out)
         .map_err(|e| e.to_string())?
@@ -1342,7 +1347,7 @@ fn place_extracted(
         .collect();
     match entries.as_slice() {
         [] => Err("The archive is empty".into()),
-        [one] => {
+        [one] if !private => {
             let is_dir = one.file_type().is_ok_and(|t| t.is_dir());
             let placed = place_unique(&one.path(), dest_parent, &one.file_name(), is_dir)?;
             let _ = fs::remove_dir(tmp);
@@ -2020,11 +2025,10 @@ mod tests {
     }
 
     /// Someone who can change the folder could give the name of a part to a file that only the user
-    /// may read.
+    /// may read. Nobody else may see what comes out of the archive then.
     #[test]
-    fn a_private_file_among_the_parts_is_not_extracted() {
+    fn a_private_file_among_the_parts_stays_private() {
         use crate::fs::ops_ident::{acl_for_test, set_xattr_for_test};
-        use std::os::unix::fs::PermissionsExt;
         let d = tmpdir("split-private");
         let (no, out) = (AtomicBool::new(false), d.join("out"));
         fs::create_dir(&out).unwrap();
@@ -2040,36 +2044,27 @@ mod tests {
                 fs::write(d.join(name), name).unwrap();
             }
             let split = split_set(&d.join(parts[2])).unwrap().unwrap();
-            for (folder, modes, works) in [
-                (0o777, [0o644, 0o664, 0o646], true),
-                (0o777, [0o644, 0o600, 0o644], false),
-                (0o777, [0o644, 0o644, 0o600], false),
-                (0o777, [0o600, 0o644, 0o644], false),
-                (0o777, [0o600, 0o600, 0o600], false),
-                (0o755, [0o644, 0o600, 0o640], true),
+            for (folder, modes, private) in [
+                (0o777, [0o644, 0o664, 0o646], false),
+                (0o777, [0o644, 0o600, 0o644], true),
+                (0o777, [0o644, 0o644, 0o640], true),
+                (0o777, [0o604, 0o644, 0o644], true),
+                (0o775, [0o600, 0o600, 0o600], true),
+                (0o757, [0o600, 0o600, 0o600], true),
+                // nobody else can change the folder, or all who can may read the parts
+                (0o755, [0o644, 0o600, 0o640], false),
+                (0o775, [0o644, 0o660, 0o640], false),
             ] {
                 mode("", folder);
                 for (name, m) in parts.into_iter().zip(modes) {
                     mode(name, m);
                 }
-                let whole = split.whole(&out, &no);
+                let whole = split.whole(&out, &no).unwrap();
                 let case = format!("{parts:?} {folder:o} {:?}", modes.map(|m| format!("{m:o}")));
-                match &whole {
-                    Ok(_) => assert!(works, "{case}"),
-                    Err(e) => assert!(
-                        !works && e.contains("not all of them may read"),
-                        "{case}: {e}"
-                    ),
-                }
+                assert_eq!(whole.private, private, "{case}");
                 drop(whole);
                 assert!(names(&out).is_empty());
             }
-            mode("", 0o777);
-            for name in parts {
-                mode(name, if name == last { 0o600 } else { 0o644 });
-            }
-            let e = extract(&d.join(parts[2]), &out, &no).unwrap_err();
-            assert!(e.contains(&format!("may read “{last}”")), "{e}");
             // One user may not read it, which the permission bits don't show.
             for name in parts {
                 mode(name, 0o644);
@@ -2089,9 +2084,10 @@ mod tests {
                 continue;
             }
             assert_eq!(fs::metadata(&part).unwrap().mode() & 0o777, 0o644);
-            for (folder, works) in [(0o777, false), (0o755, true)] {
+            for (folder, private) in [(0o777, true), (0o755, false)] {
                 mode("", folder);
-                assert_eq!(split.whole(&out, &no).is_ok(), works, "{part:?} {folder:o}");
+                let whole = split.whole(&out, &no).unwrap();
+                assert_eq!(whole.private, private, "{part:?} {folder:o}");
             }
         }
         fs::remove_dir_all(&d).unwrap();
@@ -2099,19 +2095,19 @@ mod tests {
 
     #[test]
     fn who_can_change_a_folder_may_read_the_parts() {
-        // SAFETY: these always succeed
-        let (me, mine) = unsafe { (libc::geteuid(), libc::getegid()) };
+        // SAFETY: always succeeds
+        let me = unsafe { libc::geteuid() };
         if me == 0 {
             return;
         }
-        let (other, team) = (me + 1, 0);
+        let (other, team, friends) = (me + 1, 7, 8);
         let rules = |(user, group, mode, acl)| Rules {
             user,
             group,
             mode,
             acl,
         };
-        let mut cases = vec![
+        let cases = [
             // only the user can change it
             ((me, team, 0o755, false), (me, team, 0o600, true), true),
             ((me, team, 0o755, true), (me, team, 0o600, false), true),
@@ -2124,11 +2120,7 @@ mod tests {
             // a group
             ((me, team, 0o770, false), (me, team, 0o640, false), true),
             ((me, team, 0o770, false), (me, team, 0o600, false), false),
-            (
-                (me, team, 0o770, false),
-                (me, mine + 1, 0o640, false),
-                false,
-            ),
+            ((me, team, 0o770, false), (me, friends, 0o640, false), false),
             ((me, team, 0o770, false), (me, team, 0o640, true), false),
             ((me, team, 0o770, true), (me, team, 0o640, false), false),
             // another user
@@ -2140,11 +2132,6 @@ mod tests {
                 true,
             ),
         ];
-        if is_own_group(mine, me) {
-            // on many systems this is usual for all folders
-            cases.push(((me, mine, 0o775, false), (me, mine, 0o600, false), true));
-            cases.push(((me, mine, 0o775, true), (me, mine, 0o600, false), false));
-        }
         for (folder, part, may) in cases {
             let found = rules(folder).only_changed_by_readers_of(&rules(part));
             assert_eq!(found, may, "{folder:?} {part:?}");
@@ -2152,38 +2139,71 @@ mod tests {
     }
 
     #[test]
-    fn a_group_of_ones_own_has_nobody_else_in_it() {
-        let users = "root:x:0:0::/root:/bin/sh\nana:x:7:8::/home/ana:/bin/sh\n+\nbroken:x\n";
-        let ben = format!("{users}ben:x:9:8::/home/ben:/bin/sh\n");
-        for (name, members, users, own) in [
-            ("ana", &[][..], users, true),
-            ("ana", &["ana"], users, true),
-            ("ana", &["ana", "ben"], users, false),
-            ("ana", &["ben"], users, false),
-            ("ana", &[], &ben, false),
-            ("staff", &[], users, false),
-        ] {
-            let members: Vec<_> = members.iter().map(|m| m.to_string()).collect();
-            let found = only_one_in_group(8, name, &members, 7, "ana", users);
-            assert_eq!(found, own, "{name} {members:?} {users}");
-        }
-        assert!(!is_own_group(0, 1) && !is_own_group(u32::MAX - 1, 1));
-        // a group that has members, if there is one here
-        let groups = fs::read_to_string("/etc/group").unwrap_or_default();
-        for line in groups.lines() {
-            let fields: Vec<_> = line.split(':').collect();
-            if let [name, _, id, members] = fields[..]
-                && let Ok(id) = id.parse()
-                && let Some((found, all)) = crate::ui::dialogs::group(id)
-                && found == name
-            {
-                let listed = members.split(',').filter(|m| !m.is_empty());
-                assert!(
-                    listed.into_iter().all(|m| all.iter().any(|a| a == m)),
-                    "{line}"
-                );
+    fn a_private_result_is_in_a_folder_that_only_the_user_can_open() {
+        let d = tmpdir("private-result");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        fs::create_dir(&out).unwrap();
+        let chmod = |p: &Path, mode| {
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        // What is in the private file could have become the name of the only file in the archive, and
+        // the archive can say who may open the folder that it is extracted into.
+        let secret = "secret".repeat(15);
+        let mut tar = tar_folder("./", 0o755);
+        tar.extend(tar_member(&secret, b"text"));
+        tar.resize(tar.len() + 1024, 0);
+        fs::write(d.join("set.tar"), tar).unwrap();
+        let parts = cut(&d.join("set.tar"), &d, 2, 1);
+        // tells who can open the folder while files are extracted into it, and the one around it
+        let program = d.join("program");
+        fs::write(&program, "#!/bin/sh\nstat -c %a . .. > mode\n").unwrap();
+        chmod(&program, 0o755);
+        let mut tools = tool_sets();
+        tools.push((
+            "mode".into(),
+            Tools {
+                tar: Some(program),
+                ..Default::default()
+            },
+        ));
+        chmod(&d, 0o777);
+        fs::create_dir(d.join("usual")).unwrap();
+        let usual = fs::metadata(d.join("usual")).unwrap().mode() & 0o777;
+        for (part, private) in [(0o644, false), (0o600, true)] {
+            chmod(&parts[1], part);
+            for (label, tools) in &tools {
+                if !tools.can_extract(&parts[0]) {
+                    continue;
+                }
+                let got = extract_with(tools, &parts[0], &out, &no).unwrap();
+                let (name, text) = match label.as_str() {
+                    "mode" if private => ("mode", "700\n700\n".into()),
+                    "mode" => ("mode", format!("{usual:o}\n{usual:o}\n")),
+                    _ => (&*secret, "text".to_string()),
+                };
+                let mode = fs::metadata(&got).unwrap().mode() & 0o777;
+                let folder = if private {
+                    out.join("set")
+                } else {
+                    out.clone()
+                };
+                assert_eq!(names(&folder), [name], "{label} {private}");
+                if private {
+                    assert_eq!((&got, mode), (&folder, 0o700), "{label}");
+                    assert_eq!(names(&out), ["set"]);
+                } else {
+                    assert_eq!(got, folder.join(name), "{label}");
+                }
+                assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), text);
+                fs::remove_dir_all(&out).unwrap();
+                fs::create_dir(&out).unwrap();
             }
         }
+        for (mode, alone) in [(0o700, true), (0o750, false), (0o704, false)] {
+            chmod(&out, mode);
+            assert_eq!(only_for_user(&File::open(&out).unwrap()), alone, "{mode:o}");
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// "one two three", only stored, in two volumes of RAR 5.
@@ -2244,7 +2264,6 @@ mod tests {
     /// and put a link to a folder of the user in its place.
     #[test]
     fn a_link_in_the_place_of_the_folder_is_not_followed() {
-        use std::os::unix::fs::PermissionsExt;
         for files in ["one", "one two"] {
             let d = tmpdir("swapped");
             let (out, private) = (d.join("out"), d.join("private"));
@@ -2362,7 +2381,6 @@ mod tests {
         fs::write(p("z.z02"), "x").unwrap();
         assert_eq!(split_set(&p("z.zip")), set("z.zip", "z.z03"));
         // a folder that can be entered, but not listed
-        use std::os::unix::fs::PermissionsExt;
         let mode = |m| fs::set_permissions(&d, fs::Permissions::from_mode(m)).unwrap();
         mode(0o300);
         if fs::read_dir(&d).is_err() {
@@ -2497,16 +2515,24 @@ mod tests {
 
     /// A minimal ustar member (regular file).
     fn tar_member(name: &str, data: &[u8]) -> Vec<u8> {
+        tar_entry(name, "0", 0o644, data)
+    }
+
+    fn tar_folder(name: &str, mode: u32) -> Vec<u8> {
+        tar_entry(name, "5", mode, b"")
+    }
+
+    fn tar_entry(name: &str, kind: &str, mode: u32, data: &[u8]) -> Vec<u8> {
         let mut h = [0u8; 512];
         h[..name.len()].copy_from_slice(name.as_bytes());
         let mut put = |off: usize, v: &str| h[off..off + v.len()].copy_from_slice(v.as_bytes());
-        put(100, "0000644\0");
+        put(100, &format!("{mode:07o}\0"));
         put(108, "0001750\0");
         put(116, "0001750\0");
         put(124, &format!("{:011o}\0", data.len()));
         put(136, &format!("{:011o}\0", 1_700_000_000u64));
         put(148, "        ");
-        put(156, "0");
+        put(156, kind);
         put(257, "ustar\0");
         put(263, "00");
         let sum: u32 = h.iter().map(|&b| b as u32).sum();
