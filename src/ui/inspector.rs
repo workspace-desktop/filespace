@@ -502,9 +502,6 @@ pub(crate) enum Content {
         children: Vec<Entry>,
         truncated: bool,
         error: Option<String>,
-        n_dirs: usize,
-        n_files: usize,
-        bytes: u64,
     },
     Unsupported {
         reason: Option<String>,
@@ -1031,9 +1028,6 @@ fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
                 children: vec![],
                 truncated: false,
                 error: Some(e.to_string()),
-                n_dirs: 0,
-                n_files: 0,
-                bytes: 0,
             };
         }
     };
@@ -1056,16 +1050,10 @@ fn read_folder(path: &Path, cancel: &AtomicBool) -> Content {
             .cmp(&a.is_dir())
             .then_with(|| crate::query::natural_cmp(&a.name, &b.name))
     });
-    let n_dirs = children.iter().filter(|e| e.is_dir()).count();
-    let n_files = children.len() - n_dirs;
-    let bytes = children.iter().filter_map(|e| e.size).sum();
     Content::Folder {
         children,
         truncated,
         error: None,
-        n_dirs,
-        n_files,
-        bytes,
     }
 }
 
@@ -1786,18 +1774,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     children,
                     truncated,
                     error,
-                    n_dirs,
-                    n_files,
-                    bytes,
-                } => folder_view(
-                    ui2,
-                    sh,
-                    &path,
-                    children,
-                    *truncated,
-                    error.as_deref(),
-                    (*n_dirs, *n_files, *bytes),
-                ),
+                } => folder_view(ui2, sh, &path, children, *truncated, error.as_deref()),
                 Content::Unsupported { reason } => {
                     unsupported(ui2, sh, &path, entry.as_ref(), reason.as_deref())
                 }
@@ -2840,7 +2817,6 @@ fn folder_view(
     children: &[Entry],
     truncated: bool,
     error: Option<&str>,
-    (n_dirs, n_files, bytes): (usize, usize, u64),
 ) {
     let t = sh.theme;
     if let Some(e) = error {
@@ -2854,27 +2830,39 @@ fn folder_view(
         );
         return;
     }
-    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
-    let mut notes = vec![plural(n_dirs, "folder"), plural(n_files, "file")];
-    if n_files > 0 {
-        notes.push(crate::query::format_size(bytes));
-    }
-    if truncated {
-        notes.push(format!("first {FOLDER_LIMIT} shown"));
-    }
-    note(ui, t, &notes);
-    if children.is_empty() {
-        let r = ui.available_rect_before_wrap();
-        message(ui, t, r, ph::FOLDER_OPEN, "Empty folder");
-        return;
-    }
-    let fs = sh.cfg.ui_font_size;
-    let row_h = t.row_height;
     let show_hidden = sh.cfg.show_hidden;
     let visible: Vec<&Entry> = children
         .iter()
         .filter(|e| show_hidden || !e.hidden)
         .collect();
+    // The numbers are those of the list below.
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    let n_dirs = visible.iter().filter(|e| e.is_dir()).count();
+    let n_files = visible.len() - n_dirs;
+    let mut notes = vec![plural(n_dirs, "folder"), plural(n_files, "file")];
+    if n_files > 0 {
+        let bytes = visible.iter().filter_map(|e| e.size).sum();
+        notes.push(crate::query::format_size(bytes));
+    }
+    if visible.len() < children.len() {
+        notes.push(format!("{} hidden", children.len() - visible.len()));
+    }
+    if truncated {
+        notes.push(format!("first {FOLDER_LIMIT} shown"));
+    }
+    note(ui, t, &notes);
+    if visible.is_empty() {
+        let r = ui.available_rect_before_wrap();
+        let text = if children.is_empty() {
+            "Empty folder"
+        } else {
+            "Hidden files are not shown"
+        };
+        message(ui, t, r, ph::FOLDER_OPEN, text);
+        return;
+    }
+    let fs = sh.cfg.ui_font_size;
+    let row_h = t.row_height;
     let mut clicked: Option<(PathBuf, bool)> = None;
     ui.spacing_mut().item_spacing.y = 0.0; // before the rows are counted
     egui::ScrollArea::vertical()
@@ -4434,10 +4422,16 @@ mod tests {
 
     /// The texts that `view` writes into a preview of 500 × 900 points, and where.
     fn written(view: impl Fn(&mut egui::Ui, &mut Shared)) -> Vec<(String, Rect)> {
+        written_with(&Default::default(), view)
+    }
+
+    fn written_with(
+        cfg: &crate::config::Config,
+        view: impl Fn(&mut egui::Ui, &mut Shared),
+    ) -> Vec<(String, Rect)> {
         let ctx = egui::Context::default();
         crate::ui::install_fonts(&ctx);
-        let cfg = crate::config::Config::default();
-        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let theme = crate::ui::theme::apply(&ctx, cfg, &Default::default());
         let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
         let dirs = crate::fs::dirload::DirService::new(ctx.clone());
         let mut texts = vec![];
@@ -4448,7 +4442,7 @@ mod tests {
             };
             let mut out = ctx.run_ui(input, |ui| {
                 let mut sh = Shared {
-                    cfg: &cfg,
+                    cfg,
                     user: &Default::default(),
                     theme: &theme,
                     dirs: &dirs,
@@ -4499,7 +4493,7 @@ mod tests {
                 match what {
                     "text" => text_view(ui, sh, &doc),
                     "bytes" => hex_view(ui, sh, folder, &lines, 8000),
-                    _ => folder_view(ui, sh, folder, &children, false, None, (0, 500, 8000)),
+                    _ => folder_view(ui, sh, folder, &children, false, None),
                 }
             });
             rows.retain(|(text, _)| text.contains("61 62 63") || text.starts_with("File "));
@@ -4508,6 +4502,49 @@ mod tests {
             let n = rows.len();
             assert!(n as f32 * row_h.get() > 840.0, "{what}: only {n} rows");
         }
+    }
+
+    #[test]
+    fn a_folder_is_counted_as_it_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["one", "two", ".three"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        for (file, len) in [("a", 1000), (".b", 5000), (".c", 0)] {
+            std::fs::write(dir.path().join(file), vec![b'x'; len]).unwrap();
+        }
+        let shown = |names: &[&str], show_hidden| -> Vec<String> {
+            let Content::Folder { mut children, .. } =
+                read_folder(dir.path(), &AtomicBool::new(false))
+            else {
+                panic!("not a folder")
+            };
+            children.retain(|e| names.contains(&e.name.as_str()));
+            let cfg = crate::config::Config {
+                show_hidden,
+                ..Default::default()
+            };
+            let texts = written_with(&cfg, |ui, sh| {
+                folder_view(ui, sh, dir.path(), &children, false, None);
+            });
+            texts.into_iter().map(|(text, _)| text).collect()
+        };
+        let all = ["one", "two", ".three", "a", ".b", ".c"];
+        let has = |texts: &[String], text: &str| texts.iter().any(|t| t == text);
+        let texts = shown(&all, false);
+        let numbers = "2 folders  ·  1 file  ·  1.0 KB  ·  3 hidden";
+        assert!(has(&texts, numbers) && !has(&texts, ".b"), "{texts:?}");
+        let texts = shown(&all, true);
+        let numbers = "3 folders  ·  3 files  ·  6.0 KB";
+        assert!(has(&texts, numbers) && has(&texts, ".b"), "{texts:?}");
+        // Without a list, the reason is there.
+        let texts = shown(&[".b"], false);
+        assert!(
+            has(&texts, "0 folders  ·  0 files  ·  1 hidden"),
+            "{texts:?}"
+        );
+        assert!(has(&texts, "Hidden files are not shown"), "{texts:?}");
+        assert!(has(&shown(&[], false), "Empty folder"));
     }
 
     #[test]

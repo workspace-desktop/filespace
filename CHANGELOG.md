@@ -120,6 +120,7 @@ First public version (0.1.0), not yet tagged.
 - In Columns, the chosen file stays in view in a long folder.
 - Previews of texts, bytes and folders in the Inspector use the whole height. The last lines of a
   short text were only there after scrolling.
+- For a folder, the Inspector counts the files and folders that it lists, and says how many are hidden.
 - With the System color scheme, the small signs for folders have the color of the folder icons.
 - All kinds of tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
