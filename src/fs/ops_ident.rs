@@ -486,7 +486,8 @@ impl LastLook {
         if !is_sshfs || !now.is_file() {
             return Ok(now);
         }
-        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened
+        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened (and
+        // mostly remembers the answer: see `Runner::take`)
         match open_to_look(p) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -494,6 +495,14 @@ impl LastLook {
         #[cfg(test)]
         tests::refreshed(p);
         look_anew(p)
+    }
+
+    pub fn is_on_sshfs(&mut self, p: &Path) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(kind) = tests::kind(p) {
+            return Ok(kind == "fuse.sshfs");
+        }
+        Ok(self.drive(p)? == "fuse.sshfs")
     }
 
     fn drive(&mut self, p: &Path) -> io::Result<&str> {

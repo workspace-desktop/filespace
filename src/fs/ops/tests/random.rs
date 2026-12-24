@@ -716,7 +716,10 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             // (what an earlier run left when it was killed is an item like any other)
             let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
             let temporary = name.contains(".cockpit-") && name.contains(&own);
-            assert!(!temporary, "{log}\n  LEFT BEHIND {p:?}");
+            // (On sshfs, the other program's renames take several steps as well. If the folder gets
+            // another name in between, a second name of its file stays there.)
+            let others = disturbed && name.contains("/.other program ");
+            assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
             if is_archive(p) {
                 continue;
             }

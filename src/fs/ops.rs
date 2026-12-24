@@ -2129,13 +2129,14 @@ impl<'a> Runner<'a> {
             Err(_) => {
                 // agreed to in the conflict dialog: replace without keeping the old item
                 let tmeta = fs::symlink_metadata(tmp)?;
-                let dmeta = self.last_look.at(dst)?;
+                let (mut backup, dmeta) = self.take(dst)?;
                 if !old.unchanged(&dmeta) {
+                    self.put_back(&backup, dst);
                     return Err(io::Error::other(
                         "The item to be replaced changed in the meantime; nothing was replaced",
                     ));
                 }
-                if !dmeta.is_dir() && !tmeta.is_dir() {
+                if !dmeta.is_dir() && !tmeta.is_dir() && backup == dst {
                     // explicit user-chosen overwrite: an atomic replacing rename is intended
                     fs::rename(tmp, dst)?;
                     got_name(tmp, dst);
@@ -2143,9 +2144,10 @@ impl<'a> Runner<'a> {
                     if dmeta.is_dir() {
                         refuse_other_fs(dst, dst)?;
                     }
-                    let parent = dst.parent().unwrap_or(Path::new("/"));
-                    let backup = temp_name(parent, dst);
-                    rename_noreplace(dst, &backup)?;
+                    if backup == dst {
+                        backup = temp_name(dst.parent().unwrap_or(Path::new("/")), dst);
+                        rename_noreplace(dst, &backup)?;
+                    }
                     if let Err(e) = rename_noreplace(tmp, dst) {
                         if rename_noreplace(&backup, dst).is_ok() {
                             return Err(e);
@@ -2456,17 +2458,18 @@ impl<'a> Runner<'a> {
                 all = false; // reported when the metadata failed
                 continue;
             }
+            let unknown = |r: &mut Self, x: io::Error| {
+                let why = io_msg(&x);
+                r.err(
+                    &p,
+                    format!("The original could not be checked ({why}); it was kept"),
+                );
+            };
             let m = match ident::look_anew(&p) {
                 Ok(m) => m,
                 Err(x) if x.kind() == ErrorKind::NotFound => continue, // already gone
                 Err(x) => {
-                    self.err(
-                        &p,
-                        format!(
-                            "The original could not be checked ({}); it was kept",
-                            io_msg(&x)
-                        ),
-                    );
+                    unknown(self, x);
                     all = false;
                     continue;
                 }
@@ -2480,17 +2483,30 @@ impl<'a> Runner<'a> {
                 all = false;
                 continue;
             }
-            if !self.last_look.at(&p).is_ok_and(|m| e.src.unchanged(&m)) {
+            let (taken, now) = match self.take(&p) {
+                Ok(taken) => taken,
+                Err(x) if x.kind() == ErrorKind::NotFound => continue,
+                Err(x) => {
+                    unknown(self, x);
+                    all = false;
+                    continue;
+                }
+            };
+            if !e.src.unchanged(&now) {
+                self.put_back(&taken, &p);
                 self.err(&p, "Changed after it was copied; the original was kept");
                 all = false;
                 continue;
             }
             let r = if e.src.is_dir {
-                fs::remove_dir(&p)
+                fs::remove_dir(&taken)
             } else {
-                fs::remove_file(&p)
+                fs::remove_file(&taken)
             };
-            if let Err(x) = r {
+            // (it can be gone all the same: if only the answer of a server got lost)
+            if let Err(x) = r
+                && self.put_back(&taken, &p)
+            {
                 all = false;
                 if e.src.is_dir && is_not_empty(&x) {
                     // something inside was kept; only explain the folder itself if nothing
@@ -2514,6 +2530,59 @@ impl<'a> Runner<'a> {
             }
         }
         all
+    }
+
+    /// The last look at `p` before it is removed for good, and where it is by then. sshfs goes by what it
+    /// knew up to 20 seconds ago. When a file is opened, it asks the server again, but it forgets the answer
+    /// if anything was written to the drive meanwhile, and a link can't be opened. About a new name it has to
+    /// ask, so the item gets a temporary one. ([`Self::put_back`] takes that back.)
+    fn take(&mut self, p: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
+        #[cfg(not(test))]
+        use fs::rename;
+        #[cfg(test)]
+        use tests::rename;
+        if !self.last_look.is_on_sshfs(p)? || fs::symlink_metadata(p)?.is_dir() {
+            return Ok((p.to_path_buf(), self.last_look.at(p)?));
+        }
+        let aside = temp_name(p.parent().unwrap_or(Path::new("/")), p);
+        let renamed = rename(p, &aside);
+        match (renamed, ident::look_anew(&aside)) {
+            (Ok(()), Ok(now)) => Ok((aside, now)),
+            (Err(why), Err(e)) if e.kind() == ErrorKind::NotFound && is_refusal(&why) => {
+                Ok((p.to_path_buf(), self.last_look.at(p)?))
+            }
+            // (It can be done all the same, if only the answer of the server got lost. But sshfs takes it
+            // for another item then.)
+            (Err(e), _) | (_, Err(e)) => {
+                if !self.put_back(&aside, p) {
+                    // (it still has its name, or it is gone)
+                    self.last_look.at(p)?;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Give `p` its name back, if [`Self::take`] has given it the one of `taken`. False if it is gone.
+    fn put_back(&mut self, taken: &Path, p: &Path) -> bool {
+        if taken == p {
+            return exists_nofollow(p);
+        }
+        let note = match give_back(taken, p) {
+            Ok(at) if at == p => return true,
+            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            Ok(at) => format!(
+                "It is called “{}” now, because another item has taken its name",
+                display_name(&at)
+            ),
+            Err(e) => format!(
+                "It may be called “{}” now ({})",
+                display_name(taken),
+                io_msg(&e)
+            ),
+        };
+        self.err(p, note);
+        true
     }
 
     // ----- duplicate / link --------------------------------------------------------------
@@ -2720,19 +2789,23 @@ impl<'a> Runner<'a> {
             }
             self.set_current(p);
             self.touch(p.parent());
-            let now = match self.last_look.at(p) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
+            let (taken, now) = match self.take(p) {
+                Ok(taken) => taken,
+                Err(e) => {
                     self.io_err(p, &e);
                     self.item_done();
                     continue;
                 }
-                now => now.ok(),
             };
-            if self.verify_as(p, now, true, None) {
-                let selected = self.selected.get(p).copied().flatten();
-                match remove_tree(p, selected, false) {
-                    Ok(()) => self.progressed = true,
-                    Err(e) => self.io_err(p, &e),
+            let selected = self.selected.get(p).copied().flatten();
+            let removed = self
+                .verify_as(p, Some(now), true, None)
+                .then(|| remove_tree(&taken, selected, false));
+            match removed {
+                Some(Err(e)) if self.put_back(&taken, p) => self.io_err(p, &e),
+                Some(_) => self.progressed = true,
+                None => {
+                    self.put_back(&taken, p);
                 }
             }
             self.item_done();
@@ -3492,19 +3565,49 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Give what another program has saved its name back. If that program has already saved the next version
-/// there, it gets a name like a copy has, so that it doesn't stay hidden.
-fn give_back(item: &Path, name: &Path) -> io::Result<()> {
+/// there, it gets a name like a copy has, so that it doesn't stay hidden. Returns where it is now.
+fn give_back(item: &Path, name: &Path) -> io::Result<PathBuf> {
     let is_dir = fs::symlink_metadata(item).is_ok_and(|m| m.is_dir());
     let dir = name.parent().unwrap_or(Path::new("/"));
     let old = name.file_name().unwrap_or_default().to_string_lossy();
     let mut to = name.to_path_buf();
-    for _ in 0..10 {
+    for n in 0..10 {
         match rename_to_free(item, &to) {
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => to = copy_name(dir, &old, is_dir),
-            result => return result,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                // (sshfs can still know an item by this name that isn't there any more)
+                let now = ident::LastLook::default().at(&to);
+                let is_free = now.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                if n > 0 || !is_free {
+                    to = copy_name(dir, &old, is_dir);
+                }
+            }
+            result => return result.map(|()| to),
         }
     }
     Err(ErrorKind::AlreadyExists.into())
+}
+
+/// Whether this error of a rename says that nothing was renamed, unlike a lost connection.
+fn is_refusal(e: &io::Error) -> bool {
+    use ErrorKind::*;
+    matches!(
+        e.kind(),
+        NotFound
+            | PermissionDenied
+            | AlreadyExists
+            | NotADirectory
+            | IsADirectory
+            | StaleNetworkFileHandle
+            | DirectoryNotEmpty
+            | InvalidInput
+            | Unsupported
+            | CrossesDevices
+            | ResourceBusy
+            | ExecutableFileBusy
+            | ReadOnlyFilesystem
+            | StorageFull
+            | QuotaExceeded
+    )
 }
 
 /// Rename `from` to `to`, where this process has just created an empty item. If that isn't there
@@ -3551,25 +3654,7 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
     }
     // Even now it can be the renamed file, as sshfs remembers the empty one for a while, or a slow
     // server can be about to do it. So it stays, unless the error says that nothing was renamed.
-    let is_refused = {
-        use ErrorKind::*;
-        matches!(
-            e.kind(),
-            NotFound
-                | PermissionDenied
-                | AlreadyExists
-                | DirectoryNotEmpty
-                | InvalidInput
-                | Unsupported
-                | CrossesDevices
-                | ResourceBusy
-                | ExecutableFileBusy
-                | ReadOnlyFilesystem
-                | StorageFull
-                | QuotaExceeded
-        )
-    };
-    if is_refused {
+    if is_refusal(&e) {
         let _ = if reserved.is_dir() {
             fs::remove_dir(to) // (only an empty one)
         } else {
@@ -5490,13 +5575,13 @@ pub mod tests {
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert!(t.p("c").is_dir() && read(&t.p("c2")) == "A" && names() == "b c c2");
         // or gets another name if its own is taken once more
-        let taken = ["c", "c (copy)"].map(|name| (t.p(name), libc::EEXIST, 1));
+        let taken = [("c", 2), ("c (copy)", 1)].map(|(name, n)| (t.p(name), libc::EEXIST, n));
         KEPT_NAMES.lock().unwrap().extend(taken);
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert!(t.p("c (copy)").is_dir() && names() == "b c (copy) c2");
         fs::remove_dir(t.p("c (copy)")).unwrap();
         write(&t.p("c"), "X");
-        KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 1));
+        KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 2));
         remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
         assert_eq!(
             (read(&t.p("c (copy)")), names()),
@@ -5648,12 +5733,18 @@ pub mod tests {
             let save = |p: &Path, times| {
                 let old = p.with_extension("old");
                 fs::rename(p, &old).unwrap();
-                write(p, "new");
+                if old.is_symlink() {
+                    symlink("new", p).unwrap();
+                } else {
+                    write(p, "new");
+                }
                 let outdated = (p.to_path_buf(), old, times);
                 ident::tests::OUTDATED.lock().unwrap().push(outdated);
             };
-            let [first, moved, deleted, new] =
-                ["first", "moved", "deleted", "new"].map(|name| t.p(name));
+            // (sshfs doesn't always remember what it is told when a file is opened)
+            let times = if kind == "fuse.sshfs" { usize::MAX } else { 1 };
+            let [first, moved, link, log, deleted, new] =
+                ["first", "moved", "link", "log", "deleted", "new"].map(|name| t.p(name));
             // a move takes it along if it was saved before
             write(&first, "old");
             save(&first, 1);
@@ -5661,15 +5752,30 @@ pub mod tests {
             assert_eq!(read(&t.p("newest")), "new", "{kind}");
             write(&moved, "old");
             write(&new, "old");
-            let copy = r.copy_tree(&moved, &t.p("copy"), true);
-            ident::tests::keep_lists(&mut r.last_look);
-            save(&moved, 1);
-            assert!(!r.finish_move(&moved, &copy.man, &t.p("copy")));
-            assert_eq!(r.st.errors.len(), 1, "{kind}");
-            assert!(r.st.errors[0].1.starts_with("Changed after"));
-            for (times, why) in [(1, CHANGED_MSG), (usize::MAX, "maybe on another")] {
-                if times > 1 && kind != "nfs4" {
+            symlink("gone", &link).unwrap();
+            write(&log, "old");
+            const NOT_CHECKED: &str = "The original could not be checked (This item has just";
+            for (n, (p, times, why)) in [
+                (&moved, times, "Changed after"),
+                (&link, times, "Changed after"),
+                (&log, usize::MAX, NOT_CHECKED),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if why == NOT_CHECKED && kind != "nfs4" {
                     continue; // (the others know after the first time)
+                }
+                let copy = r.copy_tree(p, &t.p(&format!("copy{n}")), true);
+                ident::tests::keep_lists(&mut r.last_look);
+                save(p, times);
+                assert!(!r.finish_move(p, &copy.man, &t.p(&format!("copy{n}"))));
+                assert_eq!(r.st.errors.len(), 1 + n, "{kind}");
+                assert!(r.st.errors[n].1.starts_with(why), "{:?}", r.st.errors);
+            }
+            for (times, why) in [(times, CHANGED_MSG), (usize::MAX, "maybe on another")] {
+                if why != CHANGED_MSG && kind != "nfs4" {
+                    continue;
                 }
                 write(&deleted, "old");
                 let selected = Ident::lstat(&deleted).ok();
@@ -5694,12 +5800,46 @@ pub mod tests {
                 .lock()
                 .unwrap()
                 .push((taken.clone(), "new".into()));
-            let outdated = (taken.clone(), seen, 1);
+            let outdated = (taken.clone(), seen, times);
             ident::tests::OUTDATED.lock().unwrap().push(outdated);
             assert!(r.swap_in(&new, &taken, &old, true).is_err());
             for p in [&moved, &taken] {
                 assert_eq!(read(p), "new", "{kind}: {p:?}");
             }
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new("new"), "{kind}");
+            let names = fs::read_dir(&t.0).unwrap().flatten();
+            assert!(names.map(|e| e.path()).all(|p| !is_temp_name(&p)));
+        }
+    }
+
+    #[test]
+    fn what_has_not_changed_is_removed() {
+        for kind in ["nfs4", "fuse.sshfs"] {
+            let t = TempDir::new("unchanged");
+            ident::tests::stand_in(t.0.clone(), kind);
+            for name in ["src/notrash", "dst/notrash", "src/a", "away/a"] {
+                write(&t.p(name), name);
+            }
+            symlink("a", t.p("src/link")).unwrap();
+            let mut s = svc();
+            let id = s.submit(OpRequest::Move {
+                sources: vec![t.p("src/notrash")],
+                dest_dir: t.p("dst"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert_eq!(read(&t.p("dst/notrash")), "src/notrash", "{kind}");
+            let paths = ["src/a", "src/link"].map(|name| t.p(name)).to_vec();
+            let d = run(&mut s, OpRequest::Delete { paths });
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            let (shared, ctx) = (Shared::default(), egui::Context::default());
+            let mut r = test_runner(&shared, &ctx);
+            let copy = r.copy_tree(&t.p("away"), &t.p("copy"), true);
+            assert!(r.finish_move(&t.p("away"), &copy.man, &t.p("copy")));
+            let items = walkdir::WalkDir::new(&t.0).sort_by_file_name();
+            let items = items.into_iter().flatten().skip(1).map(|e| e.into_path());
+            let left = ["copy", "copy/a", "dst", "dst/notrash", "src"].map(|name| t.p(name));
+            assert_eq!(items.collect::<Vec<_>>(), left, "{kind}");
         }
     }
 
@@ -5765,6 +5905,9 @@ pub mod tests {
             (libc::EACCES, NOTHING, false, [Some("ours"), None]),
             (libc::EXDEV, NOTHING, false, [Some("ours"), None]),
             (libc::ETXTBSY, NOTHING, false, [Some("ours"), None]),
+            (libc::ESTALE, NOTHING, false, [Some("ours"), None]),
+            (libc::ENOTDIR, NOTHING, false, [Some("ours"), None]),
+            (libc::EISDIR, NOTHING, false, [Some("ours"), None]),
             (libc::EACCES, TAKEN, false, [Some("ours"), Some("theirs")]),
             // nobody knows, and nothing is removed
             (libc::EIO, NOTHING, false, [Some("ours"), Some("")]),
@@ -5821,6 +5964,154 @@ pub mod tests {
             let e = rename_to_reserved(&from, &t.p(name)).unwrap_err();
             assert_eq!(e.kind(), kind);
             assert_eq!(read(&from), "ours");
+        }
+    }
+
+    /// On sshfs, a file gets a temporary name before it is removed for good.
+    #[test]
+    fn a_lost_answer_hides_no_file() {
+        const GONE: Deed = |from, to| {
+            let seen = from.with_extension("seen");
+            RENAMED(from, &seen);
+            let outdated = (to.to_path_buf(), seen, usize::MAX);
+            ident::tests::OUTDATED.lock().unwrap().push(outdated);
+        };
+        const UNSEEN: Deed = |from, to| {
+            RENAMED(from, to);
+            let outdated = (to.to_path_buf(), to.join("x"), usize::MAX);
+            ident::tests::OUTDATED.lock().unwrap().push(outdated);
+        };
+        const CHANGED: Deed = |from, to| {
+            RENAMED(from, to);
+            write(to, "changed");
+        };
+        const TAKEN: Deed = |from, to| {
+            CHANGED(from, to);
+            write(from, "theirs");
+        };
+        const IO: &str = "Input/output error";
+        for (what, error, done, left, messages) in [
+            ("refused", libc::EACCES, NOTHING, None, &[][..]),
+            ("unknown", libc::EIO, NOTHING, Some("old"), &[IO]),
+            // it is done, and only the answer got lost
+            ("done", libc::EIO, RENAMED, Some("old"), &[IO]),
+            ("known", libc::EIO, RENAMED, Some("old"), &[IO]),
+            ("unseen", libc::EIO, UNSEEN, Some("old"), &[IO]),
+            // it is removed by then, by somebody else or without an answer
+            ("gone", libc::EIO, GONE, None, &[]),
+            // it can't get its name back
+            (
+                "taken",
+                libc::EIO,
+                TAKEN,
+                Some("theirs"),
+                &["“notrash (copy)” now, because another", IO],
+            ),
+            (
+                "kept",
+                libc::EIO,
+                CHANGED,
+                None,
+                &["may be called “.notrash.cockpit-", IO],
+            ),
+        ] {
+            for act in ["replace", "move", "delete"] {
+                if act == "replace" && what == "gone" {
+                    continue; // (that it couldn't be removed is what it says)
+                }
+                let case = format!("{what} {act}");
+                let is_missed = what == "gone" && act == "delete";
+                let messages = if is_missed {
+                    &["No such file"][..]
+                } else {
+                    messages
+                };
+                let t = TempDir::new("hidden");
+                let dir = t.p("sshfs");
+                ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+                let [item, new] = ["notrash", "new"].map(|name| dir.join(name));
+                write(&item, "old");
+                write(&new, "new");
+                let was = Ident::lstat(&item).unwrap();
+                let (shared, ctx) = (Shared::default(), egui::Context::default());
+                let mut r = test_runner(&shared, &ctx);
+                let copy = r.copy_tree(&item, &t.p("copy"), true);
+                ANSWERS.lock().unwrap().push((item.clone(), error, done));
+                // (sshfs still knows the item by its old name)
+                let kept = [("kept", libc::EIO), ("known", libc::EEXIST)];
+                if let Some((_, error)) = kept.iter().find(|(case, _)| *case == what) {
+                    let kept = (item.clone(), *error, 1);
+                    KEPT_NAMES.lock().unwrap().push(kept);
+                }
+                let is_done = match act {
+                    "replace" => match r.swap_in(&new, &item, &was, true) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            r.io_err(&item, &e);
+                            false
+                        }
+                    },
+                    "move" => r.finish_move(&item, &copy.man, &t.p("copy")),
+                    _ => {
+                        r.selected.insert(item.clone(), Some(was));
+                        r.delete_all(std::slice::from_ref(&item));
+                        r.progressed
+                    }
+                };
+                assert_eq!(is_done, messages.is_empty(), "{case}");
+                let text = |p: &Path| fs::read_to_string(p).ok();
+                let left = left.or((is_done && act == "replace").then_some("new"));
+                assert_eq!(text(&item).as_deref(), left, "{case}");
+                let said: Vec<_> = r.st.errors.iter().map(|(_, why)| why).collect();
+                assert_eq!(said.len(), messages.len(), "{case}: {said:?}");
+                for part in messages {
+                    let is_said = said.iter().any(|why| why.contains(part));
+                    assert!(is_said, "{case}: {said:?}");
+                }
+                let items = fs::read_dir(&dir).unwrap().flatten().map(|e| e.path());
+                let is_changed = |p: &PathBuf| text(p).as_deref() == Some("changed");
+                let (hidden, items): (Vec<_>, Vec<_>) = items.partition(|p| is_temp_name(p));
+                let named = items.iter().filter(|p| is_changed(p)).count();
+                let is_hidden = hidden.iter().any(is_changed);
+                assert_eq!(
+                    (named, is_hidden),
+                    (usize::from(what == "taken"), what == "kept")
+                );
+                assert_eq!(hidden.len(), usize::from(is_hidden), "{case}");
+            }
+        }
+        // what is gone, but still known here, needs no removal
+        for kind in ["fuse.sshfs", "ext4"] {
+            let t = TempDir::new("gone");
+            ident::tests::stand_in(t.0.clone(), kind);
+            let item = t.p("item");
+            write(&item, "old");
+            let (shared, ctx) = (Shared::default(), egui::Context::default());
+            let mut r = test_runner(&shared, &ctx);
+            let copy = r.copy_tree(&item, &t.p("copy"), true);
+            fs::rename(&item, t.p("seen")).unwrap();
+            let outdated = (item.clone(), t.p("seen"), usize::MAX);
+            ident::tests::OUTDATED.lock().unwrap().push(outdated);
+            assert!(r.finish_move(&item, &copy.man, &t.p("copy")), "{kind}");
+            assert!(r.st.errors.is_empty(), "{kind}: {:?}", r.st.errors);
+            r.delete_all(std::slice::from_ref(&item));
+            // (sshfs says so when it is asked for it)
+            let errors: Vec<_> = r.st.errors.iter().map(|(_, why)| why.as_str()).collect();
+            let gone = ["No such file or folder"];
+            let expected = if kind == "ext4" { &[][..] } else { &gone };
+            assert_eq!(errors, expected, "{kind}");
+            // but what can't be removed does
+            let kept = t.p("locked/kept");
+            write(&kept, "old");
+            let mode = |mode| fs::Permissions::from_mode(mode);
+            fs::set_permissions(t.p("locked"), mode(0o555)).unwrap();
+            if fs::rename(&kept, t.p("locked/x")).is_err() {
+                (r.st.errors, r.progressed) = (vec![], false);
+                r.delete_all(std::slice::from_ref(&kept));
+                assert_eq!(r.st.errors, [(kept.clone(), "Permission denied".into())]);
+                assert!(!r.progressed && read(&kept) == "old", "{kind}");
+            }
+            fs::set_permissions(t.p("locked"), mode(0o755)).unwrap();
         }
     }
 
