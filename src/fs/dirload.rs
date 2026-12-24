@@ -1102,6 +1102,9 @@ mod tests {
     fn plain_listing() {
         let t = TempDir::new("plain");
         tree(&t.0);
+        // (the process with that number is not Cockpit)
+        let leftover = ".top.txt.cockpit-1-7";
+        fs::write(t.0.join(leftover), b"123").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
@@ -1124,8 +1127,17 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            vec![".hidden", "a", "dangling", "node_modules", "top.txt"]
+            vec![
+                ".hidden",
+                leftover,
+                "a",
+                "dangling",
+                "node_modules",
+                "top.txt"
+            ]
         );
+        let hidden = listing.entries.iter().filter(|e| e.hidden);
+        assert_eq!(hidden.map(|e| &*e.name).collect::<Vec<_>>(), [".hidden"]);
         let dangling = listing
             .entries
             .iter()

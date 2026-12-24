@@ -70,6 +70,8 @@ First public version (0.1.0), not yet tagged.
 
 ### Fixed
 
+- A copied file or folder gets its name once it is whole. A crash used to leave a part of it
+  behind that looked finished. What a crash leaves under a temporary name is shown now.
 - Several windows no longer overwrite each other's options, bookmarks and folder views, and only
   the first one saves its tabs. A damaged settings file is copied aside and replaced by its
   backup instead of the defaults.

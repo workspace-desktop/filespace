@@ -5298,6 +5298,11 @@ mod tests {
         symlink(&phone, t.p("link")).unwrap();
         assert!(names_matter(&phone) && names_matter(&t.p("link")));
         assert!(!names_matter(&t.p("gvfs")));
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        for folder in [false, true] {
+            assert!(!r.can_rename(&phone, folder) && r.can_rename(&t.p("gvfs"), folder));
+        }
     }
 
     #[test]
@@ -5336,6 +5341,11 @@ mod tests {
             fs::remove_file(dst.join("g")).unwrap();
             write(&t.p("src/g"), "other");
         }
+        KEPT_NAMES.lock().unwrap().push(t.p("src/f (copy)"));
+        let sources = vec![t.p("src/f")];
+        let d = run(&mut s, OpRequest::Duplicate { sources });
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert_eq!(fs::read_dir(t.p("src")).unwrap().count(), 2);
     }
 
     // ----- 12. extended attributes -----------------------------------------------------------------
