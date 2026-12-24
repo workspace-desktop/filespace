@@ -3,7 +3,7 @@
 //! Everything here is a thin, side-effect-explicit wrapper over `lstat`/libc calls.
 
 use std::collections::HashMap;
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
@@ -395,11 +395,66 @@ pub struct LastLook {
     lists: HashMap<PathBuf, List>,
 }
 
-/// The numbers of the items in a folder.
+/// The items in a folder.
 struct List {
+    /// Their numbers, by name.
     numbers: HashMap<OsString, u64>,
+    /// When some of them had last changed before that, by number.
+    changed: HashMap<u64, (i64, i64)>,
     asked: Instant,
     took: Duration,
+}
+
+impl List {
+    /// Read it, after a look at `item`. `old` is an earlier list of this folder.
+    fn of(dir: &Path, item: &fs::Metadata, old: Option<List>) -> io::Result<List> {
+        let asked = Instant::now();
+        let mut changed = HashMap::new();
+        if let Some(old) = old {
+            // This seems to be about several items here, and one list should do for as many as possible.
+            // (There can be very many of them, so looking at them takes no longer than the last list did.)
+            changed = old.changed;
+            for other in fs::read_dir(dir)?.flatten() {
+                if asked.elapsed() > old.took {
+                    break;
+                }
+                let is_new = !changed.contains_key(&other.ino());
+                if is_new
+                    && other.file_type().is_ok_and(|kind| !kind.is_dir())
+                    && let Ok(m) = other.metadata()
+                {
+                    changed.insert(m.ino(), last_change(&m));
+                }
+            }
+        }
+        changed.insert(item.ino(), last_change(item));
+        // (With the mount option `nocto`, the server isn't asked for the folder's state when that is opened.)
+        look_anew(&dir.join("."))?;
+        let number = |item: io::Result<fs::DirEntry>| item.map(|i| (i.file_name(), i.ino()));
+        let numbers = fs::read_dir(dir)?.map(number).collect::<io::Result<_>>()?;
+        #[cfg(test)]
+        tests::refreshed(dir);
+        Ok(List {
+            numbers,
+            changed,
+            asked,
+            took: asked.elapsed(),
+        })
+    }
+
+    /// Does `item` still have this name? If it had lost it since then, it would have changed as well. (Only
+    /// FAT drives don't note that. The folder's own time doesn't tell: along with a promise like the one
+    /// below, Linux 7.1 goes by what it knew before, or by the clock of this computer.)
+    fn goes_for(&self, name: &OsStr, item: &fs::Metadata) -> bool {
+        let number = item.ino();
+        let changed = self.changed.get(&number);
+        self.numbers.get(name) == Some(&number) && changed == Some(&last_change(item))
+    }
+}
+
+/// When the item itself last changed, which includes its names.
+fn last_change(m: &fs::Metadata) -> (i64, i64) {
+    (m.ctime(), m.ctime_nsec())
 }
 
 impl LastLook {
@@ -439,42 +494,35 @@ impl LastLook {
     /// before that and saved the next version under the old name. Only the list of the folder shows it.
     fn by_list(&mut self, p: &Path, mut now: fs::Metadata) -> io::Result<fs::Metadata> {
         let (dir, name) = (p.parent().unwrap_or(p), p.file_name().unwrap_or_default());
-        let mut listed = None;
+        // (A list is used again for a while, so that they take a twentieth of the time at most.)
+        let is_new = |list: &List| list.asked.elapsed() < list.took * 20;
+        let mut list = self.lists.remove(dir);
+        let known = list.as_ref().filter(|list| is_new(list));
+        let mut is_right = known.is_some_and(|list| list.goes_for(name, &now));
         for _ in 0..3 {
-            // (A list is used again for a while, so that it takes a twentieth of the time at most. What
-            // changes meanwhile is found by asking for the name, unless the old file is opened just then.)
-            let is_new = |list: &List| list.asked.elapsed() < list.took * 20;
-            if !self.lists.get(dir).is_some_and(is_new) {
-                let asked = Instant::now();
-                let number =
-                    |item: io::Result<fs::DirEntry>| item.map(|i| (i.file_name(), i.ino()));
-                let numbers = fs::read_dir(dir)?.map(number).collect::<io::Result<_>>()?;
-                #[cfg(test)]
-                tests::refreshed(dir);
-                let took = asked.elapsed();
-                self.lists.retain(|_, list| is_new(list));
-                let list = List {
-                    numbers,
-                    asked,
-                    took,
-                };
-                self.lists.insert(dir.to_path_buf(), list);
+            if is_right {
+                break;
             }
-            listed = self.lists[dir].numbers.get(name).copied();
-            if listed == Some(now.ino()) {
-                return Ok(now);
-            }
+            let new = List::of(dir, &now, list)?;
             // The list can be out of date as well. A new one usually corrects the name, too.
-            self.lists.remove(dir);
             ask_by_name(p)?;
             now = look_anew(p)?;
+            is_right = new.goes_for(name, &now);
+            list = Some(new);
         }
-        match listed {
-            None => Ok(now), // (deleted by now, or a server for which A is the same as a)
-            Some(_) => Err(io::Error::other(
-                "Another computer has saved a newer version, which this one doesn't see yet; try again later",
-            )),
+        // (not there: deleted by now, or a server for which A is the same as a)
+        let listed = list.as_ref().and_then(|list| list.numbers.get(name));
+        let is_listed = listed.is_some();
+        self.lists.retain(|_, list| is_new(list));
+        if let Some(list) = list {
+            self.lists.insert(dir.to_path_buf(), list);
         }
+        if !is_right && is_listed {
+            return Err(io::Error::other(
+                "This item has just changed, maybe on another computer; try again later",
+            ));
+        }
+        Ok(now)
     }
 }
 
@@ -905,6 +953,24 @@ pub mod tests {
             *times -= 1;
         }
         all.retain(|(_, _, times)| *times > 0);
+        drop(all);
+        let deeds = MEANWHILE.lock().unwrap().clone();
+        for (name, done) in deeds.iter().filter(|(name, _)| name.parent() == Some(p)) {
+            done(name);
+        }
+    }
+
+    /// Stand in for what another computer does to a file each time its folder is listed.
+    static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
+    type Deed = (PathBuf, fn(&Path));
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// Have all lists used again, as if they had taken long.
+    pub fn keep_lists(look: &mut LastLook) {
+        for list in look.lists.values_mut() {
+            list.took = LONG;
+        }
     }
 
     #[test]
@@ -945,33 +1011,117 @@ pub mod tests {
             let other = other.ok_or(ErrorKind::NotFound);
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
         }
-        // a list is used for some time, and not believed if it doesn't agree
-        let dir = temp.path().join("nfs41");
+    }
+
+    #[test]
+    fn a_list_goes_for_files_that_have_not_changed_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("nfs");
+        stand_in(dir.clone(), "nfs4");
+        fs::create_dir_all(dir.join("folder")).unwrap();
         let mut look = LastLook::default();
         look.at(&dir.join("folder")).unwrap();
         assert!(look.lists.is_empty());
-        const LONG: Duration = Duration::from_secs(60);
-        let list = |numbers, took| List {
-            numbers,
-            asked: Instant::now(),
-            took,
-        };
-        let old = list(HashMap::new(), Duration::ZERO);
-        look.lists.insert(temp.path().to_path_buf(), old);
-        for (name, took, is_kept) in [
-            ("a", LONG, true),
-            ("a~", LONG, false),
-            ("a", Duration::ZERO, false),
+
+        let a = dir.join("a");
+        fs::write(&a, "").unwrap();
+        let now = fs::symlink_metadata(&a).unwrap();
+        let (number, changed) = (Some(now.ino()), Some(last_change(&now)));
+        let earlier = changed.map(|(sec, nsec)| (sec - 1, nsec));
+        for (number, changed, took, is_used) in [
+            (number, changed, LONG, true),
+            (number, changed, Duration::ZERO, false),
+            (number, earlier, LONG, false),
+            (number, None, LONG, false),
+            (Some(1), changed, LONG, false),
+            (None, changed, LONG, false),
         ] {
-            let numbers =
-                ["a", "a~"].map(|name| (name.into(), look_anew(&dir.join("a")).unwrap().ino()));
-            let numbers = HashMap::from(numbers);
-            look.lists.insert(dir.clone(), list(numbers, took));
-            let number = fs::symlink_metadata(dir.join(name)).unwrap().ino();
-            assert_eq!(look.at(&dir.join(name)).unwrap().ino(), number);
-            assert_eq!(look.lists[&dir].took == took, is_kept);
+            let list = |took| List {
+                numbers: number
+                    .map(|number| ("a".into(), number))
+                    .into_iter()
+                    .collect(),
+                changed: changed
+                    .map(|changed| (now.ino(), changed))
+                    .into_iter()
+                    .collect(),
+                asked: Instant::now(),
+                took,
+            };
+            look.lists.insert(temp.path().into(), list(Duration::ZERO));
+            look.lists.insert(dir.clone(), list(took));
+            let asked = look.lists[&dir].asked;
+            assert_eq!(look.at(&a).unwrap().ino(), now.ino());
+            let case = (number, changed, took);
+            assert_eq!(look.lists[&dir].asked == asked, is_used, "{case:?}");
+            assert_eq!(look.lists.len(), 1, "{case:?}");
         }
-        assert_eq!(look.lists.len(), 1);
+
+        // the second list is good for all files there, if there is time for a look at them
+        for name in ["b", "c", "d"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        for (took, lists, seen) in [(LONG, 2, 4), (Duration::ZERO, 4, 2)] {
+            let (mut look, mut count) = (LastLook::default(), 0);
+            for name in ["a", "b", "c", "d"] {
+                look.at(&dir.join(name)).unwrap();
+                let list = look.lists.get_mut(&dir).unwrap();
+                count += usize::from(list.took != took);
+                list.took = took;
+                if name == "b" {
+                    assert_eq!(list.changed.len(), seen, "{took:?}");
+                }
+            }
+            assert_eq!(count, lists, "{took:?}");
+        }
+
+        // Another computer saves a file with a backup, and this one doesn't see that until it lists the
+        // folder again. (What a drive's clock says can be some milliseconds old.)
+        const TICK: Duration = Duration::from_millis(20);
+        let save = |p: &Path| {
+            let old = p.with_extension("old");
+            if !old.exists() {
+                fs::rename(p, &old).unwrap();
+                std::thread::sleep(TICK);
+                fs::write(p, "new").unwrap();
+                OUTDATED.lock().unwrap().push((p.to_path_buf(), old, 1));
+            }
+        };
+        for is_meanwhile in [false, true] {
+            let p = dir.join(format!("saved {is_meanwhile}"));
+            fs::write(&p, "").unwrap();
+            let mut look = LastLook::default();
+            look.at(&a).unwrap();
+            keep_lists(&mut look);
+            if is_meanwhile {
+                MEANWHILE.lock().unwrap().push((p.clone(), save));
+            }
+            look.at(&dir.join("b")).unwrap();
+            keep_lists(&mut look);
+            save(&p);
+            assert_eq!(look.at(&p).unwrap().len(), 3, "{p:?}");
+        }
+        // it can also write to the same file, once or all the time
+        let [written, log] = ["written", "log"].map(|name| dir.join(name));
+        for p in [&written, &log] {
+            fs::write(p, "").unwrap();
+        }
+        let write = |p: &Path| {
+            std::thread::sleep(TICK);
+            if p.ends_with("log") || fs::metadata(p).unwrap().len() == 0 {
+                fs::write(p, "new").unwrap();
+            }
+        };
+        for p in [&written, &log] {
+            MEANWHILE.lock().unwrap().push((p.clone(), write));
+        }
+        assert_eq!(LastLook::default().at(&written).unwrap().len(), 3);
+        assert!(LastLook::default().at(&log).is_err());
+        // (the drive is asked about the folder right before that is listed)
+        let gone = (dir.clone(), temp.path().join("gone"), usize::MAX);
+        OUTDATED.lock().unwrap().push(gone);
+        let error = LastLook::default().at(&a).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
     }
 
     fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {

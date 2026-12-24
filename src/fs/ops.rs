@@ -5648,20 +5648,21 @@ pub mod tests {
             write(&moved, "old");
             write(&new, "old");
             let copy = r.copy_tree(&moved, &t.p("copy"), true);
+            ident::tests::keep_lists(&mut r.last_look);
             save(&moved, 1);
-            r.last_look = Default::default();
             assert!(!r.finish_move(&moved, &copy.man, &t.p("copy")));
             assert_eq!(r.st.errors.len(), 1, "{kind}");
             assert!(r.st.errors[0].1.starts_with("Changed after"));
-            for (times, why) in [(1, CHANGED_MSG), (usize::MAX, "doesn't see yet")] {
+            for (times, why) in [(1, CHANGED_MSG), (usize::MAX, "maybe on another")] {
                 if times > 1 && kind != "nfs4" {
                     continue; // (sshfs knows after the first time)
                 }
                 write(&deleted, "old");
                 let selected = Ident::lstat(&deleted).ok();
                 r.selected.insert(deleted.clone(), selected);
+                r.last_look.at(&deleted).unwrap();
+                ident::tests::keep_lists(&mut r.last_look);
                 save(&deleted, times);
-                r.last_look = Default::default();
                 r.delete_all(std::slice::from_ref(&deleted));
                 assert!(r.st.errors.last().unwrap().1.contains(why), "{kind}");
                 assert_eq!(read(&deleted), "new", "{kind}");
@@ -5673,6 +5674,8 @@ pub mod tests {
             let [seen, old] = [t.p("notrash.old"), taken.clone()];
             fs::hard_link(&old, &seen).unwrap();
             let old = Ident::lstat(&old).unwrap();
+            r.last_look.at(&taken).unwrap();
+            ident::tests::keep_lists(&mut r.last_look);
             MEANWHILE
                 .lock()
                 .unwrap()
