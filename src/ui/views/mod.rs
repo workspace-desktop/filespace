@@ -739,7 +739,15 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 _ => false,
             };
             if !ctx.input(|i| i.events.iter().any(escape)) {
-                ctx.memory_mut(|m| m.request_focus(id));
+                let tab = ctx.input(|i| i.key_pressed(Key::Tab));
+                ctx.memory_mut(|m| {
+                    m.request_focus(id);
+                    // Tab on the last widget of the dialog gives the keyboard to the next one that
+                    // asks for it, which can be the first of the window now.
+                    if !tab {
+                        m.interested_in_focus(id, egui::LayerId::background());
+                    }
+                });
                 state.store(ctx, id);
             }
         } else {

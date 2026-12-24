@@ -1012,6 +1012,33 @@ fn keys_are_for_the_dialog_in_front() {
     }
     passes.set(1);
 
+    // Tab on the only button of a dialog lets go of it and looks for another widget, also after the
+    // dialog. (In the second pass that is the button again.)
+    for most in [1, 2] {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("ne"));
+        open(&mut app);
+        for has_it in [true, most == 2] {
+            frame(&mut app, None);
+            frame(&mut app, Some(press(Key::Tab)));
+            assert_eq!(ctx.memory(|m| m.focused()).is_some(), has_it, "{most}");
+        }
+        close(&mut app);
+        for event in [None, text("w"), None] {
+            assert!(frame(&mut app, event).is_empty(), "{most}");
+        }
+        let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+        assert_eq!(name.as_deref(), Some("new.txt"), "{most}");
+        frame(&mut app, None);
+    }
+    passes.set(1);
+
     // nor does a name end whose row goes out of sight behind a dialog
     app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
         path: last.clone(),
