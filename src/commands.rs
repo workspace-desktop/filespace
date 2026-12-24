@@ -308,8 +308,8 @@ pub enum Action {
         dest_dir: PathBuf,
         offer: Option<crate::native_dnd::DropOffer>,
     },
-    /// Set the execute bit on the AppImage that was confirmed (unchanged since), then run it.
-    RunAppImage(PathBuf, crate::fs::launch::FileStamp),
+    /// Set the execute bit on the program that was confirmed (unchanged since), then run it.
+    EnableAndRun(PathBuf, crate::fs::launch::FileStamp),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),

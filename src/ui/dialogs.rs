@@ -162,7 +162,10 @@ pub(super) fn accent_button(
 fn is_destructive(title: &str, then: &Action) -> bool {
     matches!(
         then,
-        Action::DeletePaths(_) | Action::TrashPaths(_) | Action::RunProgram(_)
+        Action::DeletePaths(_)
+            | Action::TrashPaths(_)
+            | Action::RunProgram(_)
+            | Action::EnableAndRun(..)
     ) || title.to_lowercase().contains("delete")
 }
 

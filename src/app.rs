@@ -1552,43 +1552,32 @@ impl CockpitApp {
         if !self.answers(p) {
             return;
         }
-        // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
-        if launch::is_appimage(p) && !launch::is_executable(p) {
-            let Some(id) = launch::file_id(p) else {
-                self.toast_err(format!("Could not open {} as a regular file", p.display()));
+        let (what, then) = match launch::open_default(p, &self.user.approved_programs) {
+            Ok(None) => return,
+            Ok(Some(launch::Ask::Run(stamp))) => ("is a program.", Action::RunProgram(stamp)),
+            Ok(Some(launch::Ask::EnableAndRun(id))) => (
+                "is a program, but not marked as executable yet. Cockpit will mark it first.",
+                Action::EnableAndRun(p.to_path_buf(), id),
+            ),
+            Err(e) => {
+                self.toast_err(format!("Could not open {}: {e}", p.display()));
                 return;
-            };
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.egui_ctx.request_repaint();
-            self.prompts.push_back(Dialog::Confirm {
-                title: "Run AppImage".into(),
-                message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Action::RunAppImage(p.to_path_buf(), id),
-                enter: false,
-            });
-            return;
-        }
-        match launch::open_default(p, &self.user.approved_programs) {
-            Ok(None) => {}
-            Ok(Some(stamp)) => {
-                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-                self.egui_ctx.request_repaint();
-                // (queued: several programs opened together are asked about one after another)
-                self.prompts.push_back(Dialog::Confirm {
-                    title: "Run Program".into(),
-                    message: format!(
-                        "\u{201c}{name}\u{201d} is a program. It will run with access to everything your account can reach.\n\n\
-                         Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
-                    ),
-                    then: Action::RunProgram(stamp),
-                    enter: false,
-                });
             }
-            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
-        }
+        };
+        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        // (with line breaks in it, the question could seem to say something else)
+        let name = name.replace(char::is_control, "\u{fffd}");
+        self.egui_ctx.request_repaint();
+        // (queued: several programs opened together are asked about one after another)
+        self.prompts.push_back(Dialog::Confirm {
+            title: "Run Program".into(),
+            message: format!(
+                "\u{201c}{name}\u{201d} {what} It will run with access to everything your account can reach.\n\n\
+                 Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
+            ),
+            then,
+            enter: false,
+        });
     }
 
     /// Open the next question that came up by itself, once no other is on the screen.
@@ -1913,11 +1902,11 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::RunAppImage(p, id) => {
+            Action::EnableAndRun(p, id) => {
                 if !self.answers(&p) {
                     return;
                 }
-                match launch::run_appimage(&p, id) {
+                match launch::enable_and_run(&p, id) {
                     Ok(Some(stamp)) => {
                         self.user.approved_programs.approve(stamp);
                         self.user_dirty = true;
@@ -3698,3 +3687,7 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
 #[cfg(test)]
 #[path = "app/refresh_tests.rs"]
 mod refresh_tests;
+
+#[cfg(test)]
+#[path = "app/program_tests.rs"]
+mod program_tests;
