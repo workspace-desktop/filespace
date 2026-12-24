@@ -1867,15 +1867,11 @@ impl<'a> Runner<'a> {
                 at,
             };
         }
-        if !self.finish_move(src, &out.man, dst) {
-            // the data is now split between both places: no automatic undo for this item
-            return Placed {
-                complete: false,
-                at,
-            };
-        }
+        let complete = self.finish_move(src, &out.man, dst);
+        // (Both places have a part of it if some of the original could not be removed. Undo leaves it
+        // as it is then, but has to know about it to say so.)
         self.undo_moves.push((dst.to_path_buf(), self.named(src)));
-        Placed { complete: true, at }
+        Placed { complete, at }
     }
 
     /// An item appeared at `dst` since we looked: go through conflict resolution again.
@@ -2055,20 +2051,16 @@ impl<'a> Runner<'a> {
             }
         };
         self.progressed = true;
+        let mut complete = true;
         if mv {
-            if !self.finish_move(src, &out.man, dst) {
-                return Placed {
-                    complete: false,
-                    at: Some(dst.to_path_buf()),
-                };
-            }
-            self.undo_moves.push((dst.to_path_buf(), self.named(src)));
+            complete = self.finish_move(src, &out.man, dst);
+            self.undo_moves.push((dst.to_path_buf(), self.named(src))); // (as in `place_new`)
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
             self.note_created(dst);
         }
         Placed {
-            complete: true,
+            complete,
             at: Some(dst.to_path_buf()),
         }
     }
@@ -2872,7 +2864,11 @@ impl<'a> Runner<'a> {
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
             } else if exists_nofollow(&to) {
-                self.err(cur, format!("“{}” already exists", display_name(orig)));
+                let folder = display_name(orig.parent().unwrap_or(orig));
+                self.err(
+                    cur,
+                    format!("Left here, because “{folder}” has an item with its name"),
+                );
             } else if !exists_nofollow(cur) {
                 self.err(cur, "No such file or folder");
             } else if self.verify(cur, true) {
@@ -5103,6 +5099,63 @@ pub mod tests {
         assert!(!ident::open_for_writing(&t.p("download")));
     }
 
+    /// Some of the original could not be removed, so both places have a part of it.
+    #[test]
+    fn undo_says_that_it_leaves_what_was_only_moved_in_part() {
+        let shm = Path::new("/dev/shm");
+        let t = TempDir::new("inpart");
+        if !shm.is_dir() || fs::metadata(shm).unwrap().dev() == fs::metadata(&t.0).unwrap().dev() {
+            return; // no second filesystem available
+        }
+        let other = tempfile::tempdir_in(shm).unwrap();
+        let mode = |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode));
+        for (name, answers) in [
+            ("new", &[][..]),
+            ("old", &[(ConflictChoice::Overwrite, false)][..]),
+        ] {
+            let (from, to) = (other.path().join(name), t.p(name)); // (the tests' Trash is next to `t`)
+            write(&from.join("a"), "A");
+            write(&from.join("locked/b"), "B");
+            if !answers.is_empty() {
+                write(&to, "replaced");
+            }
+            mode(&from.join("locked"), 0o555).unwrap();
+            if File::create(from.join("locked/probe")).is_ok() {
+                return; // running as root: permissions are not enforced
+            }
+            let mut s = svc();
+            let id = s.submit(OpRequest::Move {
+                sources: vec![from.clone()],
+                dest_dir: t.0.clone(),
+            });
+            let d = wait_with(&mut s, id, answers);
+            assert_eq!(d.state, JobState::Partial, "{name}");
+            assert!(!from.join("a").exists() && from.join("locked/b").exists());
+            let undo = d.undo.expect("nothing to undo");
+            let id = s.undo(undo.clone());
+            let d = wait_with(&mut s, id, &[]);
+            let folder = display_name(other.path());
+            let said = format!("Left here, because “{folder}” has an item with its name");
+            assert_eq!(d.status.errors[0], (to.clone(), said), "{name}");
+            assert!(
+                matches!(d.state, JobState::Failed(_)),
+                "{name} {:?}",
+                d.state
+            );
+            assert_eq!(read(&to.join("a")) + &read(&to.join("locked/b")), "AB");
+            // without the rest of the original, all of it comes back
+            for p in [&from, &to] {
+                mode(&p.join("locked"), 0o755).unwrap();
+            }
+            fs::remove_dir_all(&from).unwrap();
+            let id = s.undo(undo);
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(d.state, JobState::Completed, "{name} {:?}", d.status.errors);
+            assert_eq!(read(&from.join("a")) + &read(&from.join("locked/b")), "AB");
+            assert_eq!(to.exists(), !answers.is_empty());
+        }
+    }
+
     #[test]
     fn cancel_while_awaiting_decision() {
         let t = TempDir::new("cancel");
@@ -6960,17 +7013,20 @@ pub mod tests {
         assert!(!to.join("sub/new").exists());
 
         // a file that another program still writes to stays, and so do the folders that it is in
-        let open = from.join("sub/whole/one");
-        let writer = OpenOptions::new().append(true).open(&open).unwrap();
-        let id = start(&mut s);
-        let d = wait_with(&mut s, id, &answers);
-        let [(at, why)] = &d.status.errors[..] else {
-            panic!("{:?}", d.status.errors);
-        };
-        assert_eq!(*at, open);
-        assert!(why.contains("still writing"), "{why}");
-        assert!(open.exists() && !from.join("both").exists());
-        drop(writer);
+        for open in ["sub/whole/one", "sub/both"].map(|file| from.join(file)) {
+            fs::remove_dir_all(&to).unwrap();
+            write(&open, "");
+            let writer = OpenOptions::new().append(true).open(&open).unwrap();
+            let id = start(&mut s);
+            let d = wait_with(&mut s, id, &answers);
+            let [(at, why)] = &d.status.errors[..] else {
+                panic!("{:?}", d.status.errors);
+            };
+            assert_eq!(*at, open);
+            assert!(why.contains("still writing"), "{why}");
+            assert!(open.exists() && !from.join("both").exists());
+            drop(writer);
+        }
     }
 
     /// Someone who may change the folder around a merged one, or that one itself, puts something else

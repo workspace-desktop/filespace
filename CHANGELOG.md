@@ -91,6 +91,8 @@ First public version (0.1.0), not yet tagged.
 - Copies from an NFS 4 drive with access lists no longer end with a warning for each file.
 - Nothing stays behind when Compress is canceled. `zip` used to leave an unfinished file in the folder.
 - A huge record in the Trash of a shared drive no longer fills the memory.
+- If a move to another drive could not remove all of the original, Undo says that it leaves this
+  item where it is. It used to report success, or to undo the operation before.
 - Properties changes one permission at a time and leaves alone what another program has changed
   meanwhile. It no longer changes another file that has got the name of the one shown.
 - Several windows no longer overwrite each other's options, bookmarks and folder views, and only

@@ -812,11 +812,16 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         disturbed || !status.errors.iter().chain(&d.status.errors).any(not_kept),
         "{log}\n  PERMISSIONS NOT KEPT"
     );
-    let clean = status.state == JobState::Completed && d.state == JobState::Completed;
-    // (what was replaced for good can't come back)
-    if clean && gone.is_empty() && !disturbed {
+    // Undo is only done if everything is as it was before, also after an operation that was canceled or
+    // failed in part. (What was replaced for good can't come back.)
+    if d.state == JobState::Completed && !disturbed {
         count.exactly_undone += 1;
-        let (a, b) = (outside_trash(&before), outside_trash(&undone));
+        let kept = |tree: &Tree| {
+            let mut tree = outside_trash(tree);
+            tree.retain(|p, _| !gone.iter().any(|g| p.starts_with(g)));
+            tree
+        };
+        let (a, b) = (kept(&before), kept(&undone));
         let differs: Vec<_> = a
             .iter()
             .filter(|(p, i)| b.get(*p) != Some(i))
