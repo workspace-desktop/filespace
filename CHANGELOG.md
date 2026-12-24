@@ -114,6 +114,8 @@ First public version (0.1.0), not yet tagged.
   selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - A damaged `file://` address on the command line no longer ends Cockpit.
 - On a Workspace desktop whose windows are light, Cockpit is light as well.
+- In a narrow panel, the buttons above and below the files no longer cover each other. Those that
+  don't fit are left out; the view button and the panel menu are always there.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
 - On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),

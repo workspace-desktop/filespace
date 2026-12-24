@@ -19,7 +19,7 @@ use crate::ui::{
 use crate::workspace::{Destination, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Rect, Response,
+    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
@@ -855,66 +855,16 @@ fn crumbs(loc: &Path) -> Vec<Crumb> {
     out
 }
 
-fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
-    let theme = sh.theme;
-    let tid = tab.id;
-    let cy = rect.center().y;
-    let mut x = rect.left() + 8.0;
-    let mut next = |w: f32| {
-        let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, BUTTON));
-        x += w + 2.0;
-        r
-    };
-
-    let r = next(BUTTON);
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_back", tid)),
-        ph::ARROW_LEFT,
-        tab.can_back(),
-        false,
-        theme,
-    );
-    if tip(b, sh, "Back", Some(CommandId::GoBack)).clicked() {
-        sh.run(CommandId::GoBack);
-    }
-    let r = next(BUTTON);
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_fwd", tid)),
-        ph::ARROW_RIGHT,
-        tab.can_forward(),
-        false,
-        theme,
-    );
-    if tip(b, sh, "Forward", Some(CommandId::GoForward)).clicked() {
-        sh.run(CommandId::GoForward);
-    }
-    let r = next(BUTTON);
-    let can_up = tab.location.parent().is_some();
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_up", tid)),
-        ph::ARROW_UP,
-        can_up,
-        false,
-        theme,
-    );
-    if tip(b, sh, "Up", Some(CommandId::GoUp)).clicked() {
-        sh.run(CommandId::GoUp);
-    }
-    let r = next(22.0);
+/// The button for the locations that this tab has been at.
+fn recent_locations(ui: &mut Ui, tab: &Tab, sh: &mut Shared, r: Rect) {
     let hist = icon_btn(
         ui,
         r,
-        Id::new(("hdr_hist", tid)),
+        Id::new(("hdr_hist", tab.id)),
         ph::CARET_DOWN,
         tab.history.len() > 1,
         false,
-        theme,
+        sh.theme,
     );
     let hist = tip(hist, sh, "Recent locations in this tab", None);
     menu::popup(egui::Popup::menu(&hist), |ui| {
@@ -948,6 +898,92 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
             }
         }
     });
+}
+
+/// The star that bookmarks the folder that is shown.
+fn bookmark_star(ui: &mut Ui, tab: &Tab, sh: &mut Shared, r: Rect) {
+    let theme = sh.theme;
+    let bookmarked = sh.user.is_bookmarked(&tab.location);
+    let sb = ui.interact(r, Id::new(("hdr_star", tab.id)), Sense::click());
+    {
+        let p = ui.painter();
+        if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
+            p.rect_filled(r, theme.round(6.0), c);
+        }
+        let (font, color) = if bookmarked {
+            (FontId::new(16.0, icons::fill_family()), theme.accent)
+        } else {
+            (
+                FontId::proportional(16.0),
+                if sb.hovered() {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+            )
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, ph::STAR, font, color);
+    }
+    let sb = tip(
+        sb,
+        sh,
+        if bookmarked {
+            "Remove bookmark"
+        } else {
+            "Bookmark this folder"
+        },
+        Some(CommandId::AddBookmark),
+    );
+    if sb.clicked() {
+        sh.act(if bookmarked {
+            Action::RemoveBookmark(tab.location.clone())
+        } else {
+            Action::AddBookmark(tab.location.clone())
+        });
+    }
+}
+
+fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
+    let theme = sh.theme;
+    let tid = tab.id;
+    let cy = rect.center().y;
+    let view_w = 58.0;
+    // The panel menu and the view button are always there. These get the room that is left.
+    let mut room = rect.width() - 16.0 - BUTTON - 6.0 - view_w;
+    let [up, back, star, forward, recent] = [BUTTON, BUTTON, BUTTON, BUTTON, 22.0].map(|w| {
+        room -= w + 2.0;
+        room >= 0.0
+    });
+    let mut x = rect.left() + 8.0;
+    let mut next = |w: f32| {
+        let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, BUTTON));
+        x += w + 2.0;
+        r
+    };
+
+    use CommandId::{GoBack, GoForward, GoUp};
+    for (command, is_shown) in [(GoBack, back), (GoForward, forward), (GoUp, up)] {
+        let (id, name, glyph, is_enabled) = match command {
+            GoBack => ("hdr_back", "Back", ph::ARROW_LEFT, tab.can_back()),
+            GoForward => ("hdr_fwd", "Forward", ph::ARROW_RIGHT, tab.can_forward()),
+            _ => (
+                "hdr_up",
+                "Up",
+                ph::ARROW_UP,
+                tab.location.parent().is_some(),
+            ),
+        };
+        if is_shown {
+            let id = Id::new((id, tid));
+            let b = icon_btn(ui, next(BUTTON), id, glyph, is_enabled, false, theme);
+            if tip(b, sh, name, Some(command)).clicked() {
+                sh.run(command);
+            }
+        }
+    }
+    if recent {
+        recent_locations(ui, tab, sh, next(22.0));
+    }
 
     // right side (right to left): panel menu, bookmark star, View & Sort button
     let menu_r = Rect::from_center_size(
@@ -955,14 +991,14 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         vec2(BUTTON, BUTTON),
     );
     let star_r = menu_r.translate(vec2(-(BUTTON + 2.0), 0.0));
+    let last_r = if star { star_r } else { menu_r };
     let mode = if tab.query.flatten {
         ViewMode::Details
     } else {
         tab.prefs.mode
     };
-    let view_w = 58.0;
     let view_r = Rect::from_center_size(
-        pos2(star_r.left() - 6.0 - view_w / 2.0, cy),
+        pos2(last_r.left() - 6.0 - view_w / 2.0, cy),
         vec2(view_w, BUTTON),
     );
 
@@ -1003,49 +1039,8 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         |ui| view_popover(ui, tab, sh),
     );
 
-    let bookmarked = sh.user.is_bookmarked(&tab.location);
-    let sb = ui.interact(star_r, Id::new(("hdr_star", tid)), Sense::click());
-    {
-        let p = ui.painter();
-        if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
-            p.rect_filled(star_r, theme.round(6.0), c);
-        }
-        let (font, color) = if bookmarked {
-            (FontId::new(16.0, icons::fill_family()), theme.accent)
-        } else {
-            (
-                FontId::proportional(16.0),
-                if sb.hovered() {
-                    theme.text
-                } else {
-                    theme.text_dim
-                },
-            )
-        };
-        p.text(
-            star_r.center(),
-            Align2::CENTER_CENTER,
-            ph::STAR,
-            font,
-            color,
-        );
-    }
-    let sb = tip(
-        sb,
-        sh,
-        if bookmarked {
-            "Remove bookmark"
-        } else {
-            "Bookmark this folder"
-        },
-        Some(CommandId::AddBookmark),
-    );
-    if sb.clicked() {
-        sh.act(if bookmarked {
-            Action::RemoveBookmark(tab.location.clone())
-        } else {
-            Action::AddBookmark(tab.location.clone())
-        });
+    if star {
+        bookmark_star(ui, tab, sh, star_r);
     }
     let mb = icon_btn(
         ui,
@@ -2090,6 +2085,108 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
 
 // ================================================================================== footer
 
+/// The buttons beside the filter box: as many as there is room for before `end`. Returns where
+/// they end.
+fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f32) -> f32 {
+    let theme = sh.theme;
+    let tid = tab.id;
+    let mut x = at.x;
+    let mut slot = || {
+        let r = Rect::from_center_size(pos2(x + 15.0, at.y), vec2(30.0, 28.0));
+        let fits = r.right() + 4.0 <= end;
+        x += if fits { 32.0 } else { 0.0 };
+        fits.then_some(r)
+    };
+    let Some(r) = slot() else { return x };
+    let b = icon_btn(
+        ui,
+        r,
+        Id::new(("f_expand", tid)),
+        ph::TREE_STRUCTURE,
+        true,
+        tab.query.flatten,
+        theme,
+    );
+    if tip(
+        b,
+        sh,
+        "Expand: search all subfolders",
+        Some(CommandId::ToggleExpand),
+    )
+    .clicked()
+    {
+        sh.run(CommandId::ToggleExpand);
+    }
+    let types_on = tab.query.types.is_some();
+    let Some(r) = slot() else { return x };
+    let tb = icon_btn(
+        ui,
+        r,
+        Id::new(("f_types", tid)),
+        ph::FUNNEL,
+        true,
+        types_on,
+        theme,
+    );
+    let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
+    egui::Popup::from_toggle_button_response(&tb)
+        .style(menu::style)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(280.0)
+        .show(|ui| type_popup(ui, tab, sh));
+    let Some(r) = slot() else { return x };
+    let fb = icon_btn(
+        ui,
+        r,
+        Id::new(("f_folders", tid)),
+        ph::FOLDER,
+        true,
+        !tab.query.show_folders,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_folders {
+            "Hide folders"
+        } else {
+            "Show folders"
+        },
+        None,
+    )
+    .clicked()
+    {
+        tab.query.show_folders = !tab.query.show_folders;
+        tab.visible_dirty = true;
+    }
+    let Some(r) = slot() else { return x };
+    let fb = icon_btn(
+        ui,
+        r,
+        Id::new(("f_files", tid)),
+        ph::FILE,
+        true,
+        !tab.query.show_files,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_files {
+            "Hide files"
+        } else {
+            "Show files"
+        },
+        None,
+    )
+    .clicked()
+    {
+        tab.query.show_files = !tab.query.show_files;
+        tab.visible_dirty = true;
+    }
+    x
+}
+
 fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: bool) {
     let theme = sh.theme;
     let tid = tab.id;
@@ -2199,97 +2296,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         }
     }
 
-    // ---------------------------------------------------------------- toggles
-    let mut x = fbox.right() + 6.0;
-    let mut slot = || {
-        let r = Rect::from_center_size(pos2(x + 15.0, cy), vec2(30.0, 28.0));
-        x += 32.0;
-        r
-    };
-    let b = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_expand", tid)),
-        ph::TREE_STRUCTURE,
-        true,
-        tab.query.flatten,
-        theme,
-    );
-    if tip(
-        b,
-        sh,
-        "Expand: search all subfolders",
-        Some(CommandId::ToggleExpand),
-    )
-    .clicked()
-    {
-        sh.run(CommandId::ToggleExpand);
-    }
-    let types_on = tab.query.types.is_some();
-    let tb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_types", tid)),
-        ph::FUNNEL,
-        true,
-        types_on,
-        theme,
-    );
-    let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
-    egui::Popup::from_toggle_button_response(&tb)
-        .style(menu::style)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(280.0)
-        .show(|ui| type_popup(ui, tab, sh));
-    let fb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_folders", tid)),
-        ph::FOLDER,
-        true,
-        !tab.query.show_folders,
-        theme,
-    );
-    if tip(
-        fb,
-        sh,
-        if tab.query.show_folders {
-            "Hide folders"
-        } else {
-            "Show folders"
-        },
-        None,
-    )
-    .clicked()
-    {
-        tab.query.show_folders = !tab.query.show_folders;
-        tab.visible_dirty = true;
-    }
-    let fb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_files", tid)),
-        ph::FILE,
-        true,
-        !tab.query.show_files,
-        theme,
-    );
-    if tip(
-        fb,
-        sh,
-        if tab.query.show_files {
-            "Hide files"
-        } else {
-            "Show files"
-        },
-        None,
-    )
-    .clicked()
-    {
-        tab.query.show_files = !tab.query.show_files;
-        tab.visible_dirty = true;
-    }
-    let left_end = x + 6.0;
+    let left_end = filter_buttons(ui, tab, sh, pos2(fbox.right() + 6.0, cy), rect.right()) + 6.0;
 
     // ---------------------------------------------------------------- right side (right to left)
     let mut rx = rect.right() - 10.0;

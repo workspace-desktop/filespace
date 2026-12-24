@@ -749,6 +749,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// However narrow a panel gets, its buttons stay beside each other and inside it.
+    #[test]
+    fn buttons_give_way_in_a_narrow_panel() {
+        use crate::config::{Config, UserData};
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = Config {
+            show_sidebar: false,
+            show_inspector: false,
+            ..Config::default()
+        };
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let user = UserData::default();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let clipboard = crate::fs::clipboard::FileClipboard::default();
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 16);
+        let mut ws = crate::workspace::Workspace::new(std::env::temp_dir(), Default::default());
+        let tab = ws.tab().id;
+
+        let above = [
+            "hdr_back", "hdr_fwd", "hdr_up", "hdr_hist", "hdr_view", "hdr_star", "hdr_menu",
+        ];
+        let below = ["filter", "f_expand", "f_types", "f_folders", "f_files"];
+        let mut before = 0;
+        for width in MIN_PANEL as usize..400 {
+            let width = width as f32;
+            // What was shown a frame ago still counts, so the first one is only for the width.
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 500.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (mut popup, mut actions) = (None, Vec::new());
+                    let mut sh = Shared {
+                        cfg: &cfg,
+                        user: &user,
+                        theme: &theme,
+                        dirs: &dirs,
+                        clipboard: &clipboard,
+                        templates: &[],
+                        mounts: &[],
+                        places: &[],
+                        assets: &mut assets,
+                        actions: &mut actions,
+                        open_popup: &mut popup,
+                        focused_panel: ws.focused,
+                    };
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| show(ui, &mut ws, &mut sh));
+                });
+                out.textures_delta.clear();
+            }
+            let mut n = 0;
+            for row in [&above[..], &below] {
+                let place = |name: &&'static str| {
+                    let shown = ctx.read_response(egui::Id::new((*name, tab)))?;
+                    Some((shown.rect.x_range(), *name))
+                };
+                let mut row: Vec<_> = row.iter().filter_map(place).collect();
+                row.sort_by(|a, b| a.0.min.total_cmp(&b.0.min));
+                n += row.len();
+                let mut end = 0.0;
+                for (at, name) in &row {
+                    assert!(
+                        at.min >= end,
+                        "{name} at {width} is on the one before: {row:?}"
+                    );
+                    end = at.max;
+                }
+                assert!(end <= width, "at {width}: {row:?}");
+                for name in ["hdr_up", "hdr_view", "hdr_menu", "filter"] {
+                    let is_there = row.iter().any(|(_, shown)| *shown == name);
+                    assert_eq!(is_there, above.contains(&name) == (row[0].1 != "filter"));
+                }
+            }
+            assert!(n >= before, "a wider panel has room for as much: {width}");
+            before = n;
+        }
+        assert_eq!(before, above.len() + below.len());
+    }
+
     /// The top tab strip is the window header: dragging empty space starts a window move,
     /// double-clicking toggles maximize, the window controls send their viewport commands, and
     /// a bottom split's strip is not part of the header.
