@@ -4034,7 +4034,9 @@ mod tests {
                 let over = AtomicBool::new(false);
                 let (d, was_first) = std::thread::scope(|scope| {
                     let other = scope.spawn(|| {
-                        while !is_copying() && !over.load(Ordering::Relaxed) {}
+                        while !is_copying() && !over.load(Ordering::Relaxed) {
+                            std::hint::spin_loop();
+                        }
                         let file = File::create_new(&name);
                         file.is_ok_and(|mut f| f.write_all(b"other").is_ok())
                     });
