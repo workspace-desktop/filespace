@@ -14,9 +14,12 @@
 //!   was selected"). A drive that takes long to answer holds up neither the window nor
 //!   cancelling the job: a thread of its own goes on reading, and the job waits for it.
 //! - **Never replace by accident.** Every rename that is not an explicit user-chosen overwrite
-//!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink / an exclusive
-//!   `mkdir` reservation on file systems without it); every copied file/folder is created
+//!   is a no-replace rename (`renameat2(RENAME_NOREPLACE)`, or link+unlink / an empty item that
+//!   reserves the name on file systems without it); every copied file/folder is created
 //!   exclusively.
+//! - **A name stands for a whole item.** A copy is made under a hidden temporary name and gets its
+//!   own once it is whole, so that a crash can't leave a part of it that looks finished. Where new
+//!   items can't be renamed, or need their name from the start, it is made in place.
 //! - **Receipts.** Only paths this job verifiably created (exclusive create succeeded) are
 //!   recorded as created / undoable.
 //! - **Cross-device move = copy, sync, verified cleanup.** The copy is fsynced (files and the
