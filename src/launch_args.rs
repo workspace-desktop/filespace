@@ -2,7 +2,7 @@ use crate::app::normalize;
 use crate::fs::clipboard::percent_decode;
 use crate::fs::mounts::look_each;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -70,6 +70,29 @@ fn without_dots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.into_iter().map(without).collect()
 }
 
+/// What the program prints instead of opening a window.
+pub fn answer(arg: &OsStr) -> Option<String> {
+    let version = concat!("filespace ", env!("CARGO_PKG_VERSION"));
+    match arg.to_str()? {
+        "-V" | "--version" => Some(version.into()),
+        "-h" | "--help" => Some(format!("{version}\n{HELP}")),
+        _ => None,
+    }
+}
+
+const HELP: &str = "\
+A fast, keyboard- and mouse-friendly file manager for Linux
+
+Usage: filespace [FOLDER | ADDRESS]
+       filespace --select FILE...
+
+  FOLDER         Open this folder instead of the last session
+  ADDRESS        Show a picture, video, stream or text from the web in the Inspector
+
+  --select       Open the folder that a file is in, and select it there
+  -h, --help     Print this help
+  -V, --version  Print the version";
+
 /// Accept plain paths and `file://` URIs (desktop launchers pass `%U`).
 pub fn arg_to_path(arg: OsString) -> PathBuf {
     let s = arg.to_string_lossy();
@@ -84,6 +107,17 @@ pub fn arg_to_path(arg: OsString) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_and_help_are_printed() {
+        let answer = |arg: &str| answer(arg.as_ref());
+        let version = answer("--version").unwrap();
+        assert_eq!(version, format!("filespace {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(answer("-V"), Some(version.clone()));
+        assert!(answer("--help").unwrap().starts_with(&version));
+        assert_eq!(answer("-h"), answer("--help"));
+        assert_eq!(answer("./--help"), None);
+    }
 
     #[test]
     fn a_folder_or_files_to_select() {
