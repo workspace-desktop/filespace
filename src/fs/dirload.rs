@@ -552,7 +552,7 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
         (None, false) => (&lmeta, kind_of(&lmeta)),
     };
     Some(Entry {
-        hidden: name.starts_with('.'),
+        hidden: crate::model::is_hidden(&name, &lmeta),
         kind,
         size: if kind == EntryKind::Dir {
             None
