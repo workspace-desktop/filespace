@@ -257,10 +257,7 @@ impl CockpitApp {
         {
             app.toast_err(err);
         }
-        let ids: Vec<TabId> = app.ws.all_tabs().map(|t| t.id).collect();
-        for id in ids {
-            app.load_tab(id);
-        }
+        app.load_all_probed();
         app
     }
 
@@ -289,6 +286,8 @@ impl CockpitApp {
                 self.refresh_tab(id);
             }
         }
+        // actions index listings through `visible`; bring it up to date with new listings first
+        self.recompute_visible();
         for _ in 0..8 {
             if self.actions.is_empty() {
                 break;
@@ -362,6 +361,7 @@ impl CockpitApp {
         if !(refresh && tab.listing.state == ScanState::Done && !tab.query.flatten) {
             tab.listing.state = ScanState::Loading;
         }
+        tab.rescan_pending = false;
         // keep old tree children visible until the fresh replies replace them
         let generation = tab.generation;
         let req = LoadRequest {
@@ -389,6 +389,36 @@ impl CockpitApp {
         let ids: Vec<TabId> = self.ws.all_tabs().map(|t| t.id).collect();
         for id in ids {
             self.load_tab(id);
+        }
+    }
+
+    /// Load every tab of a restored session or layout. Locations are probed first (in
+    /// parallel, 400 ms at most) so a tab on a dead network mount shows an error instead of
+    /// tying up a load worker.
+    fn load_all_probed(&mut self) {
+        let tabs: Vec<(TabId, PathBuf)> = self
+            .ws
+            .all_tabs()
+            .map(|t| (t.id, t.location.clone()))
+            .collect();
+        let paths: Vec<PathBuf> = tabs
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let probed: std::collections::HashMap<PathBuf, Result<bool, String>> =
+            paths.iter().cloned().zip(probe_dirs(&paths)).collect();
+        for (id, path) in tabs {
+            match &probed[&path] {
+                Err(e) if e == NOT_RESPONDING => {
+                    if let Some(t) = self.tab_mut(id) {
+                        t.listing.state =
+                            ScanState::Error(format!("{} is not responding", path.display()));
+                    }
+                }
+                _ => self.load_tab(id),
+            }
         }
     }
 
@@ -580,6 +610,9 @@ impl CockpitApp {
         let locked = t.locked;
         let mut pos = t.history_pos as isize;
         let entries = t.history.clone();
+        // each probe of an unresponsive folder blocks this frame for 400 ms: give up after a few
+        let mut slow = 0;
+        let mut dead: HashSet<&PathBuf> = HashSet::new();
         let target = loop {
             pos += delta;
             if pos < 0 || pos as usize >= entries.len() {
@@ -589,9 +622,21 @@ impl CockpitApp {
                 return;
             }
             let p = &entries[pos as usize];
-            if matches!(probe_dir(p), Ok(true)) {
-                break p.clone();
+            if dead.contains(p) {
+                continue;
             }
+            match probe_dir(p) {
+                Ok(true) => break p.clone(),
+                Err(e) if e == NOT_RESPONDING => {
+                    slow += 1;
+                    if slow >= 3 {
+                        self.toast_err(format!("{} is not responding", p.display()));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            dead.insert(p);
         };
         if locked {
             self.navigate(Some(tab_id), target, Destination::NewTab);
@@ -814,15 +859,13 @@ impl CockpitApp {
             },
             OpenItem => {
                 let targets = self.targets();
-                if targets.len() == 1 && targets[0].is_dir() {
-                    self.navigate(None, targets[0].clone(), Destination::CurrentTab);
-                } else {
-                    for p in targets {
-                        if p.is_dir() {
-                            self.navigate(None, p, Destination::BackgroundTab);
-                        } else {
-                            self.open_file(&p);
-                        }
+                let dest = if targets.len() == 1 { Destination::CurrentTab } else { Destination::BackgroundTab };
+                let Some(dirs) = self.are_dirs(&targets) else { return };
+                for (p, is_dir) in targets.into_iter().zip(dirs) {
+                    if is_dir {
+                        self.navigate(None, p, dest);
+                    } else {
+                        self.open_file(&p);
                     }
                 }
             }
@@ -834,7 +877,8 @@ impl CockpitApp {
                     _ => Destination::NewWindow,
                 };
                 let mut target = self.ws.tab().cursor.clone().unwrap_or_else(|| self.current_dir());
-                if !target.is_dir() {
+                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&target)) else { return };
+                if is_dir == [false] {
                     target = target.parent().map(Path::to_path_buf).unwrap_or(target);
                 }
                 self.navigate(None, target, dest);
@@ -849,7 +893,7 @@ impl CockpitApp {
                 let id = t.id;
                 let loc = t.location.clone();
                 self.assets.retry_unfinished();
-                self.dirs.invalidate_stats(&loc);
+                self.dirs.invalidate_stats_tree(&loc);
                 self.templates_scanned = None;
                 self.refresh_tab(id);
             }
@@ -1219,8 +1263,12 @@ impl CockpitApp {
             Rename => {
                 let targets = self.targets();
                 if targets.len() > 1 {
-                    self.popup = Some(Popup::BatchRename(ui::batch_rename::BatchRenameState::new(targets)));
+                    self.batch_rename(targets);
                 } else if let Some(p) = targets.into_iter().next() {
+                    if p.file_name().is_some_and(|n| n.to_str().is_none()) {
+                        self.toast_err("This name is not valid UTF-8 and cannot be edited here");
+                        return;
+                    }
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let t = self.ws.tab_mut();
                     t.cursor = Some(p.clone());
@@ -1236,7 +1284,7 @@ impl CockpitApp {
                     targets = t.visible.order.iter().map(|&i| t.listing.entries[i].path.clone()).collect();
                 }
                 if !targets.is_empty() {
-                    self.popup = Some(Popup::BatchRename(ui::batch_rename::BatchRenameState::new(targets)));
+                    self.batch_rename(targets);
                 }
             }
             Trash => {
@@ -1372,12 +1420,18 @@ impl CockpitApp {
             CommandPalette => self.popup = Some(Popup::Palette(Default::default())),
             OpenTerminal => {
                 let dir = self.current_dir();
+                if !self.answers(&dir) {
+                    return;
+                }
                 if let Err(e) = launch::open_terminal(&dir, &self.cfg.terminal) {
                     self.toast_err(format!("Could not open a terminal: {e}"));
                 }
             }
             OpenWith => {
-                let paths: Vec<PathBuf> = self.targets().into_iter().filter(|p| !p.is_dir()).collect();
+                let targets = self.targets();
+                let Some(dirs) = self.are_dirs(&targets) else { return };
+                let files = targets.into_iter().zip(dirs).filter(|(_, is_dir)| !is_dir);
+                let paths: Vec<PathBuf> = files.map(|(p, _)| p).collect();
                 if !paths.is_empty() {
                     self.popup = Some(Popup::Dialog(Dialog::OpenWith { paths, show_all: false, filter: String::new() }));
                 }
@@ -1466,7 +1520,38 @@ impl CockpitApp {
         }
     }
 
+    /// To ask before this thread reads something at `path`. If the drive is gone, says so.
+    fn answers(&mut self, path: &Path) -> bool {
+        mounts::answers(path).map_err(|e| self.toast_err(e)).is_ok()
+    }
+
+    /// Which of `paths` are folders. The listing knows those in it; if there are others and their
+    /// drive doesn't answer, says so.
+    fn are_dirs(&mut self, paths: &[PathBuf]) -> Option<Vec<bool>> {
+        let tab = self.ws.tab();
+        let listings = std::iter::once(&tab.listing).chain(tab.tree_children.values());
+        let listed: std::collections::HashMap<&Path, bool> = listings
+            .flat_map(|l| l.entries.iter())
+            .map(|e| (&*e.path, e.is_dir()))
+            .collect();
+        let known: Option<Vec<bool>> = paths.iter().map(|p| listed.get(&**p).copied()).collect();
+        known.or_else(|| {
+            let looked = mounts::look(paths, Path::is_dir);
+            looked.map_err(|e| self.toast_err(e)).ok()
+        })
+    }
+
+    fn batch_rename(&mut self, targets: Vec<PathBuf>) {
+        match ui::batch_rename::BatchRenameState::new(targets) {
+            Ok(state) => self.popup = Some(Popup::BatchRename(state)),
+            Err(e) => self.toast_err(e),
+        }
+    }
+
     fn open_file(&mut self, p: &Path) {
+        if !self.answers(p) {
+            return;
+        }
         // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
         if launch::is_appimage(p) && !launch::is_executable(p) {
             let Some(id) = launch::file_id(p) else {
@@ -1592,7 +1677,10 @@ impl CockpitApp {
                 }
             }
             Action::Open { path, dest } => {
-                if path.is_dir() {
+                let Some(is_dir) = self.are_dirs(std::slice::from_ref(&path)) else {
+                    return;
+                };
+                if is_dir == [true] {
                     self.navigate(None, path, dest);
                 } else {
                     self.open_file(&path);
@@ -1650,6 +1738,9 @@ impl CockpitApp {
             Action::RunScript(script) => {
                 let targets = self.targets();
                 let dir = self.current_dir();
+                if !self.answers(&dir) {
+                    return;
+                }
                 if let Err(e) = crate::fs::scripts::run(&script, &targets, &dir) {
                     self.toast_err(format!("Could not run {}: {e}", script.display()));
                 }
@@ -1822,14 +1913,19 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::RunAppImage(p, id) => match launch::run_appimage(&p, id) {
-                Ok(Some(stamp)) => {
-                    self.user.approved_programs.approve(stamp);
-                    self.user_dirty = true;
+            Action::RunAppImage(p, id) => {
+                if !self.answers(&p) {
+                    return;
                 }
-                Ok(None) => {}
-                Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
-            },
+                match launch::run_appimage(&p, id) {
+                    Ok(Some(stamp)) => {
+                        self.user.approved_programs.approve(stamp);
+                        self.user_dirty = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
+                }
+            }
             Action::AskDrop {
                 placement,
                 sources,
@@ -1873,7 +1969,7 @@ impl CockpitApp {
                     .and_then(Workspace::from_layout)
                 {
                     self.ws = ws;
-                    self.reload_all();
+                    self.load_all_probed();
                 }
             }
             Action::DeleteLayout(name) => {
@@ -1889,6 +1985,9 @@ impl CockpitApp {
             }
             Action::RunProgram(stamp) => {
                 let path = stamp.path.clone();
+                if !self.answers(&path) {
+                    return;
+                }
                 if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
                     self.toast_err(format!(
                         "{} changed after you were asked; open it again to confirm",
@@ -1958,7 +2057,19 @@ impl CockpitApp {
                     if t.generation != generation || t.location != path {
                         continue;
                     }
+                    // a rescan of an expanded tab keeps showing the previous result until it is done
+                    if listing.state == ScanState::Partial
+                        && t.query.flatten
+                        && t.listing.state == ScanState::Loading
+                        && t.listing
+                            .entries
+                            .first()
+                            .is_some_and(|e| e.rel_parent.is_some())
+                    {
+                        continue;
+                    }
                     let finished = matches!(listing.state, ScanState::Done | ScanState::Error(_));
+                    let done = listed_ok(&listing);
                     // remember where the cursor was so it can fall to the nearest survivor
                     let old_cursor_index = t.cursor.as_ref().and_then(|c| {
                         t.visible
@@ -2012,20 +2123,24 @@ impl CockpitApp {
                             t.cursor = Some(found[0].clone());
                             t.anchor = Some(found[0].clone());
                             t.scroll_to_cursor = true;
-                            if t.pending_rename && found.len() == 1 {
-                                let name = found[0]
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
+                            if t.pending_rename
+                                && found.len() == 1
+                                && let Some(name) = found[0].file_name().and_then(|n| n.to_str())
+                            {
                                 t.rename = Some(crate::workspace::InlineRename {
                                     path: found[0].clone(),
-                                    text: name,
+                                    text: name.to_string(),
                                     just_started: true,
                                 });
                             }
                         }
                         t.pending_select.clear();
                         t.pending_rename = false;
+                    }
+                    let rescan = std::mem::take(&mut t.rescan_pending);
+                    self.rewatch_if_lost(done, &path);
+                    if rescan {
+                        self.refresh_tab(tab);
                     }
                 }
                 DirEvent::TreeChildren {
@@ -2044,6 +2159,7 @@ impl CockpitApp {
                                 listing.entries.iter().map(|e| e.name.as_str()),
                             );
                         }
+                        let done = listed_ok(&listing);
                         if t.columns_active()
                             && let Some(column) =
                                 t.column_ancestors.iter_mut().find(|c| c.path == dir)
@@ -2058,13 +2174,15 @@ impl CockpitApp {
                                 &self.arrangements,
                             );
                             t.visible_dirty = true;
+                            self.rewatch_if_lost(done, &dir);
                         } else if t.tree_expanded.contains(&dir) && dir.starts_with(&t.location) {
                             if let Some(old) = t.tree_children.get(&dir) {
                                 t.new_files.replacing(&dir, old, &listing);
                             }
                             t.arrangement_scan = true;
-                            t.tree_children.insert(dir, listing);
+                            t.tree_children.insert(dir.clone(), listing);
                             t.visible_dirty = true;
+                            self.rewatch_if_lost(done, &dir);
                         }
                     }
                 }
@@ -2080,6 +2198,15 @@ impl CockpitApp {
                         .map(|t| t.id)
                         .collect();
                     for id in ids {
+                        // an expanded tab finishes its scan and then rescans once: restarting on
+                        // every change would never finish while something keeps writing below it
+                        if let Some(t) = self.ws.find_tab_mut(id)
+                            && t.query.flatten
+                            && matches!(t.listing.state, ScanState::Loading | ScanState::Partial)
+                        {
+                            t.rescan_pending = true;
+                            continue;
+                        }
                         self.refresh_tab(id);
                     }
                 }
@@ -2305,14 +2432,39 @@ impl CockpitApp {
         }
     }
 
+    /// A folder that listed fine but has no live watch (deleted and recreated, or the watch
+    /// failed earlier) is dropped from the sent set so the next `update_watches` retries it.
+    fn rewatch_if_lost(&mut self, done: bool, dir: &Path) {
+        if done && self.watched.contains(dir) && !self.dirs.is_watched(dir) {
+            self.watched.remove(dir);
+        }
+    }
+
     fn update_watches(&mut self) {
+        // Only folders that listed successfully get a new watch (adding one stats the folder,
+        // which hangs on a dead mount); one being reloaded keeps its watch.
+        let watched = &self.watched;
+        let watchable = |dir: &Path, listing: Option<&crate::model::Listing>| match listing {
+            Some(l) if listed_ok(l) || l.state == ScanState::Partial => true,
+            Some(l) if matches!(l.state, ScanState::Error(_)) => false,
+            _ => watched.contains(dir),
+        };
         let mut want: HashSet<PathBuf> = HashSet::new();
+        let mut children = HashSet::new();
         for t in self.ws.all_tabs() {
-            if !crate::fs::starred::is_virtual(&t.location) {
+            if !crate::fs::starred::is_virtual(&t.location)
+                && watchable(&t.location, Some(&t.listing))
+            {
                 want.insert(t.location.clone());
             }
-            want.extend(t.watched_children().cloned());
+            for d in t.watched_children() {
+                children.insert((t.id, d.clone()));
+                if watchable(d, t.child_listing(d)) {
+                    want.insert(d.clone());
+                }
+            }
         }
+        self.dirs.set_children_wanted(children);
         if self.templates_dir_exists {
             want.insert(mounts::templates_dir());
         }
@@ -3419,26 +3571,46 @@ fn remember_cursor(t: &mut Tab) {
     }
 }
 
+/// The folder was read: a complete listing, or a capped flatten result (an error state that
+/// still carries entries).
+fn listed_ok(l: &crate::model::Listing) -> bool {
+    match l.state {
+        ScanState::Done => true,
+        ScanState::Error(_) => !l.entries.is_empty(),
+        _ => false,
+    }
+}
+
+/// `probe_dir` error for a path that did not answer in time.
+const NOT_RESPONDING: &str = "not responding";
+
 /// Check a path without risking a UI freeze on a hung network mount: the stat runs on a
 /// helper thread and we give up after 400 ms. Ok(true) = readable directory.
 fn probe_dir(path: &Path) -> Result<bool, String> {
-    if crate::fs::starred::is_virtual(path) {
-        return Ok(true);
-    }
-    let p = path.to_path_buf();
-    let (tx, rx) = crossbeam_channel::bounded(1);
-    std::thread::spawn(move || {
-        let r = match std::fs::metadata(&p) {
-            Ok(m) if m.is_dir() => std::fs::read_dir(&p)
-                .map(|_| true)
-                .map_err(|e| e.to_string()),
-            Ok(_) => Ok(false),
-            Err(e) => Err(e.to_string()),
+    probe_dirs(std::slice::from_ref(&path.to_path_buf()))
+        .pop()
+        .unwrap_or(Ok(false))
+}
+
+/// `probe_dir` for several paths in parallel, sharing one 400 ms deadline.
+fn probe_dirs(paths: &[PathBuf]) -> Vec<Result<bool, String>> {
+    let probe = |path: &Path| {
+        if crate::fs::starred::is_virtual(path) {
+            return Ok(true);
+        }
+        let is_dir = std::fs::metadata(path).map(|m| m.is_dir());
+        let listed = |dir: bool| {
+            if dir {
+                std::fs::read_dir(path)?;
+            }
+            Ok(dir)
         };
-        let _ = tx.send(r);
-    });
-    rx.recv_timeout(Duration::from_millis(400))
-        .unwrap_or_else(|_| Err("not responding".into()))
+        is_dir.and_then(listed).map_err(|e| e.to_string())
+    };
+    let answers = mounts::look_each(paths, probe).into_iter();
+    answers
+        .map(|answer| answer.unwrap_or_else(|| Err(NOT_RESPONDING.into())))
+        .collect()
 }
 
 /// Commands that still fire while a text field has focus.

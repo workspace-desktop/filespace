@@ -2080,7 +2080,9 @@ mod tests {
         };
         (0..files.len()).for_each(ask);
         let mut answers = std::collections::BTreeMap::new();
+        let start = std::time::Instant::now();
         while answers.len() < files.len() {
+            assert!(start.elapsed().as_secs() < 120, "asked again and again");
             let (i, reply) = rx.recv_timeout(Duration::from_secs(60)).unwrap();
             let reply = match reply {
                 // (what the previews do as long as the file is visible)

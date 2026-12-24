@@ -323,6 +323,17 @@ pub enum Action {
     Toast(String),
 }
 
+impl Action {
+    /// Whether this can be confirmed. A yes is for the items as they were when it was given, so
+    /// it has to be recorded which ones they are, and a slow drive takes a while to say that.
+    pub fn can_be_confirmed(&self) -> bool {
+        match self {
+            Action::TrashPaths(items) | Action::DeletePaths(items) => items.recorded(),
+            _ => true,
+        }
+    }
+}
+
 /// Parsed key chord, e.g. "Ctrl+Shift+T".
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Chord {
