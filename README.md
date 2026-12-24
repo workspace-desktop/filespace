@@ -292,10 +292,11 @@ of 200,000 name records and 24 MiB of encoded names and folder paths.
   another program replaced a file after you selected it, Cockpit skips it.
 - Moving across filesystems syncs the copies to disk before removing anything. A source
   that changed during the copy is kept.
-- A copy gets its name once it is whole. Until then it is hidden, under a name like
-  `.photo.jpg.cockpit-1234-5`. If Cockpit or the computer crashes meanwhile, what is left
+- A copy gets its name once it is whole. Until then it is hidden, under a name that starts
+  like `.photo.jpg.cockpit-`. If Cockpit or the computer crashes meanwhile, what is left
   under such a name is shown like any other file. On a network drive it can also belong to a
-  copy that another computer is still making.
+  copy that another computer is still making. Where things can't be renamed, on phones for
+  example, a copy has its name from the start.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.

@@ -1039,6 +1039,7 @@ fn compute_stats(dir: &Path, cancel: &AtomicBool, publish: &mut dyn FnMut(DirSta
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::process::parent_id;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1108,8 +1109,8 @@ mod tests {
         let t = TempDir::new("plain");
         tree(&t.0);
         // (the process with that number is not Cockpit)
-        let leftover = ".top.txt.cockpit-1-7";
-        fs::write(t.0.join(leftover), b"123").unwrap();
+        let leftover = format!(".top.txt.cockpit-{}-7", parent_id());
+        fs::write(t.0.join(&leftover), b"123").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
@@ -1134,7 +1135,7 @@ mod tests {
             names,
             vec![
                 ".hidden",
-                leftover,
+                &leftover,
                 "a",
                 "dangling",
                 "node_modules",
@@ -1175,12 +1176,12 @@ mod tests {
         let t = TempDir::new("flat");
         tree(&t.0);
         // left behind by a process with this number, which is not Cockpit
-        let leftover = ".photos.cockpit-1-7";
+        let leftover = &format!(".photos.cockpit-{}-7", parent_id());
         fs::create_dir(t.0.join("a").join(leftover)).unwrap();
         fs::write(t.0.join("a").join(leftover).join("photo"), "").unwrap();
         // one of a copy that is still being made
         let id = std::process::id();
-        fs::write(t.0.join(format!("a/.new.cockpit-{id}-7")), "").unwrap();
+        fs::write(t.0.join(format!("a/.new.cockpit-{id}-{}", u64::MAX)), "").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
         let evs = wait_for(

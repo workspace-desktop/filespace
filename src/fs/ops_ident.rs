@@ -332,22 +332,20 @@ fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
 /// last answer of an SMB server: a folder that was made read-only a moment ago still counts as
 /// writable, and making it writable again would do nothing.
 fn mode_now(f: &File) -> io::Result<u32> {
+    match ask_anew(f.as_raw_fd(), c"") {
+        Some(mode) => Ok(mode),
+        None => f.metadata().map(|m| m.permissions().mode()),
+    }
+}
+
+/// Have the kernel ask the server for the state of the item at `path` below `dir`, and get its mode.
+fn ask_anew(dir: RawFd, path: &CStr) -> Option<u32> {
+    let flags = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC;
     // SAFETY: all fields of `statx` are plain numbers.
     let mut now: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: the empty path is a C string, and `now` can be written to.
-    let r = unsafe {
-        libc::statx(
-            f.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
-            libc::STATX_BASIC_STATS,
-            &mut now,
-        )
-    };
-    match r {
-        0 => Ok(now.stx_mode.into()),
-        _ => f.metadata().map(|m| m.permissions().mode()),
-    }
+    // SAFETY: the path is a C string, and `now` can be written to.
+    let r = unsafe { libc::statx(dir, path.as_ptr(), flags, libc::STATX_BASIC_STATS, &mut now) };
+    (r == 0).then_some(now.stx_mode.into())
 }
 
 /// fsync a directory so the entries created in it are durable.
@@ -368,6 +366,15 @@ pub fn sync_dir(p: &Path) -> io::Result<()> {
     }
 }
 
+/// The number of the kind of file system that holds `p`.
+fn fs_kind(p: &Path) -> Option<i64> {
+    let c = cpath(p).ok()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: valid C string and a properly sized, writable statfs struct.
+    let known = unsafe { libc::statfs(c.as_ptr(), &mut st) } == 0;
+    known.then_some(st.f_type as i64)
+}
+
 /// Does the file system holding `p` lack Unix permission bits (FAT, exFAT, NTFS via the
 /// kernel driver)? There `chmod` fails or is meaningless by design, which is not a
 /// preservation failure worth reporting (every file manager loses the mode on a FAT stick).
@@ -375,18 +382,16 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
     const MSDOS_SUPER_MAGIC: i64 = 0x4d44;
     const EXFAT_SUPER_MAGIC: i64 = 0x2011_BAB0;
     const NTFS_SB_MAGIC: i64 = 0x5346_544e;
-    let Ok(c) = CString::new(p.as_os_str().as_bytes()) else {
-        return false;
-    };
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: valid C string and a properly sized, writable statfs struct.
-    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
-        return false;
-    }
     matches!(
-        st.f_type as i64,
-        MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | NTFS_SB_MAGIC
+        fs_kind(p),
+        Some(MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | NTFS_SB_MAGIC)
     )
+}
+
+/// Is the file system holding `p` a program (FUSE)?
+pub fn is_fuse(p: &Path) -> bool {
+    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+    fs_kind(p) == Some(FUSE_SUPER_MAGIC)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -458,6 +463,57 @@ fn set(end: XEnd, name: &CStr, val: &[u8]) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+/// The attributes that Windows sees, for items on SMB shares. An item with `HIDDEN` isn't shown there.
+const DOS_ATTRIBUTES: &CStr = c"user.cifs.dosattrib";
+const HIDDEN: u32 = 0x2;
+
+/// Those of the item at `path`, if it is on such a share, and its mode.
+fn dos_attributes(path: &CStr) -> Option<(u32, u32)> {
+    let known = || {
+        let known = get(XEnd::Path(path), DOS_ATTRIBUTES).ok()?;
+        Some(u32::from_ne_bytes(known.try_into().ok()?))
+    };
+    // On other drives nothing has them. On a share, they can have changed with the name.
+    known()?;
+    let mode = ask_anew(libc::AT_FDCWD, path)?;
+    Some((known()?, mode))
+}
+
+pub fn is_hidden_on_windows(p: &Path) -> bool {
+    let path = cpath(p).ok();
+    let attributes = path.and_then(|path| dos_attributes(&path));
+    attributes.is_some_and(|(now, _)| now & HIDDEN != 0)
+}
+
+/// Let Windows show the item `p` again, which had a dot in front of its name for a moment. Samba hides
+/// such names from Windows, and two kinds of items stay hidden when they get another one: files that
+/// already were on the share, and whatever was made read-only meanwhile.
+pub fn show_on_windows(p: &Path) {
+    const NORMAL: u32 = 0x80; // (nothing else)
+    let Ok(path) = cpath(p) else { return };
+    let (now, mode) = match dos_attributes(&path) {
+        Some((now, mode)) if now & HIDDEN != 0 => (now, mode),
+        _ => return,
+    };
+    let shown = match now & !HIDDEN {
+        0 => NORMAL,
+        rest => rest,
+    };
+    // (those of a read-only item can't be changed)
+    let set_mode = |mode: u32| {
+        let mode = fs::Permissions::from_mode(mode & 0o7777);
+        let _ = open_to_look(p).and_then(|item| item.set_permissions(mode));
+    };
+    let read_only = mode & 0o222 == 0;
+    if read_only {
+        set_mode(mode | 0o200);
+    }
+    let _ = set(XEnd::Path(&path), DOS_ATTRIBUTES, &shown.to_ne_bytes());
+    if read_only {
+        set_mode(mode);
     }
 }
 
