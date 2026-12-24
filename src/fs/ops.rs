@@ -2533,11 +2533,6 @@ impl<'a> Runner<'a> {
     fn bring_back(&mut self, folder: &GoneFolder, to: &Path) -> Option<File> {
         let GoneFolder { path, access, .. } = folder;
         self.touch(path.parent());
-        let mine = |dir: &File| {
-            // SAFETY: always succeeds.
-            let me = unsafe { libc::geteuid() };
-            dir.metadata().is_ok_and(|m| m.uid() == me)
-        };
         let mut taken = || {
             let why = "The folder could not be restored: another item has its name";
             self.err(path, why);
@@ -2546,7 +2541,7 @@ impl<'a> Runner<'a> {
         if exists_nofollow(to) {
             // Someone else's, or one that lets others in, must not get what was in this one.
             return match open_dir(to) {
-                Ok(dir) if mine(&dir) && ident::Access::of(&dir).is_ok_and(|a| a == *access) => {
+                Ok(dir) if ident::Access::of(&dir).is_ok_and(|a| a == *access) && is_own(&dir) => {
                     Some(dir)
                 }
                 _ => taken(),
@@ -2563,14 +2558,9 @@ impl<'a> Runner<'a> {
                 return None;
             }
         };
-        // Another user may have put something else there already, if the folder around it lets them.
-        // (Their number is no sign of that elsewhere: some network drives have other ones.)
-        let shared = to.parent().is_none_or(|par| {
-            let mode = fs::metadata(par).map(|m| m.mode());
-            mode.is_ok_and(|m| m & 0o022 != 0)
-        });
+        // Another user may have put something else there already.
         let empty = fs::read_dir(ident::open_path(&dir)).is_ok_and(|mut i| i.next().is_none());
-        if shared && !mine(&dir) || !empty {
+        if !empty || !is_own(&dir) {
             return taken();
         }
         self.progressed = true;
@@ -3164,6 +3154,25 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
             return p;
         }
     }
+}
+
+/// Does this open folder belong to the user? On some network drives, everything of theirs has another
+/// owner; a file that is created in it for a moment tells which.
+fn is_own(dir: &File) -> bool {
+    let owner = |f: &File| f.metadata().map(|m| m.uid());
+    let Ok(uid) = owner(dir) else { return false };
+    // SAFETY: always succeeds.
+    if uid == unsafe { libc::geteuid() } {
+        return true;
+    }
+    let probe = temp_name(&ident::open_path(dir), Path::new("owner"));
+    let Ok(file) = File::create_new(&probe) else {
+        return false;
+    };
+    let same = owner(&file).is_ok_and(|user| user == uid);
+    drop(file); // (NFS only renames one that is still open)
+    let _ = fs::remove_file(&probe);
+    same
 }
 
 /// Open the folder `p` itself, not one that a symlink leads to.
@@ -5189,6 +5198,21 @@ mod tests {
         let d = wait_with(&mut s, id, &[]);
         assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
         assert_eq!(read(&t.p("src/none")), "new");
+    }
+
+    #[test]
+    fn a_folder_of_someone_else_is_not_the_users() {
+        let t = TempDir::new("owner");
+        let own = |p: &Path| is_own(&open_dir(p).unwrap());
+        assert!(own(&t.p("")));
+        // SAFETY: always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // these belong to root
+        }
+        assert!(!own(Path::new("/")) && !own(Path::new("/tmp")));
+        let probe = format!(".owner.cockpit-{}-", std::process::id());
+        let mut left = fs::read_dir("/tmp").unwrap().flatten();
+        assert!(!left.any(|e| e.file_name().to_string_lossy().starts_with(&probe)));
     }
 
     /// The merged folder was in one that was moved as a whole after it.
