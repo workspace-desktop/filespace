@@ -27,7 +27,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -514,13 +514,14 @@ impl Split {
                 // (the program may open all of them as well)
                 allow_open_files(2 * parts.len() as u64);
                 let mut whole = Whole::new(first)?;
+                let mut opener = Opener::new(from);
                 let names = parts.iter().filter(|name| *name != first);
                 // (the first one of Zip isn't among them)
                 for name in names.chain([first]) {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(CANCELED.into());
                     }
-                    whole.add(name, open_part(from, name)?)?;
+                    whole.add(name, opener.open(name)?)?;
                 }
                 Ok(whole)
             }
@@ -661,8 +662,9 @@ impl Whole {
             .open(&path)
             .map_err(failed)?;
         whole.joined = Some(path);
+        let mut opener = Opener::new(from);
         for name in parts {
-            let part = open_part(from, name)?;
+            let part = opener.open(name)?;
             // in steps, so that it can be canceled
             while io::copy(&mut (&part).take(16 << 20), &mut out).map_err(failed)? > 0 {
                 if cancel.load(Ordering::Relaxed) {
@@ -703,17 +705,52 @@ fn allow_open_files(more: u64) {
     }
 }
 
-/// Open a part in the folder `from`, but no link to another file.
-fn open_part(from: &File, name: &OsStr) -> Result<File, String> {
-    let part = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(inside(from).join(name))
-        .map_err(unreadable)?;
-    if !part.metadata().map_err(unreadable)?.is_file() {
-        return Err(format!("“{}” is not a file", name.to_string_lossy()));
+/// Opens the parts of an archive, which are all in one folder.
+struct Opener<'a> {
+    folder: &'a File,
+    first: Option<fs::Metadata>,
+}
+
+impl Opener<'_> {
+    fn new(folder: &File) -> Opener<'_> {
+        Opener {
+            folder,
+            first: None,
+        }
     }
-    Ok(part)
+
+    /// Open the next part, but no link to another file.
+    fn open(&mut self, name: &OsStr) -> Result<File, String> {
+        let part = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(inside(self.folder).join(name))
+            .map_err(unreadable)?;
+        let found = part.metadata().map_err(unreadable)?;
+        let name = name.to_string_lossy();
+        if !found.is_file() {
+            return Err(format!("“{name}” is not a file"));
+        }
+        // Someone else who can rename files here could have given this name to one that only the
+        // user may read, and what comes out of an archive has the permissions that it says.
+        let first = self.first.get_or_insert_with(|| found.clone());
+        let folder = self.folder.metadata().map_err(unreadable)?;
+        // SAFETY: always succeeds
+        let shared = folder.uid() != unsafe { libc::geteuid() } || folder.mode() & 0o022 != 0;
+        if shared && readers(&found) != readers(first) {
+            return Err(format!(
+                "“{name}” has other permissions than the parts before it, and others can change \
+                 this folder. If the parts belong together, copy them to a folder of your own first"
+            ));
+        }
+        Ok(part)
+    }
+}
+
+/// Who may read a file, unless everyone may.
+fn readers(file: &fs::Metadata) -> Option<(u32, u32, u32)> {
+    let everyone = file.mode() & 0o004 != 0;
+    (!everyone).then(|| (file.uid(), file.gid(), file.mode() & 0o777))
 }
 
 fn unreadable(e: io::Error) -> String {
@@ -1324,7 +1361,6 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
     use std::time::Instant;
 
     fn extract(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -1938,6 +1974,62 @@ mod tests {
         // but a folder that is reached through a link is as good as any
         let split = super::split_set(&chosen, Ident::lstat(&chosen).ok());
         assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// In a shared folder, someone else could give the name of a part to a file that only the user
+    /// may read.
+    #[test]
+    fn a_private_file_among_the_parts_is_not_extracted() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tmpdir("split-private");
+        let (no, out) = (AtomicBool::new(false), d.join("out"));
+        fs::create_dir(&out).unwrap();
+        let mode = |name: &str, mode| {
+            fs::set_permissions(d.join(name), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (parts, last) in [
+            (["a.tar.001", "a.tar.002", "a.tar.003"], "a.tar.003"),
+            (["b.part1.rar", "b.part2.rar", "b.part3.rar"], "b.part1.rar"),
+            (["c.z01", "c.z02", "c.zip"], "c.zip"),
+        ] {
+            for name in parts {
+                fs::write(d.join(name), name).unwrap();
+            }
+            let split = split_set(&d.join(parts[2])).unwrap().unwrap();
+            for (folder, modes, works) in [
+                (0o777, [0o644, 0o644, 0o644], true),
+                (0o777, [0o644, 0o600, 0o644], false),
+                (0o777, [0o644, 0o644, 0o600], false),
+                (0o777, [0o600, 0o644, 0o644], false),
+                (0o777, [0o600, 0o640, 0o600], false),
+                (0o770, [0o644, 0o600, 0o644], false),
+                // everyone may read them anyway
+                (0o777, [0o644, 0o664, 0o604], true),
+                (0o777, [0o600, 0o600, 0o600], true),
+                // nobody else could have done it
+                (0o755, [0o644, 0o600, 0o644], true),
+            ] {
+                mode("", folder);
+                for (name, m) in parts.into_iter().zip(modes) {
+                    mode(name, m);
+                }
+                let whole = split.whole(&out, &no);
+                let case = format!("{parts:?} {folder:o} {:?}", modes.map(|m| format!("{m:o}")));
+                match &whole {
+                    Ok(_) => assert!(works, "{case}"),
+                    Err(e) => assert!(!works && e.contains("other permissions"), "{case}: {e}"),
+                }
+                drop(whole);
+                assert!(names(&out).is_empty());
+            }
+            mode("", 0o777);
+            for name in parts {
+                mode(name, if name == last { 0o600 } else { 0o644 });
+            }
+            let e = extract(&d.join(parts[2]), &out, &no).unwrap_err();
+            assert!(e.starts_with(&format!("“{last}” has other")), "{e}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
