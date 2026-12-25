@@ -116,9 +116,12 @@ a release requirement.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
-- **Programs**: AppImages and compiled programs run directly, after a warning the first time
-  you open one. If one is not marked as executable yet, Cockpit does that as well. Scripts
-  open in your text editor.
+- **Programs and scripts**: opening an AppImage, a compiled program, a script or a launcher
+  (`.desktop`) asks whether to run it or to open it in an application. You can skip the question
+  for this file from then on, until it changes. A program that is not marked as executable yet
+  gets that mark when it runs. Scripts run in a terminal window, which stays open to read what
+  they print, or without one. For a launcher you see the command first. Options → Files &
+  Folders → Offer to run scripts turns the question off for scripts and launchers.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and

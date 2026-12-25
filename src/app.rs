@@ -859,13 +859,14 @@ impl CockpitApp {
             },
             OpenItem => {
                 let targets = self.targets();
-                let dest = if targets.len() == 1 { Destination::CurrentTab } else { Destination::BackgroundTab };
+                let alone = targets.len() == 1;
+                let dest = if alone { Destination::CurrentTab } else { Destination::BackgroundTab };
                 let Some(dirs) = self.are_dirs(&targets) else { return };
                 for (p, is_dir) in targets.into_iter().zip(dirs) {
                     if is_dir {
                         self.navigate(None, p, dest);
                     } else {
-                        self.open_file(&p);
+                        self.open_file(&p, alone);
                     }
                 }
             }
@@ -1548,36 +1549,29 @@ impl CockpitApp {
         }
     }
 
-    fn open_file(&mut self, p: &Path) {
+    /// Open the file `p`, or ask what to do with it: a program may run, and a script or a launcher
+    /// too if it is opened `alone`. (Several files are opened to look at them.)
+    fn open_file(&mut self, p: &Path, alone: bool) {
         if !self.answers(p) {
             return;
         }
-        let (what, then) = match launch::open_default(p, &self.user.approved_programs) {
-            Ok(None) => return,
-            Ok(Some(launch::Ask::Run(stamp))) => ("is a program.", Action::RunProgram(stamp)),
-            Ok(Some(launch::Ask::EnableAndRun(id))) => (
-                "is a program, but not marked as executable yet. Cockpit will mark it first.",
-                Action::EnableAndRun(p.to_path_buf(), id),
-            ),
-            Err(e) => {
-                self.toast_err(format!("Could not open {}: {e}", p.display()));
-                return;
+        let (approved, own) = (&self.user.approved_programs, &self.cfg.terminal);
+        match launch::open_default(p, approved, alone && self.cfg.ask_scripts, own) {
+            Ok(None) => {}
+            Ok(Some(file)) => {
+                let script = file.kind == launch::Kind::Script;
+                let says_itself = matches!(file.kind, launch::Kind::Launcher(_));
+                self.egui_ctx.request_repaint();
+                // (queued: several programs opened together are asked about one after another)
+                self.prompts.push_back(Dialog::Run {
+                    // without one, nothing shows what a script prints, or asks
+                    terminal: (!says_itself && launch::has_terminal(own)).then_some(script),
+                    remember: !script,
+                    file,
+                });
             }
-        };
-        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-        // (with line breaks in it, the question could seem to say something else)
-        let name = name.replace(char::is_control, "\u{fffd}");
-        self.egui_ctx.request_repaint();
-        // (queued: several programs opened together are asked about one after another)
-        self.prompts.push_back(Dialog::Confirm {
-            title: "Run Program".into(),
-            message: format!(
-                "\u{201c}{name}\u{201d} {what} It will run with access to everything your account can reach.\n\n\
-                 Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
-            ),
-            then,
-            enter: false,
-        });
+            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
+        }
     }
 
     /// Open the next question that came up by itself, once no other is on the screen.
@@ -1672,7 +1666,7 @@ impl CockpitApp {
                 if is_dir == [true] {
                     self.navigate(None, path, dest);
                 } else {
-                    self.open_file(&path);
+                    self.open_file(&path, true);
                 }
             }
             Action::Reveal { path, dest } => {
@@ -1902,19 +1896,6 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::EnableAndRun(p, id) => {
-                if !self.answers(&p) {
-                    return;
-                }
-                match launch::enable_and_run(&p, id) {
-                    Ok(Some(stamp)) => {
-                        self.user.approved_programs.approve(stamp);
-                        self.user_dirty = true;
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
-                }
-            }
             Action::AskDrop {
                 placement,
                 sources,
@@ -1972,20 +1953,37 @@ impl CockpitApp {
                 self.user_dirty = true;
                 self.toast(format!("Saved layout \"{name}\""));
             }
-            Action::RunProgram(stamp) => {
-                let path = stamp.path.clone();
+            Action::RunProgram {
+                file,
+                terminal,
+                remember,
+            } => {
+                let path = file.file.path.clone();
                 if !self.answers(&path) {
                     return;
                 }
-                if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
-                    self.toast_err(format!(
-                        "{} changed after you were asked; open it again to confirm",
-                        path.display()
-                    ));
-                } else {
-                    self.user.approved_programs.approve(stamp);
-                    self.user_dirty = true;
-                    self.open_file(&path);
+                match launch::run(&file, terminal.then_some(&*self.cfg.terminal)) {
+                    Ok(stamp) if remember => {
+                        self.user.approved_programs.approve(stamp, terminal);
+                        self.user_dirty = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.toast_err(format!("Could not run {}: {e}", path.display())),
+                }
+            }
+            Action::OpenInApp { path, choose: true } => {
+                self.popup = Some(Popup::Dialog(Dialog::OpenWith {
+                    paths: vec![path],
+                    show_all: false,
+                    filter: String::new(),
+                }));
+            }
+            Action::OpenInApp { path, .. } => {
+                if !self.answers(&path) {
+                    return;
+                }
+                if let Err(e) = launch::open_with_desktop(&path.to_string_lossy()) {
+                    self.toast_err(format!("Could not open {}: {e}", path.display()));
                 }
             }
             Action::Confirm {

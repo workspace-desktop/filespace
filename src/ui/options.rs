@@ -379,6 +379,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Files,
+            "Offer to run scripts",
+            "Opening a script or a launcher (.desktop) asks whether to run or open it. When off, they \
+             open like other files.",
+            Kind::Bool(|c| c.ask_scripts, |c, v| c.ask_scripts = v),
+        ),
+        s(
+            Files,
             "Calculate folder sizes",
             "Compute folder sizes in the background (size column, properties)",
             Kind::Bool(

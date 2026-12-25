@@ -65,6 +65,9 @@ First public version (0.1.0), not yet tagged.
 - Background file operations with conflict resolution, undo, and identity checks;
   trash integration; archive extract and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.
+- Opening a program, an AppImage, a script or a launcher (`.desktop`) asks whether to run or open
+  it. Scripts run in a terminal window that stays open, if you like. Options → Files & Folders →
+  Offer to run scripts.
 - Opt-in Git, Jujutsu, Breezy and Mercurial status.
 - Experimental GPUI edition behind the `gpui-ui` feature.
 
