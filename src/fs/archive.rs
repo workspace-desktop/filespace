@@ -1664,6 +1664,19 @@ mod tests {
         d
     }
 
+    /// Makes the program `name` in the folder `d`, which it knows as `$d`. (A process of its own writes
+    /// it: one that another test starts meanwhile would have it open for a moment, too, and a file that
+    /// is open for writing can't run.)
+    fn program(d: &Path, name: &str, script: &str) -> Option<PathBuf> {
+        let path = d.join(name);
+        let text = format!("#!/bin/sh\nd='{}'\n{script}", d.display());
+        let write = "printf %s \"$1\" > \"$0\" && chmod 755 \"$0\"";
+        let mut sh = Command::new("sh");
+        let made = sh.args(["-c", write]).arg(&path).arg(text).status();
+        assert!(made.unwrap().success());
+        Some(path)
+    }
+
     fn names(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -2646,23 +2659,21 @@ mod tests {
             fs::create_dir(&private).unwrap();
             fs::write(private.join("one"), "private").unwrap();
             fs::write(d.join("a.tar"), "x").unwrap();
-            let program = |name: &str, script: String| {
-                let path = d.join(name);
-                fs::write(&path, format!("#!/bin/sh\nd='{}'\n{script}", d.display())).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-                Some(path)
-            };
             let tools = Tools {
                 // while this one runs, someone else is at work
                 bsdtar: program(
+                    &d,
                     "bsdtar",
                     "tmp=$(echo \"$d\"/out/.a.cockpit-*)\n\
                      mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
                      echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
-                     exit 1"
-                        .into(),
+                     exit 1",
                 ),
-                tar: program("tar", format!("for f in {files}; do echo new > $f; done")),
+                tar: program(
+                    &d,
+                    "tar",
+                    &format!("for f in {files}; do echo new > $f; done"),
+                ),
                 ..Default::default()
             };
             let got = extract_with(&tools, &d.join("a.tar"), &out, &AtomicBool::new(false));
@@ -2688,12 +2699,6 @@ mod tests {
         fs::create_dir(&out).unwrap();
         fs::create_dir(&private).unwrap();
         fs::write(&file, "x").unwrap();
-        let program = |name: &str, script: &str| {
-            let path = d.join(name);
-            fs::write(&path, format!("#!/bin/sh\nd='{}'\n{script}", d.display())).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            Some(path)
-        };
         let compress = |tools: &Tools, cancel: &AtomicBool| {
             let dest = out.join("a.zip");
             compress_with(
@@ -2708,8 +2713,13 @@ mod tests {
 
         // One program fails. The next one finds nothing of it, and what it adds itself goes as well.
         let mut tools = Tools {
-            bsdtar: program("bsdtar", "echo part | tee \"$5\" > \"$5.other\"\nexit 1"),
+            bsdtar: program(
+                &d,
+                "bsdtar",
+                "echo part | tee \"$5\" > \"$5.other\"\nexit 1",
+            ),
             zip: program(
+                &d,
                 "zip",
                 "before=$(ls -A \"${4%/*}\")\necho \"before: $before\" | tee \"$4\" > \"$4.other\"",
             ),
@@ -2721,6 +2731,7 @@ mod tests {
 
         // Someone else puts a link in the place of the folder.
         tools.zip = program(
+            &d,
             "zip",
             "tmp=$(echo \"$d\"/out/.a.zip.cockpit-*)\n\
              mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
@@ -2736,6 +2747,7 @@ mod tests {
         // It is canceled, and a server still makes files that the program had asked for.
         tools.bsdtar = None;
         tools.zip = program(
+            &d,
             "zip",
             "setsid sh -c 'while kill -0 $0; do :; done\n\
              n=0; while [ $n -lt 300 ]; do : > \"$1/$n\" || exit; n=$((n+1)); done' \\\n\
@@ -2745,7 +2757,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !d.join("started").exists() {
+                let start = Instant::now();
+                while !d.join("started").exists() && start.elapsed() < Duration::from_secs(20) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 cancel.store(true, Ordering::Relaxed);
@@ -2797,15 +2810,9 @@ mod tests {
         made.sort();
         assert_eq!(names(&out), made);
         // one program fails, and the next one finds nothing of it
-        let program = |name: &str, script: &str| {
-            let path = d.join(name);
-            fs::write(&path, format!("#!/bin/sh\nd='{}'\n{script}", d.display())).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-            Some(path)
-        };
         let tools = Tools {
-            bsdtar: program("bsdtar", "echo part > \"$5\"; exit 1"),
-            zip: program("zip", "ls -A \"$d/out\" > \"$d/seen\"; exit 1"),
+            bsdtar: program(&d, "bsdtar", "echo part > \"$5\"; exit 1"),
+            zip: program(&d, "zip", "ls -A \"$d/out\" > \"$d/seen\"; exit 1"),
             ..Default::default()
         };
         let sources = std::slice::from_ref(&file);
