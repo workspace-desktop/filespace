@@ -2682,7 +2682,8 @@ mod tests {
         // "a terminal" that starts the command in another folder and has Enter pressed at the end
         // (which fails if nothing waits for it)
         let terminal = tmp.path().join("terminal");
-        let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = -e ] && shift\ncd /\n\
+        let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = late ] && shift && rmdir \"$OUT.gone\"\n\
+             [ \"$1\" = -e ] && shift\ncd /\n\
              (trap '' INT; sleep 0.3; echo && echo > \"$OUT.waited\") | \"$@\" > \"$OUT.tmp\" 2>&1\n\
              mv \"$OUT.tmp\" \"$OUT\"\n";
         let output = tmp.path().join("output");
@@ -2736,7 +2737,18 @@ mod tests {
         console.run(&command, &dir).unwrap();
         let end = "\nEnded with error code 4.";
         assert_eq!(written(&output).as_deref(), Some(end));
-        // nothing runs if the folder is gone
+        // nothing runs if the folder is gone, also if it goes while the terminal starts
+        let gone = tmp.path().join("output.gone");
+        std::fs::create_dir(&gone).unwrap();
+        let late = Terminal {
+            base: vec![terminal.base[0].clone(), "late".into()],
+            ..terminal.clone()
+        };
+        let command = [OsString::from("sh"), "-c".into(), "echo 'It runs'".into()];
+        late.run(&command, &gone).unwrap();
+        let text = written(&output).unwrap();
+        assert!(text.contains("\nEnded with error code "), "{text}");
+        assert!(!text.contains("It runs"), "{text}");
         std::fs::remove_file(dir.join("notes")).unwrap();
         let command = [OsString::from("sh"), script.into()];
         terminal.run(&command, &dir.join("gone")).unwrap_err();

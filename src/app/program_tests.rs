@@ -38,12 +38,14 @@ fn own_home(name: &str) -> Option<PathBuf> {
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
     let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
+    let window = "touch ~/window-of-${0##*/}; shift; echo | \"$@\"";
     for (tool, text) in [
         ("xdg-open", opened),
         ("editor", opened),
         ("ide", opened),
-        ("terminal", "touch ~/window; shift; echo | \"$@\""),
-        ("kitty", "touch ~/kitty; shift; echo | \"$@\""),
+        ("terminal", window),
+        ("kitty", window),
+        ("unknown", window),
     ] {
         fs::write(bin.join(tool), format!("#!/bin/sh\n{text}\n")).unwrap();
         fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
@@ -113,6 +115,7 @@ fn a_compiled_program_runs_once_the_user_agrees() {
 
     // unpacked with its execute bit, or downloaded without it
     for (mode, enables) in [(0o755, false), (0o644, true)] {
+        fs::remove_file(&game).ok(); // (one that is still ending can't be written to)
         fs::write(&game, program()).unwrap();
         fs::set_permissions(&game, fs::Permissions::from_mode(mode)).unwrap();
         app.open_file(&game, true);
@@ -154,7 +157,10 @@ fn a_compiled_program_runs_once_the_user_agrees() {
         );
         assert!(has_run());
         // (the window comes first)
-        assert_eq!(fs::remove_file(profile.join("window")).is_ok(), terminal);
+        assert_eq!(
+            fs::remove_file(profile.join("window-of-terminal")).is_ok(),
+            terminal
+        );
         app.open_file(&game, true);
         assert!(asked(&mut app).is_some());
     }
@@ -179,7 +185,8 @@ fn a_script_is_run_or_opened() {
     let (script, ran) = (dir.join("backup.sh"), dir.join("ran"));
     let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
     // (the window comes first)
-    let has_run = || arrives(&ran).map(|_| fs::remove_file(home.join("window")).is_ok());
+    let has_run =
+        || arrives(&ran).map(|_| fs::remove_file(home.join("window-of-terminal")).is_ok());
     fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let name = Some(script.to_string_lossy().into_owned());
@@ -264,7 +271,7 @@ fn a_script_is_run_or_opened() {
     // the terminal that is set in the options, if Cockpit knows how to hand it a command
     for (own, known) in [
         ("kitty --directory {dir}", true),
-        ("terminal {dir}", false),
+        ("unknown {dir}", false),
         ("gone", false),
     ] {
         app.cfg.terminal = own.into();
@@ -275,7 +282,8 @@ fn a_script_is_run_or_opened() {
         };
         app.execute(&ctx, run);
         assert_eq!(has_run(), Some(!known), "{own}");
-        assert_eq!(fs::remove_file(home.join("kitty")).is_ok(), known, "{own}");
+        let window = fs::remove_file(home.join("window-of-kitty"));
+        assert_eq!(window.is_ok(), known, "{own}");
     }
 
     // without any there is no such choice, and nothing happens to a file that was to run in one
@@ -303,7 +311,10 @@ fn a_launcher_starts_its_program() {
     let dir = home.join("Desktop");
     fs::create_dir(&dir).unwrap();
     let (launcher, ran) = (dir.join("Game.desktop"), dir.join("ran"));
-    let (opened, window) = (home.join("opened-by-xdg-open"), home.join("window"));
+    let (opened, window) = (
+        home.join("opened-by-xdg-open"),
+        home.join("window-of-terminal"),
+    );
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();
