@@ -1982,7 +1982,7 @@ impl CockpitApp {
                 if !self.answers(&path) {
                     return;
                 }
-                if let Err(e) = launch::open_with_desktop(&path.to_string_lossy()) {
+                if let Err(e) = launch::open_script(&path) {
                     self.toast_err(format!("Could not open {}: {e}", path.display()));
                 }
             }

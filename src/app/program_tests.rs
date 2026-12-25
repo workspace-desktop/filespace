@@ -26,8 +26,8 @@ fn program() -> Vec<u8> {
     v
 }
 
-/// Runs the test `name` again in a process of its own, with a home folder, a terminal and an
-/// `xdg-open` for it alone. That process gets the folder.
+/// Runs the test `name` again in a process of its own, with a home folder, terminals, an `xdg-open`
+/// and applications for it alone. That process gets the folder.
 fn own_home(name: &str) -> Option<PathBuf> {
     const PROFILE: &str = "COCKPIT_TEST_PROGRAMS";
     if let Some(profile) = std::env::var_os(PROFILE) {
@@ -37,12 +37,13 @@ fn own_home(name: &str) -> Option<PathBuf> {
     let home = tmp.path();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
+    let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
     for (tool, text) in [
-        (
-            "xdg-open",
-            "printf %s \"$1\" > ~/opened.tmp; mv ~/opened.tmp ~/opened",
-        ),
+        ("xdg-open", opened),
+        ("editor", opened),
+        ("ide", opened),
         ("terminal", "touch ~/window; shift; echo | \"$@\""),
+        ("kitty", "touch ~/kitty; shift; echo | \"$@\""),
     ] {
         fs::write(bin.join(tool), format!("#!/bin/sh\n{text}\n")).unwrap();
         fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
@@ -63,6 +64,9 @@ fn own_home(name: &str) -> Option<PathBuf> {
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("XDG_STATE_HOME", home.join("state"))
+        // (no applications but those of a test)
+        .env("XDG_DATA_DIRS", home.join("none"))
+        .env("XDG_CONFIG_DIRS", home.join("none"))
         .env("COCKPIT_CONFIG_DIR", home.join("config/cockpit"))
         .status()
         .unwrap();
@@ -173,7 +177,7 @@ fn a_script_is_run_or_opened() {
     let dir = home.join("Scripts");
     fs::create_dir(&dir).unwrap();
     let (script, ran) = (dir.join("backup.sh"), dir.join("ran"));
-    let opened = home.join("opened");
+    let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
     // (the window comes first)
     let has_run = || arrives(&ran).map(|_| fs::remove_file(home.join("window")).is_ok());
     fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
@@ -182,14 +186,34 @@ fn a_script_is_run_or_opened() {
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
 
-    // a click on “Open” leaves it to the text editor
     app.open_file(&script, true);
     let (file, terminal, remember) = asked(&mut app).expect("no question");
     assert_eq!((terminal, remember), (Some(true), false));
     std::thread::sleep(Duration::from_millis(100));
-    assert!(!ran.exists() && !opened.exists(), "before the answer");
-    app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
-    assert_eq!(arrives(&opened), name);
+    assert!(!ran.exists(), "ran before the answer");
+
+    // “Open” opens it in what the user has for scripts, or else in the text editor
+    let (apps, mime) = (home.join("data/applications"), home.join("data/mime"));
+    fs::create_dir_all(&apps).unwrap();
+    fs::create_dir_all(&mime).unwrap();
+    fs::write(mime.join("aliases"), "text/x-sh text/x-shellscript\n").unwrap();
+    let choose = |defaults: &str| {
+        let list = format!("[Default Applications]\n{defaults}");
+        fs::write(home.join("config/mimeapps.list"), list).unwrap();
+    };
+    let mut open = |by: &str| {
+        app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
+        assert_eq!(opened(by), name, "{by}");
+    };
+    choose("text/x-shellscript=ide.desktop\ntext/plain=editor.desktop\n");
+    open("xdg-open"); // (neither is there)
+    for by in ["ide", "editor"] {
+        let entry = format!("[Desktop Entry]\nType=Application\nName={by}\nExec={by} %f\n");
+        fs::write(apps.join(format!("{by}.desktop")), entry).unwrap();
+    }
+    open("ide");
+    choose("text/plain=editor.desktop\n");
+    open("editor");
 
     // “Run” runs it, in a window or without, and only this time
     for terminal in [true, false] {
@@ -223,20 +247,21 @@ fn a_script_is_run_or_opened() {
     }
 
     // several files are opened to look at them, and all are if the user doesn't want the question
-    app.open_file(&script, false);
-    assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    let other = dir.join("tool.tcl"); // (its type is not one of text)
+    fs::copy(&script, &other).unwrap();
+    for script in [&script, &other] {
+        app.open_file(script, false);
+        assert!(asked(&mut app).is_none());
+        assert_eq!(opened("editor").as_deref(), script.to_str());
+    }
     app.cfg.ask_scripts = false;
     app.open_file(&script, true);
     assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    assert_eq!(opened("editor"), name);
     assert!(!ran.exists() && app.toasts.is_empty());
     app.cfg.ask_scripts = true;
 
     // the terminal that is set in the options, if Cockpit knows how to hand it a command
-    let kitty = home.join("bin/kitty");
-    fs::write(&kitty, "#!/bin/sh\ntouch ~/kitty; shift; echo | \"$@\"\n").unwrap();
-    fs::set_permissions(&kitty, fs::Permissions::from_mode(0o755)).unwrap();
     for (own, known) in [
         ("kitty --directory {dir}", true),
         ("terminal {dir}", false),
@@ -278,7 +303,7 @@ fn a_launcher_starts_its_program() {
     let dir = home.join("Desktop");
     fs::create_dir(&dir).unwrap();
     let (launcher, ran) = (dir.join("Game.desktop"), dir.join("ran"));
-    let (opened, window) = (home.join("opened"), home.join("window"));
+    let (opened, window) = (home.join("opened-by-xdg-open"), home.join("window"));
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();

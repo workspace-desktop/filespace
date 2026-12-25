@@ -14,7 +14,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopApp {
@@ -445,7 +445,10 @@ pub fn open_default(
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     let kind = if is_program(&path) {
         Kind::Program
-    } else if scripts && is_script(&path) {
+    } else if is_script(&path) {
+        if !scripts {
+            return open_script(&path).map(|()| None);
+        }
         Kind::Script
     } else if scripts
         && let Ok(f) = open_regular_file(&path)
@@ -524,6 +527,17 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
     Ok(ProgramStamp::new(path, &m))
 }
 
+/// Open a script as the text it is: in the default application for its type, or else in the one for
+/// plain text. (On many desktops, `xdg-open` tries only the first, and then the web browser.)
+pub fn open_script(path: &Path) -> Result<(), String> {
+    refresh_apps();
+    let default = |mime: &str| apps_for_mime(mime).into_iter().find(|a| a.is_default);
+    match default(&mime_of(path)).or_else(|| default("text/plain")) {
+        Some(app) => launch_app(&app.id, &[path.to_path_buf()]),
+        None => open_with_desktop(&path.to_string_lossy()),
+    }
+}
+
 /// Open a file or web address with the desktop's default application.
 pub fn open_with_desktop(target: &str) -> Result<(), String> {
     let p = target.to_owned();
@@ -551,12 +565,19 @@ pub fn all_apps() -> Vec<DesktopApp> {
     db().all.clone()
 }
 
-/// Drop the cached desktop entries / associations (e.g. after installing an app).
-#[allow(dead_code)] // public helper; not wired into the UI yet
-pub fn refresh_apps() {
-    *lock(&DB) = None;
-    lock(&FOR_MIME).clear();
-    lock(&XDG_DEFAULTS).clear();
+/// Drop the cached desktop entries / associations if they changed (e.g. after installing an app).
+fn refresh_apps() {
+    let mut db = lock(&DB);
+    let changed = |db: &Arc<AppDb>| db.sources.iter().any(|(p, was)| modified(p) != *was);
+    if db.as_ref().is_some_and(changed) {
+        *db = None;
+        lock(&FOR_MIME).clear();
+        lock(&XDG_DEFAULTS).clear();
+    }
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    path.metadata().and_then(|m| m.modified()).ok()
 }
 
 /// Parse desktop entries on a background thread so the first "Open With" is instant.
@@ -1391,6 +1412,8 @@ struct AppDb {
     aliases: HashMap<String, String>,
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
+    /// The folders and lists this comes from, and when they were changed.
+    sources: Vec<(PathBuf, Option<SystemTime>)>,
 }
 
 static DB: Mutex<Option<Arc<AppDb>>> = Mutex::new(None);
@@ -1619,6 +1642,12 @@ fn load_db() -> AppDb {
     let mut db = AppDb::default();
     let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
+    let lists = mimeapps_lists(&dirs, &desktops);
+    let sources = dirs.iter().map(|d| d.join("applications"));
+    db.sources = sources
+        .chain(lists.iter().cloned())
+        .map(|p| (p.clone(), modified(&p)))
+        .collect();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
@@ -1658,7 +1687,7 @@ fn load_db() -> AppDb {
             }
         }
     }
-    db.mimeapps = load_mimeapps(&dirs, &desktops);
+    db.mimeapps = load_mimeapps(&lists);
     let mut all: Vec<DesktopApp> = db
         .entries
         .iter()
@@ -1675,7 +1704,8 @@ fn load_db() -> AppDb {
     db
 }
 
-fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
+/// Where defaults and associations can be, highest precedence first.
+fn mimeapps_lists(data_dirs: &[PathBuf], desktops: &[String]) -> Vec<PathBuf> {
     let config_home = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"));
     let mut cfg_dirs = vec![config_home];
     cfg_dirs.extend(env_paths("XDG_CONFIG_DIRS", "/etc/xdg"));
@@ -1695,9 +1725,13 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
     for d in data_dirs {
         files.push(d.join("applications/defaults.list"));
     }
+    files
+}
+
+fn load_mimeapps(files: &[PathBuf]) -> MimeApps {
     let mut ma = MimeApps::default();
     for f in files {
-        let Ok(text) = std::fs::read_to_string(&f) else {
+        let Ok(text) = std::fs::read_to_string(f) else {
             continue;
         };
         for (mime, v) in parse_group(&text, "Default Applications") {
@@ -1730,11 +1764,16 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
 
 /// MIME type plus its ancestors (aliases resolved; text/* → text/plain).
 fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
+    // (desktops know the type that [`mime_of`] gives shell scripts only by its other names)
+    let known = match mime {
+        "application/x-sh" => "text/x-sh",
+        _ => mime,
+    };
     let canon = db
         .aliases
-        .get(mime)
+        .get(known)
         .cloned()
-        .unwrap_or_else(|| mime.to_string());
+        .unwrap_or_else(|| known.to_string());
     let mut out = vec![canon.clone()];
     if canon != mime {
         out.push(mime.to_string());
@@ -2146,6 +2185,14 @@ mod tests {
         );
         let c = mime_chain(&db, "text/x-markdown");
         assert_eq!(c, s(&["text/markdown", "text/x-markdown", "text/plain"]));
+        // shell scripts, with older and newer type tables
+        let types = ["application/x-executable", "text/plain"];
+        for known in ["application/x-shellscript", "text/x-shellscript"] {
+            db.aliases.insert("text/x-sh".into(), known.into());
+            db.subclasses.insert(known.into(), s(&types));
+            let all = [known, "application/x-sh", types[0], types[1]];
+            assert_eq!(mime_chain(&db, &mime_of(Path::new("a.sh"))), s(&all));
+        }
     }
 
     #[test]
