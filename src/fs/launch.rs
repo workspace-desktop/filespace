@@ -579,8 +579,7 @@ pub fn launch_app(desktop_id: &str, files: &[PathBuf]) -> Result<(), String> {
 }
 
 /// Open a terminal in `dir`. `configured` is the user's command template ("" = auto-detect;
-/// `{dir}` placeholder). Auto-detect order: $TERMINAL, xdg-terminal-exec, kitty, alacritty,
-/// foot, wezterm, ghostty, gnome-terminal, konsole, xfce4-terminal, xterm.
+/// `{dir}` placeholder). Auto-detect order: $TERMINAL, then [`TERMINALS`].
 pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
@@ -720,6 +719,7 @@ enum TermKind {
     WezTerm,
     Ghostty,
     GnomeTerminal,
+    Ptyxis,
     Konsole,
     Xfce4,
     Generic,
@@ -745,6 +745,7 @@ fn term_kind(prog: &str) -> TermKind {
         "wezterm" => TermKind::WezTerm,
         "ghostty" => TermKind::Ghostty,
         "gnome-terminal" | "kgx" | "gnome-console" => TermKind::GnomeTerminal,
+        "ptyxis" => TermKind::Ptyxis,
         "konsole" => TermKind::Konsole,
         "xfce4-terminal" => TermKind::Xfce4,
         _ => TermKind::Generic,
@@ -787,6 +788,10 @@ impl Terminal {
             TermKind::Ghostty | TermKind::GnomeTerminal | TermKind::Xfce4 => {
                 v.push(format!("--working-directory={d}"))
             }
+            // (which ignores the folder without the first)
+            TermKind::Ptyxis => {
+                v.extend(["--new-window".into(), format!("--working-directory={d}")])
+            }
             TermKind::Konsole => v.extend(["--workdir".into(), d]),
             // inherit current_dir
             TermKind::XdgTerminalExec | TermKind::Generic => {}
@@ -798,7 +803,7 @@ impl Terminal {
         let mut v = self.base.clone();
         match self.kind {
             TermKind::XdgTerminalExec | TermKind::Foot => {}
-            TermKind::Kitty | TermKind::GnomeTerminal => v.push("--".into()),
+            TermKind::Kitty | TermKind::GnomeTerminal | TermKind::Ptyxis => v.push("--".into()),
             TermKind::WezTerm => v.extend(["start".into(), "--".into()]),
             TermKind::Xfce4 => v.push("-x".into()),
             TermKind::Alacritty | TermKind::Ghostty | TermKind::Konsole | TermKind::Generic => {
@@ -818,8 +823,11 @@ const TERMINALS: &[&str] = &[
     "wezterm",
     "ghostty",
     "gnome-terminal",
+    "ptyxis",
+    "kgx",
     "konsole",
     "xfce4-terminal",
+    "x-terminal-emulator",
     "xterm",
 ];
 
@@ -2832,6 +2840,13 @@ mod tests {
             g.exec_argv(&s(&["vim", "f"])),
             s(&["xterm", "-e", "vim", "f"])
         );
+        let p = Terminal {
+            base: s(&["ptyxis"]),
+            kind: term_kind("ptyxis"),
+        };
+        assert_eq!(p.exec_argv(&s(&["htop"])), s(&["ptyxis", "--", "htop"]));
+        let open = s(&["ptyxis", "--new-window", "--working-directory=/tmp"]);
+        assert_eq!(p.open_argv(Path::new("/tmp")), open);
     }
 
     /// Manual check against the host's installed applications:
