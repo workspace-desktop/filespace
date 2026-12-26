@@ -719,13 +719,18 @@ fn flatten_scan_max(
             };
             let name_os = de.file_name();
             let name = name_os.to_string_lossy();
-            if !req.show_hidden && name.starts_with('.') {
+            let leave_out = !req.show_hidden && name.starts_with('.');
+            // (only for these the name doesn't tell everything)
+            if leave_out && super::ops::temp_name_owner(&name).is_none() {
                 continue;
             }
             let Some(e) = entry_from_dirent(&de, Some(&rel)) else {
                 errors += 1;
                 continue;
             };
+            if leave_out && e.hidden {
+                continue;
+            }
             if e.kind == EntryKind::Dir
                 && !e.is_symlink
                 && e.dev_ino.0 == root_dev
@@ -791,7 +796,7 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
         (None, false) => (&lmeta, kind_of(&lmeta)),
     };
     Some(Entry {
-        hidden: name.starts_with('.'),
+        hidden: crate::model::is_hidden(&name, &lmeta),
         kind,
         size: if kind == EntryKind::Dir {
             None
@@ -1034,6 +1039,7 @@ fn compute_stats(dir: &Path, cancel: &AtomicBool, publish: &mut dyn FnMut(DirSta
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::process::parent_id;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -1102,6 +1108,9 @@ mod tests {
     fn plain_listing() {
         let t = TempDir::new("plain");
         tree(&t.0);
+        // (the process with that number is not Cockpit)
+        let leftover = format!(".top.txt.cockpit-{}-7", parent_id());
+        fs::write(t.0.join(&leftover), b"123").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(1), 1, &t.0, false));
         let evs = wait_for(&mut svc, Duration::from_secs(5), |e| {
@@ -1124,8 +1133,17 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            vec![".hidden", "a", "dangling", "node_modules", "top.txt"]
+            vec![
+                ".hidden",
+                &leftover,
+                "a",
+                "dangling",
+                "node_modules",
+                "top.txt"
+            ]
         );
+        let hidden = listing.entries.iter().filter(|e| e.hidden);
+        assert_eq!(hidden.map(|e| &*e.name).collect::<Vec<_>>(), [".hidden"]);
         let dangling = listing
             .entries
             .iter()
@@ -1157,6 +1175,13 @@ mod tests {
     fn flatten_listing() {
         let t = TempDir::new("flat");
         tree(&t.0);
+        // left behind by a process with this number, which is not Cockpit
+        let leftover = &format!(".photos.cockpit-{}-7", parent_id());
+        fs::create_dir(t.0.join("a").join(leftover)).unwrap();
+        fs::write(t.0.join("a").join(leftover).join("photo"), "").unwrap();
+        // one of a copy that is still being made
+        let id = std::process::id();
+        fs::write(t.0.join(format!("a/.new.cockpit-{id}-{}", u64::MAX)), "").unwrap();
         let mut svc = DirService::new(egui::Context::default());
         svc.load(req(TabId(2), 7, &t.0, true));
         let evs = wait_for(
@@ -1184,9 +1209,11 @@ mod tests {
             ("", "dangling"),
             ("", "node_modules"),
             ("", "top.txt"),
+            ("a", leftover),
             ("a", "b"),
             ("a", "loop"),
             ("a", "one.rs"),
+            (&format!("a/{leftover}"), "photo"),
             ("a/b", "deep.rs"),
         ]
         .iter()
