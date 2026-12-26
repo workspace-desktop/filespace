@@ -234,9 +234,21 @@ fn only_the_file_that_was_selected_is_deleted() {
         }
     }
 
+    // The last click is for a file that has moved. So it is forgotten, and so is Delete, also if
+    // it is held on.
+    let on_three = screen.click(&three);
+    let held = delete[0][..1].to_vec();
+    let clicks = [sort.concat(), on_two.concat(), on_three.concat()];
+    screen.take(&[clicks.concat(), held.clone()], 0);
+    for events in [held.clone(), held, delete[0][1..].to_vec()] {
+        screen.frame(events);
+    }
+    assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(&two));
+    screen.shows(&[&three, &two, &one]);
+    refill(&mut screen);
+
     // Changes by others don't move the files away from what is pressed, and don't select another
     // one for it.
-    let on_three = screen.click(&three);
     for (before, steps) in [
         (vec![], [&on_two[..], &on_three, &delete].concat()),
         (on_three.concat(), delete.to_vec()),
