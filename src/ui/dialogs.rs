@@ -267,8 +267,14 @@ pub const RUN_UNASKED: &str = "Next time, run it without asking, unless it has c
 pub fn run_warning(file: &launch::Runnable) -> String {
     let path = &file.file.path;
     let name = path.file_name().unwrap_or(path.as_os_str());
-    // (with line breaks in it, the question could seem to say something else)
-    let plain = |text: &str| text.replace(char::is_control, "\u{fffd}");
+    // (with line breaks in it, or signs that nobody sees, the question could seem to say something
+    // else)
+    let unseen = |c: char| match c {
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        _ => c.is_control(),
+    };
+    let plain = |text: &str| text.replace(unseen, "\u{fffd}");
     let name = plain(&name.to_string_lossy());
     let (what, many) = match &file.kind {
         launch::Kind::Program if file.enable => (
@@ -324,9 +330,11 @@ fn run_or_open(
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
             ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
-            let warning = RichText::new(run_warning(file)).color(theme.text);
-            let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
-            area.max_height(260.0).show(ui, |ui| ui.label(warning));
+            let warning = run_warning(file);
+            // (each question is read from its start)
+            let area = egui::ScrollArea::vertical().id_salt(&warning);
+            let area = area.auto_shrink([false, true]).max_height(260.0);
+            area.show(ui, |ui| ui.label(RichText::new(warning).color(theme.text)));
         });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {

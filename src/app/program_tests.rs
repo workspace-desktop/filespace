@@ -618,10 +618,15 @@ fn a_launcher_starts_its_program() {
     assert_eq!(arrives(&opened).as_deref(), link.to_str());
     assert!(!ran.exists() && app.toasts.is_empty());
 
-    // a command adds no lines to the question
-    file.kind = launch::Kind::Launcher("a\nb".into());
+    // a command adds no lines to the question, and hides nothing
+    let unseen = "\n\u{ad}\u{61c}\u{180e}\u{200b}\u{200f}\u{2028}\u{202e}\u{2060}\u{206f}\u{feff}";
+    file.kind = launch::Kind::Launcher(format!("a{unseen} \u{fc}\u{2010}\u{2030}"));
     let message = crate::ui::dialogs::run_warning(&file);
-    assert!(message.ends_with("command:\na\u{fffd}b"), "{message}");
+    let shown = format!(
+        "command:\na{} \u{fc}\u{2010}\u{2030}",
+        "\u{fffd}".repeat(11)
+    );
+    assert!(message.ends_with(&shown), "{message}");
 
     // Files that say by their name what they are open without a look at them. (A network drive
     // can take its time for one.)
@@ -769,6 +774,38 @@ fn only_a_click_runs_a_file() {
         frame(&mut app, 0.05, None);
         assert!(app.popup.is_none(), "{labels:?}");
     }
+
+    // a question with a long text begins at its start, wherever the one before was left
+    let mut starts = Vec::new();
+    for name in ["one", "two"] {
+        let launcher = script.with_file_name(format!("{name}.desktop"));
+        let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=";
+        fs::write(&launcher, format!("{text}{name}{}\n", " word".repeat(900))).unwrap();
+        app.popup = None;
+        app.open_file(&launcher, true);
+        let mut place = |event| {
+            let (_, texts) = frame(&mut app, 1., event);
+            let mut texts = texts
+                .iter()
+                .filter(|(t, _)| t.contains("starts a program."));
+            texts.next().map(|(_, at)| at.y)
+        };
+        let over = Event::PointerMoved(egui::pos2(550., 325.));
+        for event in [None, None, Some(over)] {
+            place(event);
+        }
+        let start = place(None).expect("no question");
+        starts.push(start);
+        place(Some(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -300.),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        }));
+        let there = (0..5).filter_map(|_| place(None)).last().unwrap();
+        assert!(there < start - 200., "not scrolled");
+    }
+    assert_eq!(starts[0], starts[1]);
 
     // a double click runs one file, not the next one as well
     ask(&mut app);
