@@ -1083,8 +1083,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let tid = tab.id;
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
-        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut response = egui::TextEdit::singleline(&mut text)
+        let waits = views::behind_dialog(ui);
+        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
             .margin(vec2(10., 0.))
@@ -1092,21 +1093,17 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
         if first {
-            response.response.request_focus();
-            response.state.cursor.set_char_range(Some(CCursorRange::two(
-                CCursor::new(0),
-                CCursor::new(text.chars().count()),
-            )));
-            response.state.store(ui.ctx(), id);
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
         }
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }
         if escape {
             response.response.surrender_focus();
         }
-        if !escape && (first || !response.response.clicked_elsewhere()) {
+        if !escape && (first || waits || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
             if enter && let Some(address) = crate::fs::web::Address::parse(&text) {
                 tab.location_edit = None;
@@ -2148,12 +2145,8 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     );
     if tab.focus_filter {
         tab.focus_filter = false;
-        let end = tab.query.text.chars().count();
-        let mut st = egui::TextEdit::load_state(ui.ctx(), fid).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
-        egui::TextEdit::store_state(ui.ctx(), fid, st);
-        ui.ctx().memory_mut(|m| m.request_focus(fid));
+        let end = CCursor::new(tab.query.text.chars().count());
+        views::give_keyboard(ui, fid, CCursorRange::one(end));
     }
     // Down arrow leaves the filter for the list
     let mut to_list = false;
@@ -2196,7 +2189,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         tab.visible_dirty = true;
         tab.scroll_to_cursor = true;
     }
-    if resp.lost_focus() {
+    if views::lost_keyboard(ui, &resp) {
         let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         if esc && !tab.query.text.is_empty() {
             tab.query.text.clear();
