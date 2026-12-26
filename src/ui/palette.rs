@@ -121,6 +121,14 @@ pub fn take_key(ctx: &egui::Context, key: Key) -> Vec<Modifiers> {
     })
 }
 
+/// The same, but whether it was pressed just now: not if it is only still held.
+pub fn take_press(ctx: &egui::Context, key: Key) -> bool {
+    let is_new = |e: &Event| matches!(e, Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key);
+    let pressed = ctx.input(|i| i.events.iter().any(is_new));
+    take_key(ctx, key);
+    pressed
+}
+
 /// Remove presses of `key` with exactly these modifiers (ctrl and command are treated alike).
 pub fn take_chord(ctx: &egui::Context, ctrl: bool, shift: bool, alt: bool, key: Key) -> bool {
     ctx.input_mut(|i| {
@@ -1186,7 +1194,12 @@ mod smoke {
         );
         assert!(env.actions.is_empty());
         // The files have to be known before anyone can say yes.
-        let enter = || vec![key(Key::Enter, Modifiers::NONE)];
+        let mut release = key(Key::Enter, Modifiers::NONE);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        // (one that is still held is no answer)
+        let enter = || vec![release.clone(), key(Key::Enter, Modifiers::NONE)];
         for (items, open) in [
             (SelectedSources::unanswered(vec![d.clone()]), true),
             (SelectedSources::capture(vec![d.clone()]), false),

@@ -3223,6 +3223,12 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
+        if ui::presses::lost(&ctx) {
+            // (what is pressed next is for what this click was meant for, and not for these)
+            let tab = self.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = None;
+        }
         // (This can select another file. What was pressed is for the one that was on the screen.)
         if !ui::presses::aimed(&ctx) {
             self.process_events();
