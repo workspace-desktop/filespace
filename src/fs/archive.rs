@@ -402,9 +402,11 @@ fn compress_with(
         ));
     }
     // The archive is made in a folder of its own, because some programs make other files beside it, which
-    // stay if they are killed. Where the user can't use a new folder, the archive has the hidden name.
-    let tmp = make_temp_dir(dest_dir, dest_name, 0o700)?;
-    let own = super::ops_ident::made_dir(&tmp);
+    // stay if they are killed. Where the user can't make or use one, the archive has the hidden name.
+    let made = make_temp_dir(dest_dir, dest_name, 0o700);
+    let own = made.as_ref().ok();
+    let own = own.and_then(|tmp| super::ops_ident::made_dir(tmp).ok());
+    let tmp = made.unwrap_or_else(|_| temp_name(dest_dir, dest_name.as_ref()));
     let archive = own.as_ref().map_or(tmp.clone(), |(folder, _)| {
         inside(folder).join(format!("archive{}", format.extension()))
     });
@@ -415,16 +417,16 @@ fn compress_with(
     }
     let clear = || {
         let _ = match &own {
-            Ok((_, made)) => super::ops_ident::clear_dir_tree(&tmp, Some(*made), true),
-            Err(_) => fs::remove_file(&tmp),
+            Some((_, made)) => super::ops_ident::clear_dir_tree(&tmp, Some(*made), true),
+            None => fs::remove_file(&tmp),
         };
     };
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
     let result = run_plans(&plans, cancel, clear, true)
         .and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
     match &own {
-        Ok((_, made)) => remove_temp_dir(&tmp, *made),
-        Err(_) => clear(),
+        Some((_, made)) => remove_temp_dir(&tmp, *made),
+        None => clear(),
     }
     result
 }
@@ -2824,6 +2826,46 @@ mod tests {
         fs::write(d.join("b.tar"), "").unwrap();
         assert!(super::extract(&d.join("b.tar"), None, &out, &no).is_err());
         assert_eq!(names(&out), made);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// On some network drives, the user may make files, but no folders.
+    #[test]
+    fn where_no_folder_can_be_made_an_archive_has_the_hidden_name() {
+        let d = tmpdir("no-folders");
+        let (out, file) = (d.join("out"), d.join("file"));
+        fs::create_dir(&out).unwrap();
+        fs::write(&file, "x").unwrap();
+        let tools = Tools {
+            zip: program(&d, "zip", "ls -A \"$d/out\" > \"$4\""),
+            ..Default::default()
+        };
+        let made = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                // Landlock takes the right to make folders from this thread, and from what it starts.
+                let make_dir: u64 = 1 << 7;
+                let rules =
+                    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &make_dir, 8, 0) };
+                let done = rules >= 0
+                    && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0
+                    && unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) } == 0;
+                done.then(|| {
+                    assert!(fs::create_dir(d.join("no")).is_err());
+                    let (sources, dest) = (std::slice::from_ref(&file), out.join("a.zip"));
+                    let no = AtomicBool::new(false);
+                    compress_with(&tools, sources, &dest, ArchiveFormat::Zip, &no)
+                })
+            });
+            thread.join().unwrap()
+        });
+        let Some(made) = made else {
+            eprintln!("skipped: no Landlock");
+            return;
+        };
+        assert_eq!(made, Ok(out.join("a.zip")));
+        assert_eq!(names(&out), ["a.zip"]);
+        let seen = fs::read_to_string(out.join("a.zip")).unwrap();
+        assert!(seen.starts_with(".a.zip.cockpit-"), "{seen}");
         fs::remove_dir_all(&d).unwrap();
     }
 
