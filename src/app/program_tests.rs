@@ -260,9 +260,15 @@ fn a_script_is_run_or_opened() {
     }
 
     // without any there is no such choice, and nothing happens to a file that was to run in one
+    let run = Action::RunProgram {
+        file: file.clone(),
+        terminal: true,
+        remember: true,
+    };
+    app.execute(&ctx, run);
+    assert_eq!(has_run(), Some(true));
     // SAFETY: this process runs only this test, and nothing in it reads the environment now
     unsafe { std::env::set_var("PATH", dir.as_os_str()) };
-    app.user.approved_programs = Default::default();
     app.open_file(&script, true);
     let (mut file, terminal, _) = asked(&mut app).expect("no question");
     assert_eq!(terminal, None);
@@ -304,9 +310,15 @@ fn a_launcher_starts_its_program() {
     // (it says itself whether it wants a terminal)
     assert_eq!((terminal, remember), (None, true));
     let message = crate::ui::dialogs::run_warning(&file);
-    let expected =
-        "\u{201c}Game.desktop\u{201d} starts a program with this command:\ntouch ran\n\n";
-    assert!(message.starts_with(expected), "{message}");
+    let start = "\u{201c}Game.desktop\u{201d} starts a program.\n\n";
+    let end = format!(
+        "\n\nThis is the command:\ncd {} && touch ran",
+        dir.display()
+    );
+    assert!(
+        message.starts_with(start) && message.ends_with(&end),
+        "{message}"
+    );
     std::thread::sleep(Duration::from_millis(100));
     assert!(!ran.exists(), "ran before the answer");
     app.execute(&ctx, run(file, true));
@@ -339,11 +351,37 @@ fn a_launcher_starts_its_program() {
     assert_eq!(arrives(&opened), name);
     assert!(!ran.exists() && app.toasts.is_empty());
 
-    // a long command is cut, and adds no lines to the question
-    file.kind = launch::Kind::Launcher(format!("a\nb{}", "c".repeat(400)));
+    // a command adds no lines to the question
+    file.kind = launch::Kind::Launcher("a\nb".into());
     let message = crate::ui::dialogs::run_warning(&file);
-    let expected = format!("command:\na\u{fffd}b{}…\n\nWhen", "c".repeat(297));
-    assert!(message.contains(&expected), "{message}");
+    assert!(message.ends_with("command:\na\u{fffd}b"), "{message}");
+
+    // Files that say by their name what they are open without a look at them. (A network drive
+    // can take its time for one.)
+    let looks = |path: &Path, app: &mut CockpitApp| {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut event = [0u8; 1024];
+        // SAFETY: valid arguments; the descriptor is closed when all is read
+        let seen = unsafe {
+            let fd = libc::inotify_init1(libc::IN_NONBLOCK);
+            assert!(libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) >= 0);
+            app.open_file(path, true);
+            let len = libc::read(fd, event.as_mut_ptr().cast(), event.len());
+            libc::close(fd);
+            len > 0
+        };
+        app.prompts.clear();
+        seen
+    };
+    app.cfg.ask_scripts = true;
+    assert!(looks(&launcher, &mut app));
+    for name in ["Game.jpg", "Game.txt", "Game.pdf"] {
+        let path = dir.join(name);
+        fs::copy(&launcher, &path).unwrap();
+        assert!(!looks(&path, &mut app), "{name}");
+        assert_eq!(arrives(&opened).as_deref(), path.to_str());
+    }
 }
 
 #[test]
