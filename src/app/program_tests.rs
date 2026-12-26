@@ -184,7 +184,7 @@ fn a_script_is_run_or_opened() {
     // (the window comes first)
     let has_run =
         || arrives(&ran).map(|_| fs::remove_file(home.join("window-of-terminal")).is_ok());
-    fs::write(&script, "#!/bin/sh\ntouch ran\n").unwrap();
+    fs::write(&script, "#!/bin/sh\n: > ran\n").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let name = Some(script.to_string_lossy().into_owned());
     let ctx = egui::Context::default();
@@ -272,6 +272,17 @@ fn a_script_is_run_or_opened() {
     app.open_file(&script, true);
     let (mut file, terminal, _) = asked(&mut app).expect("no question");
     assert_eq!(terminal, None);
+    // (one that runs without a window still does so from now on)
+    let run = Action::RunProgram {
+        file: file.clone(),
+        terminal: false,
+        remember: true,
+    };
+    app.execute(&ctx, run);
+    assert_eq!(has_run(), Some(false));
+    app.open_file(&script, true);
+    assert!(asked(&mut app).is_none());
+    assert_eq!(has_run(), Some(false));
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
     app.open_file(&script, true);
     file.file = asked(&mut app).expect("no question").0.file;
