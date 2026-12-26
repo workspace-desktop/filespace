@@ -517,10 +517,15 @@ fn a_launcher_starts_its_program() {
     let dir = home.join("Desktop");
     fs::create_dir(&dir).unwrap();
     let (launcher, ran) = (dir.join("Game.desktop"), dir.join("ran"));
-    let (opened, window) = (
+    let (opened, edited) = (
         home.join("opened-by-xdg-open"),
-        home.join("window-of-terminal"),
+        home.join("opened-by-editor"),
     );
+    let window = home.join("window-of-terminal");
+    let editor = "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor %f\n\
+                  MimeType=text/plain;\n";
+    fs::create_dir_all(home.join("data/applications")).unwrap();
+    fs::write(home.join("data/applications/editor.desktop"), editor).unwrap();
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();
@@ -564,8 +569,8 @@ fn a_launcher_starts_its_program() {
     app.execute(&ctx, run(file.clone(), false));
     assert!(arrives(&ran).is_some() && window.exists());
 
-    // or it opens like other files: in an application to choose, with others, or if the user
-    // doesn't want the question
+    // Or it opens like other files: in an application to choose, with others, or if the user
+    // doesn't want the question. The desktop doesn't get it, as that could start it.
     app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
     let popup = app.popup.take();
     assert!(matches!(
@@ -574,11 +579,43 @@ fn a_launcher_starts_its_program() {
     ));
     app.open_file(&launcher, false);
     assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    assert_eq!(arrives(&edited), name);
     app.cfg.ask_scripts = false;
     app.open_file(&launcher, true);
     assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    assert_eq!(arrives(&edited), name);
+    app.cfg.ask_scripts = true;
+    // so does one whose command can't be shown
+    let text = fs::read(&launcher).unwrap();
+    let long = String::from_utf8_lossy(&text).replace(" %U", &" ran".repeat(2000));
+    let big = [&b"# more\n".repeat(150_000)[..], &text].concat();
+    for (name, text) in [
+        ("long.desktop", long.into_bytes()),
+        ("hidden.desktop", [&text[..], b"Hidden=true\n"].concat()),
+        ("latin.desktop", [&text[..], b"Comment=\xfc\n"].concat()),
+        ("big.desktop", big),
+        ("LOUD.DESKTOP", text.clone()),
+        (".desktop", text.clone()),
+        ("closed.desktop", text),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        if name == "closed.desktop" {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        app.open_file(&path, true);
+        assert!(asked(&mut app).is_none(), "{name}");
+        assert_eq!(arrives(&edited).as_deref(), path.to_str());
+    }
+    // a link to a website can't start anything
+    let link = dir.join("Site.desktop");
+    fs::write(
+        &link,
+        "[Desktop Entry]\nType=Link\nURL=https://example.org\n",
+    )
+    .unwrap();
+    app.open_file(&link, true);
+    assert_eq!(arrives(&opened).as_deref(), link.to_str());
     assert!(!ran.exists() && app.toasts.is_empty());
 
     // a command adds no lines to the question
@@ -604,7 +641,6 @@ fn a_launcher_starts_its_program() {
         app.prompts.clear();
         seen
     };
-    app.cfg.ask_scripts = true;
     assert!(looks(&launcher, &mut app));
     for name in ["Game.jpg", "Game.txt", "Game.pdf"] {
         let path = dir.join(name);

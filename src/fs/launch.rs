@@ -572,9 +572,10 @@ pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
 
 /// `xdg-open` has the desktop open a file, but only the desktops it knows. On others it tries just
 /// the applications for the very type, without a terminal if they need one, and then the web
-/// browser. So Cockpit looks for the application there.
+/// browser. So Cockpit looks for the application there, and for launchers on all of them.
 fn find_and_open(path: &Path) -> Result<(), String> {
-    if desktop_opens_files() {
+    let launcher = may_be_launcher(path);
+    if desktop_opens_files() && !launcher {
         return open_with_desktop(&path.to_string_lossy());
     }
     refresh_apps();
@@ -589,10 +590,25 @@ fn find_and_open(path: &Path) -> Result<(), String> {
         app = first(&content_type(Path::new(&unnamed)));
     }
     // (without `gio`, Cockpit knows only texts in UTF-8)
-    if app.is_none() && is_script(path) {
+    if app.is_none() && (launcher || is_script(path)) {
         app = first("text/plain");
     }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
+}
+
+/// Whether this can be a launcher, also one that [`launcher`] can't make sense of. Some desktops
+/// would start it without a question. So they don't get it: it opens as a text.
+fn may_be_launcher(path: &Path) -> bool {
+    const MOST: usize = 1 << 20;
+    // (this is all that Xfce looks at, so a file that is just called `.desktop` counts, too)
+    let name = path.as_os_str().as_bytes().to_ascii_lowercase();
+    if !name.ends_with(b".desktop") {
+        return false;
+    }
+    let mut text = Vec::new();
+    let read = open_regular_file(path).and_then(|f| f.take(MOST as u64).read_to_end(&mut text));
+    // (others are links to websites, for example)
+    read.is_err() || text.len() == MOST || text.windows(4).any(|w| w == b"Exec")
 }
 
 fn desktop_opens_files() -> bool {
