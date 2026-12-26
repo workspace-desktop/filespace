@@ -1410,6 +1410,8 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                         let r = ui.add(
                             egui::Slider::new(&mut v, *min..=*max)
                                 .step_by(*step)
+                                // (or it already rounds what it shows)
+                                .clamping(egui::SliderClamping::Edits)
                                 .suffix(*suffix),
                         );
                         if r.changed() {

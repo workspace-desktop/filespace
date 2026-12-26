@@ -523,9 +523,14 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     screen.app.run(&ctx, CommandId::Options);
     screen.frame(vec![]);
     screen.frame(vec![]);
-    for (panel, size) in [("inspector-bottom", 250.), ("sidebar", 190.)] {
+    // (between two steps of the sliders)
+    for (panel, size) in [("inspector-bottom", 253.), ("sidebar", 191.)] {
         crate::ui::chrome::set_panel_size(&ctx, panel, size);
     }
+    let sizes = |screen: &Screen| {
+        let cfg = &screen.app.cfg;
+        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+    };
     let mut slide = |name: &str| {
         let bottom = crate::config::InspectorDock::Bottom;
         screen.app.cfg.inspector_dock = bottom;
@@ -533,10 +538,18 @@ fn only_its_slider_changes_the_size_of_a_panel() {
             panic!("no options");
         };
         options.draft.inspector_dock = bottom;
+        options.search = "nothing has this name".into();
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let before = sizes(&screen);
+        let Some(Popup::Options(options)) = &mut screen.app.popup else {
+            panic!("no options");
+        };
         options.search = name.into();
         screen.frame(vec![]);
         screen.frame(vec![]);
         let texts = screen.frame(vec![]);
+        assert_eq!(sizes(&screen), before, "{name} is only shown");
         let (_, unit) = texts.iter().rfind(|(text, _)| text == " px").unwrap();
         for step in click(*unit + vec2(60., 0.)) {
             screen.frame(step);
@@ -544,16 +557,15 @@ fn only_its_slider_changes_the_size_of_a_panel() {
         for _ in 0..3 {
             screen.frame(vec![]);
         }
-        let cfg = &screen.app.cfg;
-        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+        sizes(&screen)
     };
     let [zoom, sidebar, inspector] = slide("Default icon size");
     assert_ne!(zoom, crate::config::Config::default().default_view.zoom);
-    assert_eq!([sidebar, inspector], [190., 250.]);
+    assert_eq!([sidebar, inspector], [191., 253.]);
     let [same, sidebar, inspector] = slide("Inspector size");
-    assert_eq!([same, sidebar], [zoom, 190.]);
-    assert_ne!(inspector, 250.);
+    assert_eq!([same, sidebar], [zoom, 191.]);
+    assert_ne!(inspector, 253.);
     let [same, sidebar, still] = slide("Sidebar width");
     assert_eq!([same, still], [zoom, inspector]);
-    assert_ne!(sidebar, 190.);
+    assert_ne!(sidebar, 191.);
 }
