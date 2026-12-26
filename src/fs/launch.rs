@@ -1516,6 +1516,18 @@ impl AppEntry {
         expand_exec(&self.exec, files, &self.name, icon, Some(&self.file))
     }
 
+    /// Whether its program is there. An application that was removed can leave its entry behind.
+    fn is_there(&self) -> bool {
+        let words = split_exec(&self.exec).unwrap_or_default();
+        let Some(program) = words.first() else {
+            return false;
+        };
+        // (one like `./start` is in the folder that it wants to run in)
+        let beside = |dir: &Path| is_executable(&dir.join(program));
+        find_in_path(program).is_some()
+            || program.contains('/') && self.folder().is_some_and(beside)
+    }
+
     /// The folder it wants to run in.
     fn folder(&self) -> Option<&Path> {
         self.path.as_deref().filter(|p| p.is_dir())
@@ -1832,7 +1844,9 @@ fn load_db() -> AppDb {
             let Ok(text) = read_source(&file, &mut db.sources) else {
                 continue;
             };
-            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops) {
+            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops)
+                && e.is_there()
+            {
                 db.by_id.insert(id, db.entries.len());
                 db.entries.push(e);
             }
@@ -2844,6 +2858,36 @@ mod tests {
         }
         of(&[b"#!/bin/sh ".as_slice(), &[b'x'; 5000]].concat());
         of(b"#!\xff\xfe\0\n");
+    }
+
+    #[test]
+    fn an_entry_needs_its_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, mode) in [("start", 0o755), ("notes", 0o644)] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tmp.path().join(name), mode).unwrap();
+        }
+        let start = tmp.path().join("start").display().to_string();
+        let folder = format!("Path={}\n", tmp.path().display());
+        for (exec, more, there) in [
+            ("sh -c \"a %f\"", "", true),
+            ("env A=b nowhere", "", true),
+            (&start, "", true),
+            ("nowhere %f", "", false),
+            ("/nowhere/app %f", "", false),
+            ("\"/no where/app\" %f", "", false),
+            ("a \"", "", false),
+            // in the folder where it wants to run
+            ("./start %f", &folder, true),
+            ("./start %f", "", false),
+            ("./notes %f", &folder, false),
+            ("start %f", &folder, false),
+        ] {
+            let text = format!("[Desktop Entry]\nType=Application\nExec={exec}\n{more}");
+            let entry = parse_entry("a.desktop", Path::new("a"), &text, &[], &[]);
+            assert_eq!(entry.unwrap().unwrap().is_there(), there, "{exec} {more}");
+        }
     }
 
     /// The script for these tests: it notes where it runs, how it was started and its arguments.

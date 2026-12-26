@@ -57,6 +57,7 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
         ("editor", opened),
         ("ide", opened),
         ("another", opened),
+        ("vi", opened),
         ("terminal", window),
         ("kitty", window),
         ("unknown", window),
@@ -379,12 +380,14 @@ fn files_open_in_their_application_on_every_desktop() {
             "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;\n",
         ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
+        // (the user chose it, but its program is no longer there)
+        ("removed", "MimeType=text/csv;\n"),
     ] {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
     }
     let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n\
-                text/x-python3=ide.desktop\n";
+                text/x-python3=ide.desktop\ntext/csv=removed.desktop\n";
     fs::write(apps.join("mimeapps.list"), list).unwrap();
     let (mime, names) = (
         home.join("data/mime"),
