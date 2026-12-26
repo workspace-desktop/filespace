@@ -1537,8 +1537,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     true,
                 ))
         });
-        let body =
-            |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
+        // In a part of its own: egui makes a panel as large as what is in it, and a table only gets
+        // narrower a frame later.
+        let body = |ui: &mut egui::Ui, sh: &mut Shared| {
+            let rect = ui.available_rect_before_wrap();
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            properties(&mut inside, sh, &path, entry.as_ref(), insp);
+            ui.advance_cursor_after_rect(rect);
+        };
         match sh.cfg.inspector_dock {
             InspectorDock::Right => {
                 egui::Panel::bottom("inspector-properties")
@@ -4377,6 +4383,7 @@ fn properties(
     egui::ScrollArea::vertical()
         .id_salt("inspector-props-scroll")
         .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
         .show(ui, |ui| {
             egui::Grid::new("inspector-props-grid")
                 .num_columns(2)

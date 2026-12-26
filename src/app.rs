@@ -2941,6 +2941,9 @@ impl CockpitApp {
                     new_favs = s.favorites_changed.clone();
                 }
                 Some(Popup::Options(s)) => {
+                    // The sizes that the panels really have, so only a slider changes them.
+                    s.draft.sidebar_width = sh.cfg.sidebar_width;
+                    s.draft.inspector_size = sh.cfg.inspector_size;
                     let (keep, c) = ui::options::show(&ctx, s, &mut sh);
                     close = !keep;
                     new_cfg = c;

@@ -603,14 +603,17 @@ pub enum Dock {
 /// The inner edge of a docked egui panel, to drag from both sides of the line. egui has a
 /// handle of its own, but everything drawn after the panel lies on top of that.
 ///
-/// Call after all of that. `reach` is how far from the line it can be grabbed, on its left and
-/// right or above and below it; keep that short where a scroll bar is.
+/// Call after all of that, with the `ui` that the panel is in. `reach` is how far from the line it
+/// can be grabbed, on its left and right or above and below it; keep that short where a scroll bar
+/// is.
 pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 2]) {
     let id = Id::new(panel);
     let Some(mut state) = PanelState::load(ui.ctx(), id) else {
         return;
     };
     let rect = &mut state.outer_rect;
+    // What is in the panel can reach over the side where it is docked.
+    rect.max = rect.max.min(ui.max_rect().max);
     let line = match dock {
         Dock::Left => rect.right(),
         Dock::Right => rect.left(),
@@ -739,18 +742,63 @@ mod tests {
     use super::*;
     use egui::{Event, PointerButton, Pos2, RawInput};
 
-    /// A file list next to the panel takes every press inside it, up to the very line.
+    /// A file list next to the panel takes every press inside it, up to the very line. What is in the
+    /// panel can be larger than it.
     #[test]
     fn a_panel_edge_can_be_dragged_from_both_sides() {
         let theme = Theme::system(true, Color32::BLUE);
-        for (dock, from, by, size) in [
-            (Dock::Left, pos2(199.0, 200.0), vec2(50.0, 9.0), 249.0),
-            (Dock::Left, pos2(204.0, 200.0), vec2(-50.0, 0.0), 154.0),
-            (Dock::Left, pos2(200.0, 200.0), vec2(-190.0, 0.0), 100.0),
-            (Dock::Right, pos2(401.0, 200.0), vec2(-50.0, 0.0), 249.0),
-            (Dock::Right, pos2(404.0, 200.0), vec2(300.0, 0.0), 100.0),
-            (Dock::Bottom, pos2(300.0, 197.0), vec2(0.0, -50.0), 253.0),
-            (Dock::Bottom, pos2(300.0, 203.0), vec2(9.0, 50.0), 147.0),
+        for (dock, from, by, size, least) in [
+            (Dock::Left, pos2(199.0, 200.0), vec2(50.0, 9.0), 249.0, 0.0),
+            (Dock::Left, pos2(204.0, 200.0), vec2(-50.0, 0.0), 154.0, 0.0),
+            (
+                Dock::Left,
+                pos2(200.0, 200.0),
+                vec2(-190.0, 0.0),
+                100.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(401.0, 200.0),
+                vec2(-50.0, 0.0),
+                249.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(404.0, 200.0),
+                vec2(300.0, 0.0),
+                100.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(400.0, 200.0),
+                vec2(50.0, 0.0),
+                150.0,
+                200.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 197.0),
+                vec2(0.0, -50.0),
+                253.0,
+                0.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 203.0),
+                vec2(9.0, 50.0),
+                147.0,
+                0.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 200.0),
+                vec2(0.0, 50.0),
+                150.0,
+                200.0,
+            ),
         ] {
             let ctx = egui::Context::default();
             let frame = |events: Vec<Event>| {
@@ -767,9 +815,16 @@ mod tests {
                         Dock::Bottom => egui::Panel::bottom("test"),
                     };
                     let panel = panel.resizable(false).default_size(200.0).min_size(100.0);
-                    let fill = |ui: &mut Ui| ui.allocate_space(ui.available_size());
-                    let size = panel.show(ui, fill).response.rect.size();
-                    shown = if dock == Dock::Bottom { size.y } else { size.x };
+                    let panel = panel.show_separator_line(false).frame(egui::Frame::new());
+                    let fill = |ui: &mut Ui| {
+                        ui.allocate_space(ui.available_size().max(egui::Vec2::splat(least)))
+                    };
+                    let rect = panel.show(ui, fill).response.rect;
+                    shown = match dock {
+                        Dock::Left => rect.right(),
+                        Dock::Right => 600.0 - rect.left(),
+                        Dock::Bottom => 400.0 - rect.top(),
+                    };
                     egui::CentralPanel::no_frame().show(ui, |ui| {
                         ui.interact(ui.max_rect(), Id::new("files"), Sense::click_and_drag());
                     });
@@ -789,6 +844,10 @@ mod tests {
             frame(vec![press(from, true)]);
             for part in [0.3, 0.7, 1.0] {
                 frame(vec![Event::PointerMoved(from + by * part)]);
+            }
+            assert_eq!([frame(vec![]), frame(vec![])], [size; 2], "{from:?} {by:?}");
+            if least > 0.0 {
+                continue; // (once it is let go, egui makes it as large as what is in it)
             }
             frame(vec![press(from + by, false)]);
             assert_eq!(frame(vec![]), size, "{from:?} {by:?}");
