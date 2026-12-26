@@ -615,33 +615,30 @@ pub fn written(file: &File) -> io::Result<()> {
 /// The same for what other programs write to a drive. Some of them (bsdtar, unzip) don't look whether a file
 /// could be closed, and say that all went well.
 pub struct WriteCheck {
-    folder: PathBuf,
     is_fuse: bool,
     /// The folder, open since before they started, if it is on a network drive.
     open: Option<File>,
 }
 
 impl WriteCheck {
-    /// For what they write to the drive with this folder from now on.
-    pub fn start(folder: &Path) -> WriteCheck {
-        let kind = fs::metadata(folder).ok();
-        let kind = kind.and_then(|m| super::mounts::fs_type(m.dev()));
+    /// For what they write into this folder from now on.
+    pub fn start(folder: &Path) -> io::Result<WriteCheck> {
+        let kind = super::mounts::fs_type(fs::metadata(folder)?.dev());
         #[cfg(test)]
         let kind = tests::kind(&fs::canonicalize(folder).unwrap())
             .map(str::to_owned)
             .or(kind);
         let kind = kind.unwrap_or_default();
-        // (Not on local drives: they say at once what doesn't fit, and would have to write out everything that
-        // other programs have saved there.)
+        // (Not on local drives, which are "fuseblk" with FUSE: they say at once what doesn't fit, and would have to
+        // write out everything that other programs have saved there.)
         let is_remote = ["nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "afs"].contains(&&*kind);
         let check = WriteCheck {
-            folder: folder.to_path_buf(),
-            is_fuse: kind.starts_with("fuse"),
-            open: is_remote.then(|| File::open(folder).ok()).flatten(),
+            is_fuse: kind == "fuse" || kind.starts_with("fuse."),
+            open: is_remote.then(|| File::open(folder)).transpose()?,
         };
         // (an error from before that nobody has asked for would come now)
         let _ = check.errors();
-        check
+        Ok(check)
     }
 
     /// The error of a write to the network drive since this was last asked, if there was one. The kernel keeps
@@ -657,12 +654,12 @@ impl WriteCheck {
         }
     }
 
-    /// Whether the drive took everything.
-    pub fn finish(self) -> io::Result<()> {
+    /// Whether the drive took everything. `folder`: one there in which files can be made.
+    pub fn finish(self, folder: &Path) -> io::Result<()> {
         self.errors()?;
         #[cfg(test)]
         if self.open.is_some() {
-            tests::has_room(&self.folder)?;
+            tests::has_room(folder)?;
         }
         if !self.is_fuse {
             return Ok(());
@@ -670,7 +667,7 @@ impl WriteCheck {
         // With sshfs, the error is gone. But where something didn't fit, this doesn't either.
         let mut data = vec![0; 256 << 10];
         File::open("/dev/urandom")?.read_exact(&mut data)?;
-        let p = super::ops::temp_name(&self.folder, "room".as_ref());
+        let p = super::ops::temp_name(folder, "room".as_ref());
         let mut file = match File::create_new(&p) {
             // (folders may be made there, but no files)
             Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
@@ -1395,9 +1392,22 @@ pub mod tests {
         fs::create_dir(&dir).unwrap();
         stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(WriteCheck::start(&dir).finish().is_ok());
+        assert!(WriteCheck::start(&dir).unwrap().finish(&dir).is_ok());
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn where_nobody_can_ask_the_drive_that_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("cockpit-not-asked-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        stand_in(fs::canonicalize(&dir).unwrap(), "nfs4");
+        assert!(WriteCheck::start(&dir).is_ok());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        // (root can open everything)
+        assert_eq!(WriteCheck::start(&dir).is_ok(), File::open(&dir).is_ok());
+        fs::remove_dir(&dir).unwrap();
+        assert!(WriteCheck::start(&dir).is_err());
     }
 
     /// The first three are what a Linux server says about files with these modes.

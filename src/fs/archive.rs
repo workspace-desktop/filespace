@@ -28,7 +28,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, BufRead, ErrorKind, Read};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -286,10 +286,11 @@ fn extract_with(
             let clear = || {
                 let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
             };
-            // (not in `out`, which may be read-only afterwards)
-            let check = WriteCheck::start(at.parent().unwrap_or(&dest_parent));
+            let check = WriteCheck::start(&out).map_err(failed)?;
             run_plans(&plans, cancel, clear, false)?;
-            check.finish().map_err(failed)?;
+            // (`out` may be read-only by now)
+            let beside = at.parent().unwrap_or(&dest_parent);
+            check.finish(beside).map_err(failed)?;
             if private {
                 // (if root runs it, a program also gives the folder the owner that the archive says)
                 if folder.metadata().map_err(failed)?.uid() != me() {
@@ -439,19 +440,22 @@ fn compress_with(
             let _ = super::ops_ident::clear_dir_tree(&tmp, Some(*made), true);
         }
     };
-    let check = WriteCheck::start(archive.parent().unwrap_or(dest_dir));
+    let failed = |e: io::Error| {
+        let why = super::ops::io_msg(&e);
+        format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
+    };
+    let folder = archive.parent().unwrap_or(dest_dir);
+    let check = WriteCheck::start(folder).map_err(failed);
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
-    let result = run_plans(&plans, cancel, clear, true).and_then(|made| {
+    let result = check.and_then(|check| {
+        let made = run_plans(&plans, cancel, clear, true)?;
         let taken = || {
             let name = dest_name.to_string_lossy();
             format!("{name}: {}", super::ops_ident::TAKEN)
         };
         // (7-Zip has made it by itself)
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
-        let whole = check.finish().map_err(|e| {
-            let why = super::ops::io_msg(&e);
-            format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
-        });
+        let whole = check.finish(folder).map_err(failed);
         let placed = whole.and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
         if placed.is_err() && own.is_err() {
             let _ = fs::remove_file(&archive);
@@ -1385,7 +1389,8 @@ fn compress_plans(
                 )));
             }
             if let Some(z) = &tools.zip {
-                v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), s("-q"), o])));
+                // (with -q, it wouldn't say that it couldn't read a file to its end)
+                v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), o])));
             }
             if let Some(z) = &tools.sevenz {
                 v.push(sevenz(z, "-tzip"));
@@ -1531,6 +1536,10 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let tool = plan.tool();
     let mut cmd = Command::new(&plan.argv[0]);
     cmd.args(&plan.argv[1..]).stderr(Stdio::piped());
+    // Somebody can have set options for their own commands there, which leave something out or keep quiet about it.
+    for options in ["ZIP", "ZIPOPT", "UNZIP", "UNZIPOPT", "TAR_OPTIONS"] {
+        cmd.env_remove(options);
+    }
     cmd.stdin(match &plan.stdin {
         // (a pipe that took its place by now would never open)
         Some(f) => super::launch::open_regular_file(f)
@@ -1564,17 +1573,23 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolErr::NotRun(format!("{tool}: {e}")))?;
-    let mut stderr = child.stderr.take();
+    let mut stderr = child.stderr.take().map(io::BufReader::new);
+    let is_zip = tool == "zip";
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
         if let Some(e) = stderr.as_mut() {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = e.read(&mut chunk) {
-                if n == 0 {
+            loop {
+                let start = buf.len();
+                // a line, or a part of a long one
+                let line = e.by_ref().take(4096).read_until(b'\n', &mut buf);
+                if !matches!(line, Ok(1..)) {
                     break;
                 }
-                buf.extend_from_slice(&chunk[..n]);
+                // (it also names every file: "adding: …")
+                if is_zip && !buf[start..].trim_ascii_start().starts_with(b"zip ") {
+                    buf.truncate(start);
+                }
                 if buf.len() > 16 * 1024 {
                     buf.drain(..buf.len() - 8 * 1024);
                     truncated = true;
@@ -1610,12 +1625,16 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let warning_ok = code == Some(1)
         && plan.argv.get(1).is_none_or(|arg| arg != "a")
         && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
-    if status.success() || warning_ok {
+    let text = String::from_utf8_lossy(&err);
+    // zip only warns if it couldn't read a file to its end, or if that was changed meanwhile.
+    let is_cut = is_zip && text.contains("file size changed while zipping");
+    if (status.success() || warning_ok) && !is_cut {
         return Ok(());
     }
-    let text = String::from_utf8_lossy(&err);
     let lines: Vec<&str> = text
         .lines()
+        // ("zip warning: …")
+        .map(|l| l.split_once(':').filter(|_| is_zip).map_or(l, |(_, l)| l))
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
@@ -3141,6 +3160,91 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A disk can be damaged, and a network drive can be gone in the middle of a file.
+    #[test]
+    fn half_a_file_is_an_error() {
+        let d = tmpdir("half");
+        let (no, all) = (AtomicBool::new(false), available_tools());
+        let compress = |tools: &Tools, file: &Path, format: ArchiveFormat| {
+            let archive = d.join("out").join(format!("a{}", format.extension()));
+            compress_with(tools, &[file.to_path_buf()], &archive, format, &no)
+        };
+        fs::create_dir(d.join("out")).unwrap();
+        // It says that it has 4096 bytes, but nobody can read them.
+        let speed = Path::new("/sys/class/net/lo/speed");
+        if fs::metadata(speed).is_ok_and(|m| m.len() > 0) && fs::read(speed).is_err() {
+            for (program, tools) in each_alone(all).into_iter().chain([("all", all.clone())]) {
+                for format in ArchiveFormat::ALL {
+                    if tools.can_compress(format) {
+                        let made = compress(&tools, speed, format);
+                        assert!(made.is_err(), "{program}, {format:?}");
+                    }
+                }
+            }
+        }
+        // zip only warns, among the names of all files.
+        let says = |line: &str| {
+            let script = format!(
+                "for n in $(seq 3000); do echo \"  adding: $n (stored 0%)\"; [ $n != 9 ] || {line}; done >&2"
+            );
+            let zip = program(&d, "zip", &script);
+            let tools = Tools {
+                zip,
+                ..Default::default()
+            };
+            compress(&tools, &d.join("zip"), ArchiveFormat::Zip)
+        };
+        let warning =
+            "printf '\\tzip warning:  file size changed while zipping zip\\n (stored 0%%)\\n'";
+        let error = "zip: file size changed while zipping zip";
+        assert_eq!(says(warning), Err(error.into()));
+        assert!(names(&d.join("out")).is_empty());
+        assert_eq!(says("echo"), Ok(d.join("out/a.zip")));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn options_from_the_environment_are_not_used() {
+        let options = ["ZIP", "ZIPOPT", "UNZIP", "UNZIPOPT", "TAR_OPTIONS"];
+        if options.iter().any(|name| std::env::var_os(name).is_none()) {
+            // (they are only set for a process of its own)
+            let test = "fs::archive::tests::options_from_the_environment_are_not_used";
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            again
+                .args(["--exact", test])
+                .envs(options.map(|name| (name, "-q")));
+            let said = String::from_utf8(again.output().unwrap().stdout).unwrap();
+            assert!(said.contains("test result: ok. 1 passed"), "{said}");
+            return;
+        }
+        let d = tmpdir("options");
+        let is_free = "[ -z \"$ZIP$ZIPOPT$UNZIP$UNZIPOPT$TAR_OPTIONS\" ]";
+        let plan = Plan::new(&program(&d, "tar", is_free).unwrap(), &[]);
+        assert_eq!(run_with(&plan, None, &AtomicBool::new(false)), Ok(()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// unzip and 7-Zip have extracted everything if they end with 1. The others have not, and an archive that
+    /// 7-Zip has made lacks something then.
+    #[test]
+    fn a_warning_is_an_error_if_something_is_missing() {
+        let d = tmpdir("warning");
+        for (tool, option, is_whole) in [
+            ("unzip", "-q", true),
+            ("7z", "x", true),
+            ("7z", "a", false),
+            ("bsdtar", "-x", false),
+            ("tar", "-x", false),
+            ("zip", "-r", false),
+        ] {
+            let program = program(&d, tool, "exit 1").unwrap();
+            let plan = Plan::new(&program, &[s(option)]);
+            let result = run_with(&plan, None, &AtomicBool::new(false));
+            assert_eq!(result.is_ok(), is_whole, "{tool} {option}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn only_what_was_chosen_has_to_be_there() {
         let d = tmpdir("gone");
@@ -3184,10 +3288,17 @@ mod tests {
         let mut tar = Command::new("tar");
         let tar = tar.current_dir(&d).args(["-cf", "in.tar", "-C", "in", "."]);
         assert!(tar.status().unwrap().success());
+        // (bsdtar leaves the permissions of that folder alone)
+        let tools = &Tools {
+            tar: tools.tar.clone(),
+            ..Default::default()
+        };
         for (kind, forgets) in [
             ("ext4", true),
+            ("fuseblk", true),
             ("nfs4", false),
             ("cifs", false),
+            ("fuse", false),
             ("fuse.sshfs", false),
         ] {
             let out = d.join(kind);
@@ -3197,14 +3308,18 @@ mod tests {
                 let sources = [d.join("in/a"), d.join("in/b")];
                 compress_with(tools, &sources, &out.join(name), ArchiveFormat::Tar, &no)
             };
-            let extract = || super::extract(&d.join("in.tar"), None, &out, &no);
+            let extract = || super::extract_with(tools, &d.join("in.tar"), None, &out, &no);
             // with room, all is well, and nothing stays of looking
             assert_eq!(make("one.tar"), Ok(out.join("one.tar")));
             assert_eq!(extract(), Ok(out.join("in")));
             assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
             assert_eq!(names(&out.join("in")), ["a", "b"], "{kind}");
             fill(&out);
+            // (nobody has to be able to read the folder)
+            let mode = |mode| fs::set_permissions(&out, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o300);
             let (made, extracted) = (make("two.tar"), extract());
+            mode(0o700);
             if forgets {
                 assert!(made.is_ok() && extracted.is_ok());
                 continue;
@@ -3219,8 +3334,11 @@ mod tests {
             "in",
             "ext4/in",
             "ext4/in (2)",
+            "fuseblk/in",
+            "fuseblk/in (2)",
             "nfs4/in",
             "cifs/in",
+            "fuse/in",
             "fuse.sshfs/in",
         ] {
             fs::set_permissions(d.join(dir), fs::Permissions::from_mode(0o700)).unwrap();

@@ -94,7 +94,8 @@ First public version (0.1.0), not yet tagged.
   On a drive where everyone can write to every folder, nobody else can make it overwrite one of your
   files, or copy one into the archive.
 - An archive has everything that was chosen, or there is an error. A ZIP or 7z archive could lack
-  what Cockpit was not allowed to read, and counted as done. And 7-Zip packs links as links.
+  what could not be read, or have only a part of it, and counted as done. And 7-Zip packs links as
+  links.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
   error. Such a drive takes the data, and only says so when the file is closed. Nobody asked, so a
   file without its end counted as done.
