@@ -987,7 +987,8 @@ fn line_breaks(text: &str) -> Vec<(Range<usize>, String)> {
         let Some((_, end)) = previous.filter(|_| needs_break) else {
             continue;
         };
-        let start = text[..range.start].rfind('\n').map_or(0, |at| at + 1);
+        let line_end = text[..range.start].rfind(['\n', '\r']);
+        let start = line_end.map_or(0, |at| at + 1);
         let Some(between) = text.get(text[..end].trim_end().len()..start) else {
             continue;
         };
@@ -998,7 +999,8 @@ fn line_breaks(text: &str) -> Vec<(Range<usize>, String)> {
             margin = margin.strip_suffix([' ', '\t']).unwrap_or(margin);
         }
         // An empty line stays one.
-        let lines = 1 + usize::from(between.matches('\n').count() > 1);
+        let line_ends = between.replace("\r\n", "\n");
+        let lines = 1 + usize::from(line_ends.matches(['\n', '\r']).count() > 1);
         let at = start + margin.len();
         breaks.push((at..at, format!("#\n{margin}").repeat(lines)));
     }
@@ -1943,6 +1945,8 @@ mod tests {
             "- one\n\n  > two\n  ```\n  three\n  ```\n\n  four",
             "- one\n\n  two\n  : x\n\n  three\n- four",
             "text[^1]\n\n[^1]: one\n\n    ```\n    two\n    ```\n\n    three\n\n    four",
+            "- one\r\n\r\n  two\r\n\r\n  three\r\n- four",
+            "- one\r\r  two\r\r  three\r- four",
         ] {
             let rows = rows(text);
             let mut last = 0.0;
@@ -2049,6 +2053,14 @@ mod tests {
                 Some("- one\\\n\n  #\n  #\n  ```\n  two\n  ```"),
             ),
             ("- one\n\n  two", Some("- one\n\n  #\n  #\n  two")),
+            (
+                "- one\r\n  ***\r\n\r\n  two",
+                Some("- one\r\n  #\n  ***\r\n\r\n  #\n  #\n  two"),
+            ),
+            (
+                "- one\r  ***\r\r  two",
+                Some("- one\r  #\n  ***\r\r  #\n  #\n  two"),
+            ),
             ("- one\n  ***\n  two", Some("- one\n  #\n  ***\n  #\n  two")),
             // After these, the viewer starts new lines by itself.
             ("[^1]: one\n\ntwo[^1]\n\nthree", None),
