@@ -712,21 +712,22 @@ pub fn all_apps() -> Vec<DesktopApp> {
     db().all.clone()
 }
 
-/// Read the desktop entries and associations again if they changed, for example after an
-/// application was installed. That takes a moment.
+/// Read the desktop entries and associations, unless they are known and haven't changed since, for
+/// example because an application was installed. That takes a moment.
 pub fn refresh_apps() {
+    // (one after the other, or a list that was read earlier could replace a newer one)
+    static READING: Mutex<()> = Mutex::new(());
+    let _reading = lock(&READING);
     let known = lock(&DB).clone();
-    // (without the lock: the window needs it for menus, and these files can be on a slow drive)
-    let changed = |db: &Arc<AppDb>| {
+    let current = |db: Arc<AppDb>| {
         let mut programs = db.programs.iter();
-        db.sources.iter().any(|was| source(&was.0) != *was)
-            || programs.any(|(there, name)| find_in_path(name).is_some() != *there)
+        db.sources.iter().all(|was| source(&was.0) == *was)
+            && programs.all(|(there, name)| find_in_path(name).is_some() == *there)
     };
-    if let Some(old) = known.filter(changed) {
-        let new = Arc::new(load_db());
-        if let Some(db) = lock(&DB).as_mut().filter(|db| Arc::ptr_eq(db, &old)) {
-            *db = new;
-        }
+    if !known.is_some_and(current) {
+        // (without the lock on the list: these files can be on a slow drive)
+        let new = load_db();
+        *lock(&DB) = Some(Arc::new(new));
     }
 }
 
@@ -1613,12 +1614,13 @@ struct AppDb {
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
 }
 
-/// A folder or file that an [`AppDb`] comes from, and when it was last changed before that.
-type Source = (PathBuf, Option<SystemTime>);
+/// A folder or file that an [`AppDb`] comes from, when it was last changed before that, and its
+/// size. (Two changes right after each other can have the same time.)
+type Source = (PathBuf, Option<(SystemTime, u64)>);
 
 fn source(path: &Path) -> Source {
-    let changed = path.metadata().and_then(|m| m.modified());
-    (path.to_owned(), changed.ok())
+    let state = |m: std::fs::Metadata| Ok((m.modified()?, m.len()));
+    (path.to_owned(), path.metadata().and_then(state).ok())
 }
 
 fn read_source(file: &Path, sources: &mut Vec<Source>) -> std::io::Result<String> {

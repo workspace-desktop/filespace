@@ -877,6 +877,83 @@ fn only_a_click_runs_a_file() {
 }
 
 #[test]
+fn nobody_gets_a_list_of_applications_that_is_too_old() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(home) = own_home("nobody_gets_a_list_of_applications_that_is_too_old") else {
+        return;
+    };
+    let apps = home.join("data/applications");
+    fs::create_dir_all(&apps).unwrap();
+    let entry = apps.join("editor.desktop");
+    let install = |name: &str| {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\nExec=editor %f\n");
+        fs::write(&entry, text).unwrap();
+    };
+    let known = |name: &str| launch::all_apps().iter().any(|app| app.name == name);
+    // Behind that entry comes a pipe. Whoever reads the entries stays there until it is let go.
+    let pipe = apps.join("pipe.desktop");
+    let put_pipe = || {
+        let other = home.join("pipe");
+        let name = std::ffi::CString::new(other.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        fs::rename(other, &pipe).unwrap();
+    };
+    // its other end once somebody is there, which lets them go when it is dropped
+    let somebody = |most: Duration| {
+        let start = Instant::now();
+        loop {
+            let mut end = fs::File::options();
+            let end = end.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe);
+            if end.is_ok() || start.elapsed() > most {
+                return end.ok();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let (long, moment) = (Duration::from_secs(30), Duration::from_millis(500));
+    for in_between in [true, false] {
+        install("Old");
+        put_pipe();
+        let found = std::thread::scope(|scope| {
+            let first = scope.spawn(launch::refresh_apps);
+            let hold = somebody(long);
+            // The first one has read the old entry. Now there is a new one, and a second one looks.
+            install("Newer");
+            if in_between {
+                put_pipe();
+            } else {
+                fs::remove_file(&pipe).unwrap();
+            }
+            let second = scope.spawn(|| {
+                launch::refresh_apps();
+                known("Newer")
+            });
+            // If they could read at the same time, the first one would be done while the second one
+            // reads, or after it. (Otherwise the second one doesn't get to the pipe in that time.)
+            let start = Instant::now();
+            let hold_too = in_between.then(|| somebody(moment)).flatten();
+            while !second.is_finished() && start.elapsed() < moment && !in_between {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(hold);
+            first.join().unwrap();
+            if in_between {
+                drop(hold_too.or_else(|| somebody(long)));
+            }
+            second.join().unwrap() && known("Newer")
+        });
+        assert!(found, "in between: {in_between}");
+    }
+    // two changes right after each other can have the same time
+    let time = entry.metadata().unwrap().modified().unwrap();
+    install("Newest");
+    let entry = fs::File::options().write(true).open(&entry).unwrap();
+    entry.set_modified(time).unwrap();
+    launch::refresh_apps();
+    assert!(known("Newest"));
+}
+
+#[test]
 fn open_with_knows_an_application_that_is_new() {
     use egui::{Event, PointerButton, Pos2, pos2, vec2};
     let Some(home) = own_home("open_with_knows_an_application_that_is_new") else {
