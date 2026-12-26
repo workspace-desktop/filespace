@@ -16,6 +16,12 @@ impl DropView {
         }
     }
 
+    fn click_with(&mut self, modifiers: Modifiers, pos: Pos2, times: &[f64]) {
+        self.frame(vec![Event::ModifiersChanged(modifiers)]);
+        self.click(pos, times);
+        self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    }
+
     /// That is what the clicks since the last call opened. ".." is the folder above.
     #[track_caller]
     fn opened(&mut self, expected: &[&Path]) {
@@ -71,10 +77,17 @@ fn quick_double_clicks_open_one_folder_after_the_other() {
         let above = outer.parent().unwrap().to_path_buf();
         view.show(&above, &[&outer]);
         view.click(below, &[200.3, 200.4]);
-        match mode {
-            ViewMode::Columns => view.opened(&[]),
-            _ => view.opened(&[Path::new(".."); 2]),
-        }
+        // (columns show the folders above anyway)
+        let up = |times| vec![Path::new(".."); if mode == ViewMode::Columns { 0 } else { times }];
+        view.opened(&up(2));
+        // from a folder to its own background
+        view.click(pos, &[300., 300.1]);
+        view.opened(&[&outer]);
+        view.show(&outer, &[]);
+        view.click(pos, &[300.2]);
+        view.opened(&[]);
+        view.click(pos, &[300.3]);
+        view.opened(&up(1));
     }
 }
 
@@ -91,11 +104,25 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     // more than two clicks
     view.click(on_file, &[200., 200.1, 200.2, 200.3, 200.4]);
     view.opened(&[&file]);
-    // with Ctrl, which selects and deselects
-    view.frame(vec![Event::ModifiersChanged(Modifiers::CTRL)]);
-    view.click(on_file, &[300., 300.1]);
-    view.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    // with Ctrl or Shift, which select more
+    for (start, modifiers) in [(300., Modifiers::CTRL), (330., Modifiers::SHIFT)] {
+        view.click_with(modifiers, on_file, &[start, start + 0.1]);
+        view.opened(&[]);
+        // the same between two clicks, on another item or on this one
+        for (start, between) in [(start + 10., on_folder), (start + 20., on_file)] {
+            view.click(on_file, &[start]);
+            view.click_with(modifiers, between, &[start + 0.1]);
+            view.click(on_file, &[start + 0.2]);
+            view.opened(&[]);
+        }
+    }
+    // a click elsewhere in the window between two clicks
+    view.click(on_file, &[360.]);
+    view.click(pos2(1000., 10.), &[360.1]);
+    view.click(on_file, &[360.2]);
     view.opened(&[]);
+    view.click(on_file, &[360.3]);
+    view.opened(&[&file]);
 
     // Folders open with one click. A click right after that is for what they show there.
     view.cfg.click_mode = ClickMode::SingleFolders;
@@ -109,6 +136,13 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     assert_eq!(view.tab.selection, [inner.clone()].into());
     view.click(on_folder, &[400.2]);
     view.opened(&[&inner]);
+    let above = folder.parent().unwrap().to_path_buf();
+    view.show(&above, &[&folder]);
+    view.click(on_folder, &[500.]);
+    view.opened(&[&folder]);
+    view.show(&folder, &[]);
+    view.click(on_folder, &[500.1]);
+    view.opened(&[]);
 }
 
 #[test]

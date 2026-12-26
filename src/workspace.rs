@@ -155,7 +155,7 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub selection: HashSet<PathBuf>,
     pub anchor: Option<PathBuf>,
-    /// What was clicked last: an item or this folder's background, when, and how often in a row.
+    /// What was clicked last (an item, or `..` for the background), when, and how often in a row.
     pub last_click: Option<(PathBuf, f64, usize)>,
     /// Ask the view to scroll the cursor into view next frame.
     pub scroll_to_cursor: bool,

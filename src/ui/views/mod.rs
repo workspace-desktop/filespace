@@ -862,12 +862,12 @@ pub struct ItemOutcome {
     pub drop_ok: bool,
 }
 
-/// Was `target` (an item, or the folder itself for its background) clicked for the second time
-/// in a row, each time within the desktop's double-click time?
+/// Was `target` (an item, or `..` in this folder for the background, which goes up) clicked for
+/// the second time in a row, each time within the desktop's double-click time?
 ///
 /// egui counts the clicks at one place, whatever is there. The first item of a folder that a
 /// double click opened is often at the same place, so the next double click would be the clicks
-/// three and four, and do nothing.
+/// three and four, and do nothing. So the count starts again with every other target.
 fn double_clicked(
     ui: &Ui,
     last_click: &mut Option<(PathBuf, f64, usize)>,
@@ -889,14 +889,13 @@ fn double_clicked(
         )
     };
     let (now, ups) = ui.input(|i| (i.time, i.events.iter().filter(up).count()));
+    // (no click anywhere else in the window since the last one here)
+    let again = resp.double_clicked() || resp.triple_clicked();
     // after a frame that took long, the next one gets both clicks
-    let clicks = match resp.double_clicked() || resp.triple_clicked() {
-        true => ups.max(1),
-        false => 1,
-    };
+    let clicks = if again { ups.max(1) } else { 1 };
     let limit = ui.ctx().options(|o| o.input_options.max_double_click_delay);
     let before = match last_click.take() {
-        Some((last, at, clicks)) if last == target && now - at < limit => clicks,
+        Some((last, at, clicks)) if again && last == target && now - at < limit => clicks,
         _ => 0,
     };
     *last_click = Some((target.into(), now, before + clicks));
@@ -942,7 +941,8 @@ pub fn item_interact(
         }
     }
     let plain = !mods.ctrl && !mods.shift && !mods.command;
-    if plain && double_clicked(ui, &mut tab.last_click, &e.path, resp) {
+    // (clicks that select more count too, but don't open anything)
+    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && plain {
         let open = match sh.cfg.click_mode {
             ClickMode::Double => true,
             ClickMode::SingleFolders => !e.is_dir(),
@@ -1046,7 +1046,9 @@ pub fn background_interact(
     if resp.clicked() && !mods.ctrl && !mods.command && !mods.shift {
         tab.selection.clear();
     }
-    if double_clicked(ui, &mut tab.last_click, &tab.location, &resp)
+    // (not the folder itself: a click on that item may just have opened it)
+    let up = tab.location.join("..");
+    if double_clicked(ui, &mut tab.last_click, &up, &resp)
         && sh.cfg.background_double_click_up
         && !tab.query.flatten
     {
