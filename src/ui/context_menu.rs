@@ -56,6 +56,9 @@ fn check_cmd(ui: &mut Ui, sh: &mut Shared, checked: bool, label: &str, id: Comma
     menu::command(ui, sh, Some(checked), label, id);
 }
 
+/// The applications for "Open With" in the menu that was opened in this frame, once they are known.
+type Found = (u64, Option<Arc<Vec<DesktopApp>>>);
+
 /// Cached MIME type per path (mime_of may read the file head).
 fn mime_for(ctx: &egui::Context, path: &Path) -> String {
     let id = Id::new("cockpit_ctx_mime").with(path);
@@ -137,21 +140,27 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
 
     if all_files {
-        let mime = mime_for(ui.ctx(), &files[0]);
-        let found = Id::new("cockpit_ctx_open_with").with(&mime);
+        let found = Id::new("cockpit_ctx_open_with");
         if just_opened {
             // (other programs are asked, but it is mostly done when the pointer gets there)
             let ctx = ui.ctx().clone();
-            ctx.data_mut(|d| d.remove::<Arc<Vec<DesktopApp>>>(found));
+            let mime = mime_for(&ctx, &files[0]);
+            ctx.data_mut(|d| d.insert_temp::<Found>(found, (frame, None)));
             std::thread::spawn(move || {
                 launch::refresh_apps();
                 let apps = Arc::new(launch::apps_for_mime(&mime));
-                ctx.data_mut(|d| d.insert_temp(found, apps));
+                ctx.data_mut(|d| {
+                    let now = d.get_temp_mut_or_default::<Found>(found);
+                    // (another menu can be open by now, whose list was there first)
+                    if now.0 == frame {
+                        now.1 = Some(apps);
+                    }
+                });
                 ctx.request_repaint();
             });
         }
         Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
-            let Some(apps) = ui.data(|d| d.get_temp::<Arc<Vec<DesktopApp>>>(found)) else {
+            let Some(apps) = ui.data(|d| d.get_temp::<Found>(found)).and_then(|f| f.1) else {
                 // (alone, so that nothing moves away from the pointer when the list comes. And with
                 // room for most names, as the menu stays as wide as it is.)
                 ui.set_min_width(300.0);

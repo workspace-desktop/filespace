@@ -49,7 +49,9 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && [ -e ~/content-type ] && \
                    case $5 in /proc/*) echo \"standard::content-type: $(tail -n 1 $5)\" ;; \
                    *) cat ~/content-type ;; esac";
-    let usual = "echo $3 >> ~/asked-types; [ -e ~/slow-types ] && exec sleep 9; \
+    // (the first one that is asked while `slow-types` is there waits until `held` is gone)
+    let usual = "echo $3 >> ~/asked-types; mv ~/slow-types ~/held 2> /dev/null && \
+                 while [ -e ~/held ]; do sleep 0.02; done; \
                  case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
                  text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
@@ -954,9 +956,11 @@ fn open_with_knows_an_application_that_is_new() {
         };
         vec![Event::PointerMoved(pos), press(true), press(false)]
     };
+    let outside = || click(pos2(700., 600.), PointerButton::Primary);
 
     // in the menu
     let row = find("notes.txt", vec![]);
+    let slow = home.join("slow-types");
     let steps = [
         "First",
         "Second Image Manipulation Program",
@@ -974,7 +978,6 @@ fn open_with_knows_an_application_that_is_new() {
             _ => install(new, editor),
         }
         // (if there are several, it asks `xdg-mime` for the default, but never waits for it)
-        let slow = home.join("slow-types");
         if step == 1 {
             fs::write(&slow, "").unwrap();
         }
@@ -985,23 +988,42 @@ fn open_with_knows_an_application_that_is_new() {
         let menu = find("Open With", click(row, PointerButton::Secondary));
         find(newest.get(), vec![Event::PointerMoved(menu)]);
         if step == 1 {
-            fs::remove_file(&slow).unwrap();
             let slowest = slowest.get();
             assert!(slowest < Duration::from_secs(4), "{slowest:?}");
         }
         assert_eq!(place("Third").is_some(), [2, 3].contains(&step));
         // (it is gone after two more frames)
-        let outside = click(pos2(700., 600.), PointerButton::Primary);
-        for events in [outside, vec![], vec![]] {
+        for events in [outside(), vec![], vec![]] {
             find("notes.txt", events);
         }
     }
-    // in the list to choose from, and in that of all applications
-    let menu = find("Open With", click(row, PointerButton::Secondary));
-    let others = find("Other Application\u{2026}", vec![Event::PointerMoved(menu)]);
+    // What was asked for an earlier menu can be known later than for the one that is open.
     install("Fifth", editor);
-    find("Fifth", click(others, PointerButton::Primary));
+    fs::write(&slow, "").unwrap();
+    find("Open With", click(row, PointerButton::Secondary));
+    let (held, start) = (home.join("held"), Instant::now());
+    while slow.exists() {
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for events in [outside(), vec![], vec![]] {
+        find("notes.txt", events);
+    }
     install("Sixth", editor);
+    newest.set("Sixth");
+    let menu = find("Open With", click(row, PointerButton::Secondary));
+    find("Sixth", vec![Event::PointerMoved(menu)]);
+    fs::remove_file(held).unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        find("Sixth", vec![]);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // in the list to choose from, and in that of all applications
+    let others = find("Other Application\u{2026}", vec![]);
+    install("Seventh", editor);
+    find("Seventh", click(others, PointerButton::Primary));
+    install("Eighth", editor);
     let all = find("Show all applications", vec![]);
-    find("Sixth", click(all, PointerButton::Primary));
+    find("Eighth", click(all, PointerButton::Primary));
 }
