@@ -266,17 +266,19 @@ fn is_script(path: &Path) -> bool {
     }
 }
 
-/// What follows `#!` in the first line of `f`, without space around it.
+/// What follows `#!` in the first line of `f`, without space around it. (`#![…]` is Rust.)
 fn first_line(f: &std::fs::File) -> Option<Vec<u8>> {
     let mut head = [0; SNIFF_BYTES as usize];
     let len = f.read_at(&mut head, 0).ok()?;
     let line = head[..len].strip_prefix(b"#!")?.split(|b| *b == b'\n');
-    Some(line.into_iter().next()?.trim_ascii().to_vec())
+    let line = line.into_iter().next()?.trim_ascii();
+    (!line.starts_with(b"[")).then(|| line.to_vec())
 }
 
 /// The command that runs the script `f` from `path`. Like the system does it: the program its first
 /// line names, then all that follows there as one argument, then the file. That needs no mark on
-/// the file, and works on drives that can't have one.
+/// the file, and works on drives that can't have one. (Only the system wants the whole path of the
+/// program there.)
 fn script_command(f: &std::fs::File, path: &Path) -> Vec<OsString> {
     let line = first_line(f).unwrap_or_default();
     let words = line.splitn(2, |b| b" \t".contains(b));
@@ -2783,6 +2785,8 @@ mod tests {
             ("a.py", "import os\n"),
             ("start", ""),
             ("a.bash", " #!/bin/sh\n"),
+            // (this is no program's name, but Rust)
+            ("a.rs", "#![allow(dead_code)]\n"),
         ] {
             assert!(!is(name, text, 0o755), "{name}");
         }
