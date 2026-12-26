@@ -966,6 +966,8 @@ struct Runner<'a> {
     progressed: bool,
     /// Sources whose bytes are already part of `total_bytes`.
     counted: Vec<PathBuf>,
+    /// How much longer the longest path in one of them is than that of the source itself.
+    longest: usize,
     /// What `can_rename` found for a folder, for files and for folders in it.
     renames: HashMap<(PathBuf, bool), bool>,
     /// Whether a finished copy didn't get its name, although it was tried for a while.
@@ -1001,6 +1003,7 @@ impl<'a> Runner<'a> {
             trashed: Vec::new(),
             progressed: false,
             counted: Vec::new(),
+            longest: 0,
             renames: HashMap::new(),
             refused: false,
             durable: false,
@@ -1597,7 +1600,8 @@ impl<'a> Runner<'a> {
         let dir = dst.parent().unwrap_or(Path::new("/"));
         let folder = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
         let tmp = temp_name(dir, dst);
-        let fits = tmp.as_os_str().len() < libc::PATH_MAX as usize;
+        // (with everything that is in a folder, as its paths get longer, too)
+        let fits = tmp.as_os_str().len() + self.longest < libc::PATH_MAX as usize;
         Some(if mv || fits && self.can_rename(dir, folder) {
             tmp
         } else {
@@ -1677,8 +1681,8 @@ impl<'a> Runner<'a> {
         }
     }
 
-    /// Bytes of regular files under `p` (symlinks not followed).
-    fn tree_size(&self, p: &Path) -> u64 {
+    /// Bytes of regular files under `p` (symlinks not followed). Notes the longest path as well.
+    fn tree_size(&mut self, p: &Path) -> u64 {
         let mut total = 0;
         for e in walkdir::WalkDir::new(p)
             .follow_links(false)
@@ -1688,6 +1692,8 @@ impl<'a> Runner<'a> {
             if self.canceled() {
                 break;
             }
+            let longer = e.path().as_os_str().len() - p.as_os_str().len();
+            self.longest = self.longest.max(longer);
             if e.file_type().is_file() {
                 total += e.metadata().map(|m| m.len()).unwrap_or(0);
             }
@@ -5604,8 +5610,10 @@ mod tests {
         write(&t.p("src/d/g"), "g");
         let long = "f".repeat(60);
         write(&t.p(&format!("src/{long}")), "long");
+        let inside = format!("e/{long}");
+        write(&t.p(&format!("src/{inside}")), "inside");
         // The longest path has 4,095 bytes. In the first folder "d/g" fits, but nothing longer. In the
-        // other one the long name fits, but not with anything added.
+        // others the long name fits, but not with anything added, be it to the folder around it.
         let folder = |length: usize| {
             let mut dst = t.p(&length.to_string());
             fs::create_dir(&dst).unwrap();
@@ -5616,7 +5624,11 @@ mod tests {
             }
             dst
         };
-        for (length, names) in [(4_090, ["f", "d"]), (4_030, ["f", &long])] {
+        for (length, names, other) in [
+            (4_090, ["f", "d"], "d/g"),
+            (4_030, ["f", &long], &long),
+            (4_031, ["e", "f"], &inside),
+        ] {
             let dst = folder(length);
             let request = OpRequest::Copy {
                 sources: names.map(|name| t.p("src").join(name)).to_vec(),
@@ -5626,11 +5638,7 @@ mod tests {
             assert!(d.status.errors.is_empty(), "{:?}", d.status.errors);
             assert_eq!(read(&dst.join("f")), "f");
             assert_eq!(fs::read_dir(&dst).unwrap().count(), 2);
-            let other = if length == 4_090 { "d/g" } else { &long };
-            assert_eq!(
-                read(&dst.join(other)),
-                if length == 4_090 { "g" } else { "long" }
-            );
+            assert_eq!(read(&dst.join(other)), read(&t.p("src").join(other)));
         }
     }
 
