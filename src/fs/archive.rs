@@ -280,19 +280,12 @@ fn extract_with(
             // programs and the result only go through the open folder.
             let out = inside(folder);
             let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
-            let is_pattern = archive
-                .as_os_str()
-                .as_encoded_bytes()
-                .iter()
-                .any(|c| b"*?[".contains(c));
-            // (the parts of a split one are alone in their folder)
-            let opened = (is_pattern && files.is_empty())
-                .then(|| super::launch::open_regular_file(archive).map_err(failed))
-                .transpose()?;
+            let mut opened = Vec::new();
             for plan in &mut plans {
                 plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
-                if let Some(file) = &opened {
-                    plan.open_input(archive, file);
+                // (the parts of a split one are alone in their folder)
+                if files.is_empty() {
+                    opened.extend(plan.open_input(archive).map_err(failed)?);
                 }
             }
             let clear = || {
@@ -1243,14 +1236,28 @@ impl Plan {
         self.stdout = Some(out.to_path_buf());
         true
     }
-    /// Let the program have the open `file`, not the name of the `archive`, if it would take that for a pattern:
-    /// for unzip, "a[1].zip" is "a1.zip", if there is one.
-    fn open_input(&mut self, archive: &Path, file: &File) {
-        if ["unzip", "unrar"].contains(&self.tool().as_str()) {
-            let arg = self.argv.iter_mut().find(|arg| **arg == *archive);
-            *arg.unwrap() = inside(file).into();
-            self.files.push(file.as_raw_fd());
+    /// Let the program have the open file, not the name of the `archive`, if it would take that for a pattern:
+    /// for unzip, "a[1].zip" is "a1.zip", if there is one. The file has to stay open until the program is done.
+    fn open_input(&mut self, archive: &Path) -> io::Result<Option<File>> {
+        let special = match self.tool().as_str() {
+            "unzip" => &b"*?["[..],
+            "unrar" => b"*?",
+            _ => return Ok(None),
+        };
+        let Some(arg) = self.argv.iter_mut().find(|arg| **arg == *archive) else {
+            return Ok(None);
+        };
+        if !arg.as_encoded_bytes().iter().any(|c| special.contains(c)) {
+            return Ok(None);
         }
+        let file = super::launch::open_regular_file(archive)?;
+        // (beside the first volume, "x.rar", unrar looks for "x.r00")
+        if is_volume(&file) == Some(true) {
+            return Ok(None);
+        }
+        *arg = inside(&file).into();
+        self.files.push(file.as_raw_fd());
+        Ok(Some(file))
     }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
@@ -1346,10 +1353,18 @@ fn extract_plans(
         }
         Kind::Rar => {
             if let Some(u) = &tools.unrar {
-                out.push(Plan::new(
-                    u,
-                    &[s("x"), s("-idq"), s("-p-"), s("-o-"), s("-y"), s("--"), a],
-                ));
+                // (-cfg-: ~/.rarrc can say to leave files out)
+                let args = [
+                    s("x"),
+                    s("-cfg-"),
+                    s("-idq"),
+                    s("-p-"),
+                    s("-o-"),
+                    s("-y"),
+                    s("--"),
+                    a,
+                ];
+                out.push(Plan::new(u, &args));
             }
             sevenz(&mut out);
             bsdtar(&mut out);
@@ -2703,6 +2718,14 @@ mod tests {
           \x02\xd7\xd3%x\0\x01\x08trip.txto three\x19\xb2:5\x03\x05\0\0",
     ];
 
+    /// The same of RAR 4, which calls them "x.rar" and "x.r00".
+    const OLD_RAR: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\0\xb2\xefs\x01\x01\x0d\0\0\0\0\0\0\0\x01\0t\x02\x80(\0\x06\0\0\0\x0d\0\0\
+          \0\x03\xbc\xcc\xe5\xdf\0\0\0]\x1d0\x08\0\xa4\x81\0\0trip.txtone tw\xa1Z{\x01@\x07\0",
+        b"Rar!\x1a\x07\0\xf1\xfbs\x01\0\x0d\0\0\0\0\0\0\0$?t\x01\x80(\0\x07\0\0\0\x0d\0\0\0\
+          \x03\xd7\xd3%x\0\0\0]\x1d0\x08\0\xa4\x81\0\0trip.txto three\xc4={\0@\x07\0",
+    ];
+
     /// Two that are no volumes: "one.txt", and "two.txt" with "three.txt".
     const SINGLE_RARS: [&[u8]; 2] = [
         b"Rar!\x1a\x07\x01\0\xc5\x1a32\x03\x01\0\0q6\xe1\xa7\x16\x02\x02\x03\x04\x03\xa4\x83\
@@ -3637,30 +3660,44 @@ mod tests {
             }
             // (here, the program has to find the second part by its name)
             let parts = [1, 2].map(|n| d.join(format!("{chosen}.part{n}.rar")));
-            for (part, rar) in parts.iter().zip(RAR) {
+            let old_parts = ["rar", "r00"].map(|end| d.join(format!("{chosen} old.{end}")));
+            for (part, rar) in parts.iter().zip(RAR).chain(old_parts.iter().zip(OLD_RAR)) {
                 fs::write(part, rar).unwrap();
             }
-            for tools in ["7z", "unrar"].map(only) {
-                if tools.can_extract(&parts[0]) {
-                    let got = extract_with(&tools, &parts[0], &out, &no).unwrap();
-                    assert_eq!(fs::read_to_string(&got).unwrap(), "one two three");
-                    fs::remove_file(got).unwrap();
+            for (tool, first) in [
+                ("7z", &parts[0]),
+                ("7z", &old_parts[0]),
+                ("unrar", &parts[0]),
+                ("unrar", &old_parts[0]),
+            ] {
+                let tools = only(tool);
+                if tools.can_extract(first) {
+                    let got = extract_with(&tools, first, &out, &no);
+                    assert_eq!(got, Ok(out.join("trip.txt")), "{tool}, {first:?}");
+                    let text = fs::read_to_string(out.join("trip.txt")).unwrap();
+                    assert_eq!(text, "one two three", "{tool}, {first:?}");
+                    fs::remove_file(out.join("trip.txt")).unwrap();
                 }
             }
             // (unrar is often not there)
-            let unrar = "for a; do :; done; printf %s \"$a\" > \"$d/asked\"; cp \"$a\" copy";
+            let unrar = "[ \"$2\" = -cfg- ] || exit 7; for a; do :; done
+                printf %s \"$a\" > \"$d/asked\"; cp \"$a\" copy";
             let unrar = Tools {
                 unrar: program(&d, "unrar", unrar),
                 ..Default::default()
             };
             let single = d.join(format!("{chosen}.rar"));
-            for (rar, content) in [(&single, SINGLE_RARS[0]), (&parts[0], RAR[0])] {
+            for (rar, content) in [
+                (&single, SINGLE_RARS[0]),
+                (&parts[0], RAR[0]),
+                (&old_parts[0], OLD_RAR[0]),
+            ] {
                 let got = extract_with(&unrar, rar, &out, &no).unwrap();
                 assert_eq!(fs::read(&got).unwrap(), content);
                 fs::remove_file(got).unwrap();
                 let asked = fs::read_to_string(d.join("asked")).unwrap();
                 let by_name = asked.ends_with(rar.file_name().unwrap().to_str().unwrap());
-                let is_pattern = chosen.contains(['*', '?', '[']);
+                let is_pattern = chosen.contains(['*', '?']);
                 assert_eq!(by_name, rar != &single || !is_pattern, "{asked}");
             }
         }

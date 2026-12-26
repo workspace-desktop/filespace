@@ -671,19 +671,32 @@ impl WriteCheck {
         // With sshfs, the error is gone. But where something didn't fit, this doesn't either.
         let mut data = vec![0; 256 << 10];
         File::open("/dev/urandom")?.read_exact(&mut data)?;
+        let mut result = Ok(());
         for folder in folders {
             let p = super::ops::temp_name(folder, "room".as_ref());
-            let mut file = match File::create_new(&p) {
+            #[cfg(not(test))]
+            let file = File::create_new(&p);
+            #[cfg(test)]
+            let file = tests::create_new(&p);
+            let mut file = match file.map_err(|e| (e.raw_os_error(), e)) {
+                Ok(file) => file,
                 // (folders may be made there, but no files)
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => continue,
-                file => file?,
+                Err((Some(libc::EACCES), _)) => continue,
+                // (that is what sshfs makes of all other errors of the server. Some drives are so full that
+                // not even an empty file fits.)
+                Err((Some(libc::EPERM), _)) => {
+                    let full = "The drive takes no more files, so it may be full";
+                    result = Err(io::Error::other(full));
+                    continue;
+                }
+                Err((_, e)) => return Err(e),
             };
             let fits = file.write_all(&data).and_then(|()| written(&file));
             drop(file);
             fs::remove_file(&p)?;
             return fits;
         }
-        Ok(())
+        result
     }
 }
 
@@ -1183,6 +1196,16 @@ pub mod tests {
         }
     }
 
+    /// Stand in for folders in which a server makes no more files, without the right reason.
+    static NO_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn create_new(p: &Path) -> io::Result<File> {
+        let dir = fs::canonicalize(p.parent().unwrap())?;
+        match NO_FILES.lock().unwrap().contains(&dir) {
+            true => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            false => File::create_new(p),
+        }
+    }
+
     /// Stand in for names that this computer takes for those of other files, until it has opened them,
     /// asked an NFS 3 server for them or listed their folder that often.
     pub static OUTDATED: std::sync::Mutex<Vec<(PathBuf, PathBuf, usize)>> =
@@ -1420,6 +1443,32 @@ pub mod tests {
         assert!(is_root || full == Err(Some(libc::ENOSPC)), "{full:?}");
         assert!(fs::read_dir(&inner).unwrap().next().is_none());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With sshfs, that is only "Operation not permitted".
+    #[test]
+    fn a_drive_on_which_not_even_an_empty_file_fits_is_full() {
+        let dir = std::env::temp_dir().join(format!("cockpit-no-room-{}", std::process::id()));
+        let [refuses, also, full, takes] =
+            ["refuses", "also", "full", "takes"].map(|name| dir.join(name));
+        for folder in [&refuses, &also, &full, &takes] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
+        fill(&full);
+        let refusing = [&refuses, &also].map(|folder| fs::canonicalize(folder).unwrap());
+        NO_FILES.lock().unwrap().extend(refusing);
+        let check = |folders: &[&Path]| {
+            let result = WriteCheck::start(&dir).unwrap().finish(folders);
+            result.map_err(|e| super::super::ops::io_msg(&e))
+        };
+        let no_files = Err("The drive takes no more files, so it may be full".to_string());
+        assert_eq!(check(&[&refuses]), no_files);
+        assert_eq!(check(&[&refuses, &also]), no_files);
+        assert_eq!(check(&[&refuses, &takes]), Ok(()));
+        let no_space = Err("No space left on device".to_string());
+        assert_eq!(check(&[&refuses, &full]), no_space);
         fs::remove_dir_all(&dir).unwrap();
     }
 

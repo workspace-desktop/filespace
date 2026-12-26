@@ -96,8 +96,8 @@ First public version (0.1.0), not yet tagged.
 - An archive has everything that was chosen, or there is an error. A ZIP or 7z archive could lack
   what could not be read, or have only a part of it, and counted as done. And 7-Zip packs links as
   links.
-- Extracting `photos[1].zip` no longer extracts `photos1.zip` instead if that is there, too. `unzip`,
-  `unrar` and 7-Zip took such names for a pattern.
+- Extracting `photos[1].zip` no longer extracts `photos1.zip` instead if that is there, too. `unzip`
+  took such a name for a pattern, and so did `unrar` and 7-Zip if there was a `*` or `?` in it.
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
