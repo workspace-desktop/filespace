@@ -572,6 +572,12 @@ fn a_launcher_starts_its_program() {
                   MimeType=text/plain;\n";
     fs::create_dir_all(home.join("data/applications")).unwrap();
     fs::write(home.join("data/applications/editor.desktop"), editor).unwrap();
+    // (Xfce has such an application, which adds launchers to the panel)
+    let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=another %u\n\
+                 NoDisplay=true\nMimeType=application/x-desktop;\n";
+    fs::write(home.join("data/applications/panel.desktop"), panel).unwrap();
+    let known = "standard::content-type: application/x-desktop";
+    fs::write(home.join("content-type"), known).unwrap();
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();
@@ -635,9 +641,17 @@ fn a_launcher_starts_its_program() {
     let text = fs::read(&launcher).unwrap();
     let long = String::from_utf8_lossy(&text).replace(" %U", &" ran".repeat(2000));
     let big = [&b"# more\n".repeat(150_000)[..], &text].concat();
+    let hidden = [&text[..], b"Hidden=true\n"].concat();
+    let indented = String::from_utf8_lossy(&hidden).replace("Exec", " \tExec");
     for (name, text) in [
         ("long.desktop", long.into_bytes()),
-        ("hidden.desktop", [&text[..], b"Hidden=true\n"].concat()),
+        // (the last line is what `gio` says about one without a name, see `own_home`)
+        (
+            "typed.desktop",
+            [&hidden[..], b"application/x-desktop\n"].concat(),
+        ),
+        ("hidden.desktop", hidden),
+        ("indented.desktop", indented.into_bytes()),
         ("latin.desktop", [&text[..], b"Comment=\xfc\n"].concat()),
         ("big.desktop", big),
         ("LOUD.DESKTOP", text.clone()),
@@ -657,7 +671,7 @@ fn a_launcher_starts_its_program() {
     let link = dir.join("Site.desktop");
     fs::write(
         &link,
-        "[Desktop Entry]\nType=Link\nURL=https://example.org\n",
+        "[Desktop Entry]\nType=Link\nURL=https://example.org/Exec\n",
     )
     .unwrap();
     app.open_file(&link, true);

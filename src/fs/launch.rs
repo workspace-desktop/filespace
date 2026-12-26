@@ -597,13 +597,16 @@ fn find_and_open(path: &Path) -> Result<(), String> {
     refresh_apps();
     // (the default comes first)
     let first = |mime: &str| apps_for_mime(mime).into_iter().next();
-    let mut app = first(&content_type(path));
-    if app.is_none()
-        && let Ok(file) = open_regular_file(path)
-    {
-        // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
-        let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
-        app = first(&content_type(Path::new(&unnamed)));
+    let mut app = None;
+    if !launcher {
+        app = first(&content_type(path));
+        if app.is_none()
+            && let Ok(file) = open_regular_file(path)
+        {
+            // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
+            let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+            app = first(&content_type(Path::new(&unnamed)));
+        }
     }
     // Any text can be edited: some have a type of their own without an application, such as scenes
     // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
@@ -614,18 +617,18 @@ fn find_and_open(path: &Path) -> Result<(), String> {
 }
 
 /// Whether this can be a launcher, also one that [`launcher`] can't make sense of. Some desktops
-/// would start it without a question. So they don't get it: it opens as a text.
+/// would start it without a question. So they don't get it, nor do applications for launchers, as
+/// that of Xfce adds them to the panel: it opens as a text.
 fn may_be_launcher(path: &Path) -> bool {
-    const MOST: usize = 1 << 20;
+    const MOST: u64 = 1 << 20;
     // (this is all that Xfce looks at, so a file that is just called `.desktop` counts, too)
     let name = path.as_os_str().as_bytes().to_ascii_lowercase();
-    if !name.ends_with(b".desktop") {
-        return false;
-    }
-    let mut text = Vec::new();
-    let read = open_regular_file(path).and_then(|f| f.take(MOST as u64).read_to_end(&mut text));
+    let names_program = |text: Vec<u8>| {
+        let mut lines = text.split(|b| *b == b'\n');
+        lines.any(|line| line.trim_ascii_start().starts_with(b"Exec")) || text.len() as u64 == MOST
+    };
     // (others are links to websites, for example)
-    read.is_err() || text.len() == MOST || text.windows(4).any(|w| w == b"Exec")
+    name.ends_with(b".desktop") && head_of(path, MOST).is_none_or(names_program)
 }
 
 fn desktop_opens_files() -> bool {
