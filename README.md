@@ -115,6 +115,7 @@ a release requirement.
   `bsdtar`, `tar`, `zip`, `unzip` or `7z`. These run as cancellable background jobs.
   Split archives (`photos.zip.001`, `photos.part1.rar`) are extracted from any of their
   parts, and a `.zip` with `.z01` from the `.zip`, as long as all parts are in one folder.
+  RAR archives need `unrar` (the one from RARLAB), or a `7z` that can read them.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
