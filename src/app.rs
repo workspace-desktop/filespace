@@ -99,6 +99,9 @@ pub struct CockpitApp {
     /// Messages from helper threads (trash restore/empty): (text, is_error, folders to reload).
     bg_tx: crossbeam_channel::Sender<(String, bool, Vec<PathBuf>)>,
     bg_rx: crossbeam_channel::Receiver<(String, bool, Vec<PathBuf>)>,
+    /// Files that a helper thread could not open: (path, opened alone, why).
+    failed_tx: crossbeam_channel::Sender<(PathBuf, bool, String)>,
+    failed_rx: crossbeam_channel::Receiver<(PathBuf, bool, String)>,
     egui_ctx: egui::Context,
     egui_fonts: bool,
     pub mounts_cache: Vec<Mount>,
@@ -175,6 +178,7 @@ impl CockpitApp {
         };
 
         let bg_channel = crossbeam_channel::unbounded();
+        let failed_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
             arrangement_writer: Default::default(),
             arrangements: arrangements::path()
@@ -212,6 +216,8 @@ impl CockpitApp {
             scripts_scanned: None,
             bg_tx: bg_channel.0,
             bg_rx: bg_channel.1,
+            failed_tx: failed_channel.0,
+            failed_rx: failed_channel.1,
             egui_ctx: ctx.clone(),
             egui_fonts,
             mounts_cache: Vec::new(),
@@ -1556,7 +1562,8 @@ impl CockpitApp {
             return;
         }
         let (approved, own) = (&self.user.approved_programs, &self.cfg.terminal);
-        match launch::open_default(p, approved, alone && self.cfg.ask_scripts, own) {
+        let scripts = alone && self.cfg.ask_scripts;
+        match launch::open_default(p, approved, scripts, own, self.not_opened(p, alone)) {
             Ok(None) => {}
             Ok(Some(file)) => {
                 let script = file.kind == launch::Kind::Script;
@@ -1570,20 +1577,37 @@ impl CockpitApp {
                     file,
                 });
             }
-            Err(e) if alone && e == launch::NO_APP => {
-                self.egui_ctx.request_repaint();
-                self.prompts.push_back(Dialog::OpenWith {
-                    paths: vec![p.into()],
-                    show_all: true,
-                    filter: String::new(),
-                });
-            }
             Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
         }
     }
 
-    /// Open the next question that came up by itself, once no other is on the screen.
+    /// Takes the reason why the file `path` could not be opened, also from another thread.
+    fn not_opened(&self, path: &Path, alone: bool) -> impl FnOnce(String) + Send + use<> {
+        let (tx, ctx, path) = (
+            self.failed_tx.clone(),
+            self.egui_ctx.clone(),
+            path.to_owned(),
+        );
+        move |why| {
+            let _ = tx.send((path, alone, why));
+            crate::ui::wake::request(&ctx);
+        }
+    }
+
+    /// Open the next question that came up by itself, once no other is on the screen. What a helper
+    /// thread could not open comes first: that can be one.
     pub(crate) fn next_prompt(&mut self) {
+        while let Ok((path, alone, why)) = self.failed_rx.try_recv() {
+            if alone && why == launch::NO_APP {
+                self.prompts.push_back(Dialog::OpenWith {
+                    paths: vec![path],
+                    show_all: true,
+                    filter: String::new(),
+                });
+            } else {
+                self.toast_err(format!("Could not open {}: {why}", path.display()));
+            }
+        }
         if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
             return;
         }
@@ -1990,9 +2014,7 @@ impl CockpitApp {
                 if !self.answers(&path) {
                     return;
                 }
-                if let Err(e) = launch::open_script(&path) {
-                    self.toast_err(format!("Could not open {}: {e}", path.display()));
-                }
+                launch::in_background(&path, launch::open_script, self.not_opened(&path, true));
             }
             Action::Confirm {
                 title,

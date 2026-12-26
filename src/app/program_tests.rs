@@ -43,7 +43,7 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     fs::create_dir(&bin).unwrap();
     let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
     let window = "touch ~/window-of-${0##*/}; shift; echo | \"$@\"";
-    let content = "[ \"$1\" = info ] && cat ~/content-type";
+    let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && cat ~/content-type";
     let usual = "case $3 in text/csv) echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
@@ -355,14 +355,23 @@ fn files_open_in_their_application_on_every_desktop() {
             "ide",
             "MimeType=text/csv;text/x-log;application/x-tiled-tsx;\n",
         ),
-        ("another", "MimeType=text/csv;text/x-log;\n"),
+        (
+            "another",
+            "MimeType=text/csv;text/x-log;text/x-diary;x/note;\n",
+        ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
     ] {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
     }
-    let list = "[Default Applications]\ntext/plain=editor.desktop\n";
+    let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n";
     fs::write(apps.join("mimeapps.list"), list).unwrap();
+    let (mime, names) = (
+        home.join("data/mime"),
+        "x/diary text/x-diary\nx/note text/x-note\n",
+    );
+    fs::create_dir(&mime).unwrap();
+    fs::write(mime.join("aliases"), names).unwrap();
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx, Some(home.clone()), false);
 
@@ -384,10 +393,23 @@ fn files_open_in_their_application_on_every_desktop() {
             "editor",
         ),
         (
+            file("box.tsx", "<T,>(x: T) => x"),
+            "application/x-tiled-tsx",
+            "editor",
+        ),
+        (
             file("tiles.tsx", "\n<tileset"),
             "application/x-tiled-tsx",
             "ide",
         ),
+        (
+            file("more.tsx", "\u{feff}<?xml"),
+            "application/x-tiled-tsx",
+            "ide",
+        ),
+        // the user or the application calls the type by its other name
+        (file("diary", "one"), "text/x-diary", "ide"),
+        (file("note", "one"), "text/x-note", "another"),
         // known by its name, without `gio`
         (file("notes.txt", ""), "", "editor"),
     ];
@@ -410,7 +432,14 @@ fn files_open_in_their_application_on_every_desktop() {
         if !own {
             assert_eq!(opened("xdg-open").as_deref(), model.to_str());
         }
-        app.next_prompt();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            app.next_prompt();
+            if !own || app.popup.is_some() || !app.toasts.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let chooses = match app.popup.take() {
             Some(Popup::Dialog(Dialog::OpenWith {
                 paths, show_all, ..
@@ -421,6 +450,16 @@ fn files_open_in_their_application_on_every_desktop() {
         assert_eq!(app.toasts.len(), usize::from(own && !alone), "{desktop}");
         app.toasts.clear();
     }
+    // The window doesn't wait for the programs that are asked.
+    fs::write(home.join("slow"), "").unwrap();
+    let quick = (0..3).any(|_| {
+        let start = Instant::now();
+        app.open_file(&files[0].0, true);
+        let took = start.elapsed();
+        assert!(opened(if own { "editor" } else { "xdg-open" }).is_some());
+        took < Duration::from_millis(500)
+    });
+    assert!(quick, "{desktop}");
 }
 
 #[test]
