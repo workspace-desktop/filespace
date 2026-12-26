@@ -301,7 +301,8 @@ fn extract_with(
         };
         let made_dir = |p: &Path| super::ops_ident::made_dir(p).map_err(failed);
         let mode = if private { 0o700 } else { 0o777 };
-        let tmp = make_temp_dir(&dest_parent, &stem, mode)?;
+        // (not called like the archive: this drive may take fewer names than the one that it is on)
+        let tmp = make_temp_dir(&dest_parent, "extract", mode)?;
         let (folder, made) = made_dir(&tmp)?;
         let result = if !private {
             extract_into(&tmp, &folder, made)
@@ -310,7 +311,7 @@ fn extract_with(
         } else {
             // An archive can change the permissions of the folder that it is extracted into, so that
             // is another one in there.
-            make_temp_dir(&inside(&folder), &stem, mode).and_then(|at| {
+            make_temp_dir(&inside(&folder), "extract", mode).and_then(|at| {
                 let (inner, made) = made_dir(&at)?;
                 let placed = extract_into(&at, &inner, made)?;
                 let _ = fs::remove_dir(&tmp);
@@ -888,7 +889,7 @@ impl Whole {
         let name = parts[0].to_str().and_then(numbered_part);
         let name = name.map_or("", |(whole, _)| whole);
         let mut whole = Whole::new(name.as_ref())?;
-        let folder = make_temp_dir(dir, name, 0o700)?;
+        let folder = make_temp_dir(dir, "parts", 0o700)?;
         let (open, made) = super::ops_ident::made_dir(&folder).map_err(failed)?;
         whole.joined = Some((folder, made));
         let out = File::options()
@@ -2752,7 +2753,7 @@ mod tests {
                 bsdtar: program(
                     &d,
                     "bsdtar",
-                    "tmp=$(echo \"$d\"/out/.a.cockpit-*)\n\
+                    "tmp=$(echo \"$d\"/out/.extract.cockpit-*)\n\
                      mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
                      echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
                      exit 1",
@@ -2866,6 +2867,43 @@ mod tests {
             assert_eq!(canceled, Err(CANCELED.into()));
         });
         assert_eq!(names(&out), ["a (2).zip", "a.zip"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A USB stick can refuse names that the drive of the archive takes, such as "What's new?".
+    #[test]
+    fn hidden_folders_have_names_that_every_drive_takes() {
+        let d = fs::canonicalize(tmpdir("names")).unwrap();
+        let (out, no) = (d.join("out"), AtomicBool::new(false));
+        fs::create_dir(&out).unwrap();
+        let script = "pwd -P > \"$d/used\"; readlink -f \"$3\" >> \"$d/used\"; echo x > x";
+        let tools = Tools {
+            bsdtar: program(&d, "bsdtar", script),
+            ..Default::default()
+        };
+        let archives = ["What's new?.tar.gz", "a:b?.tar.gz.001", "a:b?.tar.gz.002"];
+        let [single, first, second] = archives.map(|name| d.join(name));
+        for archive in [&single, &first, &second] {
+            fs::write(archive, "x").unwrap();
+        }
+        // (nobody else may read the second one, so there is one more folder)
+        for (archive, mode, hidden) in [(&single, 0o644, 1), (&first, 0o644, 2), (&first, 0o600, 2)]
+        {
+            for part in [&first, &second] {
+                fs::set_permissions(part, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let made = extract_with(&tools, archive, &out, &no).unwrap();
+            fs::remove_dir_all(&made)
+                .or_else(|_| fs::remove_file(&made))
+                .unwrap();
+            let used = fs::read_to_string(d.join("used")).unwrap();
+            let used: Vec<_> = used
+                .lines()
+                .filter_map(|p| p.strip_prefix(out.to_str().unwrap()))
+                .collect();
+            assert_eq!(used.len(), hidden, "{used:?}");
+            assert!(!used.iter().any(|p| p.contains([':', '?'])), "{used:?}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
