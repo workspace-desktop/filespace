@@ -13,7 +13,7 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme, menu};
+use crate::ui::{Shared, Theme, menu, presses};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
@@ -126,9 +126,68 @@ pub fn corners_at(ctx: &egui::Context, nw: bool, ne: bool, sw: bool, se: bool) -
     }
 }
 
-/// Header bar background.
+/// Background of the bar at the top of the window, and of the one at the bottom.
+pub fn title_bg(theme: &Theme) -> Color32 {
+    let parts = theme.parts.as_ref();
+    parts.map_or(theme.surface, |parts| parts.title.flat)
+}
+
+/// Background of the toolbars below it, and of other strips along the content.
 pub fn header_bg(theme: &Theme) -> Color32 {
-    theme.surface
+    if theme.parts.is_some() {
+        theme.bg
+    } else {
+        theme.surface
+    }
+}
+
+/// A text field painted by hand: the fill and the border it has on Workspace, or these.
+pub fn field(theme: &Theme, fill: Color32, border: Stroke) -> (Color32, Stroke) {
+    let field = theme.parts.as_ref().map(|parts| &parts.field);
+    field.map_or((fill, border), |field| (field.flat, field.border))
+}
+
+/// A button painted by hand: flat in this `strength` of the text color, or like egui's own on
+/// Workspace.
+pub fn paint_button(ui: &Ui, theme: &Theme, rect: Rect, radius: f32, strength: f32, r: &Response) {
+    let (fill, border) = if theme.parts.is_some() {
+        let look = ui.style().interact(r);
+        (look.weak_bg_fill, look.bg_stroke)
+    } else {
+        (theme.text.gamma_multiply(strength), Stroke::NONE)
+    };
+    ui.painter()
+        .rect(rect, theme.round(radius), fill, border, StrokeKind::Inside);
+}
+
+/// The track of a switch with its thumb `gap` inside, where `on` runs from 0 to 1.
+pub fn paint_switch(ui: &Ui, theme: &Theme, track: Rect, on: (bool, f32), off: Color32, gap: f32) {
+    let height = track.height();
+    let (radius, gap, fill, border, thumb_fill) = match &theme.parts {
+        Some(parts) => {
+            let look = if on.0 {
+                &parts.switch_on
+            } else {
+                &parts.switch
+            };
+            // Workspace's are not quite round.
+            let radius = height * 0.38;
+            (radius, 1.0, look.flat, look.border, parts.switch_thumb)
+        }
+        None => {
+            let fill = if on.0 { theme.accent } else { off };
+            (height / 2.0, gap, fill, Stroke::NONE, Color32::WHITE)
+        }
+    };
+    let p = ui.painter();
+    p.rect(track, radius, fill, border, StrokeKind::Inside);
+    let half = height / 2.0;
+    let x = egui::lerp(track.left() + half..=track.right() - half, on.1);
+    let thumb = Rect::from_center_size(
+        pos2(x, track.center().y),
+        vec2(height - 2.0 * gap, height - 2.0 * gap),
+    );
+    p.rect_filled(thumb, radius - gap, thumb_fill);
 }
 
 /// Hover / pressed fill for flat header buttons.
@@ -157,10 +216,7 @@ pub fn drag_region(ui: &Ui, rect: Rect, id: Id) -> Response {
 
 /// Window move / maximize behaviour for any header widget response.
 pub fn handle_window_drag(ui: &Ui, resp: &Response) {
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-        compositor_grab(ui.ctx());
-    }
+    compositor_grab(resp, ViewportCommand::StartDrag);
     if resp.double_clicked() {
         let m = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!m));
@@ -171,10 +227,21 @@ fn grab_id() -> Id {
     Id::new("cockpit-compositor-grab")
 }
 
-/// The compositor takes over the pointer for an interactive move/resize and swallows the
+/// Hand a drag of `resp` to the compositor.
+///
+/// It takes over the pointer for an interactive move/resize and swallows the
 /// button release, which would leave egui thinking the button is still held (the next drag on
 /// the header or a border then does nothing). [`release_after_grab`] synthesizes the release.
-fn compositor_grab(ctx: &egui::Context) {
+fn compositor_grab(resp: &Response, command: ViewportCommand) {
+    let ctx = &resp.ctx;
+    // (What is still to come in this frame may be the release. And one frame can have many passes.)
+    if !resp.dragged_by(egui::PointerButton::Primary)
+        || presses::waiting(ctx)
+        || ctx.data(|d| d.get_temp::<bool>(grab_id())).is_some()
+    {
+        return;
+    }
+    ctx.send_viewport_cmd(command);
     ctx.data_mut(|d| d.insert_temp(grab_id(), true));
     ctx.request_repaint();
 }
@@ -280,7 +347,7 @@ pub fn window_controls(ui: &Ui, theme: &Theme, names: &[String], x: f32, cy: f32
                 p.rect_filled(
                     front.expand(1.0),
                     1.0,
-                    theme.text.gamma_multiply(k).blend_over(header_bg(theme)),
+                    theme.text.gamma_multiply(k).blend_over(title_bg(theme)),
                 );
                 p.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
             }
@@ -352,9 +419,9 @@ pub fn header_button(
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
-        p.rect_filled(rect, 8.0, theme.text.gamma_multiply(0.12));
+        p.rect_filled(rect, theme.round(8.0), theme.text.gamma_multiply(0.12));
     } else if let Some(c) = button_fill(theme, enabled && resp.hovered(), enabled && pressed) {
-        p.rect_filled(rect, 8.0, c);
+        p.rect_filled(rect, theme.round(8.0), c);
     }
     let color = if !enabled {
         theme.text_dim.gamma_multiply(0.45)
@@ -461,7 +528,7 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
     let rect = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     let ctx = ui.ctx().clone();
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, corners(&ctx, rect), header_bg(theme));
+    painter.rect_filled(rect, corners(&ctx, rect), title_bg(theme));
     let drag = drag_region(
         ui,
         rect,
@@ -602,10 +669,6 @@ fn resize_borders(ui: &Ui, win: Rect) {
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(dir));
-            compositor_grab(ui.ctx());
-        }
+        compositor_grab(&resp, ViewportCommand::BeginResize(dir));
     }
 }

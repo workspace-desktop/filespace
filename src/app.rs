@@ -99,6 +99,9 @@ pub struct CockpitApp {
     /// Messages from helper threads (trash restore/empty): (text, is_error, folders to reload).
     bg_tx: crossbeam_channel::Sender<(String, bool, Vec<PathBuf>)>,
     bg_rx: crossbeam_channel::Receiver<(String, bool, Vec<PathBuf>)>,
+    /// Files that a helper thread could not open: (path, opened alone, why).
+    failed_tx: crossbeam_channel::Sender<(PathBuf, bool, String)>,
+    failed_rx: crossbeam_channel::Receiver<(PathBuf, bool, String)>,
     egui_ctx: egui::Context,
     egui_fonts: bool,
     pub mounts_cache: Vec<Mount>,
@@ -175,6 +178,7 @@ impl CockpitApp {
         };
 
         let bg_channel = crossbeam_channel::unbounded();
+        let failed_channel = crossbeam_channel::unbounded();
         let mut app = CockpitApp {
             arrangement_writer: Default::default(),
             arrangements: arrangements::path()
@@ -212,6 +216,8 @@ impl CockpitApp {
             scripts_scanned: None,
             bg_tx: bg_channel.0,
             bg_rx: bg_channel.1,
+            failed_tx: failed_channel.0,
+            failed_rx: failed_channel.1,
             egui_ctx: ctx.clone(),
             egui_fonts,
             mounts_cache: Vec::new(),
@@ -241,6 +247,7 @@ impl CockpitApp {
             started: Instant::now(),
             reported_ready: false,
         };
+        ctx.add_plugin(ui::presses::Presses::default());
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
         if egui_fonts {
@@ -859,13 +866,14 @@ impl CockpitApp {
             },
             OpenItem => {
                 let targets = self.targets();
-                let dest = if targets.len() == 1 { Destination::CurrentTab } else { Destination::BackgroundTab };
+                let alone = targets.len() == 1;
+                let dest = if alone { Destination::CurrentTab } else { Destination::BackgroundTab };
                 let Some(dirs) = self.are_dirs(&targets) else { return };
                 for (p, is_dir) in targets.into_iter().zip(dirs) {
                     if is_dir {
                         self.navigate(None, p, dest);
                     } else {
-                        self.open_file(&p);
+                        self.open_file(&p, alone);
                     }
                 }
             }
@@ -1548,40 +1556,60 @@ impl CockpitApp {
         }
     }
 
-    fn open_file(&mut self, p: &Path) {
+    /// Open the file `p`, or ask what to do with it: a program may run, and a script or a launcher
+    /// too if it is opened `alone`. (Several files are opened to look at them.)
+    fn open_file(&mut self, p: &Path, alone: bool) {
         if !self.answers(p) {
             return;
         }
-        let (what, then) = match launch::open_default(p, &self.user.approved_programs) {
-            Ok(None) => return,
-            Ok(Some(launch::Ask::Run(stamp))) => ("is a program.", Action::RunProgram(stamp)),
-            Ok(Some(launch::Ask::EnableAndRun(id))) => (
-                "is a program, but not marked as executable yet. Cockpit will mark it first.",
-                Action::EnableAndRun(p.to_path_buf(), id),
-            ),
-            Err(e) => {
-                self.toast_err(format!("Could not open {}: {e}", p.display()));
-                return;
+        let (approved, own) = (&self.user.approved_programs, &self.cfg.terminal);
+        let scripts = alone && self.cfg.ask_scripts;
+        match launch::open_default(p, approved, scripts, own, self.not_opened(p, alone)) {
+            Ok(None) => {}
+            Ok(Some(file)) => {
+                let script = file.kind == launch::Kind::Script;
+                let says_itself = matches!(file.kind, launch::Kind::Launcher(_));
+                self.egui_ctx.request_repaint();
+                // (queued: several programs opened together are asked about one after another)
+                self.prompts.push_back(Dialog::Run {
+                    // without one, nothing shows what a script prints, or asks
+                    terminal: (!says_itself && launch::has_terminal(own)).then_some(script),
+                    remember: !script,
+                    file,
+                    just_opened: true,
+                });
             }
-        };
-        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
-        // (with line breaks in it, the question could seem to say something else)
-        let name = name.replace(char::is_control, "\u{fffd}");
-        self.egui_ctx.request_repaint();
-        // (queued: several programs opened together are asked about one after another)
-        self.prompts.push_back(Dialog::Confirm {
-            title: "Run Program".into(),
-            message: format!(
-                "\u{201c}{name}\u{201d} {what} It will run with access to everything your account can reach.\n\n\
-                 Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
-            ),
-            then,
-            enter: false,
-        });
+            Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
+        }
     }
 
-    /// Open the next question that came up by itself, once no other is on the screen.
+    /// Takes the reason why the file `path` could not be opened, also from another thread.
+    fn not_opened(&self, path: &Path, alone: bool) -> impl FnOnce(String) + Send + use<> {
+        let (tx, ctx, path) = (
+            self.failed_tx.clone(),
+            self.egui_ctx.clone(),
+            path.to_owned(),
+        );
+        move |why| {
+            let _ = tx.send((path, alone, why));
+            crate::ui::wake::request(&ctx);
+        }
+    }
+
+    /// Open the next question that came up by itself, once no other is on the screen. What a helper
+    /// thread could not open comes first: that can be one.
     pub(crate) fn next_prompt(&mut self) {
+        while let Ok((path, alone, why)) = self.failed_rx.try_recv() {
+            if alone && why == launch::NO_APP {
+                self.prompts.push_back(Dialog::OpenWith {
+                    paths: vec![path],
+                    show_all: true,
+                    filter: String::new(),
+                });
+            } else {
+                self.toast_err(format!("Could not open {}: {why}", path.display()));
+            }
+        }
         if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
             return;
         }
@@ -1672,7 +1700,7 @@ impl CockpitApp {
                 if is_dir == [true] {
                     self.navigate(None, path, dest);
                 } else {
-                    self.open_file(&path);
+                    self.open_file(&path, true);
                 }
             }
             Action::Reveal { path, dest } => {
@@ -1902,19 +1930,6 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::EnableAndRun(p, id) => {
-                if !self.answers(&p) {
-                    return;
-                }
-                match launch::enable_and_run(&p, id) {
-                    Ok(Some(stamp)) => {
-                        self.user.approved_programs.approve(stamp);
-                        self.user_dirty = true;
-                    }
-                    Ok(None) => {}
-                    Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
-                }
-            }
             Action::AskDrop {
                 placement,
                 sources,
@@ -1972,21 +1987,41 @@ impl CockpitApp {
                 self.user_dirty = true;
                 self.toast(format!("Saved layout \"{name}\""));
             }
-            Action::RunProgram(stamp) => {
-                let path = stamp.path.clone();
+            Action::RunProgram {
+                file,
+                terminal,
+                remember,
+            } => {
+                let path = file.file.path.clone();
                 if !self.answers(&path) {
                     return;
                 }
-                if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
-                    self.toast_err(format!(
-                        "{} changed after you were asked; open it again to confirm",
-                        path.display()
-                    ));
-                } else {
-                    self.user.approved_programs.approve(stamp);
-                    self.user_dirty = true;
-                    self.open_file(&path);
+                match launch::run(&file, terminal.then_some(&*self.cfg.terminal)) {
+                    Ok(stamp) if remember => {
+                        // (marking it as executable has changed the stamp)
+                        let file = launch::Runnable {
+                            file: stamp,
+                            ..file
+                        };
+                        self.user.approved_programs.approve(&file, terminal);
+                        self.user_dirty = true;
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.toast_err(format!("Could not run {}: {e}", path.display())),
                 }
+            }
+            Action::OpenInApp { path, choose: true } => {
+                self.popup = Some(Popup::Dialog(Dialog::OpenWith {
+                    paths: vec![path],
+                    show_all: false,
+                    filter: String::new(),
+                }));
+            }
+            Action::OpenInApp { path, .. } => {
+                if !self.answers(&path) {
+                    return;
+                }
+                launch::open_in_app(&path, self.not_opened(&path, true));
             }
             Action::Confirm {
                 title,
@@ -2540,6 +2575,7 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
         }
@@ -2824,14 +2860,16 @@ impl CockpitApp {
                         (ui.available_width() - 320.0 - if insp_right { 264.0 } else { 0.0 })
                             .max(0.0),
                     )
-                    .frame(
-                        egui::Frame::new()
-                            .fill(sh.theme.surface)
-                            .corner_radius(corners_at(&ctx, true, false, true, false)),
-                    )
+                    .frame(egui::Frame::new())
                     .show(ui, |ui| {
                         side_header(ui, &mut sh, Side::Sidebar);
-                        ui::sidebar::show(ui, &mut sh, ws)
+                        // On Workspace a border can go all around it, below the header.
+                        let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
+                        egui::Frame::new()
+                            .fill(part.map_or(sh.theme.surface, |part| part.flat))
+                            .stroke(part.map(|part| part.border).unwrap_or_default())
+                            .corner_radius(corners_at(&ctx, false, false, true, false))
+                            .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws))
                     });
                 sizes.0 = Some(r.response.rect.width());
             }
@@ -2879,6 +2917,7 @@ impl CockpitApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
+            ui::views::note_keyboard(&ctx);
 
             // popups
             let mut close = false;
@@ -3193,7 +3232,7 @@ impl CockpitApp {
                                 theme.separator
                             },
                         ))
-                        .corner_radius(6)
+                        .corner_radius(theme.round(6.0))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
@@ -3220,7 +3259,10 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
-        self.process_events();
+        // (This can select another file. What was pressed is for the one that was on the screen.)
+        if !ui::presses::aimed(&ctx) {
+            self.process_events();
+        }
         self.refresh_mounts();
         self.refresh_templates(false);
         self.refresh_scripts();
@@ -3296,7 +3338,10 @@ impl eframe::App for CockpitApp {
             }
         }
         self.recompute_visible();
-        if let Some(dnd) = &self.native_dnd {
+        // (while more is to come, the button may be down for something else by now)
+        if let Some(dnd) = &self.native_dnd
+            && !ui::presses::waiting(&ctx)
+        {
             dnd.update(&ctx);
         }
 
@@ -3394,7 +3439,7 @@ impl eframe::App for CockpitApp {
                     egui::Frame::new()
                         .fill(self.theme.popup)
                         .stroke(egui::Stroke::new(1., self.theme.separator))
-                        .corner_radius(6)
+                        .corner_radius(self.theme.round(6.0))
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {
@@ -3424,6 +3469,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
+        if self.dialog_open(&ctx) {
+            ui::presses::forget(&ctx);
+        }
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Cockpit", self.ws.tab().location.display());
@@ -3456,6 +3504,7 @@ impl eframe::App for CockpitApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
+        ui::presses::together(ctx, self.dialog_open(ctx));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3544,6 +3593,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.rename = None;
     t.location_edit = None;
     t.pending_cursor = None;
+    t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();
     t.collapsed_groups.clear();
@@ -3691,3 +3741,7 @@ mod refresh_tests;
 #[cfg(test)]
 #[path = "app/program_tests.rs"]
 mod program_tests;
+
+#[cfg(test)]
+#[path = "app/press_tests.rs"]
+mod press_tests;

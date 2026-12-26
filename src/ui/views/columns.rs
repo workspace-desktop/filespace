@@ -156,8 +156,12 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 .show_rows(ui, row_h, items.len(), |ui, range| {
                                     for k in range {
                                         let entry = items[k];
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            vec2(258., row_h),
+                                        let size = vec2(258., row_h);
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(size, Sense::hover());
+                                        let response = ui.interact(
+                                            rect,
+                                            Id::new(("row", tab.id, &entry.path)),
                                             Sense::click_and_drag(),
                                         );
                                         if index == active {
@@ -200,7 +204,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                             ui,
                                             tab,
                                             entry,
-                                            (rect, 4.0),
+                                            (rect, sh.theme.round(4.0)),
                                             Look {
                                                 selected,
                                                 hovered: response.hovered(),

@@ -39,6 +39,15 @@ pub enum Dialog {
         /// then. A key, or the second half of a double click, may be meant for something else.
         enter: bool,
     },
+    /// Run a program or script, or open it in an application.
+    Run {
+        file: launch::Runnable,
+        /// In a terminal window. `None`: there is no terminal.
+        terminal: Option<bool>,
+        /// Run it without a question from now on.
+        remember: bool,
+        just_opened: bool,
+    },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
     Prompt {
         title: String,
@@ -103,6 +112,12 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
             then,
             enter,
         } => confirm(ctx, sh, title, message, then, *enter),
+        Dialog::Run {
+            file,
+            terminal,
+            remember,
+            just_opened,
+        } => run_or_open(ctx, sh, file, terminal, remember, just_opened),
         Dialog::Prompt {
             title,
             text,
@@ -160,13 +175,8 @@ pub(super) fn accent_button(
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
-    matches!(
-        then,
-        Action::DeletePaths(_)
-            | Action::TrashPaths(_)
-            | Action::RunProgram(_)
-            | Action::EnableAndRun(..)
-    ) || title.to_lowercase().contains("delete")
+    matches!(then, Action::DeletePaths(_) | Action::TrashPaths(_))
+        || title.to_lowercase().contains("delete")
 }
 
 fn confirm(
@@ -213,12 +223,12 @@ fn confirm(
                     .filter(|_| title.len() < 24)
                     .map(|_| title)
                     .unwrap_or("OK");
-                let fill = if destructive {
-                    theme.error
+                let (fill, on_fill) = if destructive {
+                    (theme.error, egui::Color32::WHITE)
                 } else {
-                    theme.accent
+                    (theme.accent, theme.on_accent)
                 };
-                let mut button = accent_button(label, fill, egui::Color32::WHITE);
+                let mut button = accent_button(label, fill, on_fill);
                 if !enter {
                     // (it can't get the focus, so no key reaches it)
                     button = button.sense(egui::Sense::CLICK);
@@ -249,6 +259,123 @@ fn confirm(
     }
 }
 
+// ------------------------------------------------------------------ Run or open
+
+pub const RUN_OR_OPEN: &str = "Run or Open?";
+pub const IN_TERMINAL: &str = "Run it in a terminal window, to see what it prints";
+pub const RUN_UNASKED: &str = "Next time, run it without asking, unless it has changed";
+
+/// What there is to know before `file` runs.
+pub fn run_warning(file: &launch::Runnable) -> String {
+    let path = &file.file.path;
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    // (with line breaks in it, or signs that nobody sees, the question could seem to say something
+    // else)
+    let unseen = |c: char| match c {
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        _ => c.is_control(),
+    };
+    let plain = |text: &str| text.replace(unseen, "\u{fffd}");
+    let name = plain(&name.to_string_lossy());
+    let (what, many) = match &file.kind {
+        launch::Kind::Program if file.enable => (
+            "is a program, but not marked as executable yet. Cockpit marks it if you run it.",
+            "programs",
+        ),
+        launch::Kind::Program => ("is a program.", "programs"),
+        launch::Kind::Script => ("is a script.", "scripts"),
+        launch::Kind::Launcher(_) => ("starts a program.", "programs"),
+    };
+    let mut warning = format!(
+        "\u{201c}{name}\u{201d} {what}\n\n\
+         When it runs, it has access to everything your account can reach. Only run {many} from \
+         sources you trust."
+    );
+    if let launch::Kind::Launcher(command) = &file.kind {
+        warning += &format!("\n\nThis is the command:\n{}", plain(command));
+    }
+    warning
+}
+
+/// Only scripts have an application of their own to open them. For the others there is a choice.
+pub fn open_label(file: &launch::Runnable) -> &'static str {
+    match file.kind {
+        launch::Kind::Script => "Open",
+        _ => "Open With…",
+    }
+}
+
+pub fn open_instead(file: &launch::Runnable) -> Action {
+    Action::OpenInApp {
+        path: file.file.path.clone(),
+        choose: file.kind != launch::Kind::Script,
+    }
+}
+
+/// The question comes by itself, so only a click runs the file: no key, as in [`Dialog::Confirm`].
+fn run_or_open(
+    ctx: &egui::Context,
+    sh: &mut Shared,
+    file: &launch::Runnable,
+    terminal: &mut Option<bool>,
+    remember: &mut bool,
+    just_opened: &mut bool,
+) -> bool {
+    let theme = sh.theme.clone();
+    if !palette::take_key(ctx, Key::Escape).is_empty() {
+        return false;
+    }
+    let mut chosen = None;
+    let mut cancel = false;
+    let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_run"), &theme, 420.0, |ui| {
+        title_row(ui, &theme, ph::WARNING, RUN_OR_OPEN, theme.error);
+        ui.scope(|ui| {
+            // (a command can be long; the bar shows that there is more)
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+            let warning = RichText::new(run_warning(file)).color(theme.text);
+            let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
+            let mut area = area.max_height(260.0);
+            if std::mem::take(just_opened) {
+                // (wherever the question before was left)
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| ui.label(warning));
+        });
+        ui.add_space(8.0);
+        if let Some(terminal) = terminal {
+            ui.checkbox(terminal, IN_TERMINAL);
+        }
+        ui.checkbox(remember, RUN_UNASKED);
+        ui.add_space(14.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // (it can't get the focus, so no key reaches it)
+            let run = accent_button("Run", theme.error, egui::Color32::WHITE);
+            if palette::answered(&ui.add(run.sense(egui::Sense::CLICK))) {
+                chosen = Some(Action::RunProgram {
+                    file: file.clone(),
+                    terminal: *terminal == Some(true),
+                    remember: *remember,
+                });
+            }
+            let size = vec2(84.0, 26.0);
+            let open = egui::Button::new(open_label(file)).min_size(size);
+            if palette::answered(&ui.add(open)) {
+                chosen = Some(open_instead(file));
+            }
+            let button = egui::Button::new("Cancel").min_size(size);
+            cancel = ui.add(button).on_hover_text("Escape").clicked();
+        });
+    });
+    match chosen {
+        Some(action) => {
+            sh.act(action);
+            false
+        }
+        None => !cancel && !outside,
+    }
+}
+
 fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str) -> bool {
     let theme = sh.theme.clone();
     if !palette::take_key(ctx, Key::Enter).is_empty()
@@ -264,7 +391,7 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
             ui.add_space(14.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add(accent_button("OK", theme.accent, egui::Color32::WHITE))
+                    .add(accent_button("OK", theme.accent, theme.on_accent))
                     .clicked()
                 {
                     close = true;
@@ -395,7 +522,7 @@ fn prompt(
             if ui
                 .add_enabled(
                     valid.is_ok(),
-                    accent_button(label, theme.accent, egui::Color32::WHITE),
+                    accent_button(label, theme.accent, theme.on_accent),
                 )
                 .clicked()
             {
@@ -573,7 +700,7 @@ fn compress(
             if ui
                 .add_enabled(
                     valid.is_ok(),
-                    accent_button("Create", theme.accent, egui::Color32::WHITE),
+                    accent_button("Create", theme.accent, theme.on_accent),
                 )
                 .on_hover_text("Enter")
                 .clicked()
@@ -962,7 +1089,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
-                .add(accent_button("Close", theme.accent, egui::Color32::WHITE))
+                .add(accent_button("Close", theme.accent, theme.on_accent))
                 .clicked()
             {
                 close = true;
@@ -1049,6 +1176,7 @@ fn open_with(
     let sess = session(ctx, id.with(paths), || OpenWithSession {
         apps: None,
         apps_pending: spawn_loader(ctx, "open-with", move || {
+            launch::refresh_apps();
             let mime = first_path.map(|p| launch::mime_of(&p)).unwrap_or_default();
             let apps = Arc::new(launch::apps_for_mime(&mime));
             (mime, apps)
@@ -1063,6 +1191,7 @@ fn open_with(
     let mut s = sess.lock();
     if *show_all && s.all_pending.is_none() {
         s.all_pending = Some(spawn_loader(ctx, "open-with-all", || {
+            launch::refresh_apps();
             Arc::new(launch::all_apps())
         }));
     }

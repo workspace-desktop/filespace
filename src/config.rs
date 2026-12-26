@@ -108,6 +108,8 @@ pub struct Config {
     /// Name of the color scheme (see theme.rs).
     pub dark_scheme: String,
     pub light_scheme: String,
+    /// On the Workspace desktop, the System scheme takes its theme.
+    pub match_workspace: bool,
     /// Which folder icon the file views draw.
     #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
@@ -165,6 +167,8 @@ pub struct Config {
     pub background_double_click_up: bool,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
+    /// Ask whether to run or open a script or a launcher. Otherwise it opens like any other text.
+    pub ask_scripts: bool,
     pub calculate_folder_sizes: bool,
     pub locale_dates: bool,
     pub date_format: String,
@@ -225,6 +229,7 @@ impl Default for Config {
             theme: ThemeChoice::FollowSystem,
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
+            match_workspace: true,
             folder_icons: Default::default(),
             own_file_icons: true,
             ui_font_size: 13.0,
@@ -264,6 +269,7 @@ impl Default for Config {
             background_double_click_up: true,
             confirm_trash: false,
             confirm_delete: true,
+            ask_scripts: true,
             calculate_folder_sizes: true,
             locale_dates: true,
             date_format: "%Y-%m-%d %H:%M".into(),

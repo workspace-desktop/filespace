@@ -15,6 +15,11 @@ First public version (0.1.0), not yet tagged.
   desktop theme's folder as options (Options → Appearance → Folder icons).
 - File icons in the style of the folder icon, for 26 kinds of files and 40 languages and
   formats, with the desktop theme's as an option.
+- On the Workspace desktop, the System color scheme matches the Workspace theme, shipped or
+  your own, and changes with it. Options → Appearance → Match the Workspace theme turns that
+  off.
+- Without rounded corners (Options → Appearance → Rounded corners), rows, buttons and
+  selections are square as well.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
@@ -63,23 +68,49 @@ First public version (0.1.0), not yet tagged.
   the selected track. Neighboring tracks preload only the selected view.
 - Follow playhead in the egui Inspector keeps zoomed waveforms and spectrograms centered during playback.
 - Background file operations with conflict resolution, undo, and identity checks;
-  trash integration; archive extract and compress; batch rename.
+  trash integration; archive extract (also split archives) and compress; batch rename.
 - Nautilus-compatible templates, scripts and clipboard; Open With via `.desktop` entries.
+- Opening a program, an AppImage, a script or a launcher (`.desktop`) asks whether to run or open
+  it. Scripts run in a terminal window that stays open, if you like. Options → Files & Folders →
+  Offer to run scripts.
 - Opt-in Git, Jujutsu, Breezy and Mercurial status.
 - Experimental GPUI edition behind the `gpui-ui` feature.
 
 ### Fixed
 
+- A copied file or folder gets its name once it is whole. A crash used to leave a part of it
+  behind that looked finished. What a crash leaves under a temporary name is shown now.
+- Renaming or moving a file on a drive mounted with sshfs no longer leaves the old name there, too.
+- A link that is copied to a drive mounted with sshfs no longer changes the date of the file it leads
+  to, one that leads nowhere can be moved there, and links on a Mac's drive can be renamed.
+- What another computer has just saved on a network drive no longer gets lost when Cockpit gives that
+  file another name, moves it to another drive, or replaces or deletes it for good.
+- Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
+  hides it from Windows.
 - Several windows no longer overwrite each other's options, bookmarks and folder views, and only
   the first one saves its tabs. A damaged settings file is copied aside and replaced by its
   backup instead of the defaults.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
+- When the computer is slow for a moment, a quick drag takes the file it began on, and Delete
+  the one that was selected when the key was pressed.
 - Media files can no longer make the playback process connect to the web by themselves.
+- A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
+  pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
+- In a list of a Markdown file, each paragraph starts on a new line, and what comes after a code block
+  can be seen. A long web address no longer moves the text after it out of view, unless it is code.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
+- A double click may take as long as the desktop allows, 0.4 seconds or what you set there. It
+  was 0.3 seconds. After opening a folder, the next quick double click works as well.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
   copy their paths. Before, only the menu did.
+- While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
+  selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
+- On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),
+  files open in the application for their type, or you choose one. Some used to open in the web
+  browser, or in an editor for the terminal without a terminal, where nobody saw it. "Open With"
+  goes by the same rule for the default.

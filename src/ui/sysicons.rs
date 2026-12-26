@@ -608,6 +608,11 @@ pub fn entry_key(entry: &Entry, db: &MimeDb, special: Option<&str>, remote: bool
                 Some(t) => t.to_string_lossy().to_lowercase(),
                 None => entry.name.to_lowercase(),
             };
+            // (a part of an archive looks like the whole)
+            let lower = match crate::fs::archive::numbered_part(&lower) {
+                Some((whole, _)) => whole.to_string(),
+                None => lower,
+            };
             let exec = (entry.mode & 0o111 != 0) as u8;
             if db.names.contains_key(&lower) {
                 return format!("n{lower}");

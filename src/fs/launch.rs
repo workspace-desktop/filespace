@@ -6,13 +6,16 @@
 //! reaper thread collects the exit status so no zombies are left behind.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopApp {
@@ -150,9 +153,22 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
+/// Whether the file looks like a text in whatever encoding: it starts without control characters,
+/// except for some that texts can have. (`gio` goes by them as well, but looks at less.)
+fn looks_like_text(path: &Path) -> bool {
+    const MOST: u64 = 1 << 16;
+    let mut start = Vec::new();
+    let read = open_regular_file(path).and_then(|f| f.take(MOST).read_to_end(&mut start));
+    // (those for bold letters on old printers, the end of texts of DOS, and colors)
+    let usual = |b: &u8| {
+        !b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\x08' | b'\x1a' | b'\x1b')
+    };
+    read.is_ok() && start.iter().all(usual)
+}
+
 /// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
 /// compiled programs whose name doesn't claim to be another kind of file. (A program called
-/// `photo.jpg` opens like any `.jpg`, a script in the text editor.)
+/// `photo.jpg` opens like any `.jpg`. For scripts see [`is_script`].)
 fn is_program(path: &Path) -> bool {
     let has_ending = |e: &str| path.extension().is_some_and(|x| x.eq_ignore_ascii_case(e));
     if has_ending("AppImage") {
@@ -177,7 +193,6 @@ const MACHINES: &[u64] = if cfg!(target_arch = "x86_64") {
 /// type as shared libraries, so they can be loaded anywhere; unlike those they name the loader
 /// that starts them, or carry a flag if they need none.
 fn is_elf_program(f: &std::fs::File) -> std::io::Result<bool> {
-    use std::os::unix::fs::FileExt;
     const EXEC: u64 = 2;
     const DYN: u64 = 3;
     const PT_DYNAMIC: u64 = 2;
@@ -232,56 +247,85 @@ fn is_elf_program(f: &std::fs::File) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Identity and version of a regular file (device, inode, size, mtime, ctime), to tie a
-/// confirmation to the exact file shown: replacing it changes the inode, rewriting it in
-/// place changes size, mtime or ctime (ctime can't be set back by an unprivileged writer).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp([i64; 7]);
+/// Endings of scripts that the type table knows. (`.bash`, `.rb` and many more it doesn't.)
+const SCRIPTS: &[&str] = &[
+    "coffee", "csh", "dart", "js", "lua", "mjs", "php", "pl", "py", "rs", "run", "sh", "tcl", "tk",
+    "ts",
+];
 
-impl FileStamp {
-    fn of(m: &std::fs::Metadata) -> FileStamp {
-        use std::os::unix::fs::MetadataExt;
-        FileStamp([
-            m.dev() as i64,
-            m.ino() as i64,
-            m.size() as i64,
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        ])
+/// A script that can run: a file whose first line names the program for it (`#!`). It is marked as
+/// executable, which only what people download to run may lack; a marked `.sh` may lack the line.
+/// As in [`is_program`], a name that says it is something else counts.
+fn is_script(path: &Path) -> bool {
+    let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
+    let ending = ending.to_str().unwrap_or_default();
+    let kind = mime_guess::from_path(path).first_raw();
+    // (some launchers name `xdg-open` in their first line, see [`launcher`])
+    if !(kind.is_none_or(|k| k == "application/octet-stream") || SCRIPTS.contains(&ending))
+        || ending == "desktop"
+    {
+        return false;
+    }
+    let Ok(f) = open_regular_file(path) else {
+        return false;
+    };
+    let named = first_line(&f).is_some();
+    if f.metadata()
+        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    {
+        named || ending == "sh"
+    } else {
+        named && matches!(ending, "sh" | "bash" | "run" | "bin")
     }
 }
 
-pub fn file_id(path: &Path) -> Option<FileStamp> {
-    Some(FileStamp::of(
-        &open_regular_file(path).ok()?.metadata().ok()?,
-    ))
+/// What follows `#!` in the first line of `f`, without space around it. (`#![…]` is Rust.)
+fn first_line(f: &std::fs::File) -> Option<Vec<u8>> {
+    let mut head = [0; SNIFF_BYTES as usize];
+    let len = f.read_at(&mut head, 0).ok()?;
+    let line = head[..len].strip_prefix(b"#!")?.split(|b| *b == b'\n');
+    let line = line.into_iter().next()?.trim_ascii();
+    (!line.starts_with(b"[")).then(|| line.to_vec())
 }
 
-/// Make the program the user confirmed executable and run exactly that file: the opened
-/// descriptor must still match `expected` (same file, unchanged); it is then chmodded
-/// (fchmod) and executed through `/proc/self/fd` so a later path swap cannot redirect it.
-/// Returns the stamp of the file that was run, so it is not asked about again.
-pub fn enable_and_run(path: &Path, expected: FileStamp) -> Result<Option<ProgramStamp>, String> {
-    let f = open_regular_file(path).map_err(|e| e.to_string())?;
-    let m = f.metadata().map_err(|e| e.to_string())?;
-    if FileStamp::of(&m) != expected {
-        return Err("the file changed after you confirmed, so it was not run".into());
+/// The command that runs the script `f` from `path`. Like the system does it: the program its first
+/// line names, then all that follows there as one argument, then the file. That needs no mark on
+/// the file, and works on drives that can't have one. (Only the system wants the whole path of the
+/// program there.)
+fn script_command(f: &std::fs::File, path: &Path) -> Vec<OsString> {
+    let line = first_line(f).unwrap_or_default();
+    let words = line.splitn(2, |b| b" \t".contains(b));
+    let words = words.map(<[u8]>::trim_ascii).filter(|w| !w.is_empty());
+    let mut command: Vec<OsString> = words.map(|w| OsStr::from_bytes(w).into()).collect();
+    if command.is_empty() {
+        command.push("sh".into());
     }
-    let mode = m.permissions().mode();
-    // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
-    let new = (mode & !0o6000) | (mode & 0o444) >> 2;
-    if new & 0o111 == 0 {
-        return Err("the file is not readable".into());
+    command.push(path.into());
+    command
+}
+
+/// The entry of the launcher `f` (a `.desktop` file that names a program), opened from the absolute
+/// `path`, and the command it runs, if the user can be shown all of it. That is written as for a
+/// shell, so that no two look the same.
+fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
+    let id = path.file_name()?.to_string_lossy();
+    let mut text = String::new();
+    f.take(1 << 20).read_to_string(&mut text).ok()?;
+    let entry = parse_entry(&id, path, &text, &locale_keys(), &current_desktops())?.ok()?;
+    let word = |word: &str| {
+        if shell_safe(word) && !word.is_empty() && !word.contains(' ') {
+            word.to_owned()
+        } else {
+            super::clipboard::shell_quote(word)
+        }
+    };
+    let words = entry.commands(&[]).ok()?.concat();
+    let words = words.iter().map(|w| w.to_str().map(word));
+    let mut command = words.collect::<Option<Vec<_>>>()?.join(" ");
+    if let Some(folder) = entry.folder() {
+        command = format!("cd {} && {command}", word(&folder.to_string_lossy()));
     }
-    f.set_permissions(std::fs::Permissions::from_mode(new))
-        .map_err(|e| e.to_string())?;
-    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-    // (read again: changing the permissions changed its time)
-    let stamp = f.metadata().ok().map(|m| ProgramStamp::new(&path, &m));
-    run_open_file(&f, &path)?;
-    Ok(stamp)
+    (command.len() <= 5000).then_some((entry, command))
 }
 
 /// Run the program `f`, opened from the absolute `path`, through its descriptor: exactly the file
@@ -317,8 +361,8 @@ fn run_open_file(f: &std::fs::File, path: &Path) -> Result<(), String> {
     spawn_command(cmd).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Identity of a program file the user agreed to run: its absolute path plus device, inode and
-/// change time, so a moved, replaced or modified file (even with its mtime reset) asks again.
+/// Identity of a file the user is asked about or agreed to run: its absolute path plus device, inode
+/// and change time, so a moved, replaced or modified file (even with its mtime reset) asks again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProgramStamp {
     pub path: PathBuf,
@@ -329,12 +373,6 @@ pub struct ProgramStamp {
 }
 
 impl ProgramStamp {
-    /// `None` when the file is missing.
-    pub fn of(path: &Path) -> Option<Self> {
-        let path = std::path::absolute(path).ok()?;
-        Some(Self::new(&path, &std::fs::metadata(&path).ok()?))
-    }
-
     fn new(absolute: &Path, m: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
         ProgramStamp {
@@ -347,27 +385,47 @@ impl ProgramStamp {
     }
 }
 
-/// Programs the user has confirmed running, oldest first, bounded to [`MAX_APPROVED`].
+/// A file that runs without a question.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Approved {
+    #[serde(flatten)]
+    file: ProgramStamp,
+    /// In a terminal window.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    terminal: bool,
+    /// What a launcher runs. (Its name can be a part of that, and depends on the language.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+/// What the user has agreed to run from now on, oldest first, bounded to [`MAX_APPROVED`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
-pub struct ApprovedPrograms(#[serde(serialize_with = "savable")] Vec<ProgramStamp>);
+pub struct ApprovedPrograms(#[serde(serialize_with = "savable")] Vec<Approved>);
 
 const MAX_APPROVED: usize = 256;
 
 /// JSON can't hold a path that is not UTF-8: such a program is asked about again next time.
-fn savable<S: serde::Serializer>(programs: &[ProgramStamp], to: S) -> Result<S::Ok, S::Error> {
-    to.collect_seq(programs.iter().filter(|p| p.path.to_str().is_some()))
+fn savable<S: serde::Serializer>(programs: &[Approved], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(programs.iter().filter(|p| p.file.path.to_str().is_some()))
 }
 
 impl ApprovedPrograms {
-    pub fn contains(&self, stamp: &ProgramStamp) -> bool {
-        self.0.contains(stamp)
+    /// Whether `asked` runs without a question: `Some(true)` in a terminal window.
+    pub fn get(&self, asked: &Runnable) -> Option<bool> {
+        let mut all = self.0.iter();
+        let found = all.find(|a| a.file == asked.file && a.command.as_ref() == asked.command());
+        found.map(|a| a.terminal)
     }
 
-    /// Remember `stamp`, replacing any earlier approval for the same path.
-    pub fn approve(&mut self, stamp: ProgramStamp) {
-        self.0.retain(|s| s.path != stamp.path);
-        self.0.push(stamp);
+    /// Remember `asked`, replacing any earlier approval for the same path.
+    pub fn approve(&mut self, asked: &Runnable, terminal: bool) {
+        self.0.retain(|a| a.file.path != asked.file.path);
+        self.0.push(Approved {
+            file: asked.file.clone(),
+            terminal,
+            command: asked.command().cloned(),
+        });
         let excess = self.0.len().saturating_sub(MAX_APPROVED);
         self.0.drain(..excess);
     }
@@ -376,10 +434,12 @@ impl ApprovedPrograms {
     /// added survive, ones dropped by the cap on either side stay dropped, still bounded.
     pub fn merge(base: &Self, ours: &Self, theirs: &Self) -> Self {
         let keep =
-            |s: &ProgramStamp| !base.0.contains(s) || (ours.0.contains(s) && theirs.0.contains(s));
-        let mut out: Vec<ProgramStamp> = theirs.0.iter().filter(|s| keep(s)).cloned().collect();
+            |a: &Approved| !base.0.contains(a) || (ours.0.contains(a) && theirs.0.contains(a));
+        let mut out: Vec<Approved> = theirs.0.iter().filter(|a| keep(a)).cloned().collect();
         for s in &ours.0 {
             if keep(s) && !out.contains(s) {
+                // (both may hold the file, with and without a terminal window: the later one counts)
+                out.retain(|a| a.file != s.file);
                 out.push(s.clone());
             }
         }
@@ -389,45 +449,248 @@ impl ApprovedPrograms {
     }
 }
 
-/// What the user has to agree to before a program runs.
-#[derive(Debug, PartialEq)]
-pub enum Ask {
-    Run(ProgramStamp),
-    /// It lacks the execute bit, like most downloaded programs.
-    EnableAndRun(FileStamp),
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// An AppImage or a compiled program.
+    Program,
+    Script,
+    /// A `.desktop` file, with the command it runs.
+    Launcher(String),
 }
 
-/// Run programs directly (see [`is_program`]), but only once `approved` holds them; open other
-/// files with the default application. Never waits for the child. When there is something to ask
-/// first, nothing runs.
-pub fn open_default(path: &Path, approved: &ApprovedPrograms) -> Result<Option<Ask>, String> {
-    if is_program(path) {
-        if !is_executable(path) {
-            let id = file_id(path).ok_or("it can't be read as a regular file")?;
-            return Ok(Some(Ask::EnableAndRun(id)));
+/// A file that can be run, as it was when the user was asked about it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Runnable {
+    pub file: ProgramStamp,
+    pub kind: Kind,
+    /// A program that lacks the execute bit, like most downloaded ones.
+    pub enable: bool,
+}
+
+impl Runnable {
+    fn command(&self) -> Option<&String> {
+        match &self.kind {
+            Kind::Launcher(command) => Some(command),
+            _ => None,
         }
-        // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
-        // An absolute program path is essential when also setting its working directory.
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        // Checked on the open file, after the execute bit, and that same file is run: one made
-        // executable, replaced or modified since the user was asked has a different stamp.
-        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
-        let f = open_regular_file(&path).map_err(failed)?;
-        let stamp = ProgramStamp::new(&path, &f.metadata().map_err(failed)?);
-        if !approved.contains(&stamp) {
-            return Ok(Some(Ask::Run(stamp)));
-        }
-        return run_open_file(&f, &path).map(|()| None);
     }
-    open_with_desktop(&path.to_string_lossy()).map(|()| None)
+}
+
+/// Open a file. Programs run if `approved` holds them, and are returned to ask about if not; nothing
+/// runs then. The same goes for scripts and launchers, with `scripts`. The rest goes to the default
+/// application ([`open_in_app`]), or `not_opened` gets the reason. Never waits for the child.
+/// `terminal` is the user's (see [`open_terminal`]).
+pub fn open_default(
+    path: &Path,
+    approved: &ApprovedPrograms,
+    scripts: bool,
+    terminal: &str,
+    not_opened: impl FnOnce(String) + Send + 'static,
+) -> Result<Option<Runnable>, String> {
+    // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
+    // An absolute program path is essential when also setting its working directory.
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let kind = if is_program(&path) {
+        Kind::Program
+    } else if scripts && is_script(&path) {
+        Kind::Script
+    } else if scripts
+        && path.extension().is_some_and(|e| e == "desktop")
+        && let Ok(f) = open_regular_file(&path)
+        && let Some((_, command)) = launcher(&f, &path)
+    {
+        Kind::Launcher(command)
+    } else {
+        open_in_app(&path, not_opened);
+        return Ok(None);
+    };
+    let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+    let m = open_regular_file(&path).map_err(failed)?.metadata();
+    let m = m.map_err(failed)?;
+    let asked = Runnable {
+        file: ProgramStamp::new(&path, &m),
+        enable: kind == Kind::Program && m.permissions().mode() & 0o111 == 0,
+        kind,
+    };
+    match approved.get(&asked) {
+        Some(window) if !asked.enable && (!window || has_terminal(terminal)) => {
+            run(&asked, window.then_some(terminal)).map(|_| None)
+        }
+        _ => Ok(Some(asked)),
+    }
+}
+
+/// Run the file the user agreed to, if it is still the one they were asked about: one replaced or
+/// modified since then has a different stamp. With `terminal`, the user's (see [`open_terminal`]),
+/// in a window of it. Returns the stamp of what runs, which marking it as executable changes.
+pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, String> {
+    const CHANGED: &str = "it changed after you were asked; open it again to confirm";
+    let path = &asked.file.path;
+    let f = open_regular_file(path).map_err(|e| e.to_string())?;
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    if ProgramStamp::new(path, &m) != asked.file {
+        return Err(CHANGED.into());
+    }
+    if let Kind::Launcher(command) = &asked.kind {
+        // (read again, so it has to be the command that was shown)
+        let (entry, _) = launcher(&f, path)
+            .filter(|(_, now)| now == command)
+            .ok_or(CHANGED)?;
+        return entry.launch(&[]).map(|()| asked.file.clone());
+    }
+    let terminal = match terminal.map(command_terminal) {
+        Some(None) => return Err("No terminal emulator found (set one in Options)".into()),
+        found => found.flatten(),
+    };
+    if asked.enable {
+        let mode = m.permissions().mode();
+        // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
+        let new = (mode & !0o6000) | (mode & 0o444) >> 2;
+        if new & 0o111 == 0 {
+            return Err("the file is not readable".into());
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(new))
+            .map_err(|e| e.to_string())?;
+    }
+    let m = f.metadata().map_err(|e| e.to_string())?;
+    let stamp = ProgramStamp::new(path, &m);
+    let command = match asked.kind {
+        // the very file that was checked, whatever `path` names by now
+        Kind::Program if terminal.is_none() => {
+            run_open_file(&f, path)?;
+            return Ok(stamp);
+        }
+        Kind::Script => script_command(&f, path), // (by its path: many look for files beside it)
+        _ => vec![path.into()],
+    };
+    let folder = path.parent().unwrap_or(path);
+    match terminal {
+        Some(terminal) => terminal.run(&command, folder, &stamp)?,
+        None => {
+            let mut cmd = Command::new(&command[0]);
+            cmd.args(&command[1..]).current_dir(folder);
+            let program = command[0].to_string_lossy();
+            spawn_command(cmd).map_err(|e| format!("{program}: {e}"))?;
+        }
+    }
+    Ok(stamp)
+}
+
+/// Why a file could not be opened: it would have to know the application first.
+pub const NO_APP: &str = "no application is set up for files like this";
+
+/// Open a file in its default application, on a thread: other programs are asked about it, which
+/// takes a moment. If it can't be opened, `failed` gets the reason there.
+pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
+    let path = path.to_owned();
+    std::thread::spawn(move || find_and_open(&path).unwrap_or_else(failed));
+}
+
+/// `xdg-open` has the desktop open a file, but only the desktops it knows. On others it tries just
+/// the applications for the very type, without a terminal if they need one, and then the web
+/// browser. So Cockpit looks for the application there, and for launchers on all of them.
+fn find_and_open(path: &Path) -> Result<(), String> {
+    let launcher = may_be_launcher(path);
+    if desktop_opens_files() && !launcher {
+        // (an address can have any name in it)
+        let address = || super::clipboard::path_to_uri(path);
+        return open_with_desktop(&path.to_str().map_or_else(address, str::to_owned));
+    }
+    refresh_apps();
+    // (the default comes first)
+    let first = |mime: &str| apps_for_mime(mime).into_iter().next();
+    let mut app = first(&content_type(path));
+    if app.is_none()
+        && let Ok(file) = open_regular_file(path)
+    {
+        // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
+        let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+        app = first(&content_type(Path::new(&unnamed)));
+    }
+    // Any text can be edited: some have a type of their own without an application, such as scenes
+    // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
+    if app.is_none() && (launcher || is_script(path) || looks_like_text(path)) {
+        app = first("text/plain");
+    }
+    launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
+}
+
+/// Whether this can be a launcher, also one that [`launcher`] can't make sense of. Some desktops
+/// would start it without a question. So they don't get it: it opens as a text.
+fn may_be_launcher(path: &Path) -> bool {
+    const MOST: usize = 1 << 20;
+    // (this is all that Xfce looks at, so a file that is just called `.desktop` counts, too)
+    let name = path.as_os_str().as_bytes().to_ascii_lowercase();
+    if !name.ends_with(b".desktop") {
+        return false;
+    }
+    let mut text = Vec::new();
+    let read = open_regular_file(path).and_then(|f| f.take(MOST as u64).read_to_end(&mut text));
+    // (others are links to websites, for example)
+    read.is_err() || text.len() == MOST || text.windows(4).any(|w| w == b"Exec")
+}
+
+fn desktop_opens_files() -> bool {
+    use crate::desktop::{Desktop, detect_desktop};
+    let name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    // (looks like GNOME, but has nothing of its own that opens files)
+    let cosmic = name.split(':').any(|n| n.eq_ignore_ascii_case("COSMIC"));
+    let known = matches!(
+        detect_desktop(),
+        Desktop::Gnome
+            | Desktop::Kde
+            | Desktop::Xfce
+            | Desktop::Cinnamon
+            | Desktop::Mate
+            | Desktop::Lxqt
+    );
+    known && !cosmic
+}
+
+/// The type of a file as the applications know it: by its name and what is in it.
+fn content_type(path: &Path) -> String {
+    const KEY: &str = "standard::content-type";
+    if is_other_text(path) {
+        return "text/plain".into();
+    }
+    let args = ["info", "-a", KEY, "--"].map(OsStr::new);
+    let args = args.into_iter().chain([path.as_os_str()]);
+    let info = run_capture("gio", args, ANSWER_TIME);
+    // (from the end: before it comes the path, which can have such a line in it)
+    let mut lines = info.iter().flat_map(|text| text.lines()).rev();
+    let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
+    found.map_or_else(|| mime_of(path), str::to_owned)
+}
+
+/// Whether the file is a text whose name the desktops only know for something else: TypeScript for
+/// translations and maps (which are XML) or videos, `go.mod` for music, `.mdx` pages for games, keys
+/// (`.key`, `.pub`) for presentations and publications, `.ks` settings for a store of keys,
+/// `COPYING.LIB` for an archive, snapshots of tests (`.snap`) for packages, resources of Windows
+/// (`.rc`) for menus of KDE and Standard ML (`.sml`) for presentations (both XML, too).
+fn is_other_text(path: &Path) -> bool {
+    const NAMES: &[&str] = &[
+        "key", "ks", "lib", "mdx", "mod", "mts", "pub", "rc", "sml", "snap", "ts", "tsx",
+    ];
+    const XML: &[&[u8]] = &[b"<?xml", b"<!DOCTYPE", b"<TS", b"<smil", b"<tileset"];
+    let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if !NAMES.iter().any(|name| ending == *name) || !sniff_text(path) {
+        return false;
+    }
+    let mut start = Vec::new();
+    let file = open_regular_file(path);
+    let read = file.and_then(|f| f.take(SNIFF_BYTES).read_to_end(&mut start));
+    // (it may have a mark for the order of bytes)
+    let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start);
+    let start = start.trim_ascii_start();
+    read.is_ok() && !XML.iter().any(|xml| start.starts_with(xml))
 }
 
 /// Open a file or web address with the desktop's default application.
 pub fn open_with_desktop(target: &str) -> Result<(), String> {
-    let p = target.to_owned();
-    match spawn_detached(&["xdg-open".to_string(), p.clone()], None) {
+    let p = OsStr::new(target);
+    match spawn_detached(&["xdg-open".into(), p.into()], None) {
         Ok(()) => Ok(()),
-        Err(e1) => spawn_detached(&["gio".to_string(), "open".to_string(), p], None)
+        Err(e1) => spawn_detached(&["gio".into(), "open".into(), p.into()], None)
             .map_err(|e2| format!("{e1}; {e2}")),
     }
 }
@@ -435,12 +698,12 @@ pub fn open_with_desktop(target: &str) -> Result<(), String> {
 /// Applications that declare support for `mime` (default first), from XDG_DATA_DIRS/applications.
 /// Parent types (shared-mime-info subclasses, and text/* → text/plain) are included.
 pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
-    if let Some(v) = lock(&FOR_MIME).get(mime) {
+    let db = db();
+    if let Some(v) = lock(&db.for_mime).get(mime) {
         return v.clone();
     }
-    let db = db();
     let v = compute_apps_for_mime(&db, mime);
-    lock(&FOR_MIME).insert(mime.to_string(), v.clone());
+    lock(&db.for_mime).insert(mime.to_string(), v.clone());
     v
 }
 
@@ -449,12 +712,23 @@ pub fn all_apps() -> Vec<DesktopApp> {
     db().all.clone()
 }
 
-/// Drop the cached desktop entries / associations (e.g. after installing an app).
-#[allow(dead_code)] // public helper; not wired into the UI yet
+/// Read the desktop entries and associations, unless they are known and haven't changed since, for
+/// example because an application was installed. That takes a moment.
 pub fn refresh_apps() {
-    *lock(&DB) = None;
-    lock(&FOR_MIME).clear();
-    lock(&XDG_DEFAULTS).clear();
+    // (one after the other, or a list that was read earlier could replace a newer one)
+    static READING: Mutex<()> = Mutex::new(());
+    let _reading = lock(&READING);
+    let known = lock(&DB).clone();
+    let current = |db: Arc<AppDb>| {
+        let mut programs = db.programs.iter();
+        db.sources.iter().all(|was| source(&was.0) == *was)
+            && programs.all(|(there, name)| find_in_path(name).is_some() == *there)
+    };
+    if !known.is_some_and(current) {
+        // (without the lock on the list: these files can be on a slow drive)
+        let new = load_db();
+        *lock(&DB) = Some(Arc::new(new));
+    }
 }
 
 /// Parse desktop entries on a background thread so the first "Open With" is instant.
@@ -473,32 +747,11 @@ pub fn launch_app(desktop_id: &str, files: &[PathBuf]) -> Result<(), String> {
         .iter()
         .find(|e| e.id == desktop_id)
         .ok_or_else(|| format!("Application {desktop_id} not found"))?;
-    let invocations = expand_exec(
-        &entry.exec,
-        files,
-        &entry.name,
-        entry.icon.as_deref(),
-        Some(&entry.file),
-    )?;
-    let cwd = entry.path.as_deref().filter(|p| p.is_dir());
-    let term = if entry.terminal {
-        Some(detect_terminal().ok_or("No terminal emulator found")?)
-    } else {
-        None
-    };
-    for argv in invocations {
-        let argv = match &term {
-            Some(t) => t.exec_argv(&argv),
-            None => argv,
-        };
-        spawn_detached(&argv, cwd)?;
-    }
-    Ok(())
+    entry.launch(files)
 }
 
 /// Open a terminal in `dir`. `configured` is the user's command template ("" = auto-detect;
-/// `{dir}` placeholder). Auto-detect order: $TERMINAL, xdg-terminal-exec, kitty, alacritty,
-/// foot, wezterm, ghostty, gnome-terminal, konsole, xfce4-terminal, xterm.
+/// `{dir}` placeholder). Auto-detect order: $TERMINAL, then [`TERMINALS`].
 pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
     if !dir.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
@@ -521,19 +774,18 @@ pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
 /// argument (`--working-directory={dir}`, `sh -c "cd {dir}; …"`) becomes `.`, which means the
 /// same thing because the terminal is started with `dir` as its working directory. The folder
 /// name is therefore never spliced into text that a shell could interpret.
-fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<String>, String> {
+fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<OsString>, String> {
     let toks = split_command(configured)?;
     let script = shell_context(&toks).and_then(|s| s.script);
-    let d = dir.to_string_lossy();
     Ok(toks
         .iter()
         .enumerate()
         .map(|(k, t)| {
             let after_c = k > 0 && toks[k - 1] == "-c";
             if t == "{dir}" && Some(k) != script && !after_c {
-                d.to_string()
+                dir.into()
             } else {
-                t.replace("{dir}", ".")
+                t.replace("{dir}", ".").into()
             }
         })
         .collect())
@@ -556,14 +808,14 @@ pub fn is_executable(path: &Path) -> bool {
 // Process helpers
 
 /// Spawn `argv` detached (own process group, null stdio) and reap it on a tiny thread.
-pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String> {
+pub fn spawn_detached(argv: &[OsString], cwd: Option<&Path>) -> Result<(), String> {
     let (prog, args) = argv.split_first().ok_or("Empty command")?;
     let mut cmd = Command::new(prog);
     cmd.args(args);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
+    spawn_command(cmd).map_err(|e| format!("{}: {e}", prog.display()))
 }
 
 /// Spawn `cmd` detached (own process group, null stdio) and reap it on a tiny thread.
@@ -597,8 +849,18 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-/// Run a command with a timeout, returning trimmed stdout on success.
-fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+/// How long another program can take for an answer. (Only what was asked for waits for it, never the
+/// window. The first answer can take a while on a slow drive, and without it a file can open in the
+/// wrong application. Tests start many programs at once.)
+const ANSWER_TIME: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 2 });
+
+/// Run a command with a timeout, returning trimmed stdout on success. (That can have the name of a
+/// file in it, which can be in any encoding.)
+fn run_capture(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    timeout: Duration,
+) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -609,14 +871,14 @@ fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String
     let mut out = child.stdout.take()?;
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
         let _ = tx.send(s);
     });
     match rx.recv_timeout(timeout) {
         Ok(s) => {
             let ok = child.wait().ok()?.success();
-            ok.then(|| s.trim().to_string())
+            ok.then(|| String::from_utf8_lossy(&s).trim().to_string())
         }
         Err(_) => {
             let _ = child.kill();
@@ -638,6 +900,7 @@ enum TermKind {
     WezTerm,
     Ghostty,
     GnomeTerminal,
+    Ptyxis,
     Konsole,
     Xfce4,
     Generic,
@@ -663,24 +926,80 @@ fn term_kind(prog: &str) -> TermKind {
         "wezterm" => TermKind::WezTerm,
         "ghostty" => TermKind::Ghostty,
         "gnome-terminal" | "kgx" | "gnome-console" => TermKind::GnomeTerminal,
+        "ptyxis" => TermKind::Ptyxis,
         "konsole" => TermKind::Konsole,
         "xfce4-terminal" => TermKind::Xfce4,
         _ => TermKind::Generic,
     }
 }
 
+/// Gets a file, its device, inode and time of change (the nanoseconds by themselves), a folder and a
+/// command, which it runs in that folder if the file is still the same. (The window may take seconds
+/// to open, and many are opened by another process, which can't be handed the open file.) If the
+/// command is the file itself, the one that was compared runs, whatever has its name by then, as far
+/// as the shell can start it under that name (`exec -a`). Then it keeps the window open to read what
+/// the command printed, if that is not named [`STAYS`]. Ctrl+C ends the command, not this.
+const IN_TERMINAL: &str = r#"trap : INT
+{
+    case $(stat -Lc '%d %i %Z %z' /proc/self/fd/9) in
+    "$2 "*".$3 "*)
+        file=$1
+        cd -- "$4" && shift 4 && if [ "$1" = "$file" ] && (exec -a true true) 2> /dev/null; then
+            shift
+            (exec -a "$file" /proc/self/fd/9 "$@")
+        else
+            "$@" 9<&-
+        fi
+        ;;
+    *)
+        echo 'The file has changed in the meantime. Open it again to confirm.'
+        false
+        ;;
+    esac
+} 9< "$1"
+code=$?
+trap - INT
+case $code in 0) end=Finished ;; *) end="Ended with error code $code" ;; esac
+printf '\n%s.' "$end"
+[ "$0" = stays ] || { printf ' Press Enter to close this window. '; read -r _; }"#;
+const STAYS: &str = "stays";
+
 impl Terminal {
-    fn open_argv(&self, dir: &Path) -> Vec<String> {
-        let d = dir.to_string_lossy().into_owned();
-        let mut v = self.base.clone();
+    /// Run `command` in a new window, in `folder`, if `file` is still the same by then.
+    fn run(&self, command: &[OsString], folder: &Path, file: &ProgramStamp) -> Result<(), String> {
+        // The GNOME Console keeps its window open in any case, even after Enter.
+        let stays = ["kgx", "gnome-console"].contains(&base_name(&self.base[0]));
+        let name = if stays { STAYS } else { "sh" };
+        // (the `sh` of Debian and Ubuntu has no `exec -a`)
+        let shell = find_in_path("bash").map_or("sh", |_| "bash");
+        let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(OsString::from));
+        let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).arg(&file.path);
+        cmd.arg(format!("{} {} {}", file.dev, file.ino, file.ctime));
+        cmd.arg(format!("{:09}", file.ctime_nsec));
+        // (some terminals start the command elsewhere, so it goes to the folder by itself as well)
+        cmd.arg(folder).args(command);
+        cmd.current_dir(folder);
+        spawn_command(cmd).map_err(|e| format!("{}: {e}", argv[0].display()))
+    }
+
+    fn argv(&self) -> Vec<OsString> {
+        self.base.iter().map(OsString::from).collect()
+    }
+
+    fn open_argv(&self, dir: &Path) -> Vec<OsString> {
+        let d = dir.as_os_str().to_owned();
+        let option = || [OsStr::new("--working-directory"), &d].join(OsStr::new("="));
+        let mut v = self.argv();
         match self.kind {
             TermKind::Kitty => v.extend(["--directory".into(), d]),
             TermKind::Alacritty => v.extend(["--working-directory".into(), d]),
-            TermKind::Foot => v.push(format!("--working-directory={d}")),
             TermKind::WezTerm => v.extend(["start".into(), "--cwd".into(), d]),
-            TermKind::Ghostty | TermKind::GnomeTerminal | TermKind::Xfce4 => {
-                v.push(format!("--working-directory={d}"))
+            TermKind::Foot | TermKind::Ghostty | TermKind::GnomeTerminal | TermKind::Xfce4 => {
+                v.push(option())
             }
+            // (which ignores the folder without the first)
+            TermKind::Ptyxis => v.extend(["--new-window".into(), option()]),
             TermKind::Konsole => v.extend(["--workdir".into(), d]),
             // inherit current_dir
             TermKind::XdgTerminalExec | TermKind::Generic => {}
@@ -688,11 +1007,11 @@ impl Terminal {
         v
     }
 
-    fn exec_argv(&self, cmd: &[String]) -> Vec<String> {
-        let mut v = self.base.clone();
+    fn exec_argv(&self, cmd: &[OsString]) -> Vec<OsString> {
+        let mut v = self.argv();
         match self.kind {
             TermKind::XdgTerminalExec | TermKind::Foot => {}
-            TermKind::Kitty | TermKind::GnomeTerminal => v.push("--".into()),
+            TermKind::Kitty | TermKind::GnomeTerminal | TermKind::Ptyxis => v.push("--".into()),
             TermKind::WezTerm => v.extend(["start".into(), "--".into()]),
             TermKind::Xfce4 => v.push("-x".into()),
             TermKind::Alacritty | TermKind::Ghostty | TermKind::Konsole | TermKind::Generic => {
@@ -712,8 +1031,11 @@ const TERMINALS: &[&str] = &[
     "wezterm",
     "ghostty",
     "gnome-terminal",
+    "ptyxis",
+    "kgx",
     "konsole",
     "xfce4-terminal",
+    "x-terminal-emulator",
     "xterm",
 ];
 
@@ -736,6 +1058,25 @@ fn detect_terminal() -> Option<Terminal> {
             base: vec![t.to_string()],
             kind: term_kind(t),
         })
+}
+
+/// The terminal to run a command in: that of the user's template (see [`open_terminal`]) if it is one
+/// Cockpit knows to hand a command to, or else the one found.
+fn command_terminal(own: &str) -> Option<Terminal> {
+    let own = split_command(own).ok().and_then(|v| v.into_iter().next());
+    let own = own.filter(|p| find_in_path(p).is_some()).map(|p| Terminal {
+        kind: term_kind(&p),
+        base: vec![p],
+    });
+    match own {
+        Some(t) if t.kind != TermKind::Generic => Some(t),
+        _ => detect_terminal().or(own),
+    }
+}
+
+/// Whether there is a terminal to run something in (see [`run`]).
+pub fn has_terminal(own: &str) -> bool {
+    command_terminal(own).is_some()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1049,7 +1390,7 @@ pub fn expand_exec(
     name: &str,
     icon: Option<&str>,
     desktop_file: Option<&Path>,
-) -> Result<Vec<Vec<String>>, String> {
+) -> Result<Vec<Vec<OsString>>, String> {
     let mut tokens = split_exec(exec)?;
     if tokens.is_empty() {
         return Err("Empty Exec line".into());
@@ -1065,8 +1406,8 @@ pub fn expand_exec(
     } else {
         files.chunks(1).collect()
     };
-    let as_path = |p: &PathBuf| p.to_string_lossy().into_owned();
-    let as_uri = |p: &PathBuf| crate::fs::clipboard::path_to_uri(p);
+    let as_path = |p: &PathBuf| p.clone().into_os_string();
+    let as_uri = |p: &PathBuf| OsString::from(crate::fs::clipboard::path_to_uri(p));
     let kpath = desktop_file
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1114,12 +1455,12 @@ pub fn expand_exec(
 
     let mut out = Vec::new();
     for group in groups {
-        let mut argv: Vec<String> = Vec::new();
+        let mut argv: Vec<OsString> = Vec::new();
         for (k, tok) in tokens.iter().enumerate() {
             if let Some((sk, s, _)) = &script
                 && *sk == k
             {
-                argv.push(s.clone());
+                argv.push(s.into());
                 continue;
             }
             match tok.as_str() {
@@ -1134,29 +1475,29 @@ pub fn expand_exec(
                     }
                 }
                 _ => {
-                    let mut s = String::new();
+                    let mut s = OsString::new();
                     let mut had_code = false;
                     let mut it = tok.chars();
+                    let space = OsStr::new(" ");
                     while let Some(c) = it.next() {
                         if c != '%' {
-                            s.push(c);
+                            s.push(c.to_string());
                             continue;
                         }
                         match it.next() {
-                            Some('%') => s.push('%'),
-                            None => s.push('%'),
+                            Some('%') | None => s.push("%"),
                             Some(code) => {
                                 had_code = true;
                                 match code {
-                                    'f' | 'F' => s.push_str(
-                                        &group.iter().map(as_path).collect::<Vec<_>>().join(" "),
+                                    'f' | 'F' => s.push(
+                                        group.iter().map(as_path).collect::<Vec<_>>().join(space),
                                     ),
-                                    'u' | 'U' => s.push_str(
-                                        &group.iter().map(as_uri).collect::<Vec<_>>().join(" "),
+                                    'u' | 'U' => s.push(
+                                        group.iter().map(as_uri).collect::<Vec<_>>().join(space),
                                     ),
-                                    'c' => s.push_str(name),
-                                    'k' => s.push_str(&kpath),
-                                    'i' => s.push_str(icon.unwrap_or("")),
+                                    'c' => s.push(name),
+                                    'k' => s.push(&kpath),
+                                    'i' => s.push(icon.unwrap_or("")),
                                     _ => {}
                                 }
                             }
@@ -1170,7 +1511,7 @@ pub fn expand_exec(
         }
         // `sh -c 'script' sh FILE…`: the script reads the files from "$1" / "$@"
         if let (Some((_, _, Some(uri))), Some(sh)) = (&script, &shell) {
-            argv.push(sh.prog.clone());
+            argv.push((&sh.prog).into());
             argv.extend(
                 group
                     .iter()
@@ -1204,6 +1545,35 @@ struct AppEntry {
 }
 
 impl AppEntry {
+    /// Its commands to open `files`.
+    fn commands(&self, files: &[PathBuf]) -> Result<Vec<Vec<OsString>>, String> {
+        let icon = self.icon.as_deref();
+        expand_exec(&self.exec, files, &self.name, icon, Some(&self.file))
+    }
+
+    /// The folder it wants to run in.
+    fn folder(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|p| p.is_dir())
+    }
+
+    fn launch(&self, files: &[PathBuf]) -> Result<(), String> {
+        let commands = self.commands(files)?;
+        let cwd = self.folder();
+        let term = if self.terminal {
+            Some(detect_terminal().ok_or("No terminal emulator found")?)
+        } else {
+            None
+        };
+        for argv in commands {
+            let argv = match &term {
+                Some(t) => t.exec_argv(&argv),
+                None => argv,
+            };
+            spawn_detached(&argv, cwd)?;
+        }
+        Ok(())
+    }
+
     fn to_app(&self, is_default: bool) -> DesktopApp {
         DesktopApp {
             id: self.id.clone(),
@@ -1232,15 +1602,33 @@ struct AppDb {
     mimeapps: MimeApps,
     subclasses: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
+    /// What the applications call each type, its real name first.
+    names: HashMap<String, Vec<String>>,
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
+    sources: Vec<Source>,
+    /// The programs that the entries need, and whether each was there ([`programs_of`]).
+    programs: Vec<(bool, String)>,
+    /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
+    for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
+    xdg_defaults: Mutex<HashMap<String, Option<String>>>,
+}
+
+/// A folder or file that an [`AppDb`] comes from, when it was last changed before that, and its
+/// size. (Two changes right after each other can have the same time.)
+type Source = (PathBuf, Option<(SystemTime, u64)>);
+
+fn source(path: &Path) -> Source {
+    let state = |m: std::fs::Metadata| Ok((m.modified()?, m.len()));
+    (path.to_owned(), path.metadata().and_then(state).ok())
+}
+
+fn read_source(file: &Path, sources: &mut Vec<Source>) -> std::io::Result<String> {
+    sources.push(source(file));
+    std::fs::read_to_string(file)
 }
 
 static DB: Mutex<Option<Arc<AppDb>>> = Mutex::new(None);
-static FOR_MIME: std::sync::LazyLock<Mutex<HashMap<String, Vec<DesktopApp>>>> =
-    std::sync::LazyLock::new(Default::default);
-static XDG_DEFAULTS: std::sync::LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    std::sync::LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1435,10 +1823,37 @@ fn parse_entry(
     }))
 }
 
-fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+/// The programs that an entry needs, and whether each is there: the one that it starts, and the one
+/// that it says to look for. An application that was removed can leave its entry behind.
+fn programs_of(text: &str) -> Vec<(bool, String)> {
+    let entry = parse_group(text, "Desktop Entry");
+    let value = |key| entry.get(key).map(|v| unescape_value(v));
+    let words = split_exec(&value("Exec").unwrap_or_default()).unwrap_or_default();
+    let starts = words.first().map(|word| word.replace("%%", "%"));
+    let mut starts = starts.unwrap_or_default();
+    if starts.contains('/') {
+        // (one like `./start` is in the folder that it wants to run in)
+        let path = PathBuf::from(value("Path").unwrap_or_default()).join(starts);
+        starts = path.to_string_lossy().into_owned();
+    }
+    let wanted = value("TryExec").filter(|name| !name.is_empty());
+    let programs = wanted.into_iter().chain([starts]);
+    programs
+        .map(|name| (find_in_path(&name).is_some(), name))
+        .collect()
+}
+
+fn collect_desktop_files(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    sources: &mut Vec<Source>,
+) {
     if depth > 6 {
         return;
     }
+    sources.push(source(dir));
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1446,7 +1861,7 @@ fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(S
     items.sort();
     for p in items {
         if p.is_dir() {
-            collect_desktop_files(base, &p, depth + 1, out);
+            collect_desktop_files(base, &p, depth + 1, out, sources);
         } else if p.extension().is_some_and(|e| e == "desktop")
             && let Ok(rel) = p.strip_prefix(base)
         {
@@ -1462,18 +1877,25 @@ fn load_db() -> AppDb {
     let mut db = AppDb::default();
     let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
+    let lists = mimeapps_lists(&dirs, &desktops);
+    db.sources = lists.iter().map(|list| source(list)).collect();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
-        collect_desktop_files(&apps, &apps, 0, &mut files);
+        collect_desktop_files(&apps, &apps, 0, &mut files, &mut db.sources);
         for (id, file) in files {
             if !seen.insert(id.clone()) {
                 continue; // shadowed by a higher-precedence dir
             }
-            let Ok(text) = std::fs::read_to_string(&file) else {
+            let Ok(text) = read_source(&file, &mut db.sources) else {
                 continue;
             };
-            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops) {
+            let programs = programs_of(&text);
+            let there = programs.iter().all(|(there, _)| *there);
+            db.programs.extend(programs);
+            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops)
+                && there
+            {
                 db.by_id.insert(id, db.entries.len());
                 db.entries.push(e);
             }
@@ -1481,7 +1903,7 @@ fn load_db() -> AppDb {
     }
     // shared-mime-info: subclasses and aliases (higher precedence dirs first)
     for d in &dirs {
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/subclasses")) {
+        if let Ok(t) = read_source(&d.join("mime/subclasses"), &mut db.sources) {
             for line in t.lines() {
                 if let Some((c, p)) = line.split_once(' ') {
                     let v = db.subclasses.entry(c.to_string()).or_default();
@@ -1491,9 +1913,12 @@ fn load_db() -> AppDb {
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/aliases")) {
+        if let Ok(t) = read_source(&d.join("mime/aliases"), &mut db.sources) {
             for line in t.lines() {
-                if let Some((a, c)) = line.split_once(' ') {
+                // (two types can each be another name of the other one)
+                if let Some((a, c)) = line.split_once(' ')
+                    && db.aliases.get(c).is_none_or(|real| real != a)
+                {
                     db.aliases
                         .entry(a.to_string())
                         .or_insert_with(|| c.to_string());
@@ -1501,7 +1926,18 @@ fn load_db() -> AppDb {
             }
         }
     }
-    db.mimeapps = load_mimeapps(&dirs, &desktops);
+    for mime in db.entries.iter_mut().flat_map(|e| &mut e.mime_types) {
+        let real = real_type(&db.aliases, mime);
+        let name = std::mem::replace(mime, real.clone());
+        let names = db.names.entry(real).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for (real, names) in &mut db.names {
+        names.sort_by_key(|name| name != real);
+    }
+    db.mimeapps = load_mimeapps(&lists, &db.aliases);
     let mut all: Vec<DesktopApp> = db
         .entries
         .iter()
@@ -1518,7 +1954,8 @@ fn load_db() -> AppDb {
     db
 }
 
-fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
+/// Where defaults and associations can be, highest precedence first.
+fn mimeapps_lists(data_dirs: &[PathBuf], desktops: &[String]) -> Vec<PathBuf> {
     let config_home = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"));
     let mut cfg_dirs = vec![config_home];
     cfg_dirs.extend(env_paths("XDG_CONFIG_DIRS", "/etc/xdg"));
@@ -1538,30 +1975,37 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
     for d in data_dirs {
         files.push(d.join("applications/defaults.list"));
     }
+    files
+}
+
+fn load_mimeapps(files: &[PathBuf], aliases: &HashMap<String, String>) -> MimeApps {
     let mut ma = MimeApps::default();
     for f in files {
-        let Ok(text) = std::fs::read_to_string(&f) else {
+        let Ok(text) = std::fs::read_to_string(f) else {
             continue;
         };
-        for (mime, v) in parse_group(&text, "Default Applications") {
+        let group = |title| {
+            let mut found: Vec<_> = parse_group(&text, title).into_iter().collect();
+            // (a type can be there by several names: its real one goes first)
+            found.sort_by_key(|(name, _)| (real_type(aliases, name) != *name, name.clone()));
+            let found = found.into_iter();
+            found.map(|(name, ids)| (real_type(aliases, &name), parse_list(&ids)))
+        };
+        for (mime, ids) in group("Default Applications") {
             let list = ma.defaults.entry(mime).or_default();
-            for id in parse_list(&v) {
+            for id in ids {
                 if !list.contains(&id) {
                     list.push(id);
                 }
             }
         }
-        let removed_here = parse_group(&text, "Removed Associations");
-        for (mime, v) in &removed_here {
-            ma.removed
-                .entry(mime.clone())
-                .or_default()
-                .extend(parse_list(v));
+        for (mime, ids) in group("Removed Associations") {
+            ma.removed.entry(mime).or_default().extend(ids);
         }
-        for (mime, v) in parse_group(&text, "Added Associations") {
+        for (mime, ids) in group("Added Associations") {
             let removed = ma.removed.get(&mime).cloned().unwrap_or_default();
             let list = ma.added.entry(mime).or_default();
-            for id in parse_list(&v) {
+            for id in ids {
                 if !removed.contains(&id) && !list.contains(&id) {
                     list.push(id);
                 }
@@ -1571,23 +2015,27 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
     ma
 }
 
-/// MIME type plus its ancestors (aliases resolved; text/* → text/plain).
+/// Many types have several names. Like the desktops, Cockpit takes them all for the same.
+fn real_type(aliases: &HashMap<String, String>, mime: &str) -> String {
+    // (desktops know the type that [`mime_of`] gives shell scripts only by its other names)
+    let known = match mime {
+        "application/x-sh" => "text/x-sh",
+        _ => mime,
+    };
+    let real = aliases.get(known).map_or(known, |name| name);
+    real.to_owned()
+}
+
+/// MIME type plus its ancestors, by their real names (text/* → text/plain).
 fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
-    let canon = db
-        .aliases
-        .get(mime)
-        .cloned()
-        .unwrap_or_else(|| mime.to_string());
+    let canon = real_type(&db.aliases, mime);
     let mut out = vec![canon.clone()];
-    if canon != mime {
-        out.push(mime.to_string());
-    }
     let mut i = 0;
     while i < out.len() && out.len() < 32 {
         let m = out[i].clone();
         if let Some(ps) = db.subclasses.get(&m) {
             for p in ps {
-                let p = db.aliases.get(p).cloned().unwrap_or_else(|| p.clone());
+                let p = real_type(&db.aliases, p);
                 if !out.contains(&p) {
                     out.push(p);
                 }
@@ -1595,77 +2043,78 @@ fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
         }
         i += 1;
     }
-    if canon.starts_with("text/") && !out.iter().any(|m| m == "text/plain") {
+    // (an empty file can become anything, most likely a text)
+    let text = canon.starts_with("text/") || canon == "application/x-zerosize";
+    if text && !out.iter().any(|m| m == "text/plain") {
         out.push("text/plain".into());
     }
     out
 }
 
-fn xdg_mime_default(mime: &str) -> Option<String> {
-    if let Some(v) = lock(&XDG_DEFAULTS).get(mime) {
+fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
+    if let Some(v) = lock(&db.xdg_defaults).get(mime) {
         return v.clone();
     }
-    let v = run_capture(
-        "xdg-mime",
-        &["query", "default", mime],
-        Duration::from_millis(500),
-    )
-    .filter(|s| s.ends_with(".desktop"));
-    lock(&XDG_DEFAULTS).insert(mime.to_string(), v.clone());
+    let v = run_capture("xdg-mime", ["query", "default", mime], ANSWER_TIME)
+        .filter(|s| s.ends_with(".desktop"));
+    lock(&db.xdg_defaults).insert(mime.to_string(), v.clone());
     v
 }
 
 fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
-    let chain = mime_chain(db, mime);
-    let installed = |id: &str| db.by_id.get(id).map(|&i| &db.entries[i]);
-    let removed = |m: &str, id: &str| db.mimeapps.removed.get(m).is_some_and(|s| s.contains(id));
+    let installed = |id: &String| db.by_id.get(id).map(|&i| &db.entries[i]);
+    let listed = |lists: &HashMap<String, Vec<String>>, m: &String| -> Vec<&AppEntry> {
+        let ids = lists.get(m).into_iter().flatten();
+        ids.filter_map(installed).collect()
+    };
+    let removed = |m: &String, id: &String| {
+        let list = db.mimeapps.removed.get(m);
+        list.is_some_and(|ids| ids.contains(id))
+    };
 
     let mut default: Option<&AppEntry> = None;
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.defaults.get(m)
-            && let Some(e) = ids.iter().find_map(|id| installed(id))
-        {
-            default = Some(e);
-            break;
-        }
-    }
-    if default.is_none() {
-        default = xdg_mime_default(mime).and_then(|id| installed(&id));
-    }
-
-    let mut out: Vec<DesktopApp> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(e) = default {
-        seen.insert(e.id.clone());
-        out.push(e.to_app(true));
-    }
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.added.get(m) {
-            for id in ids {
-                if let Some(e) = installed(id)
-                    && seen.insert(e.id.clone())
-                {
-                    out.push(e.to_app(false));
+    let mut all: Vec<&AppEntry> = Vec::new();
+    let types = mime_chain(db, mime);
+    for m in &types {
+        let chosen = listed(&db.mimeapps.defaults, m);
+        let added = listed(&db.mimeapps.added, m);
+        let declared = |e: &&AppEntry| e.mime_types.contains(m) && !removed(m, &e.id);
+        let mut declared: Vec<_> = db.entries.iter().filter(declared).collect();
+        declared.sort_by_key(|e| (e.no_display, e.name.to_lowercase()));
+        // Like the desktops: an application for the very type goes before the user's choice for a
+        // more general one. Except for those in a terminal, which claim nearly every kind of text.
+        if default.is_none() {
+            // (Some have an entry for each type, which is in no menu.)
+            let windows = added.iter().chain(&declared).filter(|e| !e.terminal);
+            let windows: Vec<_> = windows.copied().collect();
+            default = chosen.first().copied().or_else(|| match windows[..] {
+                [] | [_] => windows.first().copied(),
+                // the one that other programs take
+                [first, ..] => {
+                    // (`xdg-mime` knows a type only by the names that they use. If it has no
+                    // answer in time for one, it isn't asked for the others.)
+                    let start = Instant::now();
+                    let names = db.names.get(m).into_iter().flatten();
+                    let mut names = names.take_while(|_| start.elapsed() < ANSWER_TIME);
+                    let usual = names.find_map(|name| xdg_mime_default(db, name));
+                    let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
+                    usual.or(Some(first))
                 }
-            }
+            });
         }
-        let mut group: Vec<&AppEntry> = db
-            .entries
-            .iter()
-            .filter(|e| {
-                !e.no_display
-                    && e.mime_types.iter().any(|t| t == m)
-                    && !removed(m, &e.id)
-                    && !seen.contains(&e.id)
-            })
-            .collect();
-        group.sort_by_key(|a| a.name.to_lowercase());
-        for e in group {
-            seen.insert(e.id.clone());
-            out.push(e.to_app(false));
-        }
+        all.extend(chosen);
+        all.extend(added);
+        all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
-    out
+    let default = default.or_else(|| installed(&xdg_mime_default(db, &types[0])?));
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let default = default.into_iter().map(|e| (e, true));
+    default
+        .chain(all.into_iter().map(|e| (e, false)))
+        .filter(|(e, _)| seen.insert(&e.id))
+        .map(|(e, is_default)| e.to_app(is_default))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1675,6 +2124,10 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -1710,22 +2163,22 @@ mod tests {
         let df = PathBuf::from("/usr/share/applications/x.desktop");
         // %F: one process with all files
         let r = expand_exec("app --new %F", &files, "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app", "--new", "/tmp/a b.txt", "/tmp/c.txt"])]);
+        assert_eq!(r, vec![os(&["app", "--new", "/tmp/a b.txt", "/tmp/c.txt"])]);
         // %f: one process per file
         let r = expand_exec("app %f", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "/tmp/a b.txt"]), s(&["app", "/tmp/c.txt"])]
+            vec![os(&["app", "/tmp/a b.txt"]), os(&["app", "/tmp/c.txt"])]
         );
         // %U: URIs
         let r = expand_exec("app %U", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "file:///tmp/a%20b.txt", "file:///tmp/c.txt"])]
+            vec![os(&["app", "file:///tmp/a%20b.txt", "file:///tmp/c.txt"])]
         );
         // %u with no files: code removed
         let r = expand_exec("app %u", &[], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app"])]);
+        assert_eq!(r, vec![os(&["app"])]);
         // %i, %c, %k, %%, deprecated codes
         let r = expand_exec(
             "app %i --name=%c --k %k 100%% %d %F",
@@ -1737,7 +2190,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             r,
-            vec![s(&[
+            vec![os(&[
                 "app",
                 "--icon",
                 "app-icon",
@@ -1750,17 +2203,29 @@ mod tests {
         );
         // %i without icon is dropped
         let r = expand_exec("app %i", &[], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app"])]);
+        assert_eq!(r, vec![os(&["app"])]);
         // embedded %f
         let r = expand_exec("app --file=%f", &files[1..], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app", "--file=/tmp/c.txt"])]);
+        assert_eq!(r, vec![os(&["app", "--file=/tmp/c.txt"])]);
         // no field codes: files appended, one per process
         let r = expand_exec("app", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "/tmp/a b.txt"]), s(&["app", "/tmp/c.txt"])]
+            vec![os(&["app", "/tmp/a b.txt"]), os(&["app", "/tmp/c.txt"])]
         );
         assert!(expand_exec("", &files, "App", None, None).is_err());
+        // names can be in any encoding
+        let old = [PathBuf::from(OsStr::from_bytes(b"/tmp/M\xe4rz"))];
+        for (exec, last) in [
+            ("app %f", &b"/tmp/M\xe4rz"[..]),
+            ("app %F", b"/tmp/M\xe4rz"),
+            ("app --file=%f", b"--file=/tmp/M\xe4rz"),
+            ("app %U", b"file:///tmp/M%E4rz"),
+            (r#"sh -c "app %f""#, b"/tmp/M\xe4rz"),
+        ] {
+            let r = expand_exec(exec, &old, "App", None, None).unwrap();
+            assert_eq!(r[0].last().unwrap().as_bytes(), last, "{exec}");
+        }
     }
 
     /// File names that would break out of naive shell splicing.
@@ -1788,13 +2253,7 @@ mod tests {
             let r = expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap();
             assert_eq!(
                 r,
-                vec![vec![
-                    "sh".to_string(),
-                    "-c".into(),
-                    r#"printf '<%s>' "$1""#.into(),
-                    "sh".into(),
-                    p.clone()
-                ]]
+                vec![os(&["sh", "-c", r#"printf '<%s>' "$1""#, "sh", &p])]
             );
             // ... and really runs without interpreting the name
             let out = Command::new(&r[0][0]).args(&r[0][1..]).output().unwrap();
@@ -1805,7 +2264,7 @@ mod tests {
             );
             // inside a double-quoted string the quotes are not doubled
             let r = expand_exec(r#"bash -lc 'echo "file: %f"'"#, fs, "App", None, None).unwrap();
-            assert_eq!(r[0], s(&["bash", "-lc", r#"echo "file: $1""#, "bash", &p]));
+            assert_eq!(r[0], os(&["bash", "-lc", r#"echo "file: $1""#, "bash", &p]));
             // env wrapper + %F → "$@"
             let r = expand_exec(
                 r#"/usr/bin/env FOO=1 dash -c "cat -- %F""#,
@@ -1817,7 +2276,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 r,
-                vec![s(&[
+                vec![os(&[
                     "/usr/bin/env",
                     "FOO=1",
                     "dash",
@@ -1830,11 +2289,14 @@ mod tests {
             );
             // whole-argument codes stay plain argv entries (no shell involved in the name)
             let r = expand_exec("sh /opt/run.sh %f", fs, "App", None, None).unwrap();
-            assert_eq!(r[0], s(&["sh", "/opt/run.sh", &p]));
+            assert_eq!(r[0], os(&["sh", "/opt/run.sh", &p]));
             for argv in expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap()
             {
                 assert!(
-                    argv.iter().filter(|a| a.contains(&p)).all(|a| a == &p),
+                    argv.iter()
+                        .map(|a| a.to_str().unwrap())
+                        .filter(|a| a.contains(&p))
+                        .all(|a| a == p),
                     "name spliced: {argv:?}"
                 );
             }
@@ -1866,7 +2328,7 @@ mod tests {
         let r = expand_exec(r#"busybox sh -c "cat %f""#, &f, "App", None, None).unwrap();
         assert_eq!(
             r[0],
-            s(&[
+            os(&[
                 "busybox",
                 "sh",
                 "-c",
@@ -1879,11 +2341,11 @@ mod tests {
         assert!(expand_exec(r#"sh -c "echo %c""#, &[], "$(id)", None, None).is_err());
         assert_eq!(
             expand_exec(r#"sh -c "echo %c""#, &[], "My App", None, None).unwrap()[0],
-            s(&["sh", "-c", "echo My App"])
+            os(&["sh", "-c", "echo My App"])
         );
         // non-shell programs keep embedded codes (nothing interprets them)
         let r = expand_exec("app --file=%f", &f, "App", None, None).unwrap();
-        assert_eq!(r[0], s(&["app", "--file=/tmp/x';rm -rf ~;'.txt"]));
+        assert_eq!(r[0], os(&["app", "--file=/tmp/x';rm -rf ~;'.txt"]));
     }
 
     #[test]
@@ -1892,23 +2354,30 @@ mod tests {
         let d = dir.to_string_lossy().into_owned();
         assert_eq!(
             terminal_template_argv("kitty --directory {dir}", dir).unwrap(),
-            s(&["kitty", "--directory", &d])
+            os(&["kitty", "--directory", &d])
         );
         // embedded: replaced by "." (the terminal starts in `dir`)
         assert_eq!(
             terminal_template_argv("foot --working-directory={dir}", dir).unwrap(),
-            s(&["foot", "--working-directory=."])
+            os(&["foot", "--working-directory=."])
         );
         assert_eq!(
             terminal_template_argv(r#"sh -c "cd {dir} && exec xterm""#, dir).unwrap(),
-            s(&["sh", "-c", "cd . && exec xterm"])
+            os(&["sh", "-c", "cd . && exec xterm"])
         );
         // a whole-argument {dir} as a shell script is not substituted either
         assert_eq!(
             terminal_template_argv("sh -c {dir}", dir).unwrap(),
-            s(&["sh", "-c", "."])
+            os(&["sh", "-c", "."])
         );
-        assert_eq!(terminal_template_argv("xterm", dir).unwrap(), s(&["xterm"]));
+        assert_eq!(
+            terminal_template_argv("xterm", dir).unwrap(),
+            os(&["xterm"])
+        );
+        // names can be in any encoding
+        let old = OsStr::from_bytes(b"/tmp/M\xe4rz");
+        let argv = terminal_template_argv("kitty --directory {dir}", old.as_ref()).unwrap();
+        assert_eq!(argv[2], old);
     }
 
     #[test]
@@ -1988,46 +2457,205 @@ mod tests {
             ])
         );
         let c = mime_chain(&db, "text/x-markdown");
-        assert_eq!(c, s(&["text/markdown", "text/x-markdown", "text/plain"]));
+        assert_eq!(c, s(&["text/markdown", "text/plain"]));
+        // shell scripts, with older and newer type tables
+        let types = ["application/x-executable", "text/plain"];
+        for known in ["application/x-shellscript", "text/x-shellscript"] {
+            db.aliases.insert("text/x-sh".into(), known.into());
+            db.subclasses.insert(known.into(), s(&types));
+            let all = [known, types[0], types[1]];
+            assert_eq!(mime_chain(&db, &mime_of(Path::new("a.sh"))), s(&all));
+        }
+    }
+
+    #[test]
+    fn choices_hold_for_all_names_of_a_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let aliases = HashMap::from([("x/old", "x/real"), ("x/older", "x/real")]);
+        let aliases = aliases.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        let lists = [
+            "[Default Applications]\nx/older=c;\nx/old=b;a\nx/real=a\n\
+             [Removed Associations]\nx/old=r;\n",
+            "[Default Applications]\nx/real=d;b\n[Added Associations]\nx/old=r;e;\nx/real=f;\n",
+        ];
+        let files = [tmp.path().join("own"), tmp.path().join("system")];
+        for (file, list) in files.iter().zip(lists) {
+            std::fs::write(file, list).unwrap();
+        }
+        let found = load_mimeapps(&files, &aliases.collect());
+        // its real name goes first, but the user's list before others
+        assert_eq!(found.defaults["x/real"], s(&["a", "b", "c", "d"]));
+        assert_eq!(found.added["x/real"], s(&["f", "e"]));
+        assert_eq!(found.removed["x/real"].len(), 1);
+        assert_eq!((found.defaults.len(), found.added.len()), (1, 1));
     }
 
     #[test]
     fn apps_order_default_first() {
-        let mk = |id: &str, name: &str, mimes: &[&str]| AppEntry {
+        let mk = |id: &str, name: &str, terminal, mimes: &[&str]| AppEntry {
             id: id.into(),
             name: name.into(),
             exec: "x %f".into(),
             icon: None,
-            terminal: false,
-            no_display: false,
+            terminal,
+            no_display: name.starts_with('.'),
             mime_types: s(mimes),
             file: PathBuf::new(),
             path: None,
         };
         let mut db = AppDb {
             entries: vec![
-                mk("b.desktop", "Bravo", &["text/plain"]),
-                mk("a.desktop", "Alpha", &["text/plain"]),
-                mk("r.desktop", "Rusty", &["text/x-rust"]),
+                mk("b.desktop", "Bravo", false, &["text/plain"]),
+                mk("a.desktop", "Alpha", false, &["text/plain"]),
+                mk("r.desktop", "Rusty", false, &["text/x-rust"]),
+                mk(
+                    "t.desktop",
+                    "Terminal",
+                    true,
+                    &["text/x-rust", "text/x-c", "a/b"],
+                ),
+                mk("u.desktop", "Under", true, &["a/b"]),
+                mk("z.desktop", "Zip", false, &["x/zip"]),
+                mk("h.desktop", ".Hidden", false, &["x/book", "x/zip"]),
             ],
             ..Default::default()
         };
+        db.subclasses.insert("x/book".into(), s(&["x/zip"]));
         for (i, e) in db.entries.iter().enumerate() {
             db.by_id.insert(e.id.clone(), i);
         }
         db.mimeapps
             .defaults
             .insert("text/plain".into(), s(&["missing.desktop", "b.desktop"]));
-        let apps = compute_apps_for_mime(&db, "text/x-rust");
-        let ids: Vec<_> = apps.iter().map(|a| (a.id.as_str(), a.is_default)).collect();
-        assert_eq!(
-            ids,
-            vec![
-                ("b.desktop", true),
-                ("r.desktop", false),
-                ("a.desktop", false)
-            ]
-        );
+        // each application once, and the default is marked
+        let ids = |db: &AppDb, mime| -> String {
+            let apps = compute_apps_for_mime(db, mime);
+            let one = |a: &DesktopApp| match a.is_default {
+                true => format!("[{}]", &a.id[..1]),
+                false => a.id[..1].to_owned(),
+            };
+            apps.iter().map(one).collect::<Vec<_>>().join(" ")
+        };
+        // the one for the very type, then the user's choice for any text, if no window has it
+        assert_eq!(ids(&db, "text/x-rust"), "[r] t b a");
+        assert_eq!(ids(&db, "text/x-c"), "[b] t a");
+        // in a terminal only if there is nothing else, or by choice
+        assert_eq!(ids(&db, "a/b"), "t u");
+        let mut choose = |mime: &str, id| db.mimeapps.defaults.insert(mime.into(), s(&[id]));
+        choose("text/x-c", "t.desktop");
+        choose("a/b", "u.desktop");
+        assert_eq!(ids(&db, "text/x-c"), "[t] b a");
+        assert_eq!(ids(&db, "a/b"), "[u] t");
+        // the first one, if the user has made no choice
+        db.mimeapps.defaults.clear();
+        assert_eq!(ids(&db, "text/plain"), "[a] b");
+        // which can take an application from the list, or add one
+        let removed = HashSet::from(["a.desktop".to_owned()]);
+        db.mimeapps.removed.insert("text/plain".into(), removed);
+        db.mimeapps
+            .added
+            .insert("text/plain".into(), s(&["u.desktop"]));
+        assert_eq!(ids(&db, "text/plain"), "[b] u");
+        assert_eq!(ids(&db, "application/x-zerosize"), "[b] u");
+        assert_eq!(ids(&db, "c/d"), "");
+        // one that is in no menu, but for this very type
+        assert_eq!(ids(&db, "x/book"), "[h] z");
+        assert_eq!(ids(&db, "x/zip"), "[z]");
+        // or that other programs take, if it is one of these
+        db.names.insert("x/zip".into(), s(&["x/zip"]));
+        for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
+            lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
+        // which can know the type only by one of its other names
+        let names = ["x/zip", "x/pack", "x/zipped"];
+        db.names.insert("x/zip".into(), s(&names));
+        for (known, listed) in [
+            ([None, None, Some("h.desktop")], "[h] z"),
+            ([None, Some("z.desktop"), Some("h.desktop")], "[z]"),
+            ([Some("z.desktop"), Some("h.desktop"), None], "[z]"),
+            ([None, None, None], "[z]"),
+        ] {
+            for (name, program) in names.into_iter().zip(known) {
+                let program = program.map(str::to_owned);
+                lock(&db.xdg_defaults).insert(name.into(), program);
+            }
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
+        // one that the user added goes before those that name the type themselves
+        db.mimeapps.added.insert("x/zip".into(), s(&["r.desktop"]));
+        assert_eq!(ids(&db, "x/zip"), "[r] z");
+        // and if there is none with a window, the one that other programs take
+        lock(&db.xdg_defaults).insert("a/b".into(), Some("u.desktop".into()));
+        assert_eq!(ids(&db, "a/b"), "[u] t");
+    }
+
+    #[test]
+    fn texts_are_told_from_other_files_with_their_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, content, text) in [
+            ("app.ts", &b"import { a } from \"b\";"[..], true),
+            ("APP.TS", b"const x = 1;", true),
+            ("new.ts", b"", true),
+            ("de.ts", b"<?xml version=\"1.0\"?>\n<!DOCTYPE TS>", false),
+            ("old.ts", b"<!DOCTYPE TS><TS>", false),
+            ("short.ts", b"\n<TS version=\"2.1\">", false),
+            ("film.ts", b"G@\0\x10\0\0\xb0\r", false),
+            ("app.mts", b"export {}", true),
+            ("film.mts", b"\0\0\0\0G@", false),
+            ("app.tsx", b"import", true),
+            ("box.tsx", b"<T,>(x: T) => x", true),
+            ("tiles.tsx", b"\n<tileset", false),
+            ("more.tsx", b"\xef\xbb\xbf<?xml", false),
+            ("go.mod", b"module example.org/a", true),
+            ("song.mod", b"title\0", false),
+            ("page.mdx", b"# Title", true),
+            ("game.mdx", b"\0", false),
+            ("id_ed25519.pub", b"ssh-ed25519 AAAA", true),
+            ("paper.pub", b"\xd0\xcf\x11\xe0", false),
+            ("server.key", b"-----BEGIN PRIVATE KEY-----", true),
+            ("talk.key", b"PK\x03\x04\0", false),
+            ("setup.ks", b"lang en_US", true),
+            ("store.ks", b"\xfe\xed\xfe\xed", false),
+            ("COPYING.LIB", b"GNU LIBRARY", true),
+            ("math.lib", b"!<arch>\n/ 0 `\n\0", false),
+            ("app.snap", b"// Jest Snapshot v1", true),
+            ("game.snap", b"hsqs\x07\0", false),
+            ("app.rc", b"#include <windows.h>", true),
+            ("menu.rc", b"<!DOCTYPE gui>", false),
+            ("list.sml", b"fun f x = x", true),
+            ("show.sml", b"<smil>", false),
+            // the desktops know what these are
+            ("table.csv", b"a,b", false),
+            ("ts", b"text", false),
+        ] {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(is_other_text(&path), text, "{name}");
+        }
+        assert!(!is_other_text(&tmp.path().join("gone.ts")));
+    }
+
+    #[test]
+    fn a_text_can_be_in_any_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let header = [b' '; 2880]; // (which `.fits` pictures start with)
+        for (content, text) in [
+            (&b""[..], true),
+            (b"M\xe4rz\r\n\t\x0c", true),
+            ("M\u{e4}rz".as_bytes(), true),
+            (b"b\x08b \x1b[1mbold\x1b[0m\n\x1a", true),
+            (&header, true),
+            (&[&header, &b"\0\0"[..]].concat(), false),
+            (b"d6:pieces20:\x07\xe4", false),
+            (b"\x7fELF", false),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            assert_eq!(looks_like_text(&file), text, "{content:?}");
+        }
+        assert!(!looks_like_text(tmp.path()));
+        assert!(!looks_like_text(&tmp.path().join("gone")));
     }
 
     #[test]
@@ -2045,12 +2673,11 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         let mut approved = ApprovedPrograms::default();
         // the confirmed file runs through its descriptor, with its own path and folder
-        let id = file_id(&app).unwrap();
-        assert_eq!(
-            open_default(&app, &approved),
-            Ok(Some(Ask::EnableAndRun(id)))
-        );
-        enable_and_run(&app, id).unwrap();
+        let ask =
+            |approved: &ApprovedPrograms| open_default(&app, approved, false, "", drop).unwrap();
+        let asked = ask(&approved).expect("not asked");
+        assert_eq!((&asked.kind, asked.enable), (&Kind::Program, true));
+        run(&asked, None).unwrap();
         assert_eq!(
             std::fs::metadata(&app).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -2065,17 +2692,17 @@ mod tests {
         );
         std::fs::remove_file(dir.join("launched")).unwrap();
         // a file rewritten in place after the prompt is not run
-        let id = file_id(&app).unwrap();
+        let asked = ask(&approved).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&app, "#!/bin/sh\ntouch rewritten\n").unwrap();
-        assert!(enable_and_run(&app, id).unwrap_err().contains("changed"));
+        assert!(run(&asked, None).unwrap_err().contains("changed"));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("rewritten").exists());
         // a file swapped in after the prompt is not run
         let other = dir.join("other");
         std::fs::write(&other, "#!/bin/sh\ntouch swapped\n").unwrap();
         std::fs::rename(&other, &app).unwrap();
-        assert!(enable_and_run(&app, id).unwrap_err().contains("changed"));
+        assert!(run(&asked, None).unwrap_err().contains("changed"));
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("swapped").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -2086,14 +2713,13 @@ mod tests {
         .unwrap();
         assert!(!dir.join("launched").exists());
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // Not approved yet: nothing runs, the caller gets the stamp to ask about.
-        let Ok(Some(Ask::Run(stamp))) = open_default(&app, &approved) else {
-            panic!("not asked");
-        };
+        // Not approved yet: nothing runs, the caller gets the file to ask about.
+        let asked = ask(&approved).expect("not asked");
+        assert!(!asked.enable);
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("launched").exists());
-        approved.approve(stamp);
-        assert_eq!(open_default(&app, &approved).unwrap(), None);
+        approved.approve(&asked, false);
+        assert_eq!(ask(&approved), None);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -2214,6 +2840,496 @@ mod tests {
     }
 
     #[test]
+    fn scripts_are_told_by_name_mark_and_first_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        const LINE: &str = "#!/usr/bin/env python3\n";
+        let is = |name: &str, text: &str, mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            is_script(&path)
+        };
+        // marked as executable: whatever the language
+        for name in [
+            "start",
+            "configure",
+            "tool-1.2",
+            "a.sh",
+            "a.SH",
+            "a.bash",
+            "a.zsh",
+            "a.fish",
+            "a.csh",
+            "a.py",
+            "a.pl",
+            "a.rb",
+            "a.lua",
+            "a.js",
+            "a.mjs",
+            "a.ts",
+            "a.php",
+            "a.tcl",
+            "a.awk",
+            "a.R",
+            "a.jl",
+            "a.rs",
+            "setup.run",
+            "setup.bin",
+            "Game.x86_64",
+            ".hidden",
+        ] {
+            assert!(is(name, LINE, 0o755), "{name}");
+        }
+        // not marked: only what people download to run
+        for (name, script) in [
+            ("a.sh", true),
+            ("a.bash", true),
+            ("setup.run", true),
+            ("setup.bin", true),
+            ("start", false),
+            ("a.py", false),
+            ("a.js", false),
+            ("a.zsh", false),
+        ] {
+            assert_eq!(is(name, LINE, 0o644), script, "{name}");
+        }
+        // without that line only a shell script marked as executable, not a part of one
+        assert!(is("a.sh", "java -jar server.jar\n", 0o755));
+        assert!(!is("a.sh", "java -jar server.jar\n", 0o644));
+        for (name, text) in [
+            ("a.py", "import os\n"),
+            ("start", ""),
+            ("a.bash", " #!/bin/sh\n"),
+            // (this is no program's name, but Rust)
+            ("a.rs", "#![allow(dead_code)]\n"),
+        ] {
+            assert!(!is(name, text, 0o755), "{name}");
+        }
+        // a name that says it is something else counts, on drives where every file is marked too
+        for name in [
+            "photo.jpg",
+            "song.mp3",
+            "notes.txt",
+            "page.html",
+            "readme.md",
+            "a.json",
+            "a.csv",
+            "App.desktop",
+        ] {
+            assert!(!is(name, LINE, 0o755), "{name}");
+        }
+        assert!(!is_script(dir) && !is_script(&dir.join("missing")));
+        let pipe = std::ffi::CString::new(dir.join("pipe").as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid path
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o755) }, 0);
+        assert!(!is_script(&dir.join("pipe")));
+    }
+
+    #[test]
+    fn a_script_gets_the_command_of_its_first_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("a b");
+        let of = |text: &[u8]| {
+            std::fs::write(&path, text).unwrap();
+            let mut command = script_command(&open_regular_file(&path).unwrap(), &path);
+            assert_eq!(command.pop().unwrap(), path);
+            let command = command.iter().map(|w| w.to_string_lossy().into_owned());
+            command.collect::<Vec<_>>()
+        };
+        for (text, command) in [
+            ("#!/bin/sh\necho", &["/bin/sh"][..]),
+            ("#!/bin/sh", &["/bin/sh"]),
+            ("#! /bin/bash -eu \n", &["/bin/bash", "-eu"]),
+            // all the rest is one argument
+            (
+                "#!/usr/bin/env -S python3 -u\n",
+                &["/usr/bin/env", "-S python3 -u"],
+            ),
+            ("#!\t/usr/bin/env\t python3\n", &["/usr/bin/env", "python3"]),
+            // written on Windows
+            (
+                "#!/usr/bin/env python3\r\nimport os\r\n",
+                &["/usr/bin/env", "python3"],
+            ),
+            ("#!\necho", &["sh"]),
+            ("echo", &["sh"]),
+            ("", &["sh"]),
+        ] {
+            assert_eq!(of(text.as_bytes()), command, "{text:?}");
+        }
+        of(&[b"#!/bin/sh ".as_slice(), &[b'x'; 5000]].concat());
+        of(b"#!\xff\xfe\0\n");
+    }
+
+    #[test]
+    fn an_entry_needs_its_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, mode) in [("start", 0o755), ("100%", 0o755), ("notes", 0o644)] {
+            std::fs::write(tmp.path().join(name), "").unwrap();
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(tmp.path().join(name), mode).unwrap();
+        }
+        let [start, percent] = ["start", "100%%"].map(|name| tmp.path().join(name));
+        let [start, percent] = [start, percent].map(|path| path.display().to_string());
+        let folder = format!("Path={}\n", tmp.path().display());
+        for (exec, more, there) in [
+            ("sh -c \"a %f\"", "", true),
+            ("env A=b nowhere", "", true),
+            (&start, "", true),
+            (&percent, "", true),
+            ("nowhere %f", "", false),
+            ("/nowhere/app %f", "", false),
+            ("\"/no where/app\" %f", "", false),
+            ("a \"", "", false),
+            // in the folder where it wants to run
+            ("./start %f", &folder, true),
+            ("./start %f", "", false),
+            ("./notes %f", &folder, false),
+            ("start %f", &folder, false),
+            // it can say which one to look for
+            ("sh", "TryExec=env\n", true),
+            ("sh", "TryExec=\n", true),
+            ("sh", "TryExec=nowhere\n", false),
+        ] {
+            let text = format!("[Desktop Entry]\nType=Application\nExec={exec}\n{more}");
+            let programs = programs_of(&text);
+            assert_eq!(programs.iter().all(|p| p.0), there, "{exec} {more}");
+        }
+    }
+
+    /// The script for these tests: it notes where it runs, how it was started and its arguments.
+    const NOTES: &str = "printf '%s\\n' \"$PWD\" \"$0\" \"$#\" > notes.tmp && mv notes.tmp notes\n";
+
+    fn written(path: &Path) -> Option<String> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                std::fs::remove_file(path).unwrap();
+                return Some(text);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn a_launcher_is_a_desktop_file_that_names_a_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let f = open_regular_file(&path).unwrap();
+            launcher(&f, &path).map(|(_, command)| command)
+        };
+        const GAME: &str =
+            "#!/usr/bin/env xdg-open\n[Desktop Entry]\nType=Application\nName=Game\n";
+        for (name, rest, expected) in [
+            // (without the place for files to open)
+            (
+                "Game.desktop",
+                "Exec=\"/opt/My Game/run\" --at 50%% %U\n",
+                Some("'/opt/My Game/run' --at '50%'"),
+            ),
+            (
+                "command.desktop",
+                "Exec=sh -c \"touch a; touch b\" \"\"\n",
+                Some("sh -c 'touch a; touch b' ''"),
+            ),
+            (
+                "folder.desktop",
+                "Exec=./game\nPath=/usr/share\n",
+                Some("cd /usr/share && ./game"),
+            ),
+            // (then it runs without one)
+            (
+                "moved.desktop",
+                "Exec=./game\nPath=/nowhere\n",
+                Some("./game"),
+            ),
+            // nothing to run
+            ("none.desktop", "", None),
+            ("damaged.desktop", "Exec=game \"\n", None),
+            ("hidden.desktop", "Exec=game\nHidden=true\n", None),
+            ("gone.desktop", "Exec=game\nTryExec=/nowhere/game\n", None),
+        ] {
+            let found = command(name, &format!("{GAME}{rest}"));
+            assert_eq!(found.as_deref(), expected, "{name}");
+        }
+        // too much to show
+        for (words, shown) in [(2450, true), (2550, false)] {
+            let found = command(
+                "long.desktop",
+                &format!("{GAME}Exec=a{}\n", " b".repeat(words)),
+            );
+            assert_eq!(found.is_some(), shown, "{words}");
+        }
+        let link = "[Desktop Entry]\nType=Link\nName=Site\nURL=https://example.org\n";
+        assert_eq!(command("link.desktop", link), None);
+        assert_eq!(command("text.desktop", "just text\n"), None);
+    }
+
+    #[test]
+    fn a_launcher_runs_only_the_command_that_was_shown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Game.desktop");
+        let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran\n";
+        std::fs::write(&path, format!("{text}Path={}\n", tmp.path().display())).unwrap();
+        // it needs no mark as executable, and doesn't get one
+        let asked = open_default(&path, &ApprovedPrograms::default(), true, "", drop);
+        let asked = asked.unwrap().expect("not asked");
+        let command = format!("cd {} && touch ran", tmp.path().display());
+        let kind = Kind::Launcher(command);
+        assert_eq!((&asked.kind, asked.enable), (&kind, false));
+        let other = Runnable {
+            kind: Kind::Launcher("touch something".into()),
+            ..asked.clone()
+        };
+        assert!(run(&other, None).unwrap_err().contains("changed"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!tmp.path().join("ran").exists());
+        assert_eq!(run(&asked, None).as_ref(), Ok(&asked.file));
+        assert!(written(&tmp.path().join("ran")).is_some());
+        // and without a question, if that was about this command
+        for (agreed, asks) in [(other, true), (asked, false)] {
+            let mut approved = ApprovedPrograms::default();
+            approved.approve(&agreed, false);
+            let found = open_default(&path, &approved, true, "", drop).unwrap();
+            assert_eq!(found.is_some(), asks);
+        }
+        assert!(written(&tmp.path().join("ran")).is_some());
+    }
+
+    #[test]
+    fn a_script_runs_from_its_own_path_and_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("-odd $(touch bad) 'folder'");
+        std::fs::create_dir(&dir).unwrap();
+        let expected = |script: &Path| format!("{}\n{}\n0\n", dir.display(), script.display());
+        let approved = ApprovedPrograms::default();
+        for (name, line, mode) in [
+            ("-start $(touch bad); 'x'", "#!/bin/sh -e\n", 0o755),
+            // it needs no mark, and doesn't get one
+            ("start.sh", "#!/usr/bin/env sh\n", 0o644),
+            // the system can't start this one
+            ("no-line.sh", "", 0o755),
+        ] {
+            let script = dir.join(name);
+            std::fs::write(&script, format!("{line}{NOTES}")).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
+            let asked = open_default(&script, &approved, true, "", drop).unwrap();
+            let asked = asked.expect(name);
+            assert_eq!((&asked.kind, asked.enable), (&Kind::Script, false));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!dir.join("notes").exists(), "ran before the answer");
+            assert_eq!(run(&asked, None).as_ref(), Ok(&asked.file));
+            assert_eq!(
+                written(&dir.join("notes")),
+                Some(expected(&script)),
+                "{name}"
+            );
+            let after = std::fs::metadata(&script).unwrap().permissions().mode();
+            assert_eq!(after & 0o7777, mode);
+
+            // from then on without a question, if the user says so, until it changes
+            let mut approved = ApprovedPrograms::default();
+            approved.approve(&asked, false);
+            assert_eq!(open_default(&script, &approved, true, "", drop), Ok(None));
+            assert_eq!(
+                written(&dir.join("notes")),
+                Some(expected(&script)),
+                "{name}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&script, format!("{line}touch changed\n")).unwrap();
+            assert!(
+                open_default(&script, &approved, true, "", drop)
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(run(&asked, None).unwrap_err().contains("changed"));
+        }
+        // a program that is not there
+        let script = dir.join("gone");
+        std::fs::write(&script, "#!/nowhere/python9\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let asked = open_default(&script, &approved, true, "", drop)
+            .unwrap()
+            .unwrap();
+        assert!(
+            run(&asked, None)
+                .unwrap_err()
+                .starts_with("/nowhere/python9: ")
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!dir.join("changed").exists() && !dir.join("bad").exists());
+    }
+
+    #[test]
+    fn a_terminal_window_stays_open_after_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("-odd $(touch bad) 'folder'");
+        std::fs::create_dir(&dir).unwrap();
+        // "a terminal" that starts the command in another folder and has Enter pressed at the end
+        // (which fails if nothing waits for it)
+        let terminal = tmp.path().join("terminal");
+        let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = late ] && eval \"$2\" && shift 2\n\
+             [ \"$1\" = -e ] && shift\n[ \"$shell\" ] && shift && set -- \"$shell\" \"$@\"\ncd /\n\
+             (trap '' INT; sleep 0.3; echo && echo > \"$OUT.waited\") | \"$@\" > \"$OUT.tmp\" 2>&1\n\
+             mv \"$OUT.tmp\" \"$OUT\"\n";
+        let output = tmp.path().join("output");
+        let waited = tmp.path().join("output.waited");
+        let text = text.replace("$OUT", output.to_str().unwrap());
+        std::fs::write(&terminal, text).unwrap();
+        std::fs::set_permissions(&terminal, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let terminal = Terminal {
+            base: vec![terminal.to_str().unwrap().into()],
+            kind: TermKind::Generic,
+        };
+
+        let script = dir.join(OsStr::from_bytes(b"-start $(touch bad) caf\xe9"));
+        let stamp = || ProgramStamp::new(&script, &std::fs::metadata(&script).unwrap());
+        for (last, end) in [
+            (
+                "echo Hello",
+                "Hello\n\nFinished. Press Enter to close this window. ",
+            ),
+            (
+                "exit 3",
+                "\nEnded with error code 3. Press Enter to close this window. ",
+            ),
+            // (Ctrl+C reaches all of them)
+            (
+                "kill -INT 0; echo no",
+                "\nEnded with error code 130. Press Enter to close this window. ",
+            ),
+        ] {
+            std::fs::write(&script, format!("{NOTES}{last}\n")).unwrap();
+            let command = [OsString::from("sh"), script.clone().into()];
+            terminal.run(&command, &dir, &stamp()).unwrap();
+            assert_eq!(written(&output).as_deref(), Some(end));
+            assert!(std::fs::remove_file(&waited).is_ok(), "{last}: closed");
+            let notes = std::fs::read(dir.join("notes")).unwrap();
+            let expected = [
+                dir.as_os_str().as_bytes(),
+                b"\n",
+                script.as_os_str().as_bytes(),
+                b"\n0\n",
+            ];
+            assert_eq!(notes, expected.concat());
+        }
+        // one that stays open by itself
+        let console = tmp.path().join("kgx");
+        std::os::unix::fs::symlink(&terminal.base[0], &console).unwrap();
+        let console = Terminal {
+            base: vec![console.to_str().unwrap().into()],
+            ..terminal.clone()
+        };
+        let command = [OsString::from("sh"), "-c".into(), "exit 4".into()];
+        console.run(&command, &dir, &stamp()).unwrap();
+        let end = "\nEnded with error code 4.";
+        assert_eq!(written(&output).as_deref(), Some(end));
+
+        // nothing runs if its folder is gone, or the file is not quite the same any more, also if
+        // that happens while the terminal starts
+        let command = [OsString::from("sh"), "-c".into(), "echo 'It runs'".into()];
+        let (gone, file) = (tmp.path().join("gone"), stamp());
+        terminal.run(&command, &gone, &file).unwrap_err();
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::copy(&script, tmp.path().join("other")).unwrap();
+        let late = |meanwhile: &str, command: &[OsString], folder: &Path, file: &ProgramStamp| {
+            let late = Terminal {
+                base: vec![terminal.base[0].clone(), "late".into(), meanwhile.into()],
+                ..terminal.clone()
+            };
+            late.run(command, folder, file).unwrap();
+            written(&output).unwrap()
+        };
+        let changed = "The file has changed in the meantime. Open it again to confirm.\n\n\
+                       Ended with error code 1.";
+        for (meanwhile, folder, [dev, ino, ctime, rest], start) in [
+            ("true", &dir, [0, 0, 0, 0], "It runs\n\nFinished."),
+            ("shell=sh", &dir, [0, 0, 0, 0], "It runs\n\nFinished."),
+            ("rmdir ../gone", &gone, [0, 0, 0, 0], "sh: "),
+            ("true", &dir, [1, 0, 0, 0], changed),
+            ("true", &dir, [0, 1, 0, 0], changed),
+            ("true", &dir, [0, 0, 1, 0], changed),
+            ("true", &dir, [0, 0, 0, 1], changed),
+            ("shell=sh", &dir, [0, 0, 0, 1], changed),
+            ("mv ../other ./-start*", &dir, [0, 0, 0, 0], changed),
+        ] {
+            let file = ProgramStamp {
+                dev: file.dev + dev,
+                ino: file.ino + ino,
+                ctime: file.ctime + ctime as i64,
+                ctime_nsec: file.ctime_nsec + rest as i64,
+                ..file.clone()
+            };
+            let text = late(meanwhile, &command, folder, &file);
+            assert!(text.starts_with(start), "{meanwhile}: {text}");
+            let runs = [text.contains("It runs"), start.contains("It runs")];
+            assert_eq!(runs[0], runs[1], "{meanwhile}: {text}");
+        }
+
+        // a program is the one that was compared, even if another file has its place right before or
+        // after that, and it is told its own name
+        let program = dir.join("-program $(touch bad)");
+        let start = format!("PATH=${{PATH#*:}}\ncd '{}'\n", tmp.path().display());
+        for (file, text) in [
+            ("another", "echo 'Another one runs'".into()),
+            (
+                "before/stat",
+                start.clone()
+                    + "for dir in ./-odd*; do mv \"$dir\" seen; mv away \"$dir\"; done\nstat \"$@\"",
+            ),
+            (
+                "after/stat",
+                start + "stat \"$@\"\nmv another ./-odd*/-program*",
+            ),
+        ] {
+            let file = tmp.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("#!/bin/sh\n{text}\n")).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let before = "program=$(echo -program*); mv \"$PWD\" ../away; mkdir \"$PWD\"\n\
+             cp ../another \"$PWD/$program\"; PATH=\"$PWD/../before:$PATH\"";
+        // (written by another process, as this one's threads could keep it from being started)
+        let copy = "cp -- \"$(command -v sh)\" \"$1\"";
+        let copied = Command::new("sh")
+            .args(["-c", copy, "sh"])
+            .arg(&program)
+            .status();
+        assert!(copied.unwrap().success());
+        // (with zeros at the start of the nanoseconds)
+        let mut file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        while file.ctime_nsec >= 100_000_000 {
+            std::thread::sleep(Duration::from_millis(5));
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        }
+        let itself = format!("{} runs\n\nFinished. Press", program.display());
+        for (meanwhile, command, start) in [
+            (
+                "true",
+                "kill -INT 0; echo no",
+                "\nEnded with error code 130. Press",
+            ),
+            ("true", "echo \"$0 runs\"", &*itself),
+            ("shell=sh", "echo \"$0 runs\"", &*itself),
+            (before, "echo no", changed),
+            ("PATH=\"$PWD/../after:$PATH\"", "echo \"$0 runs\"", &*itself),
+            ("mv ./-program* ..", "echo no", "sh: "),
+        ] {
+            let command = [program.clone().into(), "-c".into(), command.into()];
+            let text = late(meanwhile, &command, &dir, &file);
+            assert!(text.starts_with(start), "{meanwhile}: {text}");
+        }
+        assert!(!tmp.path().join("another").exists());
+        assert!(!dir.join("bad").exists());
+    }
+
+    #[test]
     fn program_approval_is_per_file_identity() {
         let dir = std::env::temp_dir().join(format!("cockpit-approve-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2221,12 +3337,19 @@ mod tests {
         std::fs::write(&app, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+        let program = |file| Runnable {
+            file,
+            kind: Kind::Program,
+            enable: false,
+        };
+        let of = |app: &Path| program(ProgramStamp::new(app, &std::fs::metadata(app).unwrap()));
         let mut approved = ApprovedPrograms::default();
-        let stamp = ProgramStamp::of(&app).unwrap();
-        assert!(!approved.contains(&stamp));
-        approved.approve(stamp.clone());
-        approved.approve(stamp.clone());
-        assert!(approved.contains(&ProgramStamp::of(&app).unwrap()));
+        let first = of(&app);
+        assert_eq!(approved.get(&first), None);
+        approved.approve(&first, true);
+        assert_eq!(approved.get(&of(&app)), Some(true));
+        approved.approve(&first, false);
+        assert_eq!(approved.get(&of(&app)), Some(false));
         assert_eq!(approved.0.len(), 1);
         // Survives a save/load round trip.
         let json = serde_json::to_string(&approved).unwrap();
@@ -2237,63 +3360,103 @@ mod tests {
 
         // A path that JSON can't hold counts until Cockpit is closed; the others are still saved.
         let mut odd = approved.clone();
-        let stamp = ProgramStamp {
+        let other = program(ProgramStamp {
             path: dir.join(OsStr::from_bytes(b"caf\xe9.AppImage")),
-            ..stamp
-        };
-        odd.approve(stamp.clone());
-        assert!(odd.contains(&stamp));
+            ..first.file
+        });
+        odd.approve(&other, false);
+        assert_eq!(odd.get(&other), Some(false));
         assert_eq!(serde_json::to_string(&odd).unwrap(), json);
 
         // Modified in place (ctime changes), or replaced by another file at the same path: ask again.
         std::thread::sleep(Duration::from_millis(20));
         std::fs::write(&app, "#!/bin/sh\necho changed\n").unwrap();
-        assert!(!approved.contains(&ProgramStamp::of(&app).unwrap()));
+        assert_eq!(approved.get(&of(&app)), None);
         let other = dir.join("other");
         std::fs::write(&other, "#!/bin/sh\n").unwrap();
         std::fs::rename(&other, &app).unwrap();
-        assert!(!approved.contains(&ProgramStamp::of(&app).unwrap()));
+        assert_eq!(approved.get(&of(&app)), None);
         // Re-approving replaces the stale entry for that path.
-        approved.approve(ProgramStamp::of(&app).unwrap());
+        approved.approve(&of(&app), false);
         assert_eq!(approved.0.len(), 1);
-        assert!(ProgramStamp::of(&dir.join("missing")).is_none());
 
         // Bounded, dropping the oldest approvals first.
         for i in 0..MAX_APPROVED + 10 {
-            approved.approve(ProgramStamp {
+            let file = ProgramStamp {
                 path: format!("/x/{i}").into(),
                 dev: 0,
                 ino: i as u64,
                 ctime: 0,
                 ctime_nsec: 0,
-            });
+            };
+            approved.approve(&program(file), false);
         }
         assert_eq!(approved.0.len(), MAX_APPROVED);
-        assert_eq!(approved.0[0].path, Path::new("/x/10"));
+        assert_eq!(approved.0[0].file.path, Path::new("/x/10"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
+    fn approvals_are_read_from_and_by_older_versions() {
+        let plain =
+            r#"{"path":"/x/1","dev":7,"ino":9223372036854775807,"ctime":-1,"ctime_nsec":5}"#;
+        let window = r#"{"path":"/x/2","dev":7,"ino":2,"ctime":1,"ctime_nsec":5,"terminal":true}"#;
+        let game = r#"{"path":"/x/3","dev":7,"ino":3,"ctime":1,"ctime_nsec":5,"command":"game"}"#;
+        let json = format!("[{plain},{window},{game}]");
+        let approved: ApprovedPrograms = serde_json::from_str(&json).unwrap();
+        assert_eq!(serde_json::to_string(&approved).unwrap(), json);
+        for (entry, kind, expected) in [
+            (plain, Kind::Program, Some(false)),
+            (window, Kind::Script, Some(true)),
+            (game, Kind::Launcher("game".into()), Some(false)),
+            (game, Kind::Launcher("other".into()), None),
+            // (one from before their commands were noted)
+            (plain, Kind::Launcher("game".into()), None),
+        ] {
+            let asked = Runnable {
+                // (what they read of an entry)
+                file: serde_json::from_str(entry).unwrap(),
+                kind,
+                enable: false,
+            };
+            assert_eq!(approved.get(&asked), expected, "{asked:?}");
+        }
+    }
+
+    #[test]
     fn program_approvals_merge_across_windows() {
-        let s = |i: u64| ProgramStamp {
-            path: format!("/x/{i}").into(),
-            dev: 0,
-            ino: i,
-            ctime: 0,
-            ctime_nsec: 0,
+        let s = |i: u64| Approved {
+            file: ProgramStamp {
+                path: format!("/x/{i}").into(),
+                dev: 0,
+                ino: i,
+                ctime: 0,
+                ctime_nsec: 0,
+            },
+            terminal: i % 2 == 1,
+            command: None,
+        };
+        let program = |i: u64| Runnable {
+            file: s(i).file,
+            kind: Kind::Program,
+            enable: false,
         };
         let base = ApprovedPrograms(vec![s(1), s(2)]);
         let mut ours = base.clone();
-        ours.approve(s(3));
+        ours.approve(&program(3), true);
         let mut theirs = base.clone();
-        theirs.approve(s(4));
-        theirs.0.retain(|p| p.ino != 1);
+        theirs.approve(&program(4), false);
+        theirs.0.retain(|p| p.file.ino != 1);
         let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
         // Both windows' approvals survive; one dropped on disk stays dropped.
         assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
+        // The same file in both, once with and once without a terminal window: ours is later.
+        theirs.approve(&program(3), false);
+        let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
+        assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
         let big = ApprovedPrograms((0..MAX_APPROVED as u64).map(s).collect());
         let mut more = big.clone();
-        more.approve(s(9999));
+        more.approve(&program(9999), true);
         assert_eq!(
             ApprovedPrograms::merge(&ApprovedPrograms::default(), &more, &big)
                 .0
@@ -2325,19 +3488,31 @@ mod tests {
             base: s(&["kitty"]),
             kind: TermKind::Kitty,
         };
-        assert_eq!(t.exec_argv(&s(&["htop"])), s(&["kitty", "--", "htop"]));
+        assert_eq!(t.exec_argv(&os(&["htop"])), os(&["kitty", "--", "htop"]));
         assert_eq!(
             t.open_argv(Path::new("/tmp")),
-            s(&["kitty", "--directory", "/tmp"])
+            os(&["kitty", "--directory", "/tmp"])
         );
         let g = Terminal {
             base: s(&["xterm"]),
             kind: term_kind("/usr/bin/xterm"),
         };
         assert_eq!(
-            g.exec_argv(&s(&["vim", "f"])),
-            s(&["xterm", "-e", "vim", "f"])
+            g.exec_argv(&os(&["vim", "f"])),
+            os(&["xterm", "-e", "vim", "f"])
         );
+        let p = Terminal {
+            base: s(&["ptyxis"]),
+            kind: term_kind("ptyxis"),
+        };
+        assert_eq!(p.exec_argv(&os(&["htop"])), os(&["ptyxis", "--", "htop"]));
+        let open = os(&["ptyxis", "--new-window", "--working-directory=/tmp"]);
+        assert_eq!(p.open_argv(Path::new("/tmp")), open);
+        // names can be in any encoding
+        let old = Path::new(OsStr::from_bytes(b"/tmp/M\xe4rz"));
+        assert_eq!(t.open_argv(old)[2], old);
+        let option = p.open_argv(old).pop().unwrap();
+        assert_eq!(option.as_bytes(), b"--working-directory=/tmp/M\xe4rz");
     }
 
     /// Manual check against the host's installed applications:

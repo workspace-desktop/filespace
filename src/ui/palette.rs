@@ -87,14 +87,18 @@ pub fn answered(button: &egui::Response) -> bool {
 pub fn popup_frame(theme: &Theme) -> egui::Frame {
     egui::Frame::new()
         .fill(theme.popup)
-        .stroke(Stroke::new(1.0, theme.separator))
-        .corner_radius(8)
+        .stroke(theme.rim())
+        .corner_radius(theme.dialog_radius)
         .inner_margin(egui::Margin::same(6))
         .shadow(egui::Shadow {
             offset: [0, 6],
             blur: 24,
             spread: 0,
-            color: Color32::from_black_alpha(if theme.dark { 110 } else { 50 }),
+            color: Color32::from_black_alpha(match theme.dark {
+                _ if theme.parts.is_some() => 36,
+                true => 110,
+                false => 50,
+            }),
         })
 }
 
@@ -244,8 +248,22 @@ pub fn search_field_with_icon(
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
     }
-    let resp = ui
-        .horizontal(|ui| {
+    let field = if let Some(parts) = &theme.parts {
+        let typing = focus || ui.memory(|m| m.has_focus(id));
+        egui::Frame::new()
+            .fill(parts.field.flat)
+            .stroke(if typing {
+                ui.visuals().selection.stroke
+            } else {
+                parts.field.border
+            })
+            .corner_radius(theme.corner_radius)
+            .inner_margin(egui::Margin::symmetric(4, 0))
+    } else {
+        egui::Frame::NONE
+    };
+    let row = |ui: &mut Ui| {
+        ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(icon).color(theme.text_dim).size(15.0));
             egui::TextEdit::singleline(text)
@@ -265,14 +283,18 @@ pub fn search_field_with_icon(
                 .response
                 .response
         })
-        .inner;
+        .inner
+    };
+    let resp = field.show(ui, row).inner;
     if focus || ui.ctx().memory(|m| m.focused().is_none()) {
         resp.request_focus();
     }
     ui.add_space(2.0);
     let r = ui.available_rect_before_wrap();
-    ui.painter()
-        .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    if theme.parts.is_none() {
+        ui.painter()
+            .hline(r.x_range(), r.top(), Stroke::new(1.0, theme.separator));
+    }
     ui.add_space(4.0);
     resp
 }
@@ -378,7 +400,7 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme.separator))
         .fill(theme.surface)
-        .corner_radius(3)
+        .corner_radius(theme.round(3.0))
         .inner_margin(egui::Margin::symmetric(4, 0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().color(theme.text_dim))
@@ -394,7 +416,7 @@ pub fn paint_chip(ui: &Ui, theme: &Theme, right: f32, cy: f32, text: &str, color
     let rect = Rect::from_min_size(egui::pos2(right - size.x, cy - size.y / 2.0), size);
     ui.painter().rect(
         rect,
-        3,
+        theme.round(3.0),
         theme.surface,
         Stroke::new(1.0, theme.separator),
         egui::StrokeKind::Inside,

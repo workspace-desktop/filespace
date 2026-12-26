@@ -1,21 +1,23 @@
 //! freedesktop.org Trash management: list, restore, purge and empty, plus mapping a file
 //! inside a `Trash/files` folder back to its `.trashinfo` record.
 //!
-//! The set of trash folders (home trash plus `.Trash/$UID` / `.Trash-$UID` on mounted
-//! volumes) comes from the `trash` crate; `.trashinfo` files are parsed here (tolerantly, so a
-//! malformed record is skipped instead of aborting the listing). Moving items into the trash
-//! ([`put`]) and back out ([`restore_entry`]) is done here with no-replace renames only: never
-//! a copy, never an overwrite, and a failure leaves the item where it was.
+//! The trash folders are the home trash plus `.Trash/$UID` and `.Trash-$UID` on mounted volumes.
+//! `.trashinfo` files are parsed tolerantly: a malformed record (any program can leave one) is
+//! skipped instead of aborting the listing. Moving items into the trash ([`put`]) and back out
+//! ([`restore_entry`]) is done with no-replace renames only: never a copy, never an overwrite,
+//! and a failure leaves the item where it was.
 #![allow(dead_code)]
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::ops::{is_own, open_dir};
 use chrono::{Local, NaiveDateTime, TimeZone};
 
 /// One item in a trash folder.
@@ -46,25 +48,44 @@ pub struct TrashInfo {
 
 /// All items in all of the user's trash folders, newest first.
 pub fn list() -> Result<Vec<TrashItem>, String> {
-    let mut out = Vec::new();
-    for folder in trash_folders()? {
-        let Ok(rd) = fs::read_dir(folder.join("info")) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let info = ent.path();
-            if info.extension().is_some_and(|e| e == "trashinfo")
-                && let Some(item) = item_from_info(&folder, &info)
-            {
-                out.push(item);
-            }
-        }
-    }
+    let mut out: Vec<TrashItem> = record_paths(false)?
+        .iter()
+        .filter_map(|(folder, info)| item_from_info(folder, info))
+        .collect();
     out.sort_by(|a, b| {
         b.deleted_at
             .cmp(&a.deleted_at)
             .then_with(|| a.name.cmp(&b.name))
     });
+    Ok(out)
+}
+
+/// The path of every record in the user's trash folders, and where its item came from. On a drive
+/// that is mounted in several places, for each of them.
+pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    Ok(record_paths(true)?
+        .into_iter()
+        .filter_map(|(folder, info)| {
+            let original = read_info(&folder, &info)?.original_path;
+            Some((info, original))
+        })
+        .collect())
+}
+
+/// Every trash folder with each of its `.trashinfo` files. For `all_paths` see [`trash_folders`].
+fn record_paths(all_paths: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
+    let mut out = Vec::new();
+    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths) {
+        for ent in fs::read_dir(folder.join("info")).into_iter().flatten() {
+            let Ok(info) = ent.map(|e| e.path()) else {
+                continue;
+            };
+            if info.extension().is_some_and(|e| e == "trashinfo") {
+                out.push((folder.clone(), info));
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -95,8 +116,7 @@ pub fn restore(items: &[TrashItem]) -> Result<(), String> {
 }
 
 /// Move the trashed item `trashed` back to `original` with a no-replace rename, then remove its
-/// record `info`. Missing parent folders are recreated. Unlike the `trash` crate's restore
-/// (which reserves the name with a placeholder first), a failure leaves nothing at `original`:
+/// record `info`. Missing parent folders are recreated. A failure leaves nothing at `original`:
 /// e.g. a trashed symlink to a folder, or an item whose original place is on another drive.
 pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result<()> {
     let Some(parent) = original.parent().filter(|p| !p.as_os_str().is_empty()) else {
@@ -125,13 +145,12 @@ pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result
 /// Trash, the UI offers to delete it permanently instead (as other file managers do).
 pub const NO_TRASH_ON_DRIVE: &str = "Cannot move to Trash on this drive";
 
-/// Move `p` into the trash. The trash folder is chosen as the `trash` crate does (so its
-/// listing finds the item): the home trash when `p` is on the same mount as the home trash,
+/// Move `p` into the trash: the home trash when `p` is on the same mount as the home trash,
 /// otherwise the volume's `$topdir/.Trash/$UID` (if valid) or `$topdir/.Trash-$UID` (created
 /// when missing). The item is moved with a no-replace rename only. Where that is impossible
 /// (another file system, e.g. a btrfs subvolume, or a volume trash that cannot be created) it
-/// fails with [`NO_TRASH_ON_DRIVE`]; the crate would instead copy the item into the home trash
-/// and delete the original, which can leave a half-deleted original and an orphaned copy.
+/// fails with [`NO_TRASH_ON_DRIVE`]; copying the item into the home trash and deleting the
+/// original could leave a half-deleted original and an orphaned copy.
 pub fn put(p: &Path) -> Result<(), String> {
     let home = home_trash().ok_or("Could not find the Trash folder (no home folder)")?;
     put_with(p, &home, &mount_points().unwrap_or_default(), uid())
@@ -143,7 +162,7 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
     let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) else {
         return Err("This item cannot be moved to the Trash".into());
     };
-    // the canonical parent, as the crate records it (and as listings report it)
+    // the canonical parent, as listings report it
     let parent = fs::canonicalize(parent).map_err(|e| io_msg(&e))?;
     let item = parent.join(name);
     fs::symlink_metadata(&item).map_err(|e| io_msg(&e))?;
@@ -209,10 +228,17 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
             return Err(format!("The Trash could not be written: {}", io_msg(&e)));
         }
         drop(f);
-        match super::ops::rename_noreplace(&item, &files.join(&stored)) {
+        let stored = files.join(&stored);
+        match super::ops::rename_noreplace(&item, &stored) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let _ = fs::remove_file(&info_path);
+                // (it can be there all the same, if only the answer of a server got lost: then it
+                // needs its record)
+                let there = super::ops_ident::look_anew(&stored);
+                let is_free = there.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+                if is_free || e.kind() == ErrorKind::AlreadyExists {
+                    let _ = fs::remove_file(&info_path);
+                }
                 match e.raw_os_error() {
                     Some(libc::EEXIST) => continue,
                     Some(libc::EXDEV) => {
@@ -240,7 +266,7 @@ fn shortened(name: &[u8], max: usize) -> &[u8] {
 }
 
 /// Whether [`put`] can be expected to work for `p`: asked before something is replaced, so the
-/// user can be told when the old item would be gone for good. Changes nothing.
+/// user can be told when the old item would be gone for good. Leaves nothing changed.
 pub fn can_put(p: &Path) -> bool {
     home_trash()
         .is_some_and(|home| can_put_with(p, &home, &mount_points().unwrap_or_default(), uid()))
@@ -301,18 +327,28 @@ fn shared_trash(topdir: &Path) -> Option<PathBuf> {
         .then_some(admin)
 }
 
-/// The trash folder of the volume mounted at `topdir`, as the `trash` crate picks it, except
-/// that a per-user folder must be a real folder owned by the user (another user could have
-/// planted it, e.g. as a symlink to a folder they can read).
+/// The trash folder of the volume mounted at `topdir`.
 fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
-    let ours = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && m.uid() == uid);
-    if let Some(mine) = shared_trash(topdir).map(|admin| admin.join(uid.to_string()))
-        && ours(&mine)
-    {
-        return Some(mine);
-    }
-    let own = topdir.join(format!(".Trash-{uid}"));
-    ours(&own).then_some(own)
+    volume_trashes(topdir, uid).next()
+}
+
+/// The user's trash folders on the volume mounted at `topdir`, the one to use first. Each must be
+/// a real folder of the user ([`is_own`]; another user could have planted it, e.g. as a symlink to a
+/// folder they can read), and so must `files` and `info` in it be real ones: Empty Trash deletes
+/// what is in there, wherever a link leads. [`volume_trash`] must not create one that isn't found
+/// here: Undo and Empty Trash look here too.
+fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = PathBuf> {
+    shared_trash(topdir)
+        .map(|admin| admin.join(uid.to_string()))
+        .into_iter()
+        .chain([topdir.join(format!(".Trash-{uid}"))])
+        .filter(move |trash| {
+            let inside = |d| match fs::symlink_metadata(trash.join(d)) {
+                Ok(m) => m.is_dir(),
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            };
+            inside("files") && inside("info") && open_dir(trash).is_ok_and(|dir| is_own(&dir, uid))
+        })
 }
 
 /// [`existing_volume_trash`], created when missing: in the shared `.Trash` if there is one (the
@@ -349,7 +385,7 @@ fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
     }
 }
 
-/// Mount points from the mount table, longest first (as the `trash` crate reads them).
+/// Mount points from the mount table, longest first.
 pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
     let text = fs::read("/proc/mounts").or_else(|_| fs::read("/etc/mtab"))?;
     let mut v: Vec<PathBuf> = text
@@ -576,7 +612,7 @@ fn parse_deletion_date(s: &str) -> Option<SystemTime> {
     }
 }
 
-fn uid() -> u32 {
+pub(super) fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
 }
@@ -622,9 +658,23 @@ fn topdir_of(trash_root: &Path) -> Option<&Path> {
     None
 }
 
+fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
+    // (reading a pipe somebody has put there would never end)
+    let mut file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(info_path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.read_to_end(&mut text).ok()?;
+    parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
+}
+
 fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
-    let text = fs::read(info_path).ok()?;
-    let info = parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))?;
+    let info = read_info(trash_root, info_path)?;
     let stem = info_path.file_stem()?;
     let trashed_path = trash_root.join("files").join(stem);
     let meta = fs::symlink_metadata(&trashed_path).ok();
@@ -646,25 +696,25 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
     })
 }
 
-fn trash_folders() -> Result<Vec<PathBuf>, String> {
-    match trash::os_limited::trash_folders() {
-        Ok(set) => {
-            let mut v: Vec<PathBuf> = set.into_iter().collect();
-            v.sort();
-            Ok(v)
-        }
-        // no home trash and no volume trash yet: nothing has ever been trashed
-        Err(_) if home_trash().is_none_or(|h| !h.exists()) => Ok(Vec::new()),
-        Err(e) => Err(format!("Could not read the Trash: {}", trash_err(&e))),
-    }
-}
-
-fn trash_err(e: &trash::Error) -> String {
-    match e {
-        trash::Error::FileSystem { path, source } => format!("{}: {source}", path.display()),
-        trash::Error::Unknown { description } => description.clone(),
-        other => format!("{other:?}"),
-    }
+/// All of the user's trash folders. One that is reachable through several mounts (a bind mount)
+/// is listed once, or with `all_paths` under each of its paths.
+fn trash_folders(
+    home: Option<PathBuf>,
+    mounts: &[PathBuf],
+    uid: u32,
+    all_paths: bool,
+) -> Vec<PathBuf> {
+    let (mut paths, mut folders) = (HashSet::new(), HashSet::new());
+    home.into_iter()
+        .chain(mounts.iter().flat_map(|top| volume_trashes(top, uid)))
+        .filter(|t| {
+            fs::metadata(t).is_ok_and(|m| {
+                let new = folders.insert((m.dev(), m.ino()));
+                // (mounts can also be stacked in one place)
+                m.is_dir() && paths.insert(t.clone()) && (new || all_paths)
+            })
+        })
+        .collect()
 }
 
 fn conflict_msg(it: &TrashItem, blocking: &Path) -> String {
@@ -791,6 +841,107 @@ mod tests {
         assert_eq!(topdir_of(Path::new("/home/u/.local/share/Trash")), None);
     }
 
+    #[test]
+    fn folders_and_damaged_records() {
+        let t = tmpdir("records");
+        let (home, usb) = (t.join("home/Trash"), t.join("usb"));
+        let own = usb.join(format!(".Trash-{}", uid()));
+        let shared = usb.join(".Trash").join(uid().to_string());
+        for d in [&home, &own, &shared] {
+            fs::create_dir_all(d.join("info")).unwrap();
+        }
+        let alias = t.join("the same drive");
+        std::os::unix::fs::symlink(&usb, &alias).unwrap();
+        let mounts = [usb.clone(), t.join("gone"), alias.clone(), usb.clone()];
+        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false);
+        // a shared folder without the sticky bit is not trusted
+        assert_eq!(folders(), [home.clone(), own.clone()]);
+        fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
+        assert_eq!(folders(), [home.clone(), shared.clone(), own.clone()]);
+        // a link that somebody put in the place of the trashed files leads to other files
+        std::os::unix::fs::symlink(&t, shared.join("files")).unwrap();
+        assert_eq!(folders(), [home.clone(), own.clone()]);
+        fs::remove_file(shared.join("files")).unwrap();
+        // Undo looks for the path that an item was moved from, which can be any of them.
+        let all = trash_folders(None, &mounts, uid(), true);
+        let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
+        assert_eq!(tops, [&usb, &usb, &alias, &alias]);
+
+        // records other programs damaged or were still writing
+        for (i, text) in [
+            "",
+            "[Trash Info]",
+            "[Trash Info]\nPath",
+            "[Trash Info]\nPath=/\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let info = own.join(format!("info/{i}.trashinfo"));
+            fs::write(&info, text).unwrap();
+            assert_eq!(read_info(&own, &info), None, "{text:?}");
+        }
+        let info = own.join("info/good.trashinfo");
+        fs::write(&info, "[Trash Info]\nPath=a\nDeletionDa").unwrap();
+        assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        // nor does something that isn't a file hold anything up
+        let pipe = own.join("info/pipe.trashinfo");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let link = own.join("info/link.trashinfo");
+        std::os::unix::fs::symlink(&info, &link).unwrap();
+        for other in [&pipe, &link, &own.join("info")] {
+            assert_eq!(read_info(&own, other), None, "{}", other.display());
+        }
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// On some drives, all that the user makes belongs to somebody else: to "nobody" on a server
+    /// that knows only one user, or to root on a stick that was mounted without `uid=`.
+    #[test]
+    fn a_drive_where_everything_has_another_owner() {
+        let t = fs::canonicalize(tmpdir("owners")).unwrap();
+        let home = t.join("home/Trash");
+        // (the user in this test has another number than all they make)
+        let me = uid() + 1;
+        for shared in [false, true] {
+            let vol = t.join(format!("vol {shared}"));
+            let trash = if shared {
+                fs::create_dir_all(vol.join(".Trash")).unwrap();
+                let mode = fs::Permissions::from_mode(0o1777);
+                fs::set_permissions(vol.join(".Trash"), mode).unwrap();
+                vol.join(format!(".Trash/{me}"))
+            } else {
+                fs::create_dir(&vol).unwrap();
+                vol.join(format!(".Trash-{me}"))
+            };
+            let mounts = [vol.clone(), PathBuf::from("/")];
+            // the second one finds the folder that the first one has made
+            for name in ["a", "b"] {
+                fs::write(vol.join(name), name).unwrap();
+                assert!(can_put_with(&vol.join(name), &home, &mounts, me));
+                put_with(&vol.join(name), &home, &mounts, me).unwrap();
+                assert_eq!(
+                    fs::read_to_string(trash.join("files").join(name)).unwrap(),
+                    name
+                );
+            }
+            // so do Undo and Empty Trash
+            assert_eq!(
+                trash_folders(None, &mounts, me, false),
+                std::slice::from_ref(&trash)
+            );
+            // and what tells who the owner is doesn't stay there
+            assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
+            // Where it can't be told, the folder may be somebody else's.
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(uid() == 0 || trash_folders(None, &mounts, me, false).is_empty());
+            fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&t).unwrap();
+    }
+
     /// Builds a fake volume trash (`<tmp>/.Trash-$UID`) and exercises lookup, purge and the
     /// restore conflict check without touching the real trash.
     #[test]
@@ -851,7 +1002,7 @@ mod tests {
         );
         assert!(d.trashed_path.exists());
 
-        // restore of a free location (through the trash crate, on this fake volume trash)
+        // restore of a free location
         restore(std::slice::from_ref(&a)).unwrap();
         assert_eq!(
             fs::read_to_string(vol.join("docs/a b.txt")).unwrap(),
@@ -918,6 +1069,39 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::NotFound);
         assert!(fs::symlink_metadata(vol.join("gone")).is_err());
         fs::remove_dir_all(&vol).unwrap();
+    }
+
+    /// After an error, the item can be in the Trash all the same: if only the answer of a server got
+    /// lost. Then it keeps its record.
+    #[test]
+    fn what_is_in_the_trash_has_a_record() {
+        use super::super::ops::tests::{ANSWERS, NOTHING, RENAMED};
+        let base = fs::canonicalize(tmpdir("answer")).unwrap();
+        let home = base.join("home/.local/share/Trash");
+        let item = base.join("a");
+        let names = |dir: &str| {
+            let dir = fs::read_dir(home.join(dir)).unwrap();
+            let names = dir.map(|e| e.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names.join(" ")
+        };
+        for (error, done, files, info) in [
+            (libc::EACCES, NOTHING, "", ""),
+            (libc::EIO, RENAMED, "a", "a.trashinfo"),
+        ] {
+            fs::write(&item, "a").unwrap();
+            ANSWERS.lock().unwrap().push((item.clone(), error, done));
+            put_with(&item, &home, &["/".into()], uid()).unwrap_err();
+            assert_eq!([names("files"), names("info")], [files, info]);
+        }
+        // what is there without a record isn't ours
+        fs::write(home.join("files/b"), "another").unwrap();
+        fs::write(base.join("b"), "b").unwrap();
+        put_with(&base.join("b"), &home, &["/".into()], uid()).unwrap();
+        assert_eq!(names("files"), "a b b.2");
+        assert_eq!(names("info"), "a.trashinfo b.2.trashinfo");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// `put` picks the home trash or the volume's own trash like the crate, records the

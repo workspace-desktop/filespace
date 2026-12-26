@@ -489,18 +489,24 @@ impl PreloadClient {
         })
     }
 
-    /// Width and height of the picture at `path`, once it is decoded. Blocks, until `stopped`.
-    pub fn picture_size(
+    /// What [`Self::decode_asset`] makes of a file. Blocks, until `stopped`.
+    pub fn decoded(
         &self,
         path: &Path,
         mtime: Option<SystemTime>,
+        bucket: u32,
         stopped: impl Fn() -> bool,
-    ) -> Option<[u32; 2]> {
+    ) -> Result<(egui::ColorImage, Option<[u32; 2]>), String> {
         use crossbeam_channel::RecvTimeoutError::{Disconnected, Timeout};
         const MOMENT: Duration = Duration::from_millis(100);
-        while !stopped() {
+        // Another file can end the helper, which has nothing to do with this one. But one that
+        // can't even start would be asked for ever.
+        for _ in 0..50 {
+            if stopped() {
+                return Err("Cancelled".into());
+            }
             let (tx, rx) = crossbeam_channel::bounded(1);
-            let id = self.decode_asset(path.into(), mtime, 64, false, false, move |reply| {
+            let id = self.decode_asset(path.into(), mtime, bucket, false, false, move |reply| {
                 let _ = tx.send(reply);
             });
             let reply = loop {
@@ -508,20 +514,29 @@ impl PreloadClient {
                     Ok(reply) => break reply,
                     Err(Timeout) if stopped() => {
                         self.cancel(id);
-                        return None;
+                        return Err("Cancelled".into());
                     }
                     Err(Timeout) => {}
-                    Err(Disconnected) => return None,
+                    Err(Disconnected) => break AssetReply::Dropped,
                 }
             };
             match reply {
-                AssetReply::Decoded { dims, .. } => return dims,
-                // Another file has ended the helper, which has nothing to do with this one.
-                AssetReply::Dropped => std::thread::sleep(MOMENT),
-                AssetReply::Failed(_) | AssetReply::Prefetched => return None,
+                AssetReply::Decoded { image, dims } => return Ok((image, dims)),
+                AssetReply::Failed(msg) => return Err(msg),
+                AssetReply::Dropped | AssetReply::Prefetched => std::thread::sleep(MOMENT),
             }
         }
-        None
+        Err("The preview helper gave no answer".into())
+    }
+
+    /// Width and height of the picture at `path`, once it is decoded. Blocks, until `stopped`.
+    pub fn picture_size(
+        &self,
+        path: &Path,
+        mtime: Option<SystemTime>,
+        stopped: impl Fn() -> bool,
+    ) -> Option<[u32; 2]> {
+        self.decoded(path, mtime, 64, stopped).ok()?.1
     }
 
     pub fn list_folder(
@@ -764,7 +779,7 @@ fn dispatch_reply(tag: u8, payload: &[u8], pending: &Mutex<HashMap<u64, Pending>
             if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(rgba.len()) {
                 return;
             }
-            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+            let image = egui::ColorImage::from_rgba_premultiplied([width, height], rgba);
             if let Some(PendingCallback::Asset(cb)) = answered(&id) {
                 cb(AssetReply::Decoded { image, dims });
             }
@@ -1329,6 +1344,13 @@ pub fn helper_main() -> i32 {
     unsafe {
         libc::prctl(libc::PR_SET_NAME, c"cockpit-preload".as_ptr(), 0, 0, 0);
     }
+    // What fills all the memory that `limit_memory` allows must not end up on the disk as well.
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: only reads `none`.
+    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) };
     // Move our binary IPC writer off fd 1 and redirect stdout to /dev/null so stray writes
     // from external thumbnailers, ffmpeg, or C libraries can never corrupt the IPC stream.
     // (Without a copy in those: one that outlives this process would hide its end from Cockpit.)
@@ -1858,7 +1880,7 @@ mod tests {
     #[test]
     fn preload_wire_frames_roundtrip() {
         let mut buf = Vec::new();
-        let pixels = vec![11u8, 22, 33, 255, 44, 55, 66, 255];
+        let pixels = vec![11u8, 22, 33, 255, 44, 55, 66, 77];
         write_asset_ok(&mut buf, 7, 2, 1, Some([200, 100]), 1234, &pixels).unwrap();
         write_audio_prefetched(&mut buf, 9, 5678).unwrap();
 
@@ -1870,7 +1892,8 @@ mod tests {
             7,
             pending(PendingCallback::Asset(Box::new(move |r| {
                 if let AssetReply::Decoded { image, dims } = r {
-                    *ga.lock() = Some((image.size, dims));
+                    let pixels = image.pixels.iter().flat_map(|p| p.to_array());
+                    *ga.lock() = Some((image.size, dims, pixels.collect::<Vec<_>>()));
                 }
             }))),
         );
@@ -1888,7 +1911,7 @@ mod tests {
         while let Ok(Some((tag, payload))) = read_frame(&mut cursor) {
             dispatch_reply(tag, &payload, &open);
         }
-        assert_eq!(*got_asset.lock(), Some(([2, 1], Some([200, 100]))));
+        assert_eq!(*got_asset.lock(), Some(([2, 1], Some([200, 100]), pixels)));
         assert!(got_audio.load(Ordering::Relaxed));
         assert_eq!(cached_bytes(), 5678);
     }

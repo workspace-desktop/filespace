@@ -2218,13 +2218,13 @@ fn draw_timeline_section(
                 track_painter.rect_stroke(
                     rect,
                     corners,
-                    Stroke::new(1.5, theme.selection_text),
+                    Stroke::new(1.5, theme.accent_label()),
                     StrokeKind::Inside,
                 );
             }
             let cx = rect.center().x;
             let cy = rect.center().y;
-            let grip = Stroke::new(1.5, theme.selection_text.linear_multiply(0.88));
+            let grip = Stroke::new(1.5, theme.accent_label().linear_multiply(0.88));
             track_painter.vline(cx - 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
             track_painter.vline(cx + 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
         };
@@ -2978,7 +2978,7 @@ fn draw_footer(
         theme.accent.linear_multiply(0.38)
     };
     let save_fg = if can_save {
-        theme.selection_text
+        theme.accent_label()
     } else {
         theme.selection_text.linear_multiply(0.65)
     };

@@ -1,7 +1,7 @@
 use super::*;
 use crate::ui::{
     Popup,
-    dialogs::{Dialog, PromptKind},
+    dialogs::{self, Dialog, PromptKind},
     options::SETTINGS,
 };
 pub(super) enum Modal {
@@ -95,7 +95,9 @@ impl Cockpit {
     pub(super) fn enter_submits(&self) -> bool {
         !matches!(
             &self.modal,
-            Some(Modal::Dialog(Dialog::Confirm { enter: false, .. }))
+            Some(Modal::Dialog(
+                Dialog::Confirm { enter: false, .. } | Dialog::Run { .. }
+            ))
         )
     }
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -180,6 +182,16 @@ impl Cockpit {
                 return;
             }
             Modal::Dialog(Dialog::Confirm { then, .. }) => Some(then),
+            Modal::Dialog(Dialog::Run {
+                file,
+                terminal,
+                remember,
+                ..
+            }) => Some(Action::RunProgram {
+                file,
+                terminal: terminal == Some(true),
+                remember,
+            }),
             Modal::Dialog(Dialog::Prompt { title, kind, .. }) => {
                 let text = text.trim().to_owned();
                 let layouts = self.core.user.layouts.keys().cloned().collect::<Vec<_>>();
@@ -250,6 +262,7 @@ impl Cockpit {
                 Dialog::Confirm { title, .. }
                 | Dialog::Prompt { title, .. }
                 | Dialog::Message { title, .. } => title.as_str(),
+                Dialog::Run { .. } => dialogs::RUN_OR_OPEN,
                 Dialog::Properties { .. } => "Properties",
                 Dialog::OpenWith { .. } => "Open with",
                 Dialog::SearchTabs { .. } => "Search tabs",
@@ -436,6 +449,40 @@ impl Cockpit {
             }
             Modal::Dialog(Dialog::Confirm { message, .. } | Dialog::Message { message, .. }) => {
                 rows = rows.child(message.clone())
+            }
+            Modal::Dialog(Dialog::Run {
+                file,
+                terminal,
+                remember,
+                ..
+            }) => {
+                rows = rows.child(dialogs::run_warning(file));
+                let boxes = [
+                    (dialogs::IN_TERMINAL, *terminal),
+                    (dialogs::RUN_UNASKED, Some(*remember)),
+                ];
+                for (index, (label, on)) in boxes.into_iter().enumerate() {
+                    let Some(on) = on else { continue };
+                    let sign = if on { "☑" } else { "☐" };
+                    rows = rows.child(
+                        div()
+                            .id(index)
+                            .py_2()
+                            .child(format!("{sign} {label}"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(Modal::Dialog(Dialog::Run {
+                                    terminal, remember, ..
+                                })) = &mut this.modal
+                                {
+                                    match index {
+                                        0 => *terminal = Some(!on),
+                                        _ => *remember = !on,
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
             }
             Modal::Dialog(Dialog::OpenWith { show_all, .. }) => {
                 rows = rows.child(
@@ -682,18 +729,35 @@ impl Cockpit {
                 );
             }
         }
+        let mut buttons = div().flex().justify_end().gap_2();
+        if let Modal::Dialog(Dialog::Run { file, .. }) = modal {
+            let action = dialogs::open_instead(file);
+            buttons = buttons.child(
+                div()
+                    .id("open-instead")
+                    .px_4()
+                    .py_2()
+                    .child(dialogs::open_label(file))
+                    .on_click(cx.listener(move |this, event: &ClickEvent, w, cx| {
+                        if event.click_count() < 2 {
+                            this.modal = None;
+                            this.action(action.clone(), w, cx);
+                        }
+                    })),
+            );
+        }
         content = content.child(rows).child(
-            div().flex().justify_end().child(
+            buttons.child(
                 div()
                     .id("submit")
                     .px_4()
                     .py_2()
                     .rounded_md()
                     .bg(color(self.core.theme.selection))
-                    .child(if matches!(modal, Modal::Settings) {
-                        "Done"
-                    } else {
-                        "Continue"
+                    .child(match modal {
+                        Modal::Settings => "Done",
+                        Modal::Dialog(Dialog::Run { .. }) => "Run",
+                        _ => "Continue",
                     })
                     .on_click(cx.listener(|this, event: &ClickEvent, w, cx| {
                         // the second half of a double click would answer the next question

@@ -155,6 +155,8 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub selection: HashSet<PathBuf>,
     pub anchor: Option<PathBuf>,
+    /// What was clicked last (an item, or `..` for the background), when, and how often in a row.
+    pub last_click: Option<(PathBuf, f64, usize)>,
     /// Ask the view to scroll the cursor into view next frame.
     pub scroll_to_cursor: bool,
     /// After a load completes, put the cursor on this path (e.g. the folder we came up from).
@@ -231,6 +233,7 @@ impl Tab {
             cursor: None,
             selection: HashSet::new(),
             anchor: None,
+            last_click: None,
             scroll_to_cursor: false,
             pending_cursor: None,
             rename: None,

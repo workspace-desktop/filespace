@@ -859,7 +859,7 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             Ok(Sequence::Other) => {}
         }
     }
-    if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
+    if crate::fs::font::is_font(path) {
         return Some(match crate::fs::font::load(path, cancel) {
             Ok(font) => Content::Font(font),
             Err(reason) => Content::Unsupported {
@@ -884,13 +884,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             MediaKind::Audio
         }));
     }
+    // (one part alone can't be listed)
+    let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+    let part = name.is_some_and(|n| crate::fs::archive::numbered_part(n).is_some());
     let (title, result, thumbnail) = if mime == "application/pdf" || ext == "pdf" {
         (
             "PDF · text from the first 10 pages",
             crate::fs::preview::pdf(path, cancel),
             thumbnail,
         )
-    } else if crate::fs::archive::is_archive(path) || matches!(ext.as_str(), "jar" | "apk" | "epub")
+    } else if (crate::fs::archive::is_archive(path) && !part)
+        || matches!(ext.as_str(), "jar" | "apk" | "epub")
     {
         (
             "Archive contents",
@@ -1526,17 +1530,21 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties && !state.trimming() && state.web.item.is_none() {
-        let frame = egui::Frame::new()
-            .fill(sh.theme.bg)
-            .inner_margin(egui::Margin::symmetric(8, 6))
-            // docked at the window's bottom-right corner (rounded with client-side decorations)
-            .corner_radius(crate::ui::chrome::corners_at(
-                ui.ctx(),
-                false,
-                false,
-                false,
-                true,
-            ));
+        let card = crate::ui::glass::card(sh.theme).map(|card| card.outer_margin(8));
+        let flat = card.is_none();
+        let frame = card.unwrap_or_else(|| {
+            egui::Frame::new()
+                .fill(sh.theme.bg)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                // docked at the window's bottom-right corner (rounded with client-side decorations)
+                .corner_radius(crate::ui::chrome::corners_at(
+                    ui.ctx(),
+                    false,
+                    false,
+                    false,
+                    true,
+                ))
+        });
         let body =
             |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
         match sh.cfg.inspector_dock {
@@ -1545,6 +1553,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     .resizable(true)
                     .default_size(230.0)
                     .min_size(60.0)
+                    .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
             }
@@ -1553,6 +1562,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     .resizable(true)
                     .default_size(320.0)
                     .min_size(160.0)
+                    .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
             }
@@ -1703,7 +1713,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
     {
         let mut show_model = !state.model_source;
         egui::Frame::new()
-            .fill(sh.theme.surface)
+            .fill(chrome::header_bg(sh.theme))
             .inner_margin(egui::Margin::symmetric(8, 3))
             .show(ui2, |ui| {
                 ui.set_width(ui.available_width());
@@ -2638,7 +2648,7 @@ fn note(ui: &mut egui::Ui, t: &Theme, parts: &[String]) {
         .collect::<Vec<_>>()
         .join("  ·  ");
     egui::Frame::new()
-        .fill(t.surface)
+        .fill(chrome::header_bg(t))
         .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -2700,7 +2710,7 @@ fn text_view(ui: &mut egui::Ui, sh: &Shared, doc: &TextDoc) {
     let digits = doc.lines.len().to_string().len().max(2);
     let gutter = digits as f32 * char_w + 14.0;
     let content_w = gutter + 8.0 + doc.max_cols as f32 * char_w + 16.0;
-    let gutter_bg = t.surface;
+    let gutter_bg = chrome::header_bg(t);
     let line_no = t.text_dim.gamma_multiply(0.75);
 
     let out = egui::ScrollArea::both()

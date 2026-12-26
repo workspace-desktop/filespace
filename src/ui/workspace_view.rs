@@ -107,7 +107,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             }
             let t = sh.theme;
             let painter = ui.painter();
-            painter.rect_filled(div, 0.0, t.surface);
+            painter.rect_filled(div, 0.0, crate::ui::chrome::header_bg(t));
             let line_color = if resp.dragged() || resp.hovered() {
                 t.accent
             } else {
@@ -124,6 +124,8 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             } else {
                 div.top()
             };
+            let title = Rect::from_min_max(div.min, pos2(div.right(), top));
+            painter.rect_filled(title, 0.0, crate::ui::chrome::title_bg(t));
             let (p0, p1) = match axis {
                 Axis::Horizontal => (
                     pos2(div.center().x, top),
