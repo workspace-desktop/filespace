@@ -24,8 +24,8 @@ use crate::workspace::{Destination, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
-    Align, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    Ui, Vec2, vec2,
+    Align, Color32, FocusDirection, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, vec2,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -663,12 +663,162 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 // ============================================================================ keyboard
 
 /// Keyboard input goes to the view only when its panel is focused, no text field has focus,
-/// no popup/menu is open and no inline rename is active.
+/// no dialog/popup/menu is open and no inline rename is active.
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
     focused
         && tab.rename.is_none()
         && !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
+        && !behind_dialog(ui)
+}
+
+/// Is a dialog open in front of this? The keys are for the dialog then.
+pub fn behind_dialog(ui: &Ui) -> bool {
+    !ui.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+}
+
+/// The text field in the window that has the keyboard. egui takes the focus and the selection away
+/// from it when a dialog comes, so this remembers which one gets them back.
+#[derive(Clone, Default)]
+struct Typing {
+    field: Option<Id>,
+    /// The one that had it at the start of the frame, for a dialog that comes in the same one.
+    before: Option<Id>,
+    /// Only while a dialog is open.
+    state: Option<egui::text_edit::TextEditState>,
+}
+
+const TYPING: &str = "typing";
+/// Marks a field that lost the keyboard to another one, or gave it up, around a dialog. A name that
+/// is typed ends with that, but it only finds out after the dialog.
+const LOST: &str = "lost";
+
+fn typing(ctx: &egui::Context) -> Typing {
+    ctx.data(|d| d.get_temp(Id::new(TYPING)))
+        .unwrap_or_default()
+}
+
+fn field_with_keyboard(ctx: &egui::Context) -> Option<Id> {
+    let focused = ctx.memory(|m| m.focused());
+    focused.filter(|id| egui::TextEdit::load_state(ctx, *id).is_some())
+}
+
+fn is_dialog_open(ctx: &egui::Context) -> bool {
+    !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
+}
+
+/// Give the keyboard back to the text field that had it before a dialog, or that was opened behind
+/// it. Call this at the start of a frame: its first keys are for the field already.
+pub fn return_keyboard(ctx: &egui::Context) {
+    let mut typing = typing(ctx);
+    if is_dialog_open(ctx) {
+        if let Some(id) = typing.before.take()
+            && typing.field != Some(id)
+        {
+            ctx.data_mut(|d| d.insert_temp(id.with(LOST), true));
+        }
+        if let Some(id) = typing.field
+            && typing.state.is_none()
+        {
+            typing.state = egui::TextEdit::load_state(ctx, id);
+            // (egui only takes the keyboard away after the field has had the keys of this frame)
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    } else {
+        let waited = typing.state.take().zip(typing.field);
+        // (it may be closed by now)
+        if let Some((state, id)) = waited.filter(|(_, id)| ctx.read_response(*id).is_some()) {
+            // With Escape it would lose the keyboard at once, but not with Shift+Escape.
+            let escape = |event: &egui::Event| match event {
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => !modifiers.any(),
+                _ => false,
+            };
+            if !ctx.input(|i| i.events.iter().any(escape)) {
+                let tab = ctx.input(|i| i.key_pressed(Key::Tab));
+                ctx.memory_mut(|m| {
+                    m.request_focus(id);
+                    // Tab on the last widget of the dialog gives the keyboard to the next one that
+                    // asks for it, which can be the first of the window now.
+                    if !tab {
+                        m.interested_in_focus(id, egui::LayerId::background());
+                    }
+                });
+                state.store(ctx, id);
+            }
+        } else {
+            typing.field = field_with_keyboard(ctx);
+        }
+        // The arrow keys are for the text, unlike Tab. egui only knows that once the field had the
+        // keyboard for a whole frame, and would move on to another widget before.
+        let arrows = [
+            Key::ArrowUp,
+            Key::ArrowDown,
+            Key::ArrowLeft,
+            Key::ArrowRight,
+        ];
+        let only_arrows = |i: &egui::InputState| {
+            arrows.iter().any(|key| i.key_pressed(*key)) && !i.key_pressed(Key::Tab)
+        };
+        if typing.field.is_some() && ctx.input(only_arrows) {
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+        }
+    }
+    ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
+}
+
+/// Did this text field lose the keyboard? Not to a dialog, which gives it back, or to another window.
+/// egui doesn't tell it of a field that got the keyboard only in this frame.
+pub fn lost_keyboard(ui: &Ui, field: &Response) -> bool {
+    let had_it = typing(ui.ctx()).field == Some(field.id);
+    // (`Response::has_focus` also says no while another window has the keyboard)
+    let has_it = ui.memory(|m| m.has_focus(field.id));
+    !behind_dialog(ui) && (field.lost_focus() || had_it && !has_it)
+}
+
+/// Remember which text field has the keyboard. Call this after the panels, where a click or a key
+/// can have changed it just now, and before a dialog, which takes it at once.
+pub fn note_keyboard(ctx: &egui::Context) {
+    if !is_dialog_open(ctx) {
+        let typing = Typing {
+            field: field_with_keyboard(ctx),
+            before: typing(ctx).field,
+            state: None,
+        };
+        ctx.data_mut(|d| d.insert_temp(Id::new(TYPING), typing));
+    }
+}
+
+/// Give the text field `id` the keyboard, with this selected: now, or once the dialog in front of
+/// it is gone.
+pub fn give_keyboard(ui: &Ui, id: Id, selected: CCursorRange) {
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    state.cursor.set_char_range(Some(selected));
+    let waits = behind_dialog(ui);
+    let other = typing(ui.ctx()).field;
+    let typing = Typing {
+        field: Some(id),
+        before: None,
+        state: waits.then(|| state.clone()),
+    };
+    ui.data_mut(|d| {
+        if let Some(other) = other {
+            d.insert_temp(other.with(LOST), true);
+        }
+        d.remove_temp::<bool>(id.with(LOST));
+        d.insert_temp(Id::new(TYPING), typing);
+    });
+    if !waits {
+        ui.memory_mut(|m| {
+            m.request_focus(id);
+            m.move_focus(FocusDirection::None); // (an arrow key in this frame)
+        });
+        state.store(ui.ctx(), id);
+    }
 }
 
 /// Consume navigation key presses (arrows, PageUp/Down, Home/End) in order.
@@ -1419,6 +1569,7 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
     let Some(r) = tab.rename.as_mut() else { return };
     let id = Id::new(("inline_rename", tab_id));
     let first = r.just_started;
+    let waits = behind_dialog(ui);
     if first {
         let n = r.text.chars().count();
         let stem = if is_dir {
@@ -1429,11 +1580,8 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
                 _ => n,
             }
         };
-        let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
-        egui::TextEdit::store_state(ui.ctx(), id, st);
-        ui.ctx().memory_mut(|m| m.request_focus(id));
+        let stem = CCursorRange::two(CCursor::new(0), CCursor::new(stem));
+        give_keyboard(ui, id, stem);
         r.just_started = false;
     }
     let theme = sh.theme;
@@ -1461,7 +1609,11 @@ fn draw_rename_editor(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, rect: Rect, f
         )
         .inner;
     let resp = out.response.response;
-    if !first && resp.lost_focus() {
+    if waits {
+        return;
+    }
+    let lost = ui.data_mut(|d| d.remove_temp::<bool>(id.with(LOST)));
+    if lost.is_some() || lost_keyboard(ui, &resp) {
         let esc = ui.input(|i| i.key_pressed(Key::Escape));
         if let Some(r) = tab.rename.take()
             && !esc
@@ -1518,11 +1670,12 @@ pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &
     if r.just_started {
         return; // scrolling into view this frame
     }
-    if let Some(mut last) =
-        drawn.filter(|last| last.displaced || last.visible_gen != tab.visible_gen)
+    if let Some(mut last) = drawn
+        .filter(|last| last.displaced || last.visible_gen != tab.visible_gen || behind_dialog(ui))
     {
-        // A sorted insertion can push the edited row off screen. Keep the same widget
-        // alive (keyboard focus, draft and caret), without scrolling to it or painting it.
+        // A sorted insertion can push the edited row off screen, and so can what appears behind a
+        // dialog. Keep the same widget alive (keyboard focus, draft and caret), without scrolling
+        // to it or painting it.
         let mut clipped = ui.new_child(egui::UiBuilder::new().max_rect(last.rect));
         clipped.set_clip_rect(Rect::NOTHING);
         draw_rename_editor(&mut clipped, sh, tab, last.rect, &last.font);

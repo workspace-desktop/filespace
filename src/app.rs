@@ -2540,6 +2540,7 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
         }
@@ -2879,6 +2880,7 @@ impl CockpitApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
+            ui::views::note_keyboard(&ctx);
 
             // popups
             let mut close = false;
