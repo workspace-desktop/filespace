@@ -1,7 +1,7 @@
 //! What is pressed while the computer is slow for a moment, and comes in one frame.
 
 use super::*;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, ViewportCommand, pos2, vec2};
 use std::{fs, process::Command};
 
 const SIZE: egui::Vec2 = vec2(1100., 650.);
@@ -10,9 +10,56 @@ struct Screen {
     app: CockpitApp,
     ctx: egui::Context,
     time: f64,
+    /// What the desktop was told to do with the window.
+    grabs: Vec<ViewportCommand>,
+    /// Something asks for one more pass in each frame, such as a new layout.
+    again: bool,
+}
+
+/// Start the test `name` again in a process of its own, with settings of its own in a new folder.
+/// Returns that folder in there.
+fn own_profile(name: &str) -> Option<PathBuf> {
+    const PROFILE: &str = "COCKPIT_TEST_PRESSES";
+    if let Some(profile) = std::env::var_os(PROFILE) {
+        return Some(profile.into());
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("app::press_tests::{name}"),
+            "--nocapture",
+        ])
+        .env(PROFILE, tmp.path())
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+        .env("XDG_DATA_HOME", tmp.path().join("data"))
+        .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+        .env("XDG_STATE_HOME", tmp.path().join("state"))
+        .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    None
 }
 
 impl Screen {
+    fn new(folder: PathBuf) -> Screen {
+        let ctx = egui::Context::default();
+        let mut app = CockpitApp::new_with_context(ctx.clone(), Some(folder), false);
+        app.egui_fonts = true;
+        app.cfg.confirm_trash = false;
+        app.ws.tab_mut().prefs.mode = ViewMode::Details;
+        crate::ui::install_fonts(&ctx);
+        Screen {
+            app,
+            ctx,
+            time: 0.,
+            grabs: vec![],
+            again: false,
+        }
+    }
+
     /// Draw a frame as eframe does; returns where which text is in it.
     fn frame(&mut self, events: Vec<Event>) -> Vec<(String, Pos2)> {
         self.time += 0.3;
@@ -26,8 +73,20 @@ impl Screen {
         let mut frame = eframe::Frame::_new_kittest();
         let mut output = self.ctx.run_ui(input, |ui| {
             eframe::App::ui(&mut self.app, ui, &mut frame);
+            if self.again {
+                ui.ctx().request_discard("a new layout");
+            }
         });
         output.textures_delta.clear();
+        for window in output.viewport_output.into_values() {
+            let grab = |c: &_| {
+                matches!(
+                    c,
+                    ViewportCommand::StartDrag | ViewportCommand::BeginResize(_)
+                )
+            };
+            self.grabs.extend(window.commands.into_iter().filter(grab));
+        }
         let texts = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => {
                 let center = t.visual_bounding_rect().center();
@@ -112,38 +171,13 @@ fn click(pos: Pos2) -> [Vec<Event>; 3] {
 
 #[test]
 fn only_the_file_that_was_selected_is_deleted() {
-    const PROFILE: &str = "COCKPIT_TEST_PRESSES";
-    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
-        let tmp = tempfile::tempdir().unwrap();
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "app::press_tests::only_the_file_that_was_selected_is_deleted",
-                "--nocapture",
-            ])
-            .env(PROFILE, tmp.path())
-            .env("HOME", tmp.path())
-            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
-            .env("XDG_DATA_HOME", tmp.path().join("data"))
-            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
-            .env("XDG_STATE_HOME", tmp.path().join("state"))
-            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+    let Some(profile) = own_profile("only_the_file_that_was_selected_is_deleted") else {
         return;
     };
-
     let dir = profile.join("files");
     fs::create_dir(&dir).unwrap();
     let [one, two, three] = ["1.txt", "2.txt", "3.txt"].map(|name| dir.join(name));
-    let ctx = egui::Context::default();
-    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
-    app.egui_fonts = true;
-    app.cfg.confirm_trash = false;
-    app.ws.tab_mut().prefs.mode = ViewMode::Details;
-    crate::ui::install_fonts(&ctx);
-    let mut screen = Screen { app, ctx, time: 0. };
+    let mut screen = Screen::new(dir.clone());
     let refill = |screen: &mut Screen| {
         for file in [&one, &two, &three] {
             fs::write(file, "").unwrap();
@@ -244,4 +278,51 @@ fn only_the_file_that_was_selected_is_deleted() {
     assert!(screen.app.popup.is_some());
     screen.take(&yes, 0);
     screen.shows(&[&two, &three]);
+}
+
+#[test]
+fn the_window_moves_only_while_the_button_is_down() {
+    let Some(profile) = own_profile("the_window_moves_only_while_the_button_is_down") else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    for _ in 0..3 {
+        screen.frame(vec![]);
+    }
+    let resize = ViewportCommand::BeginResize(egui::ResizeDirection::East);
+    // (The edge can't be clicked, so it is dragged from the press on: the second step.)
+    let (edge, header) = (pos2(SIZE.x - 1., 300.), pos2(400., 20.));
+    for (again, at, command, from) in [
+        (false, edge, resize.clone(), 1),
+        (true, edge, resize, 1),
+        (false, header, ViewportCommand::StartDrag, 2),
+        (true, header, ViewportCommand::StartDrag, 2),
+    ] {
+        screen.again = again;
+        let to = |x| vec![Event::PointerMoved(at + vec2(x, 0.))];
+        let [there, press, release] = click(at);
+        let steps = [there, press, to(-20.), to(-40.), release];
+        for ends in 0..1 << (steps.len() - 1) {
+            screen.take(&steps, ends);
+            screen.frame(vec![]);
+            let grabs = std::mem::take(&mut screen.grabs);
+            let still_down = ends >> from != 0;
+            let expected = still_down.then_some(command.clone());
+            assert_eq!(grabs, Vec::from_iter(expected), "{ends:b}");
+        }
+        // the desktop keeps the release for itself
+        screen.take(&steps[..4], 0);
+        assert_eq!(std::mem::take(&mut screen.grabs), [command]);
+        screen.frame(vec![]);
+        assert!(!screen.ctx.input(|i| i.pointer.any_down()));
+        // another button does nothing
+        let other = |mut step: Vec<Event>| {
+            if let Event::PointerButton { button, .. } = &mut step[0] {
+                *button = PointerButton::Middle;
+            }
+            step
+        };
+        screen.take(&steps.map(other), 0b1111);
+        assert_eq!(screen.grabs, []);
+    }
 }
