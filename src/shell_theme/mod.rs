@@ -1111,6 +1111,7 @@ mod tests {
             for back in [theme.bg, field] {
                 assert!(contrast(theme.cursor, back) >= 1.2, "{css}");
             }
+            assert!(contrast(theme.cursor_label(), theme.cursor) >= 4.5, "{css}");
         }
         // Usually, it all has that color.
         for (dark, name) in [true, false]
@@ -1120,6 +1121,7 @@ mod tests {
             let [r, g, b] = crate::desktop::gnome_accent(name).unwrap();
             let theme = ShellTheme::parse("").theme(dark, Color32::from_rgb(r, g, b));
             assert_eq!(theme.cursor, theme.accent, "{name}");
+            assert_eq!(theme.cursor_label(), theme.on_accent, "{name}");
         }
     }
 
