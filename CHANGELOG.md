@@ -89,7 +89,7 @@ First public version (0.1.0), not yet tagged.
 - Moving a file over another one on a Samba share, or exchanging the names of two there, no longer
   hides it from Windows.
 - Copies from an NFS 4 drive with access lists no longer end with a warning for each file, only for
-  those whose list says more than their permissions.
+  those that others may use in another way than the original.
 - Nothing stays behind when Compress is canceled. `zip` used to leave an unfinished file in the folder.
   On a drive where everyone can write to every folder, nobody else can make it overwrite one of your
   files, or copy one into the archive.
