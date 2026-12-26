@@ -521,6 +521,48 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
     }
 }
 
+/// The panel menu also has what a narrow panel has no button for.
+#[test]
+fn the_panel_menu_opens_the_list_of_types() {
+    use egui_phosphor::regular::CHECK;
+    let Some(profile) = own_profile("the_panel_menu_opens_the_list_of_types") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&file]);
+    let menu = egui::Id::new(("hdr_menu", screen.app.ws.tab().id));
+    let menu = screen.ctx.read_response(menu).unwrap().rect.center();
+    let choose = |screen: &mut Screen, pos: Pos2| {
+        // (what opens finds its place in the second frame)
+        for step in click(pos).into_iter().chain([vec![], vec![]]) {
+            screen.frame(step);
+        }
+        screen.frame(vec![])
+    };
+    let find = |texts: &[(String, Pos2)], text: &str| {
+        let found = texts.iter().find(|(t, _)| t == text);
+        found.unwrap_or_else(|| panic!("{text}: {texts:?}")).1
+    };
+    for is_filtered in [false, true] {
+        let texts = choose(&mut screen, menu);
+        let row = find(&texts, "Filter By Type");
+        let mut checks = texts.iter().filter(|(t, _)| t == CHECK);
+        let is_checked = checks.any(|(_, pos)| (pos.y - row.y).abs() < 5.);
+        assert_eq!(is_checked, is_filtered);
+        let texts = choose(&mut screen, row);
+        let none = find(&texts, "Select none");
+        choose(&mut screen, none);
+        assert!(screen.app.ws.tab().query.types.is_some());
+        screen.frame(key(Key::Escape, Modifiers::NONE));
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+    }
+}
+
 /// The sizes change while Options is open: the Inspector goes to the bottom, where it had another one
 /// before, and the sidebar gives way in a smaller window.
 #[test]

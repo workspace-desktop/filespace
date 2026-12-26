@@ -1309,8 +1309,9 @@ fn keys_are_for_the_dialog_in_front() {
         assert_eq!(tab.query.text, "", "{case}");
         let button = ctx.read_response(egui::Id::new(("f_types", tab.id)));
         assert_eq!(button.is_some(), !narrow, "{case}");
+        // (this stays in the field, and has to be gone when the list is opened again)
         let searched = egui::Id::new(("type_search", tab.id));
-        let searched = ctx.data_mut(|d| d.remove_temp::<String>(searched));
+        let searched = ctx.data(|d| d.get_temp::<String>(searched));
         assert_eq!(searched.as_deref(), Some("tx"), "{case}");
         let list = egui::Id::new(("types", tab.id));
         let list = || ctx.read_response(list).map(|r| r.rect);

@@ -1437,6 +1437,13 @@ fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
         "Show Folders",
         CommandId::ToggleFolders,
     );
+    menu::command(
+        ui,
+        sh,
+        Some(tab.query.types.is_some()),
+        "Filter By Type",
+        CommandId::TypeFilter,
+    );
     menu::separator(ui);
     menu::command(ui, sh, None, "New Tab", CommandId::NewTab);
     menu::command(ui, sh, None, "Split Right", CommandId::SplitRight);
@@ -2130,8 +2137,11 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     let list = Id::new(("types", tid));
     if std::mem::take(&mut tab.open_types) {
         egui::Popup::open_id(ui.ctx(), list);
-        let start = CCursorRange::one(CCursor::new(0));
-        views::give_keyboard(ui, type_search_id(tid), start);
+        // (what is typed takes the place of the last search)
+        let last: Option<String> = ui.data(|d| d.get_temp(type_search(tid)));
+        let end = CCursor::new(last.map_or(0, |search| search.chars().count()));
+        let all = CCursorRange::two(CCursor::new(0), end);
+        views::give_keyboard(ui, type_search_id(tid), all);
     }
     let popup = if let Some(r) = slot() {
         let tb = icon_btn(
@@ -2535,9 +2545,14 @@ fn type_search_id(tab: crate::workspace::TabId) -> Id {
     Id::new(("type_search_edit", tab))
 }
 
+/// Where the text in that field is kept.
+fn type_search(tab: crate::workspace::TabId) -> Id {
+    Id::new(("type_search", tab))
+}
+
 fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
     let theme = sh.theme;
-    let sid = Id::new(("type_search", tab.id));
+    let sid = type_search(tab.id);
     let mut search: String = ui.ctx().data(|d| d.get_temp(sid)).unwrap_or_default();
     let n_types = tab.visible.type_counts.len();
     let r = ui.add(

@@ -121,9 +121,10 @@ First public version (0.1.0), not yet tagged.
 - Previews of texts, bytes and folders in the Inspector use the whole height. The last lines of a
   short text were only there after scrolling.
 - For a folder, the Inspector counts the files and folders that it lists, and says how many are hidden.
-- Filter By Type (Ctrl+Shift+F) opens the list of file types. It only went to the filter box.
+- Filter By Type (Ctrl+Shift+F) opens the list of file types. It only went to the filter box. The
+  panel menu has it as well.
 - With the System color scheme, the small signs for folders have the color of the folder icons.
-- All kinds of tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
+- The usual tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
 - On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),
