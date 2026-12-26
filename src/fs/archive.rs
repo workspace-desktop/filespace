@@ -280,13 +280,20 @@ fn extract_with(
             // programs and the result only go through the open folder.
             let out = inside(folder);
             let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
-            let mut opened = Vec::new();
-            for plan in &mut plans {
+            let (mut opened, mut cannot) = (Vec::new(), None);
+            plans.retain_mut(|plan| {
                 plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
                 // (the parts of a split one are alone in their folder)
-                if files.is_empty() {
-                    opened.extend(plan.open_input(archive).map_err(failed)?);
+                if !files.is_empty() {
+                    return true;
                 }
+                let input = plan.open_input(archive).map_err(|e| cannot = Some(e));
+                input.map(|file| opened.extend(file)).is_ok()
+            });
+            if plans.is_empty()
+                && let Some(e) = cannot
+            {
+                return Err(failed(e));
             }
             let clear = || {
                 let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
@@ -1238,6 +1245,7 @@ impl Plan {
     }
     /// Let the program have the open file, not the name of the `archive`, if it would take that for a pattern:
     /// for unzip, "a[1].zip" is "a1.zip", if there is one. The file has to stay open until the program is done.
+    /// After an error, the program can't be used.
     fn open_input(&mut self, archive: &Path) -> io::Result<Option<File>> {
         let special = match self.tool().as_str() {
             "unzip" => &b"*?["[..],
@@ -1251,9 +1259,10 @@ impl Plan {
             return Ok(None);
         }
         let file = super::launch::open_regular_file(archive)?;
-        // (beside the first volume, "x.rar", unrar looks for "x.r00")
+        // Beside the first volume, "x.rar", it looks for "x.r00".
         if is_volume(&file) == Some(true) {
-            return Ok(None);
+            let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
+            return Err(io::Error::other(why));
         }
         *arg = inside(&file).into();
         self.files.push(file.as_raw_fd());
@@ -3664,6 +3673,10 @@ mod tests {
             for (part, rar) in parts.iter().zip(RAR).chain(old_parts.iter().zip(OLD_RAR)) {
                 fs::write(part, rar).unwrap();
             }
+            for end in ["part1", "old"] {
+                fs::write(d.join(format!("{other} {end}.rar")), SINGLE_RARS[1]).unwrap();
+            }
+            let is_pattern = chosen.contains(['*', '?']);
             for (tool, first) in [
                 ("7z", &parts[0]),
                 ("7z", &old_parts[0]),
@@ -3673,6 +3686,11 @@ mod tests {
                 let tools = only(tool);
                 if tools.can_extract(first) {
                     let got = extract_with(&tools, first, &out, &no);
+                    if is_pattern && (tool, first) == ("unrar", &old_parts[0]) {
+                        assert!(got.unwrap_err().contains("for a pattern"));
+                        assert!(names(&out).is_empty());
+                        continue;
+                    }
                     assert_eq!(got, Ok(out.join("trip.txt")), "{tool}, {first:?}");
                     let text = fs::read_to_string(out.join("trip.txt")).unwrap();
                     assert_eq!(text, "one two three", "{tool}, {first:?}");
@@ -3692,12 +3710,27 @@ mod tests {
                 (&parts[0], RAR[0]),
                 (&old_parts[0], OLD_RAR[0]),
             ] {
-                let got = extract_with(&unrar, rar, &out, &no).unwrap();
+                let _ = fs::remove_file(d.join("asked"));
+                let got = extract_with(&unrar, rar, &out, &no);
+                if is_pattern && rar == &old_parts[0] {
+                    // (another program can extract these)
+                    let other = Tools {
+                        sevenz: program(&d, "7z", "printf %s \"$*\" > other"),
+                        ..unrar.clone()
+                    };
+                    let made = extract_with(&other, rar, &out, &no).unwrap();
+                    let asked = fs::read_to_string(&made).unwrap();
+                    assert!(asked.contains(rar.to_str().unwrap()), "{asked}");
+                    fs::remove_file(made).unwrap();
+                    assert!(got.unwrap_err().contains("for a pattern"));
+                    assert!(!d.join("asked").exists());
+                    continue;
+                }
+                let got = got.unwrap();
                 assert_eq!(fs::read(&got).unwrap(), content);
                 fs::remove_file(got).unwrap();
                 let asked = fs::read_to_string(d.join("asked")).unwrap();
                 let by_name = asked.ends_with(rar.file_name().unwrap().to_str().unwrap());
-                let is_pattern = chosen.contains(['*', '?']);
                 assert_eq!(by_name, rar != &single || !is_pattern, "{asked}");
             }
         }
