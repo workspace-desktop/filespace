@@ -863,7 +863,8 @@ pub struct ItemOutcome {
 }
 
 /// Was `target` (an item, or `..` in this folder for the background, which goes up) clicked for
-/// the second time in a row, each time within the desktop's double-click time?
+/// the second time in a row, each time within the desktop's double-click time? With Ctrl or Shift,
+/// the second one selects more instead.
 ///
 /// egui counts the clicks at one place, whatever is there. The first item of a folder that a
 /// double click opened is often at the same place, so the next double click would be the clicks
@@ -881,33 +882,84 @@ fn double_clicked(
     if !resp.clicked_by(Primary) {
         return false;
     }
-    // After a frame that took long, the next one gets several clicks, and `resp` is about the last.
-    // Those before it count as well if they were at the same place.
-    let up = |e: &Event| match e {
-        Event::PointerButton {
-            pos,
-            button: Primary,
-            pressed: false,
-            ..
-        } => Some(*pos),
-        _ => None,
-    };
-    let ups: Vec<Pos2> = ui.input(|i| i.events.iter().rev().filter_map(up).collect());
+    // After a frame that took long, the next one gets several clicks, and `resp` is about all of them
+    // as if they were at the last place. So those before the last one count for what was there on the
+    // screen.
+    let (events, end, now) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos(), i.time));
     let near = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let here = |pos: &&Pos2| resp.rect.contains(**pos) && pos.distance(ups[0]) < near;
-    let together = ups.iter().take_while(here).count().max(1);
+    let last_one = events
+        .iter()
+        .rposition(|e| matches!(e, Event::PointerButton { .. }));
+    let (mut clicks, mut in_a_row, mut plain) = (0, true, true);
+    for (i, event) in events.iter().enumerate() {
+        let Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        } = event
+        else {
+            continue;
+        };
+        if *button == Primary && *pressed {
+            continue;
+        }
+        let near = end.is_some_and(|end| pos.distance(end) < near);
+        let there = || Some(i) == last_one || under(ui.ctx(), *pos) == Some(resp.id);
+        if *button == Primary && near && there() {
+            clicks += 1;
+            plain = !modifiers.ctrl && !modifiers.shift && !modifiers.command;
+        } else {
+            (clicks, in_a_row) = (0, false);
+        }
+    }
+    let last = last_click.take();
+    if clicks == 0 {
+        return false;
+    }
     // (egui starts again after a click elsewhere in the window)
-    let again = resp.double_clicked() || resp.triple_clicked();
-    let clicks = if again { together } else { 1 };
-    let now = ui.input(|i| i.time);
+    if !resp.double_clicked() && !resp.triple_clicked() {
+        (clicks, in_a_row) = (1, false);
+    }
     let limit = crate::ui::theme::double_click_time(ui.ctx());
-    let in_a_row = again && together >= ups.len();
-    let before = match last_click.take() {
+    let before = match last {
         Some((last, at, clicks)) if in_a_row && last == target && now - at < limit => clicks,
         _ => 0,
     };
     *last_click = Some((target.into(), now, before + clicks));
-    before < 2 && before + clicks >= 2
+    plain && before < 2 && before + clicks >= 2
+}
+
+/// What egui takes a click at `pos` for: the nearest widget that was drawn there.
+fn under(ctx: &egui::Context, pos: Pos2) -> Option<Id> {
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let (mut far, mut nearest) = (ctx.global_style().interaction.interact_radius, None);
+    ctx.viewport(|v| {
+        let widgets = |layer: &egui::LayerId| v.prev_pass.widgets.get_layer(*layer);
+        for widget in layers.iter().flat_map(widgets) {
+            let away = widget.interact_rect.distance_to_pos(pos);
+            // (the last one is on top)
+            if widget.enabled && widget.sense.interactive() && away <= far {
+                (far, nearest) = (away, Some(widget.id));
+            }
+        }
+    });
+    nearest
+}
+
+/// Open `e` if this was the second click on it, unless the first one did.
+fn open_on_double_click(ui: &Ui, sh: &mut Shared, tab: &mut Tab, e: &Entry, resp: &Response) {
+    let open = match sh.cfg.click_mode {
+        ClickMode::Double => true,
+        ClickMode::SingleFolders => !e.is_dir(),
+        ClickMode::Single => false,
+    };
+    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && open {
+        sh.act(Action::Open {
+            path: e.path.clone(),
+            dest: Destination::CurrentTab,
+        });
+    }
 }
 
 /// Handle clicks, double-clicks, middle-clicks, context menu, drag source and folder drop
@@ -948,21 +1000,7 @@ pub fn item_interact(
             }
         }
     }
-    let plain = !mods.ctrl && !mods.shift && !mods.command;
-    // (clicks that select more count too, but don't open anything)
-    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && plain {
-        let open = match sh.cfg.click_mode {
-            ClickMode::Double => true,
-            ClickMode::SingleFolders => !e.is_dir(),
-            ClickMode::Single => false,
-        };
-        if open {
-            sh.act(Action::Open {
-                path: e.path.clone(),
-                dest: Destination::CurrentTab,
-            });
-        }
-    }
+    open_on_double_click(ui, sh, tab, e, resp);
     if resp.middle_clicked() && e.is_dir() {
         sh.act(Action::Open {
             path: e.path.clone(),
