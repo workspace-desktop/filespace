@@ -441,7 +441,13 @@ fn compress_with(
     };
     let check = WriteCheck::start(archive.parent().unwrap_or(dest_dir));
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
-    let result = run_plans(&plans, cancel, clear, true).and_then(|()| {
+    let result = run_plans(&plans, cancel, clear, true).and_then(|made| {
+        let taken = || {
+            let name = dest_name.to_string_lossy();
+            format!("{name}: {}", super::ops_ident::TAKEN)
+        };
+        // (7-Zip has made it by itself)
+        let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
         let whole = check.finish().map_err(|e| {
             let why = super::ops::io_msg(&e);
             format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
@@ -450,7 +456,18 @@ fn compress_with(
         if placed.is_err() && own.is_err() {
             let _ = fs::remove_file(&archive);
         }
-        placed
+        let placed = placed?;
+        // Until now, someone else who may write to the folder can have put something else in its place. (With FUSE,
+        // a file can have a number for each of its names.)
+        let now = file_at(&placed);
+        if now == Some(made) || now.is_some() && super::ops_ident::is_fuse(&placed) {
+            return Ok(placed);
+        }
+        // Their file stays theirs. But a link doesn't get the name: it could lead to one that only the user can read.
+        if now.is_none() && rename_noreplace(&placed, &archive).is_ok() {
+            let _ = fs::remove_file(&archive);
+        }
+        Err(taken())
     });
     if let Ok((_, made)) = &own {
         remove_temp_dir(&tmp, *made);
@@ -1424,20 +1441,20 @@ enum ToolErr {
 /// Try `plans` in order until one succeeds; `reset` undoes partial output between attempts.
 /// The next plan is tried only after a tool could not run or could not read the format,
 /// unless `any_failure` (then after every failure). Returns the final failure's message, or
-/// the first one's when every tool merely could not run or read the archive.
+/// the first one's when every tool merely could not run or read the archive. For the file, see [`run_tool`].
 fn run_plans(
     plans: &[Plan],
     cancel: &AtomicBool,
     reset: impl Fn(),
     any_failure: bool,
-) -> Result<(), String> {
+) -> Result<Option<FileId>, String> {
     let mut first_err = None;
     for (i, p) in plans.iter().enumerate() {
         if i > 0 {
             reset();
         }
         match run_tool(p, cancel) {
-            Ok(()) => return Ok(()),
+            Ok(made) => return Ok(made),
             Err(ToolErr::Canceled) => return Err(CANCELED.into()),
             Err(ToolErr::NotRun(e) | ToolErr::Unsupported(e)) => {
                 first_err.get_or_insert(e);
@@ -1474,10 +1491,19 @@ fn only_unsupported(tool: &str, lines: &[&str], truncated: bool) -> bool {
     lines.iter().any(|l| NOT_AN_ARCHIVE.contains(l))
 }
 
-/// Run one tool, and make the file for its output, if it gets one.
-fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
+/// The number of a drive, and that of a file on it.
+type FileId = (u64, u64);
+
+/// Which file is called `p`. A link isn't one.
+fn file_at(p: &Path) -> Option<FileId> {
+    let now = super::ops_ident::look_anew(p).ok();
+    now.filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()))
+}
+
+/// Run one tool, and make the file for its output, if it gets one. Returns which one that is.
+fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<Option<FileId>, ToolErr> {
     let Some(out) = &plan.stdout else {
-        return run_with(plan, None, cancel);
+        return run_with(plan, None, cancel).map(|()| None);
     };
     let failed = |e: String| {
         let name = out.file_name().unwrap_or_default().to_string_lossy();
@@ -1487,18 +1513,14 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
     let result = run_with(plan, Some(&file), cancel);
     // Someone else who may write to that folder can have put something else in its place. That is left alone,
     // and doesn't count as what the program has made.
-    let id = |m: fs::Metadata| (m.dev(), m.ino());
-    let now = super::ops_ident::look_anew(out).ok().map(id);
-    let is_there = now.is_some() && now == file.metadata().ok().map(id);
-    if result.is_err() && is_there {
+    let made = file.metadata().map(|m| (m.dev(), m.ino())).ok();
+    let made = made.filter(|made| file_at(out) == Some(*made));
+    if result.is_err() && made.is_some() {
         let _ = fs::remove_file(out);
     }
     result?;
-    if is_there {
-        Ok(())
-    } else {
-        Err(failed(super::ops_ident::TAKEN.into()))
-    }
+    made.map(Some)
+        .ok_or_else(|| failed(super::ops_ident::TAKEN.into()))
 }
 
 /// Run one tool in its own session, polling for exit and killing its process group on cancel.
@@ -2853,6 +2875,12 @@ mod tests {
         assert!(names(&private).is_empty() && names(&d.join("moved")).is_empty());
         fs::remove_file(out.join(names(&out).iter().find(link).unwrap())).unwrap();
 
+        // Someone else puts a link in the place of the archive.
+        let taken = Err("a.zip: Another item has taken its place".into());
+        tools.sevenz = sevenz("ln -s \"$d/file\" \"$to\"");
+        assert_eq!(compress(&tools, ArchiveFormat::Zip, &no), taken);
+        assert_eq!(names(&out), ["a (2).zip", "a.zip"]);
+
         // It is canceled, and a server still makes files that the program had asked for.
         tools.sevenz = sevenz(
             "setsid sh -c 'while kill -0 $0; do :; done\n\
@@ -2873,6 +2901,54 @@ mod tests {
             assert_eq!(canceled, Err(CANCELED.into()));
         });
         assert_eq!(names(&out), ["a (2).zip", "a.zip"]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Someone else puts something in the place of the archive right before it gets its name.
+    #[test]
+    fn only_the_archive_that_was_made_gets_its_name() {
+        use crate::fs::ops_ident::tests::{OUTDATED, stand_in};
+        let d = fs::canonicalize(tmpdir("swapped")).unwrap();
+        let [file, link] = ["file", "link"].map(|name| d.join(name));
+        fs::write(&file, "x").unwrap();
+        std::os::unix::fs::symlink("file", &link).unwrap();
+        // With sshfs, a file has a number for each of its names. So another one is no sign there, but a link is.
+        // Their file stays where it is, a link doesn't.
+        let sevenz = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done; echo new > \"$to\"";
+        let sevenz = Tools {
+            sevenz: program(&d, "7z", sevenz),
+            ..Default::default()
+        };
+        let zip = Tools {
+            zip: program(&d, "zip", "echo new"),
+            ..Default::default()
+        };
+        for (name, tools) in [("7z", sevenz), ("zip", zip)] {
+            for (kind, theirs, is_noticed, stays) in [
+                ("ext4", &file, true, true),
+                ("ext4", &link, true, false),
+                ("fuse.sshfs", &file, false, true),
+                ("fuse.sshfs", &link, true, false),
+            ] {
+                let case = format!("{name} {kind} {}", theirs.is_symlink());
+                let out = d.join(&case);
+                fs::create_dir(&out).unwrap();
+                stand_in(out.clone(), kind);
+                let to = out.join("a.zip");
+                let theirs = (to.clone(), theirs.clone(), usize::MAX);
+                OUTDATED.lock().unwrap().push(theirs);
+                let (files, no) = ([file.clone()], AtomicBool::new(false));
+                let made = compress_with(&tools, &files, &to, ArchiveFormat::Zip, &no);
+                let error = "a.zip: Another item has taken its place";
+                let expected = if is_noticed {
+                    Err(error.into())
+                } else {
+                    Ok(to)
+                };
+                assert_eq!(made, expected, "{case}");
+                assert_eq!(names(&out).len(), usize::from(stays), "{case}");
+            }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
