@@ -620,6 +620,23 @@ fn a_launcher_starts_its_program() {
         assert!(!looks(&path, &mut app), "{name}");
         assert_eq!(arrives(&opened).as_deref(), path.to_str());
     }
+
+    // One that wants a terminal asks again once there is none: it can still be opened.
+    app.open_file(&launcher, true);
+    let (file, ..) = asked(&mut app).expect("no question");
+    app.execute(&ctx, run(file, true));
+    assert!(arrives(&ran).is_some());
+    app.open_file(&launcher, true);
+    assert!(asked(&mut app).is_none() && arrives(&ran).is_some());
+    // SAFETY: this process runs only this test, and nothing in it reads the environment now
+    unsafe {
+        std::env::set_var("PATH", dir.as_os_str());
+        std::env::remove_var("TERMINAL");
+    }
+    app.open_file(&launcher, true);
+    assert!(asked(&mut app).is_some());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!ran.exists() && app.toasts.is_empty());
 }
 
 #[test]
