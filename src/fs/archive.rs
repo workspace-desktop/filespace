@@ -1537,7 +1537,16 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let mut cmd = Command::new(&plan.argv[0]);
     cmd.args(&plan.argv[1..]).stderr(Stdio::piped());
     // Somebody can have set options for their own commands there, which leave something out or keep quiet about it.
-    for options in ["ZIP", "ZIPOPT", "UNZIP", "UNZIPOPT", "TAR_OPTIONS"] {
+    for options in [
+        "ZIP",
+        "ZIPOPT",
+        "UNZIP",
+        "UNZIPOPT",
+        "TAR_OPTIONS",
+        "TAR_READER_OPTIONS", // (bsdtar)
+        "TAR_WRITER_OPTIONS",
+        "RARINISWITCHES",
+    ] {
         cmd.env_remove(options);
     }
     cmd.stdin(match &plan.stdin {
@@ -1578,6 +1587,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
+        let mut cut = None;
         if let Some(e) = stderr.as_mut() {
             loop {
                 let start = buf.len();
@@ -1590,13 +1600,18 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
                 if is_zip && !buf[start..].trim_ascii_start().starts_with(b"zip ") {
                     buf.truncate(start);
                 }
+                // zip only warns if it couldn't read a file to its end, or if that was changed meanwhile.
+                let said = String::from_utf8_lossy(&buf[start..]);
+                if is_zip && said.contains("file size changed while zipping") {
+                    cut.get_or_insert(said.into_owned());
+                }
                 if buf.len() > 16 * 1024 {
                     buf.drain(..buf.len() - 8 * 1024);
                     truncated = true;
                 }
             }
         }
-        (buf, truncated)
+        (buf, truncated, cut)
     });
     let pid = child.id() as libc::pid_t;
     let mut delay = Duration::from_millis(5);
@@ -1618,19 +1633,18 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     };
-    let (err, truncated) = reader.join().unwrap_or_default();
+    let (err, truncated, cut) = reader.join().unwrap_or_default();
     let code = status.code();
     // unzip and 7-Zip use exit code 1 for non-fatal warnings. (But if 7-Zip makes an archive, that is about
     // files that it couldn't read and has left out.)
     let warning_ok = code == Some(1)
         && plan.argv.get(1).is_none_or(|arg| arg != "a")
         && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
-    let text = String::from_utf8_lossy(&err);
-    // zip only warns if it couldn't read a file to its end, or if that was changed meanwhile.
-    let is_cut = is_zip && text.contains("file size changed while zipping");
-    if (status.success() || warning_ok) && !is_cut {
-        return Ok(());
-    }
+    let text = match cut {
+        None if status.success() || warning_ok => return Ok(()),
+        Some(line) if status.success() => line,
+        _ => String::from_utf8_lossy(&err).into_owned(),
+    };
     let lines: Vec<&str> = text
         .lines()
         // ("zip warning: …")
@@ -3182,10 +3196,11 @@ mod tests {
                 }
             }
         }
-        // zip only warns, among the names of all files.
-        let says = |line: &str| {
+        // zip only warns, among the names of all files and other warnings.
+        let says = |line: &str, end: &str| {
             let script = format!(
-                "for n in $(seq 3000); do echo \"  adding: $n (stored 0%)\"; [ $n != 9 ] || {line}; done >&2"
+                "for n in $(seq 3000); do echo \"  adding: $n (stored 0%)\"; echo \"zip warning: ignoring FIFO: $n\"; \
+                 [ $n != 9 ] || {line}; done >&2; {end}"
             );
             let zip = program(&d, "zip", &script);
             let tools = Tools {
@@ -3197,15 +3212,27 @@ mod tests {
         let warning =
             "printf '\\tzip warning:  file size changed while zipping zip\\n (stored 0%%)\\n'";
         let error = "zip: file size changed while zipping zip";
-        assert_eq!(says(warning), Err(error.into()));
+        assert_eq!(says(warning, ""), Err(error.into()));
+        let full = "echo 'zip I/O error: No space left on device' >&2; exit 14";
+        let error = says(warning, full).unwrap_err();
+        assert!(error.ends_with("; No space left on device"), "{error}");
         assert!(names(&d.join("out")).is_empty());
-        assert_eq!(says("echo"), Ok(d.join("out/a.zip")));
+        assert_eq!(says("echo", ""), Ok(d.join("out/a.zip")));
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
     fn options_from_the_environment_are_not_used() {
-        let options = ["ZIP", "ZIPOPT", "UNZIP", "UNZIPOPT", "TAR_OPTIONS"];
+        let options = [
+            "ZIP",
+            "ZIPOPT",
+            "UNZIP",
+            "UNZIPOPT",
+            "TAR_OPTIONS",
+            "TAR_READER_OPTIONS",
+            "TAR_WRITER_OPTIONS",
+            "RARINISWITCHES",
+        ];
         if options.iter().any(|name| std::env::var_os(name).is_none()) {
             // (they are only set for a process of its own)
             let test = "fs::archive::tests::options_from_the_environment_are_not_used";
@@ -3218,8 +3245,11 @@ mod tests {
             return;
         }
         let d = tmpdir("options");
-        let is_free = "[ -z \"$ZIP$ZIPOPT$UNZIP$UNZIPOPT$TAR_OPTIONS\" ]";
-        let plan = Plan::new(&program(&d, "tar", is_free).unwrap(), &[]);
+        let is_free = format!(
+            "[ -z \"{}\" ]",
+            options.map(|name| format!("${name}")).concat()
+        );
+        let plan = Plan::new(&program(&d, "tar", &is_free).unwrap(), &[]);
         assert_eq!(run_with(&plan, None, &AtomicBool::new(false)), Ok(()));
         fs::remove_dir_all(&d).unwrap();
     }
