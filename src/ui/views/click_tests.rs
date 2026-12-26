@@ -188,15 +188,16 @@ fn a_window_that_was_busy_gets_both_clicks_at_once() {
             // two others, too late for this one
             (500., vec![on_file], &[]),
             (500.5, vec![on_file; 2], once),
-            // Clicks elsewhere before the last ones don't count for these.
+            // Each click counts for what it was on.
             (600., vec![on_folder, on_file, on_file], once),
-            (700., vec![on_file, on_file, on_folder], &[]),
-            (800., vec![on_file, on_file, below], &[]),
+            (700., vec![on_file, on_file, on_folder], once),
+            (800., vec![on_file, on_file, below], once),
             (900., vec![on_file], &[]),
-            (900.1, vec![on_file, on_folder], &[]),
-            (900.2, vec![on_file], &[]),
+            (900.1, vec![on_folder, on_file], &[]),
+            (900.2, vec![on_file, on_folder], once),
+            (900.3, vec![on_file], &[]),
             (1000., vec![on_file], &[]),
-            (1000.1, vec![on_folder, on_folder, on_file], &[]),
+            (1000.1, vec![on_folder, on_folder, on_file], &[&folder]),
         ] {
             view.time = Some(time);
             view.frame(clicks.into_iter().flat_map(click).collect());
@@ -214,7 +215,10 @@ fn a_window_that_was_busy_gets_both_clicks_at_once() {
             "{mode:?}"
         );
         view.time = Some(1100.);
-        view.frame([last, last, first].into_iter().flat_map(click).collect());
+        view.frame([last, first].into_iter().flat_map(click).collect());
         view.opened(&[]);
+        view.time = Some(1200.);
+        view.frame([last, last, first].into_iter().flat_map(click).collect());
+        view.opened(&[&folder]);
     }
 }

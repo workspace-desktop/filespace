@@ -75,6 +75,8 @@ First public version (0.1.0), not yet tagged.
   backup instead of the defaults.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
+- When the computer is slow for a moment, a quick drag takes the file it began on, and Delete
+  the one that was selected when the key was pressed.
 - Media files can no longer make the playback process connect to the web by themselves.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and

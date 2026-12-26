@@ -1,0 +1,438 @@
+//! Hands egui one press at a time, however many come in one frame.
+//!
+//! What happens in a frame is seen together: a press is given to what is under the pointer at the
+//! end of it, and Delete takes what is selected at the end of it. After a slow frame, that can be
+//! another file than the user meant. So each press and each release gets a pass of its own, as if
+//! the computer had been fast enough. Only the last pass is painted, though, and the user meant
+//! what was on the screen. So the rest of a frame is forgotten once a question or a menu opens, or
+//! once something else is under the pointer than was there on the screen.
+
+use egui::{Context, DragAndDrop, Event, FullOutput, Id, LayerId, RawInput, WidgetRect};
+use std::num::NonZeroUsize;
+
+/// Enough for eight clicks. What is still left then comes with the next frame.
+const MAX_PASSES: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
+#[derive(Default)]
+pub struct Presses {
+    /// The events that no pass has seen yet, with what the screen had under the pointer when its
+    /// button was pressed or let go.
+    waiting: Vec<(Event, Option<Id>)>,
+    /// All of a frame goes to one pass.
+    together: bool,
+    /// The last pass had a press. What that opened gets the keyboard only in the next one.
+    pressed: bool,
+    /// No events were left for this pass: something else asked for it, such as a new layout.
+    again: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The button is pressed or let go.
+    Click,
+    Command,
+    /// Letters are typed. They don't need a pass for each,
+    Text,
+    /// nor does a key for each repeat while it is held.
+    Held,
+}
+
+impl egui::Plugin for Presses {
+    fn debug_name(&self) -> &'static str {
+        "presses"
+    }
+
+    fn setup(&mut self, ctx: &Context) {
+        ctx.options_mut(|o| o.max_passes = MAX_PASSES);
+    }
+
+    fn input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        let pass = ctx.current_pass_index();
+        self.again = pass > 0 && self.waiting.is_empty();
+        if self.again {
+            // (egui must know that this is the last one, or it leaves out what is painted)
+            ctx.options_mut(|o| o.max_passes = NonZeroUsize::MIN.saturating_add(pass));
+        }
+        if pass == 0 && self.waiting.is_empty() {
+            self.pressed = false;
+        }
+        let events = std::mem::take(&mut input.events).into_iter();
+        self.waiting.extend(events.map(|e| {
+            let there = under(ctx, &e);
+            (e, there)
+        }));
+        let mut count = self.next(ctx);
+        if self.waiting[..count].iter().any(|e| moved_away(ctx, e)) {
+            // (files that are dragged stay where they are)
+            DragAndDrop::clear_payload(ctx);
+            self.forget();
+            count = self.next(ctx);
+        }
+        input.events = self.waiting.drain(..count).map(|(e, _)| e).collect();
+        let press = |e: &Event| matches!(e, Event::PointerButton { .. }) || is_press(e);
+        self.pressed = input.events.iter().any(press);
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        if !self.waiting.is_empty() {
+            ui.ctx().request_discard("more was pressed in this frame");
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn output_hook(&mut self, ctx: &Context, output: &mut FullOutput) {
+        // as without this: a layout gets one more pass, even if it is never content
+        if self.again {
+            output.platform_output.request_discard_reasons.clear();
+            ctx.options_mut(|o| o.max_passes = MAX_PASSES);
+        }
+    }
+}
+
+impl Presses {
+    /// How many events the next pass gets: up to a press or release, and what belongs to it.
+    fn next(&self, ctx: &Context) -> usize {
+        if self.together {
+            return self.waiting.len();
+        }
+        let (in_text, dragging) = (ctx.text_edit_focused(), ctx.dragged_id().is_some());
+        let mut held = ctx.input(|i| i.keys_down.clone());
+        let (mut moved, mut before) = (false, None);
+        for (at, (event, _)) in self.waiting.iter().enumerate() {
+            let after = &self.waiting[at + 1..];
+            let kind = match event {
+                Event::PointerMoved(_) => {
+                    moved = true;
+                    continue;
+                }
+                // (without a pass of its own, egui would miss a drag as quick as that)
+                Event::PointerButton { pressed: false, .. } if moved && !dragging => return at,
+                Event::PointerButton { .. } => Kind::Click,
+                Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                } => {
+                    held.remove(key);
+                    continue;
+                }
+                Event::Key { key, .. } if held.contains(key) => Kind::Held,
+                // (only a held Ctrl+V comes without its key, see `crate::window`)
+                Event::Copy | Event::Cut | Event::Paste(_) => Kind::Held,
+                Event::Key { modifiers, .. }
+                    if !modifiers.alt && matches!(after, [(Event::Text(_), _), ..]) =>
+                {
+                    Kind::Text
+                }
+                Event::Key { .. } => Kind::Command,
+                _ => continue,
+            };
+            let opening = match kind {
+                Kind::Click | Kind::Held => false,
+                Kind::Command => self.pressed,
+                Kind::Text => self.pressed && !in_text,
+            };
+            if opening || before.is_some_and(|k| k != kind) {
+                return at;
+            }
+            match kind {
+                Kind::Click => return at + 1,
+                Kind::Command => {
+                    return at + 1 + after.iter().take_while(|(e, _)| of_key(e)).count();
+                }
+                Kind::Text | Kind::Held => before = Some(kind),
+            }
+        }
+        self.waiting.len()
+    }
+
+    /// Forget what was pressed. (What is let go still counts.)
+    fn forget(&mut self) {
+        self.waiting
+            .retain(|(e, _)| !is_press(e) && !matches!(e, Event::Text(_)));
+    }
+}
+
+/// Does this come with the key before it?
+fn of_key(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Text(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+            | Event::Key { pressed: false, .. }
+    )
+}
+
+fn is_press(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::PointerButton { pressed: true, .. }
+            | Event::Key { pressed: true, .. }
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste(_)
+    )
+}
+
+/// Would this press, or this drop, be for something else than was there on the screen?
+fn moved_away(ctx: &Context, (event, there): &(Event, Option<Id>)) -> bool {
+    under(ctx, event) != *there && (is_press(event) || DragAndDrop::has_any_payload(ctx))
+}
+
+/// What is under the pointer when its button is pressed or let go.
+fn under(ctx: &Context, event: &Event) -> Option<Id> {
+    let Event::PointerButton { pos, .. } = event else {
+        return None;
+    };
+    let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let here = |w: &&WidgetRect| w.sense.interactive() && w.interact_rect.contains(*pos);
+    ctx.viewport(|v| {
+        let widgets = &v.prev_pass.widgets;
+        let mut top = layers.iter().rev();
+        top.find_map(|layer| Some(widgets.get_layer(*layer).filter(here).last()?.id))
+    })
+}
+
+/// Whether all events of a frame go `together` to one pass, as egui does it: for a question or a
+/// menu, where one press can't hit what another one brings up.
+pub fn together(ctx: &Context, together: bool) {
+    ctx.with_plugin(|p: &mut Presses| p.together = together);
+}
+
+/// Whether there is more to come in this frame.
+pub fn waiting(ctx: &Context) -> bool {
+    ctx.with_plugin(|p: &mut Presses| !p.waiting.is_empty()) == Some(true)
+}
+
+/// Forget what was pressed in this frame and no pass has seen yet.
+pub fn forget(ctx: &Context) {
+    ctx.with_plugin(Presses::forget);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Key, Modifiers, PointerButton, Pos2, Rect, Sense, pos2, vec2};
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn with_alt(mut event: Event) -> Event {
+        if let Event::Key { modifiers, .. } = &mut event {
+            *modifiers = Modifiers::ALT;
+        }
+        event
+    }
+
+    fn context() -> Context {
+        let ctx = Context::default();
+        ctx.add_plugin(Presses::default());
+        ctx
+    }
+
+    fn frame(ctx: &Context, events: Vec<Event>, ui: impl FnMut(&mut egui::Ui)) {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, ui).textures_delta.clear();
+    }
+
+    /// The passes that these events get in a frame (`-` has none): Move, Drag (further than a click
+    /// may), Gone, Press and Release of the button, keys (`a` pressed, `A` let go, `!` with Alt),
+    /// Text, `+` for Copy and `^` for modifiers.
+    fn passes(ctx: &Context, events: &str) -> String {
+        let events = events.chars().map(|c| match c {
+            'M' => Event::PointerMoved(Pos2::ZERO),
+            'D' => Event::PointerMoved(pos2(0., 50.)),
+            'G' => Event::PointerGone,
+            'P' | 'R' => button(Pos2::ZERO, c == 'P'),
+            'T' => Event::Text("t".into()),
+            '+' => Event::Copy,
+            '^' => Event::ModifiersChanged(Modifiers::NONE),
+            '!' => with_alt(key(Key::Num1, true)),
+            _ => {
+                let name = c.to_uppercase().to_string();
+                key(Key::from_name(&name).unwrap(), c.is_lowercase())
+            }
+        });
+        let mut passes = Vec::new();
+        frame(ctx, events.collect(), |ui| {
+            let name = |e: &Event| match e {
+                Event::PointerMoved(to) if *to == Pos2::ZERO => 'M',
+                Event::PointerMoved(_) => 'D',
+                Event::PointerGone => 'G',
+                Event::PointerButton { pressed: true, .. } => 'P',
+                Event::PointerButton { .. } => 'R',
+                Event::Text(_) => 'T',
+                Event::Copy => '+',
+                Event::ModifiersChanged(_) => '^',
+                Event::Key { modifiers, .. } if modifiers.alt => '!',
+                Event::Key { key, pressed, .. } => {
+                    let name = key.name().chars().next().unwrap();
+                    if *pressed {
+                        name.to_ascii_lowercase()
+                    } else {
+                        name
+                    }
+                }
+                other => panic!("{other:?}"),
+            };
+            ui.interact(Rect::EVERYTHING, Id::new("here"), Sense::click_and_drag());
+            let seen: String = ui.input(|i| i.events.iter().map(name).collect());
+            passes.push(if seen.is_empty() { "-".into() } else { seen });
+        });
+        passes.join(" ")
+    }
+
+    #[test]
+    fn a_pass_has_one_press() {
+        for (events, expected) in [
+            ("", "-"),
+            ("MMM", "MMM"),
+            // a click, a double click and a drag
+            ("MPRM", "MP R M"),
+            ("PRMPR", "P R MP R"),
+            ("PMDRMG", "P MD R MG"),
+            ("MGR", "MG R"),
+            // Ctrl counts for the click it was held for
+            ("^PR^", "^P R ^"),
+            ("P^R", "P ^R"),
+            // what a press opens is there before the next key
+            ("aAbB", "aA - bB"),
+            ("a+AbB", "a+A - bB"),
+            ("!TPR", "!T P R"),
+            ("PRa", "P R - a"),
+            // typing
+            ("aTAbTBcTC", "aTAbTBcTC"),
+            ("aTbTABc", "aTbTAB - c"),
+            ("aTPR", "aT P R"),
+            ("PRaTbT", "P R - aTbT"),
+        ] {
+            let ctx = context();
+            passes(&ctx, "");
+            assert_eq!(passes(&ctx, events), expected);
+            assert!(!waiting(&ctx));
+        }
+        // a key is held on, let go and pressed again
+        let ctx = context();
+        assert_eq!(passes(&ctx, "a"), "a");
+        assert_eq!(passes(&ctx, "aaab"), "aaa - b");
+        assert_eq!(passes(&ctx, "aTcTAa"), "aT - cTA - a");
+        assert_eq!(passes(&ctx, "++"), "++");
+        // a drag that goes on
+        assert_eq!(passes(&ctx, "PD"), "P D");
+        assert_eq!(passes(&ctx, "MDR"), "MDR");
+        // as egui does it
+        together(&ctx, true);
+        assert_eq!(passes(&ctx, "PRMPRc"), "PRMPRc");
+        together(&ctx, false);
+        assert_eq!(passes(&ctx, "PR"), "P R");
+    }
+
+    #[test]
+    fn what_is_left_after_many_passes_comes_with_the_next_frame() {
+        let ctx = context();
+        passes(&ctx, "");
+        assert_eq!(passes(&ctx, &"PR".repeat(10)), ["P R"; 8].join(" "));
+        assert!(waiting(&ctx));
+        assert!(ctx.has_requested_repaint());
+        assert_eq!(passes(&ctx, "M"), "P R P R M");
+        assert!(!waiting(&ctx));
+        assert_eq!(passes(&ctx, &"P".repeat(17)), ["P"; 16].join(" "));
+        forget(&ctx);
+        assert_eq!(passes(&ctx, "R"), "R");
+    }
+
+    #[test]
+    fn a_new_layout_gets_one_more_pass() {
+        let ctx = context();
+        let click = [button(Pos2::ZERO, true), button(Pos2::ZERO, false)];
+        for (events, count) in [(vec![], 2), (click.to_vec(), 3), (vec![], 2)] {
+            let mut discarded = Vec::new();
+            frame(&ctx, events, |ui| {
+                ui.ctx().request_discard("never content");
+                discarded.push(ui.ctx().will_discard());
+            });
+            let last = discarded.pop();
+            assert_eq!((discarded, last), (vec![true; count - 1], Some(false)));
+        }
+    }
+
+    #[test]
+    fn a_press_is_for_what_was_on_the_screen() {
+        let ctx = context();
+        // three rows, and a click on `a` turns them around
+        let mut rows = ["a", "b", "c"];
+        let at = |row: usize| pos2(20., 10. + 20. * row as f32);
+        let mut done = String::new();
+        let mut draw = |events: Vec<Event>| {
+            let mut turn = false;
+            frame(&ctx, events, |ui| {
+                for (i, row) in rows.iter().enumerate() {
+                    let rect = Rect::from_center_size(at(i), vec2(40., 20.));
+                    let response = ui.interact(rect, Id::new(row), Sense::click_and_drag());
+                    if response.clicked() {
+                        done += row;
+                        turn |= *row == "a";
+                    }
+                    if response.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), ());
+                    }
+                    if response.dnd_release_payload::<()>().is_some() {
+                        done += "+";
+                        done += row;
+                    }
+                }
+                if ui.input(|i| i.key_pressed(Key::Delete)) {
+                    done += "!";
+                }
+                if std::mem::take(&mut turn) {
+                    rows.reverse();
+                }
+            });
+            std::mem::take(&mut done)
+        };
+        // (with a frame after it, as egui asks for)
+        let mut draw = |events: &[&[Event]]| {
+            let done = draw(events.concat());
+            assert_eq!(draw(vec![]), "");
+            done
+        };
+        let click = |row| [button(at(row), true), button(at(row), false)];
+        let delete = [key(Key::Delete, true), key(Key::Delete, false)];
+        let drag = |from, to| {
+            let [press, release] = [button(at(from), true), button(at(to), false)];
+            [press, Event::PointerMoved(at(to)), release]
+        };
+        draw(&[]);
+        assert_eq!(draw(&[&click(1), &delete]), "b!");
+        // the second click is for `a` as well, and turns the rows back
+        assert_eq!(draw(&[&click(0), &click(0), &delete]), "aa!");
+        assert_eq!(draw(&[&click(0), &click(1), &click(0), &delete]), "ab");
+        assert_eq!(draw(&[&click(0), &click(1), &delete]), "cb!");
+        // nothing is dropped on what has only moved there
+        assert_eq!(draw(&[&drag(0, 1), &delete]), "+b!");
+        assert_eq!(draw(&[&click(2), &drag(1, 0), &delete]), "a");
+        assert_eq!(draw(&[&click(1), &drag(1, 0), &delete]), "b+a!");
+        assert!(!egui::DragAndDrop::has_any_payload(&ctx));
+    }
+}

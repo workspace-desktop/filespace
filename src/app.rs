@@ -241,6 +241,7 @@ impl CockpitApp {
             started: Instant::now(),
             reported_ready: false,
         };
+        ctx.add_plugin(ui::presses::Presses::default());
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
         if egui_fonts {
@@ -1585,13 +1586,16 @@ impl CockpitApp {
         if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
             return;
         }
-        let jobs = self.ops.jobs();
-        if !jobs
-            .iter()
-            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
-        {
+        if !self.job_asks() {
             self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
+    }
+
+    /// Does a job wait for an answer, for example about a name conflict?
+    fn job_asks(&self) -> bool {
+        let jobs = self.ops.jobs();
+        jobs.iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
     }
 
     /// Execute actions emitted during drawing (actions may enqueue more actions).
@@ -2535,6 +2539,7 @@ impl CockpitApp {
     fn dialog_open(&self, ctx: &egui::Context) -> bool {
         self.popup.is_some()
             || self.drop_menu.is_some()
+            || self.job_asks()
             || egui::Popup::is_any_open(ctx)
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
@@ -3220,7 +3225,10 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
-        self.process_events();
+        // (what is still to come in this frame was meant for the files as they are)
+        if !ui::presses::waiting(&ctx) {
+            self.process_events();
+        }
         self.refresh_mounts();
         self.refresh_templates(false);
         self.refresh_scripts();
@@ -3296,7 +3304,10 @@ impl eframe::App for CockpitApp {
             }
         }
         self.recompute_visible();
-        if let Some(dnd) = &self.native_dnd {
+        // (while more is to come, the button may be down for something else by now)
+        if let Some(dnd) = &self.native_dnd
+            && !ui::presses::waiting(&ctx)
+        {
             dnd.update(&ctx);
         }
 
@@ -3424,6 +3435,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
+        if self.dialog_open(&ctx) {
+            ui::presses::forget(&ctx);
+        }
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Cockpit", self.ws.tab().location.display());
@@ -3456,6 +3470,7 @@ impl eframe::App for CockpitApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
+        ui::presses::together(ctx, self.dialog_open(ctx));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3692,3 +3707,7 @@ mod refresh_tests;
 #[cfg(test)]
 #[path = "app/program_tests.rs"]
 mod program_tests;
+
+#[cfg(test)]
+#[path = "app/press_tests.rs"]
+mod press_tests;

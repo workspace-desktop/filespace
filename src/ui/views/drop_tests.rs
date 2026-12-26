@@ -40,6 +40,7 @@ impl DropView {
         let file = dir.join("b");
         std::fs::write(&file, "").unwrap();
         let ctx = Context::default();
+        ctx.add_plugin(crate::ui::presses::Presses::default());
         crate::ui::install_fonts(&ctx);
         let cfg = Config {
             drop_action: DropChoice::Move,
@@ -127,35 +128,9 @@ impl DropView {
         out
     }
 
-    pub(super) fn row(&mut self, path: &Path) -> Rect {
-        if self.tab.prefs.mode != ViewMode::Columns {
-            return self
-                .ctx
-                .read_response(Id::new(("row", self.tab.id, path)))
-                .unwrap()
-                .rect;
-        }
-        // Columns uses automatic widget IDs. Hover the rendered label to read
-        // its row bounds without duplicating the column layout in the test.
-        let name = path.file_name().unwrap().to_str().unwrap();
-        let label = self
-            .frame(vec![])
-            .shapes
-            .into_iter()
-            .find_map(|s| match s.shape {
-                egui::Shape::Text(t) if t.galley.text() == name => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .unwrap();
-        self.frame(vec![Event::PointerMoved(label)]);
-        let ids = self.ctx.interaction_snapshot(|s| s.hovered.clone());
-        ids.into_iter()
-            .filter_map(|id| self.ctx.read_response(id))
-            .find(|r| r.sense.senses_drag())
-            .unwrap()
-            .rect
+    pub(super) fn row(&self, path: &Path) -> Rect {
+        let id = Id::new(("row", self.tab.id, path));
+        self.ctx.read_response(id).unwrap().rect
     }
 }
 
@@ -320,6 +295,55 @@ fn arrangement_drags_only_dispatch_the_chosen_drop_action() {
                     "{mode:?}: {actions:?}"
                 );
             }
+        }
+    }
+}
+
+/// A computer can be so slow for a moment that a whole drag comes in one frame.
+#[test]
+fn a_drag_takes_the_file_it_began_on_wherever_a_frame_ends() {
+    for (mode, sort, free) in [
+        (ViewMode::Details, SortKey::Name, false),
+        (ViewMode::List, SortKey::Name, false),
+        (ViewMode::Grid, SortKey::Name, false),
+        (ViewMode::Tree, SortKey::Name, false),
+        (ViewMode::Columns, SortKey::Name, false),
+        // arranged by hand
+        (ViewMode::Details, SortKey::Manual, false),
+        (ViewMode::List, SortKey::Manual, false),
+        (ViewMode::Grid, SortKey::Manual, false),
+        (ViewMode::Grid, SortKey::Manual, true),
+    ] {
+        let mut view = DropView::new(mode, sort, free);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let (row, to) = (view.row(&file), view.row(&folder).center());
+        // (on its icon)
+        let left = if mode == ViewMode::Tree { 40. } else { 16. };
+        let from = egui::pos2(row.left() + left, row.center().y);
+        let events = [
+            Event::PointerMoved(from),
+            press(from, true),
+            Event::PointerMoved(from + vec2(9., 0.)),
+            Event::PointerMoved(to),
+            press(to, false),
+            Event::PointerMoved(from),
+        ];
+        for ends in 0..1 << (events.len() - 1) {
+            view.tab.selection.clear();
+            view.actions.clear();
+            let mut frame = Vec::new();
+            for (i, event) in events.iter().enumerate() {
+                frame.push(event.clone());
+                if ends & (1 << i) != 0 {
+                    view.frame(std::mem::take(&mut frame));
+                }
+            }
+            view.frame(frame);
+            let actions = view.actions.as_slice();
+            assert!(
+                matches!(actions, [Action::Move { sources, dest_dir }] if sources == std::slice::from_ref(&file) && dest_dir == &folder),
+                "{mode:?}, {sort:?}, {ends:b}: {actions:?}"
+            );
         }
     }
 }
