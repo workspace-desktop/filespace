@@ -772,17 +772,30 @@ fn term_kind(prog: &str) -> TermKind {
     }
 }
 
-/// Gets a file, what `stat` says about it, a folder and a command, which it runs in that folder if
-/// the file is still the same. (The window may take seconds to open, and many are opened by another
-/// process, which can't be handed the open file.) Then it keeps the window open to read what the
-/// command printed, if that is not named [`STAYS`]. Ctrl+C ends the command, not this.
+/// Gets a file, its device, inode and time of change (the nanoseconds by themselves), a folder and a
+/// command, which it runs in that folder if the file is still the same. (The window may take seconds
+/// to open, and many are opened by another process, which can't be handed the open file.) If the
+/// command is the file itself, the one that was compared runs, whatever has its name by then, as far
+/// as the shell can start it under that name (`exec -a`). Then it keeps the window open to read what
+/// the command printed, if that is not named [`STAYS`]. Ctrl+C ends the command, not this.
 const IN_TERMINAL: &str = r#"trap : INT
-if [ "$(stat -Lc '%d %i %Z' -- "$1")" = "$2" ]; then
-    cd -- "$3" && shift 3 && "$@"
-else
-    echo 'The file has changed in the meantime. Open it again to confirm.'
-    false
-fi
+{
+    case $(stat -Lc '%d %i %Z %z' /proc/self/fd/9) in
+    "$2 "*".$3 "*)
+        file=$1
+        cd -- "$4" && shift 4 && if [ "$1" = "$file" ] && (exec -a true true) 2> /dev/null; then
+            shift
+            (exec -a "$file" /proc/self/fd/9 "$@")
+        else
+            "$@" 9<&-
+        fi
+        ;;
+    *)
+        echo 'The file has changed in the meantime. Open it again to confirm.'
+        false
+        ;;
+    esac
+} 9< "$1"
 code=$?
 trap - INT
 case $code in 0) end=Finished ;; *) end="Ended with error code $code" ;; esac
@@ -796,10 +809,13 @@ impl Terminal {
         // The GNOME Console keeps its window open in any case, even after Enter.
         let stays = ["kgx", "gnome-console"].contains(&base_name(&self.base[0]));
         let name = if stays { STAYS } else { "sh" };
-        let argv = self.exec_argv(&["sh", "-c", IN_TERMINAL, name].map(String::from));
+        // (the `sh` of Debian and Ubuntu has no `exec -a`)
+        let shell = find_in_path("bash").map_or("sh", |_| "bash");
+        let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(String::from));
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).arg(&file.path);
         cmd.arg(format!("{} {} {}", file.dev, file.ino, file.ctime));
+        cmd.arg(format!("{:09}", file.ctime_nsec));
         // (some terminals start the command elsewhere, so it goes to the folder by itself as well)
         cmd.arg(folder).args(command);
         cmd.current_dir(folder);
@@ -2706,7 +2722,7 @@ mod tests {
         // (which fails if nothing waits for it)
         let terminal = tmp.path().join("terminal");
         let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = late ] && eval \"$2\" && shift 2\n\
-             [ \"$1\" = -e ] && shift\ncd /\n\
+             [ \"$1\" = -e ] && shift\n[ \"$shell\" ] && shift && set -- \"$shell\" \"$@\"\ncd /\n\
              (trap '' INT; sleep 0.3; echo && echo > \"$OUT.waited\") | \"$@\" > \"$OUT.tmp\" 2>&1\n\
              mv \"$OUT.tmp\" \"$OUT\"\n";
         let output = tmp.path().join("output");
@@ -2769,32 +2785,82 @@ mod tests {
         terminal.run(&command, &gone, &file).unwrap_err();
         std::fs::create_dir(&gone).unwrap();
         std::fs::copy(&script, tmp.path().join("other")).unwrap();
+        let late = |meanwhile: &str, command: &[OsString], folder: &Path, file: &ProgramStamp| {
+            let late = Terminal {
+                base: vec![terminal.base[0].clone(), "late".into(), meanwhile.into()],
+                ..terminal.clone()
+            };
+            late.run(command, folder, file).unwrap();
+            written(&output).unwrap()
+        };
         let changed = "The file has changed in the meantime. Open it again to confirm.\n\n\
                        Ended with error code 1.";
-        for (meanwhile, folder, [dev, ino, ctime], start) in [
-            ("true", &dir, [0, 0, 0], "It runs\n\nFinished."),
-            ("rmdir ../gone", &gone, [0, 0, 0], "sh: "),
-            ("true", &dir, [1, 0, 0], changed),
-            ("true", &dir, [0, 1, 0], changed),
-            ("true", &dir, [0, 0, 1], changed),
-            ("mv ../other ./-start*", &dir, [0, 0, 0], changed),
+        for (meanwhile, folder, [dev, ino, ctime, rest], start) in [
+            ("true", &dir, [0, 0, 0, 0], "It runs\n\nFinished."),
+            ("shell=sh", &dir, [0, 0, 0, 0], "It runs\n\nFinished."),
+            ("rmdir ../gone", &gone, [0, 0, 0, 0], "sh: "),
+            ("true", &dir, [1, 0, 0, 0], changed),
+            ("true", &dir, [0, 1, 0, 0], changed),
+            ("true", &dir, [0, 0, 1, 0], changed),
+            ("true", &dir, [0, 0, 0, 1], changed),
+            ("shell=sh", &dir, [0, 0, 0, 1], changed),
+            ("mv ../other ./-start*", &dir, [0, 0, 0, 0], changed),
         ] {
             let file = ProgramStamp {
                 dev: file.dev + dev,
                 ino: file.ino + ino,
                 ctime: file.ctime + ctime as i64,
+                ctime_nsec: file.ctime_nsec + rest as i64,
                 ..file.clone()
             };
-            let late = Terminal {
-                base: vec![terminal.base[0].clone(), "late".into(), meanwhile.into()],
-                ..terminal.clone()
-            };
-            late.run(&command, folder, &file).unwrap();
-            let text = written(&output).unwrap();
+            let text = late(meanwhile, &command, folder, &file);
             assert!(text.starts_with(start), "{meanwhile}: {text}");
             let runs = [text.contains("It runs"), start.contains("It runs")];
             assert_eq!(runs[0], runs[1], "{meanwhile}: {text}");
         }
+
+        // a program is the one that was compared, even if another file takes its place right after
+        // that, and it is told its own name
+        let program = dir.join("-program $(touch bad)");
+        let stand_ins = tmp.path().join("bin");
+        std::fs::create_dir(&stand_ins).unwrap();
+        let stat = format!(
+            "#!/bin/sh\nPATH=${{PATH#*:}}\nstat \"$@\"\ncd '{}'\nmv another ./-odd*/-program*\n",
+            tmp.path().display()
+        );
+        let another = "#!/bin/sh\necho 'Another one runs'\n";
+        for (file, text) in [
+            (stand_ins.join("stat"), &*stat),
+            (tmp.path().join("another"), another),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // (written by another process, as this one's threads could keep it from being started)
+        let copy = "cp -- \"$(command -v sh)\" \"$1\"";
+        let copied = Command::new("sh")
+            .args(["-c", copy, "sh"])
+            .arg(&program)
+            .status();
+        assert!(copied.unwrap().success());
+        let file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        let itself = format!("{} runs\n\nFinished. Press", program.display());
+        for (meanwhile, command, start) in [
+            (
+                "true",
+                "kill -INT 0; echo no",
+                "\nEnded with error code 130. Press",
+            ),
+            ("true", "echo \"$0 runs\"", &*itself),
+            ("shell=sh", "echo \"$0 runs\"", &*itself),
+            ("PATH=\"$PWD/../bin:$PATH\"", "echo \"$0 runs\"", &*itself),
+            ("mv ./-program* ..", "echo no", "sh: "),
+        ] {
+            let command = [program.clone().into(), "-c".into(), command.into()];
+            let text = late(meanwhile, &command, &dir, &file);
+            assert!(text.starts_with(start), "{meanwhile}: {text}");
+        }
+        assert!(!tmp.path().join("another").exists());
         assert!(!dir.join("bad").exists());
     }
 
