@@ -888,7 +888,8 @@ fn open_with_knows_an_application_that_is_new() {
         let texts = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => {
                 let center = t.visual_bounding_rect().center();
-                Some((t.galley.text().to_owned(), center))
+                let cut = if t.galley.elided { " (cut off)" } else { "" };
+                Some((t.galley.text().to_owned() + cut, center))
             }
             _ => None,
         });
@@ -924,7 +925,13 @@ fn open_with_knows_an_application_that_is_new() {
 
     // in the menu
     let row = find("notes.txt", vec![]);
-    let steps = ["First", "Second", "Third", "Fourth", "Fourth"];
+    let steps = [
+        "First",
+        "Second Image Manipulation Program",
+        "Third",
+        "Fourth",
+        "Fourth",
+    ];
     for (step, new) in steps.into_iter().enumerate() {
         match step {
             2 => {

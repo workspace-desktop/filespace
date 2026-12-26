@@ -152,7 +152,9 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
         }
         Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
             let Some(apps) = ui.data(|d| d.get_temp::<Arc<Vec<DesktopApp>>>(found)) else {
-                // (alone, so that nothing moves away from the pointer when the list comes)
+                // (alone, so that nothing moves away from the pointer when the list comes. And with
+                // room for most names, as the menu stays as wide as it is.)
+                ui.set_min_width(300.0);
                 let text = RichText::new("Looking for applications…").italics();
                 ui.add_enabled(false, Row::new("", text));
                 return;
