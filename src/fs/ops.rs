@@ -2527,7 +2527,8 @@ impl<'a> Runner<'a> {
     /// The last look at `p` before it is removed for good, and where it is by then. sshfs goes by what it
     /// knew up to 20 seconds ago. When a file is opened, it asks the server again, but it forgets the answer
     /// if anything was written to the drive meanwhile, and a link can't be opened. About a new name it has to
-    /// ask, so the item gets a temporary one. ([`Self::put_back`] takes that back.)
+    /// ask, so the item gets a temporary one. ([`Self::put_back`] takes that back.) No empty file reserves
+    /// that name: if the answer of the server gets lost, nobody could tell the item from it.
     fn take(&mut self, p: &Path) -> io::Result<(PathBuf, fs::Metadata)> {
         #[cfg(not(test))]
         use fs::rename;
@@ -3702,8 +3703,10 @@ fn set_times_nofollow(p: &Path, meta: &fs::Metadata) -> io::Result<()> {
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// A free hidden temporary name in `dir` derived from `like`'s file name. (Only ever used
-/// with exclusive creation / no-replace renames, so a race cannot clobber anything.)
+/// A free hidden temporary name in `dir` derived from `like`'s file name. (Used with exclusive creation or
+/// renames that replace nothing, so a race cannot clobber anything. sshfs has no such renames. But the
+/// name has the number of this process in it and the microsecond in which that started, so nobody else
+/// comes to it by accident.)
 pub(super) fn temp_name(dir: &Path, like: &Path) -> PathBuf {
     let base = like
         .file_name()
