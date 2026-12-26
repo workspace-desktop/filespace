@@ -254,33 +254,40 @@ fn extract_with(
         (None, Some((before, number, _))) => format!("{before}{number}"),
         _ => archive_stem(&archive),
     };
+    let mut tools = tools.clone();
+    let is_unrar = |unrar: &PathBuf| kind == Kind::Rar && is_unrar(unrar);
+    tools.unrar = tools.unrar.filter(is_unrar);
+    let tools = &tools;
     let volumes = Tools {
         sevenz: tools.sevenz.clone(),
         unrar: tools.unrar.clone(),
         ..Default::default()
     };
-    // bsdtar and unzip read only one volume, and don't mention the others if it ends between two files.
-    let has_more = match (&split, super::launch::open_regular_file(&archive)) {
-        (Some(split), _) => matches!(split, Split::Volumes(..)),
-        // (up to RAR 4, the first volume is "x.rar", and the others beside it are "x.r00" and so on)
-        (None, Ok(file)) if kind == Kind::Rar => is_volume(&file) == Some(true),
-        (None, Ok(file)) if kind == Kind::Iso => has_udf(&file),
-        _ => false,
+    // Which programs can read all of it: bsdtar and unzip read only one volume, and don't mention the others if
+    // it ends between two files.
+    let choose = |file: Option<&File>| {
+        let has_more = match split {
+            Some(Split::Volumes(..)) => true,
+            // (up to RAR 4, the first volume is "x.rar", and the others beside it are "x.r00" and so on)
+            _ => file.is_some_and(|file| is_volume(file) == Some(true)),
+        };
+        let (tools, install) = match has_more {
+            true => (&volumes, "7-Zip"),
+            false => (tools, "bsdtar/libarchive or 7-Zip"),
+        };
+        match extract_plans(tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
+            true => Err(format!(
+                "No program to extract “{display}” was found (install {install})"
+            )),
+            false => Ok(tools),
+        }
     };
-    let (tools, install) = match has_more {
-        true => (&volumes, "7-Zip"),
-        false => (tools, "bsdtar/libarchive or 7-Zip"),
-    };
-    if extract_plans(tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
-        return Err(format!(
-            "No program to extract “{display}” was found (install {install})"
-        ));
-    }
+    let tools = choose(super::launch::open_regular_file(&archive).ok().as_ref())?;
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
         format!("“{display}” could not be extracted: {why}")
     };
-    let extract = |archive: &Path, files: &[File], private: bool| {
+    let extract = |tools: &Tools, archive: &Path, files: &[File], private: bool| {
         // `at` is the name of the folder, which is `made` and held open.
         let extract_into = |at: &Path, folder: &File, made| {
             // Someone else who may write to `dest_parent` could give its name to a link, so the
@@ -346,12 +353,14 @@ fn extract_with(
         }
         result
     };
-    let Some(split) = split else {
-        return extract(&archive, &[], false);
+    let Some(split) = &split else {
+        return extract(tools, &archive, &[], false);
     };
     let whole = split.whole(&dest_parent, cancel)?;
+    // (any piece can have been chosen, and most of them don't tell)
+    let tools = choose(whole.files.first())?;
     // (with some of the last parts missing, the programs only see fewer files)
-    let cut = match (kind, &split) {
+    let cut = match (kind, split) {
         (Kind::Tar(Comp::None), _) => tar_is_cut(&whole.files[0], cancel),
         (Kind::Zip, Split::Pieces(..)) => zip_end(&whole.files[0]).map(|end| end.is_none()),
         _ => Ok(false),
@@ -360,7 +369,7 @@ fn extract_with(
         let name = whole.file.file_name().unwrap_or_default();
         Err(format!("“{}” is not complete", name.to_string_lossy()))
     } else {
-        extract(&whole.file, &whole.files, whole.private)
+        extract(tools, &whole.file, &whole.files, whole.private)
     };
     // (that the last part is missing can't be seen from the names)
     result.map_err(|e| match e.as_str() {
@@ -634,23 +643,6 @@ fn is_volume(rar: &File) -> Option<bool> {
     }
     let about = number()?;
     (kind == 1).then_some(about & 1 != 0)
-}
-
-/// Whether this image of a disc has the file system UDF, too, as those of Windows and of DVDs have. bsdtar only
-/// reads the older one, and all that is in there can be a note that says so.
-fn has_udf(iso: &File) -> bool {
-    // After 16 empty sectors, each one tells what it is for.
-    for sector in 16..256 {
-        let mut what = [0; 5];
-        let read = iso.read_exact_at(&mut what, sector * 2048 + 1);
-        match &what {
-            _ if read.is_err() => break,
-            b"NSR02" | b"NSR03" => return true,
-            b"CD001" | b"BEA01" | b"BOOT2" | b"CDW02" | b"TEA01" => {}
-            _ => break,
-        }
-    }
-    false
 }
 
 /// Only one part of each split archive: any of them stands for all.
@@ -1306,6 +1298,13 @@ fn is_gnu_tar(tar: &OsStr) -> bool {
     said.is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("GNU tar"))
 }
 
+/// Fedora and Debian also have another program by that name, unrar-free: it reads only one volume, and doesn't
+/// mention that there are more, or that the end of the archive is missing.
+fn is_unrar(unrar: &Path) -> bool {
+    let said = Command::new(unrar).stdin(Stdio::null()).output();
+    said.is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("Alexander Roshal"))
+}
+
 fn s(x: &str) -> &OsStr {
     OsStr::new(x)
 }
@@ -1572,6 +1571,7 @@ fn run_plans(
 const NOT_AN_ARCHIVE: &[&str] = &[
     "Is not archive",
     "Can not open the file as archive",
+    "Cannot open the file as archive", // (since 7-Zip 23)
     "End-of-central-directory signature not found.  Either this file is not",
 ];
 
@@ -2944,7 +2944,7 @@ mod tests {
             fs::write(&second, RAR_OF_TWO[1]).unwrap();
             let mut tools = only("bsdtar");
             if name == "t*o" {
-                tools.unrar = program(&d, "unrar", "touch file");
+                tools.unrar = program(&d, "unrar", &format!("{UNRAR}touch file"));
             }
             if tools.can_extract(&first) {
                 let e = extract_with(&tools, &first, &out, &no).unwrap_err();
@@ -2958,56 +2958,69 @@ mod tests {
                 fs::remove_dir_all(got).unwrap();
             }
         }
+        // It can have another name, or be in pieces.
+        let (first, second) = RAR_OF_TWO[0].split_at(60);
+        let pieces = [("a.rar.001", first), ("a.rar.002", second)];
+        for (name, bytes) in pieces.into_iter().chain([("a.zip", RAR_OF_TWO[0])]) {
+            fs::write(d.join(name), bytes).unwrap();
+        }
+        for name in ["a.rar.001", "a.rar.002", "a.zip"] {
+            let tools = only("bsdtar");
+            if tools.bsdtar.is_some() {
+                let e = extract_with(&tools, &d.join(name), &out, &no).unwrap_err();
+                assert!(e.ends_with("(install 7-Zip)"), "{e}");
+                assert!(names(&out).is_empty());
+            }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// What bsdtar finds in such an image can be only a part of it.
+    /// What a stand-in for unrar says without arguments, as the real one does.
+    const UNRAR: &str = "[ $# = 0 ] && exec echo 'UNRAR 7.20  Copyright (c) Alexander Roshal'; ";
+
+    /// It extracts one volume, or nothing at all, and that is no error for it.
     #[test]
-    fn an_image_with_two_file_systems_needs_7_zip() {
-        let mut tools = only("bsdtar");
-        let Some(bsdtar) = &tools.bsdtar else { return };
-        let (d, no) = (tmpdir("udf"), AtomicBool::new(false));
-        let [out, iso] = ["out", "a.iso"].map(|name| d.join(name));
+    fn unrar_free_is_not_taken_for_unrar() {
+        let (d, no) = (tmpdir("unrar-free"), AtomicBool::new(false));
+        let out = d.join("out");
         fs::create_dir(&out).unwrap();
-        fs::write(d.join("note"), "text").unwrap();
-        let mut make = std::process::Command::new(bsdtar);
-        make.args(["--format", "iso9660", "-cf"]).arg(&iso);
-        assert!(
-            make.arg("-C")
-                .arg(&d)
-                .arg("note")
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert_eq!(extract_with(&tools, &iso, &out, &no), Ok(out.join("note")));
-        let image = fs::read(&iso).unwrap();
-        let start = |sector: usize| sector * 2048 + 1;
-        let mut sectors = 16..;
-        let end = sectors.find(|n| !image[start(*n)..].starts_with(b"CD001"));
-        let end = end.unwrap();
-        // (the list ends with the first sector that is something else)
-        for (list, has_both) in [
-            (["BOOT2", "TEA01"], false),
-            (["-----", "NSR03"], false),
-            (["BEA01", "NSR02"], true),
-            (["BEA01", "NSR03"], true),
+        for (name, rar) in [
+            ("two.rar", RAR_OF_TWO[0]),
+            ("two.r00", RAR_OF_TWO[1]),
+            ("one.rar", SINGLE_RARS[0]),
         ] {
-            let mut image = image.clone();
-            for (n, what) in list.iter().enumerate() {
-                let at = start(end + n);
-                image[at..at + 5].copy_from_slice(what.as_bytes());
-            }
-            fs::write(&iso, &image[..start(end + 1)]).unwrap();
-            assert!(!has_udf(&File::open(&iso).unwrap()));
-            fs::write(&iso, image).unwrap();
-            assert_eq!(has_udf(&File::open(&iso).unwrap()), has_both, "{list:?}");
+            fs::write(d.join(name), rar).unwrap();
         }
-        let e = extract_with(&tools, &iso, &out, &no).unwrap_err();
-        assert!(e.contains("(install 7-Zip)"), "{e}");
-        assert_eq!(names(&out), ["note"]);
-        tools.sevenz = program(&d, "7z", "echo > all");
-        assert_eq!(extract_with(&tools, &iso, &out, &no), Ok(out.join("all")));
+        let free =
+            "[ $# = 0 ] && echo 'unrar-free: Archive not specified' >&2 && exit 64; echo > part";
+        for (name, install) in [
+            ("two.rar", "7-Zip"),
+            ("one.rar", "bsdtar/libarchive or 7-Zip"),
+        ] {
+            let mut tools = Tools {
+                unrar: program(&d, "unrar", free),
+                ..Default::default()
+            };
+            let e = extract_with(&tools, &d.join(name), &out, &no).unwrap_err();
+            let error = format!("No program to extract “{name}” was found (install {install})");
+            assert_eq!(e, error);
+            assert!(names(&out).is_empty());
+            tools.sevenz = program(&d, "7z", "echo > all");
+            let all = extract_with(&tools, &d.join(name), &out, &no);
+            assert_eq!(all, Ok(out.join("all")));
+            fs::remove_file(out.join("all")).unwrap();
+        }
+        // Where it has that name, 7-Zip often can't read a RAR at all. That leaves bsdtar.
+        let cannot = "echo 'Cannot open the file as archive' >&2; exit 2";
+        let tools = Tools {
+            unrar: program(&d, "unrar", free),
+            sevenz: program(&d, "7z", cannot),
+            ..only("bsdtar")
+        };
+        if tools.bsdtar.is_some() {
+            extract_with(&tools, &d.join("one.rar"), &out, &no).unwrap();
+            assert_eq!(names(&out), ["one.txt"]);
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -3818,7 +3831,7 @@ mod tests {
             let unrar = "[ \"$2\" = -cfg- ] || exit 7; for a; do :; done
                 printf %s \"$a\" > \"$d/asked\"; cp \"$a\" copy";
             let unrar = Tools {
-                unrar: program(&d, "unrar", unrar),
+                unrar: program(&d, "unrar", &format!("{UNRAR}{unrar}")),
                 ..Default::default()
             };
             let single = d.join(format!("{chosen}.rar"));
@@ -4469,6 +4482,10 @@ mod tests {
             "7z",
             "ERROR: x.7z\nx.7z\nOpen ERROR: Cannot open the file as [7z] archive\nERRORS:\nIs not archive"
         ));
+        for cannot in ["Can not", "Cannot"] {
+            let said = format!("ERROR: x.rar\n{cannot} open the file as archive");
+            assert!(u("7z", &said));
+        }
         assert!(!u("7z", "ERROR: Data Error : Is not archive"));
         assert!(!u("unrar", "ERROR: Bad archive x.rar"));
     }

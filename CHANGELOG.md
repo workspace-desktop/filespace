@@ -98,9 +98,11 @@ First public version (0.1.0), not yet tagged.
   links.
 - Extracting `photos[1].zip` no longer extracts `photos1.zip` instead if that is there, too. `unzip`
   took such a name for a pattern, and so did `unrar` and 7-Zip if there was a `*` or `?` in it.
-- Split RAR archives (`x.rar` with `x.r00` and so on) and the disc images of Windows and DVDs need
-  7-Zip, or `unrar` for the first ones. Without them, `bsdtar` extracted the first part of the archive,
-  or a note from the image, and that counted as done.
+- Split RAR archives need `unrar` or 7-Zip. Without them, `bsdtar` extracted the first part of
+  `x.rar` with `x.r00` and so on, and that counted as done. So did unrar-free, which is called `unrar`
+  on some systems (Fedora has it by that name). It isn't used any more.
+- A RAR archive that isn't split can be extracted if there is a 7-Zip without support for RAR, as on
+  Debian, Ubuntu and Fedora. `bsdtar` does it, but didn't get its turn.
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
