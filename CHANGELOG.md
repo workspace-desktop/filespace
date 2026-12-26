@@ -108,6 +108,7 @@ First public version (0.1.0), not yet tagged.
   `gzip`, `xz`, `bzip2` or `zstd` reads all of it first.
 - A tar archive is an error if `bsdtar` can't read what it says about one of the files. That file was
   just missing.
+- An archive that another program replaces or changes while it is being extracted is an error.
 - A ZIP without its end is an error, for example after a download that broke off. `bsdtar` extracted
   it, but made small text files of the links, and that counted as done. If `bsdtar` doesn't find
   the list of files in a ZIP that is whole, or doesn't know what kind of file one of them is,

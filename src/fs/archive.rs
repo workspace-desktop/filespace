@@ -285,6 +285,8 @@ fn extract_with(
         }
     };
     let file = super::launch::open_regular_file(&archive).ok();
+    let checked = file.as_ref().and_then(|file| file.metadata().ok());
+    let checked = checked.map(|file| Ident::of(&file));
     let (tools, kind) = choose(file.as_ref())?;
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
@@ -358,6 +360,11 @@ fn extract_with(
                 if rar_is_cut(rar, cancel).map_err(failed)? {
                     return Err(incomplete(archive));
                 }
+            }
+            // The programs open it by its name, which another file could have by now.
+            let is_other = |now| checked.is_some_and(|checked| !checked.unchanged(&now));
+            if files.is_empty() && fs::metadata(archive).is_ok_and(is_other) {
+                return Err(format!("“{display}” changed while it was being extracted"));
             }
             // (`out` may be read-only by now)
             let beside = at.parent().unwrap_or(&dest_parent);
@@ -675,8 +682,12 @@ fn kind_inside(file: &File) -> Option<Kind> {
     }
 }
 
-/// How it is compressed, and with which program. No plain tar starts like this.
+/// How it is compressed, and with which program.
 fn compression(file: &File) -> Option<(&'static str, Comp)> {
+    // (a plain tar starts with the name of its first file, which can look like any of these)
+    if start_of::<262>(file).ends_with(b"ustar") {
+        return None;
+    }
     match &start_of::<10>(file) {
         [0x1f, 0x8b, ..] => Some(("gzip", Comp::Gz)),
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Some(("xz", Comp::Xz)),
@@ -5115,6 +5126,17 @@ mod tests {
                 assert!(e.contains("memory") && !e.contains("damaged"), "{e}");
             }
         }
+        // All of a name can look like it. (bsdtar takes that for bzip2, too.)
+        let tools = only("tar");
+        if let Some(tar) = &tools.tar
+            && is_gnu_tar(tar.as_os_str())
+        {
+            let file = tar_member("BZh91AY&SY", b"x");
+            write("name.tar", &[&file[..], &[0; 1024]].concat());
+            let got = extract_with(&tools, &d.join("name.tar"), &out, &no);
+            assert_eq!(got, Ok(out.join("BZh91AY&SY")));
+            fs::remove_file(got.unwrap()).unwrap();
+        }
 
         let gzip = "echo \"$*\" >> \"$d/asked\"\n\
             [ ! -e \"$d/slow\" ] || exec sleep 60\n\
@@ -5147,6 +5169,54 @@ mod tests {
                 assert_eq!(extract(&tools, "a.tar.gz", &no), Err(CANCELED.into()));
             });
             assert_eq!(asked(), "-d -c\n-t -q\n-t -q\n");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The programs open an archive by its name, so what was checked may not be what they get.
+    #[test]
+    fn an_archive_that_changes_meanwhile_is_not_extracted() {
+        let (d, no) = (tmpdir("changes"), AtomicBool::new(false));
+        let (a, out, all) = (d.join("a.tar.gz"), d.join("out"), available_tools());
+        fs::create_dir(&out).unwrap();
+        let whole = Ok(out.join("one"));
+        let changed = Err("“a.tar.gz” changed while it was being extracted".to_string());
+        for (tool, then, want) in [
+            ("gzip", ":", &whole),
+            ("gzip", "mv \"$d/other\" \"$d/a.tar.gz\"", &changed),
+            // (another date in there)
+            (
+                "gzip",
+                "printf new | dd of=\"$d/a.tar.gz\" bs=1 seek=4 conv=notrunc",
+                &changed,
+            ),
+            // (by then, all of it has been read)
+            ("bsdtar", "mv \"$d/a.tar.gz\" \"$d/gone\"", &whole),
+        ] {
+            let mut tools = Tools {
+                gzip: all.gzip.clone(),
+                ..only("bsdtar")
+            };
+            let (Some(bsdtar), Some(gzip)) = (&mut tools.bsdtar, &mut tools.gzip) else {
+                break;
+            };
+            for (name, to) in [("two", d.join("other")), ("one", a.clone())] {
+                fs::write(d.join(name), name).unwrap();
+                let (from, dest) = (d.join(name), d.join("made"));
+                let made = compress_with(all, &[from], &dest, ArchiveFormat::TarGz, &no);
+                fs::rename(made.unwrap(), to).unwrap();
+            }
+            let file = File::options().write(true).open(&a).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            let program_of = if tool == "gzip" { gzip } else { bsdtar };
+            let script = format!("'{}' \"$@\" && {then}", program_of.display());
+            *program_of = program(&d, tool, &script).unwrap();
+            let got = extract_with(&tools, &a, &out, &no);
+            assert_eq!(&got, want, "{tool}, {then}");
+            if let Ok(got) = got {
+                fs::remove_file(got).unwrap();
+            }
+            assert!(names(&out).is_empty(), "{tool}, {then}");
         }
         fs::remove_dir_all(&d).unwrap();
     }
