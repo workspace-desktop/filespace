@@ -294,7 +294,16 @@ fn extract_with(
     let file = super::launch::open_regular_file(&archive).ok();
     let checked = file.as_ref().and_then(|file| file.metadata().ok());
     let checked = checked.map(|file| Ident::of(&file));
-    let (tools, kind) = choose(file.as_ref())?;
+    let (tools, kind) = match choose(file.as_ref()) {
+        // (a piece of an image can end before the folder that says which program it needs)
+        Err(_)
+            if matches!(split, Some(Split::Pieces(..)))
+                && matches!(file.as_ref().and_then(kind_inside), Some(Kind::Disc(_))) =>
+        {
+            (tools.clone(), kind)
+        }
+        chosen => chosen?,
+    };
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
         format!("“{display}” could not be extracted: {why}")
@@ -376,7 +385,7 @@ fn extract_with(
             let least = match (kind, file) {
                 (Kind::Disc(Image::Udf), Some(image)) => in_iso(image)?.0,
                 (Kind::Disc(Image::UdfAndLinks), Some(image)) if in_iso(image)?.1 => {
-                    let (files, has_links) = files_in(&out).map_err(failed)?;
+                    let (files, has_links) = files_in(&out, cancel).map_err(failed)?;
                     // (it extracts nothing if the beginning is damaged)
                     if has_links || files == 0 {
                         let why = "bsdtar can't read all files in it, and 7-Zip no links";
@@ -391,7 +400,7 @@ fn extract_with(
                 }
                 _ => 0,
             };
-            if least > 0 && files_in(&out).map_err(failed)?.0 < least {
+            if least > 0 && files_in(&out, cancel).map_err(failed)?.0 < least {
                 return Err(format!("7-Zip doesn't find all files in “{display}”"));
             }
             // The programs open it by its name, which another file could have by now.
@@ -834,10 +843,13 @@ fn iso_files(image: &File, cancel: &AtomicBool) -> io::Result<(usize, bool)> {
 }
 
 /// How many files and links are in the folder `out`, and whether there is a link.
-fn files_in(out: &Path) -> io::Result<(usize, bool)> {
+fn files_in(out: &Path, cancel: &AtomicBool) -> io::Result<(usize, bool)> {
     let (mut files, mut has_links) = (0, false);
     // (`out` itself is a link to an open folder)
     for item in walkdir::WalkDir::new(out).min_depth(1) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         let kind = item?.file_type();
         files += usize::from(!kind.is_dir());
         has_links |= kind.is_symlink();
@@ -5599,6 +5611,11 @@ mod tests {
             assert_eq!(e.kind(), ErrorKind::Interrupted);
         }
         assert_eq!(list(&with_marks(vec![0; 40 * SECTOR], UDF)), (0, false));
+
+        // The files that came out: a, b, c and none.
+        assert_eq!(files_in(&d.join("src"), &no).unwrap(), (4, false));
+        let e = files_in(&d, &AtomicBool::new(true)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Interrupted);
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -5652,7 +5669,7 @@ mod tests {
         let (all, plain) = ("a.txt empty link", "a.txt empty");
         fs::write(d.join("files"), "7z two").unwrap();
         // (whatever it is called, and also in pieces)
-        for end in ["iso", "zip", "tar.gz", "iso.001"] {
+        for end in ["iso", "zip", "tar.gz", "iso.001", "zip.001"] {
             let name = format!("a.{end}");
             let (bsdtar_missing, sevenz_missing) =
                 (install(&name, "bsdtar/libarchive"), install(&name, "7-Zip"));
@@ -5688,10 +5705,15 @@ mod tests {
                     &*bsdtar_missing,
                 ),
             ] {
-                if end == "iso.001" {
-                    let (first, second) = image.split_at(image.len() / 2);
+                if let Some(end) = end.strip_suffix(".001") {
+                    // (or the first one ends right before the top folder)
+                    let at = match end {
+                        "zip" => top_of(image).max(20 * SECTOR),
+                        _ => image.len() / 2,
+                    };
+                    let (first, second) = image.split_at(at);
                     fs::write(d.join(&name), first).unwrap();
-                    fs::write(d.join("a.iso.002"), second).unwrap();
+                    fs::write(d.join(format!("a.{end}.002")), second).unwrap();
                 } else {
                     fs::write(d.join(&name), image).unwrap();
                 }
@@ -5752,6 +5774,40 @@ mod tests {
             assert_eq!(extract(&tools(true, false), name).0, want);
             let (got, _) = extract(&tools(false, true), name);
             assert_eq!(got, install(name, "bsdtar/libarchive"));
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The image has a note in ISO 9660, and all files in UDF, as those of Windows have. It was made with
+    /// `genisoimage -udf -V X -hide notes.txt -hide sub -hide empty`, and what no program needs of it is zeros.
+    #[test]
+    fn seven_zip_extracts_the_files_of_windows() {
+        let (d, no) = (tmpdir("windows"), AtomicBool::new(false));
+        let packed = &include_bytes!("archive/windows.iso.gz")[..];
+        let mut image = Vec::new();
+        let mut packed = flate2::read::GzDecoder::new(packed);
+        packed.read_to_end(&mut image).unwrap();
+        // (by itself, 7-Zip reads ISO 9660 if it is called .zip)
+        for name in ["a.iso", "a.zip"] {
+            let (archive, out) = (d.join(name), d.join(format!("{name}-out")));
+            fs::write(&archive, &image).unwrap();
+            fs::create_dir(&out).unwrap();
+            let e = extract_with(&only("bsdtar"), &archive, &out, &no).unwrap_err();
+            assert!(e.ends_with("was found (install 7-Zip)"), "{e}");
+            if available_tools().sevenz.is_none() {
+                continue;
+            }
+            let got = extract_with(&only("7z"), &archive, &out, &no).unwrap();
+            assert_eq!(got, out.join("a"));
+            assert_eq!(names(&got), ["empty", "notes.txt", "readme.txt", "sub"]);
+            for (file, text) in [
+                ("empty", ""),
+                ("notes.txt", "some notes"),
+                ("readme.txt", "needs UDF"),
+                ("sub/b.txt", "one two three"),
+            ] {
+                assert_eq!(fs::read_to_string(got.join(file)).unwrap(), text);
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
