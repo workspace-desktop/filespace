@@ -305,7 +305,8 @@ fn extract_with(
         };
         let made_dir = |p: &Path| super::ops_ident::made_dir(p).map_err(failed);
         let mode = if private { 0o700 } else { 0o777 };
-        let tmp = make_temp_dir(&dest_parent, &stem, mode)?;
+        // (not called like the archive: this drive may take fewer names than the one that it is on)
+        let tmp = make_temp_dir(&dest_parent, "extract", mode)?;
         let (folder, made) = made_dir(&tmp)?;
         let result = if !private {
             extract_into(&tmp, &folder, made)
@@ -314,7 +315,7 @@ fn extract_with(
         } else {
             // An archive can change the permissions of the folder that it is extracted into, so that
             // is another one in there.
-            make_temp_dir(&inside(&folder), &stem, mode).and_then(|at| {
+            make_temp_dir(&inside(&folder), "extract", mode).and_then(|at| {
                 let (inner, made) = made_dir(&at)?;
                 let placed = extract_into(&at, &inner, made)?;
                 let _ = fs::remove_dir(&tmp);
@@ -463,12 +464,14 @@ fn compress_with(
         let placed = placed?;
         // Until now, someone else who may write to the folder can have put something else in its place. (With FUSE,
         // a file can have a number for each of its names.)
-        let now = file_at(&placed);
-        if now == Some(made) || now.is_some() && super::ops_ident::is_fuse(&placed) {
+        let now = super::ops_ident::look_anew(&placed).map_err(failed)?;
+        let is_made = (now.dev(), now.ino()) == made || super::ops_ident::is_fuse(&placed);
+        if now.is_file() && is_made {
             return Ok(placed);
         }
-        // Their file stays theirs. But a link doesn't get the name: it could lead to one that only the user can read.
-        if now.is_none() && rename_noreplace(&placed, &archive).is_ok() {
+        // What is theirs stays there. But a link doesn't get the name: it could lead to a file that only the user can
+        // read.
+        if now.is_symlink() && rename_noreplace(&placed, &archive).is_ok() {
             let _ = fs::remove_file(&archive);
         }
         Err(taken())
@@ -903,7 +906,7 @@ impl Whole {
         let name = parts[0].to_str().and_then(numbered_part);
         let name = name.map_or("", |(whole, _)| whole);
         let mut whole = Whole::new(name.as_ref())?;
-        let folder = make_temp_dir(dir, name, 0o700)?;
+        let folder = make_temp_dir(dir, "parts", 0o700)?;
         let (open, made) = super::ops_ident::made_dir(&folder).map_err(failed)?;
         whole.joined = Some((folder, made));
         let out = File::options()
@@ -1211,12 +1214,16 @@ impl Plan {
     /// (on some drives, that is every folder), that name can lead to another file by the time the program opens
     /// it. Returns whether the program can do that: 7-Zip can't.
     fn open_output(&mut self, out: &Path) -> bool {
-        let in_the_way = |dir: &PathBuf| fs::metadata(dir.join("-")).is_ok_and(|m| !m.is_file());
+        let in_the_way = |dir: &PathBuf| match fs::metadata(dir.join("-")) {
+            Ok(m) => !m.is_file(),
+            Err(e) => e.kind() != ErrorKind::NotFound,
+        };
         let opened = match self.tool().as_str() {
             "7z" | "7zz" | "7za" => return false,
-            // These fill up what they write to "-" with zeros, tar only if there is a folder of that name.
-            "bsdtar" => "/dev/stdout",
-            "tar" if self.cwd.iter().any(in_the_way) => "/dev/stdout",
+            // GNU tar only fills up what it writes to "-" with zeros if something has that name. bsdtar always
+            // does, and some systems call it tar.
+            "tar" if is_gnu_tar(&self.argv[0]) && !self.cwd.iter().any(in_the_way) => "-",
+            "tar" | "bsdtar" => "/dev/stdout",
             _ => "-",
         };
         let arg = self.argv.iter_mut().find(|arg| **arg == *out);
@@ -1230,6 +1237,12 @@ impl Plan {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default()
     }
+}
+
+fn is_gnu_tar(tar: &OsStr) -> bool {
+    let mut ask = Command::new(tar);
+    let said = ask.arg("--version").stdin(Stdio::null()).output();
+    said.is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("GNU tar"))
 }
 
 fn s(x: &str) -> &OsStr {
@@ -2820,7 +2833,7 @@ mod tests {
                 bsdtar: program(
                     &d,
                     "bsdtar",
-                    "tmp=$(echo \"$d\"/out/.a.cockpit-*)\n\
+                    "tmp=$(echo \"$d\"/out/.extract.cockpit-*)\n\
                      mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
                      echo 'bsdtar: Error opening archive: Unrecognized archive format' >&2\n\
                      exit 1",
@@ -2937,16 +2950,57 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// A USB stick can refuse names that the drive of the archive takes, such as "What's new?".
+    #[test]
+    fn hidden_folders_have_names_that_every_drive_takes() {
+        let d = fs::canonicalize(tmpdir("names")).unwrap();
+        let (out, no) = (d.join("out"), AtomicBool::new(false));
+        fs::create_dir(&out).unwrap();
+        let script = "pwd -P > \"$d/used\"; readlink -f \"$3\" >> \"$d/used\"; echo x > x";
+        let tools = Tools {
+            bsdtar: program(&d, "bsdtar", script),
+            ..Default::default()
+        };
+        let archives = ["What's new?.tar.gz", "a:b?.tar.gz.001", "a:b?.tar.gz.002"];
+        let [single, first, second] = archives.map(|name| d.join(name));
+        for archive in [&single, &first, &second] {
+            fs::write(archive, "x").unwrap();
+        }
+        // (nobody else may read the second one, so there is one more folder)
+        for (archive, mode, hidden) in [(&single, 0o644, 1), (&first, 0o644, 2), (&first, 0o600, 2)]
+        {
+            for part in [&first, &second] {
+                fs::set_permissions(part, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let made = extract_with(&tools, archive, &out, &no).unwrap();
+            fs::remove_dir_all(&made)
+                .or_else(|_| fs::remove_file(&made))
+                .unwrap();
+            let used = fs::read_to_string(d.join("used")).unwrap();
+            let used: Vec<_> = used
+                .lines()
+                .filter_map(|p| p.strip_prefix(out.to_str().unwrap()))
+                .collect();
+            assert_eq!(used.len(), hidden, "{used:?}");
+            assert!(!used.iter().any(|p| p.contains([':', '?'])), "{used:?}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// Someone else puts something in the place of the archive right before it gets its name.
     #[test]
     fn only_the_archive_that_was_made_gets_its_name() {
         use crate::fs::ops_ident::tests::{OUTDATED, stand_in};
         let d = fs::canonicalize(tmpdir("swapped")).unwrap();
-        let [file, link] = ["file", "link"].map(|name| d.join(name));
+        let [file, link, folder, gone] =
+            ["file", "link", "folder", "gone"].map(|name| d.join(name));
         fs::write(&file, "x").unwrap();
         std::os::unix::fs::symlink("file", &link).unwrap();
+        fs::create_dir(&folder).unwrap();
         // With sshfs, a file has a number for each of its names. So another one is no sign there, but a link is.
-        // Their file stays where it is, a link doesn't.
+        // Only a link doesn't stay where it is.
+        let taken = Some("a.zip: Another item has taken its place");
+        let no_look = Some("“a.zip” could not be made: No such file or folder");
         let sevenz = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done; echo new > \"$to\"";
         let sevenz = Tools {
             sevenz: program(&d, "7z", sevenz),
@@ -2957,13 +3011,17 @@ mod tests {
             ..Default::default()
         };
         for (name, tools) in [("7z", sevenz), ("zip", zip)] {
-            for (kind, theirs, is_noticed, stays) in [
-                ("ext4", &file, true, true),
-                ("ext4", &link, true, false),
-                ("fuse.sshfs", &file, false, true),
-                ("fuse.sshfs", &link, true, false),
+            for (kind, theirs, error, stays) in [
+                ("ext4", &file, taken, true),
+                ("ext4", &link, taken, false),
+                ("ext4", &folder, taken, true),
+                ("ext4", &gone, no_look, true),
+                ("fuse.sshfs", &file, None, true),
+                ("fuse.sshfs", &link, taken, false),
+                ("fuse.sshfs", &folder, taken, true),
             ] {
-                let case = format!("{name} {kind} {}", theirs.is_symlink());
+                let theirs_is = theirs.file_name().unwrap().display();
+                let case = format!("{name} {kind} {theirs_is}");
                 let out = d.join(&case);
                 fs::create_dir(&out).unwrap();
                 stand_in(out.clone(), kind);
@@ -2972,15 +3030,56 @@ mod tests {
                 OUTDATED.lock().unwrap().push(theirs);
                 let (files, no) = ([file.clone()], AtomicBool::new(false));
                 let made = compress_with(&tools, &files, &to, ArchiveFormat::Zip, &no);
-                let error = "a.zip: Another item has taken its place";
-                let expected = if is_noticed {
-                    Err(error.into())
-                } else {
-                    Ok(to)
-                };
+                let expected = error.map_or(Ok(to), |error| Err(error.into()));
                 assert_eq!(made, expected, "{case}");
                 assert_eq!(names(&out).len(), usize::from(stays), "{case}");
             }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Zeros behind the end of a .tar.zst damage it. bsdtar writes some to "-", and so does GNU tar if something
+    /// has that name.
+    #[test]
+    fn nothing_comes_after_the_end_of_an_archive() {
+        use std::os::unix::fs::symlink;
+        let (d, no, all) = (tmpdir("end"), AtomicBool::new(false), available_tools());
+        let mut tars = vec![all.tar.clone()];
+        // (some systems call it tar)
+        if let Some(bsdtar) = &all.bsdtar {
+            symlink(bsdtar, d.join("tar")).unwrap();
+            tars.push(Some(d.join("tar")));
+        }
+        let [file, dash] = ["file", "-"].map(|name| d.join("in").join(name));
+        for in_the_way in ["nothing", "a folder", "a link to itself"] {
+            fs::create_dir(d.join("in")).unwrap();
+            fs::write(&file, "x").unwrap();
+            match in_the_way {
+                "nothing" => {}
+                "a folder" => fs::create_dir(&dash).unwrap(),
+                _ => symlink("-", &dash).unwrap(),
+            }
+            for tar in &tars {
+                let tools = Tools {
+                    tar: tar.clone(),
+                    bsdtar: None,
+                    sevenz: None,
+                    ..all.clone()
+                };
+                for format in ArchiveFormat::ALL {
+                    // (what isn't compressed ends with zeros)
+                    let skip = [ArchiveFormat::Zip, ArchiveFormat::Tar].contains(&format);
+                    if skip || !tools.can_compress(format) {
+                        continue;
+                    }
+                    let to = d.join(format!("a{}", format.extension()));
+                    let made = compress_with(&tools, std::slice::from_ref(&file), &to, format, &no);
+                    let size = fs::metadata(made.unwrap()).unwrap().len();
+                    assert!(size < 10240, "{tar:?}, {format:?}, {in_the_way}: {size}");
+                    fs::remove_file(to).unwrap();
+                }
+            }
+            fs::remove_dir_all(d.join("in")).unwrap();
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -3391,7 +3490,8 @@ mod tests {
         };
         // While one of these runs, someone else puts a link in the place of the archive. Then it opens what it
         // was told to, as the real ones do. In the end, it can fail.
-        let script = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done\n\
+        let script = "[ \"$1\" != --version ] || { echo GNU tar; exit; }\n\
+                      for arg; do [ \"$arg\" = -- ] && break; to=$arg; done\n\
                       open=$(ls -d \"$d\"/out/.a.* \"$d\"/out/.a.*/* 2> /dev/null | tail -n 1)\n\
                       case $to in -|/dev/stdout) name=$open;; *) name=$to;; esac\n\
                       mv \"$name\" \"$d/out/moved\"; ln -s \"$d/private\" \"$name\"\n\
