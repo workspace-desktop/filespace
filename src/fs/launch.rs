@@ -2440,6 +2440,12 @@ mod tests {
             lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
             assert_eq!(ids(&db, "x/zip"), listed);
         }
+        // one that the user added goes before those that name the type themselves
+        db.mimeapps.added.insert("x/zip".into(), s(&["r.desktop"]));
+        assert_eq!(ids(&db, "x/zip"), "[r] z");
+        // and if there is none with a window, the one that other programs take
+        lock(&db.xdg_defaults).insert("a/b".into(), Some("u.desktop".into()));
+        assert_eq!(ids(&db, "a/b"), "[u] t");
     }
 
     #[test]
