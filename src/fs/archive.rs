@@ -8,8 +8,8 @@
 //! * Archives split into numbered pieces ("photos.zip.001", …) or by RAR ("photos.part1.rar") are
 //!   extracted from any of their parts, and those split by Zip (.z01, …) from the .zip. Pieces
 //!   are joined in a hidden temp file first and then go the way of any other archive. If someone
-//!   else could have given a private file the name of a part, everything stays in the folder named
-//!   after the archive, and only the user can open that.
+//!   who may not read all parts can change one of them, or give its name to another file, everything
+//!   stays in the folder named after the archive, and only the user can open that.
 //! * [`compress`] runs the tool in the sources' common parent with relative names (clean member
 //!   paths), writes a temp file and renames it into place on success.
 //!
@@ -638,7 +638,7 @@ impl Split {
                     if cancel.load(Ordering::Relaxed) {
                         return Err(CANCELED.into());
                     }
-                    let (part, private) = open_part(from, file)?;
+                    let (part, private) = open_part(from, file, &mut whole.rules)?;
                     // (a program that starts with it wouldn't miss the others)
                     if is_volume(&part) == Some(false) {
                         return Err(format!("“{}” is another archive", file.to_string_lossy()));
@@ -804,6 +804,8 @@ struct Whole {
     files: Vec<File>,
     /// The folder in which the pieces were joined to the only one of these files.
     joined: Option<(PathBuf, (u64, u64))>,
+    /// Who may do what with the parts.
+    rules: Vec<Rules>,
     /// Nobody but the user may see what comes out of it.
     private: bool,
 }
@@ -817,6 +819,7 @@ impl Whole {
             folder,
             files: Vec::new(),
             joined: None,
+            rules: Vec::new(),
             private: false,
         })
     }
@@ -850,7 +853,7 @@ impl Whole {
         whole.add(name.as_ref(), out)?;
         let mut out = &whole.files[0];
         for name in parts {
-            let (part, private) = open_part(from, name)?;
+            let (part, private) = open_part(from, name, &mut whole.rules)?;
             whole.private |= private;
             if private && !only_for_user(out) {
                 return Err(NOT_PRIVATE.into());
@@ -894,11 +897,11 @@ fn allow_open_files(more: u64) {
     }
 }
 
-/// Open a part of an archive in the opened folder `from`, but no link to another file. Also tells
-/// whether what comes out of the archive must stay with the user: it has the permissions that the
-/// archive says, but someone else could have given the name of a part to a file that they may not
-/// read.
-fn open_part(from: &File, name: &OsStr) -> Result<(File, bool), String> {
+/// Open a part of an archive in the opened folder `from`, but no link to another file, and add its
+/// rules to those of the parts before it. Also tells whether what comes out of the archive must stay
+/// with the user: it has the permissions that the archive says, but someone who may not read all
+/// parts could have changed one of them, or given its name to another file.
+fn open_part(from: &File, name: &OsStr, parts: &mut Vec<Rules>) -> Result<(File, bool), String> {
     let part = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -920,7 +923,15 @@ fn open_part(from: &File, name: &OsStr) -> Result<(File, bool), String> {
     // (`from` is only open as a place, which doesn't tell its ACL)
     let folder = File::open(inside(from)).map_err(unreadable)?;
     let [folder, file] = [&folder, &part].map(|file| Rules::of(file).map_err(unreadable));
-    Ok((part, !folder?.only_changed_by_readers_of(&file?)))
+    let (folder, file) = (folder?, file?);
+    let by_readers = |one: &Rules| one.only_changed_by_readers_of(&file);
+    let private = !by_readers(&folder)
+        || !by_readers(&file)
+        || parts
+            .iter()
+            .any(|other| !by_readers(other) || !file.only_changed_by_readers_of(other));
+    parts.push(file);
+    Ok((part, private))
 }
 
 /// Who may do what with a file or folder.
@@ -943,7 +954,7 @@ impl Rules {
         })
     }
 
-    /// Whether everyone who can change this folder may read `file` in it.
+    /// Whether everyone who can change this folder, or this file, may read `file`.
     fn only_changed_by_readers_of(&self, file: &Self) -> bool {
         let may_read = |bits| file.mode & bits == bits && !file.acl;
         let by_user = [0, me(), file.user].contains(&self.user);
@@ -2256,7 +2267,8 @@ mod tests {
     }
 
     /// Someone who can change the folder could give the name of a part to a file that only the user
-    /// may read. Nobody else may see what comes out of the archive then.
+    /// may read. And someone who can write to a part could change what the archive says about the
+    /// others. Nobody else may see what comes out of the archive then.
     #[test]
     fn a_private_file_among_the_parts_stays_private() {
         use crate::fs::ops_ident::{acl_for_test, set_xattr_for_test};
@@ -2285,6 +2297,12 @@ mod tests {
                 // nobody else can change the folder, or all who can may read the parts
                 (0o755, [0o644, 0o600, 0o640], false),
                 (0o775, [0o644, 0o660, 0o640], false),
+                // nobody else can change the folder, but someone can write to a part
+                (0o755, [0o646, 0o600, 0o644], true),
+                (0o755, [0o600, 0o644, 0o646], true),
+                (0o755, [0o644, 0o664, 0o600], true),
+                (0o755, [0o644, 0o642, 0o644], true),
+                (0o755, [0o660, 0o644, 0o640], false),
             ] {
                 mode("", folder);
                 for (name, m) in parts.into_iter().zip(modes) {
