@@ -351,6 +351,7 @@ fn files_open_in_their_application_on_every_desktop() {
         ("Workspace", true),
         ("sway", true),
         ("COSMIC", true),
+        ("COSMIC:GNOME", true),
         ("", true),
         ("GNOME", false),
         ("ubuntu:GNOME", false),
@@ -376,7 +377,7 @@ fn files_open_in_their_application_on_every_desktop() {
         ),
         (
             "another",
-            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;\n",
+            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;x/right;\n",
         ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
     ] {
@@ -389,7 +390,7 @@ fn files_open_in_their_application_on_every_desktop() {
     let (mime, names) = (
         home.join("data/mime"),
         "x/diary text/x-diary\nx/note text/x-note\napplication/x-log text/x-log\n\
-         x/one x/real\nx/two x/real\n",
+         x/one x/real\nx/two x/real\nx/left x/right\nx/right x/left\n",
     );
     fs::create_dir(&mime).unwrap();
     fs::write(mime.join("aliases"), names).unwrap();
@@ -424,6 +425,7 @@ fn files_open_in_their_application_on_every_desktop() {
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),
         (pair.clone(), "x/real", "ide"),
+        (file("key", "one"), "x/left", "another"),
         (file("tool", "#!python3"), "text/x-python3", "ide"),
         // copies and scripts with a name for which there is no application: by what is in them
         (
@@ -437,6 +439,8 @@ fn files_open_in_their_application_on_every_desktop() {
             "application/octet-stream",
             "editor",
         ),
+        // a text with a type of its own, for which there is no application
+        (file("level", "[gd_scene]\nx/scene"), "x/scene", "editor"),
         // known by its name or its first line, without `gio`
         (file("notes.txt", ""), "", "editor"),
         (file("update.bin", "#!sh\n\0"), "", "editor"),
@@ -457,7 +461,7 @@ fn files_open_in_their_application_on_every_desktop() {
     // (`xdg-mime` takes its time. If there are several, it only gets the names that they use.)
     let asked = fs::read_to_string(home.join("asked-types")).unwrap_or_default();
     let several = ["text/csv", "text/x-log", "x/one", "x/two"];
-    let none = ["application/x-trash", "application/octet-stream"];
+    let none = ["application/x-trash", "application/octet-stream", "x/scene"];
     let expected = [several.as_slice(), &none].concat();
     let expected = if own { expected } else { vec![] };
     assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");

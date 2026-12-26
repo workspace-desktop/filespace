@@ -588,8 +588,9 @@ fn find_and_open(path: &Path) -> Result<(), String> {
         let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         app = first(&content_type(Path::new(&unnamed)));
     }
-    // (without `gio`, Cockpit knows only texts in UTF-8)
-    if app.is_none() && is_script(path) {
+    // Any text can be edited: some have a type of their own without an application, such as scenes
+    // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
+    if app.is_none() && (is_script(path) || sniff_text(path)) {
         app = first("text/plain");
     }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
@@ -599,7 +600,7 @@ fn desktop_opens_files() -> bool {
     use crate::desktop::{Desktop, detect_desktop};
     let name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     // (looks like GNOME, but has nothing of its own that opens files)
-    let cosmic = name.eq_ignore_ascii_case("COSMIC");
+    let cosmic = name.split(':').any(|n| n.eq_ignore_ascii_case("COSMIC"));
     let known = matches!(
         detect_desktop(),
         Desktop::Gnome
@@ -628,10 +629,14 @@ fn content_type(path: &Path) -> String {
 
 /// Whether the file is a text whose name the desktops only know for something else: TypeScript for
 /// translations and maps (which are XML) or videos, `go.mod` for music, `.mdx` pages for games, keys
-/// (`.key`, `.pub`) for presentations and publications, and `.ks` settings for a store of keys.
+/// (`.key`, `.pub`) for presentations and publications, `.ks` settings for a store of keys,
+/// `COPYING.LIB` for an archive, snapshots of tests (`.snap`) for packages, resources of Windows
+/// (`.rc`) for menus of KDE and Standard ML (`.sml`) for presentations (both XML, too).
 fn is_other_text(path: &Path) -> bool {
-    const NAMES: &[&str] = &["key", "ks", "mdx", "mod", "mts", "pub", "ts", "tsx"];
-    const XML: &[&[u8]] = &[b"<?xml", b"<!DOCTYPE TS", b"<TS", b"<tileset"];
+    const NAMES: &[&str] = &[
+        "key", "ks", "lib", "mdx", "mod", "mts", "pub", "rc", "sml", "snap", "ts", "tsx",
+    ];
+    const XML: &[&[u8]] = &[b"<?xml", b"<!DOCTYPE", b"<TS", b"<smil", b"<tileset"];
     let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
     if !NAMES.iter().any(|name| ending == *name) || !sniff_text(path) {
         return false;
@@ -1834,7 +1839,10 @@ fn load_db() -> AppDb {
         }
         if let Ok(t) = read_source(&d.join("mime/aliases"), &mut db.sources) {
             for line in t.lines() {
-                if let Some((a, c)) = line.split_once(' ') {
+                // (two types can each be another name of the other one)
+                if let Some((a, c)) = line.split_once(' ')
+                    && db.aliases.get(c).is_none_or(|real| real != a)
+                {
                     db.aliases
                         .entry(a.to_string())
                         .or_insert_with(|| c.to_string());
@@ -2513,6 +2521,14 @@ mod tests {
             ("talk.key", b"PK\x03\x04\0", false),
             ("setup.ks", b"lang en_US", true),
             ("store.ks", b"\xfe\xed\xfe\xed", false),
+            ("COPYING.LIB", b"GNU LIBRARY", true),
+            ("math.lib", b"!<arch>\n/ 0 `\n\0", false),
+            ("app.snap", b"// Jest Snapshot v1", true),
+            ("game.snap", b"hsqs\x07\0", false),
+            ("app.rc", b"#include <windows.h>", true),
+            ("menu.rc", b"<!DOCTYPE gui>", false),
+            ("list.sml", b"fun f x = x", true),
+            ("show.sml", b"<smil>", false),
             // the desktops know what these are
             ("table.csv", b"a,b", false),
             ("ts", b"text", false),
