@@ -78,9 +78,9 @@ impl Widths {
     }
 }
 
-/// Where the columns were when a drag began.
+/// Where the columns were when a drag began, and the widths that led to it.
 #[derive(Clone)]
-struct Lines(std::sync::Arc<[(Col, f32, f32)]>);
+struct Lines(std::sync::Arc<[(Col, f32, f32)]>, Widths);
 
 const MIN_NAME: f32 = 140.0;
 /// The narrowest any other column gets.
@@ -116,9 +116,15 @@ fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
 }
 
 /// The widths after the line on the left of column `line` was dragged `dx` from where it was in
-/// `lay`. The line stays under the pointer: the column on the side it leaves grows, and the
-/// nearest one on the other side shrinks. Once that is at its narrowest, the next one does.
+/// `lay`, which had the widths `w`. The line stays under the pointer: the column on the side it
+/// leaves grows, and the nearest one on the other side shrinks. Once that is at its narrowest, the
+/// next one does.
 fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Widths {
+    let dx = dx.round(); // as `layout` cuts off what is less than a point
+    if dx == 0.0 {
+        // In a narrow panel `lay` has less than the widths that others show.
+        return w;
+    }
     let mut shown: Vec<f32> = lay.iter().map(|(_, x0, x1)| x1 - x0).collect();
     let (grows, shrink): (_, Vec<_>) = if dx > 0.0 {
         (line - 1, (line..lay.len()).collect())
@@ -331,15 +337,15 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             // From the start of the drag, so going back undoes it.
             let start_id = Id::new("details_drag_start");
             if h.drag_started() {
-                let start = Lines(lay.clone().into());
+                let start = Lines(lay.clone().into(), widths);
                 ui.ctx().data_mut(|d| d.insert_temp(start_id, start));
             }
             if let Some(moved) = h.total_drag_delta()
-                && let Some(Lines(start)) = ui.ctx().data(|d| d.get_temp(start_id))
+                && let Some(Lines(start, before)) = ui.ctx().data(|d| d.get_temp(start_id))
                 // A shortcut can add or remove Folder in the middle of a drag, which ends it.
                 && start.iter().map(|(c, ..)| c).eq(&cols)
             {
-                widths = drag_line(&start, i, moved.x, widths);
+                widths = drag_line(&start, i, moved.x, before);
                 ui.ctx().data_mut(|d| d.insert_temp(widths_id, widths));
             }
         }
@@ -799,8 +805,10 @@ mod tests {
         assert_eq!(shown(&right, 600.0), [342.0, 48.0, 100.0, 110.0]);
         let left = drag_line(&lay, 3, -500.0, w);
         assert_eq!(shown(&left, 600.0), [140.0, 48.0, 48.0, 364.0]);
-        let back = drag_line(&lay, 1, 0.0, right);
-        assert_eq!(shown(&back, 600.0), shown(&w, 600.0));
+        // The line only moves by whole points, like the columns.
+        let [less, more] = [99.6, 100.4].map(|dx| drag_line(&lay, 1, dx, w));
+        assert_eq!(shown(&less, 600.0), shown(&right, 600.0));
+        assert_eq!(shown(&more, 600.0), shown(&right, 600.0));
     }
 
     /// Real pointer events, in two panes at once.
@@ -861,6 +869,26 @@ mod tests {
         };
         frame(&mut tabs, vec![]);
         frame(&mut tabs, vec![]);
+
+        // The widths are those of both panes, and the first one shows less than them. Neither a
+        // press nor going back to where it was changes them.
+        let lines =
+            || [0, 1].map(|pane| COLS.map(|col| (col != Col::Name).then(|| line(pane, col))));
+        let before = lines();
+        for way in [&[][..], &[0.4], &[25.0, -10.0, 0.0]] {
+            let from = line(0, Col::Modified);
+            frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+            frame(&mut tabs, vec![press(from, true)]);
+            for x in way {
+                let to = from + vec2(*x, 0.0);
+                frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+            }
+            let to = from + vec2(way.last().copied().unwrap_or(0.0), 0.0);
+            frame(&mut tabs, vec![press(to, false)]);
+            frame(&mut tabs, vec![]);
+            assert_eq!(lines(), before, "{way:?}");
+        }
+
         for (pane, col, dx) in [
             (0, Col::Modified, 25.0),
             (0, Col::Modified, 15.0),
@@ -870,6 +898,8 @@ mod tests {
             (1, Col::Modified, -60.0),
             (1, Col::Type, 30.0),
             (0, Col::Type, 10.0),
+            (0, Col::Modified, 9.7),
+            (1, Col::Type, -20.3),
         ] {
             let from = line(pane, col);
             let to = from + vec2(dx, 0.0);
@@ -885,7 +915,7 @@ mod tests {
             frame(&mut tabs, vec![press(to, false)]);
             frame(&mut tabs, vec![]);
             let moved = line(pane, col).x - from.x;
-            assert!((moved - dx).abs() <= 1.0, "{pane} {col:?} {dx}: {moved}");
+            assert!((moved - dx).abs() <= 0.5, "{pane} {col:?} {dx}: {moved}");
         }
 
         // The headings stay in their columns, however narrow those get.
