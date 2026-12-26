@@ -2366,15 +2366,17 @@ impl<'a> Runner<'a> {
             return Err(e);
         }
         let meta_ok = self.finish_meta(src, dst, &before, Some((&r, &w)));
-        if self.durable
-            && let Err(e) = w.sync_all()
-        {
+        let whole = match self.durable {
+            true => w.sync_all().map_err(|e| {
+                let why = format!("The copy could not be flushed to disk: {}", io_msg(&e));
+                io::Error::new(e.kind(), why)
+            }),
+            false => ident::written(&w),
+        };
+        if let Err(e) = whole {
             drop(w);
             let _ = fs::remove_file(dst);
-            return Err(io::Error::new(
-                e.kind(),
-                format!("The copy could not be flushed to disk: {}", io_msg(&e)),
-            ));
+            return Err(e);
         }
         Ok((Ident::of(&before), meta_ok))
     }
@@ -4763,6 +4765,34 @@ pub mod tests {
         assert!(is_within(&t.p("alias/b"), &t.p("a")));
         assert!(is_within(&t.p("a/b/../b/new"), &t.p("a")));
         assert!(!is_within(&t.p("a/.."), &t.p("a")));
+    }
+
+    /// As on a network drive that is full: it takes the data, and only says so when the file is closed.
+    #[test]
+    fn a_copy_that_does_not_fit_is_not_there() {
+        let t = TempDir::new("full");
+        for name in ["file", "folder/a", "folder/sub/b"] {
+            write(&t.p("src").join(name), "new");
+        }
+        write(&t.p("out/file"), "old");
+        ident::tests::fill(&t.p("out"));
+        let mut s = svc();
+        for name in ["file", "folder"] {
+            let id = s.submit(OpRequest::Copy {
+                sources: vec![t.p("src").join(name)],
+                dest_dir: t.p("out"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+            assert_ne!(d.state, JobState::Completed);
+            for (_, why) in &d.status.errors {
+                assert_eq!(why, "No space left on device");
+            }
+            assert_eq!(d.status.errors.len(), if name == "file" { 1 } else { 2 });
+        }
+        assert_eq!(read(&t.p("out/file")), "old");
+        let all = walkdir::WalkDir::new(t.p("out")).into_iter().flatten();
+        let files = all.filter(|e| e.file_type().is_file());
+        assert_eq!(files.count(), 1);
     }
 
     #[test]

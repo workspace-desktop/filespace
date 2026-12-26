@@ -222,7 +222,8 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("The Trash could not be written: {}", io_msg(&e))),
         };
-        if let Err(e) = f.write_all(record.as_bytes()) {
+        let done = f.write_all(record.as_bytes());
+        if let Err(e) = done.and_then(|()| super::ops_ident::written(&f)) {
             drop(f);
             let _ = fs::remove_file(&info_path);
             return Err(format!("The Trash could not be written: {}", io_msg(&e)));
@@ -1105,6 +1106,25 @@ mod tests {
         put_with(&base.join("b"), &home, &["/".into()], uid()).unwrap();
         assert_eq!(names("files"), "a b b.2");
         assert_eq!(names("info"), "a.trashinfo b.2.trashinfo");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn nothing_goes_to_the_trash_if_its_record_does_not_fit() {
+        let base = fs::canonicalize(tmpdir("full")).unwrap();
+        let home = base.join("home/.local/share/Trash");
+        fs::create_dir_all(home.join("info")).unwrap();
+        super::super::ops_ident::tests::fill(&home.join("info"));
+        fs::write(base.join("a"), "a").unwrap();
+        let error = put_with(&base.join("a"), &home, &["/".into()], uid()).unwrap_err();
+        assert_eq!(
+            error,
+            "The Trash could not be written: No space left on device"
+        );
+        assert_eq!(fs::read_to_string(base.join("a")).unwrap(), "a");
+        for dir in ["files", "info"] {
+            assert!(fs::read_dir(home.join(dir)).unwrap().next().is_none());
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 

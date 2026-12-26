@@ -108,8 +108,9 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let res =
-            io::copy(&mut src, &mut out).and_then(|_| out.set_permissions(meta.permissions()));
+        let res = io::copy(&mut src, &mut out)
+            .and_then(|_| out.set_permissions(meta.permissions()))
+            .and_then(|()| super::ops_ident::written(&out));
         if let Err(e) = res {
             drop(out);
             let _ = fs::remove_file(&dest);
@@ -210,6 +211,18 @@ mod tests {
         assert_eq!(split_name("noext"), ("noext", ""));
         assert_eq!(split_name("trailing."), ("trailing.", ""));
         assert_eq!(split_name("x.TAR.GZ"), ("x", ".TAR.GZ"));
+    }
+
+    #[test]
+    fn a_new_file_that_does_not_fit_is_not_there() {
+        let d = tmpdir("full");
+        fs::write(d.join("template"), "text").unwrap();
+        fs::create_dir(d.join("out")).unwrap();
+        super::super::ops_ident::tests::fill(&d.join("out"));
+        let made = instantiate(&d.join("template"), &d.join("out"));
+        assert_eq!(made.unwrap_err().kind(), ErrorKind::StorageFull);
+        assert!(fs::read_dir(d.join("out")).unwrap().next().is_none());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

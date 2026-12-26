@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
-use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use crate::fs::launch::find_in_path;
 use crate::fs::ops::{CHANGED_MSG, rename_noreplace, temp_name};
-use crate::fs::ops_ident::{Ident, access_acl};
+use crate::fs::ops_ident::{Ident, WriteCheck, access_acl, written};
 use crate::fs::templates;
 
 /// Error string returned by [`extract`] / [`compress`] when `cancel` was set.
@@ -286,7 +286,10 @@ fn extract_with(
             let clear = || {
                 let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
             };
+            // (not in `out`, which may be read-only afterwards)
+            let check = WriteCheck::start(at.parent().unwrap_or(&dest_parent));
             run_plans(&plans, cancel, clear, false)?;
+            check.finish().map_err(failed)?;
             if private {
                 // (if root runs it, a program also gives the folder the owner that the archive says)
                 if folder.metadata().map_err(failed)?.uid() != me() {
@@ -392,7 +395,7 @@ fn compress_with(
             Some(q) if q == p => {}
             Some(_) => return Err("All items to compress must be in the same folder".into()),
         }
-        names.push(n.to_os_string());
+        names.push(as_argument(n));
     }
     let parent = parent.unwrap();
     if !tools.can_compress(format) {
@@ -400,6 +403,9 @@ fn compress_with(
             "No program to create {} archives was found",
             format.extension()
         ));
+    }
+    for source in sources {
+        look_at_all(source, cancel)?;
     }
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
@@ -433,9 +439,14 @@ fn compress_with(
             let _ = super::ops_ident::clear_dir_tree(&tmp, Some(*made), true);
         }
     };
+    let check = WriteCheck::start(archive.parent().unwrap_or(dest_dir));
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
     let result = run_plans(&plans, cancel, clear, true).and_then(|()| {
-        let placed = place_unique(&archive, dest_dir, dest_name, false);
+        let whole = check.finish().map_err(|e| {
+            let why = super::ops::io_msg(&e);
+            format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
+        });
+        let placed = whole.and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
         if placed.is_err() && own.is_err() {
             let _ = fs::remove_file(&archive);
         }
@@ -901,17 +912,6 @@ impl Whole {
     }
 }
 
-/// Whether everything was written. A network drive can still run out of space after it took the
-/// data; that it did is only said when the file is closed.
-fn written(file: &File) -> io::Result<()> {
-    let again = file.try_clone()?.into_raw_fd();
-    // SAFETY: it was just made, and nothing else has it
-    match unsafe { libc::close(again) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 /// Allow Cockpit, and the programs it starts, this many open files beside the 1024 that are usual.
 /// Without that, a set of some 1000 volumes could not be read.
 fn allow_open_files(more: u64) {
@@ -1215,6 +1215,16 @@ fn s(x: &str) -> &OsStr {
     OsStr::new(x)
 }
 
+/// This item of the folder that a program runs in, as its argument. Without the "./", "-" is what zip reads
+/// from its input, and for bsdtar "@x" is what is in the archive x, "-Cx" a change to the folder x, and
+/// "c:x" the item x.
+fn as_argument(name: &OsStr) -> OsString {
+    match name.as_encoded_bytes() {
+        [b'-' | b'@', ..] | [_, b':', ..] => Path::new(".").join(name).into(),
+        _ => name.into(),
+    }
+}
+
 fn comp_tool(t: &Tools, c: Comp) -> Option<&PathBuf> {
     match c {
         Comp::None => None,
@@ -1299,6 +1309,29 @@ fn extract_plans(
     out.into_iter().map(|plan| plan.cwd(t)).collect()
 }
 
+/// Whether everything in there can be found, for zip: it leaves out an item that is gone, and what it can't get
+/// at in a folder, and doesn't say so.
+fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    for entry in walkdir::WalkDir::new(source).follow_root_links(false) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.into());
+        }
+        let Err(e) = entry.and_then(|e| e.metadata()) else {
+            continue;
+        };
+        let why = e.io_error();
+        // (Another program is at work in there.)
+        if e.depth() > 0 && why.is_some_and(|e| e.kind() == ErrorKind::NotFound) {
+            continue;
+        }
+        let name = e.path().and_then(Path::file_name).unwrap_or_default();
+        let why = why.map_or(e.to_string(), super::ops::io_msg);
+        let name = name.to_string_lossy();
+        return Err(format!("“{name}” could not be read: {why}"));
+    }
+    Ok(())
+}
+
 /// Candidate commands to write archive `out` from `names` (relative to the plan's cwd).
 fn compress_plans(
     tools: &Tools,
@@ -1313,8 +1346,13 @@ fn compress_plans(
         p
     };
     let mut v = Vec::new();
-    // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there.
-    let fresh = s("-up0q0");
+    // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there
+    // (-up0q0). It would also follow links (-snl), and take "*" and "?" in names for anything (-spd).
+    let sevenz = |z: &Path, kind: &str| {
+        let args = ["a", kind, "-up0q0", "-snl", "-spd", "-y", "-bd", "-bb0"];
+        let args: Vec<_> = args.into_iter().map(s).chain([o]).collect();
+        with_names(Plan::new(z, &args))
+    };
     let tar_flag = |f: ArchiveFormat| match f {
         ArchiveFormat::TarGz => Some((s("-z"), Comp::Gz)),
         ArchiveFormat::TarXz => Some((s("-J"), Comp::Xz)),
@@ -1333,18 +1371,12 @@ fn compress_plans(
                 v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), s("-q"), o])));
             }
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(
-                    z,
-                    &[s("a"), s("-tzip"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
-                )));
+                v.push(sevenz(z, "-tzip"));
             }
         }
         ArchiveFormat::SevenZ => {
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(
-                    z,
-                    &[s("a"), s("-t7z"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
-                )));
+                v.push(sevenz(z, "-t7z"));
             }
             if let Some(b) = &tools.bsdtar {
                 v.push(with_names(Plan::new(
@@ -1551,8 +1583,11 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     };
     let (err, truncated) = reader.join().unwrap_or_default();
     let code = status.code();
-    // unzip and 7-Zip use exit code 1 for non-fatal warnings
-    let warning_ok = code == Some(1) && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
+    // unzip and 7-Zip use exit code 1 for non-fatal warnings. (But if 7-Zip makes an archive, that is about
+    // files that it couldn't read and has left out.)
+    let warning_ok = code == Some(1)
+        && plan.argv.get(1).is_none_or(|arg| arg != "a")
+        && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
     if status.success() || warning_ok {
         return Ok(());
     }
@@ -2925,6 +2960,195 @@ mod tests {
         fs::write(d.join("b.tar"), "").unwrap();
         assert!(super::extract(&d.join("b.tar"), None, &out, &no).is_err());
         assert_eq!(names(&out), made);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Everything at `p`, with what is in the files and where the links lead to.
+    fn all_of(p: &Path) -> Vec<(PathBuf, String)> {
+        let all = walkdir::WalkDir::new(p).follow_root_links(false);
+        let all = all.sort_by_file_name().into_iter().map(|e| {
+            let e = e.unwrap();
+            let what = match e.file_type() {
+                kind if kind.is_symlink() => {
+                    format!("-> {}", e.path().read_link().unwrap().display())
+                }
+                kind if kind.is_dir() => "folder".into(),
+                _ => fs::read_to_string(e.path()).unwrap(),
+            };
+            (e.path().strip_prefix(p).unwrap().into(), what)
+        });
+        all.collect()
+    }
+
+    /// No program may leave anything out, or put something else into the archive.
+    #[test]
+    fn an_archive_has_everything_or_is_not_there() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("everything");
+        let [from, to] = ["from", "to"].map(|name| d.join(name));
+        let mut items = vec![];
+        // names that mean something else to one of the programs
+        for name in ["@a", "-Ca", "-", "--", "-x", "c:a", "a*b", "aXb", "a"] {
+            let [file, folder] = ["files", "folders"].map(|dir| from.join(dir).join(name));
+            fs::create_dir_all(folder.join("sub")).unwrap();
+            fs::write(folder.join("sub/file"), name).unwrap();
+            symlink("sub", folder.join("to a folder")).unwrap();
+            symlink("nowhere", folder.join("to nowhere")).unwrap();
+            fs::create_dir_all(from.join("files")).unwrap();
+            fs::write(&file, name).unwrap();
+            items.extend([file, folder]);
+        }
+        // what can't be read, or of which only the names can
+        let closed = [("file", 0), ("folder", 0), ("names", 0o400)];
+        let mode = |kind: &str, mode| {
+            let p = from.join(kind).join("closed");
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (kind, bits) in closed {
+            let mut file = from.join(kind).join("closed");
+            if kind != "file" {
+                file.push("inside");
+            }
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "not empty (nobody opens an empty file)").unwrap();
+            mode(kind, bits);
+        }
+        // (root can read everything)
+        if File::open(from.join("file/closed")).is_err() {
+            items.extend(closed.map(|(kind, _)| from.join(kind)));
+        }
+        // (nobody needs to look into what a link leads to)
+        items.push(from.join("folder/link"));
+        symlink("closed", items.last().unwrap()).unwrap();
+        let (no, all) = (AtomicBool::new(false), available_tools());
+        let together = [("all", all.clone())];
+        for (program, tools) in each_alone(all).into_iter().chain(together) {
+            for format in ArchiveFormat::ALL {
+                for item in items.iter().filter(|_| tools.can_compress(format)) {
+                    let what = format!("{program}, {format:?}, {item:?}");
+                    fs::create_dir(&to).unwrap();
+                    let archive = to.join(format!("a{}", format.extension()));
+                    let item = std::slice::from_ref(item);
+                    let made = compress_with(&tools, item, &archive, format, &no);
+                    let is_closed = |(kind, _): &&(&str, u32)| item[0] == from.join(kind);
+                    if let Some((kind, _)) = closed.iter().find(is_closed) {
+                        let error = made.expect_err(&what);
+                        let all_say =
+                            |name| format!("“{name}” could not be read: Permission denied");
+                        match *kind {
+                            "folder" => assert_eq!(error, all_say("closed"), "{what}"),
+                            "names" => assert_eq!(error, all_say("inside"), "{what}"),
+                            _ => assert!(error.contains("ermission denied"), "{what}: {error}"),
+                        }
+                        assert!(names(&to).is_empty(), "{what}");
+                    } else {
+                        assert_eq!(made, Ok(archive.clone()), "{what}");
+                        // (bsdtar takes "c:" for a drive, when it unpacks an archive, too)
+                        let is_whole = each_alone(all).iter().any(|(name, tools)| {
+                            let into = to.join(name);
+                            fs::create_dir(&into).unwrap();
+                            let back = super::extract_with(tools, &archive, None, &into, &no);
+                            back.is_ok_and(|back| {
+                                back.file_name() == item[0].file_name()
+                                    && all_of(&back) == all_of(&item[0])
+                            })
+                        });
+                        assert!(is_whole, "{what}");
+                    }
+                    fs::remove_dir_all(&to).unwrap();
+                }
+            }
+        }
+        for (kind, _) in closed {
+            mode(kind, 0o700);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_what_was_chosen_has_to_be_there() {
+        let d = tmpdir("gone");
+        let (busy, no) = (d.join("busy"), AtomicBool::new(false));
+        fs::create_dir(&busy).unwrap();
+        let looks = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                while !no.load(Ordering::Relaxed) {
+                    fs::write(busy.join("a"), "").unwrap();
+                    fs::remove_file(busy.join("a")).unwrap();
+                }
+            });
+            let never = AtomicBool::new(false);
+            let looks: Vec<_> = (0..5000).map(|_| look_at_all(&busy, &never)).collect();
+            no.store(true, Ordering::Relaxed);
+            other.join().unwrap();
+            looks
+        });
+        assert!(looks.iter().all(Result::is_ok), "{looks:?}");
+        // (it has been canceled)
+        assert_eq!(look_at_all(&busy, &no), Err(CANCELED.into()));
+        let gone = look_at_all(&busy.join("a"), &AtomicBool::new(false));
+        let error = "“a” could not be read: No such file or folder";
+        assert_eq!(gone, Err(error.into()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A network drive that is full takes the data, and only says so when a file is closed. bsdtar and unzip
+    /// don't look.
+    #[test]
+    fn what_a_full_drive_did_not_take_is_an_error() {
+        use crate::fs::ops_ident::tests::{fill, stand_in};
+        let d = fs::canonicalize(tmpdir("full")).unwrap();
+        let (no, tools) = (AtomicBool::new(false), available_tools());
+        fs::create_dir(d.join("in")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(d.join("in").join(name), name).unwrap();
+        }
+        // (the folder that everything is extracted into gets the permissions of the one in here)
+        fs::set_permissions(d.join("in"), fs::Permissions::from_mode(0o500)).unwrap();
+        let mut tar = Command::new("tar");
+        let tar = tar.current_dir(&d).args(["-cf", "in.tar", "-C", "in", "."]);
+        assert!(tar.status().unwrap().success());
+        for (kind, forgets) in [
+            ("ext4", true),
+            ("nfs4", false),
+            ("cifs", false),
+            ("fuse.sshfs", false),
+        ] {
+            let out = d.join(kind);
+            fs::create_dir(&out).unwrap();
+            stand_in(out.clone(), kind);
+            let make = |name: &str| {
+                let sources = [d.join("in/a"), d.join("in/b")];
+                compress_with(tools, &sources, &out.join(name), ArchiveFormat::Tar, &no)
+            };
+            let extract = || super::extract(&d.join("in.tar"), None, &out, &no);
+            // with room, all is well, and nothing stays of looking
+            assert_eq!(make("one.tar"), Ok(out.join("one.tar")));
+            assert_eq!(extract(), Ok(out.join("in")));
+            assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
+            assert_eq!(names(&out.join("in")), ["a", "b"], "{kind}");
+            fill(&out);
+            let (made, extracted) = (make("two.tar"), extract());
+            if forgets {
+                assert!(made.is_ok() && extracted.is_ok());
+                continue;
+            }
+            let why = "No space left on device";
+            assert_eq!(made, Err(format!("“two.tar” could not be made: {why}")));
+            let error = format!("“in.tar” could not be extracted: {why}");
+            assert_eq!(extracted, Err(error), "{kind}");
+            assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
+        }
+        for dir in [
+            "in",
+            "ext4/in",
+            "ext4/in (2)",
+            "nfs4/in",
+            "cifs/in",
+            "fuse.sshfs/in",
+        ] {
+            fs::set_permissions(d.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
