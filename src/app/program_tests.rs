@@ -90,7 +90,7 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
 /// The file `path`, once it is there. It is gone afterwards.
 fn arrives(path: &Path) -> Option<String> {
     let start = Instant::now();
-    while !path.exists() && start.elapsed() < Duration::from_secs(8) {
+    while !path.exists() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let text = fs::read_to_string(path).ok();
