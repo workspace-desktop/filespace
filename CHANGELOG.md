@@ -76,6 +76,8 @@ First public version (0.1.0), not yet tagged.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
 - Media files can no longer make the playback process connect to the web by themselves.
+- A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
+  pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.

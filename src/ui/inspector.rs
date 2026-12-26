@@ -859,7 +859,7 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             Ok(Sequence::Other) => {}
         }
     }
-    if matches!(ext.as_str(), "otf" | "ttf" | "woff") {
+    if crate::fs::font::is_font(path) {
         return Some(match crate::fs::font::load(path, cancel) {
             Ok(font) => Content::Font(font),
             Err(reason) => Content::Unsupported {

@@ -979,6 +979,7 @@ impl AssetCache {
 pub(crate) struct DecodedRgba {
     pub width: u32,
     pub height: u32,
+    /// As in a `Color32`, already multiplied by the opacity.
     pub rgba: Vec<u8>,
     pub dims: Option<[u32; 2]>,
 }
@@ -1174,6 +1175,12 @@ fn load_file(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
     };
     if !meta.is_file() {
         return Loaded::Failed("Not a regular file".into());
+    }
+    if crate::fs::font::is_specimen(path, key.bucket) {
+        return match crate::fs::font::draw_file(path, cancel) {
+            Ok(image) => Loaded::Image(image, None),
+            Err(e) => Loaded::Failed(e),
+        };
     }
     if cover.is_some()
         && crate::fs::launch::open_regular_file(path)
