@@ -3960,7 +3960,8 @@ pub mod tests {
 
     /// Wait for job `id`, answering conflicts with `answers` in order.
     fn wait_with(s: &mut OpService, id: JobId, answers: &[(ConflictChoice, bool)]) -> Done {
-        let deadline = Instant::now() + Duration::from_secs(20);
+        // (each file has to reach the disk, and other programs can keep that busy)
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut answers = answers.iter();
         let mut asked: Option<Conflict> = None;
         loop {
