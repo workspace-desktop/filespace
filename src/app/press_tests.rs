@@ -234,16 +234,25 @@ fn only_the_file_that_was_selected_is_deleted() {
         }
     }
 
-    // changes by others don't move the files away from the presses that are still to come
-    let steps = [&on_two[..], &screen.click(&three), &delete].concat();
-    fs::remove_file(&one).unwrap();
-    let id = screen.app.ws.tab().id;
-    screen.app.refresh_tab(id);
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(screen.app.ws.tab().listing.entries.len(), 3, "too early");
-    screen.take(&steps, 0);
-    screen.shows(&[&two]);
-    refill(&mut screen);
+    // Changes by others don't move the files away from what is pressed, and don't select another
+    // one for it.
+    let on_three = screen.click(&three);
+    for (before, steps) in [
+        (vec![], [&on_two[..], &on_three, &delete].concat()),
+        (on_three.concat(), delete.to_vec()),
+    ] {
+        screen.frame(before);
+        fs::remove_file(&one).unwrap();
+        let tab = screen.app.ws.tab_mut();
+        tab.pending_select = vec![two.clone()];
+        let id = tab.id;
+        screen.app.refresh_tab(id);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(screen.app.ws.tab().listing.entries.len(), 3, "too early");
+        screen.take(&steps, 0);
+        screen.shows(&[&two]);
+        refill(&mut screen);
+    }
 
     // a new box gets all that is typed into it
     let new = dir.join("new.txt");
@@ -280,6 +289,72 @@ fn only_the_file_that_was_selected_is_deleted() {
     assert!(screen.app.popup.is_some());
     screen.take(&yes, 0);
     screen.shows(&[&two, &three]);
+
+    // and one that was there gets every key
+    screen.app.popup = Some(Popup::Dialog(Dialog::Message {
+        title: "Done".into(),
+        message: String::new(),
+    }));
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    screen.take(&[&down[..], &enter].concat(), 0);
+    assert!(screen.app.popup.is_none());
+}
+
+/// It comes up by itself, at any time, and its button could be right under the pointer.
+#[test]
+fn the_question_of_a_job_is_not_answered_unseen() {
+    let Some(profile) = own_profile("the_question_of_a_job_is_not_answered_unseen") else {
+        return;
+    };
+    let [from, dir] = ["from", "files"].map(|name| profile.join(name));
+    for dir in [&from, &dir] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("1.txt"), "").unwrap();
+    }
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[&dir.join("1.txt")]);
+    let asks_now = |screen: &Screen| {
+        let jobs = screen.app.ops.jobs();
+        jobs.iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
+    };
+    let asks = |screen: &Screen, expected| {
+        let start = Instant::now();
+        while asks_now(screen) != expected {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let ask = |screen: &mut Screen| {
+        let id = screen.app.ops.submit(OpRequest::Copy {
+            sources: vec![from.join("1.txt")],
+            dest_dir: dir.clone(),
+        });
+        asks(screen, true);
+        id
+    };
+    let id = ask(&mut screen);
+    screen.frame(vec![]);
+    let texts = screen.frame(vec![]);
+    let (_, overwrite) = texts.iter().find(|(text, _)| text == "Overwrite").unwrap();
+    let overwrite = click(*overwrite);
+    screen.app.ops.cancel(id);
+    asks(&screen, false);
+    for _ in 0..3 {
+        screen.frame(vec![]);
+    }
+
+    // (egui makes a new question ready in two passes, so there is a key for each)
+    ask(&mut screen);
+    let keys = [Key::ArrowDown, Key::ArrowUp].map(|k| key(k, Modifiers::NONE));
+    screen.take(&[&keys[..], &overwrite].concat(), 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(asks_now(&screen), "answered");
+    // now it has been on the screen
+    screen.frame(vec![]);
+    screen.take(&overwrite, 0);
+    asks(&screen, false);
 }
 
 #[test]

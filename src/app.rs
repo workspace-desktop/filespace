@@ -1586,16 +1586,13 @@ impl CockpitApp {
         if self.prompts.is_empty() || self.popup.is_some() || self.drop_menu.is_some() {
             return;
         }
-        if !self.job_asks() {
+        let jobs = self.ops.jobs();
+        if !jobs
+            .iter()
+            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
+        {
             self.popup = self.prompts.pop_front().map(Popup::Dialog);
         }
-    }
-
-    /// Does a job wait for an answer, for example about a name conflict?
-    fn job_asks(&self) -> bool {
-        let jobs = self.ops.jobs();
-        jobs.iter()
-            .any(|j| matches!(j.state, JobState::AwaitingDecision(_)))
     }
 
     /// Execute actions emitted during drawing (actions may enqueue more actions).
@@ -2539,7 +2536,6 @@ impl CockpitApp {
     fn dialog_open(&self, ctx: &egui::Context) -> bool {
         self.popup.is_some()
             || self.drop_menu.is_some()
-            || self.job_asks()
             || egui::Popup::is_any_open(ctx)
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
@@ -3227,8 +3223,8 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
-        // (what is still to come in this frame was meant for the files as they are)
-        if !ui::presses::waiting(&ctx) {
+        // (This can select another file. What was pressed is for the one that was on the screen.)
+        if !ui::presses::aimed(&ctx) {
             self.process_events();
         }
         self.refresh_mounts();
