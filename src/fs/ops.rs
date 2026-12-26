@@ -2571,7 +2571,9 @@ impl<'a> Runner<'a> {
     /// Give `p` its name back, if [`Self::take`] has given it the one of `taken`. False if it is gone.
     fn put_back(&mut self, taken: &Path, p: &Path) -> bool {
         if taken == p {
-            return exists_nofollow(p);
+            // (a drive that is gone, or a folder that is closed by now, doesn't tell)
+            let look = fs::symlink_metadata(p).map_err(|e| e.kind());
+            return !matches!(look, Err(ErrorKind::NotFound));
         }
         let note = match give_back(taken, p) {
             Ok(at) if at == p => return true,
@@ -5174,6 +5176,24 @@ pub mod tests {
             assert_eq!(d.remapped, [(from.clone(), to.clone())], "{name}");
             assert_eq!(to.exists(), !answers.is_empty());
         }
+    }
+
+    /// Its folder is closed to the user, or its drive is gone, after it could not be deleted.
+    #[test]
+    fn what_cannot_be_looked_at_does_not_count_as_deleted() {
+        let t = TempDir::new("closed");
+        let file = t.p("dir/file");
+        write(&file, "x");
+        let mode = |mode| fs::set_permissions(t.p("dir"), fs::Permissions::from_mode(mode));
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        mode(0o600).unwrap();
+        let known = exists_nofollow(&file); // (root may look into any folder)
+        let there = r.put_back(&file, &file);
+        mode(0o700).unwrap();
+        assert!(there, "{known}");
+        fs::remove_file(&file).unwrap();
+        assert!(!r.put_back(&file, &file));
     }
 
     #[test]
