@@ -111,6 +111,7 @@ fn asked(app: &mut CockpitApp) -> Option<(launch::Runnable, Option<bool>, bool)>
             file,
             terminal,
             remember,
+            ..
         }) => Some((file, terminal, remember)),
         _ => panic!("another question"),
     }
@@ -786,9 +787,10 @@ fn only_a_click_runs_a_file() {
         assert!(app.popup.is_none(), "{labels:?}");
     }
 
-    // a question with a long text begins at its start, wherever the one before was left
+    // a question with a long text begins at its start, wherever the one before was left, also if
+    // it is the same one
     let mut starts = Vec::new();
-    for name in ["one", "two"] {
+    for name in ["one", "two", "two"] {
         let launcher = script.with_file_name(format!("{name}.desktop"));
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=";
         fs::write(&launcher, format!("{text}{name}{}\n", " word".repeat(900))).unwrap();
@@ -816,7 +818,7 @@ fn only_a_click_runs_a_file() {
         let there = (0..5).filter_map(|_| place(None)).last().unwrap();
         assert!(there < start - 200., "not scrolled");
     }
-    assert_eq!(starts[0], starts[1]);
+    assert!(starts.iter().all(|start| *start == starts[0]), "{starts:?}");
 
     // a double click runs one file, not the next one as well
     ask(&mut app);

@@ -186,6 +186,7 @@ impl Cockpit {
                 file,
                 terminal,
                 remember,
+                ..
             }) => Some(Action::RunProgram {
                 file,
                 terminal: terminal == Some(true),
@@ -453,6 +454,7 @@ impl Cockpit {
                 file,
                 terminal,
                 remember,
+                ..
             }) => {
                 rows = rows.child(dialogs::run_warning(file));
                 let boxes = [

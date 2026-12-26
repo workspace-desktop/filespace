@@ -46,6 +46,7 @@ pub enum Dialog {
         terminal: Option<bool>,
         /// Run it without a question from now on.
         remember: bool,
+        just_opened: bool,
     },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
     Prompt {
@@ -115,7 +116,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
             file,
             terminal,
             remember,
-        } => run_or_open(ctx, sh, file, terminal, remember),
+            just_opened,
+        } => run_or_open(ctx, sh, file, terminal, remember, just_opened),
         Dialog::Prompt {
             title,
             text,
@@ -318,6 +320,7 @@ fn run_or_open(
     file: &launch::Runnable,
     terminal: &mut Option<bool>,
     remember: &mut bool,
+    just_opened: &mut bool,
 ) -> bool {
     let theme = sh.theme.clone();
     if !palette::take_key(ctx, Key::Escape).is_empty() {
@@ -330,11 +333,14 @@ fn run_or_open(
         ui.scope(|ui| {
             // (a command can be long; the bar shows that there is more)
             ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
-            let warning = run_warning(file);
-            // (each question is read from its start)
-            let area = egui::ScrollArea::vertical().id_salt(&warning);
-            let area = area.auto_shrink([false, true]).max_height(260.0);
-            area.show(ui, |ui| ui.label(RichText::new(warning).color(theme.text)));
+            let warning = RichText::new(run_warning(file)).color(theme.text);
+            let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
+            let mut area = area.max_height(260.0);
+            if std::mem::take(just_opened) {
+                // (wherever the question before was left)
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| ui.label(warning));
         });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {
