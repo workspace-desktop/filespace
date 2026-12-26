@@ -310,6 +310,9 @@ fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
     let mut text = String::new();
     f.take(1 << 20).read_to_string(&mut text).ok()?;
     let entry = parse_entry(&id, path, &text, &locale_keys(), &current_desktops())?.ok()?;
+    if let Some(wanted) = &entry.wanted {
+        find_in_path(wanted)?;
+    }
     let word = |word: &str| {
         if shell_safe(word) && !word.is_empty() && !word.contains(' ') {
             word.to_owned()
@@ -721,9 +724,9 @@ pub fn refresh_apps() {
     let _reading = lock(&READING);
     let known = lock(&DB).clone();
     let current = |db: Arc<AppDb>| {
-        let mut programs = db.programs.iter();
+        let programs: Vec<_> = db.programs.keys().cloned().collect();
         db.sources.iter().all(|was| source(&was.0) == *was)
-            && programs.all(|(there, name)| find_in_path(name).is_some() == *there)
+            && look_for(&programs).is_none_or(|now| now == db.programs)
     };
     if !known.is_some_and(current) {
         // (without the lock on the list: these files can be on a slow drive)
@@ -1543,9 +1546,22 @@ struct AppEntry {
     file: PathBuf,
     /// Working directory (Path key).
     path: Option<PathBuf>,
+    /// The program that it says to look for (TryExec key).
+    wanted: Option<String>,
 }
 
 impl AppEntry {
+    /// The programs that it needs. An application that was removed can leave its entry behind.
+    fn programs(&self) -> impl Iterator<Item = PathBuf> {
+        let words = split_exec(&self.exec).unwrap_or_default();
+        let start = words.first().map(|word| word.replace("%%", "%"));
+        let start = start.unwrap_or_default();
+        // (one like `./start` is in the folder that it wants to run in)
+        let folder = self.path.clone().filter(|_| start.contains('/'));
+        let start = folder.unwrap_or_default().join(start);
+        self.wanted.iter().map(PathBuf::from).chain([start])
+    }
+
     /// Its commands to open `files`.
     fn commands(&self, files: &[PathBuf]) -> Result<Vec<Vec<OsString>>, String> {
         let icon = self.icon.as_deref();
@@ -1608,8 +1624,8 @@ struct AppDb {
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
     sources: Vec<Source>,
-    /// The programs that the entries need, and whether each was there ([`programs_of`]).
-    programs: Vec<(bool, String)>,
+    /// The programs that the entries need, and whether each was there.
+    programs: HashMap<PathBuf, bool>,
     /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
     for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
@@ -1636,11 +1652,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn db() -> Arc<AppDb> {
-    if let Some(d) = lock(&DB).as_ref() {
-        return d.clone();
+    if lock(&DB).is_none() {
+        refresh_apps();
     }
-    let d = Arc::new(load_db());
-    lock(&DB).get_or_insert(d).clone()
+    lock(&DB).clone().unwrap_or_default()
 }
 
 fn home() -> PathBuf {
@@ -1769,14 +1784,6 @@ fn parse_entry(
     if g.get("Type").map(|s| s.as_str()) != Some("Application") {
         return Some(Err(()));
     }
-    if let Some(te) = g
-        .get("TryExec")
-        .map(|s| unescape_value(s))
-        .filter(|s| !s.is_empty())
-        && find_in_path(&te).is_none()
-    {
-        return Some(Err(()));
-    }
     let exec = g.get("Exec").map(|s| unescape_value(s)).unwrap_or_default();
     if exec.trim().is_empty() {
         return Some(Err(()));
@@ -1821,27 +1828,19 @@ fn parse_entry(
             .map(|s| unescape_value(s))
             .filter(|s| !s.is_empty())
             .map(PathBuf::from),
+        wanted: g
+            .get("TryExec")
+            .map(|s| unescape_value(s))
+            .filter(|s| !s.is_empty()),
     }))
 }
 
-/// The programs that an entry needs, and whether each is there: the one that it starts, and the one
-/// that it says to look for. An application that was removed can leave its entry behind.
-fn programs_of(text: &str) -> Vec<(bool, String)> {
-    let entry = parse_group(text, "Desktop Entry");
-    let value = |key| entry.get(key).map(|v| unescape_value(v));
-    let words = split_exec(&value("Exec").unwrap_or_default()).unwrap_or_default();
-    let starts = words.first().map(|word| word.replace("%%", "%"));
-    let mut starts = starts.unwrap_or_default();
-    if starts.contains('/') {
-        // (one like `./start` is in the folder that it wants to run in)
-        let path = PathBuf::from(value("Path").unwrap_or_default()).join(starts);
-        starts = path.to_string_lossy().into_owned();
-    }
-    let wanted = value("TryExec").filter(|name| !name.is_empty());
-    let programs = wanted.into_iter().chain([starts]);
-    programs
-        .map(|name| (find_in_path(&name).is_some(), name))
-        .collect()
+/// Whether each of these programs is there. No answer if one is on a network drive that is gone: a
+/// look at it never ends.
+fn look_for(programs: &[PathBuf]) -> Option<HashMap<PathBuf, bool>> {
+    let there = |name: &Path| name.to_str().and_then(find_in_path).is_some();
+    let found = super::mounts::look_within(ANSWER_TIME, programs, there).ok()?;
+    Some(programs.iter().cloned().zip(found).collect())
 }
 
 fn collect_desktop_files(
@@ -1876,30 +1875,39 @@ fn load_db() -> AppDb {
     let locales = locale_keys();
     let desktops = current_desktops();
     let mut db = AppDb::default();
-    let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
     let lists = mimeapps_lists(&dirs, &desktops);
     db.sources = lists.iter().map(|list| source(list)).collect();
+    let mut found = Vec::new();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
         collect_desktop_files(&apps, &apps, 0, &mut files, &mut db.sources);
         for (id, file) in files {
-            if !seen.insert(id.clone()) {
-                continue; // shadowed by a higher-precedence dir
-            }
-            let Ok(text) = read_source(&file, &mut db.sources) else {
-                continue;
-            };
-            let programs = programs_of(&text);
-            let there = programs.iter().all(|(there, _)| *there);
-            db.programs.extend(programs);
-            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops)
-                && there
+            if let Ok(text) = read_source(&file, &mut db.sources)
+                && let Some(entry) = parse_entry(&id, &file, &text, &locales, &desktops)
             {
-                db.by_id.insert(id, db.entries.len());
-                db.entries.push(e);
+                found.push((id, entry.ok()));
             }
+        }
+    }
+    let entries = found.iter().filter_map(|(_, entry)| entry.as_ref());
+    let programs: HashSet<_> = entries.flat_map(AppEntry::programs).collect();
+    let programs: Vec<_> = programs.into_iter().collect();
+    // (without an answer all of them count as there)
+    let all = || programs.iter().map(|name| (name.clone(), true)).collect();
+    db.programs = look_for(&programs).unwrap_or_else(all);
+    let mut seen: HashSet<String> = HashSet::new();
+    for (id, entry) in found {
+        // One hides those with its name in later folders, unless its program is gone.
+        let there = |name| db.programs[&name];
+        let there = entry.iter().flat_map(AppEntry::programs).all(there);
+        if there
+            && seen.insert(id.clone())
+            && let Some(entry) = entry
+        {
+            db.by_id.insert(id, db.entries.len());
+            db.entries.push(entry);
         }
     }
     // shared-mime-info: subclasses and aliases (higher precedence dirs first)
@@ -2427,11 +2435,6 @@ mod tests {
             parse_entry("h.desktop", Path::new("/h"), hidden, &[], &[]),
             Some(Err(()))
         ));
-        let tryexec = "[Desktop Entry]\nType=Application\nName=T\nExec=t\nTryExec=/nonexistent/cockpit-test-binary\n";
-        assert!(matches!(
-            parse_entry("t.desktop", Path::new("/t"), tryexec, &[], &[]),
-            Some(Err(()))
-        ));
         let only = "[Desktop Entry]\nType=Application\nName=K\nExec=k\nOnlyShowIn=KDE;\n";
         let e = parse_entry("k.desktop", Path::new("/k"), only, &[], &s(&["GNOME"]))
             .unwrap()
@@ -2503,6 +2506,7 @@ mod tests {
             mime_types: s(mimes),
             file: PathBuf::new(),
             path: None,
+            wanted: None,
         };
         let mut db = AppDb {
             entries: vec![
@@ -3001,8 +3005,10 @@ mod tests {
             ("sh", "TryExec=nowhere\n", false),
         ] {
             let text = format!("[Desktop Entry]\nType=Application\nExec={exec}\n{more}");
-            let programs = programs_of(&text);
-            assert_eq!(programs.iter().all(|p| p.0), there, "{exec} {more}");
+            let entry = parse_entry("a.desktop", Path::new("/a"), &text, &[], &[]);
+            let programs: Vec<_> = entry.unwrap().unwrap().programs().collect();
+            let found = look_for(&programs).unwrap();
+            assert_eq!(found.values().all(|found| *found), there, "{exec} {more}");
         }
     }
 

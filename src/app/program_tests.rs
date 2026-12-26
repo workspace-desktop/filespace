@@ -925,7 +925,7 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
         }
     };
     let (long, moment) = (Duration::from_secs(30), Duration::from_millis(500));
-    for in_between in [true, false] {
+    for (start, in_between) in [(true, true), (false, true), (false, false)] {
         install("Old");
         put_pipe();
         let found = std::thread::scope(|scope| {
@@ -939,7 +939,10 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
                 fs::remove_file(&pipe).unwrap();
             }
             let second = scope.spawn(|| {
-                launch::refresh_apps();
+                // (at the start there is no list yet, so whoever asks for it reads it)
+                if !start {
+                    launch::refresh_apps();
+                }
                 known("Newer")
             });
             // If they could read at the same time, the first one would be done while the second one
@@ -956,7 +959,7 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
             }
             second.join().unwrap() && known("Newer")
         });
-        assert!(found, "in between: {in_between}");
+        assert!(found, "at the start: {start}, in between: {in_between}");
     }
     // two changes right after each other can have the same time
     let time = entry.metadata().unwrap().modified().unwrap();
@@ -965,6 +968,79 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
     entry.set_modified(time).unwrap();
     launch::refresh_apps();
     assert!(known("Newest"));
+}
+
+#[test]
+fn applications_are_those_whose_program_is_there() {
+    let Some(home) = own_home("applications_are_those_whose_program_is_there") else {
+        return;
+    };
+    let [own, system] = ["data", "none"].map(|folder| home.join(folder).join("applications"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&system).unwrap();
+    let install = |folder: &Path, id: &str, name: &str, more: &str| {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\n{more}\n");
+        fs::write(folder.join(format!("test-{id}.desktop")), text).unwrap();
+    };
+    // (without those that this computer has)
+    let known = || {
+        launch::refresh_apps();
+        let apps = launch::all_apps().into_iter();
+        let apps = apps.filter(|app| app.id.starts_with("test-"));
+        apps.map(|app| app.name).collect::<Vec<_>>().join(" ")
+    };
+    // from now on, the drive of that program doesn't answer, until the end is dropped
+    let silence = |program: &Path| {
+        let (end, gone) = std::sync::mpsc::channel::<()>();
+        let wait = move |_: &Path| gone.recv().is_err();
+        let looked = crate::fs::mounts::look(&[program.to_owned()], wait);
+        assert!(looked.is_err());
+        end
+    };
+    let answers = |program: &Path| {
+        while crate::fs::mounts::answers(program).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    // Nobody waits for such a drive: at first, all programs count as there.
+    let (far, near) = (home.join("far"), home.join("bin/near"));
+    let exec = format!("Exec={}", far.display());
+    install(&system, "far", "Far", &exec);
+    install(&system, "near", "Near", "Exec=near");
+    let end = silence(&far);
+    assert_eq!(known(), "Far Near");
+    drop(end);
+    answers(&far);
+    assert_eq!(known(), "");
+    for program in [&far, &near] {
+        fs::copy(home.join("bin/editor"), program).unwrap();
+    }
+    assert_eq!(known(), "Far Near");
+    // later the list stays as it was
+    let end = silence(&far);
+    fs::remove_file(&near).unwrap();
+    assert_eq!(known(), "Far Near");
+    drop(end);
+    answers(&far);
+    assert_eq!(known(), "Far");
+    let end = silence(&far);
+    assert_eq!(known(), "Far");
+    drop(end);
+    answers(&far);
+
+    // One in the folder of the user goes before that of the system with its name, and can hide it.
+    // But not if its program is gone.
+    for (id, more) in [
+        ("a", "Exec=editor"),
+        ("b", "Exec=nowhere"),
+        ("c", "Exec=editor\nTryExec=nowhere"),
+        ("d", "Exec=nowhere\nHidden=true"),
+    ] {
+        install(&own, id, "Own", more);
+        install(&system, id, id, "Exec=editor");
+    }
+    assert_eq!(known(), "b c Far Own");
 }
 
 #[test]
