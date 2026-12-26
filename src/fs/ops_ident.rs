@@ -209,13 +209,33 @@ pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear_dir_tree(p, expected, force)?;
+    clear(p, expected, force, &|_| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
 /// [`remove_dir_tree`], but the folder `p` itself is kept.
 pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
+    clear(p, expected, force, &|_| true)
+}
+
+/// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it. If
+/// others have added something, that stays, and the folders around it: then this is an error.
+pub fn remove_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)?;
+    fs::remove_dir(p)
+}
+
+fn clear(
+    p: &Path,
+    expected: Option<(u64, u64)>,
+    force: bool,
+    is_ours: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
     if expected.is_some_and(|e| e != (m.dev(), m.ino())) {
@@ -233,7 +253,7 @@ pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io
         make_dirs_writable(&dir, &inside, on);
         super::ops::refuse_other_fs(p, &inside)?;
     }
-    empty_dir(&inside, on)
+    empty_dir(&inside, on, Path::new(""), is_ours)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -257,10 +277,16 @@ impl Place {
     }
 }
 
-/// Delete everything in the open folder that `inside` leads to (see [`pin_dir`]). Every folder in
+/// Delete everything that `is_ours` in the open folder that `inside` leads to (see [`pin_dir`]), which is
+/// at `rel` in the whole tree. Every folder in
 /// it is opened from the one around it and must be in the same place `on`: whatever names are
 /// exchanged or drives are mounted meanwhile, nothing on another drive is deleted.
-fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
+fn empty_dir(
+    inside: &Path,
+    on: Place,
+    rel: &Path,
+    is_ours: &dyn Fn(&Path) -> bool,
+) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         r => r,
@@ -268,13 +294,17 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
     let mut folders = Vec::new();
     for e in fs::read_dir(inside)? {
         let e = e?;
+        let rel = rel.join(e.file_name());
+        if !is_ours(&rel) {
+            continue;
+        }
         if e.file_type()?.is_dir() {
-            folders.push(e.path());
+            folders.push((e.path(), rel));
         } else {
             unless_gone(fs::remove_file(e.path()))?;
         }
     }
-    for folder in folders {
+    for (folder, rel) in folders {
         let (dir, path) = match pin_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             r => r?,
@@ -284,8 +314,12 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
                 "Another drive was mounted in it meanwhile; the rest was not deleted",
             ));
         }
-        empty_dir(&path, on)?;
-        unless_gone(fs::remove_dir(&folder))?;
+        empty_dir(&path, on, &rel, is_ours)?;
+        match unless_gone(fs::remove_dir(&folder)) {
+            // (what others have put there, so the rest can still go)
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
+            result => result?,
+        }
     }
     Ok(())
 }

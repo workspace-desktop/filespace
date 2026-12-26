@@ -1601,7 +1601,11 @@ impl<'a> Runner<'a> {
         let folder = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
         let tmp = temp_name(dir, dst);
         // (with everything that is in a folder, as its paths get longer, too)
-        let fits = tmp.as_os_str().len() + self.longest < libc::PATH_MAX as usize;
+        let fits = |more| tmp.as_os_str().len() + more < libc::PATH_MAX as usize;
+        let fits = match folder {
+            true => fits(self.longest) || fits(longest_in(src)),
+            false => fits(0),
+        };
         Some(if mv || fits && self.can_rename(dir, folder) {
             tmp
         } else {
@@ -1692,8 +1696,7 @@ impl<'a> Runner<'a> {
             if self.canceled() {
                 break;
             }
-            let longer = e.path().as_os_str().len() - p.as_os_str().len();
-            self.longest = self.longest.max(longer);
+            self.longest = self.longest.max(longer(&e, p));
             if e.file_type().is_file() {
                 total += e.metadata().map(|m| m.len()).unwrap_or(0);
             }
@@ -2034,15 +2037,13 @@ impl<'a> Runner<'a> {
         }
         let out = self.copy_tree(src, &tmp, mv);
         if !out.complete {
-            if out.created_root {
-                let _ = remove_staging(&tmp, &out); // our own staging copy
-            }
+            self.discard(&tmp, &out);
             return Placed::failed();
         }
         let swap = match self.swap_in(&tmp, dst, &old, permanent) {
             Ok(s) => s,
             Err(e) => {
-                let _ = remove_staging(&tmp, &out);
+                self.discard(&tmp, &out);
                 self.io_err(src, &e);
                 return Placed::failed();
             }
@@ -3244,11 +3245,30 @@ fn remove_tree(p: &Path, expected: Option<Ident>, force: bool) -> io::Result<()>
     ident::remove_dir_tree(p, expected.map(|i| (i.dev, i.ino)), force)
 }
 
+/// How much longer the path of an item in the folder `root` is than that of the folder itself.
+fn longer(item: &walkdir::DirEntry, root: &Path) -> usize {
+    // (some paths from other programs end in a slash already)
+    let inside = item.path().strip_prefix(root).unwrap_or(item.path());
+    match inside.as_os_str().len() {
+        0 => 0,
+        len => 1 + len,
+    }
+}
+
+/// The same for the longest one in it.
+fn longest_in(root: &Path) -> usize {
+    let items = walkdir::WalkDir::new(root).into_iter().flatten();
+    items.map(|item| longer(&item, root)).max().unwrap_or(0)
+}
+
 /// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
-/// already, so its folders may be read-only.
+/// already, so its folders may be read-only. What others have put into it stays.
 fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
     match out.man.folder {
-        Some(id) => ident::remove_dir_tree(tmp, Some(id), true),
+        Some(id) => {
+            let made: HashSet<_> = out.man.entries.iter().map(|e| e.rel.as_path()).collect();
+            ident::remove_own_tree(tmp, id, &|rel| made.contains(rel))
+        }
         None => fs::remove_file(tmp), // (never removes a folder)
     }
 }
@@ -3313,7 +3333,8 @@ fn is_temp_name(p: &Path) -> bool {
 fn is_own_temp_name(p: &Path) -> bool {
     let name = p.file_name().and_then(|name| name.to_str());
     let owner = name.and_then(temp_name_owner);
-    owner.is_some_and(|(pid, n)| pid == std::process::id() && n >= first_number())
+    let made_up = first_number()..first_number() + TEMP_COUNTER.load(Ordering::Relaxed);
+    owner.is_some_and(|(pid, n)| pid == std::process::id() && made_up.contains(&n))
 }
 
 /// `renameat2(RENAME_NOREPLACE)`, or on file systems without that flag (NFS, sshfs and other FUSE
@@ -3390,6 +3411,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
             _ => Err(e),
         };
     }
+    let linked = fs::symlink_metadata(to).map(|m| Ident::of(&m));
     #[cfg(test)]
     tests::meanwhile(from);
     // remove the old name only if it still is the object we just linked
@@ -3410,10 +3432,19 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     // gone all the same: if only the answer of a server got lost.)
     if let Err(e) = &removed
         && e.kind() == ErrorKind::PermissionDenied
+        && let Ok(linked) = linked
     {
-        let _ = fs::remove_file(to);
+        unlink_again(to, &linked);
     }
     removed
+}
+
+/// Remove the name `to`, which we have just given to the file `linked`, unless another program has
+/// saved something there in the meantime.
+fn unlink_again(to: &Path, linked: &Ident) {
+    if fs::symlink_metadata(to).is_ok_and(|now| linked.unchanged(&now)) {
+        let _ = fs::remove_file(to);
+    }
 }
 
 /// Remove the old name `from` of a file that is also called `to` now, unless another program has
@@ -5439,7 +5470,9 @@ mod tests {
     fn what_is_saved_during_a_rename_stays() {
         let t = TempDir::new("saved");
         // (the second one is what another Cockpit has left behind)
-        for from in ["a.txt", ".a.txt.cockpit-1-2"].map(|name| t.p(name)) {
+        let pid = std::process::id();
+        let own = format!("report.cockpit-{pid}-{}", u64::MAX);
+        for from in ["a.txt", ".a.txt.cockpit-1-2", &own].map(|name| t.p(name)) {
             write(&from, "old");
             MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
             rename_noreplace_fallback(&from, &t.p("b")).unwrap();
@@ -5447,6 +5480,59 @@ mod tests {
             fs::remove_file(t.p("b")).unwrap();
         }
         assert!(is_own_temp_name(&temp_name(&t.0, Path::new("a"))));
+    }
+
+    #[test]
+    fn what_is_saved_under_the_new_name_stays_if_the_old_one_does() {
+        let t = TempDir::new("oldstays");
+        write(&t.p("closed/a"), "old");
+        let mode = |mode| {
+            fs::set_permissions(t.p("closed"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let result = rename_noreplace_fallback(&t.p("closed/a"), &t.p("b"));
+        mode(0o700);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(read(&t.p("closed/a")) == "old" && !t.p("b").exists());
+        // the same if another program has replaced it by then
+        fs::hard_link(t.p("closed/a"), t.p("b")).unwrap();
+        let linked = Ident::of(&fs::symlink_metadata(t.p("b")).unwrap());
+        write(&t.p("new"), "saved");
+        fs::rename(t.p("new"), t.p("b")).unwrap();
+        unlink_again(&t.p("b"), &linked);
+        assert_eq!(read(&t.p("b")), "saved");
+    }
+
+    /// Another program saves something in a copy that isn't whole yet, which then gets no name.
+    #[test]
+    fn what_others_have_put_into_a_copy_is_not_removed_with_it() {
+        let t = TempDir::new("addedto");
+        write(&t.p("src/d/e/f"), "f");
+        write(&t.p("src/d/g"), "g");
+        write(&t.p("src/d/h/i"), "i");
+        fs::set_permissions(t.p("src/d/e"), fs::Permissions::from_mode(0o500)).unwrap();
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        let tmp = temp_name(&t.0, Path::new("d"));
+        let out = r.copy_tree(&t.p("src/d"), &tmp, false);
+        assert!(out.complete);
+        fs::set_permissions(tmp.join("e"), fs::Permissions::from_mode(0o700)).unwrap();
+        write(&tmp.join("e/theirs"), "theirs");
+        write(&tmp.join("h/theirs"), "theirs");
+        write(&tmp.join("new/theirs"), "theirs");
+        r.discard(&tmp, &out);
+        let left = walkdir::WalkDir::new(&tmp).sort_by_file_name();
+        let left = left.into_iter().map(|e| e.unwrap().into_path());
+        let left: Vec<_> = left.filter(|p| p.is_file()).collect();
+        assert_eq!(left, ["e", "h", "new"].map(|p| tmp.join(p).join("theirs")));
+        assert_eq!(r.st.errors.len(), 1, "{:?}", r.st.errors);
+        assert_eq!(r.st.errors[0].0, tmp);
+        // the usual case
+        let tmp = temp_name(&t.0, Path::new("d"));
+        let out = r.copy_tree(&t.p("src/d"), &tmp, false);
+        r.discard(&tmp, &out);
+        assert!(!exists_nofollow(&tmp) && r.st.errors.len() == 1);
+        fs::set_permissions(t.p("src/d/e"), fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// Stand in for names that a server doesn't give to anything, with its error and how often.
@@ -5612,6 +5698,8 @@ mod tests {
         write(&t.p(&format!("src/{long}")), "long");
         let inside = format!("e/{long}");
         write(&t.p(&format!("src/{inside}")), "inside");
+        let longest = ["f", "e", "e/", "d"].map(|name| longest_in(&t.p("src").join(name)));
+        assert_eq!(longest, [0, 61, 61, 2]);
         // The longest path has 4,095 bytes. In the first folder "d/g" fits, but nothing longer. In the
         // others the long name fits, but not with anything added, be it to the folder around it.
         let folder = |length: usize| {
@@ -5628,8 +5716,25 @@ mod tests {
             (4_090, ["f", "d"], "d/g"),
             (4_030, ["f", &long], &long),
             (4_031, ["e", "f"], &inside),
+            // (some programs give the path of a folder with a slash, which changes nothing)
+            (4_029, ["e/", "f"], &inside),
         ] {
             let dst = folder(length);
+            // only what is in a folder makes its path too long, and nothing else in the same job
+            let shared = Shared::default();
+            let ctx = egui::Context::default();
+            let mut r = test_runner(&shared, &ctx);
+            r.longest = 4_000;
+            let staged = |r: &mut Runner, name: &str| {
+                let item = t.p("src").join(name);
+                let to = dst.join(name.trim_end_matches('/'));
+                r.staging(&item, &to, false).unwrap() != to
+            };
+            let tmp = temp_name(&dst, Path::new("f")).as_os_str().len();
+            for (name, inside) in [("f", 0), ("e", 61), ("e/", 61), ("d/", 2)] {
+                let fits = tmp + inside < libc::PATH_MAX as usize;
+                assert_eq!(staged(&mut r, name), fits, "{length} {name}");
+            }
             let request = OpRequest::Copy {
                 sources: names.map(|name| t.p("src").join(name)).to_vec(),
                 dest_dir: dst.clone(),
