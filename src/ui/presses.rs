@@ -95,7 +95,9 @@ impl Presses {
         if self.together {
             return self.waiting.len();
         }
-        let (in_text, dragging) = (ctx.text_edit_focused(), ctx.dragged_id().is_some());
+        let in_text = ctx.text_edit_focused();
+        // (files and tabs that are dragged only need the place where they are dropped)
+        let dropping = DragAndDrop::has_any_payload(ctx);
         let mut held = ctx.input(|i| i.keys_down.clone());
         let (mut moved, mut before) = (false, None);
         for (at, (event, _)) in self.waiting.iter().enumerate() {
@@ -105,8 +107,8 @@ impl Presses {
                     moved = true;
                     continue;
                 }
-                // (without a pass of its own, egui would miss a drag as quick as that)
-                Event::PointerButton { pressed: false, .. } if moved && !dragging => return at,
+                // (egui only tells what is dragged where to while the button is down)
+                Event::PointerButton { pressed: false, .. } if moved && !dropping => return at,
                 Event::PointerButton { .. } => Kind::Click,
                 Event::Key {
                     key,
@@ -340,12 +342,39 @@ mod tests {
         assert_eq!(passes(&ctx, "++"), "++");
         // a drag that goes on
         assert_eq!(passes(&ctx, "PD"), "P D");
+        assert_eq!(passes(&ctx, "MDR"), "MD R");
+        DragAndDrop::set_payload(&ctx, ());
         assert_eq!(passes(&ctx, "MDR"), "MDR");
         // as egui does it
         together(&ctx, true);
         assert_eq!(passes(&ctx, "PRMPRc"), "PRMPRc");
         together(&ctx, false);
         assert_eq!(passes(&ctx, "PR"), "P R");
+    }
+
+    #[test]
+    fn a_drag_goes_all_the_way() {
+        let to = |y: f32| Event::PointerMoved(pos2(0., y));
+        let (press, release) = (button(Pos2::ZERO, true), button(pos2(0., 50.), false));
+        let steps = [press, to(10.), to(50.), release];
+        // (what can't be clicked is dragged from the press on)
+        for sense in [Sense::click_and_drag(), Sense::drag()] {
+            // wherever a frame ends
+            for ends in 0..8 {
+                let ctx = context();
+                let (mut events, mut moved) = (vec![], 0.);
+                for (i, step) in [to(0.)].iter().chain(&steps).enumerate() {
+                    events.push(step.clone());
+                    if i == 0 || i == steps.len() || ends & (1 << (i - 1)) != 0 {
+                        frame(&ctx, std::mem::take(&mut events), |ui| {
+                            let line = ui.interact(Rect::EVERYTHING, Id::new("line"), sense);
+                            moved = line.total_drag_delta().map_or(moved, |by| by.y);
+                        });
+                    }
+                }
+                assert_eq!(moved, 50., "{sense:?}, {ends:b}");
+            }
+        }
     }
 
     #[test]
