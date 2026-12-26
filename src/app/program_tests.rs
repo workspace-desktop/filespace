@@ -679,13 +679,14 @@ fn a_launcher_starts_its_program() {
     assert!(!ran.exists() && app.toasts.is_empty());
 
     // a command adds no lines to the question, and hides nothing
-    let unseen = "\n\u{ad}\u{61c}\u{180e}\u{200b}\u{200f}\u{2028}\u{202e}\u{2060}\u{206f}\u{feff}";
-    file.kind = launch::Kind::Launcher(format!("a{unseen} \u{fc}\u{2010}\u{2030}"));
+    let unseen = "\n\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180e}\u{200b}\u{200f}\
+                  \u{2028}\u{202e}\u{2060}\u{206f}\u{2800}\u{3164}\u{feff}\u{ffa0}\u{fff9}\u{fffb}\
+                  \u{1bca0}\u{1d173}\u{1d17a}\u{e0001}\u{e0020}\u{e007f}";
+    let seen = " \u{fc}\u{2010}\u{2030}\u{fffc}\u{2764}\u{fe0f}";
+    file.kind = launch::Kind::Launcher(format!("a{unseen}{seen}"));
     let message = crate::ui::dialogs::run_warning(&file);
-    let shown = format!(
-        "command:\na{} \u{fc}\u{2010}\u{2030}",
-        "\u{fffd}".repeat(11)
-    );
+    let shown = "\u{fffd}".repeat(unseen.chars().count());
+    let shown = format!("command:\na{shown}{seen}");
     assert!(message.ends_with(&shown), "{message}");
 
     // Files that say by their name what they are open without a look at them. (A network drive
