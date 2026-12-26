@@ -259,10 +259,17 @@ fn extract_with(
         unrar: tools.unrar.clone(),
         ..Default::default()
     };
-    let (tools, install) = match &split {
-        // (bsdtar and unzip read only one volume)
-        Some(Split::Volumes(..)) => (&volumes, "7-Zip"),
-        _ => (tools, "bsdtar/libarchive or 7-Zip"),
+    // bsdtar and unzip read only one volume, and don't mention the others if it ends between two files.
+    let has_more = match (&split, super::launch::open_regular_file(&archive)) {
+        (Some(split), _) => matches!(split, Split::Volumes(..)),
+        // (up to RAR 4, the first volume is "x.rar", and the others beside it are "x.r00" and so on)
+        (None, Ok(file)) if kind == Kind::Rar => is_volume(&file) == Some(true),
+        (None, Ok(file)) if kind == Kind::Iso => has_udf(&file),
+        _ => false,
+    };
+    let (tools, install) = match has_more {
+        true => (&volumes, "7-Zip"),
+        false => (tools, "bsdtar/libarchive or 7-Zip"),
     };
     if extract_plans(tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
         return Err(format!(
@@ -627,6 +634,23 @@ fn is_volume(rar: &File) -> Option<bool> {
     }
     let about = number()?;
     (kind == 1).then_some(about & 1 != 0)
+}
+
+/// Whether this image of a disc has the file system UDF, too, as those of Windows and of DVDs have. bsdtar only
+/// reads the older one, and all that is in there can be a note that says so.
+fn has_udf(iso: &File) -> bool {
+    // After 16 empty sectors, each one tells what it is for.
+    for sector in 16..256 {
+        let mut what = [0; 5];
+        let read = iso.read_exact_at(&mut what, sector * 2048 + 1);
+        match &what {
+            _ if read.is_err() => break,
+            b"NSR02" | b"NSR03" => return true,
+            b"CD001" | b"BEA01" | b"BOOT2" | b"CDW02" | b"TEA01" => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Only one part of each split archive: any of them stands for all.
@@ -2735,6 +2759,14 @@ mod tests {
           \x03\xd7\xd3%x\0\0\0]\x1d0\x08\0\xa4\x81\0\0trip.txto three\xc4={\0@\x07\0",
     ];
 
+    /// "one.txt" and "two.txt" in two volumes of RAR 4. The first one ends between them.
+    const RAR_OF_TWO: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\0\xb2\xefs\x01\x01\x0d\0\0\0\0\0\0\0\x9d\x06t\0\x80'\0\x03\0\0\0\x03\0\0\0\
+          \x03\xf1\x86lz\0\0\0]\x1d0\x07\0\xa4\x81\0\0one.txtone\xa1Z{\x01@\x07\0",
+        b"Rar!\x1a\x07\0\xf1\xfbs\x01\0\x0d\0\0\0\0\0\0\0\x01\xcat\0\x80'\0\x03\0\0\0\x03\0\0\0\
+          \x03f\x8a\xca\x11\0\0\0]\x1d0\x07\0\xa4\x81\0\0two.txttwo\xc4={\0@\x07\0",
+    ];
+
     /// Two that are no volumes: "one.txt", and "two.txt" with "three.txt".
     const SINGLE_RARS: [&[u8]; 2] = [
         b"Rar!\x1a\x07\x01\0\xc5\x1a32\x03\x01\0\0q6\xe1\xa7\x16\x02\x02\x03\x04\x03\xa4\x83\
@@ -2891,6 +2923,91 @@ mod tests {
         drop(whole);
         assert!(!folder.exists());
         assert!(split.whole(&out, &no).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// bsdtar reads only one, and doesn't mention that there are more.
+    #[test]
+    fn one_volume_is_not_taken_for_the_archive() {
+        let (d, no) = (tmpdir("one-volume"), AtomicBool::new(false));
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        for (name, error) in [
+            (
+                "two",
+                "No program to extract “two.rar” was found (install 7-Zip)",
+            ),
+            ("t*o", "for a pattern"),
+        ] {
+            let [first, second] = ["rar", "r00"].map(|end| d.join(format!("{name}.{end}")));
+            fs::write(&first, RAR_OF_TWO[0]).unwrap();
+            fs::write(&second, RAR_OF_TWO[1]).unwrap();
+            let mut tools = only("bsdtar");
+            if name == "t*o" {
+                tools.unrar = program(&d, "unrar", "touch file");
+            }
+            if tools.can_extract(&first) {
+                let e = extract_with(&tools, &first, &out, &no).unwrap_err();
+                assert!(e.contains(error), "{e}");
+                assert!(names(&out).is_empty());
+            }
+            let tools = available_tools();
+            if tools.sevenz.is_some() || tools.unrar.is_some() && name == "two" {
+                let got = extract_with(tools, &first, &out, &no).unwrap();
+                assert_eq!(names(&got), ["one.txt", "two.txt"]);
+                fs::remove_dir_all(got).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What bsdtar finds in such an image can be only a part of it.
+    #[test]
+    fn an_image_with_two_file_systems_needs_7_zip() {
+        let mut tools = only("bsdtar");
+        let Some(bsdtar) = &tools.bsdtar else { return };
+        let (d, no) = (tmpdir("udf"), AtomicBool::new(false));
+        let [out, iso] = ["out", "a.iso"].map(|name| d.join(name));
+        fs::create_dir(&out).unwrap();
+        fs::write(d.join("note"), "text").unwrap();
+        let mut make = std::process::Command::new(bsdtar);
+        make.args(["--format", "iso9660", "-cf"]).arg(&iso);
+        assert!(
+            make.arg("-C")
+                .arg(&d)
+                .arg("note")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(extract_with(&tools, &iso, &out, &no), Ok(out.join("note")));
+        let image = fs::read(&iso).unwrap();
+        let start = |sector: usize| sector * 2048 + 1;
+        let mut sectors = 16..;
+        let end = sectors.find(|n| !image[start(*n)..].starts_with(b"CD001"));
+        let end = end.unwrap();
+        // (the list ends with the first sector that is something else)
+        for (list, has_both) in [
+            (["BOOT2", "TEA01"], false),
+            (["-----", "NSR03"], false),
+            (["BEA01", "NSR02"], true),
+            (["BEA01", "NSR03"], true),
+        ] {
+            let mut image = image.clone();
+            for (n, what) in list.iter().enumerate() {
+                let at = start(end + n);
+                image[at..at + 5].copy_from_slice(what.as_bytes());
+            }
+            fs::write(&iso, &image[..start(end + 1)]).unwrap();
+            assert!(!has_udf(&File::open(&iso).unwrap()));
+            fs::write(&iso, image).unwrap();
+            assert_eq!(has_udf(&File::open(&iso).unwrap()), has_both, "{list:?}");
+        }
+        let e = extract_with(&tools, &iso, &out, &no).unwrap_err();
+        assert!(e.contains("(install 7-Zip)"), "{e}");
+        assert_eq!(names(&out), ["note"]);
+        tools.sevenz = program(&d, "7z", "echo > all");
+        assert_eq!(extract_with(&tools, &iso, &out, &no), Ok(out.join("all")));
         fs::remove_dir_all(&d).unwrap();
     }
 
