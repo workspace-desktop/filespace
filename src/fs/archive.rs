@@ -25,7 +25,7 @@
 //! terminal, no input but the archive) so a password prompt fails instead of hanging.
 //! Long-running tools are polled and killed (whole process group) when `cancel` is set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, BufRead, ErrorKind, Read};
@@ -276,6 +276,13 @@ fn extract_with(
         }
         let install = match kind {
             Kind::Rar => "unrar from RARLAB, or a 7-Zip that can read RAR",
+            Kind::Disc(Image::OddLinks) => {
+                return Err(format!(
+                    "“{display}” can have links that bsdtar and 7-Zip don't find"
+                ));
+            }
+            Kind::Disc(Image::Links | Image::UdfAndLinks) => "bsdtar/libarchive",
+            Kind::Disc(Image::Udf) => "7-Zip",
             _ if is_volumes => "7-Zip",
             _ => "bsdtar/libarchive or 7-Zip",
         };
@@ -334,32 +341,58 @@ fn extract_with(
             // Someone else who may write to `dest_parent` could give its name to a link, so the
             // programs and the result only go through the open folder.
             let out = inside(folder);
-            let mut plans = extract_plans(&tools, kind, archive, &out, &out.join(&stem));
-            let (mut opened, mut cannot) = (Vec::new(), None);
-            plans.retain_mut(|plan| {
-                plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
-                // (the parts of a split one are alone in their folder)
-                if !files.is_empty() {
-                    return true;
-                }
-                let input = plan.open_input(archive).map_err(|e| cannot = Some(e));
-                input.map(|file| opened.extend(file)).is_ok()
-            });
-            if plans.is_empty()
-                && let Some(e) = cannot
-            {
-                return Err(failed(e));
-            }
             let clear = || {
                 let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
             };
+            let run = |kind| {
+                let mut plans = extract_plans(&tools, kind, archive, &out, &out.join(&stem));
+                let (mut opened, mut cannot) = (Vec::new(), None);
+                plans.retain_mut(|plan| {
+                    plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
+                    // (the parts of a split one are alone in their folder)
+                    if !files.is_empty() {
+                        return true;
+                    }
+                    let input = plan.open_input(archive).map_err(|e| cannot = Some(e));
+                    input.map(|file| opened.extend(file)).is_ok()
+                });
+                if plans.is_empty()
+                    && let Some(e) = cannot
+                {
+                    return Err(failed(e));
+                }
+                run_plans(&plans, cancel, clear, false)
+            };
             let check = WriteCheck::start(&out).map_err(failed)?;
-            run_plans(&plans, cancel, clear, false)?;
+            run(kind)?;
             // If a RAR ends where another file could start, unrar doesn't mention that.
             for rar in files.iter().chain(file.filter(|_| files.is_empty())) {
                 if rar_is_cut(rar, cancel).map_err(failed)? {
                     return Err(incomplete(archive));
                 }
+            }
+            // The lists of files in an image don't all have to have the same ones.
+            let in_iso = |image| iso_files(image, cancel).map_err(failed);
+            let least = match (kind, file) {
+                (Kind::Disc(Image::Udf), Some(image)) => in_iso(image)?.0,
+                (Kind::Disc(Image::UdfAndLinks), Some(image)) if in_iso(image)?.1 => {
+                    let (files, has_links) = files_in(&out).map_err(failed)?;
+                    // (it extracts nothing if the beginning is damaged)
+                    if has_links || files == 0 {
+                        let why = "bsdtar can't read all files in it, and 7-Zip no links";
+                        return Err(format!("“{display}” could not be extracted: {why}"));
+                    }
+                    if tools.sevenz.is_none() {
+                        return Err(no_program("7-Zip"));
+                    }
+                    clear();
+                    run(Kind::Disc(Image::Udf))?;
+                    files
+                }
+                _ => 0,
+            };
+            if least > 0 && files_in(&out).map_err(failed)?.0 < least {
+                return Err(format!("7-Zip doesn't find all files in “{display}”"));
             }
             // The programs open it by its name, which another file could have by now.
             let is_other = |now| checked.is_some_and(|checked| !checked.unchanged(&now));
@@ -582,6 +615,8 @@ enum Kind {
     SevenZ,
     Rar,
     Iso,
+    /// An image of a disc, whatever it is called.
+    Disc(Image),
     /// A single compressed file (not a tar).
     Single(Comp),
 }
@@ -678,8 +713,136 @@ fn kind_inside(file: &File) -> Option<Kind> {
         [b'P', b'K', 3, 4, ..] | [b'P', b'K', 7, 8, ..] | [b'P', b'K', b'0', b'0', ..] => {
             Some(Kind::Zip)
         }
-        _ => None,
+        _ => disc_image(file).map(Kind::Disc),
     }
+}
+
+/// What an image of a disc has, as not every program reads all of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Image {
+    /// ISO 9660, the file system of the first CDs. It can also have the names of Windows (Joliet).
+    Iso,
+    /// ISO 9660 with the names and links of Unix (Rock Ridge). 7-Zip makes empty files of the links if there is Joliet,
+    /// too, and older versions (Ubuntu 22.04 has one) always do.
+    Links,
+    /// The same, but the links are behind something else (CD-XA). There, bsdtar makes empty files of them, too.
+    OddLinks,
+    /// UDF, as in the images of Windows and of DVDs. bsdtar doesn't read it, and doesn't say so: what it finds can be
+    /// a note, or a file of more than 4 GB without its end.
+    Udf,
+    /// UDF and Rock Ridge. Of the links in UDF, 7-Zip makes empty files, or it refuses the image.
+    UdfAndLinks,
+}
+
+const SECTOR: usize = 2048;
+
+/// Sector `n` of the image of a disc.
+fn sector(image: &File, n: u32) -> Option<[u8; SECTOR]> {
+    let mut sector = [0; SECTOR];
+    let read = image.read_exact_at(&mut sector, u64::from(n) * SECTOR as u64);
+    read.is_ok().then_some(sector)
+}
+
+/// The sector that says where to find the files of ISO 9660, and whether there is UDF.
+fn volumes(image: &File) -> (Option<[u8; SECTOR]>, bool) {
+    let (mut iso, mut has_udf) = (None, false);
+    // After 16 sectors for other things, each one says what it is for.
+    for sector in (16..256).map_while(|n| sector(image, n)) {
+        match &sector[1..6] {
+            b"CD001" if sector[0] == 1 && iso.is_none() => iso = Some(sector),
+            b"NSR02" | b"NSR03" => has_udf = true,
+            b"CD001" | b"BEA01" | b"BOOT2" | b"CDW02" | b"TEA01" => {}
+            _ => break,
+        }
+    }
+    (iso, has_udf)
+}
+
+/// The number in the first 32 bits.
+fn number(bytes: &[u8]) -> u32 {
+    bytes
+        .first_chunk()
+        .map_or(0, |bytes| u32::from_le_bytes(*bytes))
+}
+
+/// `None`: this isn't an image of a disc, or it can't be told.
+fn disc_image(file: &File) -> Option<Image> {
+    let (iso, has_udf) = volumes(file);
+    let top = iso.and_then(|iso| sector(file, number(&iso[158..])));
+    let Some(top) = top else {
+        return has_udf.then_some(Image::Udf);
+    };
+    // The first entry of the top folder says whether there is Rock Ridge. bsdtar only looks right behind its name.
+    let mark = b"SP\x07\x01\xbe\xef";
+    let has_links = top[34 + usize::from(top[32] & !1)..].starts_with(mark);
+    if !has_links && top.windows(mark.len()).any(|field| field == mark) {
+        return Some(Image::OddLinks);
+    }
+    Some(match (has_udf, has_links) {
+        (true, true) => Image::UdfAndLinks,
+        (true, false) => Image::Udf,
+        (false, true) => Image::Links,
+        (false, false) => Image::Iso,
+    })
+}
+
+/// How many files ISO 9660 has, and whether more is on the disc. The size of a file has only 32 bits there, so a
+/// larger one is in several parts. But genisoimage can also leave out the other bits, and then 4 GB belong to no file.
+fn iso_files(image: &File, cancel: &AtomicBool) -> io::Result<(usize, bool)> {
+    let (Some(iso), _) = volumes(image) else {
+        return Ok((0, false));
+    };
+    let sectors = |size: u32| size.div_ceil(SECTOR as u32);
+    let mut folders = vec![(number(&iso[158..]), number(&iso[166..]))];
+    let end = number(&iso[80..]);
+    let (mut files, mut places, mut seen) = (0, vec![(end, end)], HashSet::new());
+    while let Some((start, size)) = folders.pop() {
+        for n in start..start.saturating_add(sectors(size)) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            // (the first entries of a folder are the folder itself and the one that it is in)
+            let Some(sector) = sector(image, n).filter(|_| seen.insert(n)) else {
+                break;
+            };
+            let mut entries = &sector[..];
+            while let Some(len @ 34..) = entries.first().map(|len| usize::from(*len))
+                && let Some(entry) = entries.split_off(..len)
+            {
+                let (start, size) = (number(&entry[2..]), number(&entry[10..]));
+                let start = start.saturating_add(u32::from(entry[1]));
+                if entry[25] & 2 != 0 {
+                    folders.push((start, size));
+                    continue;
+                }
+                // (4: it belongs to another file, 128: there is more of this one)
+                files += usize::from(entry[25] & 0x84 == 0);
+                if size > 0 {
+                    places.push((start, start.saturating_add(sectors(size))));
+                }
+            }
+        }
+    }
+    places.sort_unstable();
+    let mut end = 0;
+    let has_more = places.iter().any(|(start, behind)| {
+        let between = start.saturating_sub(end);
+        end = *behind;
+        between.checked_mul(SECTOR as u32).is_none()
+    });
+    Ok((files, has_more))
+}
+
+/// How many files and links are in the folder `out`, and whether there is a link.
+fn files_in(out: &Path) -> io::Result<(usize, bool)> {
+    let (mut files, mut has_links) = (0, false);
+    // (`out` itself is a link to an open folder)
+    for item in walkdir::WalkDir::new(out).min_depth(1) {
+        let kind = item?.file_type();
+        files += usize::from(!kind.is_dir());
+        has_links |= kind.is_symlink();
+    }
+    Ok((files, has_links))
 }
 
 /// How it is compressed, and with which program.
@@ -1544,11 +1707,15 @@ fn extract_plans(
     };
     let sevenz = |out: &mut Vec<Plan>| {
         if let Some(z) = &tools.sevenz {
-            out.push(Plan::new(
-                z,
-                // (-spd: "*" and "?" in the name are no pattern)
-                &[s("x"), s("-spd"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
-            ));
+            // (-spd: "*" and "?" in the name are no pattern)
+            let mut args = ["x", "-spd", "-y", "-bd", "-bb0", "--"].map(s).to_vec();
+            // Which one of the file systems it reads would go by the name.
+            if let Kind::Disc(image) = kind {
+                let is_udf = image == Image::Udf;
+                args.insert(1, s(if is_udf { "-tudf" } else { "-tiso" }));
+            }
+            args.push(a);
+            out.push(Plan::new(z, &args));
         }
     };
     match kind {
@@ -1570,10 +1737,13 @@ fn extract_plans(
                 sevenz(&mut out);
             }
         }
-        Kind::SevenZ | Kind::Iso => {
+        Kind::SevenZ | Kind::Iso | Kind::Disc(Image::Iso) => {
             bsdtar(&mut out);
             sevenz(&mut out);
         }
+        Kind::Disc(Image::Links | Image::UdfAndLinks) => bsdtar(&mut out),
+        Kind::Disc(Image::Udf) => sevenz(&mut out),
+        Kind::Disc(Image::OddLinks) => {}
         Kind::Rar => {
             if let Some(u) = &tools.unrar {
                 // (-cfg-: ~/.rarrc can say to leave files out)
@@ -5257,6 +5427,331 @@ mod tests {
                 assert!(got.is_err(), "{tools:?}: {got:?}");
                 assert!(names(&out).is_empty());
             }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The image of a disc with the folder "src" of `d`, by bsdtar.
+    fn image_of(d: &Path, options: &str) -> Option<Vec<u8>> {
+        let mut bsdtar = Command::new(available_tools().bsdtar.as_ref()?);
+        bsdtar.args(["--format", "iso9660", "--options", options, "-cf"]);
+        let image = d.join("image");
+        let made = bsdtar.arg(&image).arg("-C").arg(d).arg("src").status();
+        assert!(made.unwrap().success());
+        let bytes = fs::read(&image).unwrap();
+        fs::remove_file(image).unwrap();
+        Some(bytes)
+    }
+
+    /// The image with these marks behind those that it has. (bsdtar doesn't need what is in their place.)
+    fn with_marks(mut image: Vec<u8>, marks: &[&[u8; 5]]) -> Vec<u8> {
+        let mut sectors = image.chunks_mut(2048).skip(16);
+        let mut others = sectors
+            .by_ref()
+            .skip_while(|sector| &sector[1..6] == b"CD001");
+        for mark in marks {
+            others.next().unwrap()[..6].copy_from_slice(&[b"\0", &mark[..]].concat());
+        }
+        image
+    }
+
+    const UDF: &[&[u8; 5]] = &[b"BEA01", b"NSR02", b"TEA01"];
+
+    /// Where the top folder of this image starts.
+    fn top_of(image: &[u8]) -> usize {
+        number(&image[16 * SECTOR + 158..]) as usize * SECTOR
+    }
+
+    /// The image with the marks of CD-XA in front of those of Rock Ridge.
+    fn with_xa(mut image: Vec<u8>) -> Vec<u8> {
+        let top = top_of(&image);
+        let folder = &mut image[top..][..SECTOR];
+        folder.copy_within(34..SECTOR - 14, 34 + 14);
+        folder[34..][..14].copy_from_slice(b"\0\0\0\0\x8d\x55XA\x01\0\0\0\0\0");
+        folder[0] += 14;
+        image
+    }
+
+    /// The image with room for another file of 4 GB (or a bit less) behind the last one.
+    fn with_room(mut image: Vec<u8>, less: u32) -> Vec<u8> {
+        let text = |sector: &[u8]| sector.starts_with(b"text\0");
+        let last = image.chunks(SECTOR).rposition(text).unwrap() as u32;
+        let end = last + 1 + (1 << 21) - less;
+        let end = [end.to_le_bytes(), end.to_be_bytes()].concat();
+        image[16 * SECTOR + 80..][..8].copy_from_slice(&end);
+        image
+    }
+
+    #[test]
+    fn what_a_disc_image_has() {
+        let (d, src) = (tmpdir("image"), "src");
+        fs::create_dir(d.join(src)).unwrap();
+        let has = |bytes: &[u8]| {
+            fs::write(d.join("bytes"), bytes).unwrap();
+            disc_image(&File::open(d.join("bytes")).unwrap())
+        };
+        for (options, image, image_with_udf) in [
+            ("!rockridge,!joliet", Image::Iso, Image::Udf),
+            ("!rockridge", Image::Iso, Image::Udf),
+            ("rockridge=strict,!joliet", Image::Links, Image::UdfAndLinks),
+            ("rockridge=strict", Image::Links, Image::UdfAndLinks),
+        ] {
+            let Some(bytes) = image_of(&d, options) else {
+                continue;
+            };
+            assert_eq!(has(&bytes), Some(image), "{options}");
+            let with = |marks| has(&with_marks(bytes.clone(), marks));
+            assert_eq!(with(UDF), Some(image_with_udf), "{options}");
+            // (the newer version)
+            assert_eq!(with(&[b"BEA01", b"NSR03"]), Some(image_with_udf));
+            assert_eq!(with(&[b"BEA01", b"BOOT2"]), Some(image));
+            // (another mark ends them)
+            assert_eq!(with(&[b"OTHER", b"NSR02"]), Some(image));
+            // bsdtar only finds the links in one place.
+            let odd = match image {
+                Image::Links => [Image::OddLinks; 2],
+                _ => [image, image_with_udf],
+            };
+            let with_xa = with_xa(bytes.clone());
+            assert_eq!(has(&with_xa), Some(odd[0]), "{options}");
+            assert_eq!(has(&with_marks(with_xa, UDF)), Some(odd[1]), "{options}");
+            // (or if the length of the name in front of them is wrong)
+            let mut long_name = bytes.clone();
+            long_name[top_of(&bytes) + 32] += 2;
+            assert_eq!(has(&long_name), Some(odd[0]), "{options}");
+            // It takes the first place that is said to have the files.
+            let mut twice = with_marks(bytes.clone(), &[b"CD001"]);
+            let second = twice.windows(6).position(|mark| mark == b"\0CD001");
+            let (first, second) = (16 * 2048, second.unwrap());
+            twice[second] = 1;
+            assert_eq!(has(&twice), Some(image), "{options}");
+            // (what a computer can start from can be in front of it)
+            twice.copy_within(first..first + 2048, second);
+            twice[first] = 0;
+            twice[first + 7..first + 2048].fill(0);
+            assert_eq!(has(&twice), Some(image), "{options}");
+            // Its top folder is missing.
+            assert_eq!(has(&bytes[..20 * 2048]), None);
+            let cut = &with_marks(bytes, UDF)[..22 * 2048];
+            assert_eq!(has(cut), Some(Image::Udf));
+        }
+        let only_udf = with_marks(vec![0; 40 * 2048], UDF);
+        assert_eq!(has(&only_udf), Some(Image::Udf));
+        assert_eq!(has(&vec![0; 40 * 2048]), None);
+        assert_eq!(has(b"CD001"), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_is_in_iso_9660() {
+        let (d, no) = (tmpdir("iso"), AtomicBool::new(false));
+        fs::create_dir_all(d.join("src/sub/empty")).unwrap();
+        for (name, text) in [
+            ("a", "text"),
+            ("none", ""),
+            ("sub/b", "text"),
+            ("sub/c", ""),
+        ] {
+            fs::write(d.join("src").join(name), text).unwrap();
+        }
+        let file = |bytes: &[u8]| {
+            fs::write(d.join("bytes"), bytes).unwrap();
+            File::open(d.join("bytes")).unwrap()
+        };
+        let list = |bytes: &[u8]| iso_files(&file(bytes), &no).unwrap();
+        for options in ["!rockridge,!joliet", "rockridge=strict"] {
+            let Some(image) = image_of(&d, options) else {
+                break;
+            };
+            assert_eq!(list(&image), (4, false), "{options}");
+            let room = |less| list(&with_room(image.clone(), less));
+            assert_eq!((room(1), room(0)), ((4, false), (4, true)), "{options}");
+            // The entry of "a" has its place, its size, and what it is.
+            let name = image.windows(5).position(|name| name == b"\x04A.;1");
+            let entry = name.unwrap() - 32;
+            let with = |at: usize, bytes: &[u8]| {
+                let mut image = image.clone();
+                image[entry + at..][..bytes.len()].copy_from_slice(bytes);
+                list(&image)
+            };
+            assert_eq!(with(25, &[0]), (4, false));
+            for is_part in [4, 128] {
+                assert_eq!(with(25, &[is_part]), (3, false));
+            }
+            // (without a size, its place says nothing)
+            let far = (1_u32 << 30).to_le_bytes();
+            assert_eq!(with(2, &far), (4, true));
+            assert_eq!(with(2, &[&far[..], &[0; 8]].concat()), (4, false));
+            // Now it is a folder that is in itself, or one that isn't there.
+            let top = (top_of(&image) as u32 / SECTOR as u32).to_le_bytes();
+            for place in [top, far] {
+                let folder = [&place[..], &[0; 4], &[0, 8, 0, 0], &[0; 11], &[2]];
+                assert_eq!(with(2, &folder.concat()), (3, false));
+            }
+            // Something else can be in front of what is in a folder.
+            let name = image.windows(4).position(|name| name == b"\x03SUB");
+            let entry = name.unwrap() - 32;
+            let mut behind = image.clone();
+            behind[entry + 1] = 1;
+            behind[entry + 2] -= 1;
+            assert_eq!(list(&behind), (4, false));
+            let e = iso_files(&file(&image), &AtomicBool::new(true)).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Interrupted);
+        }
+        assert_eq!(list(&with_marks(vec![0; 40 * SECTOR], UDF)), (0, false));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// bsdtar doesn't read UDF, and 7-Zip makes empty files of links in many images. Neither of them says so.
+    #[test]
+    fn a_disc_image_is_extracted_with_all_files_and_links() {
+        let (d, no) = (tmpdir("disc"), AtomicBool::new(false));
+        let (src, out) = (d.join("src"), d.join("out"));
+        for dir in [&src, &out] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(src.join("a.txt"), "text").unwrap();
+        fs::write(src.join("empty"), "").unwrap();
+        let no_links = ["rockridge=strict", "!rockridge"].map(|options| image_of(&d, options));
+        std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+        let options = ["rockridge=strict,!joliet", "rockridge=strict"];
+        let links = options.map(|options| image_of(&d, options));
+        let ([Some(unix), Some(windows)], [Some(simple), Some(linked)]) = (no_links, links) else {
+            return;
+        };
+        let udf = |image: &[u8]| with_marks(image.to_vec(), UDF);
+
+        // What 7-Zip extracts here are other files, so it can be told who did it.
+        let sevenz = "echo \"$*\" >> \"$d/asked\"; mkdir src\n\
+            for file in $(cat \"$d/files\"); do echo > src/$file; done";
+        let bsdtar = only("bsdtar").bsdtar;
+        let sevenz = program(&d, "7z", sevenz);
+        let tools = |has_bsdtar: bool, has_7z: bool| Tools {
+            bsdtar: bsdtar.clone().filter(|_| has_bsdtar),
+            sevenz: sevenz.clone().filter(|_| has_7z),
+            ..Default::default()
+        };
+        // The names of the files, or the error. And what 7-Zip was asked for.
+        let extract = |tools: &Tools, name: &str| {
+            let _ = fs::remove_file(d.join("asked"));
+            let got = extract_with(tools, &d.join(name), &out, &no).map(|got| {
+                if let Ok(link) = fs::read_link(got.join("link")) {
+                    assert_eq!(link, Path::new("a.txt"));
+                }
+                let names = names(&got).join(" ");
+                fs::remove_dir_all(got).unwrap();
+                names
+            });
+            assert!(names(&out).is_empty());
+            let asked = fs::read_to_string(d.join("asked")).unwrap_or_default();
+            (got.unwrap_or_else(|e| e), asked)
+        };
+        let install = |name: &str, what: &str| {
+            format!("No program to extract “{name}” was found (install {what})")
+        };
+        let (all, plain) = ("a.txt empty link", "a.txt empty");
+        fs::write(d.join("files"), "7z two").unwrap();
+        // (whatever it is called, and also in pieces)
+        for end in ["iso", "zip", "tar.gz", "iso.001"] {
+            let name = format!("a.{end}");
+            let (bsdtar_missing, sevenz_missing) =
+                (install(&name, "bsdtar/libarchive"), install(&name, "7-Zip"));
+            let odd = format!("“{name}” can have links that bsdtar and 7-Zip don't find");
+            let only_udf = with_marks(vec![0; 40 * 2048], UDF);
+            for (what, image, option, both, only_bsdtar, only_7z) in [
+                ("Joliet", &windows, "-tiso", plain, plain, "7z two"),
+                ("Rock Ridge", &simple, "", all, all, &*bsdtar_missing),
+                ("both", &linked, "", all, all, &*bsdtar_missing),
+                ("CD-XA", &with_xa(simple.clone()), "", &*odd, &*odd, &*odd),
+                (
+                    "only UDF",
+                    &only_udf,
+                    "-tudf",
+                    "7z two",
+                    &*sevenz_missing,
+                    "7z two",
+                ),
+                (
+                    "UDF",
+                    &udf(&windows),
+                    "-tudf",
+                    "7z two",
+                    &*sevenz_missing,
+                    "7z two",
+                ),
+                (
+                    "UDF and links",
+                    &udf(&linked),
+                    "",
+                    all,
+                    all,
+                    &*bsdtar_missing,
+                ),
+            ] {
+                if end == "iso.001" {
+                    let (first, second) = image.split_at(image.len() / 2);
+                    fs::write(d.join(&name), first).unwrap();
+                    fs::write(d.join("a.iso.002"), second).unwrap();
+                } else {
+                    fs::write(d.join(&name), image).unwrap();
+                }
+                for (has_bsdtar, has_7z, want) in [
+                    (true, true, both),
+                    (true, false, only_bsdtar),
+                    (false, true, only_7z),
+                ] {
+                    let what = format!("{what}, {end}, {has_bsdtar}, {has_7z}");
+                    let (got, asked) = extract(&tools(has_bsdtar, has_7z), &name);
+                    assert_eq!(got, want, "{what}");
+                    let is_right = asked.starts_with(&format!("x {option} "));
+                    assert_eq!(is_right, want == "7z two", "{what}: {asked}");
+                }
+            }
+        }
+
+        // A large file is without its end in ISO 9660. (What is behind it only counts for that.)
+        let large = |image: &[u8]| with_room(udf(image), 0);
+        fs::write(d.join("links.iso"), large(&linked)).unwrap();
+        // (bsdtar only knows it if its size is there twice)
+        let mut damaged = large(&linked);
+        damaged[16 * SECTOR + 84] ^= 1;
+        fs::write(d.join("damaged.iso"), damaged).unwrap();
+        fs::write(d.join("none.iso"), large(&unix)).unwrap();
+        fs::write(d.join("windows.iso"), udf(&windows)).unwrap();
+        fs::write(d.join("only.iso"), with_marks(vec![0; 40 * 2048], UDF)).unwrap();
+        let why = "bsdtar can't read all files in it, and 7-Zip no links";
+        let no_way = |name| format!("“{name}” could not be extracted: {why}");
+        let less = |name| format!("7-Zip doesn't find all files in “{name}”");
+        for (files, none, windows, only) in [
+            (
+                "7z two three",
+                "7z three two",
+                "7z three two",
+                "7z three two",
+            ),
+            ("7z two", "7z two", "7z two", "7z two"),
+            ("7z", &*less("none.iso"), &*less("windows.iso"), "7z"),
+        ] {
+            fs::write(d.join("files"), files).unwrap();
+            for (name, want, asks) in [
+                ("links.iso", &*no_way("links.iso"), false),
+                ("damaged.iso", &*no_way("damaged.iso"), false),
+                ("none.iso", none, true),
+                ("windows.iso", windows, true),
+                ("only.iso", only, true),
+            ] {
+                let (got, asked) = extract(&tools(true, true), name);
+                assert_eq!(got, want, "{files}, {name}");
+                assert_eq!(asked.starts_with("x -tudf "), asks, "{name}: {asked}");
+            }
+        }
+        for (name, want) in [
+            ("links.iso", no_way("links.iso")),
+            ("none.iso", install("none.iso", "7-Zip")),
+        ] {
+            assert_eq!(extract(&tools(true, false), name).0, want);
+            let (got, _) = extract(&tools(false, true), name);
+            assert_eq!(got, install(name, "bsdtar/libarchive"));
         }
         fs::remove_dir_all(&d).unwrap();
     }
