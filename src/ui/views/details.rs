@@ -121,10 +121,6 @@ fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
 /// next one does.
 fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Widths {
     let dx = dx.round(); // as `layout` cuts off what is less than a point
-    if dx == 0.0 {
-        // In a narrow panel `lay` has less than the widths that others show.
-        return w;
-    }
     let mut shown: Vec<f32> = lay.iter().map(|(_, x0, x1)| x1 - x0).collect();
     let (grows, shrink): (_, Vec<_>) = if dx > 0.0 {
         (line - 1, (line..lay.len()).collect())
@@ -142,6 +138,10 @@ fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Wi
         shown[i] -= part;
         shown[grows] += part;
         left -= part;
+    }
+    if left == dx.abs() {
+        // It has not moved. (In a narrow panel `lay` has less than the widths that others show.)
+        return w;
     }
     for ((c, ..), shown) in lay.iter().zip(shown) {
         if let Some(w) = w.get_mut(*c) {
@@ -809,6 +809,19 @@ mod tests {
         let [less, more] = [99.6, 100.4].map(|dx| drag_line(&lay, 1, dx, w));
         assert_eq!(shown(&less, 600.0), shown(&right, 600.0));
         assert_eq!(shown(&more, 600.0), shown(&right, 600.0));
+    }
+
+    /// All panes have the same widths, and a narrow one shows less of them.
+    #[test]
+    fn a_line_that_cannot_move_changes_nothing_in_other_panes() {
+        let w = Widths::default();
+        let lay = layout(&COLS, &w, 284.0);
+        for line in 1..COLS.len() {
+            for dx in [-50.0, -5.0, 0.0, 0.4, 5.0, 50.0] {
+                let after = drag_line(&lay, line, dx, w);
+                assert_eq!(shown(&after, 680.0), shown(&w, 680.0), "{line} {dx}");
+            }
+        }
     }
 
     /// Real pointer events, in two panes at once.
