@@ -210,11 +210,14 @@ pub enum UndoRecord {
     },
 }
 
-/// An emptied folder that was removed after its contents were merged into another one.
+/// A folder whose contents were merged into another one: all of them, after which it was removed, or
+/// a part.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GoneFolder {
     path: PathBuf,
     access: ident::Access,
+    /// If it is still there: which one it is, and whose.
+    kept: Option<(Ident, u32)>,
     /// How many of the moves were done before.
     after: usize,
 }
@@ -1939,6 +1942,7 @@ impl<'a> Runner<'a> {
         names.sort();
         let path = self.named(src);
         self.open.push(OpenFolder { path, dir });
+        let moved = self.undo_moves.len();
         for n in names {
             if self.canceled() {
                 complete = false;
@@ -1948,17 +1952,19 @@ impl<'a> Runner<'a> {
             complete &= p.complete;
         }
         let merged = self.open.pop();
-        if let Some(OpenFolder { dir, .. }) = merged.filter(|_| mv && complete) {
+        if let Some(OpenFolder { dir, .. }) = merged.filter(|_| mv) {
             let access = ident::Access::of(&dir).unwrap_or_else(|_| ident::Access::private());
+            let mut kept = dir.metadata().ok().map(|m| (Ident::of(&m), m.uid()));
             // Only an empty folder is removed: anything that arrived meanwhile keeps it. Another
             // folder that has its name by now stays.
             let is_there = || is_at(&dir, src);
-            let removed = if is_there() {
+            let removed = if complete && is_there() {
                 fs::remove_dir(src)
             } else {
                 Ok(())
             };
             match removed {
+                _ if !complete => {}
                 Err(e) if is_there() => {
                     let why = if is_not_empty(&e) {
                         "Folder kept: it contains items added after the move started".to_string()
@@ -1970,12 +1976,17 @@ impl<'a> Runner<'a> {
                 }
                 _ => {
                     self.progressed = true;
-                    self.undo_folders.push(GoneFolder {
-                        path: self.named(src),
-                        access,
-                        after: self.undo_moves.len(),
-                    });
+                    kept = None;
                 }
+            }
+            // (what was moved out of it must not get into another one, either)
+            if kept.is_none() || self.undo_moves.len() > moved {
+                self.undo_folders.push(GoneFolder {
+                    path: self.named(src),
+                    access,
+                    kept,
+                    after: self.undo_moves.len(),
+                });
             }
         }
         Placed {
@@ -2015,6 +2026,7 @@ impl<'a> Runner<'a> {
                             let mut msg = io_msg(&e);
                             if rename_noreplace(&tmp, src).is_err() {
                                 let at = show_again(&tmp, dst);
+                                self.placed.add(&at); // (the next item can have this name)
                                 let at = self.named(&at);
                                 msg = format!("{msg} (left as “{}”)", at.display());
                             }
@@ -2145,6 +2157,7 @@ impl<'a> Runner<'a> {
                             return Err(e);
                         }
                         let at = show_again(&backup, dst);
+                        self.placed.add(&at);
                         return Err(io::Error::other(format!(
                             "{} (the item to be replaced is now “{}”)",
                             io_msg(&e),
@@ -2796,9 +2809,12 @@ impl<'a> Runner<'a> {
     }
 
     /// Create a folder that a merge has removed, as closed to others as it was, at `to` (its path
-    /// or [`OpenFolder::real`]). Returns it if its contents may go back into it.
+    /// or [`OpenFolder::real`]). Returns it, or the one that is still there, if its contents may go
+    /// back into it.
     fn bring_back(&mut self, folder: &GoneFolder, to: &Path) -> Option<File> {
-        let GoneFolder { path, access, .. } = folder;
+        let GoneFolder {
+            path, access, kept, ..
+        } = folder;
         let me = crate::fs::trash::uid();
         self.touch(path.parent());
         let mut taken = || {
@@ -2807,13 +2823,17 @@ impl<'a> Runner<'a> {
             None
         };
         if exists_nofollow(to) {
-            // Someone else's, or one that lets others in, must not get what was in this one.
+            // Someone else's, or one that lets others in, must not get what was in this one. (Its
+            // number alone doesn't tell: a new one can get it.)
+            let is_kept = |dir: &File| {
+                let (Some((kept, owner)), Ok(now)) = (kept, dir.metadata()) else {
+                    return false;
+                };
+                kept.same_object(&now) && *owner == now.uid()
+            };
+            let is_alike = |dir: &File| ident::Access::of(dir).is_ok_and(|a| a == *access);
             return match open_dir(to) {
-                Ok(dir)
-                    if ident::Access::of(&dir).is_ok_and(|a| a == *access) && is_own(&dir, me) =>
-                {
-                    Some(dir)
-                }
+                Ok(dir) if is_kept(&dir) || is_alike(&dir) && is_own(&dir, me) => Some(dir),
                 _ => taken(),
             };
         }
@@ -5001,6 +5021,11 @@ mod tests {
         static ITEMS: Mutex<Vec<(TrashRef, PathBuf)>> = Mutex::new(Vec::new());
         static N: AtomicU64 = AtomicU64::new(0);
 
+        /// Stand in for other programs: what they do as soon as it turns out that there is no Trash
+        /// for this item.
+        pub static MEANWHILE: Mutex<Vec<Other>> = Mutex::new(Vec::new());
+        type Other = (PathBuf, fn(&Path));
+
         /// Inside the test's own temp dir (cleaned up with it) when there is one.
         fn root(p: &Path) -> PathBuf {
             match p.ancestors().find(|a| {
@@ -5027,6 +5052,13 @@ mod tests {
         pub fn delete(p: &Path) -> Result<(), String> {
             let name = p.file_name().ok_or("no name")?.to_os_string();
             if !can_put(p) {
+                let mut all = MEANWHILE.lock().unwrap_or_else(|e| e.into_inner());
+                let other = all.iter().position(|(at, _)| at == p);
+                let other = other.map(|i| all.swap_remove(i).1);
+                drop(all);
+                if let Some(other) = other {
+                    other(p);
+                }
                 return Err(format!("{} (test)", crate::fs::trash::NO_TRASH_ON_DRIVE));
             }
             if name.to_string_lossy().contains("trashfails") {
@@ -6106,6 +6138,41 @@ mod tests {
         assert_eq!(d.status.skipped.len(), 1);
     }
 
+    /// Both names of a moved file can be taken by the time that it can't replace the other one. Then it
+    /// gets a new name, which the next item can have, too.
+    #[test]
+    fn an_item_that_got_another_name_is_not_replaced_by_the_next_one() {
+        let t = TempDir::new("owstuck");
+        write(&t.p("src/notrash"), "first");
+        write(&t.p("src/notrash (2)"), "second");
+        write(&t.p("dst/notrash"), "old");
+        let meanwhile = |dst: &Path| {
+            write(dst, "changed");
+            write(&dst.with_file_name("../src/notrash"), "another");
+        };
+        let mut all = fake_trash::MEANWHILE.lock().unwrap();
+        all.push((t.p("dst/notrash"), meanwhile));
+        drop(all);
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/notrash"), t.p("src/notrash (2)")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Overwrite, true)]);
+        let [(_, why)] = &d.status.errors[..] else {
+            panic!("{:?}", d.status.errors);
+        };
+        assert!(why.contains("(left as “"), "{why}");
+        for (name, text) in [
+            ("src/notrash", "another"),
+            ("dst/notrash", "changed"),
+            ("dst/notrash (2)", "first"),
+            ("dst/notrash (2) (2)", "second"),
+        ] {
+            assert_eq!(read(&t.p(name)), text, "{name}");
+        }
+    }
+
     #[test]
     fn overwrite_refuses_when_destination_changed_after_decision() {
         let t = TempDir::new("owchanged");
@@ -6525,6 +6592,35 @@ mod tests {
             assert!(why.contains("changed since"), "{why}");
             assert!(has("dst/d", "old"), "{item}");
             assert_eq!(fs::read_dir(t.p("dst/d")).unwrap().count(), 3);
+        }
+
+        // a part of it stays there: what was moved only goes back into that one
+        for is_swapped in [true, false] {
+            let id = start(&mut s, &["src/d"]);
+            fs::remove_file(t.p("src/other/z")).unwrap();
+            answer(&s, id, "src/d", Merge, &|| ());
+            answer(&s, id, "src/d/a", Skip, &|| {
+                if is_swapped {
+                    swap("src/d", "src/other");
+                }
+            });
+            answer(&s, id, "src/d/sub", Skip, &|| ());
+            answer(&s, id, "src/d/z", Overwrite, &|| ());
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(read(&t.p("dst/d/z")), "mine", "{:?}", d.status.errors);
+            if !is_swapped {
+                // (the user can let others in meanwhile)
+                fs::set_permissions(t.p("src/d"), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let d = undo(&mut s, d);
+            assert_eq!(t.p("src/d/z").exists(), !is_swapped);
+            let (at, errors) = if is_swapped {
+                ("dst/d/z", 3) // (the folder, the file, and the one it has replaced)
+            } else {
+                ("src/d/z", 0)
+            };
+            assert_eq!(read(&t.p(at)), "mine");
+            assert_eq!(d.status.errors.len(), errors, "{:?}", d.status.errors);
         }
 
         // one that was selected itself as well must not even have changed

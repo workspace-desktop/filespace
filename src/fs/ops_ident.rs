@@ -714,9 +714,10 @@ pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
 
 /// Permission bits for a file whose group could not be kept. Members of the old group now
 /// count as "others" and members of the new group did before, so both get only what both had.
+/// (In a folder with the sticky bit, they can't remove what isn't theirs.)
 fn without_group(mode: u32) -> u32 {
     let both = (mode >> 3) & mode & 0o7;
-    mode & 0o700 | both << 3 | both
+    mode & 0o1700 | both << 3 | both
 }
 
 /// Neither this file nor (maybe) its file system has access control lists.
@@ -856,6 +857,8 @@ mod tests {
         assert_eq!(without_group(0o644), 0o644);
         assert_eq!(without_group(0o604), 0o600);
         assert_eq!(without_group(0o775), 0o755);
+        assert_eq!(without_group(0o1777), 0o1777);
+        assert_eq!(without_group(0o7770), 0o1700);
     }
 
     /// A group that the user is in, but that new files don't get, and one that they are not in.

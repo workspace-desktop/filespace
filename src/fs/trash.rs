@@ -390,6 +390,11 @@ pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
         })
         .map(|dir| PathBuf::from(OsString::from_vec(unescape_octal(dir))))
         .collect();
+    // (scripts/file-safety-test.sh must not touch the real drives)
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("COCKPIT_FILE_TEST") {
+        v.retain(|dir| dir.starts_with(&root));
+    }
     v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
     Ok(v)
 }
