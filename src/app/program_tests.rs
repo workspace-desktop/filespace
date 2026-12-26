@@ -43,7 +43,10 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     fs::create_dir(&bin).unwrap();
     let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
     let window = "touch ~/window-of-${0##*/}; shift; echo | \"$@\"";
-    let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && cat ~/content-type";
+    // (it takes the last line of a file without a name for its type)
+    let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && [ -e ~/content-type ] && \
+                   case $5 in /proc/*) echo \"standard::content-type: $(tail -n 1 $5)\" ;; \
+                   *) cat ~/content-type ;; esac";
     let usual = "case $3 in text/csv) echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
@@ -416,10 +419,16 @@ fn files_open_in_their_application_on_every_desktop() {
         // the user or the application calls the type by its other name
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),
-        // scripts, by their type, and as a text if nothing is for that
         (file("tool", "#!python3"), "text/x-python3", "ide"),
+        // copies and scripts with a name for which there is no application: by what is in them
         (
-            file("setup.bin", "#!sh"),
+            file("notes.bak", "text/plain"),
+            "application/x-trash",
+            "editor",
+        ),
+        (file("table~", "text/csv"), "application/x-trash", "ide"),
+        (
+            file("setup.bin", "#!sh\ntext/x-sh"),
             "application/octet-stream",
             "editor",
         ),

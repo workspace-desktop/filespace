@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -580,9 +581,12 @@ fn find_and_open(path: &Path) -> Result<(), String> {
     // (the default comes first)
     let first = |mime: &str| apps_for_mime(mime).into_iter().next();
     let mut app = first(&content_type(path));
-    if app.is_none() && is_script(path) {
-        // (whatever its name says, a script is a text)
-        app = first("text/plain");
+    if app.is_none()
+        && let Ok(file) = open_regular_file(path)
+    {
+        // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
+        let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+        app = first(&content_type(Path::new(&unnamed)));
     }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
 }
