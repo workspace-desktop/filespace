@@ -5,11 +5,23 @@
 //! [`Contract::look`] is what a theme makes of one part: its colors, gradients, borders,
 //! corners and shadows. Sizes, fonts and transitions stay Cockpit's own, and as in Workspace,
 //! whatever can not be read is left out without breaking the rest.
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::str::FromStr;
 
 /// How deep names and functions may lead to others, for a theme that never ends.
 const DEPTH: usize = 16;
+
+/// How much there may be to do for one theme, about in bytes to read. The themes that Workspace
+/// comes with need less than a tenth of it.
+const WORK: usize = 32 << 20;
+
+/// Borders, and shadows where they are not blurred, end this close to the edge of a part, in
+/// points. Text starts a little further in, and what is beside the part a little further out.
+pub const EDGE: f32 = 4.0;
+
+/// How many images or shadows a part may have. Each shadow is drawn in every frame.
+const LAYERS: usize = 8;
 
 /// Red, green, blue and alpha from 0 to 1, not multiplied.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,10 +141,8 @@ impl Look {
         let colors = self.images.iter().rev().map(|image| match image {
             Paint::Color(color) => *color,
             Paint::Gradient(degrees, stops) => {
-                let (right, up) = degrees.to_radians().sin_cos();
-                let (right, down) = (right * aspect, -up);
-                let along = (x - 0.5) * right + (y - 0.5) * down;
-                between(stops, along / (right.abs() + down.abs()) + 0.5)
+                let (right, down) = slope(*degrees, aspect);
+                between(stops, (x - 0.5) * right + (y - 0.5) * down + 0.5)
             }
         });
         colors.fold(self.background, |below, color| color.over(below))
@@ -148,6 +158,13 @@ impl Look {
     pub fn plain(mut self, color: Rgba) -> Self {
         self.background = color;
         self.images.clear();
+        self
+    }
+
+    /// This without its border and the light at it.
+    pub fn without_edges(mut self) -> Self {
+        self.border = [NO_BORDER; 4];
+        self.shadows.clear();
         self
     }
 
@@ -168,12 +185,38 @@ impl Look {
         }
     }
 
-    /// Its colors from edge to edge.
+    /// Its colors from edge to edge, also those between stops that are close together.
     pub fn colors(&self) -> impl Iterator<Item = Rgba> {
-        const STEPS: usize = 16;
-        let steps = if self.is_flat() { 0 } else { STEPS };
-        let at = |step| step as f32 / STEPS as f32;
-        (0..=steps).flat_map(move |x| (0..=steps).map(move |y| self.at(at(x), at(y), 1.0)))
+        let across = || (0..=16).map(|step| step as f32 / 16.0);
+        let mut points = vec![(0.5, 0.5)];
+        if !self.is_flat() {
+            points.extend(across().flat_map(|x| across().map(move |y| (x, y))));
+        }
+        for image in &self.images {
+            let Paint::Gradient(degrees, stops) = image else {
+                continue;
+            };
+            let (right, down) = slope(*degrees, 1.0);
+            for ends in stops.windows(2) {
+                let (from, to) = (ends[0].0, ends[1].0);
+                // Two colors can meet right at a stop.
+                for part in [0.001, 0.25, 0.5, 0.75, 0.999] {
+                    let along = from + (to - from) * part - 0.5;
+                    // The points that are this far along are on one line.
+                    points.extend(across().map(|at| {
+                        let on_line = |by, along_line| 0.5 + (along - (at - 0.5) * along_line) / by;
+                        if down.abs() > right.abs() {
+                            (at, on_line(down, right))
+                        } else {
+                            (on_line(right, down), at)
+                        }
+                    }));
+                }
+            }
+        }
+        let inside = |at: f32| (0.0..=1.0).contains(&at);
+        points.retain(|(x, y)| inside(*x) && inside(*y));
+        points.into_iter().map(|(x, y)| self.at(x, y, 1.0))
     }
 
     pub fn is_flat(&self) -> bool {
@@ -181,13 +224,22 @@ impl Look {
     }
 }
 
+/// How far a way across a part goes along a CSS angle: to the right, and down. The way from
+/// corner to corner is 1.
+fn slope(degrees: f32, aspect: f32) -> (f32, f32) {
+    let (right, up) = degrees.to_radians().sin_cos();
+    let (right, down) = (right * aspect, -up);
+    let whole = right.abs() + down.abs();
+    (right / whole, down / whole)
+}
+
 fn between(stops: &[(f32, Rgba)], position: f32) -> Rgba {
-    let next = stops.iter().position(|(stop, _)| *stop >= position);
-    match next {
+    let next = stops.partition_point(|(stop, _)| *stop < position);
+    match stops.get(next) {
         None => stops.last().map_or(Rgba::CLEAR, |(_, color)| *color),
-        Some(0) => stops[0].1,
-        Some(next) => {
-            let ((from, a), (to, b)) = (stops[next - 1], stops[next]);
+        Some((_, first)) if next == 0 => *first,
+        Some(&(to, b)) => {
+            let (from, a) = stops[next - 1];
             a.toward(b, (position - from) / (to - from).max(f32::EPSILON))
         }
     }
@@ -195,7 +247,7 @@ fn between(stops: &[(f32, Rgba)], position: f32) -> Rgba {
 
 /// One item of a selector, such as `button.flat:not(:hover)`. It also describes a real part of
 /// a window, with every class and state that this has.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Compound {
     widget: Option<String>,
     classes: Vec<String>,
@@ -234,8 +286,9 @@ impl Compound {
                     };
                     let (inside, _, after) = cut(inside, ")").unwrap_or((inside, ')', ""));
                     rest = after;
-                    // GTK knows no `:not()` with more than one item.
-                    if name == "not" && !inside.trim().contains(char::is_whitespace) {
+                    // GTK knows no `:not()` with more than one item, nor one in another.
+                    let one = !inside.trim().contains(char::is_whitespace);
+                    if name == "not" && one && !inside.contains(":not(") {
                         new.not
                             .extend(split(inside, ',').map(|text| Self::parse(text.trim())));
                     } else {
@@ -299,14 +352,16 @@ fn fits(selector: &[(bool, Compound)], part: &[(bool, Compound)]) -> bool {
                 .any(|depth| fits(before, &around[..depth])))
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Rule {
     selectors: Vec<Selector>,
+    /// How long these are in the theme.
+    length: usize,
     declarations: Vec<(String, String)>,
 }
 
 /// A style sheet.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sheet {
     /// Colors and other values by name: `--name`, or `@name` for those only GTK knows.
     names: HashMap<String, String>,
@@ -347,6 +402,7 @@ impl Sheet {
             }
             new.rules.push(Rule {
                 selectors: split(before, ',').filter_map(selector).collect(),
+                length: before.len(),
                 declarations: declarations
                     .map(|(name, value)| (name.to_ascii_lowercase(), value.to_owned()))
                     .collect(),
@@ -371,11 +427,30 @@ fn key(name: &str) -> String {
 
 /// Style sheets together. Later ones count more.
 pub struct Contract<'a> {
-    pub sheets: Vec<&'a Sheet>,
-    pub dark: bool,
+    sheets: Vec<&'a Sheet>,
+    dark: bool,
+    /// What is left of [`WORK`].
+    work: Cell<usize>,
 }
 
-impl Contract<'_> {
+impl<'a> Contract<'a> {
+    pub fn new(sheets: Vec<&'a Sheet>, dark: bool) -> Self {
+        let work = Cell::new(WORK);
+        Self { sheets, dark, work }
+    }
+
+    /// Whether a theme was so much to do that something was left out.
+    pub fn was_too_much(&self) -> bool {
+        self.work.get() == 0
+    }
+
+    /// Do a part of the work, if there may be that much more.
+    fn work(&self, part: usize) -> Option<()> {
+        let left = self.work.get().saturating_sub(part);
+        self.work.set(left);
+        (left > 0).then_some(())
+    }
+
     /// The color with a name such as `--theshell-accent`.
     pub fn named(&self, name: &str) -> Option<Rgba> {
         self.color(self.value(name)?, Rgba::CLEAR, DEPTH)
@@ -409,6 +484,15 @@ impl Contract<'_> {
                     let width = if border.shown { border.width } else { 0.0 };
                     (width, border.color.unwrap_or(look.color))
                 });
+                // [`Look::colors`] will look at so many points of each.
+                let stops = look.images.iter().map(|image| match image {
+                    Paint::Color(_) => 0,
+                    Paint::Gradient(_, stops) => stops.len(),
+                });
+                let points = 100 * (3 + stops.sum::<usize>());
+                if self.work(100 * points * look.images.len()).is_none() {
+                    look.images.clear();
+                }
             }
         }
         look
@@ -425,6 +509,10 @@ impl Contract<'_> {
         let mut found = Vec::new();
         for (level, sheet) in self.sheets.iter().enumerate() {
             for rule in &sheet.rules {
+                // A selector such as `* * *` is tried in several ways.
+                if self.work(1 + 4 * rule.length).is_none() {
+                    return Vec::new();
+                }
                 let weights = rule.selectors.iter().filter(|s| fits(s, part)).map(|s| {
                     let weights = s.iter().map(|(_, compound)| compound.weight());
                     weights.fold((0, 0), |sum, w| (sum.0 + w.0, sum.1 + w.1))
@@ -441,10 +529,15 @@ impl Contract<'_> {
             .collect()
     }
 
-    /// `value` with its `var()` replaced.
+    /// `value` with its `var()` replaced. None if that is longer than any theme needs, which would
+    /// take long to read and to draw.
     fn filled(&self, value: &str) -> Option<String> {
         let mut value = value.to_owned();
         for _ in 0..DEPTH * 4 {
+            self.work(32 + value.len())?;
+            if value.len() > 4096 {
+                return None;
+            }
             let Some(start) = value.to_ascii_lowercase().find("var(") else {
                 return Some(value);
             };
@@ -455,15 +548,14 @@ impl Contract<'_> {
             };
             let new = self.value(name.trim()).or(other)?;
             value = format!("{}{new}{after}", &value[..start]);
-            if value.len() > 4096 {
-                return None;
-            }
         }
         None
     }
 
     fn color(&self, text: &str, current: Rgba, depth: usize) -> Option<Rgba> {
         let depth = depth.checked_sub(1)?;
+        // Even a short name takes a while to be looked up.
+        self.work(160)?;
         let text = self.filled(text)?;
         let text = text.trim();
         if text.eq_ignore_ascii_case("currentcolor") {
@@ -475,7 +567,7 @@ impl Contract<'_> {
         if let Some((name, inside)) = function(text) {
             let all: Vec<_> = split(inside, ',').collect();
             let color = |i: usize| self.color(all.get(i)?, current, depth);
-            let number = |i: usize| all.get(i)?.trim().parse::<f32>().ok();
+            let number = |i: usize| number(all.get(i)?.trim());
             match name.as_str() {
                 "light-dark" => return color(usize::from(self.dark)),
                 "alpha" => {
@@ -497,11 +589,20 @@ impl Contract<'_> {
     }
 
     fn declare(&self, look: &mut Look, borders: &mut [Border; 4], name: &str, value: &str) {
+        // It is taken apart, once for each border.
+        if self.work(4 * value.len()).is_none() {
+            return;
+        }
         let color = |text: &str| self.color(text, look.color, DEPTH);
+        let layers: Vec<_> = split(value, ',').take(LAYERS + 1).collect();
+        if layers.len() > LAYERS {
+            return;
+        }
+        let layers = layers.into_iter();
         match name {
             "background" => {
                 let (mut base, mut images) = (Rgba::CLEAR, Vec::new());
-                for layer in split(value, ',') {
+                for layer in layers {
                     // Words about the size, the position and repeating have no use here.
                     let words = split(layer, ' ').filter(|word| !word.is_empty());
                     let found = words.filter_map(|word| self.background(word, look.color));
@@ -520,7 +621,7 @@ impl Contract<'_> {
             }
             "background-color" => look.background = color(value).unwrap_or(look.background),
             "background-image" => {
-                let images = split(value, ',').map(|image| self.background(image, look.color));
+                let images = layers.map(|image| self.background(image, look.color));
                 if let Some(mut images) = images.collect::<Option<Vec<_>>>() {
                     images.retain(|image| *image != Paint::Color(Rgba::CLEAR));
                     look.images = images;
@@ -532,7 +633,7 @@ impl Contract<'_> {
                 look.radius = first.unwrap_or(look.radius);
             }
             "box-shadow" => {
-                let shadows = split(value, ',').map(|shadow| self.shadow(shadow, look.color));
+                let shadows = layers.map(|shadow| self.shadow(shadow, look.color));
                 if value == "none" {
                     look.shadows.clear();
                 } else if let Some(shadows) = shadows.collect() {
@@ -598,10 +699,7 @@ impl Contract<'_> {
         let mut words = split(text, ' ').filter(|word| !word.is_empty());
         let color = self.color(words.next()?, current, DEPTH)?;
         let percent = words.next().and_then(|word| word.strip_suffix('%'));
-        Some((
-            percent.and_then(|p| Some(p.parse::<f32>().ok()? / 100.0)),
-            color,
-        ))
+        Some((percent.and_then(|p| Some(number(p)? / 100.0)), color))
     }
 
     fn shadow(&self, text: &str, current: Rgba) -> Option<BoxShadow> {
@@ -616,12 +714,15 @@ impl Contract<'_> {
             }
         }
         let at = |i: usize| lengths.get(i).copied();
+        let blur = at(2).unwrap_or(0.0).clamp(0.0, 64.0);
+        // Its edge is in the middle of the blur.
+        let most = EDGE + blur / 2.0;
         Some(BoxShadow {
             inset,
-            x: at(0)?,
-            y: at(1)?,
-            blur: at(2).unwrap_or(0.0),
-            spread: at(3).unwrap_or(0.0),
+            x: at(0)?.clamp(-most, most),
+            y: at(1)?.clamp(-most, most),
+            blur,
+            spread: at(3).unwrap_or(0.0).clamp(-most, EDGE),
             color,
         })
     }
@@ -638,7 +739,7 @@ struct Border {
 impl Border {
     fn word(&mut self, word: &str, color: &impl Fn(&str) -> Option<Rgba>) {
         if let Some(width) = length(word) {
-            self.width = width;
+            self.width = width.clamp(0.0, EDGE);
         } else if matches!(word, "none" | "hidden") {
             self.shown = false;
         } else if let Some(color) = color(word) {
@@ -653,12 +754,18 @@ impl Border {
 fn placed(stops: Vec<(Option<f32>, Rgba)>) -> Option<Vec<(f32, Rgba)>> {
     let last = stops.len().checked_sub(1)?;
     let mut placed: Vec<(f32, Rgba)> = Vec::with_capacity(stops.len());
+    let mut found = None;
     for (i, (position, color)) in stops.iter().enumerate() {
         let before = placed.last().map_or(0.0, |(before, _)| *before);
         let position = position.unwrap_or_else(|| {
             // Evenly up to the next one that has a position.
-            let next = (i..=last).find_map(|next| Some((next, stops[next].0?)));
-            let (next, end) = next.unwrap_or((last, 1.0));
+            let known = found.filter(|(next, _)| *next >= i);
+            let mut later = (i..=last).map(|next| (next, stops[next].0));
+            let (next, end) = known.unwrap_or_else(|| {
+                let next = later.find_map(|(next, position)| Some((next, position?)));
+                next.unwrap_or((last, 1.0))
+            });
+            found = Some((next, end));
             if i == 0 {
                 0.0
             } else {
@@ -680,13 +787,18 @@ fn direction(text: &str) -> Option<f32> {
     }
     let units = [("deg", 1.0), ("grad", 0.9), ("turn", 360.0)];
     let unit = units.iter().find(|(unit, _)| text.ends_with(unit))?;
-    Some(text.strip_suffix(unit.0)?.parse::<f32>().ok()? * unit.1)
+    let degrees = number(text.strip_suffix(unit.0)?)? * unit.1;
+    degrees.is_finite().then_some(degrees)
 }
 
 fn length(text: &str) -> Option<f32> {
     let number = text.strip_suffix("px");
-    let length = number.or((text == "0").then_some(text))?.parse::<f32>();
-    length.ok().filter(|length| length.is_finite())
+    self::number(number.or((text == "0").then_some(text))?)
+}
+
+/// Not "nan" or "inf", which Rust would take.
+fn number(text: &str) -> Option<f32> {
+    text.parse().ok().filter(|number: &f32| number.is_finite())
 }
 
 /// The name in small letters and the inside of `name(inside)`.
@@ -786,21 +898,14 @@ mod tests {
 
     fn look(css: &str, part: &str) -> Look {
         let sheet = Sheet::parse(css);
-        let contract = Contract {
-            sheets: vec![&sheet],
-            dark: true,
-        };
-        contract.look(part)
+        Contract::new(vec![&sheet], true).look(part)
     }
 
     fn color(value: &str) -> Option<[u8; 4]> {
         let sheet = Sheet::parse(
             ":root { --red: #ff0000; --loop: var(--loop); } @define-color blue_1 #0000ff;",
         );
-        let contract = Contract {
-            sheets: vec![&sheet],
-            dark: true,
-        };
+        let contract = Contract::new(vec![&sheet], true);
         let color = contract.color(value, Rgba([0.0, 1.0, 0.0, 1.0]), DEPTH)?;
         Some(color.0.map(|channel| (channel * 255.0).round() as u8))
     }
@@ -863,6 +968,7 @@ mod tests {
             ".settings-card > button { background: #f00; }",
             "button:not(.flat) { background: #f00; }",
             "button:not(.up, .flat) { background: #f00; }",
+            "button:not(:not(.flat)) { background: #f00; }",
             "button:checked { background: #f00; }",
             "#id button, button[x], box + button, button:nth-child(1) { background: #f00; }",
             ".settings-sidebar button { background: #f00; }",
@@ -919,6 +1025,9 @@ mod tests {
         );
         let css =
             "a { border: 1px solid #000; border-top-color: #fff; border-radius: 9px 0 0 9px; }";
+        // Wider ones would cover the text.
+        assert_eq!(widths("border: 100px solid #fff"), [EDGE; 4]);
+        assert_eq!(widths("border: -1px solid #fff"), [0.0; 4]);
         let look = look(css, "a");
         assert_eq!(look.border[0].1, Rgba([1.0; 4]));
         assert_eq!(look.border[2].1, Rgba([0.0, 0.0, 0.0, 1.0]));
@@ -948,6 +1057,23 @@ mod tests {
         }
         // Nothing takes away what is there.
         assert_eq!(Rgba::CLEAR.on_top_of(color(0xffffffff)), Rgba::CLEAR);
+    }
+
+    #[test]
+    fn only_a_number_counts_as_one() {
+        for not in ["nan", "-inf", "1e99"] {
+            for made in ["alpha(#fff", "shade(#fff", "mix(#fff, #000"] {
+                let css = format!("a {{ background: {made}, {not}); }}");
+                assert_eq!(look(&css, "a").flat(), Rgba::CLEAR, "{css}");
+            }
+        }
+        for turns in ["nan", "inf", "1e38"] {
+            let css = format!("a {{ background: linear-gradient({turns}turn, #000 nan%, #fff); }}");
+            let Paint::Gradient(angle, stops) = &look(&css, "a").images[0] else {
+                panic!("no gradient");
+            };
+            assert_eq!((*angle, stops[0].0), (180.0, 0.0), "{turns}");
+        }
     }
 
     #[test]
@@ -1007,11 +1133,37 @@ mod tests {
             (outer.inset, outer.y, outer.blur, outer.spread),
             (false, 4.0, 14.0, -6.0)
         );
+        // None of them covers what is beside or on the part.
+        for (css, expected) in [
+            ("0 999px 0 999px #fff", [0.0, 4.0, 0.0, 4.0]),
+            ("-999px 0 20px -999px #fff", [-14.0, 0.0, 20.0, -14.0]),
+            ("0 0 999px #fff", [0.0, 0.0, 64.0, 0.0]),
+        ] {
+            let shadow = &look(&format!("a {{ box-shadow: {css}; }}"), "a").shadows[0];
+            let shadow = [shadow.x, shadow.y, shadow.blur, shadow.spread];
+            assert_eq!(shadow, expected, "{css}");
+        }
         assert!(
             look(&format!("{css} a {{ box-shadow: none; }}"), "a")
                 .shadows
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_part_has_only_so_many_layers() {
+        for layers in [LAYERS, LAYERS + 1] {
+            let list = |layer: &str| vec![layer; layers].join(", ");
+            let (image, shadow) = (list("linear-gradient(#000, #fff)"), list("0 1px #000"));
+            let expected = if layers > LAYERS { 0 } else { layers };
+            for name in ["background", "background-image"] {
+                let look = look(
+                    &format!("a {{ {name}: {image}; box-shadow: {shadow}; }}"),
+                    "a",
+                );
+                assert_eq!([look.images.len(), look.shadows.len()], [expected; 2]);
+            }
+        }
     }
 
     #[test]
@@ -1030,6 +1182,12 @@ mod tests {
             part,
         );
         look(&"(".repeat(99999), part);
+        let (nots, ends) = (":not(".repeat(99999), ")".repeat(99999));
+        let deep = format!("button{nots}.a{ends} {{ background: red; }}");
+        assert_eq!(look(&deep, part).flat(), Rgba::CLEAR);
+        let long = format!("linear-gradient({}#fff)", "#fff, ".repeat(9999));
+        let long = format!("button {{ background: {long}; }}");
+        assert_eq!(look(&long, part).flat(), Rgba::CLEAR);
         let two = "button:not(.a .b), button:not(.a > .b) { background: red; }";
         assert_eq!(look(two, part).flat(), Rgba::CLEAR);
     }

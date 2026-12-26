@@ -374,7 +374,11 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
     let infos: (Option<SideInfo>, Option<SideInfo>) = match ctx.data(|d| d.get_temp(info_id)) {
         Some(v) => v,
         None => {
-            let v = (side_info(&c.source), side_info(&c.dest));
+            let info = |path: &Path| {
+                crate::fs::mounts::answers(path).ok()?;
+                side_info(path)
+            };
+            let v = (info(&c.source), info(&c.dest));
             ctx.data_mut(|d| d.insert_temp(info_id, v.clone()));
             v
         }

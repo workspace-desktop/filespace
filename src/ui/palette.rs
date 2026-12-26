@@ -248,10 +248,15 @@ pub fn search_field_with_icon(
     if focus {
         set_text_cursor(ui.ctx(), id, text, false);
     }
-    let field = if theme.parts.is_some() {
+    let field = if let Some(parts) = &theme.parts {
+        let typing = focus || ui.memory(|m| m.has_focus(id));
         egui::Frame::new()
-            .fill(ui.visuals().text_edit_bg_color())
-            .stroke(ui.visuals().selection.stroke)
+            .fill(parts.field.flat)
+            .stroke(if typing {
+                ui.visuals().selection.stroke
+            } else {
+                parts.field.border
+            })
             .corner_radius(theme.corner_radius)
             .inner_margin(egui::Margin::symmetric(4, 0))
     } else {
@@ -395,7 +400,7 @@ pub fn chip(ui: &mut Ui, theme: &Theme, text: &str) -> Response {
     egui::Frame::new()
         .stroke(Stroke::new(1.0, theme.separator))
         .fill(theme.surface)
-        .corner_radius(3)
+        .corner_radius(theme.round(3.0))
         .inner_margin(egui::Margin::symmetric(4, 0))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).small().color(theme.text_dim))
@@ -411,7 +416,7 @@ pub fn paint_chip(ui: &Ui, theme: &Theme, right: f32, cy: f32, text: &str, color
     let rect = Rect::from_min_size(egui::pos2(right - size.x, cy - size.y / 2.0), size);
     ui.painter().rect(
         rect,
-        3,
+        theme.round(3.0),
         theme.surface,
         Stroke::new(1.0, theme.separator),
         egui::StrokeKind::Inside,
@@ -885,6 +890,7 @@ mod smoke {
     use crate::config::{Config, UserData};
     use crate::fs::clipboard::FileClipboard;
     use crate::fs::dirload::DirService;
+    use crate::fs::ops::SelectedSources;
     use crate::ui::{
         Popup, Shared, Theme, assets::AssetCache, batch_rename, dialogs, goto, options, palette,
     };
@@ -1147,7 +1153,8 @@ mod smoke {
     fn batch_rename_commit() {
         let d = tmp("br");
         let mut env = Env::new(&d);
-        let mut st = batch_rename::BatchRenameState::new(vec![d.join("Alpha"), d.join("beta.txt")]);
+        let mut st =
+            batch_rename::BatchRenameState::new(vec![d.join("Alpha"), d.join("beta.txt")]).unwrap();
         assert!(env.frame(vec![], |c, sh, _| batch_rename::show(c, &mut st, sh)));
         // nothing changed: Ctrl+Enter keeps the dialog open
         assert!(
@@ -1200,6 +1207,22 @@ mod smoke {
             })
         );
         assert!(env.actions.is_empty());
+        // The files have to be known before anyone can say yes.
+        let enter = || vec![key(Key::Enter, Modifiers::NONE)];
+        for (items, open) in [
+            (SelectedSources::unanswered(vec![d.clone()]), true),
+            (SelectedSources::capture(vec![d.clone()]), false),
+        ] {
+            let mut dl = dialogs::Dialog::Confirm {
+                title: "Delete Permanently".into(),
+                message: "Sure?".into(),
+                then: Action::DeletePaths(items),
+                enter: true,
+            };
+            let left = env.frame(enter(), |c, sh, ws| dialogs::show(c, &mut dl, sh, ws));
+            assert_eq!((left, env.actions.is_empty()), (open, open));
+        }
+        env.actions.clear();
 
         let mut dl = dialogs::Dialog::Prompt {
             title: "New Folder".into(),

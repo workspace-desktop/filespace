@@ -171,12 +171,7 @@ pub fn compute_visible(
         // Big folder, plain sort: reuse the full sorted order of this listing (cached per
         // listing + sort spec) and keep only the matching items — a linear pass instead of
         // a 100k-element sort on every filter keystroke.
-        let rank = sorted_rank(
-            entries,
-            Arc::as_ptr(&tab.listing.entries) as usize,
-            spec,
-            ff,
-        );
+        let rank = sorted_rank(&tab.listing.entries, spec, ff);
         items.par_sort_unstable_by_key(|it| rank[it.idx]);
     } else if items.len() > PAR_THRESHOLD {
         items.par_sort_unstable_by(cmp);
@@ -467,27 +462,24 @@ pub fn format_size(bytes: u64) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// Position of every entry in the full sorted order of a listing, cached for the most
-/// recent few (listing, sort spec) combinations.
-fn sorted_rank(
-    entries: &[Entry],
-    listing_id: usize,
-    spec: SortSpec,
-    folders_first: bool,
-) -> Arc<Vec<u32>> {
-    type Key = (usize, usize, SortKey, bool, bool);
+/// recent few (listing, sort spec) combinations. The cache holds a `Weak` to each listing,
+/// which keeps its allocation reserved: a new listing can never reuse a cached address.
+fn sorted_rank(listing: &Arc<Vec<Entry>>, spec: SortSpec, folders_first: bool) -> Arc<Vec<u32>> {
+    type Key = (std::sync::Weak<Vec<Entry>>, SortKey, bool, bool);
     static CACHE: std::sync::Mutex<Vec<(Key, Arc<Vec<u32>>)>> = std::sync::Mutex::new(Vec::new());
+    let entries: &[Entry] = listing;
     let key: Key = (
-        listing_id,
-        entries.len(),
+        Arc::downgrade(listing),
         spec.key,
         spec.ascending,
         folders_first,
     );
-    if let Some(hit) = CACHE
-        .lock()
-        .ok()
-        .and_then(|c| c.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone()))
-    {
+    let same = |a: &Key, b: &Key| a.0.ptr_eq(&b.0) && (a.1, a.2, a.3) == (b.1, b.2, b.3);
+    if let Some(hit) = CACHE.lock().ok().and_then(|c| {
+        c.iter()
+            .find(|(k, _)| same(k, &key))
+            .map(|(_, v)| v.clone())
+    }) {
         return hit;
     }
     let mut all: Vec<Item> = (0..entries.len())
@@ -505,7 +497,7 @@ fn sorted_rank(
     }
     let rank = Arc::new(rank);
     if let Ok(mut c) = CACHE.lock() {
-        c.retain(|(k, _)| *k != key);
+        c.retain(|(k, _)| !same(k, &key));
         c.insert(0, (key, rank.clone()));
         c.truncate(6);
     }
@@ -526,10 +518,12 @@ pub fn type_key(e: &Entry) -> String {
 }
 
 fn hidden_in_tree(e: &Entry) -> bool {
+    // (what is in a folder that a crash left behind is only listed if the folder is)
+    let hides = |c: &str| c.starts_with('.') && crate::fs::ops::temp_name_owner(c).is_none();
     e.hidden
         || e.rel_parent
             .as_deref()
-            .is_some_and(|rp| rp.split('/').any(|c| c.starts_with('.')))
+            .is_some_and(|rp| rp.split('/').any(hides))
 }
 
 fn base_visible(e: &Entry, show_hidden: bool, q: &Query) -> bool {
@@ -744,6 +738,20 @@ mod tests {
     }
     fn dir(name: &str) -> Entry {
         ent(name, EntryKind::Dir, 0)
+    }
+
+    #[test]
+    fn sorted_rank_is_per_listing_not_per_address() {
+        let spec = SortSpec {
+            key: SortKey::Name,
+            ascending: true,
+        };
+        let a = Arc::new(vec![file("b", 1), file("a", 1)]);
+        assert_eq!(*sorted_rank(&a, spec, false), vec![1, 0]);
+        drop(a);
+        // same length, freed predecessor: must not get the cached order
+        let b = Arc::new(vec![file("a", 1), file("b", 1)]);
+        assert_eq!(*sorted_rank(&b, spec, false), vec![0, 1]);
     }
 
     fn tab_with(entries: Vec<Entry>) -> Tab {
@@ -1046,11 +1054,13 @@ mod tests {
         let mut c = file("config", 0);
         c.rel_parent = Some(".cache/x".into());
         c.path = "/r/.cache/x/config".into();
-        let mut t = tab_with(vec![a, b, c]);
+        let mut left_behind = file("photo", 0);
+        left_behind.rel_parent = Some("x/.photos.cockpit-12-3".into());
+        let mut t = tab_with(vec![a, b, c, left_behind]);
         t.query.flatten = true;
         let mut cfg = Config::default();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
-        assert_eq!(v.order.len(), 2);
+        assert_eq!(v.order.len(), 3);
         t.query.text = "cockpit notes".into();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 1);

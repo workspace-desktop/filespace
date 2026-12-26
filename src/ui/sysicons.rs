@@ -608,6 +608,11 @@ pub fn entry_key(entry: &Entry, db: &MimeDb, special: Option<&str>, remote: bool
                 Some(t) => t.to_string_lossy().to_lowercase(),
                 None => entry.name.to_lowercase(),
             };
+            // (a part of an archive looks like the whole)
+            let lower = match crate::fs::archive::numbered_part(&lower) {
+                Some((whole, _)) => whole.to_string(),
+                None => lower,
+            };
             let exec = (entry.mode & 0o111 != 0) as u8;
             if db.names.contains_key(&lower) {
                 return format!("n{lower}");
@@ -752,26 +757,10 @@ pub fn rasterize(
 }
 
 fn render_svg(data: &[u8], px: u32) -> Result<egui::ColorImage, String> {
-    use resvg::{tiny_skia, usvg};
-    let tree = usvg::Tree::from_data(data, &usvg::Options::default()).map_err(|e| e.to_string())?;
-    let size = tree.size();
-    let (w, h) = (size.width(), size.height());
-    if w <= 0.0 || h <= 0.0 {
-        return Err("empty svg".into());
-    }
-    let s = px as f32 / w.max(h);
-    let (pw, ph) = (
-        ((w * s).round() as u32).clamp(1, px),
-        ((h * s).round() as u32).clamp(1, px),
-    );
-    let mut pm = tiny_skia::Pixmap::new(pw, ph).ok_or("pixmap")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(s, s),
-        &mut pm.as_mut(),
-    );
+    let tree = super::assets::parse_svg(data, &super::assets::svg_options())?;
+    let pm = super::assets::render_svg(&tree, px)?;
     Ok(egui::ColorImage::from_rgba_premultiplied(
-        [pw as usize, ph as usize],
+        [pm.width() as usize, pm.height() as usize],
         pm.data(),
     ))
 }
@@ -1293,7 +1282,9 @@ fn worker(q: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         if job.epoch < q.epoch.load(Ordering::Relaxed) {
             continue;
         }
-        let image = rasterize(&job.key.path, job.key.px, job.key.mask, job.palette);
+        let image = super::assets::contained(|| {
+            rasterize(&job.key.path, job.key.px, job.key.mask, job.palette)
+        });
         if tx
             .send(Done {
                 key: job.key,

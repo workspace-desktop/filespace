@@ -1,8 +1,121 @@
 //! Drives and well-known places for Quick Access / GoTo.
 
 use crate::model::Mount;
+use crossbeam_channel::Receiver;
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant};
+
+/// A drive that takes longer than this for one answer counts as gone.
+pub(crate) const PATIENCE: Duration = Duration::from_millis(400);
+
+/// After this long a path that didn't answer is asked again. Its drive may have been connected
+/// anew, which an access that hangs on the old connection never notices.
+pub(crate) const FORGIVEN: Duration = Duration::from_secs(10);
+
+/// A path that a helper of [`look`] still waits for. To ask again would only leave another one
+/// behind.
+struct Silent {
+    path: PathBuf,
+    since: Instant,
+    /// Gone as soon as the path has answered.
+    waiting: Weak<()>,
+}
+
+static SILENT: Mutex<Vec<Silent>> = Mutex::new(Vec::new());
+
+/// Look at `paths` one after the other for the UI thread, on a helper thread: a file access on a
+/// network mount that is gone never returns. `Err` says which one doesn't answer. Many items on
+/// a slow drive may take longer together.
+pub fn look<T: Send + 'static>(
+    paths: &[PathBuf],
+    at: impl Fn(&Path) -> T + Send + 'static,
+) -> Result<Vec<T>, String> {
+    let mut silent = SILENT.lock();
+    silent.retain(|s| s.waiting.strong_count() > 0 && s.since.elapsed() < FORGIVEN);
+    let known = paths.iter().find(|p| silent.iter().any(|s| s.path == **p));
+    drop(silent);
+    let gone = |path: &PathBuf| format!("{} is not responding", path.display());
+    if let Some(path) = known {
+        return Err(gone(path));
+    }
+
+    let unanswered: Vec<_> = paths.iter().map(|_| Arc::new(())).collect();
+    let waiting: Vec<_> = unanswered.iter().map(Arc::downgrade).collect();
+    let asked = paths.to_vec();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::spawn(move || {
+        let mut asked = asked.iter().zip(unanswered);
+        asked.all(|(path, _unanswered)| tx.send(at(path)).is_ok())
+    });
+    let answer = |(path, waiting): (&PathBuf, Weak<()>)| {
+        rx.recv_timeout(PATIENCE).map_err(|_| {
+            SILENT.lock().push(Silent {
+                path: path.clone(),
+                since: Instant::now(),
+                waiting,
+            });
+            gone(path)
+        })
+    };
+    paths.iter().zip(waiting).map(answer).collect()
+}
+
+/// Whether the drive that holds `path` answers. It is asked for its free space: the system never
+/// remembers that for a network drive, and a disk that sleeps needn't wake up for it.
+pub fn answers(path: &Path) -> Result<(), String> {
+    look(&[path.to_path_buf()], statvfs).map(|_| ())
+}
+
+/// The answer to come from a thread of its own.
+fn ask<T: Send + 'static>(path: &Path, at: fn(&Path) -> T) -> Receiver<T> {
+    let (path, (tx, rx)) = (path.to_path_buf(), crossbeam_channel::bounded(1));
+    std::thread::spawn(move || tx.send(at(&path)));
+    rx
+}
+
+/// [`look`] at a few paths at once, each on a thread of its own. `None` if one doesn't answer.
+pub fn look_each<T: Send + 'static>(paths: &[PathBuf], at: fn(&Path) -> T) -> Vec<Option<T>> {
+    let asked: Vec<_> = paths.iter().map(|path| ask(path, at)).collect();
+    let deadline = Instant::now() + PATIENCE;
+    let answer = |rx: Receiver<T>| rx.recv_deadline(deadline).ok();
+    asked.into_iter().map(answer).collect()
+}
+
+/// Total and free bytes.
+type Space = Option<(u64, u64)>;
+
+/// What a drive last said about its space, and the answer it still owes.
+#[derive(Default)]
+struct Drive {
+    space: Space,
+    asked: Option<Receiver<Space>>,
+}
+
+/// The space on each drive. One that is gone doesn't hold up the others, and isn't asked again
+/// before it answers. What a slow one says counts from the next time on.
+fn spaces(
+    known: &mut HashMap<PathBuf, Drive>,
+    drives: &[PathBuf],
+    at: fn(&Path) -> Space,
+) -> Vec<Space> {
+    known.retain(|path, _| drives.contains(path));
+    for path in drives {
+        let drive = known.entry(path.clone()).or_default();
+        drive.asked.get_or_insert_with(|| ask(path, at));
+    }
+    let deadline = Instant::now() + PATIENCE;
+    let answer = |path| {
+        let drive = known.get_mut(path)?;
+        if let Ok(space) = drive.asked.as_ref()?.recv_deadline(deadline) {
+            *drive = Drive { space, asked: None };
+        }
+        drive.space
+    };
+    drives.iter().map(answer).collect()
+}
 
 /// One parsed line of /proc/self/mountinfo.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,15 +135,20 @@ struct MountInfo {
 /// Policy: whitelisted filesystem types only; system paths (/proc, /sys, /dev, /run except
 /// /run/media, /snap, /var/lib/docker, …) and paths with hidden components are dropped.
 /// Mounts of the same device are shown once: "/" wins, then the mount of the filesystem root,
-/// then the shortest mount point. May block on dead network mounts — call off the UI thread.
+/// then the shortest mount point. Waits a moment for slow drives — call off the UI thread.
 pub fn list_mounts() -> Vec<Mount> {
+    static KNOWN: LazyLock<Mutex<HashMap<PathBuf, Drive>>> = LazyLock::new(Default::default);
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
-    select_mounts(parse_mountinfo(&text))
+    let mounts = select_mounts(parse_mountinfo(&text));
+    let drives: Vec<_> = mounts.iter().map(|mi| (&mi.mount_point).into()).collect();
+    let spaces = spaces(&mut KNOWN.lock(), &drives, statvfs);
+    mounts
         .into_iter()
-        .map(|mi| {
-            let (total, free) = statvfs(Path::new(&mi.mount_point)).unwrap_or((0, 0));
+        .zip(spaces)
+        .map(|(mi, space)| {
+            let (total, free) = space.unwrap_or_default();
             let removable = is_removable(&mi);
             Mount {
                 label: label_for(&mi.mount_point),
@@ -43,6 +161,15 @@ pub fn list_mounts() -> Vec<Mount> {
             }
         })
         .collect()
+}
+
+/// The kind of the file system with the device number `dev`, such as "fuse.sshfs".
+pub fn fs_type(dev: u64) -> Option<String> {
+    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let text = std::fs::read("/proc/self/mountinfo").ok()?;
+    let mounts = parse_mountinfo(&String::from_utf8_lossy(&text));
+    let mount = mounts.into_iter().find(|mount| mount.dev == dev);
+    mount.map(|mount| mount.fs_type)
 }
 
 fn label_for(mount_point: &str) -> String {
@@ -203,7 +330,7 @@ fn select_mounts(all: Vec<MountInfo>) -> Vec<MountInfo> {
 }
 
 /// (total, free-for-unprivileged) bytes.
-fn statvfs(p: &Path) -> Option<(u64, u64)> {
+pub(crate) fn statvfs(p: &Path) -> Space {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -270,7 +397,7 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
             _ => None,
         }
     };
-    let mut out = vec![("Home".to_string(), home.clone())];
+    let mut places = Vec::new();
     for (key, label) in [
         ("DESKTOP", "Desktop"),
         ("DOCUMENTS", "Documents"),
@@ -286,23 +413,26 @@ pub fn user_places() -> Vec<(String, PathBuf)> {
             .cloned()
             .or_else(|| fallback(key))
             .or_else(|| Some(home.join(label)));
-        if let Some(p) = path {
-            // xdg-user-dirs sets disabled entries to $HOME itself
-            if p != home && p.is_dir() {
-                out.push((label.to_string(), p));
-            }
+        // xdg-user-dirs sets disabled entries to $HOME itself
+        if let Some(p) = path.filter(|p| *p != home) {
+            places.push((label.to_string(), p));
         }
     }
     #[cfg(target_os = "linux")]
-    if home.join("Applications").is_dir() {
-        out.push(("Applications".into(), home.join("Applications")));
-    }
-    let trash = dirs::data_dir()
-        .unwrap_or_else(|| home.join(".local/share"))
-        .join("Trash/files");
-    if trash.is_dir() {
-        out.push(("Trash".to_string(), trash));
-    }
+    places.push(("Applications".into(), home.join("Applications")));
+    let data = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
+    places.push(("Trash".into(), data.join("Trash/files")));
+    let paths: Vec<PathBuf> = places.iter().map(|(_, path)| path.clone()).collect();
+    // one on a drive that doesn't answer stays: opening it says so
+    let there = look_each(&paths, Path::is_dir).into_iter();
+    let there = there.map(|is_dir| is_dir.unwrap_or(true));
+    let mut out = vec![("Home".to_string(), home)];
+    out.extend(
+        places
+            .into_iter()
+            .zip(there)
+            .filter_map(|(place, there)| there.then_some(place)),
+    );
     out
 }
 
@@ -425,6 +555,102 @@ mod tests {
 ";
 
     #[test]
+    fn a_drive_that_does_not_answer_is_given_up() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let paths = ["/drives/here", "/drives/gone", "/drives/later"].map(PathBuf::from);
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (back, gone) = crossbeam_channel::bounded::<()>(0);
+        let count = asked.clone();
+        let at = move |path: &Path| {
+            count.fetch_add(1, Ordering::SeqCst);
+            if path.ends_with("gone") {
+                let _ = gone.recv();
+            }
+            path.to_path_buf()
+        };
+        let silent = "/drives/gone is not responding";
+        assert_eq!(look(&paths, at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // known by now: nobody waits for it once more, and the others can still be used
+        assert_eq!(look(&paths, at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(look(&paths[..1], at.clone()).unwrap(), paths[..1]);
+        // after a while it is asked again
+        for silent in SILENT.lock().iter_mut().filter(|s| s.path == paths[1]) {
+            silent.since -= FORGIVEN;
+        }
+        assert_eq!(look(&paths[1..], at.clone()).unwrap_err(), silent);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        // it is back
+        drop(back);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while look(&paths, at.clone()).as_deref() != Ok(&paths[..]) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let at = |path: &Path| {
+            if path.ends_with("gone") {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        };
+        assert_eq!(look_each(&paths, at), [Some(()), None, Some(())]);
+    }
+
+    /// It answers just after it was given up, and the next one hangs.
+    #[test]
+    fn a_late_answer_is_an_answer() {
+        let paths = ["/late/first", "/late/second"].map(PathBuf::from);
+        let (asking, asked) = crossbeam_channel::unbounded();
+        let (answer, late) = crossbeam_channel::bounded::<()>(0);
+        let (_back, gone) = crossbeam_channel::bounded::<()>(0);
+        let at = move |path: &Path| {
+            asking.send(path.to_path_buf()).unwrap();
+            let _ = match path.ends_with("first") {
+                true => late.recv(),
+                false => gone.recv(),
+            };
+        };
+        let both = paths.clone();
+        let caller = std::thread::spawn(move || look(&both, at));
+        assert_eq!(asked.recv().unwrap(), paths[0]);
+        // the caller gives up, but can't write that down yet
+        let silent = SILENT.lock();
+        std::thread::sleep(PATIENCE * 2);
+        drop(answer);
+        assert_eq!(asked.recv().unwrap(), paths[1]);
+        drop(silent);
+        assert!(caller.join().unwrap().is_err());
+        assert_eq!(look(&paths[..1], |_| ()), Ok(vec![()]));
+    }
+
+    #[test]
+    fn a_slow_drive_does_not_hold_up_the_list_of_drives() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        let at = |path: &Path| {
+            if path.ends_with("slow") {
+                ASKED.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(PATIENCE * 3);
+            }
+            Some((2, 1))
+        };
+        let drives = ["/drives/one", "/drives/slow", "/drives/two"].map(PathBuf::from);
+        let mut known = HashMap::new();
+        let mut list = || spaces(&mut known, &drives, at);
+        assert_eq!(list(), [Some((2, 1)), None, Some((2, 1))]);
+        assert_eq!(list(), [Some((2, 1)), None, Some((2, 1))]);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        std::thread::sleep(PATIENCE * 3);
+        assert_eq!(list(), [Some((2, 1)); 3]);
+        // From now on the last answer counts until the next one comes.
+        assert_eq!(list(), [Some((2, 1)); 3]);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+        spaces(&mut known, &drives[..1], at);
+        assert_eq!(known.len(), 1);
+    }
+
+    #[test]
     fn unescape_octal() {
         assert_eq!(
             unescape("/run/media/u/My\\040Stick"),
@@ -463,6 +689,9 @@ mod tests {
         assert_eq!(m.dev, "0:105");
         assert_eq!(label_for("/"), "File System");
         assert_eq!(label_for("/run/media/u/My Stick"), "My Stick");
+        let proc = std::fs::metadata("/proc").unwrap();
+        let proc = std::os::unix::fs::MetadataExt::dev(&proc);
+        assert_eq!(fs_type(proc).as_deref(), Some("proc"));
     }
 
     #[test]

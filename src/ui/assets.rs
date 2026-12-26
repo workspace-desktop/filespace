@@ -59,7 +59,7 @@ const MAX_DECODE_BYTES: u64 = 1 << 30;
 /// Longest side accepted by the decoders (also enforced via `image::Limits`).
 const MAX_SIDE: u32 = 65_535;
 /// Aggregate memory that all workers together may reserve for decodes in flight.
-const INFLIGHT_BUDGET: u64 = 2 * MAX_DECODE_BYTES;
+pub(crate) const INFLIGHT_BUDGET: u64 = 2 * MAX_DECODE_BYTES;
 /// Reserved from the in-flight budget while an external thumbnailer's output is decoded.
 const EXTERNAL_DECODE_RESERVE: u64 = 64 * 1024 * 1024;
 /// Requests not repeated for this long are dropped by the workers.
@@ -979,6 +979,7 @@ impl AssetCache {
 pub(crate) struct DecodedRgba {
     pub width: u32,
     pub height: u32,
+    /// As in a `Color32`, already multiplied by the opacity.
     pub rgba: Vec<u8>,
     pub dims: Option<[u32; 2]>,
 }
@@ -1057,7 +1058,7 @@ fn color_image_to_rgba(img: egui::ColorImage, dims: Option<[u32; 2]>) -> Decoded
 pub(crate) type FolderItems = Vec<(PathBuf, Option<SystemTime>)>;
 
 pub(crate) fn helper_list_folder(dir: &Path) -> Result<(usize, FolderItems), String> {
-    let l = list_folder(dir)?;
+    let l = contained(|| list_folder(dir))?;
     Ok((l.count, l.items))
 }
 
@@ -1151,10 +1152,21 @@ enum Loaded {
     NeedsExternal,
 }
 
+/// Runs `work` on a file. A decoder that crashes on it fails this file instead of ending the
+/// thread, which would never answer again.
+pub(crate) fn contained<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("Decoder crashed".into()))
+}
+
+fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
+    contained(|| Ok(load_file(q, key, cover))).unwrap_or_else(Loaded::Failed)
+}
+
 /// Everything short of running an external program: a valid shared-cache thumbnail, else an
 /// in-process image decode (stored back into the shared cache), else `NeedsExternal` when a
 /// thumbnailer handles the type and no failure is recorded for this file version.
-fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
+fn load_file(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
     let path = &key.path;
     let cancel = cover.unwrap_or(&q.shutdown);
     let meta = match std::fs::metadata(path) {
@@ -1163,6 +1175,12 @@ fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
     };
     if !meta.is_file() {
         return Loaded::Failed("Not a regular file".into());
+    }
+    if key.bucket == crate::fs::font::WIDTH && crate::fs::font::is_font(path) {
+        return match crate::fs::font::draw_file(path, cancel) {
+            Ok(image) => Loaded::Image(image, None),
+            Err(e) => Loaded::Failed(e),
+        };
     }
     if cover.is_some()
         && crate::fs::launch::open_regular_file(path)
@@ -1230,6 +1248,14 @@ fn load(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
 }
 
 fn load_external(
+    q: &Queue,
+    key: &Key,
+    cover: Option<&AtomicBool>,
+) -> Result<(egui::ColorImage, Option<[u32; 2]>), String> {
+    contained(|| generate(q, key, cover))
+}
+
+fn generate(
     q: &Queue,
     key: &Key,
     cover: Option<&AtomicBool>,
@@ -1438,6 +1464,397 @@ fn decode_file(
     decode_reader(reader, max_side, mem, cancel)
 }
 
+/// Largest raster an SVG may embed, and the total raster pixels decoded to render one document.
+const SVG_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
+const SVG_DOCUMENT_PIXELS: u64 = 64 * 1024 * 1024;
+/// Largest SVG text, decompressed, including all nested SVG images of one document.
+const SVG_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// SVG images may nest this deep (each level is a full recursive parse).
+const SVG_NESTING: usize = 3;
+/// Node visits allowed when rendering one document (patterns, clips and masks render per use).
+const SVG_RENDER_NODES: usize = 1_000_000;
+/// Pixels of all the pictures that rendering one document may have in memory at a time (4 bytes
+/// each), and may go through in total: the result, and one for each layer, mask, clip path, filter
+/// step and pattern tile.
+const SVG_LAYER_PIXELS: u64 = 128 * 1024 * 1024;
+const SVG_TOTAL_PIXELS: u64 = 2 * 1024 * 1024 * 1024;
+const GZIP: [u8; 2] = [0x1f, 0x8b];
+
+/// Inflate at most `cap` bytes; `None` when the data is invalid or inflates past `cap`.
+fn gunzip_capped(data: &[u8], cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(data)
+        .take(cap as u64 + 1)
+        .read_to_end(&mut out)
+        .ok()?;
+    (out.len() <= cap).then_some(out)
+}
+
+/// First image descriptor's size in a GIF. resvg decodes this frame, which may be larger than
+/// the logical screen size that image headers report.
+fn gif_first_frame(data: &[u8]) -> Option<(u32, u32)> {
+    let u16le = |i: usize| {
+        data.get(i..i + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+    };
+    let flags = *data.get(10)?;
+    let mut i = 13
+        + if flags & 0x80 != 0 {
+            3 << ((flags & 7) + 1)
+        } else {
+            0
+        };
+    loop {
+        match *data.get(i)? {
+            0x2C => return Some((u16le(i + 5)?, u16le(i + 7)?)),
+            0x21 => {
+                i += 2;
+                loop {
+                    let n = *data.get(i)? as usize;
+                    i += 1 + n;
+                    if n == 0 {
+                        break;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Size of the largest lossy frame in a WebP. The decoder decodes such a frame at its own size,
+/// and only then compares that with the size of the picture that image headers report.
+fn webp_largest_frame(data: &[u8]) -> (u32, u32) {
+    let u32le = |i: usize| {
+        data.get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // name, start of the content, and the next chunk
+    let chunk = |at: usize| {
+        let size = u32le(at + 4)? as usize;
+        Some((&data[at..at + 4], at + 8, at + 8 + size + (size & 1)))
+    };
+    let mut largest = (0, 0);
+    let mut at = 12;
+    while let Some((name, content, next)) = chunk(at) {
+        let frame = match name {
+            b"VP8 " => Some(content),
+            // an animation has its frames inside, each of them after its alpha channel, if any
+            b"ANMF" => chunk(content + 16).and_then(|(name, content, next)| match name {
+                b"VP8 " => Some(content),
+                b"ALPH" => chunk(next).map(|(_, content, _)| content),
+                _ => None,
+            }),
+            _ => None,
+        };
+        // 3 bytes of flags, the start code, and 14 bits each for width and height
+        if let Some(frame) = frame
+            && data.get(frame + 3..frame + 6) == Some(&[0x9d, 0x01, 0x2a])
+            && let Some(size) = u32le(frame + 6)
+        {
+            let (w, h) = (size & 0x3FFF, (size >> 16) & 0x3FFF);
+            if w * h > largest.0 * largest.1 {
+                largest = (w, h);
+            }
+        }
+        at = next;
+    }
+    largest
+}
+
+/// Pixels resvg allocates to decode an embedded PNG, JPEG, GIF or WebP, from its header.
+fn raster_pixels(data: &[u8]) -> Option<u64> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?;
+    let format = reader.format();
+    let (w, h) = reader.into_dimensions().ok()?;
+    let (inner_w, inner_h) = match format {
+        Some(image::ImageFormat::Gif) => gif_first_frame(data)?,
+        Some(image::ImageFormat::WebP) => webp_largest_frame(data),
+        _ => (0, 0),
+    };
+    Some((w as u64 * h as u64).max(inner_w as u64 * inner_h as u64))
+}
+
+/// usvg options for untrusted SVGs, without fonts, which take a while to load. Linked files are
+/// never read. Embedded rasters are skipped when their header is unreadable, larger than
+/// [`SVG_IMAGE_PIXELS`], or would take the document past [`SVG_DOCUMENT_PIXELS`]: resvg decodes
+/// them at full size on every render. Nested SVG images are limited to [`SVG_NESTING`] levels and
+/// [`SVG_MAX_BYTES`] of decompressed text.
+pub(crate) fn svg_options() -> resvg::usvg::Options<'static> {
+    use image::ImageFormat as F;
+    use resvg::usvg::{ImageKind, Options, Tree};
+    use std::sync::atomic::AtomicUsize;
+    let mut options = Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let (used, depth, inflated) = (AtomicU64::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    options.image_href_resolver.resolve_data = Box::new(move |mime, data, opts| {
+        // Classify by content, as resvg's decoders do, so the size check can't be sidestepped by the MIME type.
+        let kind: fn(Arc<Vec<u8>>) -> ImageKind = match image::guess_format(&data).ok() {
+            Some(F::Png) => ImageKind::PNG,
+            Some(F::Jpeg) => ImageKind::JPEG,
+            Some(F::Gif) => ImageKind::GIF,
+            Some(F::WebP) => ImageKind::WEBP,
+            _ if matches!(mime, "image/svg+xml" | "text/plain") => {
+                if depth.load(Ordering::Relaxed) >= SVG_NESTING {
+                    return None;
+                }
+                // Every nested document is parsed again per `<use>`, so all of them share one text budget.
+                let left = SVG_MAX_BYTES.saturating_sub(inflated.load(Ordering::Relaxed));
+                let unpacked;
+                let text: &[u8] = if data.starts_with(&GZIP) {
+                    unpacked = gunzip_capped(&data, left)?;
+                    &unpacked
+                } else if data.len() <= left {
+                    &data
+                } else {
+                    return None;
+                };
+                inflated.fetch_add(text.len(), Ordering::Relaxed);
+                // usvg would inflate a second gzip layer without any limit
+                if text.starts_with(&GZIP) {
+                    return None;
+                }
+                depth.fetch_add(1, Ordering::Relaxed);
+                let tree = Tree::from_data_nested(text, opts);
+                depth.fetch_sub(1, Ordering::Relaxed);
+                return tree.ok().map(ImageKind::SVG);
+            }
+            _ => return None,
+        };
+        let pixels = raster_pixels(&data)?;
+        if pixels > SVG_IMAGE_PIXELS
+            || used.fetch_add(pixels, Ordering::Relaxed) + pixels > SVG_DOCUMENT_PIXELS
+        {
+            return None;
+        }
+        Some(kind(data))
+    });
+    options
+}
+
+/// Can `tree` be rendered at `scale` on a picture of `size` within the limits above? resvg renders
+/// a pattern, clip path or mask (and decodes the images in it) once per use, each on a picture of
+/// its own, so a few shared or nested definitions can multiply the work and the memory enormously.
+/// This goes the way of resvg's own code, without the pixels, and counts what that allocates.
+fn svg_render_bounded(tree: &resvg::usvg::Tree, scale: f32, size: [u32; 2]) -> bool {
+    use resvg::tiny_skia::Transform;
+    use resvg::usvg::{Group, ImageKind, Node, Paint, filter};
+
+    #[derive(Clone, Copy)]
+    struct Step<'a> {
+        /// The group whose children are rendered.
+        group: &'a Group,
+        /// It is the root of a document, pattern, clip path or mask, which has no layer.
+        root: bool,
+        transform: Transform,
+        /// Size of the picture it is rendered on.
+        on: [u64; 2],
+        /// Largest size of a layer. In a clip path they are all as large as the picture.
+        most: Option<[u64; 2]>,
+        /// Pixels in memory by then.
+        held: u64,
+    }
+    let area = |[w, h]: [u64; 2]| w.saturating_mul(h);
+    let on = size.map(u64::from);
+    let (mut decoded, mut total, mut nodes) = (0u64, area(on), 0usize);
+    let mut todo = vec![Step {
+        group: tree.root(),
+        root: true,
+        transform: Transform::from_scale(scale, scale),
+        on,
+        most: Some(on.map(|side| side * 5)),
+        held: area(on),
+    }];
+    while let Some(mut at) = todo.pop() {
+        let group = at.group;
+        if !at.root {
+            at.transform = at.transform.pre_concat(group.transform());
+        }
+        if !at.root && group.should_isolate() {
+            if let Some(most) = at.most {
+                at.on = match group.layer_bounding_box().transform(at.transform) {
+                    // (what is too far outside of the picture is left out, so it may be smaller)
+                    Some(b) => [(b.width(), most[0]), (b.height(), most[1])]
+                        .map(|(side, most)| (side.ceil() as u64).saturating_add(4).min(most)),
+                    None => most,
+                };
+            }
+            let layer = area(at.on);
+            at.held = at.held.saturating_add(layer);
+            total = total.saturating_add(layer);
+            for filter in group.filters() {
+                // Each step copies what it uses, and keeps its result until the last one is done.
+                let steps = filter.primitives().len();
+                let held = at
+                    .held
+                    .saturating_add(layer.saturating_mul(steps as u64 + 4));
+                if held > SVG_LAYER_PIXELS {
+                    return false;
+                }
+                total = total.saturating_add(layer.saturating_mul(steps as u64 * 4));
+                nodes += steps;
+                for step in filter.primitives() {
+                    if let filter::Kind::Image(image) = step.kind() {
+                        let (x, y) = at.transform.get_scale();
+                        todo.push(Step {
+                            group: image.root(),
+                            root: true,
+                            transform: Transform::from_scale(x, y),
+                            most: Some(at.on),
+                            held,
+                            ..at
+                        });
+                    }
+                }
+            }
+            // Both need a picture as large as the layer, and a mask made of it. One that has another
+            // one itself keeps them meanwhile.
+            let mut held = at.held;
+            let mut clip = group.clip_path();
+            while let Some(c) = clip {
+                held = held.saturating_add(layer.saturating_mul(2));
+                total = total.saturating_add(layer.saturating_mul(2));
+                todo.push(Step {
+                    group: c.root(),
+                    root: true,
+                    transform: at.transform.pre_concat(c.transform()),
+                    most: None,
+                    held,
+                    ..at
+                });
+                clip = c.clip_path();
+            }
+            held = at.held;
+            let mut mask = group.mask();
+            while let Some(m) = mask {
+                held = held.saturating_add(layer.saturating_mul(2));
+                total = total.saturating_add(layer.saturating_mul(2));
+                todo.push(Step {
+                    group: m.root(),
+                    root: true,
+                    held,
+                    ..at
+                });
+                mask = m.mask();
+            }
+        }
+        nodes += 1 + group.children().len();
+        if at.held > SVG_LAYER_PIXELS || total > SVG_TOTAL_PIXELS || nodes > SVG_RENDER_NODES {
+            return false;
+        }
+        for node in group.children() {
+            match node {
+                Node::Group(group) => todo.push(Step {
+                    group,
+                    root: false,
+                    ..at
+                }),
+                Node::Text(text) => todo.push(Step {
+                    group: text.flattened(),
+                    root: false,
+                    ..at
+                }),
+                Node::Path(path) => {
+                    let fill = path.fill().map(|f| f.paint());
+                    let stroke = path.stroke().map(|s| s.paint());
+                    for paint in [fill, stroke].into_iter().flatten() {
+                        let Paint::Pattern(pattern) = paint else {
+                            continue;
+                        };
+                        // A tile is as large as the document says.
+                        let (x, y) = at.transform.pre_concat(pattern.transform()).get_scale();
+                        let rect = pattern.rect();
+                        let on = [rect.width() * x, rect.height() * y].map(|s| s.round() as u64);
+                        total = total.saturating_add(area(on));
+                        todo.push(Step {
+                            group: pattern.root(),
+                            root: true,
+                            transform: Transform::from_scale(x, y),
+                            on,
+                            held: at.held.saturating_add(area(on)),
+                            ..at
+                        });
+                    }
+                }
+                Node::Image(image) => match image.kind() {
+                    ImageKind::SVG(tree) => {
+                        total = total.saturating_add(area(at.on));
+                        todo.push(Step {
+                            group: tree.root(),
+                            root: true,
+                            most: Some(at.on.map(|side| side.saturating_mul(5))),
+                            held: at.held.saturating_add(area(at.on)),
+                            ..at
+                        });
+                    }
+                    ImageKind::PNG(data)
+                    | ImageKind::JPEG(data)
+                    | ImageKind::GIF(data)
+                    | ImageKind::WEBP(data) => {
+                        decoded = decoded.saturating_add(raster_pixels(data).unwrap_or(u64::MAX));
+                        if decoded > SVG_DOCUMENT_PIXELS {
+                            return false;
+                        }
+                    }
+                },
+            }
+        }
+    }
+    true
+}
+
+/// Parse an untrusted SVG (`options` from [`svg_options`]).
+pub(crate) fn parse_svg(
+    bytes: &[u8],
+    options: &resvg::usvg::Options,
+) -> Result<resvg::usvg::Tree, String> {
+    let unpacked;
+    let mut bytes = bytes;
+    // usvg inflates gzip data itself, without a limit
+    if bytes.starts_with(&GZIP) {
+        unpacked =
+            gunzip_capped(bytes, SVG_MAX_BYTES).ok_or("SVG exceeds the 16 MiB preview limit")?;
+        bytes = &unpacked;
+    }
+    if bytes.starts_with(&GZIP) {
+        return Err("Invalid SVG".into());
+    }
+    resvg::usvg::Tree::from_data(bytes, options).map_err(|e| e.to_string())
+}
+
+/// The scale, and the size of the picture, at which the longest side of an SVG is `side`, or shorter
+/// if that would take too much.
+fn svg_scale(tree: &resvg::usvg::Tree, mut side: u32) -> Result<(f32, [u32; 2]), String> {
+    let size = [tree.size().width(), tree.size().height()];
+    loop {
+        let scale = side as f32 / size[0].max(size[1]);
+        let on = size.map(|s| (s * scale).round().clamp(1., side as f32) as u32);
+        if svg_render_bounded(tree, scale, on) {
+            return Ok((scale, on));
+        }
+        side /= 2;
+        if side < 64 {
+            return Err("SVG too complex to preview".into());
+        }
+    }
+}
+
+/// Render an SVG at the size of [`svg_scale`].
+pub(crate) fn render_svg(
+    tree: &resvg::usvg::Tree,
+    side: u32,
+) -> Result<resvg::tiny_skia::Pixmap, String> {
+    use resvg::tiny_skia::{Pixmap, Transform};
+    let (scale, [w, h]) = svg_scale(tree, side)?;
+    let mut pixmap = Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
+    let transform = Transform::from_scale(scale, scale);
+    resvg::render(tree, transform, &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
 fn decode_svg(
     file: std::fs::File,
     ext: &str,
@@ -1445,8 +1862,8 @@ fn decode_svg(
     mem: &MemBudget,
     cancel: &AtomicBool,
 ) -> Result<(image::RgbaImage, [u32; 2]), String> {
-    use resvg::{tiny_skia, usvg};
-    let Some(_reserved) = mem.acquire(160 * 1024 * 1024, cancel) else {
+    use resvg::usvg;
+    let Some(_reserved) = mem.acquire(160 * 1024 * 1024 + SVG_LAYER_PIXELS * 4, cancel) else {
         return Err("Cancelled".into());
     };
     let bytes = read_svg(file, ext)?;
@@ -1459,21 +1876,12 @@ fn decode_svg(
             Arc::new(db)
         })
         .clone();
-    let tree = usvg::Tree::from_data(&bytes, &options).map_err(|e| e.to_string())?;
+    let tree = parse_svg(&bytes, &options)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let size = tree.size();
-    let dims = svg_dims(&tree);
-    let scale = max_side as f32 / size.width().max(size.height());
-    let w = (size.width() * scale).round().clamp(1., max_side as f32) as u32;
-    let h = (size.height() * scale).round().clamp(1., max_side as f32) as u32;
-    let mut pixmap = tiny_skia::Pixmap::new(w, h).ok_or("SVG raster allocation failed")?;
-    resvg::render(
-        &tree,
-        tiny_skia::Transform::from_scale(scale, scale),
-        &mut pixmap.as_mut(),
-    );
+    let pixmap = render_svg(&tree, max_side)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
     let mut rgba = pixmap.take();
     for pixel in rgba.chunks_exact_mut(4) {
         let a = pixel[3] as u32;
@@ -1485,7 +1893,7 @@ fn decode_svg(
     }
     Ok((
         image::RgbaImage::from_raw(w, h, rgba).ok_or("Invalid SVG raster")?,
-        dims,
+        svg_dims(&tree),
     ))
 }
 
@@ -1498,21 +1906,13 @@ fn read_svg(file: std::fs::File, ext: &str) -> Result<Vec<u8>, String> {
     };
     let mut bytes = Vec::new();
     reader
-        .take(16 * 1024 * 1024 + 1)
+        .take(SVG_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    if bytes.len() > 16 * 1024 * 1024 {
+    if bytes.len() > SVG_MAX_BYTES {
         return Err("SVG exceeds the 16 MiB preview limit".into());
     }
     Ok(bytes)
-}
-
-/// Without fonts, which take a while to load.
-fn svg_options() -> resvg::usvg::Options<'static> {
-    let mut options = resvg::usvg::Options::default();
-    // Previews resolve embedded images only, never arbitrary linked local files.
-    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
-    options
 }
 
 fn svg_dims(tree: &resvg::usvg::Tree) -> [u32; 2] {
@@ -1520,14 +1920,18 @@ fn svg_dims(tree: &resvg::usvg::Tree) -> [u32; 2] {
     [size.width(), size.height()].map(|side| side.ceil().max(1.) as u32)
 }
 
-/// Width and height a picture is shown at, without decoding it.
-pub(crate) fn natural_size(path: &Path) -> Option<[u32; 2]> {
+/// Width and height a picture is shown at, without decoding it. An SVG has to be parsed for that,
+/// which is up to the helper: some of them crash usvg. Gives up when `stopped`.
+pub(crate) fn natural_size(path: &Path, stopped: impl Fn() -> bool) -> Option<[u32; 2]> {
     use image::{ImageDecoder, metadata::Orientation};
     let file = crate::fs::launch::open_regular_file(path).ok()?;
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     if matches!(ext.as_str(), "svg" | "svgz") {
+        if let Some(helper) = crate::ui::preload::shared() {
+            return helper.picture_size(path, file.metadata().ok()?.modified().ok(), stopped);
+        }
         let bytes = read_svg(file, &ext).ok()?;
-        let tree = resvg::usvg::Tree::from_data(&bytes, &svg_options()).ok()?;
+        let tree = parse_svg(&bytes, &svg_options()).ok()?;
         return Some(svg_dims(&tree));
     }
     let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
@@ -1573,6 +1977,306 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real 1×1 PNG, then the same header claiming `w`×`h` (IHDR CRC recomputed).
+    fn sized_png(w: u32, h: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        image::RgbaImage::new(1, 1)
+            .write_to(&mut std::io::Cursor::new(&mut p), image::ImageFormat::Png)
+            .unwrap();
+        p[16..20].copy_from_slice(&w.to_be_bytes());
+        p[20..24].copy_from_slice(&h.to_be_bytes());
+        let mut crc = flate2::Crc::new();
+        crc.update(&p[12..29]);
+        p[29..33].copy_from_slice(&crc.sum().to_be_bytes());
+        p
+    }
+
+    fn data_uri(mime: &str, data: &[u8]) -> String {
+        let mut uri = format!("data:{mime},");
+        for &b in data {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+        uri
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
+
+    #[test]
+    fn svg_limits_frames_nesting_gzip_and_reuse() {
+        let options = svg_options();
+        let resolve = |mime: &str, data: Vec<u8>| {
+            (options.image_href_resolver.resolve_data)(mime, Arc::new(data), &options)
+        };
+        // GIF whose 1×1 logical screen hides a 5000×5000 first frame.
+        let mut gif = b"GIF89a\x01\0\x01\0\0\0\0".to_vec();
+        gif.extend(b"\x21\xF9\x04\0\0\0\0\0\x2C\0\0\0\0\x88\x13\x88\x13\0\x02\x02\x44\x01\0\x3B");
+        assert_eq!(gif_first_frame(&gif), Some((5000, 5000)));
+        assert!(resolve("image/gif", gif).is_none());
+        let mut small = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut small),
+                image::ImageFormat::Gif,
+            )
+            .unwrap();
+        assert!(resolve("image/gif", small).is_some());
+        // WebPs of 1×1 with a 5000×5000 frame, one of them animated, with an alpha channel.
+        let chunk = |name: &[u8], content: &[&[u8]]| {
+            let content = content.concat();
+            [name, &(content.len() as u32).to_le_bytes(), &content].concat()
+        };
+        let webp = |flags: u8, chunks: &[&[u8]]| {
+            let canvas = chunk(b"VP8X", &[&[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0]]);
+            chunk(b"RIFF", &[b"WEBP", &canvas, &chunks.concat()])
+        };
+        let frame = chunk(b"VP8 ", &[b"\x10\0\0\x9D\x01\x2A\x88\x13\x88\x13"]);
+        let alpha = chunk(b"ALPH", &[&[0, 0]]);
+        let animation = chunk(b"ANMF", &[&[0; 16], &alpha, &frame]);
+        for webp in [
+            webp(0, &[&frame]),
+            webp(2, &[&chunk(b"ANIM", &[&[0; 6]]), &animation]),
+        ] {
+            assert_eq!(webp_largest_frame(&webp), (5000, 5000));
+            assert_eq!(raster_pixels(&webp), Some(25_000_000));
+            assert!(resolve("image/webp", webp).is_none());
+        }
+        let mut small = Vec::new();
+        image::RgbaImage::new(2, 2)
+            .write_to(
+                &mut std::io::Cursor::new(&mut small),
+                image::ImageFormat::WebP,
+            )
+            .unwrap();
+        assert!(resolve("image/webp", small).is_some());
+
+        // Nested SVG images stop at SVG_NESTING levels.
+        let mut svg =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_string();
+        for _ in 0..6 {
+            svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><image width="1" height="1" href="{}"/></svg>"#,
+                data_uri("image/svg+xml", svg.as_bytes())
+            );
+        }
+        fn depth(tree: &resvg::usvg::Tree) -> usize {
+            let mut stack = vec![tree.root()];
+            while let Some(g) = stack.pop() {
+                for node in g.children() {
+                    match node {
+                        resvg::usvg::Node::Group(g) => stack.push(g),
+                        resvg::usvg::Node::Image(i) => {
+                            if let resvg::usvg::ImageKind::SVG(t) = i.kind() {
+                                return 1 + depth(t);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            0
+        }
+        let Some(resvg::usvg::ImageKind::SVG(tree)) = resolve("image/svg+xml", svg.into_bytes())
+        else {
+            panic!("nested SVG not resolved")
+        };
+        assert_eq!(1 + depth(&tree), SVG_NESTING);
+        // One gzip layer is fine; a second (which usvg would inflate without a limit) is not.
+        let plain = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        assert!(resolve("image/svg+xml", gzip(plain)).is_some());
+        assert!(resolve("image/svg+xml", gzip(&gzip(plain))).is_none());
+
+        let dir = std::env::temp_dir().join(format!("cockpit-svg-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mem, cancel) = (MemBudget::new(INFLIGHT_BUDGET), AtomicBool::new(false));
+        let file = dir.join("double.svg");
+        std::fs::write(&file, gzip(&gzip(plain))).unwrap();
+        assert_eq!(
+            decode_file(&file, 64, &mem, &cancel).unwrap_err(),
+            "Invalid SVG"
+        );
+        std::fs::write(&file, gzip(plain)).unwrap();
+        assert!(decode_file(&file, 64, &mem, &cancel).is_ok());
+        // A pattern holding one 4 MP image, filled into 32 shapes: 128 MP of decoding.
+        let pattern = |uses: usize| {
+            let rects: String = (0..uses)
+                .map(|i| format!(r#"<rect x="{i}" width="1" height="1" fill="url(#p)"/>"#))
+                .collect();
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="1"><pattern id="p" width="1" height="1"><image width="1" height="1" href="{}"/></pattern>{rects}</svg>"#,
+                data_uri("image/png", &sized_png(2048, 2048))
+            )
+        };
+        std::fs::write(&file, pattern(32)).unwrap();
+        assert_eq!(
+            decode_file(&file, 64, &mem, &cancel).unwrap_err(),
+            "SVG too complex to preview"
+        );
+        std::fs::write(&file, pattern(8)).unwrap();
+        assert!(decode_file(&file, 64, &mem, &cancel).is_ok());
+        // One filter with 2000 primitives applied to 600 shapes: 1.2 million primitive runs.
+        let offsets = "<feOffset dx=\"0\"/>".repeat(2000);
+        let shapes = r#"<rect width="1" height="1" filter="url(#f)"/>"#.repeat(600);
+        let filtered = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><filter id="f">{offsets}</filter>{shapes}</svg>"#
+        );
+        let tree = parse_svg(filtered.as_bytes(), &svg_options()).unwrap();
+        assert_eq!(
+            render_svg(&tree, 64).unwrap_err(),
+            "SVG too complex to preview"
+        );
+        // A 1 MiB nested SVG instantiated 20 times: each `<use>` parses it again, within 16 MiB in total.
+        let big = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><!--{}--></svg>"#,
+            "x".repeat(1 << 20)
+        );
+        let uses = r##"<use href="#i"/>"##.repeat(20);
+        let reused = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1" height="1"><defs><image id="i" width="1" height="1" href="{}"/></defs>{uses}</svg>"#,
+            data_uri("image/svg+xml", big.as_bytes())
+        );
+        let tree = parse_svg(reused.as_bytes(), &svg_options()).unwrap();
+        let mut nested = 0;
+        let mut stack = vec![tree.root()];
+        while let Some(g) = stack.pop() {
+            for node in g.children() {
+                match node {
+                    resvg::usvg::Node::Group(g) => stack.push(g),
+                    resvg::usvg::Node::Image(i) => {
+                        nested += matches!(i.kind(), resvg::usvg::ImageKind::SVG(_)) as usize
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            (1..16).contains(&nested),
+            "{nested} nested documents parsed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Everything that resvg gives a picture of its own counts, as large as it is there.
+    #[test]
+    fn svg_memory_is_bounded() {
+        let tree = |content: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">{content}</svg>"##
+            );
+            parse_svg(svg.as_bytes(), &svg_options()).unwrap()
+        };
+        let side =
+            |content: &str, side: u32| svg_scale(&tree(content), side).map(|(_, [width, _])| width);
+        let refused = || Err("SVG too complex to preview".to_string());
+        // A pattern has tiles as large as it says, for a fill or a stroke, also inside of another.
+        let tile = r##"<pattern id="p" width="1e6" height="1e6" patternUnits="userSpaceOnUse"><path d="M0 0h1v1z"/></pattern>"##;
+        let inner = r##"<pattern id="q" width="1" height="1"><path d="M0 0h9v9z" fill="url(#p)"/></pattern>"##;
+        for paint in ["fill", "stroke"] {
+            let path = format!(r##"{tile}<path d="M0 0h9v9z" {paint}="url(#p)"/>"##);
+            assert_eq!(side(&path, 64), refused());
+        }
+        let nested = format!(r##"{tile}{inner}<path d="M0 0h9v9z" fill="url(#q)"/>"##);
+        assert_eq!(side(&nested, 64), refused());
+        // One that is only too large at 128 is drawn at 64.
+        let large = tile.replace("1e6", "1e3");
+        let large = tree(&format!(r##"{large}<path d="M0 0h9v9z" fill="url(#p)"/>"##));
+        assert_eq!(render_svg(&large, 128).unwrap().width(), 64);
+        // Many small ones are fine.
+        let small = tile.replace("1e6", "2");
+        let paths = r##"<path d="M0 0h9v9z" fill="url(#p)"/>"##.repeat(1000);
+        assert_eq!(side(&format!("{small}{paths}"), 1024), Ok(1024));
+
+        // A layer is up to five times as wide and high as the picture. 30 of them inside of each
+        // other are too much at 1024, but not at 256.
+        let big = r##"<rect x="-100" y="-100" width="200" height="200"/>"##;
+        let layers = |n: usize, attribute: &str, content: &str| {
+            format!(
+                "{}{content}{}",
+                format!("<g {attribute}>").repeat(n),
+                "</g>".repeat(n)
+            )
+        };
+        assert_eq!(side(&layers(4, r#"opacity=".9""#, big), 1024), Ok(1024));
+        assert_eq!(side(&layers(30, r#"opacity=".9""#, big), 1024), Ok(256));
+        // One of them with a mask, a clip path or a filter needs more.
+        let defs = format!(
+            r##"<mask id="m" x="-9" y="-9" width="20" height="20">{big}</mask><clipPath id="c">{big}</clipPath><filter id="f" x="-9" y="-9" width="20" height="20">{}</filter>"##,
+            "<feOffset dx=\"1\"/>".repeat(15)
+        );
+        for attribute in [
+            "mask=\"url(#m)\"",
+            "clip-path=\"url(#c)\"",
+            "filter=\"url(#f)\"",
+        ] {
+            let one = layers(1, attribute, big);
+            let outer = layers(
+                if attribute.starts_with('f') { 0 } else { 3 },
+                r#"opacity=".9""#,
+                &one,
+            );
+            assert_eq!(
+                side(&format!("{defs}{outer}"), 1024),
+                Ok(512),
+                "{attribute}"
+            );
+        }
+        // An SVG in one gets a picture as large as the layer, and layers five times as large as that.
+        let inner = r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><g opacity=".9"><rect x="-1e3" y="-1e3" width="2e3" height="2e3"/></g></svg>"##;
+        let image = format!(
+            r##"<image width="1" height="1" style="overflow:visible" href="{}"/>"##,
+            data_uri("image/svg+xml", inner.as_bytes())
+        );
+        let content = layers(1, r#"opacity=".9""#, &format!("{big}{image}"));
+        assert_eq!(side(&content, 1024), Ok(256));
+    }
+
+    #[test]
+    fn a_decoder_that_crashes_fails_one_file() {
+        let file = std::env::temp_dir().join(format!("cockpit-crash-{}.svg", std::process::id()));
+        std::fs::write(
+            &file,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#,
+        )
+        .unwrap();
+        let (helper, cancel) = (HelperContext::new(None), AtomicBool::new(false));
+        // (a side of 0 makes the renderer crash)
+        let HelperLoad::Failed(msg) = helper.load(&file, 0, false, &cancel) else {
+            panic!("rendered")
+        };
+        assert_eq!(msg, "Decoder crashed");
+        let again = helper.load(&file, 64, false, &cancel);
+        assert!(matches!(again, HelperLoad::Ready(_)));
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn svg_options_skip_oversized_embedded_rasters() {
+        let sized = |w, h| Arc::new(sized_png(w, h));
+        let options = svg_options();
+        let resolve = |mime: &str, data| {
+            (options.image_href_resolver.resolve_data)(mime, data, &options).is_some()
+        };
+        assert!(resolve("image/png", sized(1, 1)));
+        assert!(!resolve("image/png", sized(20_000, 20_000)));
+        // The MIME type doesn't matter: content decides how resvg decodes it.
+        assert!(!resolve("image/svg+xml", sized(20_000, 20_000)));
+        assert!(!resolve("text/plain", sized(20_000, 20_000)));
+        assert!(!resolve("image/jpeg", Arc::new(b"not an image".to_vec())));
+        // Per-document budget of 64 MP: with the 1×1 above, a fourth 16 MP image no longer fits.
+        for _ in 0..3 {
+            assert!(resolve("image/png", sized(4096, 4096)));
+        }
+        assert!(!resolve("image/png", sized(4096, 4096)));
+        // Nested SVGs still resolve; linked files never do.
+        let nested = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_vec();
+        assert!(resolve("image/svg+xml", Arc::new(nested)));
+        assert!((options.image_href_resolver.resolve_string)("/etc/hostname", &options).is_none());
+    }
 
     #[test]
     fn svg_rerasterizes_for_zoom_and_preserves_intrinsic_size() {

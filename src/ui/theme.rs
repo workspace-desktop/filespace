@@ -66,6 +66,15 @@ impl Theme {
         radius * self.rounding
     }
 
+    /// Of labels and marks on the accent color that have had the color of chosen rows. Color
+    /// schemes from a file name one for those, but none for this.
+    pub fn accent_label(&self) -> Color32 {
+        match self.parts {
+            Some(_) => self.on_accent,
+            None => self.selection_text,
+        }
+    }
+
     /// The border of menus and dialogs.
     pub fn rim(&self) -> Stroke {
         match &self.parts {
@@ -78,6 +87,12 @@ impl Theme {
     pub fn chosen_row(&self) -> Color32 {
         let parts = self.parts.as_ref();
         parts.map_or(self.selection, |parts| parts.sidebar_row_chosen)
+    }
+
+    /// Behind text that is chosen, and in the part of a slider before its thumb.
+    pub fn chosen_text(&self) -> Color32 {
+        let parts = self.parts.as_ref();
+        parts.map_or(self.selection, |parts| parts.chosen_text)
     }
 
     pub fn cockpit_dark() -> Theme {
@@ -653,7 +668,7 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.hyperlink_color = t.accent;
     v.warn_fg_color = t.warning;
     v.error_fg_color = t.error;
-    v.selection.bg_fill = t.selection;
+    v.selection.bg_fill = t.chosen_text();
     v.selection.stroke = Stroke::new(1.0, t.selection_text);
     v.text_cursor.stroke = Stroke::new(2.0, t.cursor);
     v.striped = cfg.alternating_rows;
@@ -843,8 +858,24 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
     ctx.set_theme(egui_theme);
     crate::ui::glass::apply(ctx, &t);
     let step = wheel_step(t.row_height, cfg.scroll_speed);
-    ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
+    let double_click = f64::from(desktop.double_click_ms) / 1000.0;
+    ctx.options_mut(|o| {
+        o.input_options.line_scroll_speed = step;
+        // Never less than egui's own, whatever the desktop says: the second half of a double click
+        // must not answer the next question (`palette::answered`).
+        o.input_options.max_double_click_delay = double_click.max(0.3);
+    });
+    ctx.data_mut(|d| d.insert_temp(double_click_id(), double_click));
     t
+}
+
+fn double_click_id() -> egui::Id {
+    egui::Id::new("double-click-time")
+}
+
+/// The desktop's double-click time, in seconds.
+pub fn double_click_time(ctx: &egui::Context) -> f64 {
+    ctx.data(|d| d.get_temp(double_click_id())).unwrap_or(0.4)
 }
 
 #[cfg(test)]

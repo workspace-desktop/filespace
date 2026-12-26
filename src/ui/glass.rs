@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{Look, NO_BORDER, Part, Parts, Rgba, color32};
+use crate::shell_theme::{EDGE, Look, Part, Parts, Rgba, color32};
 use crate::ui::Theme;
 use egui::epaint::{
     Brush, ClippedShape, PathShape, PathStroke, RectShape, shape_transform::adjust_colors,
@@ -156,13 +156,16 @@ impl Fill {
                 (BOTTOM, TOP)
             };
             let deep = shadow.y.abs() + shadow.spread;
+            // What is inside goes on from the border.
+            let within = part.look.border[near].0;
+            let deep = deep.min(if shadow.inset { EDGE - within } else { EDGE });
             if shadow.inset && shadow.y == 0.0 {
-                new.ring = Stroke::new(shadow.spread.max(0.0), color(1.0));
+                new.ring = Stroke::new(deep.max(0.0), color(1.0));
             } else if shadow.inset {
-                for line in 0..(deep + shadow.blur).clamp(0.0, 8.0).ceil() as usize {
+                let blur = shadow.blur.min(EDGE);
+                for line in 0..(deep + blur).max(0.0).ceil() as usize {
                     let at = line as f32 + 0.5;
-                    let stroke = Stroke::new(1.0, color(faded(deep, shadow.blur, at)));
-                    let within = part.look.border[near].0;
+                    let stroke = Stroke::new(1.0, color(faded(deep, blur, at)));
                     new.lines.extend(Line::new(near, within + at, stroke));
                 }
             } else if shadow.blur == 0.0 {
@@ -427,12 +430,13 @@ impl Glass {
         };
         let title = below(&parts.title, coat(&parts.title.look, 20.0));
         let sidebar = below(&parts.sidebar, coat(&parts.sidebar.look, 0.3));
+        let surface = below(&parts.surface, coat(&parts.surface.look, 0.3));
         let field = vec![coat(&parts.field.look, 8.0)];
         let mut fills = vec![
             // Those with a mark first: the others would take their rectangles.
             Fill {
                 marked: Some(theme.selection_text),
-                border: Some(Stroke::new(2.0, theme.accent.gamma_multiply(0.65))),
+                border: Some(Stroke::new(2.0, parts.focus)),
                 ..Fill::new(&parts.field, field.clone())
             },
             Fill {
@@ -450,17 +454,14 @@ impl Glass {
                 ..Fill::new(&parts.main, vec![coat(&parts.main.look, 3.0)])
             },
             Fill::new(&parts.window, vec![window.clone()]),
-            Fill {
-                // It is as wide as the window, so nothing is drawn at its sides.
-                around: NO_BORDER,
-                borders: {
-                    let [top, _, bottom, _] = parts.title.look.border;
-                    [top, NO_BORDER, bottom, NO_BORDER]
-                },
-                ..Fill::new(&parts.title, title)
-            },
+            Fill::new(&parts.title, title),
+            Fill::new(&parts.surface, surface),
             Fill::new(&parts.sidebar, sidebar),
-            Fill::new(&parts.field, field),
+            Fill {
+                // egui gives it that of a button.
+                border: Some(parts.field.border),
+                ..Fill::new(&parts.field, field)
+            },
         ];
         fills.push(Fill {
             border: Some(parts.menu.border),
@@ -479,7 +480,7 @@ impl Glass {
         );
         Self {
             fills,
-            track: (theme.selection, parts.slider),
+            track: (theme.chosen_text(), parts.slider),
             thumbs: (
                 [&widgets.inactive, &widgets.hovered, &widgets.active]
                     .map(|look| (look.bg_fill, look.fg_stroke))
@@ -695,11 +696,29 @@ mod tests {
         }
     }
 
-    /// Also where a theme gives all of them the same one, or none.
+    /// Also where a theme gives all of them the same one, or none. And what stays flat is not
+    /// taken for one of them.
     #[test]
     fn every_part_has_a_color_of_its_own() {
         let same = "window, headerbar, box, popover, button, entry, switch { background: #202020; color: #ffffff; }";
         let none = "headerbar, box, button, entry, switch { background: none; border-color: transparent; }";
+        let no_border = "button { border: none; }";
+        let flat = |button: &str, flat: &str| {
+            format!(
+                ":root {{ --theshell-accent: #1c71d8; }}
+                .settings-card button:not(.suggested-action) {{ background: {button}; }}
+                .settings-card switch > slider, .settings-sidebar row:hover,
+                .settings-sidebar row:selected, .theshell-menu .menu-item:hover,
+                .theshell-launcher row:hover, .settings-split-sep {{ background: {flat}; }}"
+            )
+        };
+        let like_a_button = flat("#303030", "#303030");
+        let like_a_main_button = flat("#303030", "#1c71d8");
+        let like_every_second_row = flat("alpha(#ffffff, 0.02)", "#303030");
+        let like_a_chosen_row = flat("alpha(#1c71d8, 0.3)", "#303030");
+        // The thumb of a switch is white.
+        let white = ":root { --theshell-accent: #ffffff; }
+            button.suggested-action { background: #000000; color: #ffffff; }";
         for (css, dark) in [
             ("", false),
             ("", true),
@@ -707,6 +726,12 @@ mod tests {
             (same, true),
             (none, true),
             (none, false),
+            (no_border, true),
+            (&like_a_button, true),
+            (&like_a_main_button, true),
+            (&like_every_second_row, true),
+            (&like_a_chosen_row, true),
+            (white, true),
         ] {
             for accent in [[0xed, 0x5b, 0], [0x6f, 0x83, 0x96]] {
                 let ctx = egui::Context::default();
@@ -718,11 +743,15 @@ mod tests {
                 };
                 let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
                 assert_eq!(parts(&ctx), theme.parts);
-                let widgets = &ctx.global_style().visuals.widgets;
+                let visuals = &ctx.global_style().visuals;
+                assert_eq!(visuals.selection.bg_fill, theme.chosen_text());
+                let widgets = &visuals.widgets;
                 assert_ne!(
                     widgets.hovered.bg_stroke.color,
                     widgets.inactive.bg_stroke.color
                 );
+                // Rectangles without a border have this one.
+                assert_ne!(widgets.hovered.bg_stroke.color, Color32::TRANSPARENT);
                 let glass = ctx.plugin::<Glass>();
                 let glass = glass.lock();
                 for (i, fill) in glass.fills.iter().enumerate() {
@@ -732,6 +761,22 @@ mod tests {
                         .iter()
                         .position(|f| f.color == fill.color && f.marked == fill.marked);
                     assert_eq!(first, Some(i), "{css} {dark} {accent:?}");
+                }
+                let parts = theme.parts.as_ref().unwrap();
+                for flat in [
+                    parts.switch_thumb,
+                    parts.sidebar_row_hovered,
+                    parts.sidebar_row_chosen,
+                    parts.menu_row_hovered,
+                    parts.chosen_text,
+                    theme.hover,
+                    theme.alt_row,
+                    theme.selection,
+                    theme.separator,
+                    theme.text.gamma_multiply(0.08),
+                ] {
+                    let part = glass.fills.iter().position(|fill| fill.color == flat);
+                    assert_eq!(part, None, "{flat:?} {css}");
                 }
             }
         }
@@ -777,22 +822,60 @@ mod tests {
         assert!(edges[0].stroke.color.a() < 0x40 && edges[1].stroke.color.a() == 0x40);
     }
 
+    /// Text starts a little further in.
     #[test]
-    fn a_title_bar_has_no_border_at_its_sides() {
+    fn nothing_covers_the_text_of_a_part() {
+        for border in ["99px", "1px"] {
+            let css = format!(
+                ".settings-card {{
+                  border: {border} solid #ff0000;
+                  box-shadow: inset 0 0 0 99px #ffffff, inset 0 99px #ffffff, inset 0 -99px 99px #ffffff;
+                }}"
+            );
+            let parts = theme(&css, true, Color32::BLUE).parts.unwrap();
+            let fill = Fill::new(&parts.card, Vec::new());
+            let border = parts.card.border.width;
+            assert!(border <= EDGE);
+            assert_eq!(border + fill.ring.width, EDGE);
+            for line in &fill.lines {
+                let end = line.inset + line.stroke.width / 2.0;
+                let is_solid = line.stroke.color.a() > 0x80;
+                assert!(end <= if is_solid { EDGE } else { 2.0 * EDGE }, "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn some_parts_have_no_edges() {
         let ctx = egui::Context::default();
-        let css = "window, .titlebar { border: 1px solid #ff0000; box-shadow: 0 2px 9px #ff0000; }";
+        let css = "
+            window, .titlebar { border: 1px solid #ff0000; box-shadow: 0 2px 9px #ff0000; }
+            .settings-sidebar { border-right: 1px solid #ff0000; box-shadow: inset 0 1px #ff0000; }
+            window, .titlebar, .settings-sidebar { background-clip: padding-box; }";
         let theme = theme(css, true, Color32::BLUE);
         apply(&ctx, &theme);
         let glass = ctx.plugin::<Glass>();
         let glass = glass.lock();
         let fill = |color| glass.fills.iter().find(|fill| fill.color == color).unwrap();
-        let title = fill(theme.parts.as_ref().unwrap().title.flat);
+        let parts = theme.parts.as_ref().unwrap();
+        // A title bar is as wide as the window.
+        let title = fill(parts.title.flat);
         let line = |side| Line::new(side, 0.5, Stroke::new(1.0, Color32::RED)).unwrap();
         assert_eq!(title.edges(Stroke::NONE), [line(TOP), line(BOTTOM)]);
-        // That of the window would be around everything inside of it.
-        let window = fill(theme.bg);
-        assert_eq!(window.edges(Stroke::NONE), []);
-        assert!(window.lines.is_empty() && window.glow.is_none());
+        let sidebar = fill(parts.sidebar.flat);
+        assert_eq!(sidebar.edges(Stroke::NONE), [line(RIGHT)]);
+        assert_eq!(sidebar.lines, [line(TOP)]);
+        // The background goes up to where an edge would be.
+        let inset = |fill: &Fill| fill.coats.last().unwrap().inset;
+        assert_eq!((inset(title), inset(sidebar)), ((0.0, 0.0), (1.0, 1.0)));
+        // Those of the window would be around everything inside of it, and those of the sidebar around
+        // whatever else has its color.
+        for color in [theme.bg, theme.surface] {
+            let fill = fill(color);
+            assert_eq!(fill.edges(Stroke::NONE), []);
+            assert!(fill.lines.is_empty() && fill.glow.is_none());
+            assert_eq!(inset(fill), (0.0, 0.0));
+        }
     }
 
     #[test]
@@ -887,33 +970,130 @@ mod tests {
         }
     }
 
+    /// egui draws a text field with the border of a button.
     #[test]
-    fn a_slider_is_not_filled_behind_its_thumb() {
+    fn a_field_has_its_own_border() {
+        let css = "
+            .settings-card button { border: 1px solid #ff0000; }
+            .settings-card button:hover { border: 1px solid #ffff00; }
+            entry { border: 1px solid #00ff00; border-bottom: 3px solid #0000ff; }";
         let ctx = egui::Context::default();
-        let css = ".settings-card button { border-radius: 99px; }";
+        let desktop = crate::desktop::DesktopSettings {
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+        // the pointer isn't on it, and then it is
+        for (frame, events) in [vec![], vec![egui::Event::PointerMoved(pos2(20.0, 20.0))]]
+            .into_iter()
+            .enumerate()
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0))),
+                time: Some(frame as f64),
+                events,
+                ..Default::default()
+            };
+            let mut hovered = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                hovered = ui.text_edit_singleline(&mut String::new()).hovered();
+            });
+            output.textures_delta.clear();
+            assert_eq!(hovered, frame == 1);
+            let mut borders = Vec::new();
+            fn collect(shape: &Shape, borders: &mut Vec<Color32>) {
+                match shape {
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, borders)),
+                    Shape::Rect(rect) if !rect.stroke.is_empty() => borders.push(rect.stroke.color),
+                    // the line below it, which is beyond the border around it
+                    Shape::Path(_) => borders.push(Color32::BLUE),
+                    _ => {}
+                }
+            }
+            output
+                .shapes
+                .iter()
+                .for_each(|shape| collect(&shape.shape, &mut borders));
+            assert!(borders.contains(&Color32::GREEN), "{borders:?}");
+            assert!(borders.contains(&Color32::BLUE), "{borders:?}");
+            assert!(!borders.contains(&Color32::RED) && !borders.contains(&Color32::YELLOW));
+        }
+    }
+
+    #[test]
+    fn a_search_field_is_told_from_others_only_with_the_keyboard() {
+        let ctx = egui::Context::default();
+        let css = "entry { border: 1px solid #00ff00; }";
         let desktop = crate::desktop::DesktopSettings {
             shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
             ..Default::default()
         };
         let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
-        let slider = theme.parts.unwrap().slider;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
-        });
-        output.textures_delta.clear();
-        let (mut end, mut thumb) = (None, None);
-        for shape in output.shapes {
-            match shape.shape {
-                Shape::Rect(rect) if rect.fill == slider => end = Some(rect.rect.right()),
-                Shape::Circle(circle) => thumb = Some((circle.center.x, circle.radius)),
-                _ => {}
-            }
+        let focus = theme.parts.as_ref().unwrap().focus;
+        let [search, other] = ["search", "other"].map(egui::Id::new);
+        let mut borders = Vec::new();
+        for has_it in [true, true, false, false] {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut text = String::new();
+                crate::ui::palette::search_field(ui, &theme, search, &mut text, "", has_it);
+                let other = ui.interact(Rect::NOTHING, other, egui::Sense::click());
+                if !has_it {
+                    other.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+            let border = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Rect(rect) => Some(rect.stroke.color),
+                Shape::Vec(shapes) => shapes.iter().find_map(|shape| match shape {
+                    Shape::Rect(rect) if !rect.stroke.is_empty() => Some(rect.stroke.color),
+                    _ => None,
+                }),
+                _ => None,
+            });
+            borders.push(border);
         }
-        let (end, (middle, radius)) = (end.unwrap(), thumb.unwrap());
-        assert!(
-            (middle..middle + radius).contains(&end),
-            "{end} {middle} {radius}"
-        );
+        assert_eq!([borders[1], borders[3]], [focus, Color32::GREEN].map(Some));
+    }
+
+    #[test]
+    fn a_slider_is_not_filled_behind_its_thumb() {
+        // egui fills it with the color behind chosen text, which isn't always the one behind files.
+        let other = ".theshell-settings { background: #000000; color: #ffffff; }
+            .theshell-menu, .titlebar, .settings-sidebar { background: #000000; }
+            entry { background: #606060; }";
+        let blue = crate::desktop::DesktopSettings::default().accent;
+        for (css, accent, same) in [
+            (".settings-card button { border-radius: 99px; }", blue, true),
+            (other, [255; 3], false),
+        ] {
+            let ctx = egui::Context::default();
+            let desktop = crate::desktop::DesktopSettings {
+                accent,
+                prefer_dark: Some(true),
+                shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+            assert_eq!(theme.chosen_text() == theme.selection, same);
+            let slider = theme.parts.unwrap().slider;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.add(egui::Slider::new(&mut 0.5, 0.0..=1.0).show_value(false));
+            });
+            output.textures_delta.clear();
+            let (mut end, mut thumb) = (None, None);
+            for shape in output.shapes {
+                match shape.shape {
+                    Shape::Rect(rect) if rect.fill == slider => end = Some(rect.rect.right()),
+                    Shape::Circle(circle) => thumb = Some((circle.center.x, circle.radius)),
+                    _ => {}
+                }
+            }
+            let (end, (middle, radius)) = (end.unwrap(), thumb.unwrap());
+            assert!(
+                (middle..middle + radius).contains(&end),
+                "{end} {middle} {radius}"
+            );
+        }
     }
 
     #[test]

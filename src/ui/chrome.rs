@@ -13,7 +13,7 @@
 //! guaranteed).
 
 use crate::commands::CommandId;
-use crate::ui::{Shared, Theme, menu};
+use crate::ui::{Shared, Theme, menu, presses};
 use egui::viewport::ResizeDirection;
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Id, PanelState, Rect, Response, Sense,
@@ -216,10 +216,7 @@ pub fn drag_region(ui: &Ui, rect: Rect, id: Id) -> Response {
 
 /// Window move / maximize behaviour for any header widget response.
 pub fn handle_window_drag(ui: &Ui, resp: &Response) {
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-        compositor_grab(ui.ctx());
-    }
+    compositor_grab(resp, ViewportCommand::StartDrag);
     if resp.double_clicked() {
         let m = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
         ui.ctx().send_viewport_cmd(ViewportCommand::Maximized(!m));
@@ -230,10 +227,21 @@ fn grab_id() -> Id {
     Id::new("cockpit-compositor-grab")
 }
 
-/// The compositor takes over the pointer for an interactive move/resize and swallows the
+/// Hand a drag of `resp` to the compositor.
+///
+/// It takes over the pointer for an interactive move/resize and swallows the
 /// button release, which would leave egui thinking the button is still held (the next drag on
 /// the header or a border then does nothing). [`release_after_grab`] synthesizes the release.
-fn compositor_grab(ctx: &egui::Context) {
+fn compositor_grab(resp: &Response, command: ViewportCommand) {
+    let ctx = &resp.ctx;
+    // (What is still to come in this frame may be the release. And one frame can have many passes.)
+    if !resp.dragged_by(egui::PointerButton::Primary)
+        || presses::waiting(ctx)
+        || ctx.data(|d| d.get_temp::<bool>(grab_id())).is_some()
+    {
+        return;
+    }
+    ctx.send_viewport_cmd(command);
     ctx.data_mut(|d| d.insert_temp(grab_id(), true));
     ctx.request_repaint();
 }
@@ -722,11 +730,7 @@ fn resize_borders(ui: &Ui, win: Rect) {
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(dir));
-            compositor_grab(ui.ctx());
-        }
+        compositor_grab(&resp, ViewportCommand::BeginResize(dir));
     }
 }
 

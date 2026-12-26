@@ -76,7 +76,7 @@ impl Entry {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
         Ok(Entry {
-            hidden: name.starts_with('.'),
+            hidden: is_hidden(&name, &lmeta),
             name,
             kind,
             size: if kind == EntryKind::Dir {
@@ -101,6 +101,12 @@ impl Entry {
             path: path.to_path_buf(),
         })
     }
+}
+
+/// Whether a listing leaves this out unless it shows hidden files. That goes by the dot in front of
+/// the name, but what a crash of Cockpit left behind must not go unnoticed.
+pub fn is_hidden(name: &str, meta: &std::fs::Metadata) -> bool {
+    name.starts_with('.') && !crate::fs::ops::is_leftover(name, meta)
 }
 
 fn kind_of(m: &std::fs::Metadata) -> EntryKind {
@@ -177,6 +183,7 @@ pub enum GroupBy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SortSpec {
     pub key: SortKey,
     pub ascending: bool,
@@ -193,6 +200,7 @@ impl Default for SortSpec {
 
 /// Per-folder view preferences (also stored as folder view rules).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ViewPrefs {
     pub mode: ViewMode,
     pub sort: SortSpec,

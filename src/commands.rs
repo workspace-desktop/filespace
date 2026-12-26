@@ -205,6 +205,18 @@ pub enum Action {
         paths: Vec<PathBuf>,
         desktop_id: String,
     },
+    /// Run a file the user was just asked about, if it is still the same. `terminal`: in a window
+    /// of the terminal. `remember`: from now on without a question.
+    RunProgram {
+        file: crate::fs::launch::Runnable,
+        terminal: bool,
+        remember: bool,
+    },
+    /// Open a file in an application, even one that can be run: the default one, or one to choose.
+    OpenInApp {
+        path: PathBuf,
+        choose: bool,
+    },
     /// Run a user script with the current targets (Nautilus-compatible environment).
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
@@ -306,8 +318,6 @@ pub enum Action {
         dest_dir: PathBuf,
         offer: Option<crate::native_dnd::DropOffer>,
     },
-    /// Set the execute bit on the AppImage that was confirmed (unchanged since), then run it.
-    RunAppImage(PathBuf, crate::fs::launch::FileStamp),
     LoadLayout(String),
     DeleteLayout(String),
     SaveLayout(String),
@@ -319,6 +329,17 @@ pub enum Action {
     },
     /// Show a transient notification.
     Toast(String),
+}
+
+impl Action {
+    /// Whether this can be confirmed. A yes is for the items as they were when it was given, so
+    /// it has to be recorded which ones they are, and a slow drive takes a while to say that.
+    pub fn can_be_confirmed(&self) -> bool {
+        match self {
+            Action::TrashPaths(items) | Action::DeletePaths(items) => items.recorded(),
+            _ => true,
+        }
+    }
 }
 
 /// Parsed key chord, e.g. "Ctrl+Shift+T".

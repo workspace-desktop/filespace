@@ -113,11 +113,17 @@ a release requirement.
 - **Archives**: Extract Here (smart: a single top-level item is extracted as-is, otherwise
   into a folder) and Compress… (zip, tar.gz, tar.xz, tar.zst, 7z) using the installed
   `bsdtar`, `tar`, `zip`, `unzip` or `7z`. These run as cancellable background jobs.
+  Split archives (`photos.zip.001`, `photos.part1.rar`) are extracted from any of their
+  parts, and a `.zip` with `.z01` from the `.zip`, as long as all parts are in one folder.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
-- **AppImages** run directly. If one is not executable yet, Cockpit asks whether to make it
-  executable and run it.
+- **Programs and scripts**: opening an AppImage, a compiled program, a script or a launcher
+  (`.desktop`) asks whether to run it or to open it in an application. You can skip the question
+  for this file from then on, until it changes. A program that is not marked as executable yet
+  gets that mark when it runs. Scripts run in a terminal window, which stays open to read what
+  they print, or without one. For a launcher you see the command first. Options → Files &
+  Folders → Offer to run scripts turns the question off for scripts and launchers.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and
@@ -277,7 +283,13 @@ Configuration lives in `~/.config/cockpit/`:
 | `userdata.json` | Bookmarks, recents, layouts, folder view rules |
 | `session.json` | Last workspace |
 
-Saves are atomic, and a `.bak` copy of the previous version is kept.
+Saves are atomic, and a `.bak` copy of the previous version is kept. If a file or an entry in it
+is damaged, Cockpit copies the file to `<file>.invalid-<time>` and takes what can't be read from
+the `.bak` copy.
+
+Several windows can change options and bookmarks at the same time: a save keeps what the
+other windows changed. Only the window opened first saves its tabs for the next start. The
+`.lock` files keep windows from saving at the same moment.
 
 Folder arrangements live in `$XDG_DATA_HOME/cockpit/arrangements.json` (normally
 `~/.local/share/cockpit/arrangements.json`). Cockpit remembers up to 2,000 folders with
@@ -290,6 +302,11 @@ of 200,000 name records and 24 MiB of encoded names and folder paths.
   another program replaced a file after you selected it, Cockpit skips it.
 - Moving across filesystems syncs the copies to disk before removing anything. A source
   that changed during the copy is kept.
+- A copy gets its name once it is whole. Until then it is hidden, under a name that starts
+  like `.photo.jpg.cockpit-`. If Cockpit or the computer crashes meanwhile, what is left
+  under such a name is shown like any other file. On a network drive it can also belong to a
+  copy that another computer is still making. Where things can't be renamed, on phones for
+  example, a copy has its name from the start.
 - Overwritten items go to the trash, so Undo can bring them back.
 - Undo checks the identity, size and modification time captured when a file was
   created and skips changed files.

@@ -83,8 +83,11 @@ fn media_roundtrips_and_undo() {
     };
     let enc = media_edit::encoders();
     if enc.audio(AudioCodec::Opus).is_ok() {
+        fs::set_permissions(&wav, fs::Permissions::from_mode(0o664)).unwrap();
         let j = job(&wav, audio(AudioCodec::Opus, Container::Opus));
         let p = run(j.clone()).created.remove(0);
+        let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o664, "a new copy gets the source's permissions");
         assert_eq!(probe(&p).unwrap().audio().unwrap().codec, "opus");
         assert_eq!(run(j).created, [t.p("-sample:50% (opus) 2.opus")]);
     }

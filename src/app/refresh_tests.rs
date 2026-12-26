@@ -18,6 +18,19 @@ fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
     }
 }
 
+/// The keys of `events` go up again after they were pressed. A key that stays down only repeats when
+/// it is pressed the next time, and most keys do nothing then.
+fn released(mut events: Vec<egui::Event>) -> Vec<egui::Event> {
+    for i in 0..events.len() {
+        let mut release = events[i].clone();
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+            events.push(release);
+        }
+    }
+    events
+}
+
 #[test]
 fn typing_while_a_free_placement_folder_shrinks() {
     const PROFILE: &str = "COCKPIT_TEST_FREE_TYPING";
@@ -78,6 +91,129 @@ fn typing_while_a_free_placement_folder_shrinks() {
         assert_eq!(app.ws.tab().visible.order.len(), left);
         if left == 1 {
             assert_eq!(app.ws.tab().cursor, Some(dir.join("keep.txt")));
+        }
+    }
+}
+
+/// Themes of the Workspace desktop in the whole window.
+#[test]
+fn borders_are_where_a_theme_has_them() {
+    const PROFILE: &str = "COCKPIT_TEST_THEME_BORDERS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::borders_are_where_a_theme_has_them",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile), false);
+    let size = egui::vec2(1100.0, 650.0);
+    let mut time = 0.0;
+    let mut draw = |app: &mut CockpitApp| {
+        time += 1.0;
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        type Found = (Vec<egui::epaint::RectShape>, Vec<egui::epaint::PathShape>);
+        fn collect(shape: egui::Shape, found: &mut Found) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| collect(s, found)),
+                egui::Shape::Rect(rect) => found.0.push(rect),
+                egui::Shape::Path(line) => found.1.push(line),
+                _ => {}
+            }
+        }
+        let mut found = Found::default();
+        for shape in output.shapes {
+            collect(shape.shape, &mut found);
+        }
+        found
+    };
+
+    // The filter shows the keyboard like the fields that egui draws. A button with the pointer on
+    // it has the border that shows it elsewhere.
+    let css = "
+        .settings-card button:hover { border: 1px solid #ff0000; }
+        entry { border: 1px solid #00ff00; }";
+    app.desktop.accent = [255, 0, 0];
+    for glass in [false, true] {
+        app.desktop.shell_theme = glass.then(|| crate::shell_theme::ShellTheme::parse(css));
+        app.theme = crate::ui::theme::apply(&ctx, &app.cfg, &app.desktop);
+        let accent = app.theme.accent;
+        let shown = match glass {
+            false => egui::Stroke::new(1.0, accent),
+            true => egui::Stroke::new(2.0, accent.gamma_multiply(0.65)),
+        };
+        for focused in [false, true] {
+            let filter = egui::Id::new(("filter", app.ws.tab().id));
+            ctx.memory_mut(|m| match focused {
+                true => m.request_focus(filter),
+                false => m.surrender_focus(filter),
+            });
+            let mut found = draw(&mut app).0;
+            found.retain(|r| r.rect.height() == 28.0);
+            let has_it = found.iter().any(|r| r.stroke == shown);
+            assert_eq!(has_it, focused, "{glass} {found:?}");
+        }
+    }
+
+    // That of the sidebar goes around all of it below the header, next to egui's line between the
+    // panels. The keys in the palette have the color of the sidebar, but not its border.
+    app.run(&ctx, CommandId::CommandPalette);
+    for _ in 0..3 {
+        draw(&mut app); // it finds its size and fades in
+    }
+    let top = crate::ui::chrome::HEADER_H;
+    let sidebar = egui::Rect::from_min_max(
+        egui::pos2(0.0, top),
+        egui::pos2(app.cfg.sidebar_width - 1.0, size.y),
+    );
+    for border in [
+        "border: 2px solid #0000ff",
+        "border-right: 3px solid #0000ff",
+    ] {
+        let css = format!(".settings-sidebar {{ {border}; }}");
+        app.desktop.shell_theme = Some(crate::shell_theme::ShellTheme::parse(&css));
+        app.theme = crate::ui::theme::apply(&ctx, &app.cfg, &app.desktop);
+        let (rects, lines) = draw(&mut app);
+        let key = egui::Stroke::new(1.0, app.theme.separator);
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.stroke == key && r.corner_radius == 3.into())
+        );
+        let around = egui::Stroke::new(2.0, egui::Color32::BLUE);
+        let around = rects.iter().filter(|r| r.stroke == around);
+        let around: Vec<_> = around.map(|r| r.rect).collect();
+        // (such a line can fade, unlike those of icons)
+        let fades = |line: &&egui::epaint::PathShape| {
+            matches!(line.stroke.color, egui::epaint::ColorMode::UV(_))
+        };
+        let lines = lines.iter().filter(fades).filter(|l| l.stroke.width == 3.0);
+        let lines: Vec<_> = lines.map(|line| line.visual_bounding_rect()).collect();
+        if border.starts_with("border:") {
+            assert_eq!((&around[..], &lines[..]), (&[sidebar][..], &[][..]));
+        } else {
+            assert_eq!((around.len(), lines.len()), (0, 1), "{around:?} {lines:?}");
+            assert_eq!(lines[0].right(), sidebar.right());
         }
     }
 }
@@ -424,16 +560,6 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
     let paste = key(egui::Key::V, ctrl);
     let none = egui::Modifiers::NONE;
-    let released = |mut events: Vec<egui::Event>| {
-        for i in 0..events.len() {
-            let mut release = events[i].clone();
-            if let egui::Event::Key { pressed, .. } = &mut release {
-                *pressed = false;
-                events.push(release);
-            }
-        }
-        events
-    };
     let frame = |app: &mut CockpitApp, events: Vec<egui::Event>| {
         let events = released(events);
         let input = egui::RawInput {
@@ -577,6 +703,574 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
     assert!(!from.join("cut").exists());
 }
 
+#[test]
+fn keys_are_for_the_dialog_in_front() {
+    const PROFILE: &str = "COCKPIT_TEST_DIALOG_KEYS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::keys_are_for_the_dialog_in_front",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let dir = profile.join("listing");
+    fs::create_dir(&dir).unwrap();
+    let files: [_; 9] = std::array::from_fn(|i| dir.join(format!("{}.txt", i + 1)));
+    for path in &files {
+        fs::write(path, "x").unwrap();
+    }
+    let [first, second, .., last] = files;
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 9);
+    app.egui_fonts = true;
+    crate::ui::install_fonts(&ctx);
+    app.bindings = app.cfg.keymap.bindings();
+    let tab = app.ws.tab_mut();
+    tab.selection.insert(first.clone());
+    tab.cursor = Some(first.clone());
+
+    let window = |height| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, height));
+    let screen = std::cell::Cell::new(window(900.0));
+    // egui can draw a frame twice, and only the first time has the keys.
+    let passes = std::cell::Cell::new(1);
+    // (is it this window that has the keyboard?)
+    let focused = std::cell::Cell::new(true);
+    let keys = |app: &mut CockpitApp, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(screen.get()),
+            focused: focused.get(),
+            events: released(events),
+            ..Default::default()
+        };
+        ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(passes.get()).unwrap());
+        let mut output = ctx.run_ui(input, |ui| {
+            app.handle_keys(ui.ctx());
+            app.draw(ui);
+            ui.ctx().request_discard("test");
+        });
+        assert_eq!(output.platform_output.num_completed_passes, passes.get());
+        output.textures_delta.clear();
+        std::mem::take(&mut app.actions)
+    };
+    let frame =
+        |app: &mut CockpitApp, event: Option<egui::Event>| keys(app, event.into_iter().collect());
+    let press = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    let message = || {
+        Some(Popup::Dialog(Dialog::Message {
+            title: "Done".into(),
+            message: String::new(),
+        }))
+    };
+    let open = |app: &mut CockpitApp| {
+        app.popup = message();
+        frame(app, None);
+        assert!(frame(app, None).is_empty());
+    };
+    let close = |app: &mut CockpitApp| {
+        assert!(frame(app, Some(press(Key::Escape))).is_empty());
+        assert!(app.popup.is_none(), "Escape closes the dialog");
+        frame(app, None);
+    };
+    use egui::Key;
+    let none = egui::Modifiers::NONE;
+
+    // the list has the arrow keys and Escape, but not while a dialog is open
+    frame(&mut app, None);
+    open(&mut app);
+    frame(&mut app, Some(press(Key::ArrowDown)));
+    close(&mut app);
+    assert_eq!(app.ws.tab().cursor.as_ref(), Some(&first));
+    assert!(app.ws.tab().selection.contains(&first));
+    frame(&mut app, Some(press(Key::ArrowDown)));
+    assert_eq!(app.ws.tab().cursor.as_ref(), Some(&second));
+
+    // a dialog that comes while a name is typed doesn't finish it
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: second.clone(),
+        text: "2.txt".into(),
+        just_started: true,
+    });
+    let text = |text: &str| Some(egui::Event::Text(text.into()));
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    open(&mut app);
+    close(&mut app);
+    frame(&mut app, text("w"));
+    let actions = frame(&mut app, Some(press(Key::Enter)));
+    let [Action::RenameMany(renamed)] = &actions[..] else {
+        panic!("{} actions", actions.len());
+    };
+    assert_eq!(renamed[..], [(second, "new.txt".to_string())]);
+
+    // nor do its Escape and Enter close the path field or go there
+    let path = |app: &CockpitApp| app.ws.tab().location_edit.clone().unwrap_or_default().0;
+    app.ws.tab_mut().location_edit = Some(("/".into(), true));
+    frame(&mut app, None);
+    frame(&mut app, text("/tm"));
+    open(&mut app);
+    close(&mut app);
+    open(&mut app);
+    assert!(frame(&mut app, Some(press(Key::Enter))).is_empty());
+    assert!(app.popup.is_none(), "Enter closes the dialog");
+    frame(&mut app, None);
+    frame(&mut app, text("p"));
+    assert_eq!(path(&app), "/tmp");
+
+    // the first key after the dialog is for the field, too, and not for the selected files
+    for wait in [false, true] {
+        open(&mut app);
+        frame(&mut app, Some(press(Key::Escape)));
+        if wait {
+            frame(&mut app, None);
+        }
+        let actions = frame(&mut app, Some(press(Key::Delete)));
+        assert!(actions.is_empty() && !app.ws.tab().selection.is_empty());
+    }
+    assert_eq!(path(&app), "/tmp");
+
+    // but it is for the files if the field was closed meanwhile, or didn't have the keyboard before
+    open(&mut app);
+    app.ws.tab_mut().location_edit = None;
+    close(&mut app);
+    assert_eq!(frame(&mut app, Some(press(Key::Delete))).len(), 1);
+    // (a key can take it away just as the dialog comes)
+    for together in [false, true] {
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        if together {
+            app.popup = message();
+        }
+        frame(&mut app, Some(press(Key::ArrowDown)));
+        if !together {
+            open(&mut app);
+        }
+        close(&mut app);
+        let actions = frame(&mut app, Some(press(Key::Delete)));
+        assert_eq!(actions.len(), 1, "together: {together}");
+    }
+
+    // a field that opens together with a dialog, or behind it, is ready to be typed in afterwards
+    for (rename, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+        if behind {
+            open(&mut app);
+        }
+        let tab = app.ws.tab_mut();
+        tab.location_edit = (!rename).then(|| ("/".into(), true));
+        tab.rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        if behind {
+            frame(&mut app, None);
+        } else {
+            open(&mut app);
+        }
+        close(&mut app);
+        frame(&mut app, text("x"));
+        match &app.ws.tab().rename {
+            Some(name) => assert_eq!(name.text, "x.txt", "behind: {behind}"),
+            None => assert_eq!(path(&app), "x", "behind: {behind}"),
+        }
+    }
+    app.ws.tab_mut().rename = None;
+
+    // one that a command from the palette opens gets the keyboard, and not the one before it
+    use CommandId::{Filter, GoTo};
+    for (rename, command, wait) in [
+        (true, GoTo, false),
+        (true, Filter, false),
+        (false, Filter, false),
+        (true, GoTo, true),
+        (true, Filter, true),
+    ] {
+        let tab = app.ws.tab_mut();
+        tab.location_edit = (!rename).then(|| ("/".into(), true));
+        tab.rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("ne"));
+        open(&mut app);
+        assert!(frame(&mut app, Some(press(Key::Escape))).is_empty());
+        if wait {
+            // (the one before it has the keyboard again when the next frame starts)
+            assert!(frame(&mut app, None).is_empty());
+        }
+        app.run(&ctx, command);
+        let mut actions = frame(&mut app, None);
+        actions.extend(frame(&mut app, text("x")));
+        let tab = app.ws.tab_mut();
+        let filter = std::mem::take(&mut tab.query.text);
+        let path = tab.location_edit.take().map(|(path, _)| path);
+        let expected = match command {
+            GoTo => (Some("x"), ""),
+            _ => ((!rename).then_some("ne"), "x"),
+        };
+        assert_eq!((path.as_deref(), &*filter), expected, "{rename} {wait}");
+        // the name ends as it does when the field is opened without the palette
+        assert!(tab.rename.is_none(), "{wait}");
+        assert_eq!(actions.len(), rename as usize);
+        for action in actions {
+            let Action::RenameMany(renamed) = action else {
+                panic!("not renamed")
+            };
+            assert_eq!(renamed, [(first.clone(), "ne.txt".to_string())]);
+        }
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // a name that is left open without the keyboard stays as it is
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "half".into(),
+        just_started: false,
+    });
+    ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+    frame(&mut app, None);
+    open(&mut app);
+    close(&mut app);
+    assert!(frame(&mut app, None).is_empty());
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "half");
+
+    // a dialog with a text field of its own doesn't change who gets the keyboard back
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "1.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    app.run(&ctx, CommandId::CommandPalette);
+    for event in [None, None, text("zz")] {
+        assert!(frame(&mut app, event).is_empty());
+    }
+    close(&mut app);
+    frame(&mut app, text("w"));
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "new.txt");
+    frame(&mut app, None);
+
+    // the keys of its second frame are for the dialog already, and not for the name
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: first.clone(),
+        text: "1.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    app.popup = message();
+    frame(&mut app, None);
+    assert!(frame(&mut app, text("zz")).is_empty());
+    close(&mut app);
+    frame(&mut app, text("w"));
+    assert_eq!(app.ws.tab_mut().rename.take().unwrap().text, "new.txt");
+    frame(&mut app, None);
+
+    // nor for the filter
+    for key in [Key::ArrowDown, Key::Enter, Key::Escape] {
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        frame(&mut app, text("1"));
+        app.recompute_visible();
+        app.ws.tab_mut().cursor = Some(last.clone());
+        app.popup = message();
+        frame(&mut app, None);
+        assert!(frame(&mut app, Some(press(key))).is_empty());
+        assert_eq!(app.popup.is_none(), key != Key::ArrowDown);
+        app.popup = None;
+        frame(&mut app, None);
+        frame(&mut app, text("x"));
+        let tab = app.ws.tab_mut();
+        assert_eq!(std::mem::take(&mut tab.query.text), "1x", "{key:?}");
+        assert_eq!(tab.cursor.as_ref(), Some(&last), "{key:?}");
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // A field that has just got the keyboard, or got it back, treats keys as always: arrows move the
+    // caret, Enter and Tab end the name, and Escape drops it. (egui would go to another widget with
+    // the arrows, and doesn't tell that a new field has lost the keyboard.) Only in the first frame
+    // without the dialog (0) they still are for that.
+    let cases = |dialog| {
+        let keys = [Key::ArrowDown, Key::Enter, Key::Tab, Key::Escape];
+        let frames = (0..4).flat_map(move |frames| keys.map(|key| (dialog, frames, key)));
+        // (in the frame in which the name opens, these may have been meant for the files)
+        let opens = |frames, key| frames == 0 && matches!(key, Key::Tab | Key::Escape);
+        frames.filter(move |(_, frames, key)| dialog || !opens(*frames, *key))
+    };
+    // The field has the keyboard again when it is drawn for the second time without the dialog, so
+    // with a key or without one.
+    for (most, (dialog, frames, key)) in [1, 2]
+        .into_iter()
+        .flat_map(|most| [false, true].map(|dialog| (most, dialog)))
+        .flat_map(|(most, dialog)| cases(dialog).map(move |case| (most, case)))
+    {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        if dialog {
+            frame(&mut app, None);
+            frame(&mut app, text("ne"));
+            open(&mut app);
+            app.popup = None;
+        }
+        for _ in 0..frames {
+            frame(&mut app, None);
+        }
+        let mut actions = Vec::new();
+        for event in [Some(press(key)), None, None] {
+            actions.extend(frame(&mut app, event));
+        }
+        let case = format!("{most} {dialog} {frames} {key:?}");
+        let stays = key == Key::ArrowDown || dialog && frames == 0;
+        if stays {
+            frame(&mut app, text("w"));
+        }
+        let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+        let expected = match (dialog, key) {
+            (true, Key::ArrowDown) if frames > 0 => "ne.txtw",
+            (true, _) => "new.txt",
+            (false, _) => "1.txtw",
+        };
+        assert_eq!(name.as_deref(), stays.then_some(expected), "{case}");
+        let applied = dialog && !stays && key != Key::Escape;
+        assert_eq!(actions.len(), applied as usize, "{case}");
+        for action in actions {
+            let Action::RenameMany(renamed) = action else {
+                panic!("not renamed: {case}")
+            };
+            assert_eq!(renamed, [(first.clone(), "ne.txt".to_string())], "{case}");
+        }
+        frame(&mut app, None);
+    }
+
+    // and Enter in the filter goes to the first of the files
+    for (most, frames) in [1, 2]
+        .into_iter()
+        .flat_map(|most| [1, 2, 3].map(|n| (most, n)))
+    {
+        passes.set(most);
+        app.run(&ctx, CommandId::Filter);
+        frame(&mut app, None);
+        frame(&mut app, text("1"));
+        app.recompute_visible();
+        app.ws.tab_mut().cursor = Some(last.clone());
+        open(&mut app);
+        app.popup = None;
+        for _ in 0..frames {
+            frame(&mut app, None);
+        }
+        assert!(frame(&mut app, Some(press(Key::Enter))).is_empty());
+        let tab = app.ws.tab_mut();
+        assert_eq!(tab.cursor.as_ref(), Some(&first), "{most} {frames}");
+        assert_eq!(std::mem::take(&mut tab.query.text), "1");
+        tab.visible_dirty = true;
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // A name stays open while another window has the keyboard, also if a dialog comes and goes then.
+    // Escape ends it only without Shift, right after a dialog, too. Tab ends it even together with an
+    // arrow key.
+    for most in [1, 2] {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("n"));
+        focused.set(false);
+        assert!(frame(&mut app, None).is_empty());
+        open(&mut app);
+        app.popup = None;
+        for here in [false, false, true] {
+            focused.set(here);
+            assert!(frame(&mut app, None).is_empty());
+        }
+        frame(&mut app, text("e"));
+        open(&mut app);
+        app.popup = None;
+        frame(&mut app, None);
+        let shift = egui::Modifiers::SHIFT;
+        let mut escape = press(Key::Escape);
+        if let egui::Event::Key { modifiers, .. } = &mut escape {
+            *modifiers = shift;
+        }
+        let holds = egui::Event::ModifiersChanged;
+        assert!(keys(&mut app, vec![holds(shift), escape, holds(none)]).is_empty());
+        frame(&mut app, text("w"));
+        let mut actions = keys(&mut app, vec![press(Key::ArrowLeft), press(Key::Tab)]);
+        // (each of them has a pass of its own, so Tab can come with the next frame)
+        for _ in 0..2 {
+            actions.extend(frame(&mut app, None));
+        }
+        let [Action::RenameMany(renamed)] = &actions[..] else {
+            panic!("{most}: {} actions", actions.len());
+        };
+        assert_eq!(renamed[..], [(first.clone(), "new.txt".to_string())]);
+        assert!(app.ws.tab().rename.is_none());
+    }
+    passes.set(1);
+
+    // Tab on the only button of a dialog lets go of it and looks for another widget, also after the
+    // dialog. (In the second pass that is the button again.)
+    for most in [1, 2] {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("ne"));
+        open(&mut app);
+        for has_it in [true, most == 2] {
+            frame(&mut app, None);
+            frame(&mut app, Some(press(Key::Tab)));
+            assert_eq!(ctx.memory(|m| m.focused()).is_some(), has_it, "{most}");
+        }
+        close(&mut app);
+        for event in [None, text("w"), None] {
+            assert!(frame(&mut app, event).is_empty(), "{most}");
+        }
+        let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+        assert_eq!(name.as_deref(), Some("new.txt"), "{most}");
+        frame(&mut app, None);
+    }
+    passes.set(1);
+
+    // nor does a name end whose row goes out of sight behind a dialog
+    app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+        path: last.clone(),
+        text: "9.txt".into(),
+        just_started: true,
+    });
+    frame(&mut app, None);
+    frame(&mut app, text("ne"));
+    open(&mut app);
+    screen.set(window(100.0));
+    frame(&mut app, None);
+    close(&mut app);
+    frame(&mut app, text("w"));
+    let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+    assert_eq!(name.as_deref(), Some("new.txt"));
+    screen.set(window(900.0));
+    frame(&mut app, None);
+
+    // a filter that is clicked in the frame in which a dialog comes gets the keyboard afterwards, in
+    // the same panel as the list or the name that had it before, or in the next one
+    let tab = Tab::new(app.ws.tab().location.clone(), app.ws.tab().prefs.clone());
+    let tabs = [app.ws.tab().id, tab.id];
+    let axis = crate::workspace::Axis::Horizontal;
+    let mut next = Some(tab);
+    let panel = app.ws.focused;
+    // (the last one is quick enough to close the dialog with the button still down)
+    for (tab, rename, quick) in [
+        (0, false, false),
+        (0, true, false),
+        (1, true, false),
+        (1, false, false),
+        (1, true, true),
+    ] {
+        if tab == 1
+            && let Some(next) = next.take()
+        {
+            app.ws.split(panel, next, axis, false);
+            frame(&mut app, None);
+        }
+        ctx.memory_mut(|m| m.focused().map(|id| m.surrender_focus(id)));
+        app.tab_mut(tabs[0]).unwrap().rename = rename.then(|| crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        if rename {
+            frame(&mut app, text("ne"));
+        }
+        let filter = egui::Id::new(("filter", tabs[tab]));
+        let pos = ctx.read_response(filter).unwrap().rect.center();
+        let mouse = |pressed| {
+            Some(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: none,
+            })
+        };
+        frame(&mut app, Some(egui::Event::PointerMoved(pos)));
+        app.popup = message();
+        let mut actions = frame(&mut app, mouse(true));
+        let mut then = [mouse(false), Some(press(Key::Escape))];
+        if quick {
+            then.reverse();
+        }
+        for event in then.into_iter().chain([None, text("x")]) {
+            actions.extend(frame(&mut app, event));
+        }
+        assert!(app.popup.is_none());
+        let typed = std::mem::take(&mut app.tab_mut(tabs[tab]).unwrap().query.text);
+        assert_eq!(typed, "x", "{tab} {rename}");
+        assert!(app.tab_mut(tabs[0]).unwrap().rename.is_none());
+        let renamed = actions
+            .iter()
+            .filter(|a| matches!(a, Action::RenameMany(..)));
+        assert_eq!(renamed.count(), rename as usize, "{tab}");
+        app.recompute_visible();
+        frame(&mut app, None);
+    }
+
+    // with a path field open in two panels, the one that had the keyboard gets it back
+    for typed in tabs {
+        for id in tabs {
+            app.tab_mut(id).unwrap().location_edit = Some(("/".into(), false));
+        }
+        frame(&mut app, None);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("location-text", typed))));
+        frame(&mut app, None);
+        open(&mut app);
+        close(&mut app);
+        frame(&mut app, text("x"));
+        let path = |t: &Tab| t.location_edit.clone().unwrap_or_default().0;
+        let typed_in: Vec<_> = app
+            .ws
+            .all_tabs()
+            .filter(|t| path(t).contains('x'))
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(typed_in, [typed]);
+    }
+}
+
 /// The offers to delete what cannot go to the Trash come by themselves, at any time, as do the
 /// questions of a running job.
 #[test]
@@ -665,10 +1359,10 @@ fn offers_to_delete_wait_and_need_a_click() {
         let found = texts.iter().rev().find(|(text, _)| text == label);
         found.map(|(_, at)| *at)
     };
-    let press = |key| egui::Event::Key {
+    let press = |key, pressed| egui::Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers: Default::default(),
     };
@@ -691,8 +1385,10 @@ fn offers_to_delete_wait_and_need_a_click() {
         }
     }
     frame(&mut app, 1., None);
-    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete, true)));
     assert!(matches!(actions[..], [Action::Run(CommandId::Trash)]));
+    // (a key that stays down only repeats)
+    frame(&mut app, 0.05, Some(press(Key::Delete, false)));
     let id = app.ops.submit(OpRequest::Copy {
         sources: names.map(|name| src.join(name)).to_vec(),
         dest_dir: dst.clone(),
@@ -718,7 +1414,7 @@ fn offers_to_delete_wait_and_need_a_click() {
     let (_, texts) = frame(&mut app, 0.05, None);
     assert!(app.popup.is_none(), "one question at a time");
     let overwrite = button(&texts, "Overwrite").unwrap();
-    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete)));
+    let (actions, _) = frame(&mut app, 0.05, Some(press(Key::Delete, true)));
     assert!(actions.is_empty());
     for (wait, next) in [(1., "2"), (0.02, "2"), (0.02, "2"), (1., "3")] {
         frame(&mut app, wait, Some(egui::Event::PointerMoved(overwrite)));
@@ -733,12 +1429,12 @@ fn offers_to_delete_wait_and_need_a_click() {
     };
     for _ in 0..10 {
         if focused() != Some(true) {
-            frame(&mut app, 0.05, Some(press(Key::Tab)));
+            frame(&mut app, 0.05, Some(press(Key::Tab, true)));
         }
     }
     assert_eq!(focused(), Some(true));
     for _ in 0..5 {
-        frame(&mut app, 0.05, Some(press(Key::Enter)));
+        frame(&mut app, 0.05, Some(press(Key::Enter, true)));
     }
     asked(&app, Some("4"));
     app.ops.cancel(id);
@@ -764,35 +1460,49 @@ fn offers_to_delete_wait_and_need_a_click() {
         frame(&mut app, 0.05, None);
         for key in std::iter::repeat_n(Key::Tab, tabs).chain([key]) {
             for down in [true, false] {
-                let mut event = press(key);
-                if let egui::Event::Key { pressed, .. } = &mut event {
-                    *pressed = down;
-                }
-                let (actions, _) = frame(&mut app, 0.05, Some(event));
+                let (actions, _) = frame(&mut app, 0.05, Some(press(key, down)));
                 assert!(accepted(actions).is_empty(), "{key:?} after {tabs} tabs");
             }
         }
     }
 
-    // and a double click confirms one of them, not the next one as well
-    app.popup = None;
-    app.prompts.clear();
-    app.offer_deletion(item(&one));
-    app.offer_deletion(item(&two));
-    frame(&mut app, 1., None);
-    let (_, texts) = frame(&mut app, 0.05, None);
-    let delete = button(&texts, "Delete Permanently").unwrap();
-    for (wait, confirmed) in [
-        (1., Some(&one)),
-        (0.02, None),
-        (0.02, None),
-        (1., Some(&two)),
-    ] {
-        frame(&mut app, wait, Some(egui::Event::PointerMoved(delete)));
-        frame(&mut app, 0.02, Some(mouse(delete, true)));
-        let (actions, _) = frame(&mut app, 0.02, Some(mouse(delete, false)));
-        let expected: Vec<_> = confirmed.into_iter().cloned().collect();
-        assert_eq!(accepted(actions), expected);
-        frame(&mut app, 0.02, None);
+    // and a double click confirms one of them, not the next one as well (also a slower one, where the
+    // desktop wants quick ones)
+    for (double_click_ms, pause) in [(400, 0.02), (100, 0.2)] {
+        let desktop = crate::desktop::DesktopSettings {
+            double_click_ms,
+            ..app.desktop.clone()
+        };
+        app.theme = ui::theme::apply(&ctx, &app.cfg, &desktop);
+        app.popup = None;
+        app.prompts.clear();
+        app.offer_deletion(item(&one));
+        app.offer_deletion(item(&two));
+        frame(&mut app, 1., None);
+        let (_, texts) = frame(&mut app, 0.05, None);
+        let delete = button(&texts, "Delete Permanently").unwrap();
+        for (wait, confirmed) in [
+            (1., Some(&one)),
+            (pause, None),
+            (pause, None),
+            (1., Some(&two)),
+        ] {
+            frame(&mut app, wait, Some(egui::Event::PointerMoved(delete)));
+            frame(&mut app, 0.02, Some(mouse(delete, true)));
+            let (actions, _) = frame(&mut app, 0.02, Some(mouse(delete, false)));
+            let expected: Vec<_> = confirmed.into_iter().cloned().collect();
+            assert_eq!(accepted(actions), expected, "{double_click_ms} ms");
+            frame(&mut app, 0.02, None);
+        }
     }
+}
+
+/// Otherwise a folder that is opened with a double click, and then again after Back, would only get
+/// the clicks three and four.
+#[test]
+fn clicks_count_only_in_the_folder_they_were_in() {
+    let mut tab = Tab::new("/a".into(), Default::default());
+    tab.last_click = Some(("/a/b".into(), 1., 2));
+    reset_for_location(&mut tab, Default::default());
+    assert_eq!(tab.last_click, None);
 }

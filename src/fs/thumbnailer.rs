@@ -1060,6 +1060,8 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
         Some(Thumbnailer {
             name: "cockpit-ffmpeg".into(),
             try_exec: None,
+            // Local files only: playlists inside untrusted videos must not fetch URLs.
+            // Audio, subtitle and data streams are never decoded.
             exec: [
                 "ffmpeg",
                 "-v",
@@ -1067,9 +1069,12 @@ fn video_thumbnailer() -> Option<&'static Thumbnailer> {
                 "-nostdin",
                 "-y",
                 "-protocol_whitelist",
-                "file,pipe",
+                "file",
                 "-i",
                 "%i",
+                "-an",
+                "-sn",
+                "-dn",
                 "-frames:v",
                 "1",
                 "-vf",

@@ -39,6 +39,8 @@ pub struct DesktopSettings {
     pub mono_size_pt: f32,
     /// GNOME text-scaling-factor (1.0 = normal).
     pub text_scaling: f32,
+    /// Longest time between the clicks of a double click, in milliseconds.
+    pub double_click_ms: u32,
     /// Icon theme name, e.g. "Adwaita", "Papirus-Dark", "breeze".
     pub icon_theme: String,
     /// Accent color (sRGB 0–255). GNOME named accents map to the libadwaita palette.
@@ -61,6 +63,7 @@ impl Default for DesktopSettings {
             mono_family: String::new(),
             mono_size_pt: 11.0,
             text_scaling: 1.0,
+            double_click_ms: 400,
             icon_theme: "Adwaita".into(),
             accent: [0x35, 0x84, 0xe4],
             prefer_dark: None,
@@ -433,9 +436,18 @@ fn watched_files(desktop: Desktop) -> Vec<PathBuf> {
     v
 }
 
+/// Take over the double-click time in `value`, unless it makes no sense.
+fn apply_double_click(s: &mut DesktopSettings, value: Option<&str>) {
+    let ms = value.and_then(|v| v.trim().parse().ok());
+    if let Some(ms) = ms.filter(|ms| (50..=5000).contains(ms)) {
+        s.double_click_ms = ms;
+    }
+}
+
 fn apply_gtk_ini(s: &mut DesktopSettings, text: &str) {
     let ini = parse_ini(text);
     let get = |k: &str| ini_get(&ini, "Settings", k);
+    apply_double_click(s, get("gtk-double-click-time"));
     if let Some(f) = get("gtk-font-name") {
         (s.font_family, s.font_size_pt) = parse_font_desc(f);
     }
@@ -502,12 +514,18 @@ fn gsettings_schema(schema: &str) -> Option<BTreeMap<String, String>> {
         .filter(|m| !m.is_empty())
 }
 
+fn apply_mouse_schema(s: &mut DesktopSettings, schema: &str) {
+    let value = run("gsettings", &["get", schema, "double-click"]);
+    apply_double_click(s, value.as_deref());
+}
+
 /// Returns false if gsettings isn't usable.
 fn apply_gnome(s: &mut DesktopSettings, default_is_light: bool) -> bool {
     let Some(m) = gsettings_schema("org.gnome.desktop.interface") else {
         return false;
     };
     apply_interface_keys(s, &m, default_is_light);
+    apply_mouse_schema(s, "org.gnome.desktop.peripherals.mouse");
     if let Some((l, r)) = run(
         "gsettings",
         &["get", "org.gnome.desktop.wm.preferences", "button-layout"],
@@ -524,6 +542,7 @@ fn apply_cinnamon(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.cinnamon.desktop.interface") {
         apply_interface_keys(s, &m, false);
     }
+    apply_mouse_schema(s, "org.cinnamon.desktop.peripherals.mouse");
     if let Some((l, r)) = run(
         "gsettings",
         &[
@@ -543,6 +562,7 @@ fn apply_mate(s: &mut DesktopSettings) {
     if let Some(m) = gsettings_schema("org.mate.interface") {
         apply_interface_keys(s, &m, false);
     }
+    apply_mouse_schema(s, "org.mate.peripherals-mouse");
     if let Some((l, r)) = run(
         "gsettings",
         &["get", "org.mate.Marco.general", "button-layout"],
@@ -569,6 +589,7 @@ fn apply_kde(s: &mut DesktopSettings, kdeglobals: Option<&str>, kwinrc: Option<&
     if let Some((f, pt)) = ini_get(&ini, "General", "fixed").and_then(parse_qt_font) {
         (s.mono_family, s.mono_size_pt) = (f, pt);
     }
+    apply_double_click(s, ini_get(&ini, "KDE", "DoubleClickInterval"));
     if let Some(a) = ini_get(&ini, "General", "AccentColor").and_then(parse_rgb_triplet) {
         s.accent = a;
     } else if let Some(a) =
@@ -614,6 +635,8 @@ fn apply_xfce(s: &mut DesktopSettings) {
         if let Some(t) = m.get("/Net/IconThemeName").filter(|v| !v.is_empty()) {
             s.icon_theme = t.clone();
         }
+        let double_click = m.get("/Net/DoubleClickTime");
+        apply_double_click(s, double_click.map(String::as_str));
         if let Some(t) = m.get("/Net/ThemeName") {
             s.prefer_dark = Some(theme_name_is_dark(t));
         }
@@ -637,6 +660,7 @@ fn apply_lxqt(s: &mut DesktopSettings, text: &str) {
     {
         (s.font_family, s.font_size_pt) = (f, pt);
     }
+    apply_double_click(s, ini_get(&ini, "Qt", "doubleClickInterval"));
     if let Some(t) = ini_get(&ini, "General", "theme")
         && theme_name_is_dark(t)
     {
@@ -1065,7 +1089,7 @@ mod tests {
 
     #[test]
     fn kdeglobals() {
-        let kg = "[General]\nColorScheme=BreezeDark\nfont=Inter,11,-1,5,50,0,0,0,0,0\nfixed=JetBrains Mono,10,-1,5,50,0,0,0,0,0\nAccentColor=61,174,233\n\n[Icons]\nTheme[$e]=Papirus-Dark\n";
+        let kg = "[General]\nColorScheme=BreezeDark\nfont=Inter,11,-1,5,50,0,0,0,0,0\nfixed=JetBrains Mono,10,-1,5,50,0,0,0,0,0\nAccentColor=61,174,233\n\n[Icons]\nTheme[$e]=Papirus-Dark\n\n[KDE]\nDoubleClickInterval=900\n";
         let rc = "[org.kde.kdecoration2]\nButtonsOnLeft=XIA\nButtonsOnRight=\n";
         let mut s = DesktopSettings::default();
         apply_kde(&mut s, Some(kg), Some(rc));
@@ -1074,6 +1098,7 @@ mod tests {
         assert_eq!(s.accent, [61, 174, 233]);
         assert_eq!(s.prefer_dark, Some(true));
         assert_eq!(s.icon_theme, "Papirus-Dark");
+        assert_eq!(s.double_click_ms, 900);
         assert_eq!(s.buttons_left, vec!["close", "minimize", "maximize"]);
         assert!(s.buttons_right.is_empty());
 
@@ -1088,6 +1113,11 @@ mod tests {
         assert_eq!(s.prefer_dark, Some(false));
         assert_eq!(s.accent, [1, 2, 3]);
         assert_eq!(s.icon_theme, "breeze");
+        assert_eq!(s.double_click_ms, 400);
+        for nonsense in ["0", "-400", "100000", "often", ""] {
+            apply_double_click(&mut s, Some(nonsense));
+            assert_eq!(s.double_click_ms, 400);
+        }
         assert_eq!(s.font_family, "Noto Sans");
         assert_eq!(s.buttons_left, Vec::<String>::new());
     }
@@ -1097,8 +1127,9 @@ mod tests {
         let mut s = DesktopSettings::default();
         apply_gtk_ini(
             &mut s,
-            "[Settings]\ngtk-font-name=Fira Sans,  10\ngtk-icon-theme-name=Papirus\ngtk-theme-name=Arc-Dark\ngtk-decoration-layout=close:\n",
+            "[Settings]\ngtk-font-name=Fira Sans,  10\ngtk-icon-theme-name=Papirus\ngtk-theme-name=Arc-Dark\ngtk-decoration-layout=close:\ngtk-double-click-time=250\n",
         );
+        assert_eq!(s.double_click_ms, 250);
         assert_eq!(
             (s.font_family.as_str(), s.font_size_pt),
             ("Fira Sans", 10.0)
@@ -1119,8 +1150,9 @@ mod tests {
         let mut s = DesktopSettings::default();
         apply_lxqt(
             &mut s,
-            "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\n",
+            "[General]\nicon_theme=Papirus\ntheme=kvantum-dark\n\n[Qt]\nfont=\"Noto Sans,11,-1,5,50,0,0,0,0,0\"\ndoubleClickInterval=700\n",
         );
+        assert_eq!(s.double_click_ms, 700);
         assert_eq!(s.icon_theme, "Papirus");
         assert_eq!(
             (s.font_family.as_str(), s.font_size_pt),

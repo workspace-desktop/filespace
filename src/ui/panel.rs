@@ -1086,8 +1086,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let tid = tab.id;
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
-        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut response = egui::TextEdit::singleline(&mut text)
+        let waits = views::behind_dialog(ui);
+        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
             .margin(vec2(10., 0.))
@@ -1095,21 +1096,17 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
         if first {
-            response.response.request_focus();
-            response.state.cursor.set_char_range(Some(CCursorRange::two(
-                CCursor::new(0),
-                CCursor::new(text.chars().count()),
-            )));
-            response.state.store(ui.ctx(), id);
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
         }
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }
         if escape {
             response.response.surrender_focus();
         }
-        if !escape && (first || !response.response.clicked_elsewhere()) {
+        if !escape && (first || waits || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
             if enter && let Some(address) = crate::fs::web::Address::parse(&text) {
                 tab.location_edit = None;
@@ -1537,9 +1534,8 @@ pub(crate) fn segmented(
             theme
                 .text_dim
                 .gamma_multiply(if compact { 0.55 } else { 0.7 })
-        } else if sel && compact && theme.parts.is_none() {
-            // Color schemes from a file name a color for this, but none for labels on the accent.
-            theme.selection_text
+        } else if sel && compact {
+            theme.accent_label()
         } else if sel {
             theme.on_accent
         } else {
@@ -1848,6 +1844,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().slider_width = slider_r.width();
+                // (not that of the rows)
+                ui.visuals_mut().selection.bg_fill = theme.chosen_text();
                 ui.add(
                     egui::Slider::new(&mut z, 16.0..=256.0)
                         .logarithmic(true)
@@ -2104,13 +2102,14 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
     let (fill, border) = chrome::field(theme, theme.bg, Stroke::new(1.0, theme.separator));
-    let border = if has_focus {
-        Stroke::new(1.0, theme.accent)
-    } else {
-        border
+    let border = match &theme.parts {
+        _ if !has_focus => border,
+        // that of egui's own fields, which the theme has a look for
+        Some(_) => ui.visuals().selection.stroke,
+        None => Stroke::new(1.0, theme.accent),
     };
     ui.painter()
-        .rect(fbox, 8.0, fill, border, StrokeKind::Inside);
+        .rect(fbox, theme.round(8.0), fill, border, StrokeKind::Inside);
     let active_filter = !tab.query.text.is_empty();
     ui.painter().text(
         pos2(fbox.left() + 15.0, cy),
@@ -2125,12 +2124,8 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     );
     if tab.focus_filter {
         tab.focus_filter = false;
-        let end = tab.query.text.chars().count();
-        let mut st = egui::TextEdit::load_state(ui.ctx(), fid).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
-        egui::TextEdit::store_state(ui.ctx(), fid, st);
-        ui.ctx().memory_mut(|m| m.request_focus(fid));
+        let end = CCursor::new(tab.query.text.chars().count());
+        views::give_keyboard(ui, fid, CCursorRange::one(end));
     }
     // Down arrow leaves the filter for the list
     let mut to_list = false;
@@ -2173,7 +2168,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         tab.visible_dirty = true;
         tab.scroll_to_cursor = true;
     }
-    if resp.lost_focus() {
+    if views::lost_keyboard(ui, &resp) {
         let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         if esc && !tab.query.text.is_empty() {
             tab.query.text.clear();
@@ -2546,6 +2541,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
                 ui.label(RichText::new("No types in this folder").color(theme.text_dim));
             }

@@ -592,7 +592,7 @@ pub fn pattern(
                 actions.seek = Some(target);
             }
         }
-        ui.painter().rect_filled(rect, 4.0, fill);
+        ui.painter().rect_filled(rect, t.round(4.0), fill);
         let text = match pattern {
             Some(pattern) => format!("{pattern:0width$}"),
             None => "--".into(),
