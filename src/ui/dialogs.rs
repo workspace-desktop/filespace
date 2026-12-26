@@ -270,29 +270,24 @@ pub fn run_warning(file: &launch::Runnable) -> String {
     // (with line breaks in it, the question could seem to say something else)
     let plain = |text: &str| text.replace(char::is_control, "\u{fffd}");
     let name = plain(&name.to_string_lossy());
-    let what = match &file.kind {
-        launch::Kind::Program if file.enable => {
-            "is a program, but not marked as executable yet. Cockpit marks it if you run it.".into()
-        }
-        launch::Kind::Program => "is a program.".into(),
-        launch::Kind::Script => "is a script.".into(),
-        launch::Kind::Launcher(command) => {
-            let mut shown = plain(command);
-            if let Some((end, _)) = shown.char_indices().nth(300) {
-                shown.replace_range(end.., "…");
-            }
-            format!("starts a program with this command:\n{shown}")
-        }
+    let (what, many) = match &file.kind {
+        launch::Kind::Program if file.enable => (
+            "is a program, but not marked as executable yet. Cockpit marks it if you run it.",
+            "programs",
+        ),
+        launch::Kind::Program => ("is a program.", "programs"),
+        launch::Kind::Script => ("is a script.", "scripts"),
+        launch::Kind::Launcher(_) => ("starts a program.", "programs"),
     };
-    let many = match file.kind {
-        launch::Kind::Script => "scripts",
-        _ => "programs",
-    };
-    format!(
+    let mut warning = format!(
         "\u{201c}{name}\u{201d} {what}\n\n\
          When it runs, it has access to everything your account can reach. Only run {many} from \
          sources you trust."
-    )
+    );
+    if let launch::Kind::Launcher(command) = &file.kind {
+        warning += &format!("\n\nThis is the command:\n{}", plain(command));
+    }
+    warning
 }
 
 /// Only scripts have an application of their own to open them. For the others there is a choice.
@@ -326,7 +321,13 @@ fn run_or_open(
     let mut cancel = false;
     let (_, outside) = palette::dialog_shell(ctx, Id::new("cockpit_run"), &theme, 420.0, |ui| {
         title_row(ui, &theme, ph::WARNING, RUN_OR_OPEN, theme.error);
-        ui.label(RichText::new(run_warning(file)).color(theme.text));
+        ui.scope(|ui| {
+            // (a command can be long; the bar shows that there is more)
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+            let warning = RichText::new(run_warning(file)).color(theme.text);
+            let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
+            area.max_height(260.0).show(ui, |ui| ui.label(warning));
+        });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {
             ui.checkbox(terminal, IN_TERMINAL);

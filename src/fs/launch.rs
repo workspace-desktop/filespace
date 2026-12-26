@@ -289,23 +289,26 @@ fn script_command(f: &std::fs::File, path: &Path) -> Vec<OsString> {
 }
 
 /// The entry of the launcher `f` (a `.desktop` file that names a program), opened from the absolute
-/// `path`, and the command it runs. That is written as for a shell, so that no two look the same.
+/// `path`, and the command it runs, if the user can be shown all of it. That is written as for a
+/// shell, so that no two look the same.
 fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
-    if path.extension()? != "desktop" {
-        return None;
-    }
     let id = path.file_name()?.to_string_lossy();
     let mut text = String::new();
     f.take(1 << 20).read_to_string(&mut text).ok()?;
     let entry = parse_entry(&id, path, &text, &locale_keys(), &current_desktops())?.ok()?;
-    let words = entry.commands(&[]).ok()?.concat().into_iter().map(|word| {
-        if shell_safe(&word) && !word.is_empty() && !word.contains(' ') {
-            word
+    let word = |word: &str| {
+        if shell_safe(word) && !word.is_empty() && !word.contains(' ') {
+            word.to_owned()
         } else {
-            super::clipboard::shell_quote(&word)
+            super::clipboard::shell_quote(word)
         }
-    });
-    Some((entry, words.collect::<Vec<_>>().join(" ")))
+    };
+    let words = entry.commands(&[]).ok()?.concat();
+    let mut command = words.iter().map(|w| word(w)).collect::<Vec<_>>().join(" ");
+    if let Some(folder) = entry.folder() {
+        command = format!("cd {} && {command}", word(&folder.to_string_lossy()));
+    }
+    (command.len() <= 5000).then_some((entry, command))
 }
 
 /// Run the program `f`, opened from the absolute `path`, through its descriptor: exactly the file
@@ -475,6 +478,7 @@ pub fn open_default(
     } else if scripts && is_script(&path) {
         Kind::Script
     } else if scripts
+        && path.extension().is_some_and(|e| e == "desktop")
         && let Ok(f) = open_regular_file(&path)
         && let Some((_, command)) = launcher(&f, &path)
     {
@@ -492,7 +496,9 @@ pub fn open_default(
         kind,
     };
     match approved.get(&asked) {
-        Some(window) if !asked.enable => run(&asked, window.then_some(terminal)).map(|_| None),
+        Some(window) if !asked.enable && (!window || has_terminal(terminal)) => {
+            run(&asked, window.then_some(terminal)).map(|_| None)
+        }
         _ => Ok(Some(asked)),
     }
 }
@@ -1474,9 +1480,14 @@ impl AppEntry {
         expand_exec(&self.exec, files, &self.name, icon, Some(&self.file))
     }
 
+    /// The folder it wants to run in.
+    fn folder(&self) -> Option<&Path> {
+        self.path.as_deref().filter(|p| p.is_dir())
+    }
+
     fn launch(&self, files: &[PathBuf]) -> Result<(), String> {
         let commands = self.commands(files)?;
-        let cwd = self.path.as_deref().filter(|p| p.is_dir());
+        let cwd = self.folder();
         let term = if self.terminal {
             Some(detect_terminal().ok_or("No terminal emulator found")?)
         } else {
@@ -2764,8 +2775,17 @@ mod tests {
                 "Exec=sh -c \"touch a; touch b\" \"\"\n",
                 Some("sh -c 'touch a; touch b' ''"),
             ),
-            ("Game.txt", "Exec=game\n", None),
-            ("Game", "Exec=game\n", None),
+            (
+                "folder.desktop",
+                "Exec=./game\nPath=/usr/share\n",
+                Some("cd /usr/share && ./game"),
+            ),
+            // (then it runs without one)
+            (
+                "moved.desktop",
+                "Exec=./game\nPath=/nowhere\n",
+                Some("./game"),
+            ),
             // nothing to run
             ("none.desktop", "", None),
             ("damaged.desktop", "Exec=game \"\n", None),
@@ -2774,6 +2794,14 @@ mod tests {
         ] {
             let found = command(name, &format!("{GAME}{rest}"));
             assert_eq!(found.as_deref(), expected, "{name}");
+        }
+        // too much to show
+        for (words, shown) in [(2450, true), (2550, false)] {
+            let found = command(
+                "long.desktop",
+                &format!("{GAME}Exec=a{}\n", " b".repeat(words)),
+            );
+            assert_eq!(found.is_some(), shown, "{words}");
         }
         let link = "[Desktop Entry]\nType=Link\nName=Site\nURL=https://example.org\n";
         assert_eq!(command("link.desktop", link), None);
@@ -2789,7 +2817,8 @@ mod tests {
         // it needs no mark as executable, and doesn't get one
         let asked = open_default(&path, &ApprovedPrograms::default(), true, "", drop);
         let asked = asked.unwrap().expect("not asked");
-        let kind = Kind::Launcher("touch ran".into());
+        let command = format!("cd {} && touch ran", tmp.path().display());
+        let kind = Kind::Launcher(command);
         assert_eq!((&asked.kind, asked.enable), (&kind, false));
         let other = Runnable {
             kind: Kind::Launcher("touch something".into()),
