@@ -83,5 +83,7 @@ First public version (0.1.0), not yet tagged.
   was 0.3 seconds. After opening a folder, the next quick double click works as well.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
   copy their paths. Before, only the menu did.
+- While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
+  selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
