@@ -415,3 +415,90 @@ fn the_window_moves_only_while_the_button_is_down() {
         assert_eq!(screen.grabs, []);
     }
 }
+
+/// Whether it is held still first, let go at once, or in the very frame in which it was moved.
+#[test]
+fn the_line_of_a_panel_stays_where_it_is_dropped() {
+    let Some(profile) = own_profile("the_line_of_a_panel_stays_where_it_is_dropped") else {
+        return;
+    };
+    // (its path is wider than the properties)
+    let dir = profile.join("a folder with a long name ".repeat(4));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.show_inspector = true;
+    screen.shows(&[&file]);
+    screen.frame(screen.click(&file).concat());
+
+    use crate::config::InspectorDock::{Bottom, Right};
+    let css = ".settings-card { background: #202020; }";
+    for glass in [false, true] {
+        let theme = glass.then(|| crate::shell_theme::ShellTheme::parse(css));
+        screen.app.desktop.shell_theme = theme;
+        let (cfg, desktop) = (&screen.app.cfg, &screen.app.desktop);
+        screen.app.theme = crate::ui::theme::apply(&screen.ctx, cfg, desktop);
+        assert_eq!(crate::ui::glass::card(&screen.app.theme).is_some(), glass);
+        // Each with the side of the window where it is, how far before its line that can be grabbed,
+        // and sizes down to its smallest one.
+        for (dock, panel, axis, side, reach, sizes) in [
+            (Right, "sidebar", 0, 0., 2., [250., 180., 141.]),
+            (Right, "inspector-right", 0, 1100., 2., [400., 300., 241.]),
+            (Right, "inspector-properties", 1, 650., 4., [150., 80., 61.]),
+            (Bottom, "inspector-bottom", 1, 650., 4., [300., 200., 161.]),
+            (
+                Bottom,
+                "inspector-properties-side",
+                0,
+                1100.,
+                2.,
+                [250., 200., 161.],
+            ),
+        ] {
+            screen.app.cfg.inspector_dock = dock;
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = |screen: &Screen| {
+                let id = egui::Id::new(panel).with("edge");
+                screen.ctx.read_response(id).unwrap().rect
+            };
+            // (between two frames, egui says where something was in the one before the last)
+            let size = |screen: &Screen| (edge(screen).min[axis] + reach - side).abs();
+            let hand = |screen: &Screen, size: f32| {
+                let mut pos = edge(screen).center();
+                pos[axis] = (side - size).abs();
+                click(pos)
+            };
+            for way in ["held", "let go", "in one frame"] {
+                let [there, press, _] = hand(&screen, size(&screen));
+                screen.frame(there);
+                screen.frame(press);
+                for wanted in sizes {
+                    let [to, _, release] = hand(&screen, wanted);
+                    let last = wanted == sizes[2];
+                    if last && way == "in one frame" {
+                        screen.frame([to, release].concat());
+                        continue;
+                    }
+                    screen.frame(to);
+                    if way == "held" {
+                        screen.frame(vec![]);
+                        for _ in 0..3 {
+                            screen.frame(vec![]);
+                            assert_eq!(size(&screen), wanted, "{panel} {way} {glass}");
+                        }
+                    }
+                    if last {
+                        screen.frame(release);
+                    }
+                }
+                for _ in 0..3 {
+                    screen.frame(vec![]);
+                    assert_eq!(size(&screen), sizes[2], "{panel} {way} {glass}");
+                }
+            }
+        }
+    }
+}
