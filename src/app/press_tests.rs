@@ -478,6 +478,17 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
                 pos[axis] = (side - size).abs();
                 click(pos)
             };
+            // It can be grabbed a bit beside the line, and then goes as far as the pointer.
+            for by in [0., 30., -30.] {
+                let before = size(&screen);
+                let [there, press, _] = hand(&screen, before + 1.5);
+                let [to, _, release] = hand(&screen, before + 1.5 + by);
+                for step in [there, press, to, release, vec![], vec![]] {
+                    screen.frame(step);
+                }
+                let moved = size(&screen) - before;
+                assert!((moved - by).abs() < 0.01, "{panel} {by} {glass}: {moved}");
+            }
             for way in ["held", "let go", "in one frame"] {
                 let [there, press, _] = hand(&screen, size(&screen));
                 screen.frame(there);

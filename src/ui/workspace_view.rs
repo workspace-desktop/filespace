@@ -99,7 +99,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
             }
-            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+            if let Some(p) = crate::ui::chrome::dragged_line(ui, &resp, div.center()) {
                 *ratio = ratio_from_pointer(rect, axis, p, DIVIDER, MIN_PANEL);
             }
             if resp.double_clicked() {
@@ -373,7 +373,7 @@ pub fn split_rects(rect: Rect, axis: Axis, ratio: f32, divider: f32) -> (Rect, R
     }
 }
 
-/// Ratio that puts the divider's center under the pointer, clamped to the minimum sizes.
+/// Ratio that puts the divider's center at `p`, clamped to the minimum sizes.
 pub fn ratio_from_pointer(rect: Rect, axis: Axis, p: Pos2, divider: f32, min: f32) -> f32 {
     let avail = (extent(rect, axis) - divider).max(1.0);
     let offset = match axis {
@@ -584,28 +584,33 @@ mod tests {
         let div_id = Id::new("cockpit-divider")
             .with(first_leaf(&a).0)
             .with(first_leaf(&b).0);
-        let div_rect = ctx
-            .read_response(div_id)
-            .map(|r| r.rect)
-            .expect("divider response");
-        let start = div_rect.center();
-        let end = start + egui::vec2(120.0, 0.0);
+        let center = || ctx.read_response(div_id).unwrap().rect.center();
         let press = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
-        let steps = vec![
-            vec![Event::PointerMoved(start)],
-            vec![press(start, true)],
-            vec![Event::PointerMoved(start + egui::vec2(40.0, 0.0))],
-            vec![Event::PointerMoved(end)],
-            vec![press(end, false)],
-        ];
-        for ev in steps {
-            t += 0.05;
-            frame(ev, t, &mut ws, &mut insp, &mut actions);
+        for dx in [0.0, 120.0] {
+            let before = center();
+            // (beside its middle)
+            let start = before + egui::vec2(3.0, 0.0);
+            let end = start + egui::vec2(dx, 0.0);
+            let steps = vec![
+                vec![Event::PointerMoved(start)],
+                vec![press(start, true)],
+                vec![Event::PointerMoved(start + egui::vec2(dx / 3.0, 0.0))],
+                vec![Event::PointerMoved(end)],
+                vec![press(end, false)],
+                vec![],
+                vec![],
+            ];
+            for ev in steps {
+                t += 0.05;
+                frame(ev, t, &mut ws, &mut insp, &mut actions);
+            }
+            let moved = center() - before;
+            assert!((moved.x - dx).abs() < 1.0, "{dx}: {moved}");
         }
         let SplitNode::Split { ratio: r1, .. } = ws.root.clone() else {
             panic!()
