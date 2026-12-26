@@ -1331,6 +1331,8 @@ pub mod tests {
                 false,
             ),
             ("A:80:OWNER@:1601a7 A:c0:GROUP@:1200a1", 0o4750, false),
+            // (everyone is also the owner and the group)
+            ("A:0:OWNER@:6 A:0:EVERYONE@:1", 0o644, false),
             ("", 0, false),
             // the bits say something else
             (plain, 0o640, true),
@@ -1357,8 +1359,9 @@ pub mod tests {
             (&with("D:0:OWNER@:40"), 0o644, true),
             (&with("A:0:GROUP@:40"), 0o644, true),
             (&with("A:0:OWNER@:40 D:0:EVERYONE@:40"), 0o644, false),
-            // the group may change the permissions, or nobody may look at them
+            // others may change its permissions or its owner, or nobody may look at them
             (&with("A:0:GROUP@:40000"), 0o644, true),
+            (&with("A:0:EVERYONE@:80000"), 0o644, true),
             (&with("D:0:EVERYONE@:20000"), 0o644, true),
             // new items in the folder get this
             (&with("A:b:OWNER@:160187"), 0o644, true),
