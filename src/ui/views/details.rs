@@ -121,10 +121,6 @@ fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
 /// next one does.
 fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Widths {
     let dx = dx.round(); // as `layout` cuts off what is less than a point
-    if dx == 0.0 {
-        // In a narrow panel `lay` has less than the widths that others show.
-        return w;
-    }
     let mut shown: Vec<f32> = lay.iter().map(|(_, x0, x1)| x1 - x0).collect();
     let (grows, shrink): (_, Vec<_>) = if dx > 0.0 {
         (line - 1, (line..lay.len()).collect())
@@ -142,6 +138,10 @@ fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Wi
         shown[i] -= part;
         shown[grows] += part;
         left -= part;
+    }
+    if left == dx.abs() {
+        // It didn't move. (In a narrow panel `lay` has less than the widths that others show.)
+        return w;
     }
     for ((c, ..), shown) in lay.iter().zip(shown) {
         if let Some(w) = w.get_mut(*c) {
@@ -809,6 +809,12 @@ mod tests {
         let [less, more] = [99.6, 100.4].map(|dx| drag_line(&lay, 1, dx, w));
         assert_eq!(shown(&less, 600.0), shown(&right, 600.0));
         assert_eq!(shown(&more, 600.0), shown(&right, 600.0));
+        // In a panel where no column can give way, it doesn't move, and wider ones keep theirs.
+        let narrow = layout(&COLS, &w, 284.0);
+        for (line, dx) in [(1, 30.0), (2, -30.0), (3, 0.0)] {
+            let still = drag_line(&narrow, line, dx, w);
+            assert_eq!(shown(&still, 600.0), shown(&w, 600.0), "{line} {dx}");
+        }
     }
 
     /// Real pointer events, in two panes at once.
