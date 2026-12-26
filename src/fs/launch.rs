@@ -134,36 +134,34 @@ pub(crate) fn cap_address_space(bytes: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Is the head of the (regular) file valid UTF-8 without NUL bytes?
-fn sniff_text(path: &Path) -> bool {
-    let Ok(f) = open_regular_file(path) else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity(SNIFF_BYTES as usize);
-    if f.take(SNIFF_BYTES).read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    if buf.contains(&0) {
-        return false;
-    }
-    match std::str::from_utf8(&buf) {
-        Ok(_) => true,
-        // a multi-byte sequence cut off by the sniff window is fine
-        Err(e) => e.error_len().is_none(),
-    }
+/// The head of a (regular) file, at most that many bytes.
+fn head_of(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    let file = open_regular_file(path).ok()?;
+    file.take(most).read_to_end(&mut head).ok()?;
+    Some(head)
 }
 
-/// Whether the file looks like a text in whatever encoding: it starts without control characters,
-/// except for some that texts can have. (`gio` goes by them as well, but looks at less.)
+/// Is this head of a file valid UTF-8 without NUL bytes?
+fn is_utf8(head: &[u8]) -> bool {
+    // (a multi-byte sequence cut off at its end is fine)
+    let valid = std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true);
+    valid && !head.contains(&0)
+}
+
+fn sniff_text(path: &Path) -> bool {
+    head_of(path, SNIFF_BYTES).is_some_and(|head| is_utf8(&head))
+}
+
+/// Whether the file looks like a text: its head is UTF-8, or in whatever encoding, but without
+/// control characters. (`gio` goes by those as well, but looks at less.)
 fn looks_like_text(path: &Path) -> bool {
-    const MOST: u64 = 1 << 16;
-    let mut start = Vec::new();
-    let read = open_regular_file(path).and_then(|f| f.take(MOST).read_to_end(&mut start));
-    // (those for bold letters on old printers, the end of texts of DOS, and colors)
+    // Some are usual in texts: those for bold letters on old printers, the end of texts of DOS, and
+    // colors.
     let usual = |b: &u8| {
         !b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\x08' | b'\x1a' | b'\x1b')
     };
-    read.is_ok() && start.iter().all(usual)
+    head_of(path, 1 << 16).is_some_and(|head| is_utf8(&head) || head.iter().all(usual))
 }
 
 /// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
@@ -2641,18 +2639,25 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("file");
         let header = [b' '; 2880]; // (which `.fits` pictures start with)
+        // (a sign can be cut off where the look ends)
+        let long = ["\x07", &"a".repeat((1 << 16) - 2), "\u{e4}"].concat();
         for (content, text) in [
             (&b""[..], true),
             (b"M\xe4rz\r\n\t\x0c", true),
             ("M\u{e4}rz".as_bytes(), true),
-            (b"b\x08b \x1b[1mbold\x1b[0m\n\x1a", true),
+            (b"b\x08b \x1b[1mM\xe4rz\x1b[0m\n\x1a", true),
+            // (with others only in UTF-8: these are the bold letters of chats, and a bell)
+            ("\x02M\u{e4}rz\x02\x07".as_bytes(), true),
+            (b"\x02M\xe4rz\x02\x07", false),
             (&header, true),
             (&[&header, &b"\0\0"[..]].concat(), false),
-            (b"d6:pieces20:\x07\xe4", false),
-            (b"\x7fELF", false),
+            (b"d6:pieces20:\x07\xe4a", false),
+            (b"\x7fELF\x02\x01\x01\0", false),
+            (long.as_bytes(), true),
         ] {
             std::fs::write(&file, content).unwrap();
-            assert_eq!(looks_like_text(&file), text, "{content:?}");
+            let start = &content[..content.len().min(40)];
+            assert_eq!(looks_like_text(&file), text, "{start:?}");
         }
         assert!(!looks_like_text(tmp.path()));
         assert!(!looks_like_text(&tmp.path().join("gone")));
