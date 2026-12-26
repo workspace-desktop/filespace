@@ -7,7 +7,9 @@
 //! what was on the screen. So the rest of a frame is forgotten once a question or a menu opens, or
 //! once something else is under the pointer than was there on the screen.
 
-use egui::{Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput};
+use egui::{
+    AreaState, Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput,
+};
 use std::num::NonZeroUsize;
 
 /// Enough for eight clicks. What is still left then comes with the next frame.
@@ -159,7 +161,7 @@ impl Presses {
         (self.waiting.len(), before)
     }
 
-    /// Forget what was pressed. (A button that is let go still counts.)
+    /// Forget what was pressed. (A button that is let go still counts, and which keys are held.)
     fn forget(&mut self, ctx: &Context) {
         self.waiting.retain(|(event, _)| match event {
             // (egui has to know which keys are held, or a repeat would count as pressed)
@@ -212,7 +214,9 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
     if matches!(button, PointerButton::Extra1 | PointerButton::Extra2) {
         return None;
     }
-    let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let mut layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    // (clicks go through messages)
+    layers.retain(|l| AreaState::load(ctx, l.id).is_none_or(|area| area.interactable));
     let (mut far, mut nearest) = (ctx.global_style().interaction.interact_radius, None);
     ctx.viewport(|v| {
         let widgets = |layer: &LayerId| v.prev_pass.widgets.get_layer(*layer);

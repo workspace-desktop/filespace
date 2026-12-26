@@ -216,11 +216,17 @@ fn only_the_file_that_was_selected_is_deleted() {
         }
     }
 
-    // a click on the name of the column turns the files around
+    // a click on the name of the column turns the files around, also through a message
     let texts = screen.frame(vec![]);
     let (_, name) = texts.iter().find(|(text, _)| text == "Name").unwrap();
     let sort = click(*name);
-    for file in [&one, &three] {
+    let message = Toast {
+        text: ("x".repeat(60) + "\n").repeat(40),
+        until: Instant::now() + Duration::from_secs(600),
+        error: false,
+    };
+    for (file, messages) in [(&one, vec![]), (&three, vec![]), (&three, vec![message])] {
+        screen.app.toasts = messages;
         let steps = [sort.concat(), screen.click(file).concat(), delete.concat()];
         for ends in 0..1 << (steps.len() - 1) {
             let pressed = screen.take(&steps, ends);
@@ -233,6 +239,7 @@ fn only_the_file_that_was_selected_is_deleted() {
             refill(&mut screen);
         }
     }
+    screen.app.toasts.clear();
 
     // The last click is for a file that has moved. So it is forgotten, and so is Delete, also if
     // it is held on.
