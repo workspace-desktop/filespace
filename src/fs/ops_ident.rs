@@ -782,11 +782,39 @@ pub fn show_on_windows(p: &Path) {
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
 /// `system.*` attributes. `security.*` (SELinux/SMACK labels, capabilities) and `trusted.*`
 /// are attempted but failures are expected for unprivileged users and policy-dependent, so
-/// they are not reported. Nor are the ACLs of NFS 4: a server lists one for every file, even if
-/// it only says what the permission bits do, and other drives don't take them.
-fn matters(name: &[u8]) -> bool {
-    let is_from_nfs = name.starts_with(b"system.nfs4_");
-    name.starts_with(b"user.") || name.starts_with(b"system.") && !is_from_nfs
+/// they are not reported. `value`: what it says, if that could be read.
+fn matters(name: &[u8], value: Option<&[u8]>) -> bool {
+    match name {
+        // An NFS 4 server lists one for every file, and other drives don't take them.
+        b"system.nfs4_acl" => value.and_then(is_only_the_mode) != Some(true),
+        // (the same with flags in front, and what the server logs)
+        b"system.nfs4_dacl" => value.and_then(|v| is_only_the_mode(v.get(4..)?)) != Some(true),
+        b"system.nfs4_sacl" => false,
+        _ => name.starts_with(b"user.") || name.starts_with(b"system."),
+    }
+}
+
+/// Whether an access list of NFS 4 says no more than the permission bits: it only names the owner,
+/// the group and everyone, and has nothing for new items in a folder. `None`: it is cut off.
+fn is_only_the_mode(acl: &[u8]) -> Option<bool> {
+    const DENY: u32 = 1; // (0 allows, others log)
+    const GROUP: u32 = 0x40;
+    const INHERITED: u32 = 0x80;
+    // RFC 7530, 6.2.1: how many entries there are, and of each the type, flags, rights and a name.
+    let number = |at: usize| Some(u32::from_be_bytes(*acl.get(at..)?.first_chunk()?));
+    let mut at = 4;
+    for _ in 0..number(0)? {
+        let [kind, flags, length] = [number(at)?, number(at + 4)?, number(at + 12)?];
+        let name = acl.get(at + 16..)?.get(..length as usize)?;
+        if kind > DENY
+            || flags & !(GROUP | INHERITED) != 0
+            || !matches!(name, b"OWNER@" | b"GROUP@" | b"EVERYONE@")
+        {
+            return Some(false);
+        }
+        at += 16 + name.len().next_multiple_of(4);
+    }
+    Some(true)
 }
 
 /// Copy all extended attributes from `src` to `dst`. Returns a human-readable warning per
@@ -820,7 +848,7 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
             Ok(v) => v,
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) => continue, // removed meanwhile
             Err(e) => {
-                if matters(raw) {
+                if matters(raw, None) {
                     failed.push(String::from_utf8_lossy(raw).into_owned());
                     reason = super::ops::io_msg(&e);
                 }
@@ -828,7 +856,7 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
             }
         };
         if let Err(e) = set(dst, &name, &val)
-            && matters(raw)
+            && matters(raw, Some(&val))
         {
             failed.push(String::from_utf8_lossy(raw).into_owned());
             reason = if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
@@ -1224,10 +1252,48 @@ pub mod tests {
         for (name, is_reported) in [
             ("user.comment", true),
             ("system.posix_acl_access", true),
-            ("system.nfs4_acl", false),
+            ("system.nfs4_acl", true), // (it can't be read)
             ("security.selinux", false),
         ] {
-            assert_eq!(matters(name.as_bytes()), is_reported, "{name}");
+            assert_eq!(matters(name.as_bytes(), None), is_reported, "{name}");
+        }
+        // What a Linux server says about a file with the permissions 0644, and with 0604.
+        let plain = b"\0\0\0\x03\
+            \0\0\0\0\0\0\0\0\0\x16\x01\x87\0\0\0\x06OWNER@\0\0\
+            \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x06GROUP@\0\0\
+            \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x09EVERYONE@\0\0\0";
+        let list = |entries: &[(u32, u32, &str)]| {
+            let mut acl = (entries.len() as u32).to_be_bytes().to_vec();
+            for (kind, flags, name) in entries {
+                let numbers = [*kind, *flags, 0x12_0081, name.len() as u32];
+                acl.extend(numbers.map(u32::to_be_bytes).as_flattened());
+                acl.extend(name.as_bytes());
+                acl.resize(acl.len().next_multiple_of(4), 0);
+            }
+            acl
+        };
+        let [owner, group, all] = ["OWNER@", "GROUP@", "EVERYONE@"].map(|name| (0, 0, name));
+        let less_for_the_group = [owner, group, (1, 0, "GROUP@"), all];
+        for (acl, is_reported) in [
+            (plain.to_vec(), false),
+            (list(&less_for_the_group), false),
+            (list(&[(0, 0x80, "OWNER@"), (0, 0xc0, "GROUP@")]), false),
+            // somebody else, or another group, has other rights
+            (list(&[owner, (1, 0, "1001"), group, all]), true),
+            (list(&[owner, group, (0, 0x40, "staff"), all]), true),
+            // new items in the folder get these
+            (list(&[owner, group, all, (0, 0xb, "OWNER@")]), true),
+            // the server logs who opens it
+            (list(&[owner, group, all, (2, 0, "EVERYONE@")]), true),
+            (plain[..plain.len() - 4].to_vec(), true),
+            (vec![], true),
+        ] {
+            let with_flags = [vec![0; 4], acl.clone()].concat();
+            for (name, acl) in [("acl", &acl), ("dacl", &with_flags)] {
+                let name = format!("system.nfs4_{name}");
+                let reported = matters(name.as_bytes(), Some(acl));
+                assert_eq!(reported, is_reported, "{name} {acl:?}");
+            }
         }
     }
 
