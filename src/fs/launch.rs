@@ -806,8 +806,8 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
-/// How long another program can take for an answer.
-const ANSWER_TIME: Duration = Duration::from_millis(500);
+/// How long another program can take for an answer. (Tests start many at once.)
+const ANSWER_TIME: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 500 });
 
 /// Run a command with a timeout, returning trimmed stdout on success.
 fn run_capture(

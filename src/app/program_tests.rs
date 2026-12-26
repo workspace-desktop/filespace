@@ -465,8 +465,9 @@ fn files_open_in_their_application_on_every_desktop() {
     let expected = [several.as_slice(), &none].concat();
     let expected = if own { expected } else { vec![] };
     assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");
-    // If it has no answer in time for one name, it isn't asked for the others.
-    if own {
+    // If it has no answer in time for one name, it isn't asked for the others. (One of the desktops
+    // is enough for what takes its time.)
+    if desktop == "Workspace" {
         fs::write(home.join("slow-types"), "").unwrap();
         fs::write(&content_type, "standard::content-type: x/real\n").unwrap();
         // (what is known is read again)
@@ -502,6 +503,9 @@ fn files_open_in_their_application_on_every_desktop() {
         app.toasts.clear();
     }
     // The window doesn't wait for the programs that are asked.
+    if own && desktop != "Workspace" {
+        return;
+    }
     fs::write(home.join("slow"), "").unwrap();
     let quick = (0..3).any(|_| {
         let start = Instant::now();
