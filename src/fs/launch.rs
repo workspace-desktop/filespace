@@ -700,7 +700,11 @@ pub fn all_apps() -> Vec<DesktopApp> {
 pub fn refresh_apps() {
     let known = lock(&DB).clone();
     // (without the lock: the window needs it for menus, and these files can be on a slow drive)
-    let changed = |db: &Arc<AppDb>| db.sources.iter().any(|was| source(&was.0) != *was);
+    let changed = |db: &Arc<AppDb>| {
+        let mut programs = db.programs.iter();
+        db.sources.iter().any(|was| source(&was.0) != *was)
+            || programs.any(|(there, name)| find_in_path(name).is_some() != *there)
+    };
     if let Some(old) = known.filter(changed) {
         let new = Arc::new(load_db());
         if let Some(db) = lock(&DB).as_mut().filter(|db| Arc::ptr_eq(db, &old)) {
@@ -1525,18 +1529,6 @@ impl AppEntry {
         expand_exec(&self.exec, files, &self.name, icon, Some(&self.file))
     }
 
-    /// Whether its program is there. An application that was removed can leave its entry behind.
-    fn is_there(&self) -> bool {
-        let words = split_exec(&self.exec).unwrap_or_default();
-        let Some(program) = words.first() else {
-            return false;
-        };
-        // (one like `./start` is in the folder that it wants to run in)
-        let beside = |dir: &Path| is_executable(&dir.join(program));
-        find_in_path(program).is_some()
-            || program.contains('/') && self.folder().is_some_and(beside)
-    }
-
     /// The folder it wants to run in.
     fn folder(&self) -> Option<&Path> {
         self.path.as_deref().filter(|p| p.is_dir())
@@ -1593,6 +1585,8 @@ struct AppDb {
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
     sources: Vec<Source>,
+    /// The programs that the entries need, and whether each was there ([`programs_of`]).
+    programs: Vec<(bool, String)>,
     /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
     for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
@@ -1806,6 +1800,26 @@ fn parse_entry(
     }))
 }
 
+/// The programs that an entry needs, and whether each is there: the one that it starts, and the one
+/// that it says to look for. An application that was removed can leave its entry behind.
+fn programs_of(text: &str) -> Vec<(bool, String)> {
+    let entry = parse_group(text, "Desktop Entry");
+    let value = |key| entry.get(key).map(|v| unescape_value(v));
+    let words = split_exec(&value("Exec").unwrap_or_default()).unwrap_or_default();
+    let starts = words.first().map(|word| word.replace("%%", "%"));
+    let mut starts = starts.unwrap_or_default();
+    if starts.contains('/') {
+        // (one like `./start` is in the folder that it wants to run in)
+        let path = PathBuf::from(value("Path").unwrap_or_default()).join(starts);
+        starts = path.to_string_lossy().into_owned();
+    }
+    let wanted = value("TryExec").filter(|name| !name.is_empty());
+    let programs = wanted.into_iter().chain([starts]);
+    programs
+        .map(|name| (find_in_path(&name).is_some(), name))
+        .collect()
+}
+
 fn collect_desktop_files(
     base: &Path,
     dir: &Path,
@@ -1853,8 +1867,11 @@ fn load_db() -> AppDb {
             let Ok(text) = read_source(&file, &mut db.sources) else {
                 continue;
             };
+            let programs = programs_of(&text);
+            let there = programs.iter().all(|(there, _)| *there);
+            db.programs.extend(programs);
             if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops)
-                && e.is_there()
+                && there
             {
                 db.by_id.insert(id, db.entries.len());
                 db.entries.push(e);
@@ -2883,17 +2900,19 @@ mod tests {
     #[test]
     fn an_entry_needs_its_program() {
         let tmp = tempfile::tempdir().unwrap();
-        for (name, mode) in [("start", 0o755), ("notes", 0o644)] {
+        for (name, mode) in [("start", 0o755), ("100%", 0o755), ("notes", 0o644)] {
             std::fs::write(tmp.path().join(name), "").unwrap();
             let mode = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(tmp.path().join(name), mode).unwrap();
         }
-        let start = tmp.path().join("start").display().to_string();
+        let [start, percent] = ["start", "100%%"].map(|name| tmp.path().join(name));
+        let [start, percent] = [start, percent].map(|path| path.display().to_string());
         let folder = format!("Path={}\n", tmp.path().display());
         for (exec, more, there) in [
             ("sh -c \"a %f\"", "", true),
             ("env A=b nowhere", "", true),
             (&start, "", true),
+            (&percent, "", true),
             ("nowhere %f", "", false),
             ("/nowhere/app %f", "", false),
             ("\"/no where/app\" %f", "", false),
@@ -2903,10 +2922,14 @@ mod tests {
             ("./start %f", "", false),
             ("./notes %f", &folder, false),
             ("start %f", &folder, false),
+            // it can say which one to look for
+            ("sh", "TryExec=env\n", true),
+            ("sh", "TryExec=\n", true),
+            ("sh", "TryExec=nowhere\n", false),
         ] {
             let text = format!("[Desktop Entry]\nType=Application\nExec={exec}\n{more}");
-            let entry = parse_entry("a.desktop", Path::new("a"), &text, &[], &[]);
-            assert_eq!(entry.unwrap().unwrap().is_there(), there, "{exec} {more}");
+            let programs = programs_of(&text);
+            assert_eq!(programs.iter().all(|p| p.0), there, "{exec} {more}");
         }
     }
 

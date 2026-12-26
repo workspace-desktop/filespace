@@ -9,7 +9,7 @@
 
 use crate::commands::{Action, CommandId};
 use crate::fs::archive::{self, ArchiveFormat};
-use crate::fs::launch;
+use crate::fs::launch::{self, DesktopApp};
 use crate::fs::templates::TemplateNode;
 use crate::model::{GroupBy, SortKey, ViewMode};
 use crate::ui::{
@@ -20,6 +20,7 @@ use crate::workspace::{Destination, PanelId, Tab};
 use egui::{Id, RichText, Ui};
 use egui_phosphor::regular as ph;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Number of applications listed directly in "Open With ▸".
 const OPEN_WITH_TOP: usize = 6;
@@ -137,16 +138,25 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
 
     if all_files {
         let mime = mime_for(ui.ctx(), &files[0]);
+        let found = Id::new("cockpit_ctx_open_with").with(&mime);
         if just_opened {
-            // (this takes a moment, and is done when the pointer gets there)
-            let mime = mime.clone();
+            // (other programs are asked, but it is mostly done when the pointer gets there)
+            let ctx = ui.ctx().clone();
+            ctx.data_mut(|d| d.remove::<Arc<Vec<DesktopApp>>>(found));
             std::thread::spawn(move || {
                 launch::refresh_apps();
-                launch::apps_for_mime(&mime);
+                let apps = Arc::new(launch::apps_for_mime(&mime));
+                ctx.data_mut(|d| d.insert_temp(found, apps));
+                ctx.request_repaint();
             });
         }
         Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
-            let apps = launch::apps_for_mime(&mime);
+            let Some(apps) = ui.data(|d| d.get_temp::<Arc<Vec<DesktopApp>>>(found)) else {
+                // (alone, so that nothing moves away from the pointer when the list comes)
+                let text = RichText::new("Looking for applications…").italics();
+                ui.add_enabled(false, Row::new("", text));
+                return;
+            };
             for a in apps.iter().take(OPEN_WITH_TOP) {
                 let label = if a.is_default {
                     format!("{} (default)", a.name)
