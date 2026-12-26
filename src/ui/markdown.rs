@@ -14,7 +14,7 @@ use egui::{TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -23,8 +23,13 @@ use std::time::SystemTime;
 pub const LIMIT: usize = 256 * 1024;
 /// The viewer gets a text in parts that have at least this many bytes.
 const PART_SIZE: usize = 4 * 1024;
+/// Or this many pictures: those of a part in view are all loaded.
+const PART_PICTURES: usize = 8;
+/// Bytes of the pictures that are loaded at a time. If they needed more, they are smaller.
+const PICTURES_LIMIT: usize = 256 * 1024 * 1024;
 /// How often the parser may look at an open list or quote: in each line it goes through all of them.
 /// With more, a file is shown as source, too.
+/// And how many pieces of a paragraph it may go through to read the titles of links.
 const LOOKS_LIMIT: usize = 10_000_000;
 /// The same for the levels of all list items: the viewer lays out spaces for each.
 const LEVELS_LIMIT: usize = 100_000;
@@ -55,6 +60,9 @@ pub fn is_markdown(path: &Path) -> bool {
 pub struct Document {
     /// What the viewer lays out.
     parts: Vec<Part>,
+    /// Another one each time they are written, so that a click that is not over yet is not taken for
+    /// one on the link that is in the place of the old one now.
+    version: u64,
     pictures: Vec<Picture>,
     web: OnTheWeb,
     loader: Arc<Loader>,
@@ -130,6 +138,7 @@ impl Document {
     pub fn new(ctx: &egui::Context, loader: &Arc<Loader>, text: &str, origin: Origin) -> Self {
         let mut document = Self {
             parts: Vec::new(),
+            version: new_version(),
             pictures: Vec::new(),
             web: Default::default(),
             loader: loader.clone(),
@@ -273,6 +282,7 @@ impl Document {
             }
         });
         self.parts = parts.unwrap_or_else(|| source(text));
+        self.version = new_version();
         self.laid_out = None;
     }
 
@@ -328,7 +338,7 @@ impl Document {
                             ui.add_space(line);
                         }
                         // (`push_id` would also count the parts that were drawn before it)
-                        let id = egui::UiBuilder::new().id(ui.id().with(n));
+                        let id = egui::UiBuilder::new().id(ui.id().with((self.version, n)));
                         ui.scope_builder(id, |ui| {
                             // (one that is too wide would make more room for those below it)
                             ui.set_max_width(width);
@@ -384,6 +394,19 @@ impl Document {
     fn fill(&mut self, ui: &egui::Ui, sh: &mut Shared, all: bool) {
         let mut slots = self.loader.slots.lock().unwrap_or_else(|e| e.into_inner());
         let mut failed = false;
+        let wanted_px = |slot: &Slot| {
+            let shown = slot.size.map_or(ui.available_width(), |size| {
+                size.max_elem()
+                    .min(size.max_elem() * ui.available_width() / size.x.max(1.0))
+            });
+            (shown * ui.pixels_per_point()).ceil() as u32
+        };
+        let drawn = slots.iter().zip(&self.pictures);
+        let drawn = drawn.filter_map(|(slot, picture)| match &picture.state {
+            State::Ready(file) if slot.drawn => Some((file.size, wanted_px(slot))),
+            _ => None,
+        });
+        let halvings = halvings(&drawn.collect::<Vec<_>>(), PICTURES_LIMIT);
         for (slot, picture) in slots.iter_mut().zip(&mut self.pictures) {
             let drawn = std::mem::take(&mut slot.drawn);
             if all {
@@ -396,11 +419,7 @@ impl Document {
                 slot.texture = None;
                 continue;
             }
-            let shown = slot.size.map_or(ui.available_width(), |size| {
-                size.max_elem()
-                    .min(size.max_elem() * ui.available_width() / size.x.max(1.0))
-            });
-            let px = (shown * ui.pixels_per_point()).ceil() as u32;
+            let px = wanted_px(slot) >> halvings;
             match sh.assets.image(&file.path, file.modified, px) {
                 Asset::Ready { tex, .. } => {
                     if slot.texture.as_ref().map(|t| t.id()) != Some(tex.id()) {
@@ -428,6 +447,26 @@ impl Document {
             }
         }
     }
+}
+
+fn new_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How often the sides of pictures have to be halved to fit in `limit` bytes together. Each has its size and
+/// the pixels wanted for its longer side.
+fn halvings(pictures: &[([u32; 2], u32)], limit: usize) -> u32 {
+    let bytes = |halvings: u32| {
+        let bytes = |&([w, h], px): &([u32; 2], u32)| {
+            // (as the asset cache rounds it)
+            let side = (px >> halvings).clamp(64, 4096).next_power_of_two() as usize;
+            let [w, h] = [w, h].map(|n| n.max(1) as usize);
+            4 * side * (side * w.min(h) / w.max(h)).max(1)
+        };
+        pictures.iter().map(bytes).sum::<usize>()
+    };
+    (0..6).find(|n| bytes(*n) <= limit).unwrap_or(6)
 }
 
 impl Picture {
@@ -649,6 +688,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     let mut after_special = false;
     // Where the line with the last block starts, and up to where it was looked for.
     let (mut start, mut seen) = (0, 0);
+    let mut pictures = 0;
     while let Some((event, range)) = events.next() {
         let is_special = special(&event);
         if open == 0 && (last || !is_special && !after_special) {
@@ -657,7 +697,10 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
                 start = seen + at + 1;
             }
             seen = range.start;
-            if last || start >= parts[parts.len() - 1].0 + size.max(1) {
+            let from = parts[parts.len() - 1].0;
+            let is_full = start > from && pictures >= PART_PICTURES;
+            if last || is_full || start >= from + size.max(1) {
+                pictures = 0;
                 let heading = matches!(event, Event::Start(Tag::Heading { .. }));
                 let part = Part {
                     heading,
@@ -694,6 +737,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
                         name = name.or(Some(Default::default()));
                         quote |= open == 1;
                     }
+                    Tag::Image { .. } => pictures += 1,
                     Tag::List(_) => lists += 1,
                     Tag::Item => levels += lists - 1,
                     Tag::DefinitionListDefinition => definitions += 1,
@@ -865,11 +909,70 @@ fn has_other_pictures(text: &str) -> bool {
 }
 
 /// Whether the parser would be busy for long, because it goes through all open lists and quotes in each
-/// line, and fills up tables.
+/// line, through a paragraph again in each line of a link's title, and fills up tables.
 fn takes_long(text: &str) -> bool {
     let depths = text.split(['\n', '\r']).map(depth);
     let (lines, most) = depths.fold((0, 0), |(n, most), depth| (n + 1, most.max(depth)));
-    lines * most > LOOKS_LIMIT || cells(text) > CELLS_LIMIT
+    lines * most > LOOKS_LIMIT || cells(text) > CELLS_LIMIT || title_looks(text) > LOOKS_LIMIT
+}
+
+/// How many pieces the parser goes through at most to read the titles of links, as in `[a](b "title")`: at
+/// the end of each line it starts behind the `]` again. A title without an end goes on to that of the text.
+fn title_looks(text: &str) -> usize {
+    let (mut looks, mut pieces) = (0, 0);
+    // The pieces before the first link in this line and in each of the four before it. Between a link and its
+    // title there can be two ends of lines, which have two bytes each in some files.
+    let mut links = [None; 5];
+    for (at, pair) in text.as_bytes().windows(2).enumerate() {
+        match pair {
+            b"](" => links[0] = links[0].or(Some(pieces)),
+            [b'\n' | b'\r', _] => {
+                links.rotate_right(1);
+                links[0] = None;
+            }
+            _ => {}
+        }
+        pieces += pieces_at(pair[0]);
+        let first = links.iter().rev().flatten().next();
+        let starts = pair[0].is_ascii_whitespace() || matches!(pair[0], 0x0b | b'>');
+        if let (Some(first), true, b'"' | b'\'' | b'(') = (first, starts, pair[1]) {
+            looks += looks_in_title(&text.as_bytes()[at + 1..], pieces - first);
+        }
+    }
+    looks
+}
+
+/// The same for the title at the start of this text, with as many `pieces` between it and its link.
+fn looks_in_title(text: &[u8], pieces: usize) -> usize {
+    let mut pieces = pieces + pieces_at(text[0]);
+    let mut looks = 0;
+    // Whether the line is empty so far, and the paragraph over.
+    let (mut empty, mut over) = (false, false);
+    let mut escaped = false;
+    for (last, byte) in text.iter().zip(&text[1..]) {
+        if !escaped && (*byte == text[0] || (text[0], *byte) == (b'(', b')')) {
+            break;
+        }
+        escaped = *byte == b'\\' && !escaped;
+        if !over {
+            pieces += pieces_at(*byte);
+        }
+        if matches!(byte, b'\n' | b'\r') {
+            looks += pieces;
+            over |= empty && [*last, *byte] != *b"\r\n";
+            empty = true;
+        } else if !matches!(byte, b' ' | b'\t' | b'>') {
+            empty = false;
+        }
+    }
+    looks
+}
+
+/// How many pieces the parser makes at most of this byte and the words behind it. A long address is one.
+fn pieces_at(byte: u8) -> usize {
+    let is_in_word =
+        byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'\t' | b'+' | b'/' | b'=');
+    if is_in_word || !byte.is_ascii() { 0 } else { 2 }
 }
 
 /// How many cells the tables can have at most.
@@ -1510,6 +1613,158 @@ mod tests {
             ("a | b", 0),
         ] {
             assert_eq!(cells(text), most, "{text}");
+        }
+    }
+
+    #[test]
+    fn long_titles_of_links_are_shown_as_source() {
+        let shown = |text: &str| split_up(text, |_| None).is_some();
+        // The parser needed minutes for these.
+        let started = Instant::now();
+        for start in ["[a](u \"", "[a](u '", "[a](u (", "[a](\nu\n\"", "[a](<u>\""] {
+            for line in ["a\n", "a\r\n", "\\\"\\'\\)\n", "> a\n"] {
+                let lines = line.repeat(200_000 / line.len());
+                assert!(!shown(&format!("{start}{lines}x\")")), "{start}{line}");
+            }
+        }
+        // Each time, it goes through what is between the link and its title as well.
+        for title in ["\"", "'", "("] {
+            let lines = "a\n".repeat(3_000);
+            for address in [
+                "*_".repeat(100_000) + " ",
+                format!("<{}>", "*_".repeat(100_000)),
+                "\n> ".to_owned() + &"*_".repeat(100_000) + "\n> ",
+                "*_".repeat(100_000) + "\x0c",
+                "*_".repeat(100_000) + "\x0b",
+            ] {
+                assert!(!shown(&format!("> [a]({address}{title}{lines}x{title})")));
+            }
+        }
+        // It looks for the end of the title behind the paragraph, too.
+        let text = format!("[a](u \"{}\n{}", "*a ".repeat(20_000), "\n".repeat(60_000));
+        assert!(!shown(&text));
+        assert!(started.elapsed().as_secs() < 5);
+        // Many short ones are fine, and so is one without an end in a usual text.
+        assert!(shown(&"[a](u \"a\nb\") (a) 'b' \"c\"\n".repeat(9_000)));
+        let text = "A [link](u) \"with a line\nor two.\n\n".repeat(7);
+        assert!(shown(&(text + &"Some words.\n\n".repeat(15_000))));
+        let picture = "AB+/12".repeat(20_000);
+        let text = format!("![x](data:image/png;base64,{picture}==)\n\n'Tis a picture.\n");
+        assert!(shown(&(text + &"Some words.\n\n".repeat(9_000))));
+        for (text, looks) in [
+            // (the ends of the lines, and what is before each: two for all but words and spaces)
+            ("[a](u \"b\nc\")", 8),
+            ("[a](u \"b\nc\nd\")", 8 + 10),
+            ("[a](u \"b\r\nc\")", 8 + 10),
+            ("[a](u \"b\n\nc\nd\")", 8 + 10 + 10),
+            ("[a](u \"b\\\"\nc\")", 12),
+            ("[a](\r\nu\r\n'b\nc')", 16),
+            ("[a](u (b\nc)\nd", 8),
+            ("[a](u) (b\nc)", 10),
+            ("[a](u)\n\n\n\n\n(b\nc)", 0),
+            ("[a](u\"b\nc)", 0),
+            ("a \"b\nc\"", 0),
+            ("[a](u \"", 0),
+            ("[a](u*v \"b\nc\")", 10),
+            ("[a](u/+=v \"b\nc\")", 8),
+            ("[a](<u v>\"b\nc\")", 12),
+            ("[a](u\x0b\"b\nc\")", 10),
+            ("[a](u\x0c\"b\nc\")", 10),
+            ("[a](x](y) \"b\nc\")", 14),
+            ("[a](*\n[b](u \"b\nc\")", 18),
+        ] {
+            assert_eq!(title_looks(text), looks, "{text}");
+        }
+    }
+
+    /// Between the press and the release, the text can be written anew.
+    #[test]
+    fn a_click_never_opens_another_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = Origin::Folder(dir.path());
+        // The first part ends before the first link, unless the picture gets shorter.
+        let pad = "x".repeat(4_071);
+        let text =
+            format!("[pad]: {pad}\n\n![x](p.png)\n\n[A](https://a.test/)\n\n[B](https://b.test/)");
+        for is_new in [false, true] {
+            let ctx = egui::Context::default();
+            let loader = Loader::install(&ctx);
+            let mut document = Document::new(&ctx, &loader, &text, origin);
+            assert_eq!(document.parts.len(), 2);
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = frame(&ctx, 500.0, 0.0, |ui| {
+                    document.lay_out(ui, "x");
+                });
+            }
+            let at = texts.iter().find(|(text, _)| text == "A").unwrap().1 + vec2(3.0, 5.0);
+            let mut opened = Vec::new();
+            for pressed in [true, false] {
+                let button = egui::PointerButton::Primary;
+                let modifiers = Default::default();
+                let input = egui::RawInput {
+                    events: vec![
+                        egui::Event::PointerMoved(at),
+                        egui::Event::PointerButton {
+                            pos: at,
+                            button,
+                            pressed,
+                            modifiers,
+                        },
+                    ],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    document.lay_out(ui, "x");
+                });
+                output.textures_delta.clear();
+                for command in output.platform_output.commands {
+                    if let egui::OutputCommand::OpenUrl(open) = command {
+                        opened.push(open.url);
+                    }
+                }
+                let started = Instant::now();
+                while is_new && matches!(document.pictures[0].state, State::Loading) {
+                    assert!(started.elapsed().as_secs() < 20);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    document.take_found(&text, origin);
+                }
+            }
+            let usual = ["https://a.test/"];
+            assert_eq!(opened, if is_new { &[][..] } else { &usual[..] });
+        }
+    }
+
+    #[test]
+    fn very_many_pictures_do_not_fill_the_memory() {
+        // Those of a part are loaded together.
+        let lists: Vec<_> = (0..128)
+            .map(|n| format!("{} ![](https://x.test/{n}.png)\n\n", ["-", "+"][n % 2]))
+            .collect();
+        let mut number = 0;
+        let parts = split_up(&lists.concat(), |_| {
+            number += 1;
+            Some(number - 1)
+        });
+        let parts = parts.unwrap();
+        assert_eq!(parts.len(), 128 / PART_PICTURES);
+        let pictures = |part: &Part| part.text.matches(SCHEME).count();
+        assert!(parts.iter().all(|part| pictures(part) == PART_PICTURES));
+        // If there are too many in one, they are smaller.
+        let mb = 1024 * 1024;
+        let tall = ([1024, 4096], 4096);
+        for (pictures, limit, times) in [
+            (vec![], 0, 0),
+            (vec![tall; 16], 256 * mb, 0),
+            (vec![tall; 17], 256 * mb, 1),
+            (vec![tall; 128], 256 * mb, 2),
+            (vec![([4000, 1000], 2049); 16], 256 * mb, 0),
+            (vec![([4000, 1000], 2048); 16], 64 * mb, 0),
+            (vec![([4000, 1000], 2049); 16], 64 * mb, 1),
+            (vec![([0, 0], 0); 500], 256 * mb, 0),
+            (vec![([u32::MAX, u32::MAX], u32::MAX); 500], mb, 6),
+        ] {
+            assert_eq!(halvings(&pictures, limit), times, "{pictures:?}");
         }
     }
 
