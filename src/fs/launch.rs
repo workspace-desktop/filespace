@@ -690,13 +690,17 @@ pub fn all_apps() -> Vec<DesktopApp> {
     db().all.clone()
 }
 
-/// Drop the cached desktop entries / associations if they changed (e.g. after installing an app).
-fn refresh_apps() {
+/// Read the desktop entries and associations again if they changed, for example after an
+/// application was installed. That takes a moment.
+pub fn refresh_apps() {
     let known = lock(&DB).clone();
     // (without the lock: the window needs it for menus, and these files can be on a slow drive)
     let changed = |db: &Arc<AppDb>| db.sources.iter().any(|was| source(&was.0) != *was);
     if let Some(old) = known.filter(changed) {
-        lock(&DB).take_if(|db| Arc::ptr_eq(db, &old));
+        let new = Arc::new(load_db());
+        if let Some(db) = lock(&DB).as_mut().filter(|db| Arc::ptr_eq(db, &old)) {
+            *db = new;
+        }
     }
 }
 

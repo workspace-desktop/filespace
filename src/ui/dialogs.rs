@@ -1170,6 +1170,7 @@ fn open_with(
     let sess = session(ctx, id.with(paths), || OpenWithSession {
         apps: None,
         apps_pending: spawn_loader(ctx, "open-with", move || {
+            launch::refresh_apps();
             let mime = first_path.map(|p| launch::mime_of(&p)).unwrap_or_default();
             let apps = Arc::new(launch::apps_for_mime(&mime));
             (mime, apps)
@@ -1184,6 +1185,7 @@ fn open_with(
     let mut s = sess.lock();
     if *show_all && s.all_pending.is_none() {
         s.all_pending = Some(spawn_loader(ctx, "open-with-all", || {
+            launch::refresh_apps();
             Arc::new(launch::all_apps())
         }));
     }

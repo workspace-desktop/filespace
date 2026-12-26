@@ -831,3 +831,104 @@ fn only_a_click_runs_a_file() {
     assert_eq!(answers, [(true, false)]);
     assert!(app.popup.is_some());
 }
+
+#[test]
+fn open_with_knows_an_application_that_is_new() {
+    use egui::{Event, PointerButton, Pos2, pos2, vec2};
+    let Some(home) = own_home("open_with_knows_an_application_that_is_new") else {
+        return;
+    };
+    let (dir, apps) = (home.join("files"), home.join("data/applications"));
+    let file = dir.join("notes.txt");
+    for folder in [&dir, &apps] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    fs::write(&file, "one").unwrap();
+    let install = |name: &str| {
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec=editor %f\nMimeType=text/plain;\n"
+        );
+        fs::write(apps.join(format!("{name}.desktop")), entry).unwrap();
+    };
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir), false);
+    app.egui_fonts = true;
+    crate::ui::install_fonts(&ctx);
+    let mut time = 0.;
+    let mut frame = |events: Vec<Event>| -> Vec<(String, Pos2)> {
+        time += 0.3;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1100., 650.))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut window = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(&mut app, ui, &mut window));
+        output.textures_delta.clear();
+        let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                let center = t.visual_bounding_rect().center();
+                Some((t.galley.text().to_owned(), center))
+            }
+            _ => None,
+        });
+        texts.collect()
+    };
+    // draws frames until this text is there; returns where
+    let mut find = |text: &str, events: Vec<Event>| -> Pos2 {
+        let start = Instant::now();
+        let mut texts = frame(events);
+        loop {
+            if let Some((_, at)) = texts.iter().find(|(t, _)| t == text) {
+                return *at;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "{text}: {texts:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            texts = frame(vec![]);
+        }
+    };
+    let click = |pos, button| {
+        let press = |pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Default::default(),
+        };
+        vec![Event::PointerMoved(pos), press(true), press(false)]
+    };
+
+    // in the menu, which opens before `xdg-mime` has an answer
+    fs::write(home.join("slow-types"), "").unwrap();
+    let row = find("notes.txt", vec![]);
+    let mut quickest = Duration::MAX;
+    for new in ["First", "Second", "Third", "Fourth"] {
+        install(new);
+        let start = Instant::now();
+        let menu = find("Open With", click(row, PointerButton::Secondary));
+        if new != "First" {
+            // (of several, it names the default)
+            quickest = quickest.min(start.elapsed());
+            find(new, vec![Event::PointerMoved(menu)]);
+        } else {
+            find("First (default)", vec![Event::PointerMoved(menu)]);
+        }
+        // (it is gone after two more frames)
+        let outside = click(pos2(700., 600.), PointerButton::Primary);
+        for events in [outside, vec![], vec![]] {
+            find("notes.txt", events);
+        }
+    }
+    assert!(quickest < Duration::from_millis(450), "{quickest:?}");
+    // in the list to choose from, and in that of all applications
+    let menu = find("Open With", click(row, PointerButton::Secondary));
+    let others = find("Other Application\u{2026}", vec![Event::PointerMoved(menu)]);
+    install("Fifth");
+    find("Fifth", click(others, PointerButton::Primary));
+    install("Sixth");
+    let all = find("Show all applications", vec![]);
+    find("Sixth", click(all, PointerButton::Primary));
+}

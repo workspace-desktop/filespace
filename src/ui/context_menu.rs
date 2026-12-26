@@ -9,7 +9,7 @@
 
 use crate::commands::{Action, CommandId};
 use crate::fs::archive::{self, ArchiveFormat};
-use crate::fs::launch::{self, DesktopApp};
+use crate::fs::launch;
 use crate::fs::templates::TemplateNode;
 use crate::model::{GroupBy, SortKey, ViewMode};
 use crate::ui::{
@@ -19,9 +19,7 @@ use crate::ui::{
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::{Id, RichText, Ui};
 use egui_phosphor::regular as ph;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// Number of applications listed directly in "Open With ▸".
 const OPEN_WITH_TOP: usize = 6;
@@ -57,25 +55,6 @@ fn check_cmd(ui: &mut Ui, sh: &mut Shared, checked: bool, label: &str, id: Comma
     menu::command(ui, sh, Some(checked), label, id);
 }
 
-/// Applications for a MIME type, cached per type in egui temp memory (scanning .desktop files
-/// every frame would be far too slow).
-fn apps_for(ctx: &egui::Context, mime: &str) -> Arc<Vec<DesktopApp>> {
-    let id = Id::new("cockpit_ctx_open_with_cache");
-    let cached = ctx.data(|d| d.get_temp::<Arc<HashMap<String, Arc<Vec<DesktopApp>>>>>(id));
-    if let Some(v) = cached.as_ref().and_then(|m| m.get(mime)) {
-        return v.clone();
-    }
-    let apps = Arc::new(launch::apps_for_mime(mime));
-    let mut map: HashMap<String, Arc<Vec<DesktopApp>>> =
-        cached.map(|m| (*m).clone()).unwrap_or_default();
-    if map.len() > 64 {
-        map.clear();
-    }
-    map.insert(mime.to_string(), apps.clone());
-    ctx.data_mut(|d| d.insert_temp(id, Arc::new(map)));
-    apps
-}
-
 /// Cached MIME type per path (mime_of may read the file head).
 fn mime_for(ctx: &egui::Context, path: &Path) -> String {
     let id = Id::new("cockpit_ctx_mime").with(path);
@@ -104,7 +83,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let prev = ui
         .ctx()
         .data(|d| d.get_temp::<(u64, (Vec<PathBuf>, Option<PathBuf>))>(id));
-    match prev {
+    let just_opened = match prev {
         // shown last frame too: still the same menu
         Some((f, was)) if f + 1 >= frame => {
             if was != opened_for {
@@ -112,12 +91,14 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
                 return;
             }
             ui.ctx().data_mut(|d| d.insert_temp(id, (frame, was)));
+            false
         }
         _ => {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(id, (frame, opened_for)));
+            true
         }
-    }
+    };
     let n = targets.len();
     let cursor = tab
         .cursor_entry()
@@ -155,10 +136,17 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
 
     if all_files {
-        let first = files[0].clone();
-        let mime = mime_for(ui.ctx(), &first);
-        let apps = apps_for(ui.ctx(), &mime);
+        let mime = mime_for(ui.ctx(), &files[0]);
+        if just_opened {
+            // (this takes a moment, and is done when the pointer gets there)
+            let mime = mime.clone();
+            std::thread::spawn(move || {
+                launch::refresh_apps();
+                launch::apps_for_mime(&mime);
+            });
+        }
         Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
+            let apps = launch::apps_for_mime(&mime);
             for a in apps.iter().take(OPEN_WITH_TOP) {
                 let label = if a.is_default {
                     format!("{} (default)", a.name)
