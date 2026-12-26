@@ -1363,6 +1363,61 @@ mod smoke {
     }
 
     #[test]
+    fn a_dialog_is_not_higher_for_the_one_before_it() {
+        use crate::fs::launch::{Kind, ProgramStamp, Runnable};
+        use dialogs::Dialog;
+        let d = tmp("dialog-height");
+        let confirm = |text: &str| Dialog::Confirm {
+            title: "Close Tab".into(),
+            message: text.into(),
+            then: Action::Run(CommandId::CloseTab),
+            enter: true,
+        };
+        let message = |text: &str| Dialog::Message {
+            title: "Done".into(),
+            message: text.into(),
+        };
+        let run = |command: &str| Dialog::Run {
+            file: Runnable {
+                file: ProgramStamp {
+                    path: d.join("a.desktop"),
+                    dev: 0,
+                    ino: 0,
+                    ctime: 0,
+                    ctime_nsec: 0,
+                },
+                kind: Kind::Launcher(command.into()),
+                enable: false,
+            },
+            terminal: None,
+            remember: true,
+            just_opened: true,
+        };
+        // after a few frames in which nobody does anything
+        let height = |env: &mut Env, id: &str, mut dialog: Dialog| {
+            for _ in 0..3 {
+                env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dialog, sh, ws));
+            }
+            env.frame(vec![], |_, _, _| ());
+            let area = egui::AreaState::load(&env.ctx, egui::Id::new(id));
+            area.unwrap().size.unwrap().y
+        };
+        for id in ["cockpit_confirm", "cockpit_message", "cockpit_run"] {
+            let dialog = |text: &str| match id {
+                "cockpit_confirm" => confirm(text),
+                "cockpit_message" => message(text),
+                _ => run(text),
+            };
+            let alone = height(&mut Env::new(&d), id, dialog("short"));
+            let mut env = Env::new(&d);
+            let long = height(&mut env, id, dialog(&"long ".repeat(200)));
+            assert!(long > alone + 80.0, "{id}");
+            assert_eq!(height(&mut env, id, dialog("short")), alone, "{id}");
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn context_menus_render() {
         let d = tmp("ctx");
         let mut env = Env::new(&d);
