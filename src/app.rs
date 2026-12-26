@@ -1667,12 +1667,11 @@ impl CockpitApp {
             Action::Run(id) => self.run(ctx, id),
             Action::RunOnFiles(id) => {
                 let tab = self.ws.tab();
-                // (the last three are about to take it)
+                // (the last two are about to take it)
                 let taken = self.dialog_open(ctx)
                     || ctx.text_edit_focused()
                     || tab.rename.is_some()
                     || tab.focus_filter
-                    || tab.open_types
                     || matches!(tab.location_edit, Some((_, true)));
                 if !taken {
                     self.run(ctx, id);
