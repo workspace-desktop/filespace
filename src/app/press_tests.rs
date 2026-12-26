@@ -502,3 +502,51 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
         }
     }
 }
+
+/// The sizes change while Options is open: the Inspector goes to the bottom, where it had another one
+/// before, and the sidebar gives way in a smaller window.
+#[test]
+fn only_its_slider_changes_the_size_of_a_panel() {
+    let Some(profile) = own_profile("only_its_slider_changes_the_size_of_a_panel") else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    screen.app.cfg.show_inspector = true;
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::Options);
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    for (panel, size) in [("inspector-bottom", 250.), ("sidebar", 190.)] {
+        crate::ui::chrome::set_panel_size(&ctx, panel, size);
+    }
+    let mut slide = |name: &str| {
+        let bottom = crate::config::InspectorDock::Bottom;
+        screen.app.cfg.inspector_dock = bottom;
+        let Some(Popup::Options(options)) = &mut screen.app.popup else {
+            panic!("no options");
+        };
+        options.draft.inspector_dock = bottom;
+        options.search = name.into();
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let texts = screen.frame(vec![]);
+        let (_, unit) = texts.iter().rfind(|(text, _)| text == " px").unwrap();
+        for step in click(*unit + vec2(60., 0.)) {
+            screen.frame(step);
+        }
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        let cfg = &screen.app.cfg;
+        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+    };
+    let [zoom, sidebar, inspector] = slide("Default icon size");
+    assert_ne!(zoom, crate::config::Config::default().default_view.zoom);
+    assert_eq!([sidebar, inspector], [190., 250.]);
+    let [same, sidebar, inspector] = slide("Inspector size");
+    assert_eq!([same, sidebar], [zoom, 190.]);
+    assert_ne!(inspector, 250.);
+    let [same, sidebar, still] = slide("Sidebar width");
+    assert_eq!([same, still], [zoom, inspector]);
+    assert_ne!(sidebar, 190.);
+}
