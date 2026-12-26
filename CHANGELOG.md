@@ -102,6 +102,19 @@ First public version (0.1.0), not yet tagged.
   `x.rar` with `x.r00` and so on, and doesn't notice that an archive is damaged, and that counted as
   done. So did unrar-free, which is called `unrar` on some systems (Fedora has it by that name). It
   isn't used any more.
+- A compressed tar archive (`.tar.gz`, `.tar.xz` and so on) that is damaged is an error. `bsdtar`
+  doesn't compare what it extracts with the checksum in a `.tar.gz`, and sometimes stops before it
+  gets to the one in the others. So something wrong could come out, and that counted as done. Now
+  `gzip`, `xz`, `bzip2` or `zstd` reads all of it first.
+- A tar archive is an error if `bsdtar` can't read what it says about one of the files. That file was
+  just missing.
+- A ZIP without its end is an error, for example after a download that broke off. `bsdtar` extracted
+  it, but made small text files of the links, and that counted as done. If `bsdtar` doesn't find
+  the list of files in a ZIP that is whole, or doesn't know what kind of file one of them is,
+  `unzip` extracts it.
+- A RAR archive that is cut off exactly between two files is an error. `unrar` extracted the first
+  ones and said that all was well. (Not in the older format, RAR 4, which doesn't always say where
+  it ends.)
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
