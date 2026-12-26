@@ -1570,6 +1570,14 @@ impl CockpitApp {
                     file,
                 });
             }
+            Err(e) if alone && e == launch::NO_APP => {
+                self.egui_ctx.request_repaint();
+                self.prompts.push_back(Dialog::OpenWith {
+                    paths: vec![p.into()],
+                    show_all: true,
+                    filter: String::new(),
+                });
+            }
             Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),
         }
     }

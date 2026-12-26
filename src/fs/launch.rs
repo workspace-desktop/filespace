@@ -458,7 +458,7 @@ pub fn open_default(
     {
         Kind::Launcher(command)
     } else {
-        return open_with_desktop(&path.to_string_lossy()).map(|()| None);
+        return open_in_app(&path).map(|()| None);
     };
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     let m = open_regular_file(&path).map_err(failed)?.metadata();
@@ -531,14 +531,72 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
 }
 
 /// Open a script as the text it is: in the default application for its type, or else in the one for
-/// plain text. (On many desktops, `xdg-open` tries only the first, and then the web browser.)
+/// plain text.
 pub fn open_script(path: &Path) -> Result<(), String> {
     refresh_apps();
     let default = |mime: &str| apps_for_mime(mime).into_iter().find(|a| a.is_default);
     match default(&mime_of(path)).or_else(|| default("text/plain")) {
         Some(app) => launch_app(&app.id, &[path.to_path_buf()]),
-        None => open_with_desktop(&path.to_string_lossy()),
+        None => open_in_app(path),
     }
+}
+
+/// Why [`open_default`] could not open a file: it would have to know the application first.
+pub const NO_APP: &str = "no application is set up for files like this";
+
+/// Open a file in its default application.
+///
+/// `xdg-open` has the desktop do that, but only the desktops it knows. On others it tries just the
+/// applications for the very type, without a terminal if they need one, and then the web browser.
+/// So Cockpit looks for the application there.
+fn open_in_app(path: &Path) -> Result<(), String> {
+    if desktop_opens_files() {
+        return open_with_desktop(&path.to_string_lossy());
+    }
+    refresh_apps();
+    // (the default comes first)
+    let app = apps_for_mime(&content_type(path)).into_iter().next();
+    launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
+}
+
+fn desktop_opens_files() -> bool {
+    use crate::desktop::{Desktop, detect_desktop};
+    let name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    // (looks like GNOME, but has nothing of its own that opens files)
+    let cosmic = name.eq_ignore_ascii_case("COSMIC");
+    let known = matches!(
+        detect_desktop(),
+        Desktop::Gnome
+            | Desktop::Kde
+            | Desktop::Xfce
+            | Desktop::Cinnamon
+            | Desktop::Mate
+            | Desktop::Lxqt
+    );
+    known && !cosmic
+}
+
+/// The type of a file as the applications know it: by its name and what is in it.
+fn content_type(path: &Path) -> String {
+    const KEY: &str = "standard::content-type";
+    let args = ["info", "-a", KEY, "--"].map(OsStr::new);
+    let args = args.into_iter().chain([path.as_os_str()]);
+    let info = run_capture("gio", args, Duration::from_millis(500));
+    let mut lines = info.iter().flat_map(|text| text.lines());
+    let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
+    match found {
+        // The desktops only know the .tsx of a map editor, which is XML. Others are TypeScript.
+        Some("application/x-tiled-tsx") if !starts_with_tag(path) => "text/plain".into(),
+        Some(mime) => mime.to_owned(),
+        None => mime_of(path),
+    }
+}
+
+fn starts_with_tag(path: &Path) -> bool {
+    let mut start = Vec::new();
+    let file = open_regular_file(path);
+    let read = file.and_then(|f| f.take(SNIFF_BYTES).read_to_end(&mut start));
+    read.is_ok() && start.trim_ascii_start().starts_with(b"<")
 }
 
 /// Open a file or web address with the desktop's default application.
@@ -699,7 +757,11 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 /// Run a command with a timeout, returning trimmed stdout on success.
-fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+fn run_capture(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    timeout: Duration,
+) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -1814,7 +1876,9 @@ fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
         }
         i += 1;
     }
-    if canon.starts_with("text/") && !out.iter().any(|m| m == "text/plain") {
+    // (an empty file can become anything, most likely a text)
+    let text = canon.starts_with("text/") || canon == "application/x-zerosize";
+    if text && !out.iter().any(|m| m == "text/plain") {
         out.push("text/plain".into());
     }
     out
@@ -1826,7 +1890,7 @@ fn xdg_mime_default(mime: &str) -> Option<String> {
     }
     let v = run_capture(
         "xdg-mime",
-        &["query", "default", mime],
+        ["query", "default", mime],
         Duration::from_millis(500),
     )
     .filter(|s| s.ends_with(".desktop"));
@@ -1835,56 +1899,53 @@ fn xdg_mime_default(mime: &str) -> Option<String> {
 }
 
 fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
-    let chain = mime_chain(db, mime);
-    let installed = |id: &str| db.by_id.get(id).map(|&i| &db.entries[i]);
-    let removed = |m: &str, id: &str| db.mimeapps.removed.get(m).is_some_and(|s| s.contains(id));
+    let installed = |id: &String| db.by_id.get(id).map(|&i| &db.entries[i]);
+    let listed = |lists: &HashMap<String, Vec<String>>, m: &String| -> Vec<&AppEntry> {
+        let ids = lists.get(m).into_iter().flatten();
+        ids.filter_map(installed).collect()
+    };
+    let removed = |m: &String, id: &String| {
+        let list = db.mimeapps.removed.get(m);
+        list.is_some_and(|ids| ids.contains(id))
+    };
 
     let mut default: Option<&AppEntry> = None;
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.defaults.get(m)
-            && let Some(e) = ids.iter().find_map(|id| installed(id))
-        {
-            default = Some(e);
-            break;
+    let mut all: Vec<&AppEntry> = Vec::new();
+    for m in &mime_chain(db, mime) {
+        let chosen = listed(&db.mimeapps.defaults, m);
+        let mut apps = listed(&db.mimeapps.added, m);
+        let added = apps.len();
+        apps.extend(
+            db.entries
+                .iter()
+                .filter(|e| !e.no_display && e.mime_types.contains(m) && !removed(m, &e.id)),
+        );
+        apps[added..].sort_by_key(|e| e.name.to_lowercase());
+        // Like the desktops: an application for the very type goes before the user's choice for a
+        // more general one. Except for those in a terminal, which claim nearly every kind of text.
+        if default.is_none() {
+            let windows: Vec<_> = apps.iter().copied().filter(|e| !e.terminal).collect();
+            default = chosen.first().copied().or_else(|| match windows[..] {
+                [] | [_] => windows.first().copied(),
+                // the one that other programs take
+                [first, ..] => xdg_mime_default(m)
+                    .and_then(|id| installed(&id))
+                    .filter(|e| !e.terminal)
+                    .or(Some(first)),
+            });
         }
+        all.extend(chosen);
+        all.extend(apps);
     }
-    if default.is_none() {
-        default = xdg_mime_default(mime).and_then(|id| installed(&id));
-    }
+    let default = default.or_else(|| xdg_mime_default(mime).and_then(|id| installed(&id)));
 
-    let mut out: Vec<DesktopApp> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(e) = default {
-        seen.insert(e.id.clone());
-        out.push(e.to_app(true));
-    }
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.added.get(m) {
-            for id in ids {
-                if let Some(e) = installed(id)
-                    && seen.insert(e.id.clone())
-                {
-                    out.push(e.to_app(false));
-                }
-            }
-        }
-        let mut group: Vec<&AppEntry> = db
-            .entries
-            .iter()
-            .filter(|e| {
-                !e.no_display
-                    && e.mime_types.iter().any(|t| t == m)
-                    && !removed(m, &e.id)
-                    && !seen.contains(&e.id)
-            })
-            .collect();
-        group.sort_by_key(|a| a.name.to_lowercase());
-        for e in group {
-            seen.insert(e.id.clone());
-            out.push(e.to_app(false));
-        }
-    }
-    out
+    let mut seen: HashSet<&str> = HashSet::new();
+    let default = default.into_iter().map(|e| (e, true));
+    default
+        .chain(all.into_iter().map(|e| (e, false)))
+        .filter(|(e, _)| seen.insert(&e.id))
+        .map(|(e, is_default)| e.to_app(is_default))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2220,12 +2281,12 @@ mod tests {
 
     #[test]
     fn apps_order_default_first() {
-        let mk = |id: &str, name: &str, mimes: &[&str]| AppEntry {
+        let mk = |id: &str, name: &str, terminal, mimes: &[&str]| AppEntry {
             id: id.into(),
             name: name.into(),
             exec: "x %f".into(),
             icon: None,
-            terminal: false,
+            terminal,
             no_display: false,
             mime_types: s(mimes),
             file: PathBuf::new(),
@@ -2233,9 +2294,16 @@ mod tests {
         };
         let mut db = AppDb {
             entries: vec![
-                mk("b.desktop", "Bravo", &["text/plain"]),
-                mk("a.desktop", "Alpha", &["text/plain"]),
-                mk("r.desktop", "Rusty", &["text/x-rust"]),
+                mk("b.desktop", "Bravo", false, &["text/plain"]),
+                mk("a.desktop", "Alpha", false, &["text/plain"]),
+                mk("r.desktop", "Rusty", false, &["text/x-rust"]),
+                mk(
+                    "t.desktop",
+                    "Terminal",
+                    true,
+                    &["text/x-rust", "text/x-c", "a/b"],
+                ),
+                mk("u.desktop", "Under", true, &["a/b"]),
             ],
             ..Default::default()
         };
@@ -2245,16 +2313,37 @@ mod tests {
         db.mimeapps
             .defaults
             .insert("text/plain".into(), s(&["missing.desktop", "b.desktop"]));
-        let apps = compute_apps_for_mime(&db, "text/x-rust");
-        let ids: Vec<_> = apps.iter().map(|a| (a.id.as_str(), a.is_default)).collect();
-        assert_eq!(
-            ids,
-            vec![
-                ("b.desktop", true),
-                ("r.desktop", false),
-                ("a.desktop", false)
-            ]
-        );
+        // each application once, and the default is marked
+        let ids = |db: &AppDb, mime| -> String {
+            let apps = compute_apps_for_mime(db, mime);
+            let one = |a: &DesktopApp| match a.is_default {
+                true => format!("[{}]", &a.id[..1]),
+                false => a.id[..1].to_owned(),
+            };
+            apps.iter().map(one).collect::<Vec<_>>().join(" ")
+        };
+        // the one for the very type, then the user's choice for any text, if no window has it
+        assert_eq!(ids(&db, "text/x-rust"), "[r] t b a");
+        assert_eq!(ids(&db, "text/x-c"), "[b] t a");
+        // in a terminal only if there is nothing else, or by choice
+        assert_eq!(ids(&db, "a/b"), "t u");
+        let mut choose = |mime: &str, id| db.mimeapps.defaults.insert(mime.into(), s(&[id]));
+        choose("text/x-c", "t.desktop");
+        choose("a/b", "u.desktop");
+        assert_eq!(ids(&db, "text/x-c"), "[t] b a");
+        assert_eq!(ids(&db, "a/b"), "[u] t");
+        // the first one, if the user has made no choice
+        db.mimeapps.defaults.clear();
+        assert_eq!(ids(&db, "text/plain"), "[a] b");
+        // which can take an application from the list, or add one
+        let removed = HashSet::from(["a.desktop".to_owned()]);
+        db.mimeapps.removed.insert("text/plain".into(), removed);
+        db.mimeapps
+            .added
+            .insert("text/plain".into(), s(&["u.desktop"]));
+        assert_eq!(ids(&db, "text/plain"), "[b] u");
+        assert_eq!(ids(&db, "application/x-zerosize"), "[b] u");
+        assert_eq!(ids(&db, "c/d"), "");
     }
 
     #[test]

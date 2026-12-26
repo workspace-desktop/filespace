@@ -29,6 +29,10 @@ fn program() -> Vec<u8> {
 /// Runs the test `name` again in a process of its own, with a home folder, terminals, an `xdg-open`
 /// and applications for it alone. That process gets the folder.
 fn own_home(name: &str) -> Option<PathBuf> {
+    own_home_on("GNOME", name)
+}
+
+fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     const PROFILE: &str = "COCKPIT_TEST_PROGRAMS";
     if let Some(profile) = std::env::var_os(PROFILE) {
         return Some(profile.into());
@@ -39,10 +43,15 @@ fn own_home(name: &str) -> Option<PathBuf> {
     fs::create_dir(&bin).unwrap();
     let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
     let window = "touch ~/window-of-${0##*/}; shift; echo | \"$@\"";
+    let content = "[ \"$1\" = info ] && cat ~/content-type";
+    let usual = "case $3 in text/csv) echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
+        ("gio", content),
+        ("xdg-mime", usual),
         ("editor", opened),
         ("ide", opened),
+        ("another", opened),
         ("terminal", window),
         ("kitty", window),
         ("unknown", window),
@@ -62,6 +71,8 @@ fn own_home(name: &str) -> Option<PathBuf> {
         .env("HOME", home)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("TERMINAL", "terminal")
+        .env("XDG_CURRENT_DESKTOP", desktop)
+        .env_remove("DESKTOP_SESSION")
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
@@ -312,6 +323,104 @@ fn a_script_is_run_or_opened() {
     assert!(error.starts_with("No terminal emulator found"), "{error}");
     let mode = fs::metadata(&script).unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o644);
+}
+
+#[test]
+fn files_open_in_their_application_on_every_desktop() {
+    // (Cockpit looks for the application itself where `xdg-open` can't)
+    let desktops = [
+        ("Workspace", true),
+        ("sway", true),
+        ("COSMIC", true),
+        ("", true),
+        ("GNOME", false),
+        ("ubuntu:GNOME", false),
+        ("KDE", false),
+        ("XFCE", false),
+        ("X-Cinnamon", false),
+        ("MATE", false),
+        ("LXQt", false),
+    ];
+    let name = "files_open_in_their_application_on_every_desktop";
+    let Some(home) = desktops.iter().find_map(|(on, _)| own_home_on(on, name)) else {
+        return;
+    };
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap();
+    let own = desktops.contains(&(&*desktop, true));
+    let apps = home.join("data/applications");
+    fs::create_dir_all(&apps).unwrap();
+    for (name, more) in [
+        ("editor", ""),
+        (
+            "ide",
+            "MimeType=text/csv;text/x-log;application/x-tiled-tsx;\n",
+        ),
+        ("another", "MimeType=text/csv;text/x-log;\n"),
+        ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
+    ] {
+        let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
+        fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
+    }
+    let list = "[Default Applications]\ntext/plain=editor.desktop\n";
+    fs::write(apps.join("mimeapps.list"), list).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx, Some(home.clone()), false);
+
+    let file = |name: &str, content: &str| {
+        let path = home.join(name);
+        fs::write(&path, content).unwrap();
+        path
+    };
+    let files = [
+        // the usual editor instead of the one for the terminal, which says that it is for this
+        (file("main.rs", "fn"), "text/rust", "editor"),
+        // of several, the one that other programs take, or else the first
+        (file("table", "a,b"), "text/csv", "ide"),
+        (file("log", "one"), "text/x-log", "another"),
+        // TypeScript, and the tiles that the desktops take it for
+        (
+            file("app.tsx", "import"),
+            "application/x-tiled-tsx",
+            "editor",
+        ),
+        (
+            file("tiles.tsx", "\n<tileset"),
+            "application/x-tiled-tsx",
+            "ide",
+        ),
+        // known by its name, without `gio`
+        (file("notes.txt", ""), "", "editor"),
+    ];
+    let model = file("model.xyz", "\0");
+    let content_type = home.join("content-type");
+    let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
+    for (path, content, by) in &files {
+        let info = format!("uri: file:///\n  standard::content-type: {content}\n");
+        match *content {
+            "" => fs::remove_file(&content_type).unwrap(),
+            _ => fs::write(&content_type, info).unwrap(),
+        }
+        app.open_file(path, true);
+        let by = if own { by } else { "xdg-open" };
+        assert_eq!(opened(by).as_deref(), path.to_str(), "{by}, {desktop}");
+    }
+    // Without an application for it, the user chooses one. Several files at once just say so.
+    for alone in [true, false] {
+        app.open_file(&model, alone);
+        if !own {
+            assert_eq!(opened("xdg-open").as_deref(), model.to_str());
+        }
+        app.next_prompt();
+        let chooses = match app.popup.take() {
+            Some(Popup::Dialog(Dialog::OpenWith {
+                paths, show_all, ..
+            })) => paths == [model.clone()] && show_all,
+            _ => false,
+        };
+        assert_eq!(chooses, own && alone, "{desktop}");
+        assert_eq!(app.toasts.len(), usize::from(own && !alone), "{desktop}");
+        app.toasts.clear();
+    }
 }
 
 #[test]
