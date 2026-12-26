@@ -1994,7 +1994,12 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
                 [] | [_] => windows.first().copied(),
                 // the one that other programs take
                 [first, ..] => {
-                    let usual = xdg_mime_default(db, m);
+                    // (`xdg-mime` knows a type only by the names that the applications use)
+                    let others = db.aliases.iter().filter(|(_, real)| *real == m);
+                    let mut others: Vec<_> = others.map(|(name, _)| name).collect();
+                    others.sort();
+                    let mut names = std::iter::once(m).chain(others);
+                    let usual = names.find_map(|name| xdg_mime_default(db, name));
                     let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
                     usual.or(Some(first))
                 }
@@ -2442,6 +2447,28 @@ mod tests {
         // or that other programs take, if it is one of these
         for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
             lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
+        // which can know the type only by one of its other names
+        let names = [
+            ("x/pack", "x/zip"),
+            ("x/zipped", "x/zip"),
+            ("x/novel", "x/book"),
+        ];
+        for (name, real) in names {
+            db.aliases.insert(name.into(), real.into());
+        }
+        lock(&db.xdg_defaults).insert("x/novel".into(), Some("h.desktop".into()));
+        for (known, listed) in [
+            ([None, None, Some("h.desktop")], "[h] z"),
+            ([None, Some("z.desktop"), Some("h.desktop")], "[z]"),
+            ([Some("z.desktop"), Some("h.desktop"), None], "[z]"),
+            ([None, None, None], "[z]"),
+        ] {
+            for (name, program) in ["x/zip", "x/pack", "x/zipped"].into_iter().zip(known) {
+                let program = program.map(str::to_owned);
+                lock(&db.xdg_defaults).insert(name.into(), program);
+            }
             assert_eq!(ids(&db, "x/zip"), listed);
         }
         // one that the user added goes before those that name the type themselves
