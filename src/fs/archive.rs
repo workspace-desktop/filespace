@@ -684,14 +684,14 @@ fn kind_inside(file: &File) -> Option<Kind> {
 
 /// How it is compressed, and with which program.
 fn compression(file: &File) -> Option<(&'static str, Comp)> {
-    // (a plain tar starts with the name of its first file, which can look like any of these)
-    if start_of::<262>(file).ends_with(b"ustar") {
-        return None;
-    }
+    // (a plain tar starts with the name of its first file, which can look like something from bzip2)
+    let is_tar = || start_of::<262>(file).ends_with(b"ustar");
     match &start_of::<10>(file) {
         [0x1f, 0x8b, ..] => Some(("gzip", Comp::Gz)),
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Some(("xz", Comp::Xz)),
-        [b'B', b'Z', b'h', _, b'1', b'A', b'Y', b'&', b'S', b'Y'] => Some(("bzip2", Comp::Bz2)),
+        [b'B', b'Z', b'h', _, b'1', b'A', b'Y', b'&', b'S', b'Y'] if !is_tar() => {
+            Some(("bzip2", Comp::Bz2))
+        }
         // (it can start with something to skip)
         [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
             Some(("zstd", Comp::Zst))
@@ -5116,6 +5116,18 @@ mod tests {
                     let e = extract(&tools, &a, &no).unwrap_err();
                     assert!(e.starts_with("gone: "), "{e}");
                 }
+            }
+            // The name in a file from gzip can have the mark of a tar in the place where a tar has it.
+            if let Some(gzip) = &all.gzip {
+                let mut named = pack(gzip);
+                named[3] = 8;
+                named.splice(10..10, [&[b'x'; 247][..], b"ustar\0"].concat());
+                write("a.tar.gz", &named);
+                assert_eq!(extract(&tools, "a.tar.gz", &no), Ok(()), "{tool}");
+                *named.last_mut().unwrap() ^= 1;
+                write("a.tar.gz", &named);
+                let e = extract(&tools, "a.tar.gz", &no).unwrap_err();
+                assert!(e.starts_with("“a.tar.gz” is damaged"), "{tool}: {e}");
             }
             // Reading this takes up to 2 GB of memory. That is too much for them, but nothing is damaged.
             let block = ((files.len() << 3) | 1).to_le_bytes();
