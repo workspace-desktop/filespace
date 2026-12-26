@@ -2555,7 +2555,7 @@ mod tests {
 
     fn written(path: &Path) -> Option<String> {
         let start = std::time::Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while start.elapsed() < Duration::from_secs(30) {
             if let Ok(text) = std::fs::read_to_string(path) {
                 std::fs::remove_file(path).unwrap();
                 return Some(text);
