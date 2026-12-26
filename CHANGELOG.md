@@ -91,6 +91,8 @@ First public version (0.1.0), not yet tagged.
 - Copies from an NFS 4 drive with access lists no longer end with a warning for each file, only for
   those whose list says more than their permissions.
 - Nothing stays behind when Compress is canceled. `zip` used to leave an unfinished file in the folder.
+  On a drive where everyone can write to every folder, nobody else can make it overwrite one of your
+  files, or copy one into the archive.
 - A huge record in the Trash of a shared drive no longer fills the memory.
 - If a move to another drive could not remove all of the original, Undo says that it leaves this
   item where it is. It used to report success, or to undo the operation before.

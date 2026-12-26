@@ -401,8 +401,8 @@ fn compress_with(
             format.extension()
         ));
     }
-    // The archive is made in a folder of its own, because some programs make other files beside it, which
-    // stay if they are killed. Where the user can't make or use one, the archive has the hidden name.
+    // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
+    // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
     let made = make_temp_dir(dest_dir, dest_name, 0o700);
     let own = made.clone().and_then(|tmp| {
         let own = super::ops_ident::made_dir(&tmp);
@@ -415,11 +415,11 @@ fn compress_with(
     let mut plans = compress_plans(tools, format, &archive, &names);
     plans.retain_mut(|plan| {
         plan.cwd = Some(parent.clone());
-        let Ok((folder, _)) = &own else {
-            return plan.open_output(&archive);
-        };
-        plan.files = vec![folder.as_raw_fd()];
-        true
+        let is_open = plan.open_output(&archive);
+        if let (false, Ok((folder, _))) = (is_open, &own) {
+            plan.files = vec![folder.as_raw_fd()];
+        }
+        is_open || own.is_ok()
     });
     if plans.is_empty()
         && let Err(e) = &own
@@ -444,8 +444,12 @@ fn compress_with(
     if let Ok((_, made)) = &own {
         remove_temp_dir(&tmp, *made);
     }
-    let hidden = tmp.file_name().unwrap_or(dest_name).to_string_lossy();
-    result.map_err(|e| e.replace(&*hidden, &dest_name.to_string_lossy()))
+    // (errors are about the name that was asked for)
+    let name = archive.file_name().unwrap_or(dest_name).to_string_lossy();
+    result.map_err(|e| match e.strip_prefix(&*name) {
+        Some(why) => format!("{}{why}", dest_name.to_string_lossy()),
+        None => e,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1182,14 +1186,16 @@ impl Plan {
         self.stdout = Some(f.to_path_buf());
         self
     }
-    /// Open the file `out`, which is one of the arguments, for the program. In a folder others can write to,
-    /// that name can lead to another file by the time the program opens it. Returns whether the program can
-    /// do that: 7-Zip can't, and copies what is in an archive that it finds there.
+    /// Open the file `out`, which is one of the arguments, for the program. In a folder others can write to
+    /// (on some drives, that is every folder), that name can lead to another file by the time the program opens
+    /// it. Returns whether the program can do that: 7-Zip can't.
     fn open_output(&mut self, out: &Path) -> bool {
+        let in_the_way = |dir: &PathBuf| fs::metadata(dir.join("-")).is_ok_and(|m| !m.is_file());
         let opened = match self.tool().as_str() {
             "7z" | "7zz" | "7za" => return false,
-            // (it fills up what it writes to "-" with zeros)
+            // These fill up what they write to "-" with zeros, tar only if there is a folder of that name.
             "bsdtar" => "/dev/stdout",
+            "tar" if self.cwd.iter().any(in_the_way) => "/dev/stdout",
             _ => "-",
         };
         let arg = self.argv.iter_mut().find(|arg| **arg == *out);
@@ -1307,6 +1313,8 @@ fn compress_plans(
         p
     };
     let mut v = Vec::new();
+    // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there.
+    let fresh = s("-up0q0");
     let tar_flag = |f: ArchiveFormat| match f {
         ArchiveFormat::TarGz => Some((s("-z"), Comp::Gz)),
         ArchiveFormat::TarXz => Some((s("-J"), Comp::Xz)),
@@ -1327,7 +1335,7 @@ fn compress_plans(
             if let Some(z) = &tools.sevenz {
                 v.push(with_names(Plan::new(
                     z,
-                    &[s("a"), s("-tzip"), s("-y"), s("-bd"), s("-bb0"), o],
+                    &[s("a"), s("-tzip"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
                 )));
             }
         }
@@ -1335,7 +1343,7 @@ fn compress_plans(
             if let Some(z) = &tools.sevenz {
                 v.push(with_names(Plan::new(
                     z,
-                    &[s("a"), s("-t7z"), s("-y"), s("-bd"), s("-bb0"), o],
+                    &[s("a"), s("-t7z"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
                 )));
             }
             if let Some(b) = &tools.bsdtar {
@@ -2006,6 +2014,8 @@ mod tests {
             fs::write(src.join("photos/sub/b.jpg"), "B").unwrap();
             fs::write(src.join("-dash.txt"), "D").unwrap();
             fs::write(src.join("notes.txt"), "N").unwrap();
+            // (tar takes "-" for its output, but looks at this one)
+            fs::create_dir(src.join("-")).unwrap();
 
             // one folder → the folder itself comes out, unique on repeat
             let arc = compress(
@@ -2755,60 +2765,65 @@ mod tests {
         fs::create_dir(&out).unwrap();
         fs::create_dir(&private).unwrap();
         fs::write(&file, "x").unwrap();
-        let compress = |tools: &Tools, cancel: &AtomicBool| {
-            let dest = out.join("a.zip");
-            compress_with(
-                tools,
-                std::slice::from_ref(&file),
-                &dest,
-                ArchiveFormat::Zip,
-                cancel,
-            )
+        let compress = |tools: &Tools, format: ArchiveFormat, cancel: &AtomicBool| {
+            let dest = out.join(format!("a{}", format.extension()));
+            compress_with(tools, std::slice::from_ref(&file), &dest, format, cancel)
         };
         let no = AtomicBool::new(false);
+        // 7-Zip opens the archive (here `$to`) by its name.
+        let sevenz = |script: &str| {
+            let find = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done";
+            program(&d, "7z", &format!("{find}\n{script}"))
+        };
 
-        // One program fails. The next one finds nothing of it, and what it adds itself goes as well.
+        // One program fails. The next one finds nothing of it, and what 7-Zip adds itself goes as well.
         let mut tools = Tools {
-            bsdtar: program(
-                &d,
-                "bsdtar",
-                "echo part | tee \"$5\" > \"$5.other\"\nexit 1",
-            ),
-            zip: program(
-                &d,
-                "zip",
-                "before=$(ls -A \"${4%/*}\")\necho \"before: $before\" | tee \"$4\" > \"$4.other\"",
+            bsdtar: program(&d, "bsdtar", "echo part; exit 1"),
+            sevenz: sevenz(
+                "before=$(ls -A \"${to%/*}\")\necho \"before: $before\" | tee \"$to\" > \"$to.other\"",
             ),
             ..Default::default()
         };
-        assert_eq!(compress(&tools, &no), Ok(out.join("a.zip")));
+        assert_eq!(
+            compress(&tools, ArchiveFormat::Zip, &no),
+            Ok(out.join("a.zip"))
+        );
         assert_eq!(fs::read_to_string(out.join("a.zip")).unwrap(), "before: \n");
+        assert_eq!(names(&out), ["a.zip"]);
+        tools.sevenz = sevenz("echo part | tee \"$to\" > \"$to.other\"; exit 2");
+        tools.bsdtar = program(&d, "bsdtar", "echo before: $(ls -A \"$d\"/out/.a.*)");
+        assert_eq!(
+            compress(&tools, ArchiveFormat::SevenZ, &no),
+            Ok(out.join("a.7z"))
+        );
+        let made = fs::read_to_string(out.join("a.7z")).unwrap();
+        assert_eq!(made, "before: archive.7z\n");
+        fs::remove_file(out.join("a.7z")).unwrap();
         assert_eq!(names(&out), ["a.zip"]);
 
         // Someone else puts a link in the place of the folder.
-        tools.zip = program(
-            &d,
-            "zip",
+        tools.bsdtar = None;
+        tools.sevenz = sevenz(
             "tmp=$(echo \"$d\"/out/.a.zip.cockpit-*)\n\
              mv \"$tmp\" \"$d/moved\" && ln -s \"$d/private\" \"$tmp\"\n\
-             echo new > \"$4\"; ls -A \"$d/private\" > \"$d/seen\"",
+             echo new > \"$to\"; ls -A \"$d/private\" > \"$d/seen\"",
         );
         let link = |name: &&String| name.contains(".cockpit-");
-        assert_eq!(compress(&tools, &no), Ok(out.join("a (2).zip")));
+        assert_eq!(
+            compress(&tools, ArchiveFormat::Zip, &no),
+            Ok(out.join("a (2).zip"))
+        );
         assert_eq!(fs::read_to_string(out.join("a (2).zip")).unwrap(), "new\n");
         assert_eq!(fs::read_to_string(d.join("seen")).unwrap(), "");
         assert!(names(&private).is_empty() && names(&d.join("moved")).is_empty());
         fs::remove_file(out.join(names(&out).iter().find(link).unwrap())).unwrap();
 
         // It is canceled, and a server still makes files that the program had asked for.
-        tools.bsdtar = None;
-        tools.zip = program(
-            &d,
-            "zip",
+        tools.sevenz = sevenz(
             "setsid sh -c 'while kill -0 $0; do :; done\n\
              n=0; while [ $n -lt 300 ]; do : > \"$1/$n\" || exit; n=$((n+1)); done' \\\n\
-             $$ \"${4%/*}\" 2> /dev/null &\n\
-             echo part > \"$4\"; : > \"$d/started\"; sleep 60",
+             $$ \"${to%/*}\" 2> /dev/null &\n\
+             echo part > \"$to\"; : > \"$d/started\"; sleep 60",
         );
         let cancel = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -2819,7 +2834,8 @@ mod tests {
                 }
                 cancel.store(true, Ordering::Relaxed);
             });
-            assert_eq!(compress(&tools, &cancel), Err(CANCELED.into()));
+            let canceled = compress(&tools, ArchiveFormat::Zip, &cancel);
+            assert_eq!(canceled, Err(CANCELED.into()));
         });
         assert_eq!(names(&out), ["a (2).zip", "a.zip"]);
         fs::remove_dir_all(&d).unwrap();
@@ -2836,6 +2852,8 @@ mod tests {
         }
         each
     }
+
+    const NEEDS_ONE: &str = "Permission denied (os error 13). 7-Zip needs one";
 
     /// Is 7-Zip the only one of these that makes such an archive?
     fn needs_7z(tools: &Tools, format: ArchiveFormat) -> bool {
@@ -2877,8 +2895,7 @@ mod tests {
                     continue;
                 }
                 if needs_7z(&tools, format) {
-                    let message = "Permission denied (os error 13). 7-Zip needs one";
-                    assert!(archive.is_err_and(|e| e.contains(message)));
+                    assert!(archive.is_err_and(|e| e.contains(NEEDS_ONE)));
                     continue;
                 }
                 assert_eq!(archive, Ok(out.join(&name)));
@@ -2927,7 +2944,8 @@ mod tests {
         // While one of these runs, someone else puts a link in the place of the archive. Then it opens what it
         // was told to, as the real ones do. In the end, it can fail.
         let script = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done\n\
-                      case $to in \"$d\"*) name=$to;; *) name=$(echo \"$d\"/out/.a.*);; esac\n\
+                      open=$(ls -d \"$d\"/out/.a.* \"$d\"/out/.a.*/* 2> /dev/null | tail -n 1)\n\
+                      case $to in -|/dev/stdout) name=$open;; *) name=$to;; esac\n\
                       mv \"$name\" \"$d/out/moved\"; ln -s \"$d/private\" \"$name\"\n\
                       [ \"$to\" = - ] || exec > \"$to\"\n\
                       echo new; [ ! -e \"$d/fail\" ]";
@@ -2938,6 +2956,50 @@ mod tests {
             sevenz: program(&d, "7z", "touch \"$d/started\""),
             ..available_tools().clone()
         };
+        let with_links = |has_folder: bool| {
+            let mut links = links.clone();
+            links.sevenz.take_if(|_| has_folder);
+            for fails in [false, true] {
+                if fails {
+                    fs::write(d.join("fail"), "").unwrap();
+                }
+                let together = [("all", links.clone())];
+                for (name, tools) in each_alone(&links).into_iter().chain(together) {
+                    for format in ArchiveFormat::ALL {
+                        if !tools.can_compress(format) {
+                            continue;
+                        }
+                        let to = format!("a{}", format.extension());
+                        let error = compress(&tools, &to, format).unwrap_err();
+                        if needs_7z(&tools, format) {
+                            assert!(error.contains(NEEDS_ONE));
+                            assert!(!d.join("started").exists());
+                            continue;
+                        }
+                        let message = match fails {
+                            false => format!("{to}: Another item has taken its place"),
+                            true => "failed (exit code 1)".into(),
+                        };
+                        assert!(error.ends_with(&message), "{name}: {error}");
+                        // the link isn't the archive, and it isn't ours either
+                        assert_eq!(fs::read_to_string(&private).unwrap(), "private");
+                        let mut left = names(&out);
+                        if !has_folder {
+                            let link = out.join(left.remove(0));
+                            assert_eq!(fs::read_link(&link).unwrap(), private);
+                            fs::remove_file(link).unwrap();
+                        }
+                        assert_eq!(left, ["moved"], "{name}");
+                        let moved = out.join("moved");
+                        assert_eq!(fs::read_to_string(&moved).unwrap(), "new\n", "{name}");
+                        fs::remove_file(moved).unwrap();
+                    }
+                }
+            }
+            fs::remove_file(d.join("fail")).unwrap();
+        };
+        // on some drives, everyone can write to every folder
+        with_links(true);
         let made = std::thread::scope(|scope| {
             let thread = scope.spawn(|| {
                 // Landlock takes the right to make folders from this thread, and from what it starts.
@@ -2951,47 +3013,21 @@ mod tests {
                     return None;
                 }
                 assert!(fs::create_dir(d.join("no")).is_err());
+                with_links(false);
                 let mut made = vec![];
-                for (all, real, fails) in [
-                    (&links, false, false),
-                    (&links, false, true),
-                    (available_tools(), true, false),
-                ] {
-                    if fails {
-                        fs::write(d.join("fail"), "").unwrap();
-                    }
-                    let together = [("all", all.clone())];
-                    for (name, tools) in each_alone(all).into_iter().chain(together) {
-                        for format in ArchiveFormat::ALL {
-                            if !tools.can_compress(format) {
-                                continue;
-                            }
-                            let to = if real { name } else { "a" };
-                            let to = format!("{to}{}", format.extension());
-                            let archive = compress(&tools, &to, format);
-                            if needs_7z(&tools, format) {
-                                let message = "Permission denied (os error 13). 7-Zip needs one";
-                                assert!(archive.is_err_and(|e| e.contains(message)));
-                                continue;
-                            }
-                            if real {
-                                made.push(archive.unwrap());
-                                continue;
-                            }
-                            // the link isn't the archive, and it isn't ours either
-                            let error = archive.unwrap_err();
-                            let message = match fails {
-                                false => format!("{to}: Another item has taken its place"),
-                                true => "failed (exit code 1)".into(),
-                            };
-                            assert!(error.ends_with(&message), "{name}: {error}");
-                            let [link, moved] = names(&out).try_into().unwrap();
-                            let [link, moved] = [link, moved].map(|name| out.join(name));
-                            assert_eq!(fs::read_link(&link).unwrap(), private);
-                            assert_eq!(fs::read_to_string(&private).unwrap(), "private");
-                            assert_eq!(fs::read_to_string(&moved).unwrap(), "new\n", "{name}");
-                            fs::remove_file(moved).unwrap();
-                            fs::remove_file(link).unwrap();
+                let all = available_tools();
+                let together = [("all", all.clone())];
+                for (name, tools) in each_alone(all).into_iter().chain(together) {
+                    for format in ArchiveFormat::ALL {
+                        if !tools.can_compress(format) {
+                            continue;
+                        }
+                        let to = format!("{name}{}", format.extension());
+                        let archive = compress(&tools, &to, format);
+                        if needs_7z(&tools, format) {
+                            assert!(archive.unwrap_err().contains(NEEDS_ONE));
+                        } else {
+                            made.push(archive.unwrap());
                         }
                     }
                 }
@@ -3007,7 +3043,6 @@ mod tests {
             eprintln!("skipped: no Landlock");
             return;
         };
-        assert!(!d.join("started").exists(), "7-Zip");
         assert_eq!(names(&out).len(), made.len());
         for archive in made {
             let back = super::extract(&archive, None, &d, &no).unwrap();
@@ -3025,6 +3060,42 @@ mod tests {
             assert_eq!(error, "b.zip: Permission denied (os error 13)");
         }
         fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 7-Zip opens the archive by its name, which someone else may have given to a link by then.
+    #[test]
+    fn nothing_of_an_archive_that_is_there_gets_into_a_new_one() {
+        let tools = Tools {
+            sevenz: available_tools().sevenz.clone(),
+            ..Default::default()
+        };
+        let d = tmpdir("planted");
+        for name in ["private", "mine"] {
+            fs::write(d.join(name), name).unwrap();
+        }
+        let no = AtomicBool::new(false);
+        for format in [ArchiveFormat::Zip, ArchiveFormat::SevenZ] {
+            let make = |out: &Path, name: &str| {
+                let plans = compress_plans(&tools, format, out, &[name.into()]);
+                for plan in plans {
+                    run_tool(&plan.cwd(&d), &no).unwrap();
+                }
+            };
+            let named = |name: &str| d.join(format!("{name}{}", format.extension()));
+            let [private, archive, out] = ["private", "archive", "out"].map(named);
+            make(&private, "private");
+            let Ok(before) = fs::read(&private) else {
+                eprintln!("skipped: no 7-Zip");
+                break;
+            };
+            std::os::unix::fs::symlink(&private, &archive).unwrap();
+            make(&archive, "mine");
+            assert!(fs::read(&private).unwrap() == before);
+            fs::create_dir(&out).unwrap();
+            let back = super::extract(&archive, None, &out, &no);
+            assert_eq!(back, Ok(out.join("mine")), "{format:?}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
