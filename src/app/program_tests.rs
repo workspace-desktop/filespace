@@ -356,7 +356,7 @@ fn files_open_in_their_application_on_every_desktop() {
         ("editor", ""),
         (
             "ide",
-            "MimeType=text/csv;text/x-log;application/x-tiled-tsx;\n",
+            "MimeType=text/csv;text/x-log;text/vnd.trolltech.linguist;\n",
         ),
         (
             "another",
@@ -395,27 +395,13 @@ fn files_open_in_their_application_on_every_desktop() {
         // of several, the one that other programs take, or else the first
         (file("table", "a,b"), "text/csv", "ide"),
         (file("log", "one"), "text/x-log", "another"),
-        // TypeScript, and the tiles that the desktops take it for
+        // TypeScript, and the translation that the desktops take it for
         (
-            file("app.tsx", "import"),
-            "application/x-tiled-tsx",
+            file("app.ts", "import"),
+            "text/vnd.trolltech.linguist",
             "editor",
         ),
-        (
-            file("box.tsx", "<T,>(x: T) => x"),
-            "application/x-tiled-tsx",
-            "editor",
-        ),
-        (
-            file("tiles.tsx", "\n<tileset"),
-            "application/x-tiled-tsx",
-            "ide",
-        ),
-        (
-            file("more.tsx", "\u{feff}<?xml"),
-            "application/x-tiled-tsx",
-            "ide",
-        ),
+        (file("de.ts", "<?xml"), "text/vnd.trolltech.linguist", "ide"),
         // the user or the application calls the type by its other name
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),

@@ -607,28 +607,34 @@ fn desktop_opens_files() -> bool {
 /// The type of a file as the applications know it: by its name and what is in it.
 fn content_type(path: &Path) -> String {
     const KEY: &str = "standard::content-type";
+    if is_other_text(path) {
+        return "text/plain".into();
+    }
     let args = ["info", "-a", KEY, "--"].map(OsStr::new);
     let args = args.into_iter().chain([path.as_os_str()]);
     let info = run_capture("gio", args, Duration::from_millis(500));
     let mut lines = info.iter().flat_map(|text| text.lines());
     let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
-    match found {
-        // The desktops only know the .tsx of a map editor, which is XML. Others are TypeScript.
-        Some("application/x-tiled-tsx") if !is_tileset(path) => "text/plain".into(),
-        Some(mime) => mime.to_owned(),
-        None => mime_of(path),
-    }
+    found.map_or_else(|| mime_of(path), str::to_owned)
 }
 
-/// Whether the file starts like the XML of a tileset. (TypeScript can start with a `<`, too.)
-fn is_tileset(path: &Path) -> bool {
+/// Whether the file is a text whose name the desktops only know for something else: TypeScript for
+/// translations and maps (which are XML) or videos, `go.mod` for music, `.mdx` pages for games, keys
+/// (`.key`, `.pub`) for presentations and publications, and `.ks` settings for a store of keys.
+fn is_other_text(path: &Path) -> bool {
+    const NAMES: &[&str] = &["key", "ks", "mdx", "mod", "mts", "pub", "ts", "tsx"];
+    const XML: &[&[u8]] = &[b"<?xml", b"<!DOCTYPE TS", b"<TS", b"<tileset"];
+    let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if !NAMES.iter().any(|name| ending == *name) || !sniff_text(path) {
+        return false;
+    }
     let mut start = Vec::new();
     let file = open_regular_file(path);
     let read = file.and_then(|f| f.take(SNIFF_BYTES).read_to_end(&mut start));
     // (it may have a mark for the order of bytes)
     let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start);
     let start = start.trim_ascii_start();
-    read.is_ok() && (start.starts_with(b"<?xml") || start.starts_with(b"<tileset"))
+    read.is_ok() && !XML.iter().any(|xml| start.starts_with(xml))
 }
 
 /// Open a file or web address with the desktop's default application.
@@ -2433,6 +2439,44 @@ mod tests {
             lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
             assert_eq!(ids(&db, "x/zip"), listed);
         }
+    }
+
+    #[test]
+    fn texts_are_told_from_other_files_with_their_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, content, text) in [
+            ("app.ts", &b"import { a } from \"b\";"[..], true),
+            ("APP.TS", b"const x = 1;", true),
+            ("new.ts", b"", true),
+            ("de.ts", b"<?xml version=\"1.0\"?>\n<!DOCTYPE TS>", false),
+            ("old.ts", b"<!DOCTYPE TS><TS>", false),
+            ("short.ts", b"\n<TS version=\"2.1\">", false),
+            ("film.ts", b"G@\0\x10\0\0\xb0\r", false),
+            ("app.mts", b"export {}", true),
+            ("film.mts", b"\0\0\0\0G@", false),
+            ("app.tsx", b"import", true),
+            ("box.tsx", b"<T,>(x: T) => x", true),
+            ("tiles.tsx", b"\n<tileset", false),
+            ("more.tsx", b"\xef\xbb\xbf<?xml", false),
+            ("go.mod", b"module example.org/a", true),
+            ("song.mod", b"title\0", false),
+            ("page.mdx", b"# Title", true),
+            ("game.mdx", b"\0", false),
+            ("id_ed25519.pub", b"ssh-ed25519 AAAA", true),
+            ("paper.pub", b"\xd0\xcf\x11\xe0", false),
+            ("server.key", b"-----BEGIN PRIVATE KEY-----", true),
+            ("talk.key", b"PK\x03\x04\0", false),
+            ("setup.ks", b"lang en_US", true),
+            ("store.ks", b"\xfe\xed\xfe\xed", false),
+            // the desktops know what these are
+            ("table.csv", b"a,b", false),
+            ("ts", b"text", false),
+        ] {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(is_other_text(&path), text, "{name}");
+        }
+        assert!(!is_other_text(&tmp.path().join("gone.ts")));
     }
 
     #[test]
