@@ -1542,6 +1542,8 @@ struct AppDb {
     mimeapps: MimeApps,
     subclasses: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
+    /// What the applications call each type, its real name first.
+    names: HashMap<String, Vec<String>>,
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
     sources: Vec<Source>,
@@ -1834,7 +1836,15 @@ fn load_db() -> AppDb {
         }
     }
     for mime in db.entries.iter_mut().flat_map(|e| &mut e.mime_types) {
-        *mime = real_type(&db.aliases, mime);
+        let real = real_type(&db.aliases, mime);
+        let name = std::mem::replace(mime, real.clone());
+        let names = db.names.entry(real).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for (real, names) in &mut db.names {
+        names.sort_by_key(|name| name != real);
     }
     db.mimeapps = load_mimeapps(&lists, &db.aliases);
     let mut all: Vec<DesktopApp> = db
@@ -1994,11 +2004,8 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
                 [] | [_] => windows.first().copied(),
                 // the one that other programs take
                 [first, ..] => {
-                    // (`xdg-mime` knows a type only by the names that the applications use)
-                    let others = db.aliases.iter().filter(|(_, real)| *real == m);
-                    let mut others: Vec<_> = others.map(|(name, _)| name).collect();
-                    others.sort();
-                    let mut names = std::iter::once(m).chain(others);
+                    // (`xdg-mime` knows a type only by the names that they use)
+                    let mut names = db.names.get(m).into_iter().flatten();
                     let usual = names.find_map(|name| xdg_mime_default(db, name));
                     let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
                     usual.or(Some(first))
@@ -2445,27 +2452,21 @@ mod tests {
         assert_eq!(ids(&db, "x/book"), "[h] z");
         assert_eq!(ids(&db, "x/zip"), "[z]");
         // or that other programs take, if it is one of these
+        db.names.insert("x/zip".into(), s(&["x/zip"]));
         for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
             lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
             assert_eq!(ids(&db, "x/zip"), listed);
         }
         // which can know the type only by one of its other names
-        let names = [
-            ("x/pack", "x/zip"),
-            ("x/zipped", "x/zip"),
-            ("x/novel", "x/book"),
-        ];
-        for (name, real) in names {
-            db.aliases.insert(name.into(), real.into());
-        }
-        lock(&db.xdg_defaults).insert("x/novel".into(), Some("h.desktop".into()));
+        let names = ["x/zip", "x/pack", "x/zipped"];
+        db.names.insert("x/zip".into(), s(&names));
         for (known, listed) in [
             ([None, None, Some("h.desktop")], "[h] z"),
             ([None, Some("z.desktop"), Some("h.desktop")], "[z]"),
             ([Some("z.desktop"), Some("h.desktop"), None], "[z]"),
             ([None, None, None], "[z]"),
         ] {
-            for (name, program) in ["x/zip", "x/pack", "x/zipped"].into_iter().zip(known) {
+            for (name, program) in names.into_iter().zip(known) {
                 let program = program.map(str::to_owned);
                 lock(&db.xdg_defaults).insert(name.into(), program);
             }

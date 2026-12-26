@@ -47,7 +47,8 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && [ -e ~/content-type ] && \
                    case $5 in /proc/*) echo \"standard::content-type: $(tail -n 1 $5)\" ;; \
                    *) cat ~/content-type ;; esac";
-    let usual = "case $3 in text/csv) echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
+    let usual = "echo $3 >> ~/asked-types; case $3 in text/csv|x/two|application/x-log) \
+                 echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
@@ -370,11 +371,11 @@ fn files_open_in_their_application_on_every_desktop() {
         ("editor", ""),
         (
             "ide",
-            "MimeType=text/csv;text/x-log;text/vnd.trolltech.linguist;\n",
+            "MimeType=text/csv;text/x-log;text/vnd.trolltech.linguist;x/two;\n",
         ),
         (
             "another",
-            "MimeType=text/csv;text/x-log;text/x-diary;x/note;\n",
+            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;\n",
         ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
     ] {
@@ -386,7 +387,8 @@ fn files_open_in_their_application_on_every_desktop() {
     fs::write(apps.join("mimeapps.list"), list).unwrap();
     let (mime, names) = (
         home.join("data/mime"),
-        "x/diary text/x-diary\nx/note text/x-note\n",
+        "x/diary text/x-diary\nx/note text/x-note\napplication/x-log text/x-log\n\
+         x/one x/real\nx/two x/real\n",
     );
     fs::create_dir(&mime).unwrap();
     fs::write(mime.join("aliases"), names).unwrap();
@@ -419,6 +421,7 @@ fn files_open_in_their_application_on_every_desktop() {
         // the user or the application calls the type by its other name
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),
+        (file("pair", "one"), "x/real", "ide"),
         (file("tool", "#!python3"), "text/x-python3", "ide"),
         // copies and scripts with a name for which there is no application: by what is in them
         (
@@ -448,6 +451,13 @@ fn files_open_in_their_application_on_every_desktop() {
         let by = if own { by } else { "xdg-open" };
         assert_eq!(opened(by).as_deref(), path.to_str(), "{by}, {desktop}");
     }
+    // (`xdg-mime` takes its time. If there are several, it only gets the names that they use.)
+    let asked = fs::read_to_string(home.join("asked-types")).unwrap_or_default();
+    let several = ["text/csv", "text/x-log", "x/one", "x/two"];
+    let none = ["application/x-trash", "application/octet-stream"];
+    let expected = [several.as_slice(), &none].concat();
+    let expected = if own { expected } else { vec![] };
+    assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");
     // Without an application for it, the user chooses one. Several files at once just say so.
     for alone in [true, false] {
         app.open_file(&model, alone);
