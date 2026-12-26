@@ -404,32 +404,42 @@ fn compress_with(
     // The archive is made in a folder of its own, because some programs make other files beside it, which
     // stay if they are killed. Where the user can't make or use one, the archive has the hidden name.
     let made = make_temp_dir(dest_dir, dest_name, 0o700);
-    let own = made.as_ref().ok();
-    let own = own.and_then(|tmp| super::ops_ident::made_dir(tmp).ok());
+    let own = made.clone().and_then(|tmp| {
+        let own = super::ops_ident::made_dir(&tmp);
+        own.map_err(|e| format!("Cannot use a new folder in “{}”: {e}", dest_dir.display()))
+    });
     let tmp = made.unwrap_or_else(|_| temp_name(dest_dir, dest_name.as_ref()));
     let archive = own.as_ref().map_or(tmp.clone(), |(folder, _)| {
         inside(folder).join(format!("archive{}", format.extension()))
     });
     let mut plans = compress_plans(tools, format, &archive, &names);
-    for plan in &mut plans {
+    plans.retain_mut(|plan| {
         plan.cwd = Some(parent.clone());
-        match &own {
-            Some((folder, _)) => plan.files = vec![folder.as_raw_fd()],
-            None => plan.open_output(&archive),
-        }
+        let Ok((folder, _)) = &own else {
+            return plan.open_output(&archive);
+        };
+        plan.files = vec![folder.as_raw_fd()];
+        true
+    });
+    if plans.is_empty()
+        && let Err(e) = &own
+    {
+        return Err(format!(
+            "{e}. 7-Zip needs one; choose another format or folder."
+        ));
     }
     let clear = || {
         let _ = match &own {
-            Some((_, made)) => super::ops_ident::clear_dir_tree(&tmp, Some(*made), true),
-            None => fs::remove_file(&tmp),
+            Ok((_, made)) => super::ops_ident::clear_dir_tree(&tmp, Some(*made), true),
+            Err(_) => fs::remove_file(&tmp),
         };
     };
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
     let result = run_plans(&plans, cancel, clear, true)
         .and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
     match &own {
-        Some((_, made)) => remove_temp_dir(&tmp, *made),
-        None => clear(),
+        Ok((_, made)) => remove_temp_dir(&tmp, *made),
+        Err(_) => clear(),
     }
     let hidden = tmp.file_name().unwrap_or(dest_name).to_string_lossy();
     result.map_err(|e| e.replace(&*hidden, &dest_name.to_string_lossy()))
@@ -1170,10 +1180,11 @@ impl Plan {
         self
     }
     /// Open the file `out`, which is one of the arguments, for the program. In a folder others can write to,
-    /// that name can lead to another file by the time the program opens it. (7-Zip only makes new files.)
-    fn open_output(&mut self, out: &Path) {
+    /// that name can lead to another file by the time the program opens it. Returns whether the program can
+    /// do that: 7-Zip can't, and copies what is in an archive that it finds there.
+    fn open_output(&mut self, out: &Path) -> bool {
         let opened = match self.tool().as_str() {
-            "7z" | "7zz" | "7za" => return,
+            "7z" | "7zz" | "7za" => return false,
             // (it fills up what it writes to "-" with zeros)
             "bsdtar" => "/dev/stdout",
             _ => "-",
@@ -1181,6 +1192,7 @@ impl Plan {
         let arg = self.argv.iter_mut().find(|arg| **arg == *out);
         *arg.unwrap() = opened.into();
         self.stdout = Some(out.to_path_buf());
+        true
     }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
@@ -2800,6 +2812,16 @@ mod tests {
         each
     }
 
+    /// Is 7-Zip the only one of these that makes such an archive?
+    fn needs_7z(tools: &Tools, format: ArchiveFormat) -> bool {
+        let sevenz = None;
+        !Tools {
+            sevenz,
+            ..tools.clone()
+        }
+        .can_compress(format)
+    }
+
     /// On some network drives, new items belong to somebody else. (Here, nobody may do anything with them.)
     /// Only bsdtar needs to open the archive once more.
     #[test]
@@ -2827,6 +2849,11 @@ mod tests {
                 let archive = compress_with(&tools, sources, &out.join(&name), format, &no);
                 if tools.bsdtar.is_some() {
                     assert!(archive.is_err_and(|e| e.contains("/dev/stdout")));
+                    continue;
+                }
+                if needs_7z(&tools, format) {
+                    let message = "Permission denied (os error 13). 7-Zip needs one";
+                    assert!(archive.is_err_and(|e| e.contains(message)));
                     continue;
                 }
                 assert_eq!(archive, Ok(out.join(&name)));
@@ -2883,7 +2910,7 @@ mod tests {
             bsdtar: program(&d, "bsdtar", script),
             zip: program(&d, "zip", script),
             tar: program(&d, "tar", script),
-            sevenz: None,
+            sevenz: program(&d, "7z", "touch \"$d/started\""),
             ..available_tools().clone()
         };
         let made = std::thread::scope(|scope| {
@@ -2901,14 +2928,21 @@ mod tests {
                 assert!(fs::create_dir(d.join("no")).is_err());
                 let mut made = vec![];
                 for (all, real) in [(&links, false), (available_tools(), true)] {
-                    for (name, tools) in each_alone(all) {
+                    let together = [("all", all.clone())];
+                    for (name, tools) in each_alone(all).into_iter().chain(together) {
                         for format in ArchiveFormat::ALL {
                             if !tools.can_compress(format) {
                                 continue;
                             }
                             let to = if real { name } else { "a" };
                             let to = format!("{to}{}", format.extension());
-                            let archive = compress(&tools, &to, format).unwrap();
+                            let archive = compress(&tools, &to, format);
+                            if needs_7z(&tools, format) {
+                                let message = "Permission denied (os error 13). 7-Zip needs one";
+                                assert!(archive.is_err_and(|e| e.contains(message)));
+                                continue;
+                            }
+                            let archive = archive.unwrap();
                             if real {
                                 made.push(archive);
                                 continue;
@@ -2929,6 +2963,7 @@ mod tests {
             eprintln!("skipped: no Landlock");
             return;
         };
+        assert!(!d.join("started").exists(), "7-Zip");
         assert_eq!(names(&out).len(), made.len());
         for archive in made {
             let back = super::extract(&archive, None, &d, &no).unwrap();
