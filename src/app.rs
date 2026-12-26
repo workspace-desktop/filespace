@@ -2019,7 +2019,7 @@ impl CockpitApp {
                 if !self.answers(&path) {
                     return;
                 }
-                launch::in_background(&path, launch::open_script, self.not_opened(&path, true));
+                launch::open_in_app(&path, self.not_opened(&path, true));
             }
             Action::Confirm {
                 title,

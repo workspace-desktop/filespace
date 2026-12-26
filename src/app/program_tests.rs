@@ -188,7 +188,8 @@ fn a_compiled_program_runs_once_the_user_agrees() {
 
 #[test]
 fn a_script_is_run_or_opened() {
-    let Some(home) = own_home("a_script_is_run_or_opened") else {
+    // (Cockpit looks for the application itself there)
+    let Some(home) = own_home_on("sway", "a_script_is_run_or_opened") else {
         return;
     };
     let dir = home.join("Scripts");
@@ -220,13 +221,9 @@ fn a_script_is_run_or_opened() {
     let entry = |by: &str| format!("[Desktop Entry]\nType=Application\nName={by}\nExec={by} %f\n");
     let choice = home.join("config/mimeapps.list");
     let (editor, ide) = (apps.join("editor.desktop"), apps.join("ide.desktop"));
+    let chosen = "text/x-shellscript=own-new.desktop;ide.desktop\n";
+    fs::write(&choice, list(chosen)).unwrap();
     for (changed, text, by) in [
-        // (none of them is there)
-        (
-            &choice,
-            list("text/x-shellscript=own-new.desktop;ide.desktop\n"),
-            "xdg-open",
-        ),
         (&editor, entry("editor"), "editor"),
         // (the type has another name)
         (&ide, entry("ide"), "editor"),
@@ -364,7 +361,8 @@ fn files_open_in_their_application_on_every_desktop() {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
     }
-    let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n";
+    let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n\
+                text/x-python3=ide.desktop\n";
     fs::write(apps.join("mimeapps.list"), list).unwrap();
     let (mime, names) = (
         home.join("data/mime"),
@@ -375,9 +373,14 @@ fn files_open_in_their_application_on_every_desktop() {
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx, Some(home.clone()), false);
 
+    // (scripts open, too, without the question)
+    app.cfg.ask_scripts = false;
     let file = |name: &str, content: &str| {
         let path = home.join(name);
         fs::write(&path, content).unwrap();
+        if content.starts_with("#!") {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         path
     };
     let files = [
@@ -410,6 +413,13 @@ fn files_open_in_their_application_on_every_desktop() {
         // the user or the application calls the type by its other name
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),
+        // scripts, by their type, and as a text if nothing is for that
+        (file("tool", "#!python3"), "text/x-python3", "ide"),
+        (
+            file("setup.bin", "#!sh"),
+            "application/octet-stream",
+            "editor",
+        ),
         // known by its name, without `gio`
         (file("notes.txt", ""), "", "editor"),
     ];

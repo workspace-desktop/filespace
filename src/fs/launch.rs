@@ -458,7 +458,7 @@ impl Runnable {
 
 /// Open a file. Programs run if `approved` holds them, and are returned to ask about if not; nothing
 /// runs then. The same goes for scripts and launchers, with `scripts`. The rest goes to the default
-/// application, [`in_background`], or `not_opened` gets the reason. Never waits for the child.
+/// application ([`open_in_app`]), or `not_opened` gets the reason. Never waits for the child.
 /// `terminal` is the user's (see [`open_terminal`]).
 pub fn open_default(
     path: &Path,
@@ -472,11 +472,7 @@ pub fn open_default(
     let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     let kind = if is_program(&path) {
         Kind::Program
-    } else if is_script(&path) {
-        if !scripts {
-            in_background(&path, open_script, not_opened);
-            return Ok(None);
-        }
+    } else if scripts && is_script(&path) {
         Kind::Script
     } else if scripts
         && let Ok(f) = open_regular_file(&path)
@@ -484,7 +480,7 @@ pub fn open_default(
     {
         Kind::Launcher(command)
     } else {
-        in_background(&path, open_in_app, not_opened);
+        open_in_app(&path, not_opened);
         return Ok(None);
     };
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -557,43 +553,31 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
     Ok(stamp)
 }
 
-/// Open a file with `open` ([`open_script`] or [`open_in_app`]) on a thread: they ask other programs
-/// about the file, which takes a moment. If it can't be opened, `failed` gets the reason there.
-pub fn in_background(
-    path: &Path,
-    open: fn(&Path) -> Result<(), String>,
-    failed: impl FnOnce(String) + Send + 'static,
-) {
-    let path = path.to_owned();
-    std::thread::spawn(move || open(&path).unwrap_or_else(failed));
-}
-
-/// Open a script as the text it is: in the default application for its type, or else in the one for
-/// plain text.
-pub fn open_script(path: &Path) -> Result<(), String> {
-    refresh_apps();
-    let default = |mime: &str| apps_for_mime(mime).into_iter().find(|a| a.is_default);
-    match default(&mime_of(path)).or_else(|| default("text/plain")) {
-        Some(app) => launch_app(&app.id, &[path.to_path_buf()]),
-        None => open_in_app(path),
-    }
-}
-
 /// Why a file could not be opened: it would have to know the application first.
 pub const NO_APP: &str = "no application is set up for files like this";
 
-/// Open a file in its default application.
-///
-/// `xdg-open` has the desktop do that, but only the desktops it knows. On others it tries just the
-/// applications for the very type, without a terminal if they need one, and then the web browser.
-/// So Cockpit looks for the application there.
-fn open_in_app(path: &Path) -> Result<(), String> {
+/// Open a file in its default application, on a thread: other programs are asked about it, which
+/// takes a moment. If it can't be opened, `failed` gets the reason there.
+pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
+    let path = path.to_owned();
+    std::thread::spawn(move || find_and_open(&path).unwrap_or_else(failed));
+}
+
+/// `xdg-open` has the desktop open a file, but only the desktops it knows. On others it tries just
+/// the applications for the very type, without a terminal if they need one, and then the web
+/// browser. So Cockpit looks for the application there.
+fn find_and_open(path: &Path) -> Result<(), String> {
     if desktop_opens_files() {
         return open_with_desktop(&path.to_string_lossy());
     }
     refresh_apps();
     // (the default comes first)
-    let app = apps_for_mime(&content_type(path)).into_iter().next();
+    let first = |mime: &str| apps_for_mime(mime).into_iter().next();
+    let mut app = first(&content_type(path));
+    if app.is_none() && is_script(path) {
+        // (whatever its name says, a script is a text)
+        app = first("text/plain");
+    }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
 }
 
@@ -1974,29 +1958,29 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
     let types = mime_chain(db, mime);
     for m in &types {
         let chosen = listed(&db.mimeapps.defaults, m);
-        let mut apps = listed(&db.mimeapps.added, m);
-        let added = apps.len();
-        apps.extend(
-            db.entries
-                .iter()
-                .filter(|e| !e.no_display && e.mime_types.contains(m) && !removed(m, &e.id)),
-        );
-        apps[added..].sort_by_key(|e| e.name.to_lowercase());
+        let added = listed(&db.mimeapps.added, m);
+        let declared = |e: &&AppEntry| e.mime_types.contains(m) && !removed(m, &e.id);
+        let mut declared: Vec<_> = db.entries.iter().filter(declared).collect();
+        declared.sort_by_key(|e| (e.no_display, e.name.to_lowercase()));
         // Like the desktops: an application for the very type goes before the user's choice for a
         // more general one. Except for those in a terminal, which claim nearly every kind of text.
         if default.is_none() {
-            let windows: Vec<_> = apps.iter().copied().filter(|e| !e.terminal).collect();
+            // (Some have an entry for each type, which is in no menu.)
+            let windows = added.iter().chain(&declared).filter(|e| !e.terminal);
+            let windows: Vec<_> = windows.copied().collect();
             default = chosen.first().copied().or_else(|| match windows[..] {
                 [] | [_] => windows.first().copied(),
                 // the one that other programs take
-                [first, ..] => xdg_mime_default(db, m)
-                    .and_then(|id| installed(&id))
-                    .filter(|e| !e.terminal)
-                    .or(Some(first)),
+                [first, ..] => {
+                    let usual = xdg_mime_default(db, m);
+                    let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
+                    usual.or(Some(first))
+                }
             });
         }
         all.extend(chosen);
-        all.extend(apps);
+        all.extend(added);
+        all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
     let default = default.or_else(|| installed(&xdg_mime_default(db, &types[0])?));
 
@@ -2370,7 +2354,7 @@ mod tests {
             exec: "x %f".into(),
             icon: None,
             terminal,
-            no_display: false,
+            no_display: name.starts_with('.'),
             mime_types: s(mimes),
             file: PathBuf::new(),
             path: None,
@@ -2387,9 +2371,12 @@ mod tests {
                     &["text/x-rust", "text/x-c", "a/b"],
                 ),
                 mk("u.desktop", "Under", true, &["a/b"]),
+                mk("z.desktop", "Zip", false, &["x/zip"]),
+                mk("h.desktop", ".Hidden", false, &["x/book", "x/zip"]),
             ],
             ..Default::default()
         };
+        db.subclasses.insert("x/book".into(), s(&["x/zip"]));
         for (i, e) in db.entries.iter().enumerate() {
             db.by_id.insert(e.id.clone(), i);
         }
@@ -2427,6 +2414,14 @@ mod tests {
         assert_eq!(ids(&db, "text/plain"), "[b] u");
         assert_eq!(ids(&db, "application/x-zerosize"), "[b] u");
         assert_eq!(ids(&db, "c/d"), "");
+        // one that is in no menu, but for this very type
+        assert_eq!(ids(&db, "x/book"), "[h] z");
+        assert_eq!(ids(&db, "x/zip"), "[z]");
+        // or that other programs take, if it is one of these
+        for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
+            lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
     }
 
     #[test]
