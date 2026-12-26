@@ -37,6 +37,8 @@ fn own_profile(name: &str) -> Option<PathBuf> {
         .env("XDG_CACHE_HOME", tmp.path().join("cache"))
         .env("XDG_STATE_HOME", tmp.path().join("state"))
         .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+        // (with these, only the desktop moves the window)
+        .env_remove("COCKPIT_SYSTEM_DECORATIONS")
         .status()
         .unwrap();
     assert!(status.success());
