@@ -588,6 +588,10 @@ fn find_and_open(path: &Path) -> Result<(), String> {
         let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         app = first(&content_type(Path::new(&unnamed)));
     }
+    // (without `gio`, Cockpit knows only texts in UTF-8)
+    if app.is_none() && is_script(path) {
+        app = first("text/plain");
+    }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
 }
 

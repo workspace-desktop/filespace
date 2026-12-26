@@ -435,17 +435,18 @@ fn files_open_in_their_application_on_every_desktop() {
             "application/octet-stream",
             "editor",
         ),
-        // known by its name, without `gio`
+        // known by its name or its first line, without `gio`
         (file("notes.txt", ""), "", "editor"),
+        (file("update.bin", "#!sh\n\0"), "", "editor"),
     ];
     let model = file("model.xyz", "\0");
     let content_type = home.join("content-type");
     let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
     for (path, content, by) in &files {
         let info = format!("uri: file:///\n  standard::content-type: {content}\n");
-        match *content {
-            "" => fs::remove_file(&content_type).unwrap(),
-            _ => fs::write(&content_type, info).unwrap(),
+        let _ = fs::remove_file(&content_type);
+        if !content.is_empty() {
+            fs::write(&content_type, info).unwrap();
         }
         app.open_file(path, true);
         let by = if own { by } else { "xdg-open" };
