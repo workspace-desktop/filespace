@@ -134,36 +134,34 @@ pub(crate) fn cap_address_space(bytes: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Is the head of the (regular) file valid UTF-8 without NUL bytes?
-fn sniff_text(path: &Path) -> bool {
-    let Ok(f) = open_regular_file(path) else {
-        return false;
-    };
-    let mut buf = Vec::with_capacity(SNIFF_BYTES as usize);
-    if f.take(SNIFF_BYTES).read_to_end(&mut buf).is_err() {
-        return false;
-    }
-    if buf.contains(&0) {
-        return false;
-    }
-    match std::str::from_utf8(&buf) {
-        Ok(_) => true,
-        // a multi-byte sequence cut off by the sniff window is fine
-        Err(e) => e.error_len().is_none(),
-    }
+/// The head of a (regular) file, at most that many bytes.
+fn head_of(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    let file = open_regular_file(path).ok()?;
+    file.take(most).read_to_end(&mut head).ok()?;
+    Some(head)
 }
 
-/// Whether the file looks like a text in whatever encoding: it starts without control characters,
-/// except for some that texts can have. (`gio` goes by them as well, but looks at less.)
+/// Is this head of a file valid UTF-8 without NUL bytes?
+fn is_utf8(head: &[u8]) -> bool {
+    // (a multi-byte sequence cut off at its end is fine)
+    let valid = std::str::from_utf8(head).map_or_else(|e| e.error_len().is_none(), |_| true);
+    valid && !head.contains(&0)
+}
+
+fn sniff_text(path: &Path) -> bool {
+    head_of(path, SNIFF_BYTES).is_some_and(|head| is_utf8(&head))
+}
+
+/// Whether the file looks like a text: its head is UTF-8, or in whatever encoding, but without
+/// control characters. (`gio` goes by those as well, but looks at less.)
 fn looks_like_text(path: &Path) -> bool {
-    const MOST: u64 = 1 << 16;
-    let mut start = Vec::new();
-    let read = open_regular_file(path).and_then(|f| f.take(MOST).read_to_end(&mut start));
-    // (those for bold letters on old printers, the end of texts of DOS, and colors)
+    // Some are usual in texts: those for bold letters on old printers, the end of texts of DOS, and
+    // colors.
     let usual = |b: &u8| {
         !b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\x08' | b'\x1a' | b'\x1b')
     };
-    read.is_ok() && start.iter().all(usual)
+    head_of(path, 1 << 16).is_some_and(|head| is_utf8(&head) || head.iter().all(usual))
 }
 
 /// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
@@ -312,6 +310,9 @@ fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
     let mut text = String::new();
     f.take(1 << 20).read_to_string(&mut text).ok()?;
     let entry = parse_entry(&id, path, &text, &locale_keys(), &current_desktops())?.ok()?;
+    if let Some(wanted) = &entry.wanted {
+        find_in_path(wanted)?;
+    }
     let word = |word: &str| {
         if shell_safe(word) && !word.is_empty() && !word.contains(' ') {
             word.to_owned()
@@ -599,13 +600,16 @@ fn find_and_open(path: &Path) -> Result<(), String> {
     refresh_apps();
     // (the default comes first)
     let first = |mime: &str| apps_for_mime(mime).into_iter().next();
-    let mut app = first(&content_type(path));
-    if app.is_none()
-        && let Ok(file) = open_regular_file(path)
-    {
-        // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
-        let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
-        app = first(&content_type(Path::new(&unnamed)));
+    let mut app = None;
+    if !launcher {
+        app = first(&content_type(path));
+        if app.is_none()
+            && let Ok(file) = open_regular_file(path)
+        {
+            // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
+            let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+            app = first(&content_type(Path::new(&unnamed)));
+        }
     }
     // Any text can be edited: some have a type of their own without an application, such as scenes
     // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
@@ -616,18 +620,18 @@ fn find_and_open(path: &Path) -> Result<(), String> {
 }
 
 /// Whether this can be a launcher, also one that [`launcher`] can't make sense of. Some desktops
-/// would start it without a question. So they don't get it: it opens as a text.
+/// would start it without a question. So they don't get it, nor do applications for launchers, as
+/// that of Xfce adds them to the panel: it opens as a text.
 fn may_be_launcher(path: &Path) -> bool {
-    const MOST: usize = 1 << 20;
+    const MOST: u64 = 1 << 20;
     // (this is all that Xfce looks at, so a file that is just called `.desktop` counts, too)
     let name = path.as_os_str().as_bytes().to_ascii_lowercase();
-    if !name.ends_with(b".desktop") {
-        return false;
-    }
-    let mut text = Vec::new();
-    let read = open_regular_file(path).and_then(|f| f.take(MOST as u64).read_to_end(&mut text));
+    let names_program = |text: Vec<u8>| {
+        let mut lines = text.split(|b| *b == b'\n');
+        lines.any(|line| line.trim_ascii_start().starts_with(b"Exec")) || text.len() as u64 == MOST
+    };
     // (others are links to websites, for example)
-    read.is_err() || text.len() == MOST || text.windows(4).any(|w| w == b"Exec")
+    name.ends_with(b".desktop") && head_of(path, MOST).is_none_or(names_program)
 }
 
 fn desktop_opens_files() -> bool {
@@ -720,9 +724,9 @@ pub fn refresh_apps() {
     let _reading = lock(&READING);
     let known = lock(&DB).clone();
     let current = |db: Arc<AppDb>| {
-        let mut programs = db.programs.iter();
+        let programs: Vec<_> = db.programs.keys().cloned().collect();
         db.sources.iter().all(|was| source(&was.0) == *was)
-            && programs.all(|(there, name)| find_in_path(name).is_some() == *there)
+            && look_for(&programs).is_none_or(|now| now == db.programs)
     };
     if !known.is_some_and(current) {
         // (without the lock on the list: these files can be on a slow drive)
@@ -1542,9 +1546,22 @@ struct AppEntry {
     file: PathBuf,
     /// Working directory (Path key).
     path: Option<PathBuf>,
+    /// The program that it says to look for (TryExec key).
+    wanted: Option<String>,
 }
 
 impl AppEntry {
+    /// The programs that it needs. An application that was removed can leave its entry behind.
+    fn programs(&self) -> impl Iterator<Item = PathBuf> {
+        let words = split_exec(&self.exec).unwrap_or_default();
+        let start = words.first().map(|word| word.replace("%%", "%"));
+        let start = start.unwrap_or_default();
+        // (one like `./start` is in the folder that it wants to run in)
+        let folder = self.path.clone().filter(|_| start.contains('/'));
+        let start = folder.unwrap_or_default().join(start);
+        self.wanted.iter().map(PathBuf::from).chain([start])
+    }
+
     /// Its commands to open `files`.
     fn commands(&self, files: &[PathBuf]) -> Result<Vec<Vec<OsString>>, String> {
         let icon = self.icon.as_deref();
@@ -1607,8 +1624,8 @@ struct AppDb {
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
     sources: Vec<Source>,
-    /// The programs that the entries need, and whether each was there ([`programs_of`]).
-    programs: Vec<(bool, String)>,
+    /// The programs that the entries need, and whether each was there.
+    programs: HashMap<PathBuf, bool>,
     /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
     for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
@@ -1635,11 +1652,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn db() -> Arc<AppDb> {
-    if let Some(d) = lock(&DB).as_ref() {
-        return d.clone();
+    if lock(&DB).is_none() {
+        refresh_apps();
     }
-    let d = Arc::new(load_db());
-    lock(&DB).get_or_insert(d).clone()
+    lock(&DB).clone().unwrap_or_default()
 }
 
 fn home() -> PathBuf {
@@ -1768,14 +1784,6 @@ fn parse_entry(
     if g.get("Type").map(|s| s.as_str()) != Some("Application") {
         return Some(Err(()));
     }
-    if let Some(te) = g
-        .get("TryExec")
-        .map(|s| unescape_value(s))
-        .filter(|s| !s.is_empty())
-        && find_in_path(&te).is_none()
-    {
-        return Some(Err(()));
-    }
     let exec = g.get("Exec").map(|s| unescape_value(s)).unwrap_or_default();
     if exec.trim().is_empty() {
         return Some(Err(()));
@@ -1820,27 +1828,19 @@ fn parse_entry(
             .map(|s| unescape_value(s))
             .filter(|s| !s.is_empty())
             .map(PathBuf::from),
+        wanted: g
+            .get("TryExec")
+            .map(|s| unescape_value(s))
+            .filter(|s| !s.is_empty()),
     }))
 }
 
-/// The programs that an entry needs, and whether each is there: the one that it starts, and the one
-/// that it says to look for. An application that was removed can leave its entry behind.
-fn programs_of(text: &str) -> Vec<(bool, String)> {
-    let entry = parse_group(text, "Desktop Entry");
-    let value = |key| entry.get(key).map(|v| unescape_value(v));
-    let words = split_exec(&value("Exec").unwrap_or_default()).unwrap_or_default();
-    let starts = words.first().map(|word| word.replace("%%", "%"));
-    let mut starts = starts.unwrap_or_default();
-    if starts.contains('/') {
-        // (one like `./start` is in the folder that it wants to run in)
-        let path = PathBuf::from(value("Path").unwrap_or_default()).join(starts);
-        starts = path.to_string_lossy().into_owned();
-    }
-    let wanted = value("TryExec").filter(|name| !name.is_empty());
-    let programs = wanted.into_iter().chain([starts]);
-    programs
-        .map(|name| (find_in_path(&name).is_some(), name))
-        .collect()
+/// Whether each of these programs is there. No answer if one is on a network drive that is gone: a
+/// look at it never ends.
+fn look_for(programs: &[PathBuf]) -> Option<HashMap<PathBuf, bool>> {
+    let there = |name: &Path| name.to_str().and_then(find_in_path).is_some();
+    let found = super::mounts::look_within(ANSWER_TIME, programs, there).ok()?;
+    Some(programs.iter().cloned().zip(found).collect())
 }
 
 fn collect_desktop_files(
@@ -1875,30 +1875,39 @@ fn load_db() -> AppDb {
     let locales = locale_keys();
     let desktops = current_desktops();
     let mut db = AppDb::default();
-    let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
     let lists = mimeapps_lists(&dirs, &desktops);
     db.sources = lists.iter().map(|list| source(list)).collect();
+    let mut found = Vec::new();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
         collect_desktop_files(&apps, &apps, 0, &mut files, &mut db.sources);
         for (id, file) in files {
-            if !seen.insert(id.clone()) {
-                continue; // shadowed by a higher-precedence dir
-            }
-            let Ok(text) = read_source(&file, &mut db.sources) else {
-                continue;
-            };
-            let programs = programs_of(&text);
-            let there = programs.iter().all(|(there, _)| *there);
-            db.programs.extend(programs);
-            if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops)
-                && there
+            if let Ok(text) = read_source(&file, &mut db.sources)
+                && let Some(entry) = parse_entry(&id, &file, &text, &locales, &desktops)
             {
-                db.by_id.insert(id, db.entries.len());
-                db.entries.push(e);
+                found.push((id, entry.ok()));
             }
+        }
+    }
+    let entries = found.iter().filter_map(|(_, entry)| entry.as_ref());
+    let programs: HashSet<_> = entries.flat_map(AppEntry::programs).collect();
+    let programs: Vec<_> = programs.into_iter().collect();
+    // (without an answer all of them count as there)
+    let all = || programs.iter().map(|name| (name.clone(), true)).collect();
+    db.programs = look_for(&programs).unwrap_or_else(all);
+    let mut seen: HashSet<String> = HashSet::new();
+    for (id, entry) in found {
+        // One hides those with its name in later folders, unless its program is gone.
+        let there = |name| db.programs[&name];
+        let there = entry.iter().flat_map(AppEntry::programs).all(there);
+        if there
+            && seen.insert(id.clone())
+            && let Some(entry) = entry
+        {
+            db.by_id.insert(id, db.entries.len());
+            db.entries.push(entry);
         }
     }
     // shared-mime-info: subclasses and aliases (higher precedence dirs first)
@@ -2426,11 +2435,6 @@ mod tests {
             parse_entry("h.desktop", Path::new("/h"), hidden, &[], &[]),
             Some(Err(()))
         ));
-        let tryexec = "[Desktop Entry]\nType=Application\nName=T\nExec=t\nTryExec=/nonexistent/cockpit-test-binary\n";
-        assert!(matches!(
-            parse_entry("t.desktop", Path::new("/t"), tryexec, &[], &[]),
-            Some(Err(()))
-        ));
         let only = "[Desktop Entry]\nType=Application\nName=K\nExec=k\nOnlyShowIn=KDE;\n";
         let e = parse_entry("k.desktop", Path::new("/k"), only, &[], &s(&["GNOME"]))
             .unwrap()
@@ -2502,6 +2506,7 @@ mod tests {
             mime_types: s(mimes),
             file: PathBuf::new(),
             path: None,
+            wanted: None,
         };
         let mut db = AppDb {
             entries: vec![
@@ -2641,18 +2646,25 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("file");
         let header = [b' '; 2880]; // (which `.fits` pictures start with)
+        // (a sign can be cut off where the look ends)
+        let long = ["\x07", &"a".repeat((1 << 16) - 2), "\u{e4}"].concat();
         for (content, text) in [
             (&b""[..], true),
             (b"M\xe4rz\r\n\t\x0c", true),
             ("M\u{e4}rz".as_bytes(), true),
-            (b"b\x08b \x1b[1mbold\x1b[0m\n\x1a", true),
+            (b"b\x08b \x1b[1mM\xe4rz\x1b[0m\n\x1a", true),
+            // (with others only in UTF-8: these are the bold letters of chats, and a bell)
+            ("\x02M\u{e4}rz\x02\x07".as_bytes(), true),
+            (b"\x02M\xe4rz\x02\x07", false),
             (&header, true),
             (&[&header, &b"\0\0"[..]].concat(), false),
-            (b"d6:pieces20:\x07\xe4", false),
-            (b"\x7fELF", false),
+            (b"d6:pieces20:\x07\xe4a", false),
+            (b"\x7fELF\x02\x01\x01\0", false),
+            (long.as_bytes(), true),
         ] {
             std::fs::write(&file, content).unwrap();
-            assert_eq!(looks_like_text(&file), text, "{content:?}");
+            let start = &content[..content.len().min(40)];
+            assert_eq!(looks_like_text(&file), text, "{start:?}");
         }
         assert!(!looks_like_text(tmp.path()));
         assert!(!looks_like_text(&tmp.path().join("gone")));
@@ -2993,8 +3005,10 @@ mod tests {
             ("sh", "TryExec=nowhere\n", false),
         ] {
             let text = format!("[Desktop Entry]\nType=Application\nExec={exec}\n{more}");
-            let programs = programs_of(&text);
-            assert_eq!(programs.iter().all(|p| p.0), there, "{exec} {more}");
+            let entry = parse_entry("a.desktop", Path::new("/a"), &text, &[], &[]);
+            let programs: Vec<_> = entry.unwrap().unwrap().programs().collect();
+            let found = look_for(&programs).unwrap();
+            assert_eq!(found.values().all(|found| *found), there, "{exec} {more}");
         }
     }
 

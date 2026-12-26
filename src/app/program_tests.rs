@@ -572,6 +572,12 @@ fn a_launcher_starts_its_program() {
                   MimeType=text/plain;\n";
     fs::create_dir_all(home.join("data/applications")).unwrap();
     fs::write(home.join("data/applications/editor.desktop"), editor).unwrap();
+    // (Xfce has such an application, which adds launchers to the panel)
+    let panel = "[Desktop Entry]\nType=Application\nName=Panel\nExec=another %u\n\
+                 NoDisplay=true\nMimeType=application/x-desktop;\n";
+    fs::write(home.join("data/applications/panel.desktop"), panel).unwrap();
+    let known = "standard::content-type: application/x-desktop";
+    fs::write(home.join("content-type"), known).unwrap();
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();
@@ -635,9 +641,17 @@ fn a_launcher_starts_its_program() {
     let text = fs::read(&launcher).unwrap();
     let long = String::from_utf8_lossy(&text).replace(" %U", &" ran".repeat(2000));
     let big = [&b"# more\n".repeat(150_000)[..], &text].concat();
+    let hidden = [&text[..], b"Hidden=true\n"].concat();
+    let indented = String::from_utf8_lossy(&hidden).replace("Exec", " \tExec");
     for (name, text) in [
         ("long.desktop", long.into_bytes()),
-        ("hidden.desktop", [&text[..], b"Hidden=true\n"].concat()),
+        // (the last line is what `gio` says about one without a name, see `own_home`)
+        (
+            "typed.desktop",
+            [&hidden[..], b"application/x-desktop\n"].concat(),
+        ),
+        ("hidden.desktop", hidden),
+        ("indented.desktop", indented.into_bytes()),
         ("latin.desktop", [&text[..], b"Comment=\xfc\n"].concat()),
         ("big.desktop", big),
         ("LOUD.DESKTOP", text.clone()),
@@ -657,7 +671,7 @@ fn a_launcher_starts_its_program() {
     let link = dir.join("Site.desktop");
     fs::write(
         &link,
-        "[Desktop Entry]\nType=Link\nURL=https://example.org\n",
+        "[Desktop Entry]\nType=Link\nURL=https://example.org/Exec\n",
     )
     .unwrap();
     app.open_file(&link, true);
@@ -665,13 +679,14 @@ fn a_launcher_starts_its_program() {
     assert!(!ran.exists() && app.toasts.is_empty());
 
     // a command adds no lines to the question, and hides nothing
-    let unseen = "\n\u{ad}\u{61c}\u{180e}\u{200b}\u{200f}\u{2028}\u{202e}\u{2060}\u{206f}\u{feff}";
-    file.kind = launch::Kind::Launcher(format!("a{unseen} \u{fc}\u{2010}\u{2030}"));
+    let unseen = "\n\u{ad}\u{34f}\u{61c}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{180e}\u{200b}\u{200f}\
+                  \u{2028}\u{202e}\u{2060}\u{206f}\u{2800}\u{3164}\u{feff}\u{ffa0}\u{fff9}\u{fffb}\
+                  \u{1bca0}\u{1d173}\u{1d17a}\u{e0001}\u{e0020}\u{e007f}";
+    let seen = " \u{fc}\u{2010}\u{2030}\u{fffc}\u{2764}\u{fe0f}";
+    file.kind = launch::Kind::Launcher(format!("a{unseen}{seen}"));
     let message = crate::ui::dialogs::run_warning(&file);
-    let shown = format!(
-        "command:\na{} \u{fc}\u{2010}\u{2030}",
-        "\u{fffd}".repeat(11)
-    );
+    let shown = "\u{fffd}".repeat(unseen.chars().count());
+    let shown = format!("command:\na{shown}{seen}");
     assert!(message.ends_with(&shown), "{message}");
 
     // Files that say by their name what they are open without a look at them. (A network drive
@@ -911,7 +926,7 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
         }
     };
     let (long, moment) = (Duration::from_secs(30), Duration::from_millis(500));
-    for in_between in [true, false] {
+    for (start, in_between) in [(true, true), (false, true), (false, false)] {
         install("Old");
         put_pipe();
         let found = std::thread::scope(|scope| {
@@ -925,7 +940,10 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
                 fs::remove_file(&pipe).unwrap();
             }
             let second = scope.spawn(|| {
-                launch::refresh_apps();
+                // (at the start there is no list yet, so whoever asks for it reads it)
+                if !start {
+                    launch::refresh_apps();
+                }
                 known("Newer")
             });
             // If they could read at the same time, the first one would be done while the second one
@@ -942,7 +960,7 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
             }
             second.join().unwrap() && known("Newer")
         });
-        assert!(found, "in between: {in_between}");
+        assert!(found, "at the start: {start}, in between: {in_between}");
     }
     // two changes right after each other can have the same time
     let time = entry.metadata().unwrap().modified().unwrap();
@@ -951,6 +969,79 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
     entry.set_modified(time).unwrap();
     launch::refresh_apps();
     assert!(known("Newest"));
+}
+
+#[test]
+fn applications_are_those_whose_program_is_there() {
+    let Some(home) = own_home("applications_are_those_whose_program_is_there") else {
+        return;
+    };
+    let [own, system] = ["data", "none"].map(|folder| home.join(folder).join("applications"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&system).unwrap();
+    let install = |folder: &Path, id: &str, name: &str, more: &str| {
+        let text = format!("[Desktop Entry]\nType=Application\nName={name}\n{more}\n");
+        fs::write(folder.join(format!("test-{id}.desktop")), text).unwrap();
+    };
+    // (without those that this computer has)
+    let known = || {
+        launch::refresh_apps();
+        let apps = launch::all_apps().into_iter();
+        let apps = apps.filter(|app| app.id.starts_with("test-"));
+        apps.map(|app| app.name).collect::<Vec<_>>().join(" ")
+    };
+    // from now on, the drive of that program doesn't answer, until the end is dropped
+    let silence = |program: &Path| {
+        let (end, gone) = std::sync::mpsc::channel::<()>();
+        let wait = move |_: &Path| gone.recv().is_err();
+        let looked = crate::fs::mounts::look(&[program.to_owned()], wait);
+        assert!(looked.is_err());
+        end
+    };
+    let answers = |program: &Path| {
+        while crate::fs::mounts::answers(program).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    // Nobody waits for such a drive: at first, all programs count as there.
+    let (far, near) = (home.join("far"), home.join("bin/near"));
+    let exec = format!("Exec={}", far.display());
+    install(&system, "far", "Far", &exec);
+    install(&system, "near", "Near", "Exec=near");
+    let end = silence(&far);
+    assert_eq!(known(), "Far Near");
+    drop(end);
+    answers(&far);
+    assert_eq!(known(), "");
+    for program in [&far, &near] {
+        fs::copy(home.join("bin/editor"), program).unwrap();
+    }
+    assert_eq!(known(), "Far Near");
+    // later the list stays as it was
+    let end = silence(&far);
+    fs::remove_file(&near).unwrap();
+    assert_eq!(known(), "Far Near");
+    drop(end);
+    answers(&far);
+    assert_eq!(known(), "Far");
+    let end = silence(&far);
+    assert_eq!(known(), "Far");
+    drop(end);
+    answers(&far);
+
+    // One in the folder of the user goes before that of the system with its name, and can hide it.
+    // But not if its program is gone.
+    for (id, more) in [
+        ("a", "Exec=editor"),
+        ("b", "Exec=nowhere"),
+        ("c", "Exec=editor\nTryExec=nowhere"),
+        ("d", "Exec=nowhere\nHidden=true"),
+    ] {
+        install(&own, id, "Own", more);
+        install(&system, id, id, "Exec=editor");
+    }
+    assert_eq!(known(), "b c Far Own");
 }
 
 #[test]
