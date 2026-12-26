@@ -199,28 +199,39 @@ fn a_script_is_run_or_opened() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(!ran.exists(), "ran before the answer");
 
-    // “Open” opens it in what the user has for scripts, or else in the text editor
+    // “Open” opens it in what the user has for scripts, or else in the text editor, and notices
+    // each change of that
     let (apps, mime) = (home.join("data/applications"), home.join("data/mime"));
-    fs::create_dir_all(&apps).unwrap();
-    fs::create_dir_all(&mime).unwrap();
-    fs::write(mime.join("aliases"), "text/x-sh text/x-shellscript\n").unwrap();
-    let choose = |defaults: &str| {
-        let list = format!("[Default Applications]\n{defaults}");
-        fs::write(home.join("config/mimeapps.list"), list).unwrap();
-    };
-    let mut open = |by: &str| {
+    fs::create_dir_all(apps.join("own")).unwrap();
+    fs::create_dir(&mime).unwrap();
+    let list =
+        |defaults: &str| format!("[Default Applications]\n{defaults}text/plain=editor.desktop\n");
+    let entry = |by: &str| format!("[Desktop Entry]\nType=Application\nName={by}\nExec={by} %f\n");
+    let choice = home.join("config/mimeapps.list");
+    let (editor, ide) = (apps.join("editor.desktop"), apps.join("ide.desktop"));
+    for (changed, text, by) in [
+        // (none of them is there)
+        (
+            &choice,
+            list("text/x-shellscript=own-new.desktop;ide.desktop\n"),
+            "xdg-open",
+        ),
+        (&editor, entry("editor"), "editor"),
+        // (the type has another name)
+        (&ide, entry("ide"), "editor"),
+        (
+            &mime.join("aliases"),
+            "text/x-sh text/x-shellscript\n".into(),
+            "ide",
+        ),
+        (&ide, entry("editor"), "editor"),
+        (&apps.join("own/new.desktop"), entry("ide"), "ide"),
+        (&choice, list(""), "editor"),
+    ] {
+        fs::write(changed, text).unwrap();
         app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
-        assert_eq!(opened(by), name, "{by}");
-    };
-    choose("text/x-shellscript=ide.desktop\ntext/plain=editor.desktop\n");
-    open("xdg-open"); // (neither is there)
-    for by in ["ide", "editor"] {
-        let entry = format!("[Desktop Entry]\nType=Application\nName={by}\nExec={by} %f\n");
-        fs::write(apps.join(format!("{by}.desktop")), entry).unwrap();
+        assert_eq!(opened(by), name, "{by}, {}", changed.display());
     }
-    open("ide");
-    choose("text/plain=editor.desktop\n");
-    open("editor");
 
     // “Run” runs it, in a window or without, and only this time
     for terminal in [true, false] {

@@ -776,7 +776,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Integration,
             "Terminal command",
-            "Command used by Open Terminal Here; {dir} is replaced by the folder. Empty = auto-detect",
+            "Command used by Open Terminal Here; {dir} is replaced by the folder. Scripts use only the terminal from it, not its options. Empty = auto-detect",
             Kind::Text {
                 field: terminal_field,
                 hint: "auto-detect (e.g. kitty --directory {dir})",

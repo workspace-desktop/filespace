@@ -404,6 +404,8 @@ impl ApprovedPrograms {
         let mut out: Vec<Approved> = theirs.0.iter().filter(|a| keep(a)).cloned().collect();
         for s in &ours.0 {
             if keep(s) && !out.contains(s) {
+                // (both may hold the file, with and without a terminal window: the later one counts)
+                out.retain(|a| a.file != s.file);
                 out.push(s.clone());
             }
         }
@@ -505,18 +507,19 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
             .map_err(|e| e.to_string())?;
     }
     let m = f.metadata().map_err(|e| e.to_string())?;
+    let stamp = ProgramStamp::new(path, &m);
     let command = match asked.kind {
         // the very file that was checked, whatever `path` names by now
         Kind::Program if terminal.is_none() => {
             run_open_file(&f, path)?;
-            return Ok(ProgramStamp::new(path, &m));
+            return Ok(stamp);
         }
         Kind::Script => script_command(&f, path), // (by its path: many look for files beside it)
         _ => vec![path.into()],
     };
     let folder = path.parent().unwrap_or(path);
     match terminal {
-        Some(terminal) => terminal.run(&command, folder)?,
+        Some(terminal) => terminal.run(&command, folder, &stamp)?,
         None => {
             let mut cmd = Command::new(&command[0]);
             cmd.args(&command[1..]).current_dir(folder);
@@ -524,7 +527,7 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
             spawn_command(cmd).map_err(|e| format!("{program}: {e}"))?;
         }
     }
-    Ok(ProgramStamp::new(path, &m))
+    Ok(stamp)
 }
 
 /// Open a script as the text it is: in the default application for its type, or else in the one for
@@ -568,16 +571,12 @@ pub fn all_apps() -> Vec<DesktopApp> {
 /// Drop the cached desktop entries / associations if they changed (e.g. after installing an app).
 fn refresh_apps() {
     let mut db = lock(&DB);
-    let changed = |db: &Arc<AppDb>| db.sources.iter().any(|(p, was)| modified(p) != *was);
+    let changed = |db: &Arc<AppDb>| db.sources.iter().any(|was| source(&was.0) != *was);
     if db.as_ref().is_some_and(changed) {
         *db = None;
         lock(&FOR_MIME).clear();
         lock(&XDG_DEFAULTS).clear();
     }
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    path.metadata().and_then(|m| m.modified()).ok()
 }
 
 /// Parse desktop entries on a background thread so the first "Open With" is instant.
@@ -773,10 +772,17 @@ fn term_kind(prog: &str) -> TermKind {
     }
 }
 
-/// Runs the command after the folder there, then keeps the window open to read what it printed (if
-/// that is not named [`STAYS`]). Ctrl+C ends the command, not this.
+/// Gets a file, what `stat` says about it, a folder and a command, which it runs in that folder if
+/// the file is still the same. (The window may take seconds to open, and many are opened by another
+/// process, which can't be handed the open file.) Then it keeps the window open to read what the
+/// command printed, if that is not named [`STAYS`]. Ctrl+C ends the command, not this.
 const IN_TERMINAL: &str = r#"trap : INT
-cd -- "$1" && shift && "$@"
+if [ "$(stat -Lc '%d %i %Z' -- "$1")" = "$2" ]; then
+    cd -- "$3" && shift 3 && "$@"
+else
+    echo 'The file has changed in the meantime. Open it again to confirm.'
+    false
+fi
 code=$?
 trap - INT
 case $code in 0) end=Finished ;; *) end="Ended with error code $code" ;; esac
@@ -785,15 +791,17 @@ printf '\n%s.' "$end"
 const STAYS: &str = "stays";
 
 impl Terminal {
-    /// Run `command` in a new window, in `folder`.
-    fn run(&self, command: &[OsString], folder: &Path) -> Result<(), String> {
+    /// Run `command` in a new window, in `folder`, if `file` is still the same by then.
+    fn run(&self, command: &[OsString], folder: &Path, file: &ProgramStamp) -> Result<(), String> {
         // The GNOME Console keeps its window open in any case, even after Enter.
         let stays = ["kgx", "gnome-console"].contains(&base_name(&self.base[0]));
         let name = if stays { STAYS } else { "sh" };
         let argv = self.exec_argv(&["sh", "-c", IN_TERMINAL, name].map(String::from));
         let mut cmd = Command::new(&argv[0]);
+        cmd.args(&argv[1..]).arg(&file.path);
+        cmd.arg(format!("{} {} {}", file.dev, file.ino, file.ctime));
         // (some terminals start the command elsewhere, so it goes to the folder by itself as well)
-        cmd.args(&argv[1..]).arg(folder).args(command);
+        cmd.arg(folder).args(command);
         cmd.current_dir(folder);
         spawn_command(cmd).map_err(|e| format!("{}: {e}", argv[0]))
     }
@@ -1412,8 +1420,20 @@ struct AppDb {
     aliases: HashMap<String, String>,
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
-    /// The folders and lists this comes from, and when they were changed.
-    sources: Vec<(PathBuf, Option<SystemTime>)>,
+    sources: Vec<Source>,
+}
+
+/// A folder or file that an [`AppDb`] comes from, and when it was last changed before that.
+type Source = (PathBuf, Option<SystemTime>);
+
+fn source(path: &Path) -> Source {
+    let changed = path.metadata().and_then(|m| m.modified());
+    (path.to_owned(), changed.ok())
+}
+
+fn read_source(file: &Path, sources: &mut Vec<Source>) -> std::io::Result<String> {
+    sources.push(source(file));
+    std::fs::read_to_string(file)
 }
 
 static DB: Mutex<Option<Arc<AppDb>>> = Mutex::new(None);
@@ -1615,10 +1635,17 @@ fn parse_entry(
     }))
 }
 
-fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+fn collect_desktop_files(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    sources: &mut Vec<Source>,
+) {
     if depth > 6 {
         return;
     }
+    sources.push(source(dir));
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1626,7 +1653,7 @@ fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(S
     items.sort();
     for p in items {
         if p.is_dir() {
-            collect_desktop_files(base, &p, depth + 1, out);
+            collect_desktop_files(base, &p, depth + 1, out, sources);
         } else if p.extension().is_some_and(|e| e == "desktop")
             && let Ok(rel) = p.strip_prefix(base)
         {
@@ -1643,20 +1670,16 @@ fn load_db() -> AppDb {
     let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
     let lists = mimeapps_lists(&dirs, &desktops);
-    let sources = dirs.iter().map(|d| d.join("applications"));
-    db.sources = sources
-        .chain(lists.iter().cloned())
-        .map(|p| (p.clone(), modified(&p)))
-        .collect();
+    db.sources = lists.iter().map(|list| source(list)).collect();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
-        collect_desktop_files(&apps, &apps, 0, &mut files);
+        collect_desktop_files(&apps, &apps, 0, &mut files, &mut db.sources);
         for (id, file) in files {
             if !seen.insert(id.clone()) {
                 continue; // shadowed by a higher-precedence dir
             }
-            let Ok(text) = std::fs::read_to_string(&file) else {
+            let Ok(text) = read_source(&file, &mut db.sources) else {
                 continue;
             };
             if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops) {
@@ -1667,7 +1690,7 @@ fn load_db() -> AppDb {
     }
     // shared-mime-info: subclasses and aliases (higher precedence dirs first)
     for d in &dirs {
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/subclasses")) {
+        if let Ok(t) = read_source(&d.join("mime/subclasses"), &mut db.sources) {
             for line in t.lines() {
                 if let Some((c, p)) = line.split_once(' ') {
                     let v = db.subclasses.entry(c.to_string()).or_default();
@@ -1677,7 +1700,7 @@ fn load_db() -> AppDb {
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/aliases")) {
+        if let Ok(t) = read_source(&d.join("mime/aliases"), &mut db.sources) {
             for line in t.lines() {
                 if let Some((a, c)) = line.split_once(' ') {
                     db.aliases
@@ -2682,7 +2705,7 @@ mod tests {
         // "a terminal" that starts the command in another folder and has Enter pressed at the end
         // (which fails if nothing waits for it)
         let terminal = tmp.path().join("terminal");
-        let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = late ] && shift && rmdir \"$OUT.gone\"\n\
+        let text = "#!/bin/sh\ntrap : INT\n[ \"$1\" = late ] && eval \"$2\" && shift 2\n\
              [ \"$1\" = -e ] && shift\ncd /\n\
              (trap '' INT; sleep 0.3; echo && echo > \"$OUT.waited\") | \"$@\" > \"$OUT.tmp\" 2>&1\n\
              mv \"$OUT.tmp\" \"$OUT\"\n";
@@ -2697,6 +2720,7 @@ mod tests {
         };
 
         let script = dir.join(OsStr::from_bytes(b"-start $(touch bad) caf\xe9"));
+        let stamp = || ProgramStamp::new(&script, &std::fs::metadata(&script).unwrap());
         for (last, end) in [
             (
                 "echo Hello",
@@ -2714,7 +2738,7 @@ mod tests {
         ] {
             std::fs::write(&script, format!("{NOTES}{last}\n")).unwrap();
             let command = [OsString::from("sh"), script.clone().into()];
-            terminal.run(&command, &dir).unwrap();
+            terminal.run(&command, &dir, &stamp()).unwrap();
             assert_eq!(written(&output).as_deref(), Some(end));
             assert!(std::fs::remove_file(&waited).is_ok(), "{last}: closed");
             let notes = std::fs::read(dir.join("notes")).unwrap();
@@ -2734,25 +2758,44 @@ mod tests {
             ..terminal.clone()
         };
         let command = [OsString::from("sh"), "-c".into(), "exit 4".into()];
-        console.run(&command, &dir).unwrap();
+        console.run(&command, &dir, &stamp()).unwrap();
         let end = "\nEnded with error code 4.";
         assert_eq!(written(&output).as_deref(), Some(end));
-        // nothing runs if the folder is gone, also if it goes while the terminal starts
-        let gone = tmp.path().join("output.gone");
-        std::fs::create_dir(&gone).unwrap();
-        let late = Terminal {
-            base: vec![terminal.base[0].clone(), "late".into()],
-            ..terminal.clone()
-        };
+
+        // nothing runs if its folder is gone, or the file is not quite the same any more, also if
+        // that happens while the terminal starts
         let command = [OsString::from("sh"), "-c".into(), "echo 'It runs'".into()];
-        late.run(&command, &gone).unwrap();
-        let text = written(&output).unwrap();
-        assert!(text.contains("\nEnded with error code "), "{text}");
-        assert!(!text.contains("It runs"), "{text}");
-        std::fs::remove_file(dir.join("notes")).unwrap();
-        let command = [OsString::from("sh"), script.into()];
-        terminal.run(&command, &dir.join("gone")).unwrap_err();
-        assert!(!dir.join("notes").exists() && !dir.join("bad").exists());
+        let (gone, file) = (tmp.path().join("gone"), stamp());
+        terminal.run(&command, &gone, &file).unwrap_err();
+        std::fs::create_dir(&gone).unwrap();
+        std::fs::copy(&script, tmp.path().join("other")).unwrap();
+        let changed = "The file has changed in the meantime. Open it again to confirm.\n\n\
+                       Ended with error code 1.";
+        for (meanwhile, folder, [dev, ino, ctime], start) in [
+            ("true", &dir, [0, 0, 0], "It runs\n\nFinished."),
+            ("rmdir ../gone", &gone, [0, 0, 0], "sh: "),
+            ("true", &dir, [1, 0, 0], changed),
+            ("true", &dir, [0, 1, 0], changed),
+            ("true", &dir, [0, 0, 1], changed),
+            ("mv ../other ./-start*", &dir, [0, 0, 0], changed),
+        ] {
+            let file = ProgramStamp {
+                dev: file.dev + dev,
+                ino: file.ino + ino,
+                ctime: file.ctime + ctime as i64,
+                ..file.clone()
+            };
+            let late = Terminal {
+                base: vec![terminal.base[0].clone(), "late".into(), meanwhile.into()],
+                ..terminal.clone()
+            };
+            late.run(&command, folder, &file).unwrap();
+            let text = written(&output).unwrap();
+            assert!(text.starts_with(start), "{meanwhile}: {text}");
+            let runs = [text.contains("It runs"), start.contains("It runs")];
+            assert_eq!(runs[0], runs[1], "{meanwhile}: {text}");
+        }
+        assert!(!dir.join("bad").exists());
     }
 
     #[test]
@@ -2851,6 +2894,10 @@ mod tests {
         theirs.0.retain(|p| p.file.ino != 1);
         let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
         // Both windows' approvals survive; one dropped on disk stays dropped.
+        assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
+        // The same file in both, once with and once without a terminal window: ours is later.
+        theirs.approve(s(3).file, false);
+        let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
         assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
         let big = ApprovedPrograms((0..MAX_APPROVED as u64).map(s).collect());
         let mut more = big.clone();
