@@ -153,6 +153,19 @@ fn sniff_text(path: &Path) -> bool {
     }
 }
 
+/// Whether the file looks like a text in whatever encoding: it starts without control characters,
+/// except for some that texts can have. (`gio` goes by them as well, but looks at less.)
+fn looks_like_text(path: &Path) -> bool {
+    const MOST: u64 = 1 << 16;
+    let mut start = Vec::new();
+    let read = open_regular_file(path).and_then(|f| f.take(MOST).read_to_end(&mut start));
+    // (those for bold letters on old printers, the end of texts of DOS, and colors)
+    let usual = |b: &u8| {
+        !b.is_ascii_control() || b.is_ascii_whitespace() || matches!(b, b'\x08' | b'\x1a' | b'\x1b')
+    };
+    read.is_ok() && start.iter().all(usual)
+}
+
 /// What Cockpit runs itself instead of looking for an application: `*.AppImage` (any case), and
 /// compiled programs whose name doesn't claim to be another kind of file. (A program called
 /// `photo.jpg` opens like any `.jpg`. For scripts see [`is_script`].)
@@ -307,7 +320,8 @@ fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
         }
     };
     let words = entry.commands(&[]).ok()?.concat();
-    let mut command = words.iter().map(|w| word(w)).collect::<Vec<_>>().join(" ");
+    let words = words.iter().map(|w| w.to_str().map(word));
+    let mut command = words.collect::<Option<Vec<_>>>()?.join(" ");
     if let Some(folder) = entry.folder() {
         command = format!("cd {} && {command}", word(&folder.to_string_lossy()));
     }
@@ -578,7 +592,9 @@ pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
 fn find_and_open(path: &Path) -> Result<(), String> {
     let launcher = may_be_launcher(path);
     if desktop_opens_files() && !launcher {
-        return open_with_desktop(&path.to_string_lossy());
+        // (an address can have any name in it)
+        let address = || super::clipboard::path_to_uri(path);
+        return open_with_desktop(&path.to_str().map_or_else(address, str::to_owned));
     }
     refresh_apps();
     // (the default comes first)
@@ -593,7 +609,7 @@ fn find_and_open(path: &Path) -> Result<(), String> {
     }
     // Any text can be edited: some have a type of their own without an application, such as scenes
     // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
-    if app.is_none() && (launcher || is_script(path) || sniff_text(path)) {
+    if app.is_none() && (launcher || is_script(path) || looks_like_text(path)) {
         app = first("text/plain");
     }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
@@ -640,7 +656,8 @@ fn content_type(path: &Path) -> String {
     let args = ["info", "-a", KEY, "--"].map(OsStr::new);
     let args = args.into_iter().chain([path.as_os_str()]);
     let info = run_capture("gio", args, ANSWER_TIME);
-    let mut lines = info.iter().flat_map(|text| text.lines());
+    // (from the end: before it comes the path, which can have such a line in it)
+    let mut lines = info.iter().flat_map(|text| text.lines()).rev();
     let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
     found.map_or_else(|| mime_of(path), str::to_owned)
 }
@@ -670,10 +687,10 @@ fn is_other_text(path: &Path) -> bool {
 
 /// Open a file or web address with the desktop's default application.
 pub fn open_with_desktop(target: &str) -> Result<(), String> {
-    let p = target.to_owned();
-    match spawn_detached(&["xdg-open".to_string(), p.clone()], None) {
+    let p = OsStr::new(target);
+    match spawn_detached(&["xdg-open".into(), p.into()], None) {
         Ok(()) => Ok(()),
-        Err(e1) => spawn_detached(&["gio".to_string(), "open".to_string(), p], None)
+        Err(e1) => spawn_detached(&["gio".into(), "open".into(), p.into()], None)
             .map_err(|e2| format!("{e1}; {e2}")),
     }
 }
@@ -756,19 +773,18 @@ pub fn open_terminal(dir: &Path, configured: &str) -> Result<(), String> {
 /// argument (`--working-directory={dir}`, `sh -c "cd {dir}; …"`) becomes `.`, which means the
 /// same thing because the terminal is started with `dir` as its working directory. The folder
 /// name is therefore never spliced into text that a shell could interpret.
-fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<String>, String> {
+fn terminal_template_argv(configured: &str, dir: &Path) -> Result<Vec<OsString>, String> {
     let toks = split_command(configured)?;
     let script = shell_context(&toks).and_then(|s| s.script);
-    let d = dir.to_string_lossy();
     Ok(toks
         .iter()
         .enumerate()
         .map(|(k, t)| {
             let after_c = k > 0 && toks[k - 1] == "-c";
             if t == "{dir}" && Some(k) != script && !after_c {
-                d.to_string()
+                dir.into()
             } else {
-                t.replace("{dir}", ".")
+                t.replace("{dir}", ".").into()
             }
         })
         .collect())
@@ -791,14 +807,14 @@ pub fn is_executable(path: &Path) -> bool {
 // Process helpers
 
 /// Spawn `argv` detached (own process group, null stdio) and reap it on a tiny thread.
-pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) -> Result<(), String> {
+pub fn spawn_detached(argv: &[OsString], cwd: Option<&Path>) -> Result<(), String> {
     let (prog, args) = argv.split_first().ok_or("Empty command")?;
     let mut cmd = Command::new(prog);
     cmd.args(args);
     if let Some(d) = cwd {
         cmd.current_dir(d);
     }
-    spawn_command(cmd).map_err(|e| format!("{prog}: {e}"))
+    spawn_command(cmd).map_err(|e| format!("{}: {e}", prog.display()))
 }
 
 /// Spawn `cmd` detached (own process group, null stdio) and reap it on a tiny thread.
@@ -837,7 +853,8 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
 /// wrong application. Tests start many programs at once.)
 const ANSWER_TIME: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 2 });
 
-/// Run a command with a timeout, returning trimmed stdout on success.
+/// Run a command with a timeout, returning trimmed stdout on success. (That can have the name of a
+/// file in it, which can be in any encoding.)
 fn run_capture(
     program: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -853,14 +870,14 @@ fn run_capture(
     let mut out = child.stdout.take()?;
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
         let _ = tx.send(s);
     });
     match rx.recv_timeout(timeout) {
         Ok(s) => {
             let ok = child.wait().ok()?.success();
-            ok.then(|| s.trim().to_string())
+            ok.then(|| String::from_utf8_lossy(&s).trim().to_string())
         }
         Err(_) => {
             let _ = child.kill();
@@ -954,7 +971,7 @@ impl Terminal {
         let name = if stays { STAYS } else { "sh" };
         // (the `sh` of Debian and Ubuntu has no `exec -a`)
         let shell = find_in_path("bash").map_or("sh", |_| "bash");
-        let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(String::from));
+        let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(OsString::from));
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).arg(&file.path);
         cmd.arg(format!("{} {} {}", file.dev, file.ino, file.ctime));
@@ -962,24 +979,26 @@ impl Terminal {
         // (some terminals start the command elsewhere, so it goes to the folder by itself as well)
         cmd.arg(folder).args(command);
         cmd.current_dir(folder);
-        spawn_command(cmd).map_err(|e| format!("{}: {e}", argv[0]))
+        spawn_command(cmd).map_err(|e| format!("{}: {e}", argv[0].display()))
     }
 
-    fn open_argv(&self, dir: &Path) -> Vec<String> {
-        let d = dir.to_string_lossy().into_owned();
-        let mut v = self.base.clone();
+    fn argv(&self) -> Vec<OsString> {
+        self.base.iter().map(OsString::from).collect()
+    }
+
+    fn open_argv(&self, dir: &Path) -> Vec<OsString> {
+        let d = dir.as_os_str().to_owned();
+        let option = || [OsStr::new("--working-directory"), &d].join(OsStr::new("="));
+        let mut v = self.argv();
         match self.kind {
             TermKind::Kitty => v.extend(["--directory".into(), d]),
             TermKind::Alacritty => v.extend(["--working-directory".into(), d]),
-            TermKind::Foot => v.push(format!("--working-directory={d}")),
             TermKind::WezTerm => v.extend(["start".into(), "--cwd".into(), d]),
-            TermKind::Ghostty | TermKind::GnomeTerminal | TermKind::Xfce4 => {
-                v.push(format!("--working-directory={d}"))
+            TermKind::Foot | TermKind::Ghostty | TermKind::GnomeTerminal | TermKind::Xfce4 => {
+                v.push(option())
             }
             // (which ignores the folder without the first)
-            TermKind::Ptyxis => {
-                v.extend(["--new-window".into(), format!("--working-directory={d}")])
-            }
+            TermKind::Ptyxis => v.extend(["--new-window".into(), option()]),
             TermKind::Konsole => v.extend(["--workdir".into(), d]),
             // inherit current_dir
             TermKind::XdgTerminalExec | TermKind::Generic => {}
@@ -987,8 +1006,8 @@ impl Terminal {
         v
     }
 
-    fn exec_argv(&self, cmd: &[String]) -> Vec<String> {
-        let mut v = self.base.clone();
+    fn exec_argv(&self, cmd: &[OsString]) -> Vec<OsString> {
+        let mut v = self.argv();
         match self.kind {
             TermKind::XdgTerminalExec | TermKind::Foot => {}
             TermKind::Kitty | TermKind::GnomeTerminal | TermKind::Ptyxis => v.push("--".into()),
@@ -1370,7 +1389,7 @@ pub fn expand_exec(
     name: &str,
     icon: Option<&str>,
     desktop_file: Option<&Path>,
-) -> Result<Vec<Vec<String>>, String> {
+) -> Result<Vec<Vec<OsString>>, String> {
     let mut tokens = split_exec(exec)?;
     if tokens.is_empty() {
         return Err("Empty Exec line".into());
@@ -1386,8 +1405,8 @@ pub fn expand_exec(
     } else {
         files.chunks(1).collect()
     };
-    let as_path = |p: &PathBuf| p.to_string_lossy().into_owned();
-    let as_uri = |p: &PathBuf| crate::fs::clipboard::path_to_uri(p);
+    let as_path = |p: &PathBuf| p.clone().into_os_string();
+    let as_uri = |p: &PathBuf| OsString::from(crate::fs::clipboard::path_to_uri(p));
     let kpath = desktop_file
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -1435,12 +1454,12 @@ pub fn expand_exec(
 
     let mut out = Vec::new();
     for group in groups {
-        let mut argv: Vec<String> = Vec::new();
+        let mut argv: Vec<OsString> = Vec::new();
         for (k, tok) in tokens.iter().enumerate() {
             if let Some((sk, s, _)) = &script
                 && *sk == k
             {
-                argv.push(s.clone());
+                argv.push(s.into());
                 continue;
             }
             match tok.as_str() {
@@ -1455,29 +1474,29 @@ pub fn expand_exec(
                     }
                 }
                 _ => {
-                    let mut s = String::new();
+                    let mut s = OsString::new();
                     let mut had_code = false;
                     let mut it = tok.chars();
+                    let space = OsStr::new(" ");
                     while let Some(c) = it.next() {
                         if c != '%' {
-                            s.push(c);
+                            s.push(c.to_string());
                             continue;
                         }
                         match it.next() {
-                            Some('%') => s.push('%'),
-                            None => s.push('%'),
+                            Some('%') | None => s.push("%"),
                             Some(code) => {
                                 had_code = true;
                                 match code {
-                                    'f' | 'F' => s.push_str(
-                                        &group.iter().map(as_path).collect::<Vec<_>>().join(" "),
+                                    'f' | 'F' => s.push(
+                                        group.iter().map(as_path).collect::<Vec<_>>().join(space),
                                     ),
-                                    'u' | 'U' => s.push_str(
-                                        &group.iter().map(as_uri).collect::<Vec<_>>().join(" "),
+                                    'u' | 'U' => s.push(
+                                        group.iter().map(as_uri).collect::<Vec<_>>().join(space),
                                     ),
-                                    'c' => s.push_str(name),
-                                    'k' => s.push_str(&kpath),
-                                    'i' => s.push_str(icon.unwrap_or("")),
+                                    'c' => s.push(name),
+                                    'k' => s.push(&kpath),
+                                    'i' => s.push(icon.unwrap_or("")),
                                     _ => {}
                                 }
                             }
@@ -1491,7 +1510,7 @@ pub fn expand_exec(
         }
         // `sh -c 'script' sh FILE…`: the script reads the files from "$1" / "$@"
         if let (Some((_, _, Some(uri))), Some(sh)) = (&script, &shell) {
-            argv.push(sh.prog.clone());
+            argv.push((&sh.prog).into());
             argv.extend(
                 group
                     .iter()
@@ -1526,7 +1545,7 @@ struct AppEntry {
 
 impl AppEntry {
     /// Its commands to open `files`.
-    fn commands(&self, files: &[PathBuf]) -> Result<Vec<Vec<String>>, String> {
+    fn commands(&self, files: &[PathBuf]) -> Result<Vec<Vec<OsString>>, String> {
         let icon = self.icon.as_deref();
         expand_exec(&self.exec, files, &self.name, icon, Some(&self.file))
     }
@@ -2105,6 +2124,10 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn split_exec_quoting() {
         assert_eq!(split_exec("gedit %U").unwrap(), s(&["gedit", "%U"]));
@@ -2138,22 +2161,22 @@ mod tests {
         let df = PathBuf::from("/usr/share/applications/x.desktop");
         // %F: one process with all files
         let r = expand_exec("app --new %F", &files, "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app", "--new", "/tmp/a b.txt", "/tmp/c.txt"])]);
+        assert_eq!(r, vec![os(&["app", "--new", "/tmp/a b.txt", "/tmp/c.txt"])]);
         // %f: one process per file
         let r = expand_exec("app %f", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "/tmp/a b.txt"]), s(&["app", "/tmp/c.txt"])]
+            vec![os(&["app", "/tmp/a b.txt"]), os(&["app", "/tmp/c.txt"])]
         );
         // %U: URIs
         let r = expand_exec("app %U", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "file:///tmp/a%20b.txt", "file:///tmp/c.txt"])]
+            vec![os(&["app", "file:///tmp/a%20b.txt", "file:///tmp/c.txt"])]
         );
         // %u with no files: code removed
         let r = expand_exec("app %u", &[], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app"])]);
+        assert_eq!(r, vec![os(&["app"])]);
         // %i, %c, %k, %%, deprecated codes
         let r = expand_exec(
             "app %i --name=%c --k %k 100%% %d %F",
@@ -2165,7 +2188,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             r,
-            vec![s(&[
+            vec![os(&[
                 "app",
                 "--icon",
                 "app-icon",
@@ -2178,17 +2201,29 @@ mod tests {
         );
         // %i without icon is dropped
         let r = expand_exec("app %i", &[], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app"])]);
+        assert_eq!(r, vec![os(&["app"])]);
         // embedded %f
         let r = expand_exec("app --file=%f", &files[1..], "App", None, None).unwrap();
-        assert_eq!(r, vec![s(&["app", "--file=/tmp/c.txt"])]);
+        assert_eq!(r, vec![os(&["app", "--file=/tmp/c.txt"])]);
         // no field codes: files appended, one per process
         let r = expand_exec("app", &files, "App", None, None).unwrap();
         assert_eq!(
             r,
-            vec![s(&["app", "/tmp/a b.txt"]), s(&["app", "/tmp/c.txt"])]
+            vec![os(&["app", "/tmp/a b.txt"]), os(&["app", "/tmp/c.txt"])]
         );
         assert!(expand_exec("", &files, "App", None, None).is_err());
+        // names can be in any encoding
+        let old = [PathBuf::from(OsStr::from_bytes(b"/tmp/M\xe4rz"))];
+        for (exec, last) in [
+            ("app %f", &b"/tmp/M\xe4rz"[..]),
+            ("app %F", b"/tmp/M\xe4rz"),
+            ("app --file=%f", b"--file=/tmp/M\xe4rz"),
+            ("app %U", b"file:///tmp/M%E4rz"),
+            (r#"sh -c "app %f""#, b"/tmp/M\xe4rz"),
+        ] {
+            let r = expand_exec(exec, &old, "App", None, None).unwrap();
+            assert_eq!(r[0].last().unwrap().as_bytes(), last, "{exec}");
+        }
     }
 
     /// File names that would break out of naive shell splicing.
@@ -2216,13 +2251,7 @@ mod tests {
             let r = expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap();
             assert_eq!(
                 r,
-                vec![vec![
-                    "sh".to_string(),
-                    "-c".into(),
-                    r#"printf '<%s>' "$1""#.into(),
-                    "sh".into(),
-                    p.clone()
-                ]]
+                vec![os(&["sh", "-c", r#"printf '<%s>' "$1""#, "sh", &p])]
             );
             // ... and really runs without interpreting the name
             let out = Command::new(&r[0][0]).args(&r[0][1..]).output().unwrap();
@@ -2233,7 +2262,7 @@ mod tests {
             );
             // inside a double-quoted string the quotes are not doubled
             let r = expand_exec(r#"bash -lc 'echo "file: %f"'"#, fs, "App", None, None).unwrap();
-            assert_eq!(r[0], s(&["bash", "-lc", r#"echo "file: $1""#, "bash", &p]));
+            assert_eq!(r[0], os(&["bash", "-lc", r#"echo "file: $1""#, "bash", &p]));
             // env wrapper + %F → "$@"
             let r = expand_exec(
                 r#"/usr/bin/env FOO=1 dash -c "cat -- %F""#,
@@ -2245,7 +2274,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 r,
-                vec![s(&[
+                vec![os(&[
                     "/usr/bin/env",
                     "FOO=1",
                     "dash",
@@ -2258,11 +2287,14 @@ mod tests {
             );
             // whole-argument codes stay plain argv entries (no shell involved in the name)
             let r = expand_exec("sh /opt/run.sh %f", fs, "App", None, None).unwrap();
-            assert_eq!(r[0], s(&["sh", "/opt/run.sh", &p]));
+            assert_eq!(r[0], os(&["sh", "/opt/run.sh", &p]));
             for argv in expand_exec(r#"sh -c "printf '<%%s>' %f""#, fs, "App", None, None).unwrap()
             {
                 assert!(
-                    argv.iter().filter(|a| a.contains(&p)).all(|a| a == &p),
+                    argv.iter()
+                        .map(|a| a.to_str().unwrap())
+                        .filter(|a| a.contains(&p))
+                        .all(|a| a == p),
                     "name spliced: {argv:?}"
                 );
             }
@@ -2294,7 +2326,7 @@ mod tests {
         let r = expand_exec(r#"busybox sh -c "cat %f""#, &f, "App", None, None).unwrap();
         assert_eq!(
             r[0],
-            s(&[
+            os(&[
                 "busybox",
                 "sh",
                 "-c",
@@ -2307,11 +2339,11 @@ mod tests {
         assert!(expand_exec(r#"sh -c "echo %c""#, &[], "$(id)", None, None).is_err());
         assert_eq!(
             expand_exec(r#"sh -c "echo %c""#, &[], "My App", None, None).unwrap()[0],
-            s(&["sh", "-c", "echo My App"])
+            os(&["sh", "-c", "echo My App"])
         );
         // non-shell programs keep embedded codes (nothing interprets them)
         let r = expand_exec("app --file=%f", &f, "App", None, None).unwrap();
-        assert_eq!(r[0], s(&["app", "--file=/tmp/x';rm -rf ~;'.txt"]));
+        assert_eq!(r[0], os(&["app", "--file=/tmp/x';rm -rf ~;'.txt"]));
     }
 
     #[test]
@@ -2320,23 +2352,30 @@ mod tests {
         let d = dir.to_string_lossy().into_owned();
         assert_eq!(
             terminal_template_argv("kitty --directory {dir}", dir).unwrap(),
-            s(&["kitty", "--directory", &d])
+            os(&["kitty", "--directory", &d])
         );
         // embedded: replaced by "." (the terminal starts in `dir`)
         assert_eq!(
             terminal_template_argv("foot --working-directory={dir}", dir).unwrap(),
-            s(&["foot", "--working-directory=."])
+            os(&["foot", "--working-directory=."])
         );
         assert_eq!(
             terminal_template_argv(r#"sh -c "cd {dir} && exec xterm""#, dir).unwrap(),
-            s(&["sh", "-c", "cd . && exec xterm"])
+            os(&["sh", "-c", "cd . && exec xterm"])
         );
         // a whole-argument {dir} as a shell script is not substituted either
         assert_eq!(
             terminal_template_argv("sh -c {dir}", dir).unwrap(),
-            s(&["sh", "-c", "."])
+            os(&["sh", "-c", "."])
         );
-        assert_eq!(terminal_template_argv("xterm", dir).unwrap(), s(&["xterm"]));
+        assert_eq!(
+            terminal_template_argv("xterm", dir).unwrap(),
+            os(&["xterm"])
+        );
+        // names can be in any encoding
+        let old = OsStr::from_bytes(b"/tmp/M\xe4rz");
+        let argv = terminal_template_argv("kitty --directory {dir}", old.as_ref()).unwrap();
+        assert_eq!(argv[2], old);
     }
 
     #[test]
@@ -2593,6 +2632,28 @@ mod tests {
             assert_eq!(is_other_text(&path), text, "{name}");
         }
         assert!(!is_other_text(&tmp.path().join("gone.ts")));
+    }
+
+    #[test]
+    fn a_text_can_be_in_any_encoding() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        let header = [b' '; 2880]; // (which `.fits` pictures start with)
+        for (content, text) in [
+            (&b""[..], true),
+            (b"M\xe4rz\r\n\t\x0c", true),
+            ("M\u{e4}rz".as_bytes(), true),
+            (b"b\x08b \x1b[1mbold\x1b[0m\n\x1a", true),
+            (&header, true),
+            (&[&header, &b"\0\0"[..]].concat(), false),
+            (b"d6:pieces20:\x07\xe4", false),
+            (b"\x7fELF", false),
+        ] {
+            std::fs::write(&file, content).unwrap();
+            assert_eq!(looks_like_text(&file), text, "{content:?}");
+        }
+        assert!(!looks_like_text(tmp.path()));
+        assert!(!looks_like_text(&tmp.path().join("gone")));
     }
 
     #[test]
@@ -3425,26 +3486,31 @@ mod tests {
             base: s(&["kitty"]),
             kind: TermKind::Kitty,
         };
-        assert_eq!(t.exec_argv(&s(&["htop"])), s(&["kitty", "--", "htop"]));
+        assert_eq!(t.exec_argv(&os(&["htop"])), os(&["kitty", "--", "htop"]));
         assert_eq!(
             t.open_argv(Path::new("/tmp")),
-            s(&["kitty", "--directory", "/tmp"])
+            os(&["kitty", "--directory", "/tmp"])
         );
         let g = Terminal {
             base: s(&["xterm"]),
             kind: term_kind("/usr/bin/xterm"),
         };
         assert_eq!(
-            g.exec_argv(&s(&["vim", "f"])),
-            s(&["xterm", "-e", "vim", "f"])
+            g.exec_argv(&os(&["vim", "f"])),
+            os(&["xterm", "-e", "vim", "f"])
         );
         let p = Terminal {
             base: s(&["ptyxis"]),
             kind: term_kind("ptyxis"),
         };
-        assert_eq!(p.exec_argv(&s(&["htop"])), s(&["ptyxis", "--", "htop"]));
-        let open = s(&["ptyxis", "--new-window", "--working-directory=/tmp"]);
+        assert_eq!(p.exec_argv(&os(&["htop"])), os(&["ptyxis", "--", "htop"]));
+        let open = os(&["ptyxis", "--new-window", "--working-directory=/tmp"]);
         assert_eq!(p.open_argv(Path::new("/tmp")), open);
+        // names can be in any encoding
+        let old = Path::new(OsStr::from_bytes(b"/tmp/M\xe4rz"));
+        assert_eq!(t.open_argv(old)[2], old);
+        let option = p.open_argv(old).pop().unwrap();
+        assert_eq!(option.as_bytes(), b"--working-directory=/tmp/M\xe4rz");
     }
 
     /// Manual check against the host's installed applications:

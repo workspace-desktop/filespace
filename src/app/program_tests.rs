@@ -1,4 +1,6 @@
 use super::*;
+use std::ffi::OsStr;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 /// A whole Linux program for x86-64: it creates the file `ran` in the current folder and ends.
@@ -95,11 +97,15 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
 
 /// The file `path`, once it is there. It is gone afterwards.
 fn arrives(path: &Path) -> Option<String> {
+    String::from_utf8(arrives_raw(path)?).ok()
+}
+
+fn arrives_raw(path: &Path) -> Option<Vec<u8>> {
     let start = Instant::now();
     while !path.exists() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(5));
     }
-    let text = fs::read_to_string(path).ok();
+    let text = fs::read(path).ok();
     fs::remove_file(path).ok().and(text)
 }
 
@@ -412,6 +418,15 @@ fn files_open_in_their_application_on_every_desktop() {
         path
     };
     let pair = file("pair", "one");
+    // (these two are in Latin-1)
+    let level = file("level", "");
+    fs::write(&level, b"[M\xe4rz]\nx/scene").unwrap();
+    let old = home.join(OsStr::from_bytes(b"M\xe4rz"));
+    fs::write(&old, "a,b").unwrap();
+    let odd = home.join("a\n  standard::content-type: x");
+    fs::create_dir(&odd).unwrap();
+    let odd = odd.join("fake");
+    fs::write(&odd, "a,b").unwrap();
     let files = [
         // the usual editor instead of the one for the terminal, which says that it is for this
         (file("main.rs", "fn"), "text/rust", "editor"),
@@ -444,23 +459,39 @@ fn files_open_in_their_application_on_every_desktop() {
             "editor",
         ),
         // a text with a type of its own, for which there is no application
-        (file("level", "[gd_scene]\nx/scene"), "x/scene", "editor"),
+        (level, "x/scene", "editor"),
+        // names that aren't in UTF-8, or look like a line of what `gio` prints
+        (old, "text/csv", "ide"),
+        (odd, "text/csv", "ide"),
         // known by its name or its first line, without `gio`
         (file("notes.txt", ""), "", "editor"),
         (file("update.bin", "#!sh\n\0"), "", "editor"),
     ];
-    let model = file("model.xyz", "\0");
+    // (it only begins like a text)
+    let model = file("model.xyz", &("a".repeat(2880) + "\0\nx/model"));
     let content_type = home.join("content-type");
     let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
     for (path, content, by) in &files {
-        let info = format!("uri: file:///\n  standard::content-type: {content}\n");
+        let info = format!("\n  standard::content-type: {content}\n");
+        let info = [
+            b"local path: ",
+            path.as_os_str().as_bytes(),
+            info.as_bytes(),
+        ]
+        .concat();
         let _ = fs::remove_file(&content_type);
         if !content.is_empty() {
             fs::write(&content_type, info).unwrap();
         }
         app.open_file(path, true);
         let by = if own { by } else { "xdg-open" };
-        assert_eq!(opened(by).as_deref(), path.to_str(), "{by}, {desktop}");
+        // (an application gets the path as it is, and a desktop an address if it isn't in UTF-8)
+        let mut target = path.as_os_str().to_owned();
+        if !own && path.to_str().is_none() {
+            target = crate::fs::clipboard::path_to_uri(path).into();
+        }
+        let opened = arrives_raw(&home.join(format!("opened-by-{by}")));
+        assert_eq!(opened, Some(target.into_vec()), "{by}, {path:?}, {desktop}");
     }
     // (`xdg-mime` takes its time. If there are several, it only gets the names that they use.)
     let asked = fs::read_to_string(home.join("asked-types")).unwrap_or_default();
@@ -483,6 +514,7 @@ fn files_open_in_their_application_on_every_desktop() {
         fs::remove_file(&content_type).unwrap();
     }
     // Without an application for it, the user chooses one. Several files at once just say so.
+    fs::write(&content_type, "standard::content-type: x/model\n").unwrap();
     for alone in [true, false] {
         app.open_file(&model, alone);
         if !own {
