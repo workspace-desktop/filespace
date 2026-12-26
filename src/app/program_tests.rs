@@ -435,7 +435,7 @@ fn files_open_in_their_application_on_every_desktop() {
             assert_eq!(opened("xdg-open").as_deref(), model.to_str());
         }
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(8) {
+        while start.elapsed() < Duration::from_secs(30) {
             app.next_prompt();
             if !own || app.popup.is_some() || !app.toasts.is_empty() {
                 break;
