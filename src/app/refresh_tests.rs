@@ -1278,8 +1278,21 @@ fn keys_are_for_the_dialog_in_front() {
     }
     frame(&mut app, None);
 
-    // the list of file types opens with its search ready for typing, whoever had the keyboard
-    for (filter, palette) in [(false, false), (true, false), (false, true), (true, true)] {
+    // the list of file types opens with its search ready for typing, whoever had the keyboard, and
+    // also if the panel is too narrow for its button
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    let cases =
+        [false, true].map(|narrow| cases.map(|(filter, palette)| (narrow, filter, palette)));
+    for (narrow, filter, palette) in cases.into_iter().flatten() {
+        if narrow && screen.get().width() > 800.0 {
+            screen.set(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 900.0),
+            ));
+            app.run(&ctx, CommandId::SplitRight);
+            app.run(&ctx, CommandId::SplitRight);
+        }
+        frame(&mut app, None);
         if filter {
             app.run(&ctx, CommandId::Filter);
             frame(&mut app, None);
@@ -1291,16 +1304,23 @@ fn keys_are_for_the_dialog_in_front() {
         app.run(&ctx, CommandId::TypeFilter);
         frame(&mut app, None);
         frame(&mut app, text("tx"));
-        let case = format!("{filter} {palette}");
+        let case = format!("{narrow} {filter} {palette}");
         let tab = app.ws.tab();
         assert_eq!(tab.query.text, "", "{case}");
+        let button = ctx.read_response(egui::Id::new(("f_types", tab.id)));
+        assert_eq!(button.is_some(), !narrow, "{case}");
         let searched = egui::Id::new(("type_search", tab.id));
         let searched = ctx.data_mut(|d| d.remove_temp::<String>(searched));
         assert_eq!(searched.as_deref(), Some("tx"), "{case}");
-        assert!(egui::Popup::is_any_open(&ctx), "{case}");
+        let list = egui::Id::new(("types", tab.id));
+        let list = || ctx.read_response(list).map(|r| r.rect);
+        let window = screen.get();
+        assert!(list().is_some_and(|r| window.contains_rect(r)), "{case}");
         frame(&mut app, Some(press(Key::Escape)));
+        // (egui still knows what the frame before had)
         frame(&mut app, None);
-        assert!(!egui::Popup::is_any_open(&ctx), "{case}");
+        frame(&mut app, None);
+        assert_eq!(list(), None, "{case}");
     }
 }
 

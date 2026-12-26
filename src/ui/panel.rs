@@ -2098,7 +2098,6 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
 fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f32) -> f32 {
     let theme = sh.theme;
     let tid = tab.id;
-    let open_types = std::mem::take(&mut tab.open_types);
     let mut x = at.x;
     let mut slot = || {
         let r = Rect::from_center_size(pos2(x + 15.0, at.y), vec2(30.0, 28.0));
@@ -2106,44 +2105,52 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
         x += if fits { 32.0 } else { 0.0 };
         fits.then_some(r)
     };
-    let Some(r) = slot() else { return x };
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("f_expand", tid)),
-        ph::TREE_STRUCTURE,
-        true,
-        tab.query.flatten,
-        theme,
-    );
-    if tip(
-        b,
-        sh,
-        "Expand: search all subfolders",
-        Some(CommandId::ToggleExpand),
-    )
-    .clicked()
-    {
-        sh.run(CommandId::ToggleExpand);
+    if let Some(r) = slot() {
+        let b = icon_btn(
+            ui,
+            r,
+            Id::new(("f_expand", tid)),
+            ph::TREE_STRUCTURE,
+            true,
+            tab.query.flatten,
+            theme,
+        );
+        if tip(
+            b,
+            sh,
+            "Expand: search all subfolders",
+            Some(CommandId::ToggleExpand),
+        )
+        .clicked()
+        {
+            sh.run(CommandId::ToggleExpand);
+        }
     }
     let types_on = tab.query.types.is_some();
-    let Some(r) = slot() else { return x };
-    let tb = icon_btn(
-        ui,
-        r,
-        Id::new(("f_types", tid)),
-        ph::FUNNEL,
-        true,
-        types_on,
-        theme,
-    );
-    if open_types {
-        egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&tb));
+    let list = Id::new(("types", tid));
+    if std::mem::take(&mut tab.open_types) {
+        egui::Popup::open_id(ui.ctx(), list);
         let start = CCursorRange::one(CCursor::new(0));
         views::give_keyboard(ui, type_search_id(tid), start);
     }
-    let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
-    egui::Popup::from_toggle_button_response(&tb)
+    let popup = if let Some(r) = slot() {
+        let tb = icon_btn(
+            ui,
+            r,
+            Id::new(("f_types", tid)),
+            ph::FUNNEL,
+            true,
+            types_on,
+            theme,
+        );
+        let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
+        egui::Popup::from_toggle_button_response(&tb).id(list)
+    } else {
+        // (its keys open it also where there is no room for the button)
+        let beside = Rect::from_center_size(at, vec2(0.0, 28.0));
+        egui::Popup::new(list, ui.ctx().clone(), beside, ui.layer_id()).open_memory(None)
+    };
+    popup
         .style(menu::style)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(280.0)
