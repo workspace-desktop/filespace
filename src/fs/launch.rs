@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopApp {
@@ -620,7 +620,7 @@ fn content_type(path: &Path) -> String {
     }
     let args = ["info", "-a", KEY, "--"].map(OsStr::new);
     let args = args.into_iter().chain([path.as_os_str()]);
-    let info = run_capture("gio", args, Duration::from_millis(500));
+    let info = run_capture("gio", args, ANSWER_TIME);
     let mut lines = info.iter().flat_map(|text| text.lines());
     let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
     found.map_or_else(|| mime_of(path), str::to_owned)
@@ -800,6 +800,9 @@ pub fn find_in_path(name: &str) -> Option<PathBuf> {
         .map(|d| d.join(name))
         .find(|p| is_executable(p))
 }
+
+/// How long another program can take for an answer.
+const ANSWER_TIME: Duration = Duration::from_millis(500);
 
 /// Run a command with a timeout, returning trimmed stdout on success.
 fn run_capture(
@@ -1968,12 +1971,8 @@ fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
     if let Some(v) = lock(&db.xdg_defaults).get(mime) {
         return v.clone();
     }
-    let v = run_capture(
-        "xdg-mime",
-        ["query", "default", mime],
-        Duration::from_millis(500),
-    )
-    .filter(|s| s.ends_with(".desktop"));
+    let v = run_capture("xdg-mime", ["query", "default", mime], ANSWER_TIME)
+        .filter(|s| s.ends_with(".desktop"));
     lock(&db.xdg_defaults).insert(mime.to_string(), v.clone());
     v
 }
@@ -2008,8 +2007,11 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
                 [] | [_] => windows.first().copied(),
                 // the one that other programs take
                 [first, ..] => {
-                    // (`xdg-mime` knows a type only by the names that they use)
-                    let mut names = db.names.get(m).into_iter().flatten();
+                    // (`xdg-mime` knows a type only by the names that they use. If it has no
+                    // answer in time for one, it isn't asked for the others.)
+                    let start = Instant::now();
+                    let names = db.names.get(m).into_iter().flatten();
+                    let mut names = names.take_while(|_| start.elapsed() < ANSWER_TIME);
                     let usual = names.find_map(|name| xdg_mime_default(db, name));
                     let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
                     usual.or(Some(first))

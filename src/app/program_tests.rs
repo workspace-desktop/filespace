@@ -47,8 +47,9 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && [ -e ~/content-type ] && \
                    case $5 in /proc/*) echo \"standard::content-type: $(tail -n 1 $5)\" ;; \
                    *) cat ~/content-type ;; esac";
-    let usual = "echo $3 >> ~/asked-types; case $3 in text/csv|x/two|application/x-log) \
-                 echo ide.desktop ;; text/*) echo vi.desktop ;; esac";
+    let usual = "echo $3 >> ~/asked-types; [ -e ~/slow-types ] && exec sleep 9; \
+                 case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
+                 text/*) echo vi.desktop ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
@@ -405,6 +406,7 @@ fn files_open_in_their_application_on_every_desktop() {
         }
         path
     };
+    let pair = file("pair", "one");
     let files = [
         // the usual editor instead of the one for the terminal, which says that it is for this
         (file("main.rs", "fn"), "text/rust", "editor"),
@@ -421,7 +423,7 @@ fn files_open_in_their_application_on_every_desktop() {
         // the user or the application calls the type by its other name
         (file("diary", "one"), "text/x-diary", "ide"),
         (file("note", "one"), "text/x-note", "another"),
-        (file("pair", "one"), "x/real", "ide"),
+        (pair.clone(), "x/real", "ide"),
         (file("tool", "#!python3"), "text/x-python3", "ide"),
         // copies and scripts with a name for which there is no application: by what is in them
         (
@@ -459,6 +461,18 @@ fn files_open_in_their_application_on_every_desktop() {
     let expected = [several.as_slice(), &none].concat();
     let expected = if own { expected } else { vec![] };
     assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");
+    // If it has no answer in time for one name, it isn't asked for the others.
+    if own {
+        fs::write(home.join("slow-types"), "").unwrap();
+        fs::write(&content_type, "standard::content-type: x/real\n").unwrap();
+        // (what is known is read again)
+        fs::write(mime.join("aliases"), names).unwrap();
+        app.open_file(&pair, true);
+        assert_eq!(opened("another").as_deref(), pair.to_str());
+        let more = fs::read_to_string(home.join("asked-types")).unwrap();
+        assert_eq!(more.strip_prefix(&asked), Some("x/one\n"));
+        fs::remove_file(&content_type).unwrap();
+    }
     // Without an application for it, the user chooses one. Several files at once just say so.
     for alone in [true, false] {
         app.open_file(&model, alone);
