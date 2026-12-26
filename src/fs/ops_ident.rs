@@ -631,7 +631,11 @@ impl WriteCheck {
         let kind = kind.unwrap_or_default();
         // (Not on local drives, which are "fuseblk" with FUSE: they say at once what doesn't fit, and would have to
         // write out everything that other programs have saved there.)
-        let is_remote = ["nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "afs"].contains(&&*kind);
+        // (virtiofs: a folder of the computer that this one runs in)
+        let is_remote = [
+            "nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "afs", "virtiofs",
+        ]
+        .contains(&&*kind);
         let check = WriteCheck {
             is_fuse: kind == "fuse" || kind.starts_with("fuse."),
             open: is_remote.then(|| File::open(folder)).transpose()?,
@@ -654,12 +658,12 @@ impl WriteCheck {
         }
     }
 
-    /// Whether the drive took everything. `folder`: one there in which files can be made.
-    pub fn finish(self, folder: &Path) -> io::Result<()> {
+    /// Whether the drive took everything. `folders`: files can be made in one of these there.
+    pub fn finish(self, folders: &[&Path]) -> io::Result<()> {
         self.errors()?;
         #[cfg(test)]
         if self.open.is_some() {
-            tests::has_room(folder)?;
+            tests::has_room(folders[0])?;
         }
         if !self.is_fuse {
             return Ok(());
@@ -667,16 +671,19 @@ impl WriteCheck {
         // With sshfs, the error is gone. But where something didn't fit, this doesn't either.
         let mut data = vec![0; 256 << 10];
         File::open("/dev/urandom")?.read_exact(&mut data)?;
-        let p = super::ops::temp_name(folder, "room".as_ref());
-        let mut file = match File::create_new(&p) {
-            // (folders may be made there, but no files)
-            Err(e) if e.kind() == ErrorKind::PermissionDenied => return Ok(()),
-            file => file?,
-        };
-        let fits = file.write_all(&data).and_then(|()| written(&file));
-        drop(file);
-        fs::remove_file(&p)?;
-        fits
+        for folder in folders {
+            let p = super::ops::temp_name(folder, "room".as_ref());
+            let mut file = match File::create_new(&p) {
+                // (folders may be made there, but no files)
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => continue,
+                file => file?,
+            };
+            let fits = file.write_all(&data).and_then(|()| written(&file));
+            drop(file);
+            fs::remove_file(&p)?;
+            return fits;
+        }
+        Ok(())
     }
 }
 
@@ -1400,12 +1407,20 @@ pub mod tests {
     #[test]
     fn a_drive_that_takes_no_files_does_not_count_as_full() {
         let dir = std::env::temp_dir().join(format!("cockpit-no-files-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let inner = dir.join("extracted");
+        fs::create_dir_all(&inner).unwrap();
         stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
+        fill(&inner);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(WriteCheck::start(&dir).unwrap().finish(&dir).is_ok());
-        assert!(fs::read_dir(&dir).unwrap().next().is_none());
-        fs::remove_dir(&dir).unwrap();
+        let check = |folders: &[&Path]| WriteCheck::start(&dir).unwrap().finish(folders);
+        assert!(check(&[&dir]).is_ok());
+        // (but it can be seen in the folder that was made; root may make files in both)
+        let full = check(&[&dir, &inner]).map_err(|e| e.raw_os_error());
+        let is_root = File::create_new(dir.join("file")).is_ok();
+        assert!(is_root || full == Err(Some(libc::ENOSPC)), "{full:?}");
+        assert!(fs::read_dir(&inner).unwrap().next().is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

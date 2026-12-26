@@ -280,8 +280,20 @@ fn extract_with(
             // programs and the result only go through the open folder.
             let out = inside(folder);
             let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
+            let is_pattern = archive
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|c| b"*?[".contains(c));
+            // (the parts of a split one are alone in their folder)
+            let opened = (is_pattern && files.is_empty())
+                .then(|| super::launch::open_regular_file(archive).map_err(failed))
+                .transpose()?;
             for plan in &mut plans {
                 plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
+                if let Some(file) = &opened {
+                    plan.open_input(archive, file);
+                }
             }
             let clear = || {
                 let _ = super::ops_ident::clear_dir_tree(at, Some(made), true);
@@ -290,7 +302,7 @@ fn extract_with(
             run_plans(&plans, cancel, clear, false)?;
             // (`out` may be read-only by now)
             let beside = at.parent().unwrap_or(&dest_parent);
-            check.finish(beside).map_err(failed)?;
+            check.finish(&[beside, &out]).map_err(failed)?;
             if private {
                 // (if root runs it, a program also gives the folder the owner that the archive says)
                 if folder.metadata().map_err(failed)?.uid() != me() {
@@ -456,7 +468,7 @@ fn compress_with(
         };
         // (7-Zip has made it by itself)
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
-        let whole = check.finish(folder).map_err(failed);
+        let whole = check.finish(&[folder]).map_err(failed);
         let placed = whole.and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
         if placed.is_err() && own.is_err() {
             let _ = fs::remove_file(&archive);
@@ -1231,6 +1243,15 @@ impl Plan {
         self.stdout = Some(out.to_path_buf());
         true
     }
+    /// Let the program have the open `file`, not the name of the `archive`, if it would take that for a pattern:
+    /// for unzip, "a[1].zip" is "a1.zip", if there is one.
+    fn open_input(&mut self, archive: &Path, file: &File) {
+        if ["unzip", "unrar"].contains(&self.tool().as_str()) {
+            let arg = self.argv.iter_mut().find(|arg| **arg == *archive);
+            *arg.unwrap() = inside(file).into();
+            self.files.push(file.as_raw_fd());
+        }
+    }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
             .file_name()
@@ -1250,13 +1271,19 @@ fn s(x: &str) -> &OsStr {
 }
 
 /// This item of the folder that a program runs in, as its argument. Without the "./", "-" is what zip reads
-/// from its input, and for bsdtar "@x" is what is in the archive x, "-Cx" a change to the folder x, and
-/// "c:x" the item x.
+/// from its input, and for bsdtar "@x" is what is in the archive x, "-Cx" a change to the folder x, "c:x" and
+/// "\x" the item x, and "x\y" in a ZIP that it extracts the item y in the folder x.
 fn as_argument(name: &OsStr) -> OsString {
-    match name.as_encoded_bytes() {
-        [b'-' | b'@', ..] | [_, b':', ..] => Path::new(".").join(name).into(),
-        _ => name.into(),
+    let has_meaning = matches!(name.as_encoded_bytes(), [b'-' | b'@', ..] | [_, b':', ..]);
+    if has_meaning || has_backslash(name) {
+        Path::new(".").join(name).into()
+    } else {
+        name.into()
     }
+}
+
+fn has_backslash(name: &OsStr) -> bool {
+    name.as_encoded_bytes().contains(&b'\\')
 }
 
 fn comp_tool(t: &Tools, c: Comp) -> Option<&PathBuf> {
@@ -1289,7 +1316,8 @@ fn extract_plans(
         if let Some(z) = &tools.sevenz {
             out.push(Plan::new(
                 z,
-                &[s("x"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
+                // (-spd: "*" and "?" in the name are no pattern)
+                &[s("x"), s("-spd"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
             ));
         }
     };
@@ -1431,6 +1459,11 @@ fn compress_plans(
             if let Some(t) = &tools.tar
                 && flag.is_none_or(|(_, c)| comp_tool(tools, c).is_some())
             {
+                let mut args = args.clone();
+                // (for GNU tar, "\101" is an "A"; others that are called tar don't know this option)
+                if names.iter().any(|name| has_backslash(name)) {
+                    args.push(s("--no-unquote"));
+                }
                 v.push(with_names(Plan::new(t, &args)));
             }
             if let Some(b) = &tools.bsdtar {
@@ -1562,6 +1595,12 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     ] {
         cmd.env_remove(options);
     }
+    // (Their options for how small an archive gets, and how fast, are fine.)
+    if plan.argv.get(1).is_none_or(|arg| arg != "-c") {
+        for options in ["XZ_OPT", "XZ_DEFAULTS", "GZIP", "BZIP", "BZIP2"] {
+            cmd.env_remove(options);
+        }
+    }
     cmd.stdin(match &plan.stdin {
         // (a pipe that took its place by now would never open)
         Some(f) => super::launch::open_regular_file(f)
@@ -1597,10 +1636,17 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         .map_err(|e| ToolErr::NotRun(format!("{tool}: {e}")))?;
     let mut stderr = child.stderr.take().map(io::BufReader::new);
     let is_zip = tool == "zip";
+    // What these only mention, as if nothing was missing: zip couldn't read a file to its end (or it was changed
+    // meanwhile), and unzip couldn't make a link.
+    let losses: &[&str] = match tool.as_str() {
+        "zip" => &["file size changed while zipping"],
+        "unzip" => &["symlink error", "symbolic link (", "deferred symlink ("],
+        _ => &[],
+    };
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
-        let mut cut = None;
+        let mut lost = None;
         if let Some(e) = stderr.as_mut() {
             loop {
                 let start = buf.len();
@@ -1613,10 +1659,9 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
                 if is_zip && !buf[start..].trim_ascii_start().starts_with(b"zip ") {
                     buf.truncate(start);
                 }
-                // zip only warns if it couldn't read a file to its end, or if that was changed meanwhile.
                 let said = String::from_utf8_lossy(&buf[start..]);
-                if is_zip && said.contains("file size changed while zipping") {
-                    cut.get_or_insert(said.into_owned());
+                if losses.iter().any(|loss| said.contains(loss)) {
+                    lost.get_or_insert(said.into_owned());
                 }
                 if buf.len() > 16 * 1024 {
                     buf.drain(..buf.len() - 8 * 1024);
@@ -1624,7 +1669,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
                 }
             }
         }
-        (buf, truncated, cut)
+        (buf, truncated, lost)
     });
     let pid = child.id() as libc::pid_t;
     let mut delay = Duration::from_millis(5);
@@ -1646,14 +1691,14 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     };
-    let (err, truncated, cut) = reader.join().unwrap_or_default();
+    let (err, truncated, lost) = reader.join().unwrap_or_default();
     let code = status.code();
     // unzip and 7-Zip use exit code 1 for non-fatal warnings. (But if 7-Zip makes an archive, that is about
     // files that it couldn't read and has left out.)
     let warning_ok = code == Some(1)
         && plan.argv.get(1).is_none_or(|arg| arg != "a")
         && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
-    let text = match cut {
+    let text = match lost {
         None if status.success() || warning_ok => return Ok(()),
         Some(line) if status.success() => line,
         _ => String::from_utf8_lossy(&err).into_owned(),
@@ -3196,7 +3241,10 @@ mod tests {
         let [from, to] = ["from", "to"].map(|name| d.join(name));
         let mut items = vec![];
         // names that mean something else to one of the programs
-        for name in ["@a", "-Ca", "-", "--", "-x", "c:a", "a*b", "aXb", "a"] {
+        for name in [
+            "@a", "-Ca", "-", "--", "-x", "c:a", "\\a", "\\141", "a\\\\b", "a\\b", "a*b", "aXb",
+            "a",
+        ] {
             let [file, folder] = ["files", "folders"].map(|dir| from.join(dir).join(name));
             fs::create_dir_all(folder.join("sub")).unwrap();
             fs::write(folder.join("sub/file"), name).unwrap();
@@ -3251,8 +3299,13 @@ mod tests {
                         assert!(names(&to).is_empty(), "{what}");
                     } else {
                         assert_eq!(made, Ok(archive.clone()), "{what}");
-                        // (bsdtar takes "c:" for a drive, when it unpacks an archive, too)
-                        let is_whole = each_alone(all).iter().any(|(name, tools)| {
+                        // (In a 7z archive, the names have no "./". Then "c:" is a drive for bsdtar again.)
+                        let ours = program == "all" && format != ArchiveFormat::SevenZ;
+                        let readers = match ours {
+                            true => vec![("all", all.clone())],
+                            false => each_alone(all).into(),
+                        };
+                        let is_whole = readers.iter().any(|(name, tools)| {
                             let into = to.join(name);
                             fs::create_dir(&into).unwrap();
                             let back = super::extract_with(tools, &archive, None, &into, &no);
@@ -3332,13 +3385,15 @@ mod tests {
             "TAR_WRITER_OPTIONS",
             "RARINISWITCHES",
         ];
+        let of_others = ["XZ_OPT", "XZ_DEFAULTS", "GZIP", "BZIP", "BZIP2"];
         if options.iter().any(|name| std::env::var_os(name).is_none()) {
             // (they are only set for a process of its own)
             let test = "fs::archive::tests::options_from_the_environment_are_not_used";
             let mut again = Command::new(std::env::current_exe().unwrap());
             again
                 .args(["--exact", test])
-                .envs(options.map(|name| (name, "-q")));
+                .envs(options.map(|name| (name, "-q")))
+                .envs(of_others.map(|name| (name, "-9")));
             let said = String::from_utf8(again.output().unwrap().stdout).unwrap();
             assert!(said.contains("test result: ok. 1 passed"), "{said}");
             return;
@@ -3348,8 +3403,19 @@ mod tests {
             "[ -z \"{}\" ]",
             options.map(|name| format!("${name}")).concat()
         );
-        let plan = Plan::new(&program(&d, "tar", &is_free).unwrap(), &[]);
-        assert_eq!(run_with(&plan, None, &AtomicBool::new(false)), Ok(()));
+        let tar = program(&d, "tar", &is_free).unwrap();
+        let which = of_others.map(|name| format!("${{{name}+is}}")).concat();
+        let which = format!("[ \"{which}\" = \"$2\" ]");
+        let others = program(&d, "xz", &which).unwrap();
+        for plan in [
+            Plan::new(&tar, &[]),
+            Plan::new(&others, &[s("-x"), s("")]),
+            Plan::new(&others, &[s("-d"), s("")]),
+            Plan::new(&others, &[s("-c"), s("isisisisis")]),
+        ] {
+            let result = run_with(&plan, None, &AtomicBool::new(false));
+            assert_eq!(result, Ok(()), "{plan:?}");
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -3427,6 +3493,7 @@ mod tests {
             ("fuseblk", true),
             ("nfs4", false),
             ("cifs", false),
+            ("virtiofs", false),
             ("fuse", false),
             ("fuse.sshfs", false),
         ] {
@@ -3467,11 +3534,180 @@ mod tests {
             "fuseblk/in (2)",
             "nfs4/in",
             "cifs/in",
+            "virtiofs/in",
             "fuse/in",
             "fuse.sshfs/in",
         ] {
             fs::set_permissions(d.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
         }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Sometimes the user may only make folders in the destination. (Here, that is so after the program has run.)
+    #[test]
+    fn where_no_files_can_be_made_the_extracted_folder_shows_whether_the_drive_is_full() {
+        use crate::fs::ops_ident::tests::{fill, stand_in};
+        let d = fs::canonicalize(tmpdir("only-folders")).unwrap();
+        let (archive, out) = (d.join("a.tar"), d.join("out"));
+        fs::write(&archive, "").unwrap();
+        fs::create_dir(&out).unwrap();
+        stand_in(out.clone(), "fuse.sshfs");
+        fill(&out);
+        let tools = Tools {
+            bsdtar: program(&d, "bsdtar", "echo x > file; chmod 500 \"$d/out\""),
+            ..Default::default()
+        };
+        let extracted = extract_with(&tools, &archive, &out, &AtomicBool::new(false));
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = "“a.tar” could not be extracted: No space left on device";
+        assert_eq!(extracted, Err(error.into()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    const MAKE_DIR: u64 = 1 << 7;
+    const MAKE_SYM: u64 = 1 << 12;
+
+    /// Landlock takes a right from this thread, and from what it starts.
+    fn give_up(right: u64) -> bool {
+        let rules = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &right, 8, 0) };
+        rules >= 0
+            && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0
+            && unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) } == 0
+    }
+
+    const EXTRACTORS: [&str; 5] = ["bsdtar", "unzip", "7z", "tar", "unrar"];
+
+    /// One of them, without the others.
+    fn only(name: &str) -> Tools {
+        let all = available_tools();
+        let its = |tool: &Option<PathBuf>, called| tool.clone().filter(|_| name == called);
+        Tools {
+            bsdtar: its(&all.bsdtar, "bsdtar"),
+            unzip: its(&all.unzip, "unzip"),
+            sevenz: its(&all.sevenz, "7z"),
+            tar: its(&all.tar, "tar"),
+            unrar: its(&all.unrar, "unrar"),
+            ..Default::default()
+        }
+    }
+
+    /// Some programs take "*", "?" or "[" in the name of an archive for a pattern.
+    #[test]
+    fn an_archive_is_not_mistaken_for_another_one() {
+        let (d, no, all) = (tmpdir("pattern"), AtomicBool::new(false), available_tools());
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        for name in ["chosen", "other"] {
+            fs::write(d.join(name), name).unwrap();
+        }
+        let formats = [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::Tar,
+        ];
+        for (chosen, other) in [
+            ("a[1]", "a1"),
+            ("b*c", "bXc"),
+            ("d?e", "dXe"),
+            ("f\\101", "fA"),
+        ] {
+            let mut archives = vec![];
+            for format in formats
+                .into_iter()
+                .filter(|format| all.can_compress(*format))
+            {
+                let make = |archive: &str, item: &str| {
+                    let to = d.join(format!("{archive}{}", format.extension()));
+                    compress_with(all, &[d.join(item)], &to, format, &no).unwrap()
+                };
+                make(other, "other");
+                archives.push((make(chosen, "chosen"), "chosen"));
+            }
+            for (name, rar) in [chosen, other].into_iter().zip(SINGLE_RARS) {
+                fs::write(d.join(format!("{name}.rar")), rar).unwrap();
+            }
+            archives.push((d.join(format!("{chosen}.rar")), "one.txt"));
+            for tool in EXTRACTORS {
+                let tools = only(tool);
+                for (archive, item) in archives.iter().filter(|(a, _)| tools.can_extract(a)) {
+                    let got = extract_with(&tools, archive, &out, &no);
+                    assert_eq!(got, Ok(out.join(item)), "{tool}, {archive:?}");
+                    fs::remove_file(out.join(item)).unwrap();
+                }
+            }
+            // (here, the program has to find the second part by its name)
+            let parts = [1, 2].map(|n| d.join(format!("{chosen}.part{n}.rar")));
+            for (part, rar) in parts.iter().zip(RAR) {
+                fs::write(part, rar).unwrap();
+            }
+            for tools in ["7z", "unrar"].map(only) {
+                if tools.can_extract(&parts[0]) {
+                    let got = extract_with(&tools, &parts[0], &out, &no).unwrap();
+                    assert_eq!(fs::read_to_string(&got).unwrap(), "one two three");
+                    fs::remove_file(got).unwrap();
+                }
+            }
+            // (unrar is often not there)
+            let unrar = "for a; do :; done; printf %s \"$a\" > \"$d/asked\"; cp \"$a\" copy";
+            let unrar = Tools {
+                unrar: program(&d, "unrar", unrar),
+                ..Default::default()
+            };
+            let single = d.join(format!("{chosen}.rar"));
+            for (rar, content) in [(&single, SINGLE_RARS[0]), (&parts[0], RAR[0])] {
+                let got = extract_with(&unrar, rar, &out, &no).unwrap();
+                assert_eq!(fs::read(&got).unwrap(), content);
+                fs::remove_file(got).unwrap();
+                let asked = fs::read_to_string(d.join("asked")).unwrap();
+                let by_name = asked.ends_with(rar.file_name().unwrap().to_str().unwrap());
+                let is_pattern = chosen.contains(['*', '?', '[']);
+                assert_eq!(by_name, rar != &single || !is_pattern, "{asked}");
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Some drives can't hold links (exFAT, for example). unzip only mentions that.
+    #[test]
+    fn without_its_links_an_archive_is_not_extracted() {
+        let (d, no, all) = (tmpdir("links"), AtomicBool::new(false), available_tools());
+        let [from, out] = ["in", "out"].map(|name| d.join(name));
+        for folder in [&from, &out] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(from.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink("file", from.join("link")).unwrap();
+        let sources = std::slice::from_ref(&from);
+        let archives: Vec<_> = ArchiveFormat::ALL
+            .into_iter()
+            .filter(|format| all.can_compress(*format))
+            .map(|format| {
+                let to = d.join(format!("a{}", format.extension()));
+                compress_with(all, sources, &to, format, &no).unwrap()
+            })
+            .collect();
+        let is_done = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                if !give_up(MAKE_SYM) {
+                    return false;
+                }
+                for name in EXTRACTORS {
+                    let tools = only(name);
+                    for archive in archives.iter().filter(|a| tools.can_extract(a)) {
+                        let error = extract_with(&tools, archive, &out, &no).unwrap_err();
+                        // (what is there couldn't get its place either)
+                        let is_noticed = !error.contains("Cannot create “");
+                        assert!(is_noticed, "{name}, {archive:?}: {error}");
+                    }
+                }
+                true
+            });
+            thread.join().unwrap()
+        });
+        if !is_done {
+            eprintln!("skipped: no Landlock");
+        }
+        assert!(names(&out).is_empty());
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -3550,14 +3786,7 @@ mod tests {
         with_links(true);
         let made = std::thread::scope(|scope| {
             let thread = scope.spawn(|| {
-                // Landlock takes the right to make folders from this thread, and from what it starts.
-                let make_dir: u64 = 1 << 7;
-                let rules =
-                    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &make_dir, 8, 0) };
-                let done = rules >= 0
-                    && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0
-                    && unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) } == 0;
-                if !done {
+                if !give_up(MAKE_DIR) {
                     return None;
                 }
                 assert!(fs::create_dir(d.join("no")).is_err());
