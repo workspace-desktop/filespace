@@ -2390,10 +2390,11 @@ impl<'a> Runner<'a> {
         files: Option<(&File, &File)>,
     ) -> bool {
         // xattrs first: setting an ACL before the final chmod keeps mode and ACL mask consistent
+        let copy = |src, dst| ident::copy_xattrs(src, dst, meta.mode());
         let warns = match files {
-            Some((r, w)) => ident::copy_xattrs(XEnd::Fd(r.as_raw_fd()), XEnd::Fd(w.as_raw_fd())),
+            Some((r, w)) => copy(XEnd::Fd(r.as_raw_fd()), XEnd::Fd(w.as_raw_fd())),
             None => match (ident::cpath(src), ident::cpath(dst)) {
-                (Ok(s), Ok(d)) => ident::copy_xattrs(XEnd::Path(&s), XEnd::Path(&d)),
+                (Ok(s), Ok(d)) => copy(XEnd::Path(&s), XEnd::Path(&d)),
                 _ => Vec::new(),
             },
         };

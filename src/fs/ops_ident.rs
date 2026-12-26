@@ -782,44 +782,76 @@ pub fn show_on_windows(p: &Path) {
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
 /// `system.*` attributes. `security.*` (SELinux/SMACK labels, capabilities) and `trusted.*`
 /// are attempted but failures are expected for unprivileged users and policy-dependent, so
-/// they are not reported. `value`: what it says, if that could be read.
-fn matters(name: &[u8], value: Option<&[u8]>) -> bool {
+/// they are not reported. `value`: what it says, if that could be read. `mode`: that of the item.
+fn matters(name: &[u8], value: Option<&[u8]>, mode: u32) -> bool {
+    let says_more = |start: usize| {
+        let list = value.and_then(|value| value.get(start..));
+        list.and_then(|list| is_only_the_mode(list, mode)) != Some(true)
+    };
     match name {
         // An NFS 4 server lists one for every file, and other drives don't take them.
-        b"system.nfs4_acl" => value.and_then(is_only_the_mode) != Some(true),
+        b"system.nfs4_acl" => says_more(0),
         // (the same with flags in front, and what the server logs)
-        b"system.nfs4_dacl" => value.and_then(|v| is_only_the_mode(v.get(4..)?)) != Some(true),
+        b"system.nfs4_dacl" => says_more(4),
         b"system.nfs4_sacl" => false,
         _ => name.starts_with(b"user.") || name.starts_with(b"system."),
     }
 }
 
-/// Whether an access list of NFS 4 says no more than the permission bits: it only names the owner,
-/// the group and everyone, and has nothing for new items in a folder. `None`: it is cut off.
-fn is_only_the_mode(acl: &[u8]) -> Option<bool> {
+/// Whether an access list of NFS 4 (RFC 7530, 6.2.1) says no more than the permission bits in `mode`.
+/// A list can also name somebody, say what new items in a folder get, allow just a part of what a bit
+/// allows, such as to append, or be about something that no bit is about. `None`: it is cut off.
+fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     const DENY: u32 = 1; // (0 allows, others log)
     const GROUP: u32 = 0x40;
     const INHERITED: u32 = 0x80;
-    // RFC 7530, 6.2.1: how many entries there are, and of each the type, flags, rights and a name.
-    let number = |at: usize| Some(u32::from_be_bytes(*acl.get(at..)?.first_chunk()?));
+    const READ: u32 = 0x1;
+    const WRITE: u32 = 0x2 | 0x4; // (0x4: append)
+    const RUN: u32 = 0x20;
+    const DELETE_IN_IT: u32 = 0x40;
+    const DELETE: u32 = 0x1_0000;
+    const CHANGE_RIGHTS: u32 = 0x4_0000 | 0x8_0000; // (0x8_0000: give it to somebody else)
+    let number = |at: usize| Some(u32::from_be_bytes(*list.get(at..)?.first_chunk()?));
+    // For the owner, the group and everyone. The first entry about a right counts.
+    let (mut decided, mut allowed) = ([0; 3], [0; 3]);
     let mut at = 4;
     for _ in 0..number(0)? {
-        let [kind, flags, length] = [number(at)?, number(at + 4)?, number(at + 12)?];
-        let name = acl.get(at + 16..)?.get(..length as usize)?;
-        if kind > DENY
-            || flags & !(GROUP | INHERITED) != 0
-            || !matches!(name, b"OWNER@" | b"GROUP@" | b"EVERYONE@")
-        {
+        let [kind, flags, rights] = [number(at)?, number(at + 4)?, number(at + 8)?];
+        let length = number(at + 12)? as usize;
+        // (No bit is about deleting the item or, for others than its owner, about changing the bits.)
+        let (whose, special) = match list.get(at + 16..)?.get(..length)? {
+            b"OWNER@" => (0..1, DELETE),
+            b"GROUP@" => (1..2, DELETE | CHANGE_RIGHTS),
+            b"EVERYONE@" => (0..3, DELETE | CHANGE_RIGHTS),
+            _ => return Some(false),
+        };
+        let special = match kind {
+            DENY => !(READ | WRITE | RUN | DELETE_IN_IT),
+            _ => special,
+        };
+        if rights & special != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
             return Some(false);
         }
-        at += 16 + name.len().next_multiple_of(4);
+        for who in whose {
+            if kind != DENY {
+                allowed[who] |= rights & !decided[who];
+            }
+            decided[who] |= rights;
+        }
+        at += 16 + length.next_multiple_of(4);
     }
-    Some(true)
+    Some((0..3).all(|who| {
+        let bits = mode >> (6 - 3 * who);
+        let fits = |bit, right| allowed[who] & right == if bits & bit != 0 { right } else { 0 };
+        // Who may write into a folder may also delete what is in it if the list doesn't mention that.
+        let deleting = decided[who] & DELETE_IN_IT == 0 || fits(0o2, DELETE_IN_IT);
+        fits(0o4, READ) && fits(0o2, WRITE) && fits(0o1, RUN) && deleting
+    }))
 }
 
-/// Copy all extended attributes from `src` to `dst`. Returns a human-readable warning per
-/// failure class that matters (empty = everything relevant was copied).
-pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
+/// Copy all extended attributes from `src`, which has `mode`, to `dst`. Returns a human-readable
+/// warning per failure class that matters (empty = everything relevant was copied).
+pub fn copy_xattrs(src: XEnd, dst: XEnd, mode: u32) -> Vec<String> {
     let names = match list(src) {
         Ok(n) => n,
         // the source file system has no xattrs at all: nothing to copy
@@ -848,7 +880,7 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
             Ok(v) => v,
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) => continue, // removed meanwhile
             Err(e) => {
-                if matters(raw, None) {
+                if matters(raw, None, mode) {
                     failed.push(String::from_utf8_lossy(raw).into_owned());
                     reason = super::ops::io_msg(&e);
                 }
@@ -856,7 +888,7 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
             }
         };
         if let Err(e) = set(dst, &name, &val)
-            && matters(raw, Some(&val))
+            && matters(raw, Some(&val), mode)
         {
             failed.push(String::from_utf8_lossy(raw).into_owned());
             reason = if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
@@ -1255,44 +1287,91 @@ pub mod tests {
             ("system.nfs4_acl", true), // (it can't be read)
             ("security.selinux", false),
         ] {
-            assert_eq!(matters(name.as_bytes(), None), is_reported, "{name}");
+            assert_eq!(matters(name.as_bytes(), None, 0o644), is_reported, "{name}");
         }
-        // What a Linux server says about a file with the permissions 0644, and with 0604.
-        let plain = b"\0\0\0\x03\
+    }
+
+    /// The first three are what a Linux server says about files with these modes.
+    #[test]
+    fn a_list_only_matters_if_it_says_more_than_the_mode() {
+        let real = b"\0\0\0\x03\
             \0\0\0\0\0\0\0\0\0\x16\x01\x87\0\0\0\x06OWNER@\0\0\
             \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x06GROUP@\0\0\
             \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x09EVERYONE@\0\0\0";
-        let list = |entries: &[(u32, u32, &str)]| {
-            let mut acl = (entries.len() as u32).to_be_bytes().to_vec();
-            for (kind, flags, name) in entries {
-                let numbers = [*kind, *flags, 0x12_0081, name.len() as u32];
-                acl.extend(numbers.map(u32::to_be_bytes).as_flattened());
-                acl.extend(name.as_bytes());
-                acl.resize(acl.len().next_multiple_of(4), 0);
+        // `A` allows and `D` denies, as `nfs4_getfacl` writes it: flags, name, rights
+        let list = |entries: &str| {
+            let entries: Vec<_> = entries.split_whitespace().collect();
+            let mut list = (entries.len() as u32).to_be_bytes().to_vec();
+            for entry in entries {
+                let [kind, flags, name, rights] = entry.split(':').collect::<Vec<_>>()[..] else {
+                    panic!("{entry}");
+                };
+                let kind = "ADU".find(kind).unwrap() as u32;
+                let [flags, rights] = [flags, rights].map(|n| u32::from_str_radix(n, 16).unwrap());
+                let numbers = [kind, flags, rights, name.len() as u32];
+                list.extend(numbers.map(u32::to_be_bytes).as_flattened());
+                list.extend(name.as_bytes());
+                list.resize(list.len().next_multiple_of(4), 0);
             }
-            acl
+            list
         };
-        let [owner, group, all] = ["OWNER@", "GROUP@", "EVERYONE@"].map(|name| (0, 0, name));
-        let less_for_the_group = [owner, group, (1, 0, "GROUP@"), all];
-        for (acl, is_reported) in [
-            (plain.to_vec(), false),
-            (list(&less_for_the_group), false),
-            (list(&[(0, 0x80, "OWNER@"), (0, 0xc0, "GROUP@")]), false),
+        let plain = "A:0:OWNER@:160187 A:0:GROUP@:120081 A:0:EVERYONE@:120081";
+        assert_eq!(list(plain), real);
+        let with = |more: &str| format!("{plain} {more}");
+        for (entries, mode, is_reported) in [
+            (plain, 0o644, false),
+            (
+                "A:0:OWNER@:160187 A:0:GROUP@:120080 D:0:GROUP@:1 A:0:EVERYONE@:120081",
+                0o604,
+                false,
+            ),
+            (
+                "D:0:OWNER@:7 A:0:OWNER@:160180 A:0:GROUP@:120081 D:0:GROUP@:6 A:0:EVERYONE@:120087",
+                0o046,
+                false,
+            ),
+            ("A:80:OWNER@:1601a7 A:c0:GROUP@:1200a1", 0o4750, false),
+            ("", 0, false),
+            // the bits say something else
+            (plain, 0o640, true),
+            (plain, 0o664, true),
+            (plain, 0o744, true),
+            ("A:0:EVERYONE@:1 D:0:GROUP@:1", 0o404, true),
+            // the owner may only append
+            (
+                "A:0:OWNER@:160185 A:0:GROUP@:120081 A:0:EVERYONE@:120081",
+                0o444,
+                true,
+            ),
+            (
+                "A:0:OWNER@:160185 A:0:GROUP@:120081 A:0:EVERYONE@:120081",
+                0o644,
+                true,
+            ),
             // somebody else, or another group, has other rights
-            (list(&[owner, (1, 0, "1001"), group, all]), true),
-            (list(&[owner, group, (0, 0x40, "staff"), all]), true),
-            // new items in the folder get these
-            (list(&[owner, group, all, (0, 0xb, "OWNER@")]), true),
-            // the server logs who opens it
-            (list(&[owner, group, all, (2, 0, "EVERYONE@")]), true),
-            (plain[..plain.len() - 4].to_vec(), true),
-            (vec![], true),
+            (&with("D:0:1001:1"), 0o644, true),
+            (&with("A:40:staff:1"), 0o644, true),
+            // deleting the item, or what is in a folder
+            (&with("D:0:EVERYONE@:10000"), 0o644, true),
+            (&with("A:0:OWNER@:10000"), 0o644, true),
+            (&with("D:0:OWNER@:40"), 0o644, true),
+            (&with("A:0:GROUP@:40"), 0o644, true),
+            (&with("A:0:OWNER@:40 D:0:EVERYONE@:40"), 0o644, false),
+            // the group may change the permissions, or nobody may look at them
+            (&with("A:0:GROUP@:40000"), 0o644, true),
+            (&with("D:0:EVERYONE@:20000"), 0o644, true),
+            // new items in the folder get this
+            (&with("A:b:OWNER@:160187"), 0o644, true),
+            // the server logs who reads it
+            (&with("U:0:EVERYONE@:1"), 0o644, true),
         ] {
-            let with_flags = [vec![0; 4], acl.clone()].concat();
-            for (name, acl) in [("acl", &acl), ("dacl", &with_flags)] {
+            let list = list(entries);
+            for (name, value) in [("acl", list.clone()), ("dacl", [vec![0; 4], list].concat())] {
                 let name = format!("system.nfs4_{name}");
-                let reported = matters(name.as_bytes(), Some(acl));
-                assert_eq!(reported, is_reported, "{name} {acl:?}");
+                let reported = |value| matters(name.as_bytes(), Some(value), 0o100000 | mode);
+                assert_eq!(reported(&value), is_reported, "{name} {entries} {mode:o}");
+                let cut_off = &value[..value.len() - 4];
+                assert!(reported(cut_off), "{name} {entries} {mode:o}");
             }
         }
     }
