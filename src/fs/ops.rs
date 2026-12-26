@@ -960,6 +960,8 @@ struct Runner<'a> {
     created: Vec<PathBuf>,
     undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
+    /// The old paths of those that are still there in part. What belongs to them stays with that.
+    moved_in_part: HashSet<PathBuf>,
     undo_folders: Vec<GoneFolder>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
     /// Non-move path remappings `(new, old)` (e.g. replacement conversions changing extension).
@@ -1002,6 +1004,7 @@ impl<'a> Runner<'a> {
             created: Vec::new(),
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
+            moved_in_part: HashSet::new(),
             undo_folders: Vec::new(),
             undo_renames: Vec::new(),
             remapped: Vec::new(),
@@ -1067,6 +1070,7 @@ impl<'a> Runner<'a> {
             remapped: r
                 .undo_moves
                 .into_iter()
+                .filter(|(_, old)| !r.moved_in_part.contains(old))
                 .chain(r.undo_renames)
                 .chain(r.remapped)
                 .collect(),
@@ -1868,10 +1872,18 @@ impl<'a> Runner<'a> {
             };
         }
         let complete = self.finish_move(src, &out.man, dst);
-        // (Both places have a part of it if some of the original could not be removed. Undo leaves it
-        // as it is then, but has to know about it to say so.)
-        self.undo_moves.push((dst.to_path_buf(), self.named(src)));
+        self.note_move(src, dst, complete);
         Placed { complete, at }
+    }
+
+    /// `src` was moved to `dst` by copying it. Both places have a part of it if some of the original could
+    /// not be removed (`!complete`). Undo leaves it as it is then, but has to know about it to say so.
+    fn note_move(&mut self, src: &Path, dst: &Path, complete: bool) {
+        let old = self.named(src);
+        if !complete {
+            self.moved_in_part.insert(old.clone());
+        }
+        self.undo_moves.push((dst.to_path_buf(), old));
     }
 
     /// An item appeared at `dst` since we looked: go through conflict resolution again.
@@ -2054,7 +2066,7 @@ impl<'a> Runner<'a> {
         let mut complete = true;
         if mv {
             complete = self.finish_move(src, &out.man, dst);
-            self.undo_moves.push((dst.to_path_buf(), self.named(src))); // (as in `place_new`)
+            self.note_move(src, dst, complete);
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
             self.note_created(dst);
@@ -5095,6 +5107,9 @@ pub mod tests {
         );
         assert_eq!(d.state, JobState::Partial);
         assert!(d.status.errors[0].1.contains("still writing"));
+        // (a star stays with the original)
+        let moved = (other.path().join("closed"), t.p("closed"));
+        assert_eq!(d.remapped, [moved]);
         download.write_all(b", second half").unwrap();
         assert_eq!(read(&t.p("download")), "first half, second half");
         assert!(!t.p("closed").exists() && other.path().join("closed").exists());
@@ -5134,6 +5149,7 @@ pub mod tests {
             let d = wait_with(&mut s, id, answers);
             assert_eq!(d.state, JobState::Partial, "{name}");
             assert!(!from.join("a").exists() && from.join("locked/b").exists());
+            assert_eq!(d.remapped, [], "{name}");
             let undo = d.undo.expect("nothing to undo");
             let id = s.undo(undo.clone());
             let d = wait_with(&mut s, id, &[]);
@@ -5155,6 +5171,7 @@ pub mod tests {
             let d = wait_with(&mut s, id, &[]);
             assert_eq!(d.state, JobState::Completed, "{name} {:?}", d.status.errors);
             assert_eq!(read(&from.join("a")) + &read(&from.join("locked/b")), "AB");
+            assert_eq!(d.remapped, [(from.clone(), to.clone())], "{name}");
             assert_eq!(to.exists(), !answers.is_empty());
         }
     }
