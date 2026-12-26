@@ -1007,42 +1007,55 @@ fn line_breaks(text: &str) -> Vec<(Range<usize>, String)> {
     breaks
 }
 
-/// The spaces in front of long words, written in such a way that a new text starts there for the viewer. If
-/// a word is wider than the view and comes after a line that started further right, egui 0.36 moves all
-/// that follows out of view.
+/// What is in front of long words, written in such a way that a new text starts there for the viewer. If a
+/// word is wider than the view and comes after a line that started further right, egui 0.36 moves all that
+/// follows out of view.
 fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
-    use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     const LONG: usize = 20;
     let mut spaces = vec![];
-    // Whether it is code, or the name of a link that is said elsewhere.
-    let mut stays = false;
+    // How much is open that is code, or that the viewer puts together again: links and names of pictures.
+    let mut open = 0;
     for (event, range) in Parser::new_ext(text, SYNTAX).into_offset_iter() {
         match event {
-            Event::Start(
-                Tag::CodeBlock(_)
-                | Tag::Link {
-                    link_type: LinkType::Shortcut | LinkType::Collapsed,
-                    ..
-                },
-            ) => stays = true,
-            Event::End(TagEnd::CodeBlock | TagEnd::Link) => stays = false,
-            Event::Text(words) if !stays && text[range.clone()] == *words => {
-                let mut at = range.start;
-                for (n, word) in words.split([' ', '\t']).enumerate() {
-                    // (after a backslash, it would be an escaped "&")
-                    let is_first = n == 0 || text[..at - 1].ends_with('\\');
-                    if !is_first && word.chars().count() >= LONG {
-                        let space = &text[at - 1..at];
-                        let space = format!("&#{};", space.as_bytes()[0]);
-                        spaces.push((at - 1..at, space));
+            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => open += 1,
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => open -= 1,
+            Event::Text(words) if open == 0 && text[range.clone()] == *words => {
+                // The character before the word, where it starts, and how long it is.
+                let (mut before, mut start, mut length) = (None, 0, 0);
+                let mut rest = words.char_indices().peekable();
+                while let Some((at, c)) = rest.next() {
+                    let next = rest.peek().map(|(_, next)| *next);
+                    length += 1;
+                    if next.is_some() && !can_break(c, next) {
+                        continue;
                     }
-                    at += word.len() + 1;
+                    if let Some(c) = before
+                        && length > LONG
+                    {
+                        let place = range.start + start;
+                        let place = place - char::len_utf8(c)..place;
+                        // (after a backslash, it would be an escaped "&")
+                        if !text[..place.start].ends_with('\\') {
+                            spaces.push((place, format!("&#{};", u32::from(c))));
+                        }
+                    }
+                    (before, start, length) = (Some(c), at + c.len_utf8(), 0);
                 }
             }
             _ => {}
         }
     }
     spaces
+}
+
+/// Whether egui 0.36 can start a new line between these.
+fn can_break(c: char, next: Option<char>) -> bool {
+    let is_cjk = |c: char| {
+        matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{2b740}'..='\u{2b81f}')
+            || matches!(c, '\u{3040}'..='\u{30ff}')
+    };
+    (c.is_whitespace() && c != '\u{a0}') || is_cjk(c) || next.is_some_and(is_cjk)
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -1996,8 +2009,11 @@ mod tests {
             format!("**Some** words {long} and more words after it, some of them in the next line"),
             format!("- *Some* words {long} and more words after it, some of them in the next line"),
             format!(
-                "[some words {long} and more words](x) after it, some of them in the next line"
+                "Some more words\u{2009}{long} and more words after it, some of them in the next line"
             ),
+            // (a line can end after each of these)
+            format!("Some more 言葉{long} and more words after it, some of them in the next line"),
+            format!("Some more 言葉。{long}言葉 {long} and more words after it"),
         ] {
             let rows = rows(&text);
             assert!(rows.iter().all(|(_, at)| at.left() >= 0.0), "{rows:?}");
@@ -2074,8 +2090,18 @@ mod tests {
                     "- one\n\n  #\n  #\n  two\n  : three\n\n  four\n- five\n  - six\n\n    #\n    #\n    seven",
                 ),
             ),
-            // Code stays as it is, and so does what a link is called.
+            // Code stays as it is, and so does what a link or a picture is called.
             ("`one a-word-that-is-too-long`", None),
+            ("[one a-word-that-is-too-long](x)", None),
+            ("![one a-word-that-is-too-long](x)", None),
+            // No line ends at this space, but between these characters.
+            ("one\u{a0}a-word-that-is-too-long", None),
+            ("one two-words short-ones", None),
+            ("one twenty-letters-in-it言", None),
+            (
+                "one\u{2009}a-word-that-is-too-long言葉a-word-that-is-too-long",
+                Some("one&#8201;a-word-that-is-too-long言&#33865;a-word-that-is-too-long"),
+            ),
             (
                 "    one a-word-that-is-too-long\n\none a-word-that-is-too-long",
                 Some("    one a-word-that-is-too-long\n\none&#32;a-word-that-is-too-long"),
