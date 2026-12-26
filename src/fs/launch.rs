@@ -288,8 +288,8 @@ fn script_command(f: &std::fs::File, path: &Path) -> Vec<OsString> {
     command
 }
 
-/// The entry of the launcher `f`, opened from the absolute `path`, and the command it runs: a
-/// `.desktop` file that names a program.
+/// The entry of the launcher `f` (a `.desktop` file that names a program), opened from the absolute
+/// `path`, and the command it runs. That is written as for a shell, so that no two look the same.
 fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
     if path.extension()? != "desktop" {
         return None;
@@ -298,8 +298,14 @@ fn launcher(f: &std::fs::File, path: &Path) -> Option<(AppEntry, String)> {
     let mut text = String::new();
     f.take(1 << 20).read_to_string(&mut text).ok()?;
     let entry = parse_entry(&id, path, &text, &locale_keys(), &current_desktops())?.ok()?;
-    let command = entry.commands(&[]).ok()?.concat().join(" ");
-    Some((entry, command))
+    let words = entry.commands(&[]).ok()?.concat().into_iter().map(|word| {
+        if shell_safe(&word) && !word.is_empty() && !word.contains(' ') {
+            word
+        } else {
+            super::clipboard::shell_quote(&word)
+        }
+    });
+    Some((entry, words.collect::<Vec<_>>().join(" ")))
 }
 
 /// Run the program `f`, opened from the absolute `path`, through its descriptor: exactly the file
@@ -367,6 +373,9 @@ struct Approved {
     /// In a terminal window.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     terminal: bool,
+    /// What a launcher runs. (Its name can be a part of that, and depends on the language.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 /// What the user has agreed to run from now on, oldest first, bounded to [`MAX_APPROVED`].
@@ -382,16 +391,21 @@ fn savable<S: serde::Serializer>(programs: &[Approved], to: S) -> Result<S::Ok, 
 }
 
 impl ApprovedPrograms {
-    /// Whether `file` runs without a question: `Some(true)` in a terminal window.
-    pub fn get(&self, file: &ProgramStamp) -> Option<bool> {
-        let found = self.0.iter().find(|a| a.file == *file);
+    /// Whether `asked` runs without a question: `Some(true)` in a terminal window.
+    pub fn get(&self, asked: &Runnable) -> Option<bool> {
+        let mut all = self.0.iter();
+        let found = all.find(|a| a.file == asked.file && a.command.as_ref() == asked.command());
         found.map(|a| a.terminal)
     }
 
-    /// Remember `file`, replacing any earlier approval for the same path.
-    pub fn approve(&mut self, file: ProgramStamp, terminal: bool) {
-        self.0.retain(|a| a.file.path != file.path);
-        self.0.push(Approved { file, terminal });
+    /// Remember `asked`, replacing any earlier approval for the same path.
+    pub fn approve(&mut self, asked: &Runnable, terminal: bool) {
+        self.0.retain(|a| a.file.path != asked.file.path);
+        self.0.push(Approved {
+            file: asked.file.clone(),
+            terminal,
+            command: asked.command().cloned(),
+        });
         let excess = self.0.len().saturating_sub(MAX_APPROVED);
         self.0.drain(..excess);
     }
@@ -433,6 +447,15 @@ pub struct Runnable {
     pub enable: bool,
 }
 
+impl Runnable {
+    fn command(&self) -> Option<&String> {
+        match &self.kind {
+            Kind::Launcher(command) => Some(command),
+            _ => None,
+        }
+    }
+}
+
 /// Open a file. Programs run if `approved` holds them, and are returned to ask about if not; nothing
 /// runs then. The same goes for scripts and launchers, with `scripts`. The rest goes to the default
 /// application. Never waits for the child. `terminal` is the user's (see [`open_terminal`]).
@@ -468,7 +491,7 @@ pub fn open_default(
         enable: kind == Kind::Program && m.permissions().mode() & 0o111 == 0,
         kind,
     };
-    match approved.get(&asked.file) {
+    match approved.get(&asked) {
         Some(window) if !asked.enable => run(&asked, window.then_some(terminal)).map(|_| None),
         _ => Ok(Some(asked)),
     }
@@ -2332,7 +2355,7 @@ mod tests {
         assert!(!asked.enable);
         std::thread::sleep(Duration::from_millis(200));
         assert!(!dir.join("launched").exists());
-        approved.approve(asked.file, false);
+        approved.approve(&asked, false);
         assert_eq!(ask(&approved), None);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !dir.join("launched").exists() && std::time::Instant::now() < deadline {
@@ -2605,12 +2628,12 @@ mod tests {
             (
                 "Game.desktop",
                 "Exec=\"/opt/My Game/run\" --at 50%% %U\n",
-                Some("/opt/My Game/run --at 50%"),
+                Some("'/opt/My Game/run' --at '50%'"),
             ),
             (
                 "command.desktop",
-                "Exec=sh -c \"touch a; touch b\"\n",
-                Some("sh -c touch a; touch b"),
+                "Exec=sh -c \"touch a; touch b\" \"\"\n",
+                Some("sh -c 'touch a; touch b' ''"),
             ),
             ("Game.txt", "Exec=game\n", None),
             ("Game", "Exec=game\n", None),
@@ -2648,6 +2671,14 @@ mod tests {
         assert!(!tmp.path().join("ran").exists());
         assert_eq!(run(&asked, None).as_ref(), Ok(&asked.file));
         assert!(written(&tmp.path().join("ran")).is_some());
+        // and without a question, if that was about this command
+        for (agreed, asks) in [(other, true), (asked, false)] {
+            let mut approved = ApprovedPrograms::default();
+            approved.approve(&agreed, false);
+            let found = open_default(&path, &approved, true, "").unwrap();
+            assert_eq!(found.is_some(), asks);
+        }
+        assert!(written(&tmp.path().join("ran")).is_some());
     }
 
     #[test]
@@ -2683,7 +2714,7 @@ mod tests {
 
             // from then on without a question, if the user says so, until it changes
             let mut approved = ApprovedPrograms::default();
-            approved.approve(asked.file.clone(), false);
+            approved.approve(&asked, false);
             assert_eq!(open_default(&script, &approved, true, ""), Ok(None));
             assert_eq!(
                 written(&dir.join("notes")),
@@ -2819,23 +2850,29 @@ mod tests {
             assert_eq!(runs[0], runs[1], "{meanwhile}: {text}");
         }
 
-        // a program is the one that was compared, even if another file takes its place right after
-        // that, and it is told its own name
+        // a program is the one that was compared, even if another file has its place right before or
+        // after that, and it is told its own name
         let program = dir.join("-program $(touch bad)");
-        let stand_ins = tmp.path().join("bin");
-        std::fs::create_dir(&stand_ins).unwrap();
-        let stat = format!(
-            "#!/bin/sh\nPATH=${{PATH#*:}}\nstat \"$@\"\ncd '{}'\nmv another ./-odd*/-program*\n",
-            tmp.path().display()
-        );
-        let another = "#!/bin/sh\necho 'Another one runs'\n";
+        let start = format!("PATH=${{PATH#*:}}\ncd '{}'\n", tmp.path().display());
         for (file, text) in [
-            (stand_ins.join("stat"), &*stat),
-            (tmp.path().join("another"), another),
+            ("another", "echo 'Another one runs'".into()),
+            (
+                "before/stat",
+                start.clone()
+                    + "for dir in ./-odd*; do mv \"$dir\" seen; mv away \"$dir\"; done\nstat \"$@\"",
+            ),
+            (
+                "after/stat",
+                start + "stat \"$@\"\nmv another ./-odd*/-program*",
+            ),
         ] {
-            std::fs::write(&file, text).unwrap();
+            let file = tmp.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, format!("#!/bin/sh\n{text}\n")).unwrap();
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let before = "program=$(echo -program*); mv \"$PWD\" ../away; mkdir \"$PWD\"\n\
+             cp ../another \"$PWD/$program\"; PATH=\"$PWD/../before:$PATH\"";
         // (written by another process, as this one's threads could keep it from being started)
         let copy = "cp -- \"$(command -v sh)\" \"$1\"";
         let copied = Command::new("sh")
@@ -2843,7 +2880,13 @@ mod tests {
             .arg(&program)
             .status();
         assert!(copied.unwrap().success());
-        let file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        // (with zeros at the start of the nanoseconds)
+        let mut file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        while file.ctime_nsec >= 100_000_000 {
+            std::thread::sleep(Duration::from_millis(5));
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file = ProgramStamp::new(&program, &std::fs::metadata(&program).unwrap());
+        }
         let itself = format!("{} runs\n\nFinished. Press", program.display());
         for (meanwhile, command, start) in [
             (
@@ -2853,7 +2896,8 @@ mod tests {
             ),
             ("true", "echo \"$0 runs\"", &*itself),
             ("shell=sh", "echo \"$0 runs\"", &*itself),
-            ("PATH=\"$PWD/../bin:$PATH\"", "echo \"$0 runs\"", &*itself),
+            (before, "echo no", changed),
+            ("PATH=\"$PWD/../after:$PATH\"", "echo \"$0 runs\"", &*itself),
             ("mv ./-program* ..", "echo no", "sh: "),
         ] {
             let command = [program.clone().into(), "-c".into(), command.into()];
@@ -2872,13 +2916,18 @@ mod tests {
         std::fs::write(&app, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let of = |app: &Path| ProgramStamp::new(app, &std::fs::metadata(app).unwrap());
+        let program = |file| Runnable {
+            file,
+            kind: Kind::Program,
+            enable: false,
+        };
+        let of = |app: &Path| program(ProgramStamp::new(app, &std::fs::metadata(app).unwrap()));
         let mut approved = ApprovedPrograms::default();
-        let stamp = of(&app);
-        assert_eq!(approved.get(&stamp), None);
-        approved.approve(stamp.clone(), true);
+        let first = of(&app);
+        assert_eq!(approved.get(&first), None);
+        approved.approve(&first, true);
         assert_eq!(approved.get(&of(&app)), Some(true));
-        approved.approve(stamp.clone(), false);
+        approved.approve(&first, false);
         assert_eq!(approved.get(&of(&app)), Some(false));
         assert_eq!(approved.0.len(), 1);
         // Survives a save/load round trip.
@@ -2890,12 +2939,12 @@ mod tests {
 
         // A path that JSON can't hold counts until Cockpit is closed; the others are still saved.
         let mut odd = approved.clone();
-        let stamp = ProgramStamp {
+        let other = program(ProgramStamp {
             path: dir.join(OsStr::from_bytes(b"caf\xe9.AppImage")),
-            ..stamp
-        };
-        odd.approve(stamp.clone(), false);
-        assert_eq!(odd.get(&stamp), Some(false));
+            ..first.file
+        });
+        odd.approve(&other, false);
+        assert_eq!(odd.get(&other), Some(false));
         assert_eq!(serde_json::to_string(&odd).unwrap(), json);
 
         // Modified in place (ctime changes), or replaced by another file at the same path: ask again.
@@ -2907,7 +2956,7 @@ mod tests {
         std::fs::rename(&other, &app).unwrap();
         assert_eq!(approved.get(&of(&app)), None);
         // Re-approving replaces the stale entry for that path.
-        approved.approve(of(&app), false);
+        approved.approve(&of(&app), false);
         assert_eq!(approved.0.len(), 1);
 
         // Bounded, dropping the oldest approvals first.
@@ -2919,7 +2968,7 @@ mod tests {
                 ctime: 0,
                 ctime_nsec: 0,
             };
-            approved.approve(file, false);
+            approved.approve(&program(file), false);
         }
         assert_eq!(approved.0.len(), MAX_APPROVED);
         assert_eq!(approved.0[0].file.path, Path::new("/x/10"));
@@ -2931,13 +2980,26 @@ mod tests {
         let plain =
             r#"{"path":"/x/1","dev":7,"ino":9223372036854775807,"ctime":-1,"ctime_nsec":5}"#;
         let window = r#"{"path":"/x/2","dev":7,"ino":2,"ctime":1,"ctime_nsec":5,"terminal":true}"#;
-        let json = format!("[{plain},{window}]");
+        let game = r#"{"path":"/x/3","dev":7,"ino":3,"ctime":1,"ctime_nsec":5,"command":"game"}"#;
+        let json = format!("[{plain},{window},{game}]");
         let approved: ApprovedPrograms = serde_json::from_str(&json).unwrap();
         assert_eq!(serde_json::to_string(&approved).unwrap(), json);
-        // (what they read of an entry)
-        let files = [plain, window].map(|e| serde_json::from_str::<ProgramStamp>(e).unwrap());
-        let terminals = files.map(|f| approved.get(&f));
-        assert_eq!(terminals, [Some(false), Some(true)]);
+        for (entry, kind, expected) in [
+            (plain, Kind::Program, Some(false)),
+            (window, Kind::Script, Some(true)),
+            (game, Kind::Launcher("game".into()), Some(false)),
+            (game, Kind::Launcher("other".into()), None),
+            // (one from before their commands were noted)
+            (plain, Kind::Launcher("game".into()), None),
+        ] {
+            let asked = Runnable {
+                // (what they read of an entry)
+                file: serde_json::from_str(entry).unwrap(),
+                kind,
+                enable: false,
+            };
+            assert_eq!(approved.get(&asked), expected, "{asked:?}");
+        }
     }
 
     #[test]
@@ -2951,23 +3013,29 @@ mod tests {
                 ctime_nsec: 0,
             },
             terminal: i % 2 == 1,
+            command: None,
+        };
+        let program = |i: u64| Runnable {
+            file: s(i).file,
+            kind: Kind::Program,
+            enable: false,
         };
         let base = ApprovedPrograms(vec![s(1), s(2)]);
         let mut ours = base.clone();
-        ours.approve(s(3).file, true);
+        ours.approve(&program(3), true);
         let mut theirs = base.clone();
-        theirs.approve(s(4).file, false);
+        theirs.approve(&program(4), false);
         theirs.0.retain(|p| p.file.ino != 1);
         let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
         // Both windows' approvals survive; one dropped on disk stays dropped.
         assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
         // The same file in both, once with and once without a terminal window: ours is later.
-        theirs.approve(s(3).file, false);
+        theirs.approve(&program(3), false);
         let merged = ApprovedPrograms::merge(&base, &ours, &theirs);
         assert_eq!(merged.0, vec![s(2), s(4), s(3)]);
         let big = ApprovedPrograms((0..MAX_APPROVED as u64).map(s).collect());
         let mut more = big.clone();
-        more.approve(s(9999).file, true);
+        more.approve(&program(9999), true);
         assert_eq!(
             ApprovedPrograms::merge(&ApprovedPrograms::default(), &more, &big)
                 .0
