@@ -140,7 +140,7 @@ fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Wi
         left -= part;
     }
     if left == dx.abs() {
-        // It didn't move. (In a narrow panel `lay` has less than the widths that others show.)
+        // It has not moved. (In a narrow panel `lay` has less than the widths that others show.)
         return w;
     }
     for ((c, ..), shown) in lay.iter().zip(shown) {
@@ -809,11 +809,18 @@ mod tests {
         let [less, more] = [99.6, 100.4].map(|dx| drag_line(&lay, 1, dx, w));
         assert_eq!(shown(&less, 600.0), shown(&right, 600.0));
         assert_eq!(shown(&more, 600.0), shown(&right, 600.0));
-        // In a panel where no column can give way, it doesn't move, and wider ones keep theirs.
-        let narrow = layout(&COLS, &w, 284.0);
-        for (line, dx) in [(1, 30.0), (2, -30.0), (3, 0.0)] {
-            let still = drag_line(&narrow, line, dx, w);
-            assert_eq!(shown(&still, 600.0), shown(&w, 600.0), "{line} {dx}");
+    }
+
+    /// All panes have the same widths, and a narrow one shows less of them.
+    #[test]
+    fn a_line_that_cannot_move_changes_nothing_in_other_panes() {
+        let w = Widths::default();
+        let lay = layout(&COLS, &w, 284.0);
+        for line in 1..COLS.len() {
+            for dx in [-50.0, -5.0, 0.0, 0.4, 5.0, 50.0] {
+                let after = drag_line(&lay, line, dx, w);
+                assert_eq!(shown(&after, 680.0), shown(&w, 680.0), "{line} {dx}");
+            }
         }
     }
 
