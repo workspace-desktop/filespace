@@ -79,6 +79,8 @@ First public version (0.1.0), not yet tagged.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
+- A double click may take as long as the desktop allows, 0.4 seconds or what you set there. It
+  was 0.3 seconds. After opening a folder, the next quick double click works as well.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
   copy their paths. Before, only the menu did.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local

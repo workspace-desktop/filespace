@@ -770,7 +770,10 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
     });
     let t = if dark { dark_t } else { light_t };
     let step = wheel_step(t.row_height, cfg.scroll_speed);
-    ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
+    ctx.options_mut(|o| {
+        o.input_options.line_scroll_speed = step;
+        o.input_options.max_double_click_delay = f64::from(desktop.double_click_ms) / 1000.0;
+    });
     t
 }
 

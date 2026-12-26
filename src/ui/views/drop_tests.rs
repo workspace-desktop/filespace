@@ -8,22 +8,31 @@ use egui::{Context, Event, PointerButton, RawInput};
 
 const PANEL: PanelId = PanelId(1);
 
-struct DropView {
-    ctx: Context,
-    cfg: Config,
+pub(super) const VIEWS: [ViewMode; 5] = [
+    ViewMode::Details,
+    ViewMode::List,
+    ViewMode::Grid,
+    ViewMode::Tree,
+    ViewMode::Columns,
+];
+
+pub(super) struct DropView {
+    pub(super) ctx: Context,
+    pub(super) cfg: Config,
+    pub(super) time: Option<f64>,
     theme: Theme,
     assets: AssetCache,
     dirs: DirService,
-    tab: Tab,
-    folder: PathBuf,
-    file: PathBuf,
-    actions: Vec<Action>,
+    pub(super) tab: Tab,
+    pub(super) folder: PathBuf,
+    pub(super) file: PathBuf,
+    pub(super) actions: Vec<Action>,
     native_hover: bool,
     _temp: tempfile::TempDir,
 }
 
 impl DropView {
-    fn new(mode: ViewMode, sort: SortKey, free: bool) -> Self {
+    pub(super) fn new(mode: ViewMode, sort: SortKey, free: bool) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let folder = dir.join("a");
@@ -41,21 +50,7 @@ impl DropView {
         tab.prefs.mode = mode;
         tab.prefs.free_placement = free;
         tab.prefs.sort.key = sort;
-        tab.listing.entries = Arc::new(vec![
-            Entry::from_path(&folder).unwrap(),
-            Entry::from_path(&file).unwrap(),
-        ]);
-        tab.listing.state = ScanState::Done;
-        tab.visible.order = vec![0, 1];
-        tab.tree_rows = Arc::new(
-            tab.listing
-                .entries
-                .iter()
-                .cloned()
-                .map(|e| (0, e))
-                .collect(),
-        );
-        tab.column_current = Some(BrowserColumn::from_tab(&tab, &tab.visible));
+        fill(&mut tab, &[&folder, &file]);
         if free {
             use crate::fs::canvas::{Canvas, Point};
             let mut canvas = Canvas::empty(4, 1.);
@@ -69,6 +64,7 @@ impl DropView {
             theme: crate::ui::theme::apply(&ctx, &cfg, &Default::default()),
             ctx,
             cfg,
+            time: None,
             tab,
             folder,
             file,
@@ -82,7 +78,14 @@ impl DropView {
         view
     }
 
-    fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
+    /// Go to `folder` and show `items` there.
+    pub(super) fn show(&mut self, folder: &Path, items: &[&PathBuf]) {
+        self.tab.location = folder.into();
+        fill(&mut self.tab, items);
+        self.frame(vec![]);
+    }
+
+    pub(super) fn frame(&mut self, events: Vec<Event>) -> egui::FullOutput {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 620.))),
             events,
@@ -91,6 +94,7 @@ impl DropView {
             } else {
                 vec![]
             },
+            time: self.time,
             ..Default::default()
         };
         let mut out = self.ctx.run_ui(input, |ui| {
@@ -123,7 +127,7 @@ impl DropView {
         out
     }
 
-    fn row(&mut self, path: &Path) -> Rect {
+    pub(super) fn row(&mut self, path: &Path) -> Rect {
         if self.tab.prefs.mode != ViewMode::Columns {
             return self
                 .ctx
@@ -155,7 +159,16 @@ impl DropView {
     }
 }
 
-fn press(pos: Pos2, pressed: bool) -> Event {
+fn fill(tab: &mut Tab, items: &[&PathBuf]) {
+    let entries: Vec<_> = items.iter().map(|p| Entry::from_path(p).unwrap()).collect();
+    tab.visible.order = (0..entries.len()).collect();
+    tab.tree_rows = Arc::new(entries.iter().cloned().map(|e| (0, e)).collect());
+    tab.listing.entries = Arc::new(entries);
+    tab.listing.state = ScanState::Done;
+    tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
+}
+
+pub(super) fn press(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -166,13 +179,7 @@ fn press(pos: Pos2, pressed: bool) -> Event {
 
 #[test]
 fn flowing_drops_match_the_pre_arrangement_rule_in_every_view() {
-    for mode in [
-        ViewMode::Details,
-        ViewMode::List,
-        ViewMode::Grid,
-        ViewMode::Tree,
-        ViewMode::Columns,
-    ] {
+    for mode in VIEWS {
         let mut view = DropView::new(mode, SortKey::Name, false);
         let folder = view.folder.clone();
         let file = view.file.clone();
