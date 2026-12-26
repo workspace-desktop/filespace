@@ -782,11 +782,12 @@ pub fn show_on_windows(p: &Path) {
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
 /// `system.*` attributes. `security.*` (SELinux/SMACK labels, capabilities) and `trusted.*`
 /// are attempted but failures are expected for unprivileged users and policy-dependent, so
-/// they are not reported. `value`: what it says, if that could be read. `mode`: that of the item.
-fn matters(name: &[u8], value: Option<&[u8]>, mode: u32) -> bool {
+/// they are not reported. `value`: what it says, if that could be read. `mode`: gives that of the item,
+/// if it says all about who may use the copy.
+fn matters(name: &[u8], value: Option<&[u8]>, mode: impl Fn() -> Option<u32>) -> bool {
     let says_more = |start: usize| {
         let list = value.and_then(|value| value.get(start..));
-        list.and_then(|list| is_only_the_mode(list, mode)) != Some(true)
+        list.and_then(|list| is_only_the_mode(list, mode()?)) != Some(true)
     };
     match name {
         // An NFS 4 server lists one for every file, and other drives don't take them.
@@ -849,6 +850,17 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     }))
 }
 
+/// Give the copy `dst` this attribute of an item that has `mode`. Returns why that didn't work, if it
+/// matters.
+fn put(dst: XEnd, name: &CStr, val: &[u8], mode: u32) -> Option<io::Error> {
+    let e = set(dst, name, val).err()?;
+    let has_none = |name| matches!(get(dst, name), Err(e) if no_acl(&e));
+    // The mode says it all if the drive has no lists like that one, and if the copy didn't get one of
+    // another kind from its folder: that one can let others in.
+    let mode = || (no_acl(&e) && has_none(ACL) && has_none(DEFAULT_ACL)).then_some(mode);
+    matters(name.to_bytes(), Some(val), mode).then_some(e)
+}
+
 /// Copy all extended attributes from `src`, which has `mode`, to `dst`. Returns a human-readable
 /// warning per failure class that matters (empty = everything relevant was copied).
 pub fn copy_xattrs(src: XEnd, dst: XEnd, mode: u32) -> Vec<String> {
@@ -880,16 +892,14 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd, mode: u32) -> Vec<String> {
             Ok(v) => v,
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) => continue, // removed meanwhile
             Err(e) => {
-                if matters(raw, None, mode) {
+                if matters(raw, None, || None) {
                     failed.push(String::from_utf8_lossy(raw).into_owned());
                     reason = super::ops::io_msg(&e);
                 }
                 continue;
             }
         };
-        if let Err(e) = set(dst, &name, &val)
-            && matters(raw, Some(&val), mode)
-        {
+        if let Some(e) = put(dst, &name, &val, mode) {
             failed.push(String::from_utf8_lossy(raw).into_owned());
             reason = if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
                 "not supported by the destination".to_string()
@@ -1287,17 +1297,69 @@ pub mod tests {
             ("system.nfs4_acl", true), // (it can't be read)
             ("security.selinux", false),
         ] {
-            assert_eq!(matters(name.as_bytes(), None, 0o644), is_reported, "{name}");
+            let is = matters(name.as_bytes(), None, || None);
+            assert_eq!(is, is_reported, "{name}");
         }
+    }
+
+    /// What a Linux server lists for a file with the mode 0644.
+    const NFS4_LIST: &[u8] = b"\0\0\0\x03\
+        \0\0\0\0\0\0\0\0\0\x16\x01\x87\0\0\0\x06OWNER@\0\0\
+        \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x06GROUP@\0\0\
+        \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x09EVERYONE@\0\0\0";
+
+    #[test]
+    fn a_list_that_the_copy_got_from_its_folder_is_more_than_the_mode() {
+        const ANY: u32 = u32::MAX;
+        let temp = tempfile::tempdir().unwrap();
+        let usual = [(1, 6, ANY), (4, 4, ANY), (0x20, 4, ANY)];
+        let one_more = [
+            (1, 6, ANY),
+            (2, 4, 65534),
+            (4, 4, ANY),
+            (0x10, 4, ANY),
+            (0x20, 4, ANY),
+        ];
+        for (name, list, file_is_reported, folder_is_reported) in [
+            ("none", None, false, false),
+            // (new files only get the bits, but new folders keep it for what is created in them)
+            ("usual", Some(&usual[..]), false, true),
+            ("one more", Some(&one_more[..]), true, true),
+        ] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if let Some(list) = list {
+                let list = acl_for_test(list);
+                match set_xattr_for_test(&dir, "system.posix_acl_default", &list) {
+                    Err(e) if no_acl(&e) => {
+                        eprintln!("skipped: no ACLs on this file system");
+                        continue;
+                    }
+                    set => set.unwrap(),
+                }
+            }
+            let (file, folder) = (dir.join("file"), dir.join("folder"));
+            fs::write(&file, "x").unwrap();
+            fs::create_dir(&folder).unwrap();
+            for (item, is_reported) in [(file, file_is_reported), (folder, folder_is_reported)] {
+                let item = cpath(&item).unwrap();
+                let lost = put(XEnd::Path(&item), c"system.nfs4_acl", NFS4_LIST, 0o644);
+                let error = lost.and_then(|e| e.raw_os_error());
+                let expected = is_reported.then_some(libc::EOPNOTSUPP);
+                assert_eq!(error, expected, "{item:?}");
+            }
+        }
+        // Another error doesn't say that the drive has no such lists. (More than 64 KB are refused everywhere.)
+        let long = [&3000u32.to_be_bytes(), &NFS4_LIST[4..].repeat(1000)[..]].concat();
+        assert_eq!(is_only_the_mode(&long, 0o644), Some(true));
+        let file = cpath(&temp.path().join("none/file")).unwrap();
+        let lost = put(XEnd::Path(&file), c"system.nfs4_acl", &long, 0o644);
+        assert_eq!(lost.unwrap().raw_os_error(), Some(libc::E2BIG));
     }
 
     /// The first three are what a Linux server says about files with these modes.
     #[test]
     fn a_list_only_matters_if_it_says_more_than_the_mode() {
-        let real = b"\0\0\0\x03\
-            \0\0\0\0\0\0\0\0\0\x16\x01\x87\0\0\0\x06OWNER@\0\0\
-            \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x06GROUP@\0\0\
-            \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x09EVERYONE@\0\0\0";
         // `A` allows and `D` denies, as `nfs4_getfacl` writes it: flags, name, rights
         let list = |entries: &str| {
             let entries: Vec<_> = entries.split_whitespace().collect();
@@ -1316,7 +1378,7 @@ pub mod tests {
             list
         };
         let plain = "A:0:OWNER@:160187 A:0:GROUP@:120081 A:0:EVERYONE@:120081";
-        assert_eq!(list(plain), real);
+        assert_eq!(list(plain), NFS4_LIST);
         let with = |more: &str| format!("{plain} {more}");
         for (entries, mode, is_reported) in [
             (plain, 0o644, false),
@@ -1371,7 +1433,8 @@ pub mod tests {
             let list = list(entries);
             for (name, value) in [("acl", list.clone()), ("dacl", [vec![0; 4], list].concat())] {
                 let name = format!("system.nfs4_{name}");
-                let reported = |value| matters(name.as_bytes(), Some(value), 0o100000 | mode);
+                let known = || Some(0o100000 | mode);
+                let reported = |value| matters(name.as_bytes(), Some(value), known);
                 assert_eq!(reported(&value), is_reported, "{name} {entries} {mode:o}");
                 let cut_off = &value[..value.len() - 4];
                 assert!(reported(cut_off), "{name} {entries} {mode:o}");
