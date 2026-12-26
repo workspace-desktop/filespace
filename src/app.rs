@@ -1996,7 +1996,12 @@ impl CockpitApp {
                 }
                 match launch::run(&file, terminal.then_some(&*self.cfg.terminal)) {
                     Ok(stamp) if remember => {
-                        self.user.approved_programs.approve(stamp, terminal);
+                        // (marking it as executable has changed the stamp)
+                        let file = launch::Runnable {
+                            file: stamp,
+                            ..file
+                        };
+                        self.user.approved_programs.approve(&file, terminal);
                         self.user_dirty = true;
                     }
                     Ok(_) => {}
