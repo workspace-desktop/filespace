@@ -429,17 +429,20 @@ fn compress_with(
         ));
     }
     let clear = || {
-        let _ = match &own {
-            Ok((_, made)) => super::ops_ident::clear_dir_tree(&tmp, Some(*made), true),
-            Err(_) => fs::remove_file(&tmp),
-        };
+        if let Ok((_, made)) = &own {
+            let _ = super::ops_ident::clear_dir_tree(&tmp, Some(*made), true);
+        }
     };
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
-    let result = run_plans(&plans, cancel, clear, true)
-        .and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
-    match &own {
-        Ok((_, made)) => remove_temp_dir(&tmp, *made),
-        Err(_) => clear(),
+    let result = run_plans(&plans, cancel, clear, true).and_then(|()| {
+        let placed = place_unique(&archive, dest_dir, dest_name, false);
+        if placed.is_err() && own.is_err() {
+            let _ = fs::remove_file(&archive);
+        }
+        placed
+    });
+    if let Ok((_, made)) = &own {
+        remove_temp_dir(&tmp, *made);
     }
     let hidden = tmp.file_name().unwrap_or(dest_name).to_string_lossy();
     result.map_err(|e| e.replace(&*hidden, &dest_name.to_string_lossy()))
@@ -1149,7 +1152,7 @@ struct Plan {
     cwd: Option<PathBuf>,
     /// Read stdin from this file.
     stdin: Option<PathBuf>,
-    /// Redirect stdout into this (new) file.
+    /// Redirect stdout into this (new) file. If the program fails, it is removed again.
     stdout: Option<PathBuf>,
     /// Open files that stay open in the program.
     files: Vec<RawFd>,
@@ -1431,8 +1434,35 @@ fn only_unsupported(tool: &str, lines: &[&str], truncated: bool) -> bool {
     lines.iter().any(|l| NOT_AN_ARCHIVE.contains(l))
 }
 
-/// Run one tool in its own session, polling for exit and killing its process group on cancel.
+/// Run one tool, and make the file for its output, if it gets one.
 fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
+    let Some(out) = &plan.stdout else {
+        return run_with(plan, None, cancel);
+    };
+    let failed = |e: String| {
+        let name = out.file_name().unwrap_or_default().to_string_lossy();
+        ToolErr::Failed(format!("{name}: {e}"))
+    };
+    let file = File::create_new(out).map_err(|e| failed(e.to_string()))?;
+    let result = run_with(plan, Some(&file), cancel);
+    // Someone else who may write to that folder can have put something else in its place. That is left alone,
+    // and doesn't count as what the program has made.
+    let id = |m: fs::Metadata| (m.dev(), m.ino());
+    let now = super::ops_ident::look_anew(out).ok().map(id);
+    let is_there = now.is_some() && now == file.metadata().ok().map(id);
+    if result.is_err() && is_there {
+        let _ = fs::remove_file(out);
+    }
+    result?;
+    if is_there {
+        Ok(())
+    } else {
+        Err(failed(super::ops_ident::TAKEN.into()))
+    }
+}
+
+/// Run one tool in its own session, polling for exit and killing its process group on cancel.
+fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(), ToolErr> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ToolErr::Canceled);
     }
@@ -1449,18 +1479,13 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<(), ToolErr> {
     if let Some(d) = &plan.cwd {
         cmd.current_dir(d);
     }
-    match &plan.stdout {
-        Some(f) => {
-            let file = File::create_new(f).map_err(|e| {
-                let name = f.file_name().unwrap_or_default().to_string_lossy();
-                ToolErr::Failed(format!("{name}: {e}"))
-            })?;
-            cmd.stdout(file);
-        }
-        None => {
-            cmd.stdout(Stdio::null());
-        }
-    }
+    cmd.stdout(match stdout {
+        Some(f) => f
+            .try_clone()
+            .map_err(|e| ToolErr::Failed(e.to_string()))?
+            .into(),
+        None => Stdio::null(),
+    });
     let files = plan.files.clone();
     // SAFETY: setsid and fcntl are async-signal-safe; detaching from the controlling terminal makes
     // password prompts on /dev/tty fail instead of blocking, and gives us a process group.
@@ -2900,12 +2925,12 @@ mod tests {
             compress_with(tools, sources, &out.join(name), format, &no)
         };
         // While one of these runs, someone else puts a link in the place of the archive. Then it opens what it
-        // was told to, as the real ones do.
+        // was told to, as the real ones do. In the end, it can fail.
         let script = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done\n\
                       case $to in \"$d\"*) name=$to;; *) name=$(echo \"$d\"/out/.a.*);; esac\n\
                       mv \"$name\" \"$d/out/moved\"; ln -s \"$d/private\" \"$name\"\n\
                       [ \"$to\" = - ] || exec > \"$to\"\n\
-                      echo new";
+                      echo new; [ ! -e \"$d/fail\" ]";
         let links = Tools {
             bsdtar: program(&d, "bsdtar", script),
             zip: program(&d, "zip", script),
@@ -2927,7 +2952,14 @@ mod tests {
                 }
                 assert!(fs::create_dir(d.join("no")).is_err());
                 let mut made = vec![];
-                for (all, real) in [(&links, false), (available_tools(), true)] {
+                for (all, real, fails) in [
+                    (&links, false, false),
+                    (&links, false, true),
+                    (available_tools(), true, false),
+                ] {
+                    if fails {
+                        fs::write(d.join("fail"), "").unwrap();
+                    }
                     let together = [("all", all.clone())];
                     for (name, tools) in each_alone(all).into_iter().chain(together) {
                         for format in ArchiveFormat::ALL {
@@ -2942,19 +2974,31 @@ mod tests {
                                 assert!(archive.is_err_and(|e| e.contains(message)));
                                 continue;
                             }
-                            let archive = archive.unwrap();
                             if real {
-                                made.push(archive);
+                                made.push(archive.unwrap());
                                 continue;
                             }
-                            let moved = out.join("moved");
+                            // the link isn't the archive, and it isn't ours either
+                            let error = archive.unwrap_err();
+                            let message = match fails {
+                                false => format!("{to}: Another item has taken its place"),
+                                true => "failed (exit code 1)".into(),
+                            };
+                            assert!(error.ends_with(&message), "{name}: {error}");
+                            let [link, moved] = names(&out).try_into().unwrap();
+                            let [link, moved] = [link, moved].map(|name| out.join(name));
+                            assert_eq!(fs::read_link(&link).unwrap(), private);
                             assert_eq!(fs::read_to_string(&private).unwrap(), "private");
                             assert_eq!(fs::read_to_string(&moved).unwrap(), "new\n", "{name}");
                             fs::remove_file(moved).unwrap();
-                            fs::remove_file(archive).unwrap();
+                            fs::remove_file(link).unwrap();
                         }
                     }
                 }
+                // an archive that can't get its name goes again
+                let long = format!("{}.tar", "a".repeat(300));
+                let error = compress(available_tools(), &long, ArchiveFormat::Tar).unwrap_err();
+                assert!(error.contains("Cannot create"), "{error}");
                 Some(made)
             });
             thread.join().unwrap()

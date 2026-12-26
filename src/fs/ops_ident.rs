@@ -325,7 +325,7 @@ pub fn open_path(dir: &File) -> std::path::PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-const TAKEN: &str = "Another item has taken its place";
+pub(super) const TAKEN: &str = "Another item has taken its place";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
