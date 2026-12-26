@@ -3544,6 +3544,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.rename = None;
     t.location_edit = None;
     t.pending_cursor = None;
+    t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();
     t.collapsed_groups.clear();

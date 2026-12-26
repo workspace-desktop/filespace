@@ -875,27 +875,35 @@ fn double_clicked(
     resp: &Response,
 ) -> bool {
     use egui::{Event, PointerButton::Primary};
+    if resp.secondary_clicked() || resp.middle_clicked() {
+        *last_click = None;
+    }
     if !resp.clicked_by(Primary) {
         return false;
     }
-    let up = |e: &&Event| {
-        matches!(
-            e,
-            Event::PointerButton {
-                button: Primary,
-                pressed: false,
-                ..
-            }
-        )
+    // After a frame that took long, the next one gets several clicks, and `resp` is about the last.
+    // Those before it count as well if they were at the same place.
+    let up = |e: &Event| match e {
+        Event::PointerButton {
+            pos,
+            button: Primary,
+            pressed: false,
+            ..
+        } => Some(*pos),
+        _ => None,
     };
-    let (now, ups) = ui.input(|i| (i.time, i.events.iter().filter(up).count()));
-    // (no click anywhere else in the window since the last one here)
+    let ups: Vec<Pos2> = ui.input(|i| i.events.iter().rev().filter_map(up).collect());
+    let near = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let here = |pos: &&Pos2| resp.rect.contains(**pos) && pos.distance(ups[0]) < near;
+    let together = ups.iter().take_while(here).count().max(1);
+    // (egui starts again after a click elsewhere in the window)
     let again = resp.double_clicked() || resp.triple_clicked();
-    // after a frame that took long, the next one gets both clicks
-    let clicks = if again { ups.max(1) } else { 1 };
-    let limit = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+    let clicks = if again { together } else { 1 };
+    let now = ui.input(|i| i.time);
+    let limit = crate::ui::theme::double_click_time(ui.ctx());
+    let in_a_row = again && together >= ups.len();
     let before = match last_click.take() {
-        Some((last, at, clicks)) if again && last == target && now - at < limit => clicks,
+        Some((last, at, clicks)) if in_a_row && last == target && now - at < limit => clicks,
         _ => 0,
     };
     *last_click = Some((target.into(), now, before + clicks));

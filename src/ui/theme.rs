@@ -770,11 +770,24 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
     });
     let t = if dark { dark_t } else { light_t };
     let step = wheel_step(t.row_height, cfg.scroll_speed);
+    let double_click = f64::from(desktop.double_click_ms) / 1000.0;
     ctx.options_mut(|o| {
         o.input_options.line_scroll_speed = step;
-        o.input_options.max_double_click_delay = f64::from(desktop.double_click_ms) / 1000.0;
+        // Never less than egui's own, whatever the desktop says: the second half of a double click
+        // must not answer the next question (`palette::answered`).
+        o.input_options.max_double_click_delay = double_click.max(0.3);
     });
+    ctx.data_mut(|d| d.insert_temp(double_click_id(), double_click));
     t
+}
+
+fn double_click_id() -> egui::Id {
+    egui::Id::new("double-click-time")
+}
+
+/// The desktop's double-click time, in seconds.
+pub fn double_click_time(ctx: &egui::Context) -> f64 {
+    ctx.data(|d| d.get_temp(double_click_id())).unwrap_or(0.4)
 }
 
 #[cfg(test)]

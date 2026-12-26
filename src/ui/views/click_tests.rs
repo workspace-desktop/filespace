@@ -4,7 +4,7 @@ use super::drop_tests::{DropView, VIEWS, press};
 use super::*;
 use crate::desktop::DesktopSettings;
 use crate::model::{SortKey, ViewMode};
-use egui::{Event, pos2};
+use egui::{Event, PointerButton, pos2};
 
 impl DropView {
     /// Click on `pos` at each of `times`, in seconds.
@@ -42,7 +42,7 @@ fn a_double_click_may_be_as_slow_as_on_the_desktop() {
         let mut view = DropView::new(mode, SortKey::Name, false);
         let file = view.file.clone();
         let pos = view.row(&file).center();
-        for (start, double_click_ms) in [(100., 400), (200., 900)] {
+        for (start, double_click_ms) in [(100., 400), (200., 900), (300., 200)] {
             let desktop = DesktopSettings {
                 double_click_ms,
                 ..Default::default()
@@ -116,6 +116,24 @@ fn only_the_second_click_on_the_same_item_opens_it() {
             view.opened(&[]);
         }
     }
+    // with another button in between
+    for (time, button) in [
+        (353., PointerButton::Middle),
+        (356., PointerButton::Secondary),
+    ] {
+        view.click(on_file, &[time]);
+        view.time = Some(time + 0.1);
+        for pressed in [true, false] {
+            view.frame(vec![Event::PointerButton {
+                pos: on_file,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        view.click(on_file, &[time + 0.2]);
+        view.opened(&[]);
+    }
     // a click elsewhere in the window between two clicks
     view.click(on_file, &[360.]);
     view.click(pos2(1000., 10.), &[360.1]);
@@ -147,27 +165,56 @@ fn only_the_second_click_on_the_same_item_opens_it() {
 
 #[test]
 fn a_window_that_was_busy_gets_both_clicks_at_once() {
-    let mut view = DropView::new(ViewMode::List, SortKey::Name, false);
-    let (folder, file) = (view.folder.clone(), view.file.clone());
-    let (on_folder, on_file) = (view.row(&folder).center(), view.row(&file).center());
-    let click = |pos| {
-        [
-            Event::PointerMoved(pos),
-            press(pos, true),
-            press(pos, false),
-        ]
-    };
-    let once: &[&Path] = &[&file];
-    for (time, clicks, opened) in [
-        (100., vec![on_file; 2], once),
-        (200., vec![on_file; 5], once),
-        (300., vec![on_folder, on_file], &[]),
-        (400., vec![on_file], &[]),
-        // the rest of them
-        (400.1, vec![on_file; 3], once),
-    ] {
-        view.time = Some(time);
-        view.frame(clicks.into_iter().flat_map(click).collect());
-        view.opened(opened);
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let (on_folder, on_file) = (view.row(&folder).center(), view.row(&file).center());
+        let below = pos2(300., 500.);
+        let click = |pos| {
+            [
+                Event::PointerMoved(pos),
+                press(pos, true),
+                press(pos, false),
+            ]
+        };
+        let once: &[&Path] = &[&file];
+        for (time, clicks, opened) in [
+            (100., vec![on_file; 2], once),
+            (200., vec![on_file; 5], once),
+            (300., vec![on_folder, on_file], &[]),
+            (400., vec![on_file], &[]),
+            // the rest of them
+            (400.1, vec![on_file; 3], once),
+            // two others, too late for this one
+            (500., vec![on_file], &[]),
+            (500.5, vec![on_file; 2], once),
+            // Clicks elsewhere before the last ones don't count for these.
+            (600., vec![on_folder, on_file, on_file], once),
+            (700., vec![on_file, on_file, on_folder], &[]),
+            (800., vec![on_file, on_file, below], &[]),
+            (900., vec![on_file], &[]),
+            (900.1, vec![on_file, on_folder], &[]),
+            (900.2, vec![on_file], &[]),
+            (1000., vec![on_file], &[]),
+            (1000.1, vec![on_folder, on_folder, on_file], &[]),
+        ] {
+            view.time = Some(time);
+            view.frame(clicks.into_iter().flat_map(click).collect());
+            view.opened(opened);
+        }
+        if matches!(mode, ViewMode::Grid | ViewMode::Columns) {
+            continue;
+        }
+        // on both sides of the edge between two rows
+        let (upper, lower) = (view.row(&folder), view.row(&file));
+        let x = upper.center().x;
+        let (last, first) = (pos2(x, upper.bottom() - 1.), pos2(x, lower.top() + 1.));
+        assert!(
+            lower.contains(first) && last.distance(first) < 6.,
+            "{mode:?}"
+        );
+        view.time = Some(1100.);
+        view.frame([last, last, first].into_iter().flat_map(click).collect());
+        view.opened(&[]);
     }
 }

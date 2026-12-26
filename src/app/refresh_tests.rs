@@ -771,25 +771,43 @@ fn offers_to_delete_wait_and_need_a_click() {
         }
     }
 
-    // and a double click confirms one of them, not the next one as well
-    app.popup = None;
-    app.prompts.clear();
-    app.offer_deletion(item(&one));
-    app.offer_deletion(item(&two));
-    frame(&mut app, 1., None);
-    let (_, texts) = frame(&mut app, 0.05, None);
-    let delete = button(&texts, "Delete Permanently").unwrap();
-    for (wait, confirmed) in [
-        (1., Some(&one)),
-        (0.02, None),
-        (0.02, None),
-        (1., Some(&two)),
-    ] {
-        frame(&mut app, wait, Some(egui::Event::PointerMoved(delete)));
-        frame(&mut app, 0.02, Some(mouse(delete, true)));
-        let (actions, _) = frame(&mut app, 0.02, Some(mouse(delete, false)));
-        let expected: Vec<_> = confirmed.into_iter().cloned().collect();
-        assert_eq!(accepted(actions), expected);
-        frame(&mut app, 0.02, None);
+    // and a double click confirms one of them, not the next one as well (also a slower one, where the
+    // desktop wants quick ones)
+    for (double_click_ms, pause) in [(400, 0.02), (100, 0.2)] {
+        let desktop = crate::desktop::DesktopSettings {
+            double_click_ms,
+            ..app.desktop.clone()
+        };
+        app.theme = ui::theme::apply(&ctx, &app.cfg, &desktop);
+        app.popup = None;
+        app.prompts.clear();
+        app.offer_deletion(item(&one));
+        app.offer_deletion(item(&two));
+        frame(&mut app, 1., None);
+        let (_, texts) = frame(&mut app, 0.05, None);
+        let delete = button(&texts, "Delete Permanently").unwrap();
+        for (wait, confirmed) in [
+            (1., Some(&one)),
+            (pause, None),
+            (pause, None),
+            (1., Some(&two)),
+        ] {
+            frame(&mut app, wait, Some(egui::Event::PointerMoved(delete)));
+            frame(&mut app, 0.02, Some(mouse(delete, true)));
+            let (actions, _) = frame(&mut app, 0.02, Some(mouse(delete, false)));
+            let expected: Vec<_> = confirmed.into_iter().cloned().collect();
+            assert_eq!(accepted(actions), expected, "{double_click_ms} ms");
+            frame(&mut app, 0.02, None);
+        }
     }
+}
+
+/// Otherwise a folder that is opened with a double click, and then again after Back, would only get
+/// the clicks three and four.
+#[test]
+fn clicks_count_only_in_the_folder_they_were_in() {
+    let mut tab = Tab::new("/a".into(), Default::default());
+    tab.last_click = Some(("/a/b".into(), 1., 2));
+    reset_for_location(&mut tab, Default::default());
+    assert_eq!(tab.last_click, None);
 }
