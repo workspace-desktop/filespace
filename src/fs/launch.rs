@@ -662,7 +662,19 @@ fn content_type(path: &Path) -> String {
     let info = run_capture("gio", args, ANSWER_TIME);
     let mut lines = info.iter().flat_map(|text| text.lines());
     let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
-    found.map_or_else(|| mime_of(path), str::to_owned)
+    if let Some(found) = found {
+        return found.to_owned();
+    }
+    let guess = mime_of(path);
+    if guess != "application/octet-stream" {
+        return guess;
+    }
+    // (`xdg-open` goes by this one. Its errors look like answers.)
+    let args = ["--brief", "--dereference", "--mime-type", "--"].map(OsStr::new);
+    let args = args.into_iter().chain([path.as_os_str()]);
+    let is_type = |text: &String| text.contains('/') && !text.contains(char::is_whitespace);
+    let found = run_capture("file", args, ANSWER_TIME).filter(is_type);
+    found.unwrap_or(guess)
 }
 
 /// Whether the file is a text whose name the desktops only know for something else: TypeScript for
@@ -2071,7 +2083,9 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
         all.extend(added);
         all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
-    let default = default.or_else(|| installed(&xdg_mime_default(db, &types[0])?));
+    // (`xdg-mime` doesn't know what the user has removed)
+    let usual = || xdg_mime_default(db, &types[0]).filter(|id| !removed(&types[0], id));
+    let default = default.or_else(|| installed(&usual()?));
 
     let mut seen: HashSet<&str> = HashSet::new();
     let default = default.into_iter().map(|e| (e, true));
@@ -2506,6 +2520,14 @@ mod tests {
         // one that is in no menu, but for this very type
         assert_eq!(ids(&db, "x/book"), "[h] z");
         assert_eq!(ids(&db, "x/zip"), "[z]");
+        // one that other programs take, unless the user has removed it, which they don't know
+        for (removed, listed) in [("u.desktop", "[t]"), ("t.desktop", "u")] {
+            let removed = HashSet::from([removed.to_owned()]);
+            db.mimeapps.removed.insert("a/b".into(), removed);
+            lock(&db.xdg_defaults).insert("a/b".into(), Some("t.desktop".into()));
+            assert_eq!(ids(&db, "a/b"), listed);
+        }
+        db.mimeapps.removed.remove("a/b");
         // or that other programs take, if it is one of these
         db.names.insert("x/zip".into(), s(&["x/zip"]));
         for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
@@ -2973,7 +2995,8 @@ mod tests {
             let path = tmp.path().join(name);
             let text = "[Desktop Entry]\nType=Application\nName=Game\n";
             std::fs::write(&path, format!("{text}{rest}")).unwrap();
-            let error = open_default(&path, &ApprovedPrograms::default(), true, "").unwrap_err();
+            let error =
+                open_default(&path, &ApprovedPrograms::default(), true, "", drop).unwrap_err();
             assert!(error.contains("not responding"), "{name}: {error}");
             // (it has gone since the question)
             let asked = Runnable {

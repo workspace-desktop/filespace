@@ -50,10 +50,15 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     let usual = "echo $3 >> ~/asked-types; [ -e ~/slow-types ] && exec sleep 9; \
                  case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
                  text/*) echo vi.desktop ;; esac";
+    // (what it prints if it fails doesn't show in its exit code)
+    let magic =
+        "case $(head -c 3 \"$5\") in PNG) echo image/png ;; *) echo cannot open a/b ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
         ("xdg-mime", usual),
+        ("file", magic),
+        ("viewer", opened),
         ("editor", opened),
         ("ide", opened),
         ("another", opened),
@@ -380,6 +385,7 @@ fn files_open_in_their_application_on_every_desktop() {
             "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;x/right;\n",
         ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
+        ("viewer", "MimeType=image/png;\n"),
     ] {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
@@ -444,6 +450,9 @@ fn files_open_in_their_application_on_every_desktop() {
         // known by its name or its first line, without `gio`
         (file("notes.txt", ""), "", "editor"),
         (file("update.bin", "#!sh\n\0"), "", "editor"),
+        // or by what `file` says about it
+        (file("photo", "PNG\0"), "", "viewer"),
+        (file("photo.png~", "PNG\0"), "", "viewer"),
     ];
     let model = file("model.xyz", "\0");
     let content_type = home.join("content-type");
