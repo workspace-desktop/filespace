@@ -563,6 +563,118 @@ fn the_panel_menu_opens_the_list_of_types() {
     }
 }
 
+/// Where a panel is too narrow for the buttons, its menu goes back and forward.
+#[test]
+fn the_menu_of_a_narrow_panel_goes_back() {
+    let Some(profile) = own_profile("the_menu_of_a_narrow_panel_goes_back") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[&inner]);
+    let ctx = screen.ctx.clone();
+    for narrow in [false, true] {
+        if narrow {
+            screen
+                .app
+                .navigate(None, dir.clone(), Destination::CurrentTab);
+            for _ in 0..4 {
+                screen.app.run(&ctx, CommandId::SplitRight);
+            }
+            screen.shows(&[&inner]);
+        }
+        screen
+            .app
+            .navigate(None, inner.clone(), Destination::CurrentTab);
+        screen.shows(&[]);
+        let tab = screen.app.ws.tab().id;
+        for (name, button, folder) in [("Back", "hdr_back", &dir), ("Forward", "hdr_fwd", &inner)] {
+            let button = ctx.read_response(egui::Id::new((button, tab)));
+            assert_eq!(button.is_none(), narrow, "{name}");
+            let menu = ctx.read_response(egui::Id::new(("hdr_menu", tab))).unwrap();
+            for step in click(menu.rect.center())
+                .into_iter()
+                .chain([vec![], vec![]])
+            {
+                screen.frame(step);
+            }
+            let texts = screen.frame(vec![]);
+            let row = texts.iter().find(|(text, _)| text == name);
+            assert_eq!(row.is_some(), narrow, "{name}: {texts:?}");
+            let Some((_, row)) = row else {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+                continue;
+            };
+            for step in click(*row).into_iter().chain([vec![], vec![]]) {
+                screen.frame(step);
+            }
+            assert_eq!(&screen.app.ws.tab().location, folder, "{name}");
+            assert_eq!(screen.app.ws.tab().id, tab);
+        }
+    }
+}
+
+/// The keys right after those that open a text field are for it, not for the files.
+#[test]
+fn a_key_after_those_for_a_field_is_typed_there() {
+    let Some(profile) = own_profile("a_key_after_those_for_a_field_is_typed_there") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for again in [false, true] {
+        screen.again = again;
+        for (name, open) in [
+            ("types", key(Key::F, ctrl | Modifiers::SHIFT)),
+            ("filter", key(Key::F, ctrl)),
+            ("path", key(Key::L, ctrl)),
+        ] {
+            screen.shows(&[&file]);
+            for step in screen.click(&file) {
+                screen.frame(step);
+            }
+            assert!(screen.app.ws.tab().selection.contains(&file));
+            screen.frame(open);
+            let mut keys = key(Key::Delete, Modifiers::NONE);
+            keys.push(Event::Text("t".into()));
+            screen.frame(keys);
+            screen.frame(vec![Event::Text("x".into())]);
+            let tab = screen.app.ws.tab();
+            let searched = egui::Id::new(("type_search", tab.id));
+            let searched = screen.ctx.data(|d| d.get_temp::<String>(searched));
+            let path = tab.location_edit.clone().unwrap_or_default().0;
+            let typed = [
+                ("types", searched.unwrap_or_default()),
+                ("filter", tab.query.text.clone()),
+                ("path", path),
+            ];
+            for (field, text) in typed {
+                let expected = if field == name { "tx" } else { "" };
+                assert_eq!(text, expected, "{field} after {name}, {again}");
+            }
+            assert!(file.exists() && screen.app.ops.jobs().is_empty(), "{name}");
+            screen.frame(key(Key::Escape, Modifiers::NONE));
+            let tab = screen.app.ws.tab_mut();
+            tab.query.text.clear();
+            tab.visible_dirty = true;
+            let searched = egui::Id::new(("type_search", tab.id));
+            screen.ctx.data_mut(|d| d.remove_temp::<String>(searched));
+            if let Some(id) = screen.ctx.memory(|m| m.focused()) {
+                screen.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            screen.frame(vec![]);
+            screen.frame(vec![]);
+        }
+    }
+}
+
 /// The sizes change while Options is open: the Inspector goes to the bottom, where it had another one
 /// before, and the sidebar gives way in a smaller window.
 #[test]

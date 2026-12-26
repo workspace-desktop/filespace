@@ -85,8 +85,11 @@ impl FileIcon {
                 if stem.is_empty() {
                     return None;
                 }
-                let part = || numbered_part(name).map(|_| Self::Archive);
-                return Self::of_ext(lower(ext, &mut buffer)).or_else(part);
+                // (also "photos.zip.669", while "song.669" is music)
+                if numbered_part(name).is_some() {
+                    return Some(Self::Archive);
+                }
+                return Self::of_ext(lower(ext, &mut buffer));
             }
         };
         Some(icon)
@@ -328,6 +331,7 @@ mod tests {
             ("song.xm", FileIcon::Audio),
             ("Song.MOD", FileIcon::Audio),
             ("song.669", FileIcon::Audio),
+            ("photos.zip.669", FileIcon::Archive),
             ("karaoke.kar", FileIcon::Audio),
             ("go.mod", FileIcon::Go),
             ("go.sum", FileIcon::Go),

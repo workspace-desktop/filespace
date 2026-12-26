@@ -2854,7 +2854,7 @@ fn folder_view(
         notes.push(format!("{} hidden", children.len() - visible.len()));
     }
     if truncated {
-        notes.push(format!("first {FOLDER_LIMIT} shown"));
+        notes.push(format!("only the first {FOLDER_LIMIT} counted"));
     }
     note(ui, t, &notes);
     if visible.is_empty() {

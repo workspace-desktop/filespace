@@ -1666,14 +1666,7 @@ impl CockpitApp {
             Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::RunOnFiles(id) => {
-                let tab = self.ws.tab();
-                // (the last two are about to take it)
-                let taken = self.dialog_open(ctx)
-                    || ctx.text_edit_focused()
-                    || tab.rename.is_some()
-                    || tab.focus_filter
-                    || matches!(tab.location_edit, Some((_, true)));
-                if !taken {
+                if !self.dialog_open(ctx) && !self.typing(ctx) {
                     self.run(ctx, id);
                 }
             }
@@ -2574,6 +2567,16 @@ impl CockpitApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Is the keyboard for a text field, or for one that a command has just opened?
+    fn typing(&self, ctx: &egui::Context) -> bool {
+        let tab = self.ws.tab();
+        ctx.text_edit_focused()
+            || tab.rename.is_some()
+            || tab.focus_filter
+            || tab.open_types
+            || matches!(tab.location_edit, Some((_, true)))
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
@@ -2586,7 +2589,7 @@ impl CockpitApp {
         }
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
-        let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
+        let restricted = self.typing(ctx);
         let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
         // Selected text is copied instead, for example in the Inspector. egui does so for Ctrl+X
         // too.

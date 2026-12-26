@@ -849,6 +849,14 @@ mod tests {
                         assert_eq!(is_there, above.contains(&name) == (row[0].1 != "filter"));
                     }
                 }
+                // and nothing of the path can be clicked beyond its end
+                let view = ctx.read_response(egui::Id::new(("hdr_view", tab))).unwrap();
+                let names = (0..9).map(|i| egui::Id::new(("crumb", tab, i)));
+                for id in names.chain([egui::Id::new(("crumb_ell", tab))]) {
+                    let part = ctx.read_response(id).map(|r| r.interact_rect);
+                    let covers = part.is_some_and(|part| part.intersects(view.rect));
+                    assert!(!covers, "{part:?} at {width}");
+                }
                 assert!(n >= before, "a wider panel has room for as much: {width}");
                 before = n;
 

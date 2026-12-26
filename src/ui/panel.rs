@@ -1052,7 +1052,17 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         theme,
     );
     let mb = tip(mb, sh, "Panel options", None);
-    menu::popup(egui::Popup::menu(&mb), |ui| panel_menu(ui, tab, sh));
+    let left_out = [(GoBack, "Back", back), (GoForward, "Forward", forward)];
+    menu::popup(egui::Popup::menu(&mb), |ui| {
+        ui.set_min_width(240.0);
+        for (command, name, _) in left_out.into_iter().filter(|(.., is_shown)| !is_shown) {
+            menu::command(ui, sh, None, name, command);
+        }
+        if !forward {
+            menu::separator(ui);
+        }
+        panel_menu(ui, tab, sh)
+    });
 
     // path bar
     let area = Rect::from_x_y_ranges(
@@ -1083,6 +1093,11 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let id = Id::new(("location-text", tid));
         let waits = views::behind_dialog(ui);
         let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // (before it is drawn, so that it gets what is typed in this frame)
+        if first {
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
+        }
         let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
@@ -1090,10 +1105,6 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .desired_width(area.width() - 20.)
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
-        if first {
-            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
-            views::give_keyboard(ui, id, all);
-        }
         let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
@@ -1234,7 +1245,8 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 sep(x);
                 x += sep_w;
                 let er = Rect::from_min_size(pos2(x, inner.top()), vec2(30.0, inner.height()));
-                let resp = ui.interact(er, Id::new(("crumb_ell", tid)), Sense::click());
+                let there = er.intersect(area);
+                let resp = ui.interact(there, Id::new(("crumb_ell", tid)), Sense::click());
                 if resp.hovered() {
                     painter.rect_filled(er, theme.round(6.0), theme.text.gamma_multiply(0.10));
                 }
@@ -1267,7 +1279,12 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let w = widths[i].min(inner.right() - x - tag_w).max(24.0);
         let r = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
         x += w;
-        let resp = ui.interact(r, Id::new(("crumb", tid, i)), Sense::click());
+        // (without room for all of them, the last ones are beyond the end)
+        let resp = ui.interact(
+            r.intersect(area),
+            Id::new(("crumb", tid, i)),
+            Sense::click(),
+        );
         let drop_ok = drag
             .as_ref()
             .is_some_and(|d| resp.contains_pointer() && views::can_drop(&d.paths, &s.path));
@@ -1401,7 +1418,6 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
 
 /// Panel menu: filters and panel/layout actions (view and sort live in the View popover).
 fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
-    ui.set_min_width(240.0);
     menu::command(
         ui,
         sh,
@@ -2135,7 +2151,8 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
     }
     let types_on = tab.query.types.is_some();
     let list = Id::new(("types", tid));
-    if std::mem::take(&mut tab.open_types) {
+    let opens = std::mem::take(&mut tab.open_types);
+    if opens {
         egui::Popup::open_id(ui.ctx(), list);
         // (what is typed takes the place of the last search)
         let last: Option<String> = ui.data(|d| d.get_temp(type_search(tid)));
@@ -2165,6 +2182,10 @@ fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f3
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .width(280.0)
         .show(|ui| type_popup(ui, tab, sh));
+    if opens && !views::behind_dialog(ui) {
+        // (egui draws it unseen at first, which takes the keyboard away again)
+        ui.memory_mut(|m| m.request_focus(type_search_id(tid)));
+    }
     let Some(r) = slot() else { return x };
     let fb = icon_btn(
         ui,
