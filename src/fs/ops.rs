@@ -6735,6 +6735,9 @@ pub mod tests {
         write(&dir.join("a"), "A");
         for (mode, is_usual) in [(0o555, false), (0o755, true)] {
             fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            if !is_usual && File::create(dir.join("probe")).is_ok() {
+                continue; // running as root: permissions are not enforced
+            }
             assert_eq!(has_usual_links(&dir.join("a")), is_usual);
         }
     }
