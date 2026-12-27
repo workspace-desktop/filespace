@@ -134,7 +134,8 @@ fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Wi
         } else {
             MIN_COL
         };
-        let part = (shown[i] - least).clamp(0.0, left);
+        // (a pane can be some points and a half wide, which only Name shows)
+        let part = (shown[i] - least).floor().clamp(0.0, left);
         shown[i] -= part;
         shown[grows] += part;
         left -= part;
@@ -815,13 +816,23 @@ mod tests {
     #[test]
     fn a_line_that_cannot_move_changes_nothing_in_other_panes() {
         let w = Widths::default();
-        let lay = layout(&COLS, &w, 284.0);
-        for line in 1..COLS.len() {
-            for dx in [-50.0, -5.0, 0.0, 0.4, 5.0, 50.0] {
-                let after = drag_line(&lay, line, dx, w);
-                assert_eq!(shown(&after, 680.0), shown(&w, 680.0), "{line} {dx}");
+        for avail in [284.0, 284.5, 284.99] {
+            let lay = layout(&COLS, &w, avail);
+            for line in 1..COLS.len() {
+                for dx in [-50.0, -5.0, 0.0, 0.4, 5.0, 50.0] {
+                    let after = drag_line(&lay, line, dx, w);
+                    assert_eq!(
+                        shown(&after, 680.0),
+                        shown(&w, 680.0),
+                        "{avail} {line} {dx}"
+                    );
+                }
             }
         }
+        // As soon as it can move, it does.
+        let lay = layout(&COLS, &w, 285.5);
+        let after = drag_line(&lay, 1, -5.0, w);
+        assert_eq!(shown(&after, 285.5), [140.5, 49.0, 48.0, 48.0]);
     }
 
     /// Real pointer events, in two panes at once.

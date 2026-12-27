@@ -518,6 +518,29 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
                 }
             }
         }
+        // As wide as they can be, the lines of the sidebar and of the properties are still apart.
+        let panels = ["sidebar", "inspector-properties-side"];
+        for (panel, size) in panels.into_iter().zip([777., 320.]) {
+            crate::ui::chrome::set_panel_size(&screen.ctx, panel, size);
+        }
+        let lines = |screen: &mut Screen| {
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = |panel| egui::Id::new(panel).with("edge");
+            panels.map(|panel| screen.ctx.read_response(edge(panel)).unwrap().rect)
+        };
+        let [sidebar, properties] = lines(&mut screen);
+        assert_eq!(sidebar.left(), 775.);
+        assert!(sidebar.right() < properties.left(), "{properties}");
+        let by = egui::vec2(30., 0.);
+        let line = pos2(properties.left() + 2., properties.center().y);
+        let [there, press, _] = click(line);
+        let [to, _, release] = click(line + by);
+        for step in [there, press, to, release] {
+            screen.frame(step);
+        }
+        assert_eq!(lines(&mut screen), [sidebar, properties.translate(by)]);
     }
 }
 
