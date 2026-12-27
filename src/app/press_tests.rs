@@ -541,6 +541,8 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
             screen.frame(step);
         }
         assert_eq!(lines(&mut screen), [sidebar, properties.translate(by)]);
+        // (so that there is room again to drag it to both sides)
+        crate::ui::chrome::set_panel_size(&screen.ctx, "sidebar", 250.);
     }
 }
 
