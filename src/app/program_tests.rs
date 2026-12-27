@@ -55,8 +55,9 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
                  case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
                  text/*) echo vi.desktop ;; esac";
     // (what it prints if it fails doesn't show in its exit code)
-    let magic =
-        "case $(head -c 3 \"$5\") in PNG|SVG) echo image/png ;; *) echo cannot open a/b ;; esac";
+    // (nor does it see what another program has open)
+    let magic = "case $5 in /proc/*) ;; *) kind=$(head -c 3 \"$5\") ;; esac; \
+                 case $kind in PNG|SVG) echo image/png ;; *) echo cannot open a/b ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
@@ -413,18 +414,19 @@ fn files_open_in_their_application_on_every_desktop() {
         ),
         (
             "another",
-            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;x/right;\n",
+            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;x/right;image/x-old;\n",
         ),
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
         // (the user chose it, but its program is no longer there)
         ("removed", "MimeType=text/csv;\n"),
-        ("viewer", "MimeType=image/png;\n"),
+        ("viewer", "MimeType=image/png;image/x-old;\n"),
     ] {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
     }
     let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n\
-                text/x-python3=ide.desktop\ntext/csv=removed.desktop\n";
+                text/x-python3=ide.desktop\ntext/csv=removed.desktop\n\
+                [Removed Associations]\nx/old=another.desktop\n";
     fs::write(apps.join("mimeapps.list"), list).unwrap();
     let (mime, names) = (
         home.join("data/mime"),
@@ -487,6 +489,8 @@ fn files_open_in_their_application_on_every_desktop() {
             "application/octet-stream",
             "editor",
         ),
+        // (not with one that the user has removed for the first type)
+        (file("photo.old", "image/x-old"), "x/old", "viewer"),
         // a text with a type of its own, for which there is no application
         (level, "x/scene", "editor"),
         // names that aren't in UTF-8, or look like a line of what `gio` prints
@@ -498,6 +502,8 @@ fn files_open_in_their_application_on_every_desktop() {
         // or by what `file` says about it
         (file("photo", "PNG\0"), "", "viewer"),
         (file("photo.png~", "PNG\0"), "", "viewer"),
+        // (also if there is no application for its name)
+        (file("photo.tgz", "PNG\0"), "", "viewer"),
         // (which knows more kinds of text)
         (file("drawing", "SVG"), "", "viewer"),
     ];
@@ -530,7 +536,13 @@ fn files_open_in_their_application_on_every_desktop() {
     // (`xdg-mime` takes its time. If there are several, it only gets the names that they use.)
     let asked = fs::read_to_string(home.join("asked-types")).unwrap_or_default();
     let several = ["text/csv", "text/x-log", "x/one", "x/two"];
-    let none = ["application/x-trash", "application/octet-stream", "x/scene"];
+    let none = [
+        "application/x-trash",
+        "application/octet-stream",
+        "x/old",
+        "x/scene",
+        "application/x-compressed",
+    ];
     let expected = [several.as_slice(), &none].concat();
     let expected = if own { expected } else { vec![] };
     assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");
