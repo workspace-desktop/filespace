@@ -9,16 +9,22 @@ use egui::{Event, PointerButton, pos2};
 impl DropView {
     /// Click on `pos` at each of `times`, in seconds.
     fn click(&mut self, pos: Pos2, times: &[f64]) {
-        for time in times {
-            self.time = Some(*time);
-            self.frame(vec![Event::PointerMoved(pos), press(pos, true)]);
-            self.frame(vec![press(pos, false)]);
-        }
+        self.click_with(Modifiers::NONE, pos, times);
     }
 
     fn click_with(&mut self, modifiers: Modifiers, pos: Pos2, times: &[f64]) {
         self.frame(vec![Event::ModifiersChanged(modifiers)]);
-        self.click(pos, times);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for time in times {
+            self.time = Some(*time);
+            self.frame(vec![Event::PointerMoved(pos), button(true)]);
+            self.frame(vec![button(false)]);
+        }
         self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
@@ -220,5 +226,87 @@ fn a_window_that_was_busy_gets_both_clicks_at_once() {
         view.time = Some(1200.);
         view.frame([last, last, first].into_iter().flat_map(click).collect());
         view.opened(&[&folder]);
+        // or between the last row and the background
+        let edge = [lower.bottom() - 1., lower.bottom() + 1.].map(|y| pos2(x, y));
+        view.time = Some(1300.);
+        view.frame([on_folder, edge[0], edge[1]].map(click).concat());
+        view.opened(&[]);
+        assert!(view.tab.selection.is_empty(), "{mode:?}");
+        view.time = Some(1400.);
+        view.frame([on_folder, edge[1], edge[1]].map(click).concat());
+        view.opened(&[Path::new("..")]);
+    }
+}
+
+#[test]
+fn a_click_with_another_button_is_none_for_the_item() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let (on_folder, on_file) = (view.row(&folder).center(), view.row(&file).center());
+        let click = |pos, button| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            [Event::PointerMoved(pos), button(true), button(false)]
+        };
+        for (time, other) in [(100., PointerButton::Middle), (200., PointerButton::Extra1)] {
+            // all in one frame, on two items or on the same one
+            for (time, first) in [(time, on_folder), (time + 10., on_file)] {
+                view.time = Some(time);
+                let clicks = [click(first, PointerButton::Primary), click(on_file, other)];
+                view.frame(clicks.concat());
+                view.actions.clear(); // (the middle button opens another tab)
+                view.click(on_file, &[time + 0.1]);
+                view.opened(&[]);
+                view.click(on_file, &[time + 0.2]);
+                view.opened(&[&file]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ctrl_counts_as_it_was_at_the_click() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        let pos = view.row(&file).center();
+        for (start, modifiers, opens) in [
+            (100., Modifiers::CTRL, false),
+            (110., Modifiers::SHIFT, false),
+            (120., Modifiers::NONE, true),
+        ] {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            // it is pressed, or let go, before the frame ends
+            let (held, after) = match opens {
+                true => (Modifiers::NONE, Modifiers::CTRL),
+                false => (modifiers, Modifiers::NONE),
+            };
+            for time in [start, start + 0.35] {
+                view.time = Some(time);
+                view.frame(vec![
+                    Event::ModifiersChanged(held),
+                    Event::PointerMoved(pos),
+                ]);
+                view.frame(vec![button(true)]);
+                view.frame(vec![button(false), Event::ModifiersChanged(after)]);
+            }
+            let expected: &[&Path] = if opens { &[&file] } else { &[] };
+            view.opened(expected);
+            view.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+        // nor does the folder above open like that
+        let below = pos2(300., 500.);
+        view.click_with(Modifiers::CTRL, below, &[200., 200.1]);
+        view.opened(&[]);
     }
 }

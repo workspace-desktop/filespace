@@ -191,6 +191,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 dir: column.path.clone(),
                                                 path: entry.path.clone(),
                                             });
+                                            // (it can be drawn like this again before the second one)
+                                            open_on_double_click(ui, sh, tab, entry, &response);
                                         }
                                         let selected = if index == active {
                                             tab.selection.contains(&entry.path)

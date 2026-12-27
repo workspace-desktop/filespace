@@ -1654,9 +1654,12 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
+                let last_click = self.tab_mut(tab).and_then(|t| t.last_click.take());
                 if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
                     && let Some(t) = self.tab_mut(id)
                 {
+                    // (it stays under the pointer, and the next click can be the second one on it)
+                    t.last_click = last_click;
                     t.pending_cursor = Some(path.clone());
                     t.pending_select = vec![path.clone()];
                     if t.listing.entries.iter().any(|entry| entry.path == path) {

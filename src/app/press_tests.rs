@@ -373,7 +373,10 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     let select = |screen: &mut Screen| {
         screen.app.ws.tab_mut().selection.insert(selected.clone());
         screen.frame(vec![]);
-        assert_eq!(screen.app.ws.tab().targets(), [selected.clone()]);
+        assert_eq!(
+            screen.app.ws.tab().targets(),
+            std::slice::from_ref(&selected)
+        );
     };
     // (Delete comes in the same frame or in the next one)
     for ends in [0, 2] {
