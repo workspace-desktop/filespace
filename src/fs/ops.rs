@@ -879,6 +879,7 @@ struct Copied {
     /// What was made there, once it was finished (a folder: once it was there). None if it isn't
     /// there any more, or can't be told from what is.
     made: Option<fs::Metadata>,
+    kind: fs::FileType,
     /// Metadata (permissions/timestamps) could not be preserved: a move must keep the source.
     keep: bool,
 }
@@ -900,8 +901,9 @@ impl Manifest {
         let Ok(now) = ident::look_anew(at) else {
             return false;
         };
-        let by_size = self.drive == Drive::ByName && (!now.is_file() || now.len() == e.src.size);
-        by_size || e.made.as_ref().is_some_and(|m| self.drive.is_same(m, &now))
+        let is_right = now.file_type() == e.kind && (!now.is_file() || now.len() == e.src.size);
+        self.drive == Drive::ByName && is_right
+            || e.made.as_ref().is_some_and(|m| self.drive.is_same(m, &now))
     }
 }
 
@@ -2297,6 +2299,7 @@ impl<'a> Runner<'a> {
                 rel: rel.to_path_buf(),
                 src: Ident::of(&meta),
                 made,
+                kind: ft,
                 keep: !ok,
             });
             return (true, true);
@@ -2322,6 +2325,7 @@ impl<'a> Runner<'a> {
                 rel: rel.to_path_buf(),
                 src: Ident::of(&meta),
                 made: fs::symlink_metadata(dst).ok(),
+                kind: ft,
                 keep: false,
             });
             let mut complete = true;
@@ -2369,6 +2373,7 @@ impl<'a> Runner<'a> {
                         rel: rel.to_path_buf(),
                         src: id,
                         made,
+                        kind: ft,
                         keep: !meta_ok,
                     });
                     (true, true)
@@ -2564,14 +2569,6 @@ impl<'a> Runner<'a> {
                     continue;
                 }
             };
-            if !e.src.is_dir && !man.is_there(e, &at(dst_root, &e.rel)) {
-                self.err(
-                    &p,
-                    "Another program has changed or replaced the copy; the original was kept",
-                );
-                all = false;
-                continue;
-            }
             // (asked first: what is written until the file is closed shows up as a change below)
             let written = if m.is_file() {
                 ident::open_for_writing(&p)
@@ -2588,6 +2585,18 @@ impl<'a> Runner<'a> {
             };
             if let Some(why) = why {
                 self.err(&p, format!("{why}; the original was kept"));
+                all = false;
+                continue;
+            }
+            // (now, because the drive can have taken its time for that)
+            let copy = at(dst_root, &e.rel);
+            #[cfg(test)]
+            tests::meanwhile(&copy, &copy);
+            if !e.src.is_dir && !man.is_there(e, &copy) {
+                self.err(
+                    &p,
+                    "Another program has changed or replaced the copy; the original was kept",
+                );
                 all = false;
                 continue;
             }
@@ -3632,7 +3641,10 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     };
     let removed = match (number(from), number(to)) {
         (Ok(a), Ok(b)) if a == b => remove(),
-        (Ok(_), Ok(_)) if on(ident::is_fuse) => remove_old_name(from, to),
+        (Ok(_), Ok(_)) if on(ident::is_fuse) => match remove_old_name(from, to) {
+            Ok(false) if linked.is_none() => Err(ErrorKind::AlreadyExists.into()),
+            done => done.map(|_| ()),
+        },
         // what we have linked was replaced: that name is taken
         (Ok(a), Ok(_)) if linked.is_none() && a == (m.dev(), m.ino()) => {
             Err(ErrorKind::AlreadyExists.into())
@@ -3663,14 +3675,15 @@ fn unlink_again(to: &Path, linked: &Ident) {
 /// replaced it in the meantime. On sshfs and some other FUSE file systems, each name has a number of
 /// its own, which doesn't tell. But renaming does nothing if both names are of the same file. That is
 /// tried with two temporary names, so that nothing is replaced or removed under a name of others.
-fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
+/// Returns whether the old name is gone.
+fn remove_old_name(from: &Path, to: &Path) -> io::Result<bool> {
     let dir = from.parent().unwrap_or(Path::new("/"));
     let [old, new] = [(); 2].map(|()| temp_name(dir, from));
     fs::hard_link(to, &new)?;
     if let Err(e) = fs::rename(from, &old) {
         let _ = fs::remove_file(&new);
         let is_gone = e.kind() == ErrorKind::NotFound;
-        return if is_gone { Ok(()) } else { Err(e) };
+        return if is_gone { Ok(true) } else { Err(e) };
     }
     if fs::rename(&old, &new).is_err() {
         // (such as a folder, which has replaced the file)
@@ -3680,11 +3693,12 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<()> {
     } else if fs::remove_file(&old).is_ok() {
         // the same file: both names were still there
         let _ = fs::remove_file(&new);
+        return Ok(true);
     } else {
         // another one, which has replaced `new`
         let _ = give_back(&new, from);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Give what another program has saved its name back. If that program has already saved the next version
@@ -5717,13 +5731,13 @@ pub mod tests {
             names.collect::<Vec<_>>().join(" ")
         };
         fs::hard_link(t.p("c"), t.p("c2")).unwrap();
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert_eq!((read(&t.p("c2")), names()), ("A".into(), "b c2".into()));
         // what has replaced the old name meanwhile stays: a file that looks the same, or a folder
         let c2 = fs::metadata(t.p("c2")).unwrap();
         write(&t.p("c"), "X");
         set_times_nofollow(&t.p("c"), &c2).unwrap();
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(!remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert_eq!(
             (read(&t.p("c")), read(&t.p("c2"))),
             ("X".into(), "A".into())
@@ -5731,24 +5745,24 @@ pub mod tests {
         assert_eq!(names(), "b c c2");
         fs::remove_file(t.p("c")).unwrap();
         fs::create_dir(t.p("c")).unwrap();
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(!remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert!(t.p("c").is_dir() && read(&t.p("c2")) == "A" && names() == "b c c2");
         // or gets another name if its own is taken once more
         let taken = ["c", "c (copy)"].map(|name| (t.p(name), libc::EEXIST, 1));
         KEPT_NAMES.lock().unwrap().extend(taken);
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(!remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert!(t.p("c (copy)").is_dir() && names() == "b c (copy) c2");
         fs::remove_dir(t.p("c (copy)")).unwrap();
         write(&t.p("c"), "X");
         KEPT_NAMES.lock().unwrap().push((t.p("c"), libc::EEXIST, 1));
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(!remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert_eq!(
             (read(&t.p("c (copy)")), names()),
             ("X".into(), "b c (copy) c2".into())
         );
         // the old name can be gone already
         fs::remove_file(t.p("c (copy)")).unwrap();
-        remove_old_name(&t.p("c"), &t.p("c2")).unwrap();
+        assert!(remove_old_name(&t.p("c"), &t.p("c2")).unwrap());
         assert_eq!((read(&t.p("c2")), names()), ("A".into(), "b c2".into()));
         // it stays the only one if it can't be removed
         write(&t.p("ro/c"), "C");
@@ -5877,6 +5891,23 @@ pub mod tests {
         fs::write(t.p("sizes/a"), "").unwrap();
         assert!(!r.finish_move(&t.p("src"), &out.man, &t.p("sizes")));
         assert!(t.p("src/a").exists() && !t.p("src/b").exists());
+        // or the kind, and what happens while it is found out whether somebody writes to the original
+        for name in ["b", "c", "d"] {
+            write(&t.p("src").join(name), name);
+        }
+        let mut out = r.copy_tree(&t.p("src"), &t.p("kinds"), true);
+        out.man.drive = Drive::ByName;
+        out.man.entries.iter_mut().for_each(|e| e.made = None);
+        for name in ["a", "b"] {
+            fs::remove_file(t.p("kinds").join(name)).unwrap();
+        }
+        fs::create_dir(t.p("kinds/a")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", t.p("kinds/b")).unwrap();
+        let late = (t.p("kinds/c"), "changed".into());
+        MEANWHILE.lock().unwrap().push(late);
+        assert!(!r.finish_move(&t.p("src"), &out.man, &t.p("kinds")));
+        let is_left = ["a", "b", "c", "d"].map(|name| t.p("src").join(name).exists());
+        assert_eq!(is_left, [true, true, true, false]);
     }
 
     #[test]
@@ -5904,13 +5935,15 @@ pub mod tests {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
         assert!(read(&t.p("closed/a")) == "old" && !t.p("b").exists());
         // if that has happened before, the name is taken
-        MEANWHILE.lock().unwrap().push((t.p("c"), "saved".into()));
-        let e = rename_noreplace_fallback(&t.p("closed/a"), &t.p("c")).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
-        assert_eq!(
-            (read(&t.p("closed/a")), read(&t.p("c"))),
-            ("old".into(), "saved".into())
-        );
+        ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
+        write(&t.p("sshfs/a"), "old");
+        for (from, to) in [("closed/a", "c"), ("sshfs/a", "sshfs/c")] {
+            MEANWHILE.lock().unwrap().push((t.p(to), "saved".into()));
+            let e = rename_noreplace_fallback(&t.p(from), &t.p(to)).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{from}");
+            let both = (read(&t.p(from)), read(&t.p(to)));
+            assert_eq!(both, ("old".into(), "saved".into()), "{from}");
+        }
         // the same if another program has replaced it by then
         fs::hard_link(t.p("closed/a"), t.p("b")).unwrap();
         let linked = Ident::of(&fs::symlink_metadata(t.p("b")).unwrap());
