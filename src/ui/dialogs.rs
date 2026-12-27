@@ -172,6 +172,14 @@ pub(super) fn accent_button(
         .min_size(vec2(84.0, 26.0))
 }
 
+/// The buttons at the end of a dialog, from the right. The row is only as high as they are: if it
+/// took all that is left, the dialog would stay almost as high as the one before it.
+pub(super) fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let size = vec2(ui.available_width(), 26.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, add);
+}
+
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
@@ -189,7 +197,8 @@ fn confirm(
 ) -> bool {
     let theme = sh.theme.clone();
     let destructive = is_destructive(title, then);
-    let entered = enter && !palette::take_key(ctx, Key::Enter).is_empty();
+    // (held on from before the question, it is no answer)
+    let entered = enter && palette::take_press(ctx, Key::Enter);
     let escape = !palette::take_key(ctx, Key::Escape).is_empty();
     if escape {
         return false;
@@ -216,7 +225,7 @@ fn confirm(
                 ui.label(RichText::new("Waiting for the drive to answer…").color(theme.text_dim));
             }
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 let label = title
                     .split_whitespace()
                     .next()
@@ -269,11 +278,16 @@ pub const RUN_UNASKED: &str = "Next time, run it without asking, unless it has c
 pub fn run_warning(file: &launch::Runnable) -> String {
     let path = &file.file.path;
     let name = path.file_name().unwrap_or(path.as_os_str());
-    // (with line breaks in it, or signs that nobody sees, the question could seem to say something
-    // else)
+    // With line breaks in it, or signs that nobody sees, the question could seem to say something
+    // else. (These are all that Unicode calls ignorable, but for those that choose how the sign
+    // before them looks, as in emojis.)
     let unseen = |c: char| match c {
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
         '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        '\u{17b4}'..='\u{17b5}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' => true,
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' => true,
+        // (these look like a space)
+        '\u{115f}'..='\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => true,
         _ => c.is_control(),
     };
     let plain = |text: &str| text.replace(unseen, "\u{fffd}");
@@ -348,7 +362,7 @@ fn run_or_open(
         }
         ui.checkbox(remember, RUN_UNASKED);
         ui.add_space(14.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             // (it can't get the focus, so no key reaches it)
             let run = accent_button("Run", theme.error, egui::Color32::WHITE);
             if palette::answered(&ui.add(run.sense(egui::Sense::CLICK))) {
@@ -389,7 +403,7 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
             title_row(ui, &theme, ph::INFO, title, theme.accent);
             ui.label(RichText::new(message).color(theme.text));
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if ui
                     .add(accent_button("OK", theme.accent, theme.on_accent))
                     .clicked()
@@ -513,7 +527,7 @@ fn prompt(
             }
         }
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             let label = if matches!(kind, PromptKind::SaveLayout) {
                 "Save"
             } else {
@@ -696,7 +710,7 @@ fn compress(
             }
         }
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             if ui
                 .add_enabled(
                     valid.is_ok(),
@@ -1087,7 +1101,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
         }
         ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             if ui
                 .add(accent_button("Close", theme.accent, theme.on_accent))
                 .clicked()

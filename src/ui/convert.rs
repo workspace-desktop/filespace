@@ -466,7 +466,7 @@ impl Dialog {
                         }
                     });
                 ui.add_space(10.);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                dialogs::button_row(ui, |ui| {
                     let go = ui.add_enabled(
                         valid,
                         dialogs::accent_button("Convert", theme.accent, theme.on_accent),

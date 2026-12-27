@@ -76,6 +76,8 @@ impl FileIcon {
             | "todo" => Self::Text,
             ".gitignore" | ".gitattributes" | ".gitmodules" | ".dockerignore" | ".editorconfig"
             | ".env" => Self::Config,
+            // (not music, as other .mod files are)
+            "go.mod" | "go.sum" | "go.work" => Self::Go,
             // `name`, as a long one does not fit the buffer
             _ if name.starts_with('.') && (ends_with("rc") || ends_with("profile")) => Self::Config,
             _ => {
@@ -83,8 +85,11 @@ impl FileIcon {
                 if stem.is_empty() {
                     return None;
                 }
-                let part = || numbered_part(name).map(|_| Self::Archive);
-                return Self::of_ext(lower(ext, &mut buffer)).or_else(part);
+                // (also "photos.zip.669", while "song.669" is music)
+                if numbered_part(name).is_some() {
+                    return Some(Self::Archive);
+                }
+                return Self::of_ext(lower(ext, &mut buffer));
             }
         };
         Some(icon)
@@ -103,8 +108,9 @@ impl FileIcon {
             "mp4" | "mkv" | "webm" | "avi" | "mov" | "wmv" | "flv" | "m4v" | "mpg" | "mpeg"
             | "3gp" | "ogv" | "m2ts" | "vob" | "mxf" => Self::Video,
             "mp3" | "flac" | "ogg" | "oga" | "opus" | "wav" | "m4a" | "aac" | "wma" | "aiff"
-            | "aif" | "mid" | "midi" | "ape" | "mka" | "m4b" | "wv" | "ac3" | "xm" | "s3m"
-            | "it" | "mptm" => Self::Audio,
+            | "aif" | "mid" | "midi" | "kar" | "rmi" | "ape" | "mka" | "m4b" | "wv" | "ac3"
+            | "mod" | "xm" | "s3m" | "it" | "mptm" | "stm" | "mtm" | "669" | "okt" | "ult"
+            | "mo3" | "dsm" | "nst" | "m15" | "stk" | "med" => Self::Audio,
             "m3u" | "m3u8" | "pls" | "xspf" | "cue" => Self::Playlist,
             "obj" | "stl" | "ply" | "gltf" | "glb" | "3mf" | "step" | "stp" | "iges" | "igs"
             | "blend" | "fbx" | "dae" | "3ds" | "3dm" | "usd" | "usda" | "usdc" | "usdz"
@@ -323,6 +329,13 @@ mod tests {
             ("logo.svg", FileIcon::Svg),
             ("film.mkv", FileIcon::Video),
             ("song.xm", FileIcon::Audio),
+            ("Song.MOD", FileIcon::Audio),
+            ("song.669", FileIcon::Audio),
+            ("photos.zip.669", FileIcon::Archive),
+            ("karaoke.kar", FileIcon::Audio),
+            ("go.mod", FileIcon::Go),
+            ("go.sum", FileIcon::Go),
+            ("bracket.stp", FileIcon::Model),
             ("Game.AppImage", FileIcon::App),
             ("arch.iso", FileIcon::Disk),
             ("Photos.ZIP.001", FileIcon::Archive),

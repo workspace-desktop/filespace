@@ -16,8 +16,8 @@ use crate::commands::CommandId;
 use crate::ui::{Shared, Theme, menu, presses};
 use egui::viewport::ResizeDirection;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Rect, Response, Sense, Stroke,
-    StrokeKind, Ui, ViewportCommand, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, PanelState, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::sync::OnceLock;
@@ -586,6 +586,83 @@ pub fn side_header(ui: &mut Ui, sh: &mut Shared, side: Side) {
 
 // ================================================================================== frame + resize
 
+/// Give an egui panel another width or height than the one egui remembers.
+pub fn set_panel_size(ctx: &egui::Context, panel: &str, size: f32) {
+    let outer_rect = Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(size));
+    ctx.data_mut(|d| d.insert_persisted(Id::new(panel), PanelState { outer_rect }));
+}
+
+/// Where a panel is docked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Dock {
+    Left,
+    Right,
+    Bottom,
+}
+
+/// Where a line belongs that is at `line` and is dragged: it keeps its distance to the pointer, so a
+/// press beside it doesn't move it yet.
+pub fn dragged_line(ui: &Ui, resp: &Response, line: Pos2) -> Option<Pos2> {
+    let pointer = resp.interact_pointer_pos().filter(|_| resp.dragged())?;
+    let id = resp.id.with("distance");
+    ui.data_mut(|d| {
+        if resp.drag_started() {
+            d.insert_temp(id, line - pointer);
+        }
+        Some(pointer + d.get_temp::<Vec2>(id)?)
+    })
+}
+
+/// The inner edge of a docked egui panel, to drag from both sides of the line. egui has a
+/// handle of its own, but everything drawn after the panel lies on top of that.
+///
+/// Call after all of that, with the `ui` that the panel is in. `reach` is how far from the line it
+/// can be grabbed, on its left and right or above and below it; keep that short where a scroll bar
+/// is.
+pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 2]) {
+    let id = Id::new(panel);
+    let Some(mut state) = PanelState::load(ui.ctx(), id) else {
+        return;
+    };
+    let rect = &mut state.outer_rect;
+    // What is in the panel can reach over the side where it is docked.
+    rect.max = rect.max.min(ui.max_rect().max);
+    let line = match dock {
+        Dock::Left => rect.right(),
+        Dock::Right => rect.left(),
+        Dock::Bottom => rect.top(),
+    };
+    let across = line - reach[0]..=line + reach[1];
+    let (grab, cursor) = if dock == Dock::Bottom {
+        let grab = Rect::from_x_y_ranges(rect.x_range(), across);
+        (grab, CursorIcon::ResizeVertical)
+    } else {
+        let grab = Rect::from_x_y_ranges(across, rect.y_range());
+        (grab, CursorIcon::ResizeHorizontal)
+    };
+    let resp = ui.interact(grab, id.with("edge"), Sense::drag());
+    if !resp.hovered() && !resp.dragged() {
+        return;
+    }
+    ui.ctx().set_cursor_icon(cursor);
+    let stroke = Stroke::new(2.0, theme.accent);
+    if dock == Dock::Bottom {
+        ui.painter().hline(rect.x_range(), line, stroke);
+    } else {
+        ui.painter().vline(line, rect.y_range(), stroke);
+    }
+    if let Some(to) = dragged_line(ui, &resp, pos2(line, line)) {
+        // The panel keeps this within its limits when it is drawn next.
+        match dock {
+            Dock::Left => rect.max.x = to.x.max(rect.min.x),
+            Dock::Right => rect.min.x = to.x.min(rect.max.x),
+            Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
+        }
+        ui.ctx().data_mut(|d| d.insert_persisted(id, state));
+        ui.ctx().request_repaint();
+    }
+}
+
 /// Window outline and invisible resize borders. Call last in the frame on the root `Ui` so the
 /// borders win hit-testing over panel content at the window edges.
 pub fn window_frame(ui: &mut Ui, theme: &Theme) {
@@ -670,5 +747,125 @@ fn resize_borders(ui: &Ui, win: Rect) {
             ui.ctx().set_cursor_icon(cursor);
         }
         compositor_grab(&resp, ViewportCommand::BeginResize(dir));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput};
+
+    /// A file list next to the panel takes every press inside it, up to the very line. What is in the
+    /// panel can be larger than it.
+    #[test]
+    fn a_panel_edge_can_be_dragged_from_both_sides() {
+        let theme = Theme::system(true, Color32::BLUE);
+        for (dock, from, by, size, least) in [
+            (Dock::Left, pos2(199.0, 200.0), vec2(50.0, 9.0), 250.0, 0.0),
+            (Dock::Left, pos2(204.0, 200.0), vec2(-50.0, 0.0), 150.0, 0.0),
+            (
+                Dock::Left,
+                pos2(200.0, 200.0),
+                vec2(-190.0, 0.0),
+                100.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(401.0, 200.0),
+                vec2(-50.0, 0.0),
+                250.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(404.0, 200.0),
+                vec2(300.0, 0.0),
+                100.0,
+                0.0,
+            ),
+            (
+                Dock::Right,
+                pos2(400.0, 200.0),
+                vec2(50.0, 0.0),
+                150.0,
+                200.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 197.0),
+                vec2(0.0, -50.0),
+                250.0,
+                0.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 203.0),
+                vec2(9.0, 50.0),
+                150.0,
+                0.0,
+            ),
+            (
+                Dock::Bottom,
+                pos2(300.0, 200.0),
+                vec2(0.0, 50.0),
+                150.0,
+                200.0,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let frame = |events: Vec<Event>| {
+                let mut shown = 0.0;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let panel = match dock {
+                        Dock::Left => egui::Panel::left("test"),
+                        Dock::Right => egui::Panel::right("test"),
+                        Dock::Bottom => egui::Panel::bottom("test"),
+                    };
+                    let panel = panel.resizable(false).default_size(200.0).min_size(100.0);
+                    let panel = panel.show_separator_line(false).frame(egui::Frame::new());
+                    let fill = |ui: &mut Ui| {
+                        ui.allocate_space(ui.available_size().max(egui::Vec2::splat(least)))
+                    };
+                    let rect = panel.show(ui, fill).response.rect;
+                    shown = match dock {
+                        Dock::Left => rect.right(),
+                        Dock::Right => 600.0 - rect.left(),
+                        Dock::Bottom => 400.0 - rect.top(),
+                    };
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        ui.interact(ui.max_rect(), Id::new("files"), Sense::click_and_drag());
+                    });
+                    panel_edge(ui, &theme, "test", dock, [4.0, 5.0]);
+                });
+                output.textures_delta.clear();
+                shown
+            };
+            let press = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![]);
+            frame(vec![Event::PointerMoved(from)]);
+            frame(vec![press(from, true)]);
+            for part in [0.3, 0.7, 1.0] {
+                frame(vec![Event::PointerMoved(from + by * part)]);
+            }
+            assert_eq!([frame(vec![]), frame(vec![])], [size; 2], "{from:?} {by:?}");
+            if least > 0.0 {
+                continue; // (once it is let go, egui makes it as large as what is in it)
+            }
+            frame(vec![press(from + by, false)]);
+            assert_eq!(frame(vec![]), size, "{from:?} {by:?}");
+            set_panel_size(&ctx, "test", 222.0);
+            assert_eq!(frame(vec![]), 222.0);
+        }
     }
 }

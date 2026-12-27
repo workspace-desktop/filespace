@@ -1825,7 +1825,8 @@ pub mod tests {
         let mut groups = vec![0; usize::try_from(n).unwrap()];
         // SAFETY: the list has room for `n`.
         assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
-        let member = groups.iter().copied().find(|g| *g != own);
+        // (in a sandbox, 65534 stands for the groups that only exist outside: no file in there can get them)
+        let member = groups.iter().copied().find(|g| *g != own && *g != 65534);
         // SAFETY: always succeeds.
         groups.extend([own, unsafe { libc::getegid() }]);
         (member, (0..).find(|g| !groups.contains(g)).unwrap())
