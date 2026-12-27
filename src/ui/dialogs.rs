@@ -1111,19 +1111,39 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
         });
     });
     if let Some((bit, on)) = chmod {
-        use std::os::unix::fs::PermissionsExt;
         let mut errors = Vec::new();
         for it in s.items.iter_mut().flatten() {
             let Some(e) = it.entry.as_mut() else { continue };
-            let new = if on { e.mode | bit } else { e.mode & !bit };
-            match std::fs::set_permissions(&it.path, std::fs::Permissions::from_mode(new)) {
-                Ok(()) => e.mode = new,
+            match switch_permission(e, bit, on) {
+                Ok(mode) => e.mode = mode,
                 Err(err) => errors.push(format!("{}: {err}", it.path.display())),
             }
         }
         s.chmod_error = (!errors.is_empty()).then(|| errors.join("\n"));
     }
     !(close || outside)
+}
+
+/// Give the item that `shown` was made from one more or one less permission, but not another item that
+/// has its name by now. Returns the permissions it has then.
+fn switch_permission(shown: &Entry, bit: u32, on: bool) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    let item = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&shown.path)?;
+    let now = item.metadata()?;
+    if (now.dev(), now.ino()) != shown.dev_ino {
+        return Err(std::io::Error::other(
+            "This is another item than before; open Properties again",
+        ));
+    }
+    let mode = now.mode() & 0o7777;
+    let mode = if on { mode | bit } else { mode & !bit };
+    let path = format!("/proc/self/fd/{}", item.as_raw_fd());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(mode)
 }
 
 fn mode_string(mode: u32) -> String {
@@ -2033,6 +2053,33 @@ mod tests {
         assert_eq!(items[1].mime, "inode/fifo"); // FIFO: metadata only, never opened
         assert!(items[2].entry.is_none() && items[2].error.is_some());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn permissions_are_switched_for_the_item_shown() {
+        use std::fs::{Permissions, metadata, rename, set_permissions, write};
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let [file, link, old] = ["file", "link", "old"].map(|name| temp.path().join(name));
+        let mode = |p: &PathBuf| metadata(p).unwrap().permissions().mode() & 0o7777;
+        write(&file, "").unwrap();
+        set_permissions(&file, Permissions::from_mode(0o644)).unwrap();
+        let shown = Entry::from_path(&file).unwrap();
+        // another program has changed others of them
+        set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(switch_permission(&shown, 0o100, true).unwrap(), 0o700);
+        assert_eq!(mode(&file), 0o700);
+        // those of a link are the ones of the item it leads to
+        std::os::unix::fs::symlink("file", &link).unwrap();
+        let shown = Entry::from_path(&link).unwrap();
+        assert_eq!(switch_permission(&shown, 0o100, false).unwrap(), 0o600);
+        assert_eq!(mode(&file), 0o600);
+        // another file has its name now
+        rename(&file, &old).unwrap();
+        write(&file, "").unwrap();
+        set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        assert!(switch_permission(&shown, 0o004, true).is_err());
+        assert_eq!([mode(&file), mode(&old)], [0o600; 2]);
     }
 
     #[test]

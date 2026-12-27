@@ -29,6 +29,16 @@ pub struct Ident {
 }
 
 impl Ident {
+    /// For something that can't be told from others: no item has it.
+    pub const NONE: Ident = Ident {
+        dev: 0,
+        ino: 0,
+        is_dir: false,
+        mtime: 0,
+        mtime_nsec: 0,
+        size: 0,
+    };
+
     pub fn of(m: &fs::Metadata) -> Ident {
         Ident {
             dev: m.dev(),
@@ -115,9 +125,17 @@ pub fn open_for_writing(p: &Path) -> io::Result<bool> {
 }
 
 fn open_to_look(p: &Path) -> io::Result<File> {
+    open_with(p, 0)
+}
+
+fn open_with(p: &Path, flags: i32) -> io::Result<File> {
+    #[cfg(test)]
+    if flags != 0 && !tests::is_open(p) && tests::seen(p) != p {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | flags)
         .open(p)
 }
 
@@ -248,14 +266,20 @@ pub(super) fn mount_inside(root: &Path, mounts: &[PathBuf]) -> Option<PathBuf> {
 
 /// The folder just created at `p`, opened, and its identity (device, inode). In a folder others can
 /// write to, something else could have taken the name already: only an empty folder can be ours.
-/// Whatever it is, it must not be used if this fails.
+/// Whatever it is, it must not be used if this fails, and goes if it is empty. (On some network drives,
+/// new folders belong to somebody else, and the user can't do anything with them.)
 pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
-    let (dir, inside) = pin_dir(p)?;
-    if fs::read_dir(&inside)?.next().is_some() {
-        return Err(io::Error::other(TAKEN));
-    }
-    let m = dir.metadata()?;
-    Ok((dir, (m.dev(), m.ino())))
+    let open = || {
+        let (dir, inside) = pin_dir(p)?;
+        if fs::read_dir(&inside)?.next().is_some() {
+            return Err(io::Error::other(TAKEN));
+        }
+        let m = dir.metadata()?;
+        Ok((dir, (m.dev(), m.ino())))
+    };
+    open().inspect_err(|_| {
+        let _ = fs::remove_dir(p);
+    })
 }
 
 /// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,
@@ -268,9 +292,13 @@ pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> i
     fs::remove_dir(p)
 }
 
-/// [`remove_dir_tree`], but the folder `p` itself is kept.
-pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_, _| true)
+/// [`remove_own_tree`], but the folder `p` itself is kept.
+pub fn clear_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)
 }
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
@@ -620,8 +648,8 @@ impl LastLook {
         if !is_sshfs || !now.is_file() {
             return Ok(now);
         }
-        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened. (The
-        // kernel can refuse that by what it knew, too.)
+        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened (and
+        // mostly remembers the answer: see `Runner::take`). The kernel can refuse that by what it knew, too.
         if let Err(e) = open_to_look(p) {
             if e.kind() == ErrorKind::NotFound {
                 return Err(e);
@@ -632,6 +660,37 @@ impl LastLook {
         #[cfg(test)]
         tests::refreshed(p);
         look_anew(p)
+    }
+
+    /// The very last one, right before `p` is removed. On SMB, a file stays open for a second after it was
+    /// read here, and this computer goes by that one, whoever has its name now. The server tells about what
+    /// other computers do, but not about its own programs. If the file is opened in a way in which it wasn't
+    /// lately, this computer has to ask for the one that has the name now, and it is an error if that is
+    /// another one.
+    pub fn at_last(&mut self, p: &Path) -> io::Result<fs::Metadata> {
+        let now = self.at(p)?;
+        let drive = self.drive(p)?;
+        #[cfg(test)]
+        let drive = tests::kind(p).unwrap_or(drive);
+        if !["cifs", "smb3"].contains(&drive) || !now.is_file() {
+            return Ok(now);
+        }
+        match open_with(p, libc::O_DSYNC).map_err(|e| (e.kind(), e)) {
+            Err((ErrorKind::InvalidInput | ErrorKind::StaleNetworkFileHandle, _)) => {
+                Err(just_changed())
+            }
+            // (what can't be read wasn't open either)
+            Ok(_) | Err((ErrorKind::PermissionDenied, _)) => look_anew(p),
+            Err((_, e)) => Err(e),
+        }
+    }
+
+    pub fn is_on_sshfs(&mut self, p: &Path) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(kind) = tests::kind(p) {
+            return Ok(kind == "fuse.sshfs");
+        }
+        Ok(self.drive(p)? == "fuse.sshfs")
     }
 
     fn drive(&mut self, p: &Path) -> io::Result<&str> {
@@ -674,13 +733,17 @@ impl LastLook {
             return Ok(now);
         }
         // (For some servers, A is the same as a. Then the list has only one of them, and doesn't tell.)
-        Err(io::Error::other(match is_listed {
-            true => "This item has just changed, maybe on another computer; try again later",
-            false => {
-                "The server has no item with exactly this name in its list; load the folder again"
-            }
-        }))
+        Err(match is_listed {
+            true => just_changed(),
+            false => io::Error::other(
+                "The server has no item with exactly this name in its list; load the folder again",
+            ),
+        })
     }
+}
+
+fn just_changed() -> io::Error {
+    io::Error::other("This item has just changed, maybe on another computer; try again later")
 }
 
 /// fsync a directory so the entries created in it are durable.
@@ -708,15 +771,12 @@ const NFS_SUPER_MAGIC: i64 = 0x6969;
 fn fs_kind(p: &Path) -> Option<i64> {
     #[cfg(test)]
     if let Some(kind) = tests::kind(p) {
-        if kind == "?" {
-            return None;
-        }
-        let is_fuse = kind.starts_with("fuse");
-        return Some(if is_fuse {
-            FUSE_SUPER_MAGIC
-        } else {
-            NFS_SUPER_MAGIC
-        });
+        return match kind {
+            "?" => None,
+            _ if kind.starts_with("fuse") => Some(FUSE_SUPER_MAGIC),
+            _ if kind.starts_with("nfs") => Some(NFS_SUPER_MAGIC),
+            _ => Some(0),
+        };
     }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -898,14 +958,88 @@ pub fn show_on_windows(p: &Path) {
 /// Attributes whose loss is worth a warning: user data (`user.*`) and POSIX ACLs and other
 /// `system.*` attributes. `security.*` (SELinux/SMACK labels, capabilities) and `trusted.*`
 /// are attempted but failures are expected for unprivileged users and policy-dependent, so
-/// they are not reported.
-fn matters(name: &[u8]) -> bool {
-    name.starts_with(b"user.") || name.starts_with(b"system.")
+/// they are not reported. `value`: what it says, if that could be read. `mode`: gives that of the item,
+/// if it says all about who may use the copy.
+fn matters(name: &[u8], value: Option<&[u8]>, mode: impl Fn() -> Option<u32>) -> bool {
+    let says_more = |start: usize| {
+        let list = value.and_then(|value| value.get(start..));
+        list.and_then(|list| is_only_the_mode(list, mode()?)) != Some(true)
+    };
+    match name {
+        // An NFS 4 server lists one for every file, and other drives don't take them.
+        b"system.nfs4_acl" => says_more(0),
+        // (the same with flags in front, and what the server logs)
+        b"system.nfs4_dacl" => says_more(4),
+        b"system.nfs4_sacl" => false,
+        _ => name.starts_with(b"user.") || name.starts_with(b"system."),
+    }
 }
 
-/// Copy all extended attributes from `src` to `dst`. Returns a human-readable warning per
-/// failure class that matters (empty = everything relevant was copied).
-pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
+/// Whether an access list of NFS 4 (RFC 7530, 6.2.1) says no more than the permission bits in `mode`.
+/// A list can also name somebody, say what new items in a folder get, allow just a part of what a bit
+/// allows, such as to append, or be about something that no bit is about. `None`: it is cut off.
+fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
+    const DENY: u32 = 1; // (0 allows, others log)
+    const GROUP: u32 = 0x40;
+    const INHERITED: u32 = 0x80;
+    const READ: u32 = 0x1;
+    const WRITE: u32 = 0x2 | 0x4; // (0x4: append)
+    const RUN: u32 = 0x20;
+    const DELETE_IN_IT: u32 = 0x40;
+    // To read the attributes and the list, which everyone may, and to wait until something is saved.
+    const ALWAYS: u32 = 0x8 | 0x80 | 0x2_0000 | 0x10_0000;
+    // To write the attributes and change the list, which its owner may.
+    const OF_THE_OWNER: u32 = 0x10 | 0x100 | 0x4_0000;
+    const BITS: u32 = READ | WRITE | RUN | DELETE_IN_IT;
+    let number = |at: usize| Some(u32::from_be_bytes(*list.get(at..)?.first_chunk()?));
+    // For the owner, the group and everyone. The first entry about a right counts.
+    let (mut decided, mut allowed) = ([0; 3], [0; 3]);
+    let mut at = 4;
+    for _ in 0..number(0)? {
+        let [kind, flags, rights] = [number(at)?, number(at + 4)?, number(at + 8)?];
+        let length = number(at + 12)? as usize;
+        // (No bit is about anything else, such as deleting the item.)
+        let (whose, usual) = match list.get(at + 16..)?.get(..length)? {
+            b"OWNER@" => (0..1, BITS | ALWAYS | OF_THE_OWNER),
+            b"GROUP@" => (1..2, BITS | ALWAYS),
+            b"EVERYONE@" => (0..3, BITS | ALWAYS),
+            _ => return Some(false),
+        };
+        let usual = if kind == DENY { BITS } else { usual };
+        if rights & !usual != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
+            return Some(false);
+        }
+        for who in whose {
+            if kind != DENY {
+                allowed[who] |= rights & !decided[who];
+            }
+            decided[who] |= rights;
+        }
+        at += 16 + length.next_multiple_of(4);
+    }
+    Some((0..3).all(|who| {
+        let bits = mode >> (6 - 3 * who);
+        let fits = |bit, right| allowed[who] & right == if bits & bit != 0 { right } else { 0 };
+        // Who may write into a folder may also delete what is in it if the list doesn't mention that.
+        let deleting = decided[who] & DELETE_IN_IT == 0 || fits(0o2, DELETE_IN_IT);
+        fits(0o4, READ) && fits(0o2, WRITE) && fits(0o1, RUN) && deleting
+    }))
+}
+
+/// Give the copy `dst` this attribute of an item that has `mode`. Returns why that didn't work, if it
+/// matters.
+fn put(dst: XEnd, name: &CStr, val: &[u8], mode: u32) -> Option<io::Error> {
+    let e = set(dst, name, val).err()?;
+    let has_none = |name| matches!(get(dst, name), Err(e) if no_acl(&e));
+    // The mode says it all if the drive has no lists like that one, and if the copy didn't get one of
+    // another kind from its folder: that one can let others in.
+    let mode = || (no_acl(&e) && has_none(ACL) && has_none(DEFAULT_ACL)).then_some(mode);
+    matters(name.to_bytes(), Some(val), mode).then_some(e)
+}
+
+/// Copy all extended attributes from `src`, which has `mode`, to `dst`. Returns a human-readable
+/// warning per failure class that matters (empty = everything relevant was copied).
+pub fn copy_xattrs(src: XEnd, dst: XEnd, mode: u32) -> Vec<String> {
     let names = match list(src) {
         Ok(n) => n,
         // the source file system has no xattrs at all: nothing to copy
@@ -934,16 +1068,14 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
             Ok(v) => v,
             Err(e) if e.raw_os_error() == Some(libc::ENODATA) => continue, // removed meanwhile
             Err(e) => {
-                if matters(raw) {
+                if matters(raw, None, || None) {
                     failed.push(String::from_utf8_lossy(raw).into_owned());
                     reason = super::ops::io_msg(&e);
                 }
                 continue;
             }
         };
-        if let Err(e) = set(dst, &name, &val)
-            && matters(raw)
-        {
+        if let Some(e) = put(dst, &name, &val, mode) {
             failed.push(String::from_utf8_lossy(raw).into_owned());
             reason = if e.raw_os_error() == Some(libc::EOPNOTSUPP) {
                 "not supported by the destination".to_string()
@@ -1120,6 +1252,10 @@ pub mod tests {
     static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
     pub(super) fn kind(p: &Path) -> Option<&'static str> {
         let kinds = KINDS.lock().unwrap();
+        // (the way into an open folder)
+        let open = p.parent().filter(|dir| dir.starts_with("/proc/self/fd"));
+        let open = open.and_then(|dir| fs::read_link(dir).ok());
+        let p = open.as_deref().unwrap_or(p);
         let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
         known.map(|(_, kind)| *kind)
     }
@@ -1149,6 +1285,16 @@ pub mod tests {
         }
     }
 
+    /// Stand in for files on SMB that are still open here, because this isn't the first time that they are
+    /// opened in this way.
+    static OPEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn is_open(p: &Path) -> bool {
+        let mut all = OPEN.lock().unwrap();
+        let is_open = all.iter().any(|name| name == p);
+        all.push(p.to_path_buf());
+        is_open
+    }
+
     /// Stand in for what another computer does to a file each time its folder is listed.
     static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
     type Deed = (PathBuf, fn(&Path));
@@ -1171,6 +1317,7 @@ pub mod tests {
             ("nfs4", 1, true),
             ("nfs4", NEVER, false),
             ("fuse.sshfs", 1, true),
+            ("cifs", NEVER, false),
         ] {
             let dir = temp.path().join(format!("{kind}{times}"));
             fs::create_dir(&dir).unwrap();
@@ -1181,8 +1328,12 @@ pub mod tests {
             std::os::unix::fs::symlink("gone", &link).unwrap();
             fs::create_dir(&folder).unwrap();
             let mut look = LastLook::default();
-            let mut number = |p: &Path| look.at(p).map(|m| m.ino());
+            let mut number = |p: &Path| look.at_last(p).map(|m| m.ino());
             let is = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+            // (some don't let us open them)
+            if kind == "cifs" {
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o000)).unwrap();
+            }
             for p in [&a, &old, &link, &folder] {
                 assert_eq!(number(p).unwrap(), is(p), "{kind}");
             }
@@ -1191,17 +1342,20 @@ pub mod tests {
                 .unwrap()
                 .push((a.clone(), old.clone(), times));
             assert_eq!(look_anew(&a).unwrap().ino(), is(&old));
+            // (after a second)
+            OPEN.lock().unwrap().retain(|name| *name != a);
             assert_eq!(number(&a).ok(), is_found.then(|| is(&a)), "{kind}");
-            // gone, or a name that an NFS server takes for another one (sshfs only remembers it)
+            // gone, or a name that an NFS server takes for another one (sshfs only remembers it, and on SMB
+            // it would have to be the file that was opened)
             let [gone, other] = ["b", "A"].map(|name| dir.join(name));
             let outdated = (other.clone(), old.clone(), NEVER);
             OUTDATED.lock().unwrap().push(outdated);
             let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
             let other = match kind {
                 "nfs" => Ok(is(&old)),
-                // (its list has another one)
-                "nfs4" => Err(ErrorKind::Other),
-                _ => Err(ErrorKind::NotFound),
+                "fuse.sshfs" => Err(ErrorKind::NotFound),
+                // (the list of the server has another one)
+                _ => Err(ErrorKind::Other),
             };
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
             // or one that can't be opened, which sshfs doesn't ask for again
@@ -1363,6 +1517,168 @@ pub mod tests {
         OUTDATED.lock().unwrap().push(gone);
         let error = LastLook::default().at(&a).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn only_a_real_loss_is_reported() {
+        for (name, is_reported) in [
+            ("user.comment", true),
+            ("system.posix_acl_access", true),
+            ("system.nfs4_acl", true), // (it can't be read)
+            ("security.selinux", false),
+        ] {
+            let is = matters(name.as_bytes(), None, || None);
+            assert_eq!(is, is_reported, "{name}");
+        }
+    }
+
+    /// What a Linux server lists for a file with the mode 0644.
+    const NFS4_LIST: &[u8] = b"\0\0\0\x03\
+        \0\0\0\0\0\0\0\0\0\x16\x01\x87\0\0\0\x06OWNER@\0\0\
+        \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x06GROUP@\0\0\
+        \0\0\0\0\0\0\0\0\0\x12\0\x81\0\0\0\x09EVERYONE@\0\0\0";
+
+    #[test]
+    fn a_list_that_the_copy_got_from_its_folder_is_more_than_the_mode() {
+        const ANY: u32 = u32::MAX;
+        let temp = tempfile::tempdir().unwrap();
+        let usual = [(1, 6, ANY), (4, 4, ANY), (0x20, 4, ANY)];
+        let one_more = [
+            (1, 6, ANY),
+            (2, 4, 65534),
+            (4, 4, ANY),
+            (0x10, 4, ANY),
+            (0x20, 4, ANY),
+        ];
+        for (name, list, file_is_reported, folder_is_reported) in [
+            ("none", None, false, false),
+            // (new files only get the bits, but new folders keep it for what is created in them)
+            ("usual", Some(&usual[..]), false, true),
+            ("one more", Some(&one_more[..]), true, true),
+        ] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if let Some(list) = list {
+                let list = acl_for_test(list);
+                match set_xattr_for_test(&dir, "system.posix_acl_default", &list) {
+                    Err(e) if no_acl(&e) => {
+                        eprintln!("skipped: no ACLs on this file system");
+                        continue;
+                    }
+                    set => set.unwrap(),
+                }
+            }
+            let (file, folder) = (dir.join("file"), dir.join("folder"));
+            fs::write(&file, "x").unwrap();
+            fs::create_dir(&folder).unwrap();
+            for (item, is_reported) in [(file, file_is_reported), (folder, folder_is_reported)] {
+                let item = cpath(&item).unwrap();
+                let lost = put(XEnd::Path(&item), c"system.nfs4_acl", NFS4_LIST, 0o644);
+                let error = lost.and_then(|e| e.raw_os_error());
+                let expected = is_reported.then_some(libc::EOPNOTSUPP);
+                assert_eq!(error, expected, "{item:?}");
+            }
+        }
+        // Another error doesn't say that the drive has no such lists. (More than 64 KB are refused everywhere.)
+        let long = [&3000u32.to_be_bytes(), &NFS4_LIST[4..].repeat(1000)[..]].concat();
+        assert_eq!(is_only_the_mode(&long, 0o644), Some(true));
+        let file = cpath(&temp.path().join("none/file")).unwrap();
+        let lost = put(XEnd::Path(&file), c"system.nfs4_acl", &long, 0o644);
+        assert_eq!(lost.unwrap().raw_os_error(), Some(libc::E2BIG));
+    }
+
+    /// The first three are what a Linux server says about files with these modes.
+    #[test]
+    fn a_list_only_matters_if_it_says_more_than_the_mode() {
+        // `A` allows and `D` denies, as `nfs4_getfacl` writes it: flags, name, rights
+        let list = |entries: &str| {
+            let entries: Vec<_> = entries.split_whitespace().collect();
+            let mut list = (entries.len() as u32).to_be_bytes().to_vec();
+            for entry in entries {
+                let [kind, flags, name, rights] = entry.split(':').collect::<Vec<_>>()[..] else {
+                    panic!("{entry}");
+                };
+                let kind = "ADU".find(kind).unwrap() as u32;
+                let [flags, rights] = [flags, rights].map(|n| u32::from_str_radix(n, 16).unwrap());
+                let numbers = [kind, flags, rights, name.len() as u32];
+                list.extend(numbers.map(u32::to_be_bytes).as_flattened());
+                list.extend(name.as_bytes());
+                list.resize(list.len().next_multiple_of(4), 0);
+            }
+            list
+        };
+        let plain = "A:0:OWNER@:160187 A:0:GROUP@:120081 A:0:EVERYONE@:120081";
+        assert_eq!(list(plain), NFS4_LIST);
+        let with = |more: &str| format!("{plain} {more}");
+        for (entries, mode, is_reported) in [
+            (plain, 0o644, false),
+            (
+                "A:0:OWNER@:160187 A:0:GROUP@:120080 D:0:GROUP@:1 A:0:EVERYONE@:120081",
+                0o604,
+                false,
+            ),
+            (
+                "D:0:OWNER@:7 A:0:OWNER@:160180 A:0:GROUP@:120081 D:0:GROUP@:6 A:0:EVERYONE@:120087",
+                0o046,
+                false,
+            ),
+            ("A:80:OWNER@:1601a7 A:c0:GROUP@:1200a1", 0o4750, false),
+            // (everyone is also the owner and the group)
+            ("A:0:OWNER@:6 A:0:EVERYONE@:1", 0o644, false),
+            ("", 0, false),
+            // the bits say something else
+            (plain, 0o640, true),
+            (plain, 0o664, true),
+            (plain, 0o744, true),
+            ("A:0:EVERYONE@:1 D:0:GROUP@:1", 0o404, true),
+            // the owner may only append
+            (
+                "A:0:OWNER@:160185 A:0:GROUP@:120081 A:0:EVERYONE@:120081",
+                0o444,
+                true,
+            ),
+            (
+                "A:0:OWNER@:160185 A:0:GROUP@:120081 A:0:EVERYONE@:120081",
+                0o644,
+                true,
+            ),
+            // somebody else, or another group, has other rights
+            (&with("D:0:1001:1"), 0o644, true),
+            (&with("A:40:staff:1"), 0o644, true),
+            // deleting the item, or what is in a folder
+            (&with("D:0:EVERYONE@:10000"), 0o644, true),
+            (&with("A:0:OWNER@:10000"), 0o644, true),
+            (&with("D:0:OWNER@:40"), 0o644, true),
+            (&with("A:0:GROUP@:40"), 0o644, true),
+            (&with("A:0:OWNER@:40 D:0:EVERYONE@:40"), 0o644, false),
+            // others may change its permissions or its owner, or nobody may look at them
+            (&with("A:0:GROUP@:40000"), 0o644, true),
+            (&with("A:0:EVERYONE@:80000"), 0o644, true),
+            // (on Linux, not even its owner may give it away)
+            (&with("A:0:OWNER@:80000"), 0o644, true),
+            (&with("D:0:EVERYONE@:20000"), 0o644, true),
+            // or change its dates or attributes, which its owner may
+            (&with("A:0:EVERYONE@:100"), 0o644, true),
+            (&with("A:0:GROUP@:10"), 0o644, true),
+            (&with("A:0:OWNER@:110"), 0o644, false),
+            (&with("A:0:EVERYONE@:8"), 0o644, false),
+            // or something that this doesn't know
+            (&with("A:0:OWNER@:200"), 0o644, true),
+            // new items in the folder get this
+            (&with("A:b:OWNER@:160187"), 0o644, true),
+            // the server logs who reads it
+            (&with("U:0:EVERYONE@:1"), 0o644, true),
+        ] {
+            let list = list(entries);
+            for (name, value) in [("acl", list.clone()), ("dacl", [vec![0; 4], list].concat())] {
+                let name = format!("system.nfs4_{name}");
+                let known = || Some(0o100000 | mode);
+                let reported = |value| matters(name.as_bytes(), Some(value), known);
+                assert_eq!(reported(&value), is_reported, "{name} {entries} {mode:o}");
+                let cut_off = &value[..value.len() - 4];
+                assert!(reported(cut_off), "{name} {entries} {mode:o}");
+            }
+        }
     }
 
     #[test]

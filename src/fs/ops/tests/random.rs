@@ -705,7 +705,7 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             .collect();
         assert!(lost.is_empty(), "{log}\n  LOST {lost:?}");
         for (p, i) in after {
-            if before.get(p) == Some(i) || is_archive(p) {
+            if before.get(p) == Some(i) {
                 continue;
             }
             if p.extension() == Some(OsStr::new("trashinfo")) && !p.ends_with(DAMAGED) {
@@ -716,7 +716,15 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             // (what an earlier run left when it was killed is an item like any other)
             let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
             let temporary = name.contains(".cockpit-") && name.contains(&own);
-            assert!(!temporary, "{log}\n  LEFT BEHIND {p:?}");
+            // (On sshfs, the other program's renames take several steps as well. If the folder gets
+            // another name in between, a second name of its file stays there. That one can be moved
+            // along later.)
+            let was_there = || before.keys().any(|old| old.file_name() == p.file_name());
+            let others = name.contains("/.other program ") && (disturbed || was_there());
+            assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
+            if is_archive(p) {
+                continue;
+            }
             // (a file another program was still writing may be copied unfinished)
             assert!(
                 !matches!(i, Item::Other(Some(n)) if had.contains(n)),
@@ -806,11 +814,16 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
         disturbed || !status.errors.iter().chain(&d.status.errors).any(not_kept),
         "{log}\n  PERMISSIONS NOT KEPT"
     );
-    let clean = status.state == JobState::Completed && d.state == JobState::Completed;
-    // (what was replaced for good can't come back)
-    if clean && gone.is_empty() && !disturbed {
+    // Undo is only done if everything is as it was before, also after an operation that was canceled or
+    // failed in part. (What was replaced for good can't come back.)
+    if d.state == JobState::Completed && !disturbed {
         count.exactly_undone += 1;
-        let (a, b) = (outside_trash(&before), outside_trash(&undone));
+        let kept = |tree: &Tree| {
+            let mut tree = outside_trash(tree);
+            tree.retain(|p, _| !gone.iter().any(|g| p.starts_with(g)));
+            tree
+        };
+        let (a, b) = (kept(&before), kept(&undone));
         let differs: Vec<_> = a
             .iter()
             .filter(|(p, i)| b.get(*p) != Some(i))

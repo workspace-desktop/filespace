@@ -165,11 +165,10 @@ fn media_cancel_change_and_trash_fallback() {
     }
     let t = TempDir::new("media-interruption");
     let stage_exists = || {
-        fs::read_dir(&t.0).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".cockpit-media-")
-        })
+        fs::read_dir(&t.0)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".cockpit-"))
     };
     let mut s = svc();
     for case in ["cancel", "changed", "notrash", "occupied"] {
