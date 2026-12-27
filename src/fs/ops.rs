@@ -3541,6 +3541,7 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     match tests::no_rename(from, to) {
         Some(0) => return Ok(()),
+        Some(libc::EINVAL) => return rename_noreplace_fallback(from, to),
         Some(error) => return Err(io::Error::from_raw_os_error(error)),
         None => {}
     }
@@ -6067,7 +6068,7 @@ pub mod tests {
     static TAKEN_NAMES: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
     /// Stand in for another program: what it saves under these names as soon as the new one is
     /// taken ("" if it deletes the file), and what the new one shows it then.
-    static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+    pub(in crate::fs) static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
     pub(super) fn meanwhile(from: &Path, to: &Path) {
         let mut all = MEANWHILE.lock().unwrap();
         // (or in a folder, whatever the name there)
