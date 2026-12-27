@@ -1408,11 +1408,14 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                     } => {
                         let mut v = get(cfg);
                         let r = ui.add(
+                            // (the sizes of the panels are always the real ones, which a number that
+                            // isn't complete yet must not change)
                             egui::Slider::new(&mut v, *min..=*max)
                                 .step_by(*step)
                                 // (or it already rounds what it shows)
                                 .clamping(egui::SliderClamping::Edits)
-                                .suffix(*suffix),
+                                .suffix(*suffix)
+                                .update_while_editing(false),
                         );
                         if r.changed() {
                             set(cfg, v);
