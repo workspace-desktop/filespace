@@ -3906,8 +3906,11 @@ fn has_usual_links(file: &Path) -> bool {
     if fs::DirBuilder::new().mode(0o700).create(&own).is_err() {
         return false;
     }
-    // (in the order in which they are removed: with an option of sshfs, a link without its file can't be)
-    let names = ["link again", "link", "second", "first"].map(|name| own.join(name));
+    // (In the order in which they are removed: with an option of sshfs, a link without its file can't be. Nothing else has
+    // these names, even if somebody puts another folder in the place of this one.)
+    let number = own.file_name().unwrap_or_default().to_string_lossy();
+    let names = ["link again", "link", "second", "first"].map(|name| format!("{name} of {number}"));
+    let names = names.map(|name| own.join(name));
     let [link_again, link_to_it, second, first] = &names;
     // (what has something in it isn't from here)
     let is_ours = |m: &fs::Metadata| m.is_symlink() || m.is_file() && m.len() == 0;
@@ -3923,7 +3926,7 @@ fn has_usual_links(file: &Path) -> bool {
         rename_over(first, second)?;
         // (nothing should have happened, so both names are still there)
         remove(first)?;
-        std::os::unix::fs::symlink("second", link_to_it)?;
+        std::os::unix::fs::symlink(second.file_name().unwrap_or_default(), link_to_it)?;
         link(link_to_it, link_again)?;
         Ok(fs::symlink_metadata(link_again)?.is_symlink())
     };
