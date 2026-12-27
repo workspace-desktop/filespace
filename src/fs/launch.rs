@@ -638,20 +638,28 @@ fn find_and_open(path: &Path) -> Result<(), String> {
         return open_with_desktop(&path.to_string_lossy());
     }
     refresh_apps();
-    // (the default comes first)
-    let first = |mime: &str| apps_for_mime(mime).into_iter().next();
-    let mut app = first(&content_type(path));
+    // (The default comes first. What the user has removed for one of its types stays out for the next.)
+    let mut before = Vec::new();
+    let mut first = |mime: String| {
+        let apps = match before[..] {
+            [] => apps_for_mime(&mime),
+            _ => compute_apps_for_mime(&db(), &mime, &before),
+        };
+        before.push(mime);
+        apps.into_iter().next()
+    };
+    let mut app = first(content_type(path, path));
     if app.is_none()
         && let Ok(file) = open_regular_file(path)
     {
         // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
         let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
-        app = first(&content_type(Path::new(&unnamed)));
+        app = first(content_type(Path::new(&unnamed), path));
     }
     // Any text can be edited: some have a type of their own without an application, such as scenes
     // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
     if app.is_none() && (is_script(path) || sniff_text(path)) {
-        app = first("text/plain");
+        app = first("text/plain".into());
     }
     launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
 }
@@ -673,8 +681,9 @@ fn desktop_opens_files() -> bool {
     known && !cosmic
 }
 
-/// The type of a file as the applications know it: by its name and what is in it.
-fn content_type(path: &Path) -> String {
+/// The type of a file as the applications know it: by its name and what is in it. `path` can also be
+/// that of the open file, which has no name. `real` has one.
+fn content_type(path: &Path, real: &Path) -> String {
     const KEY: &str = "standard::content-type";
     if is_other_text(path) {
         return "text/plain".into();
@@ -693,9 +702,10 @@ fn content_type(path: &Path) -> String {
     if guess != "application/octet-stream" && !is_some_text {
         return guess;
     }
-    // (`xdg-open` goes by this one. Its errors look like answers.)
+    // (`xdg-open` goes by this one. Its errors look like answers. It never looks at the name, and its
+    // sandbox keeps it from what another program has open.)
     let args = ["--brief", "--dereference", "--mime-type", "--"].map(OsStr::new);
-    let args = args.into_iter().chain([path.as_os_str()]);
+    let args = args.into_iter().chain([real.as_os_str()]);
     let is_type = |text: &String| text.contains('/') && !text.contains(char::is_whitespace);
     let found = run_capture("file", args, ANSWER_TIME).filter(is_type);
     found.unwrap_or(guess)
@@ -741,7 +751,7 @@ pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     if let Some(v) = lock(&db.for_mime).get(mime) {
         return v.clone();
     }
-    let v = compute_apps_for_mime(&db, mime);
+    let v = compute_apps_for_mime(&db, mime, &[]);
     lock(&db.for_mime).insert(mime.to_string(), v.clone());
     v
 }
@@ -2114,24 +2124,28 @@ fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
     v
 }
 
-fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
+/// The applications for a type, the default one first. What the user has removed for one of the types
+/// `before` isn't among them, unless the user has chosen it for this one.
+fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> Vec<DesktopApp> {
     let installed = |id: &String| db.by_id.get(id).map(|&i| &db.entries[i]);
     let listed = |lists: &HashMap<String, Vec<String>>, m: &String| -> Vec<&AppEntry> {
         let ids = lists.get(m).into_iter().flatten();
         ids.filter_map(installed).collect()
     };
-    let removed = |m: &String, id: &String| {
-        let list = db.mimeapps.removed.get(m);
-        list.is_some_and(|ids| ids.contains(id))
-    };
+    let removed_for = |m: &String| db.mimeapps.removed.get(m).into_iter().flatten();
+    let before = before.iter().flat_map(|mime| mime_chain(db, mime));
+    let mut removed: HashSet<&String> = before.flat_map(|m| removed_for(&m)).collect();
 
     let mut default: Option<&AppEntry> = None;
     let mut all: Vec<&AppEntry> = Vec::new();
     let types = mime_chain(db, mime);
     for m in &types {
         let chosen = listed(&db.mimeapps.defaults, m);
-        let added = listed(&db.mimeapps.added, m);
-        let declared = |e: &&AppEntry| e.mime_types.contains(m) && !removed(m, &e.id);
+        // (Like the desktops: what was removed for a type doesn't come back for a more general one.)
+        let mut added = listed(&db.mimeapps.added, m);
+        added.retain(|e| !removed.contains(&e.id));
+        removed.extend(removed_for(m));
+        let declared = |e: &&AppEntry| e.mime_types.contains(m) && !removed.contains(&e.id);
         let mut declared: Vec<_> = db.entries.iter().filter(declared).collect();
         declared.sort_by_key(|e| (e.no_display, e.name.to_lowercase()));
         // Like the desktops: an application for the very type goes before the user's choice for a
@@ -2160,7 +2174,7 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
         all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
     // (`xdg-mime` doesn't know what the user has removed)
-    let usual = || xdg_mime_default(db, &types[0]).filter(|id| !removed(&types[0], id));
+    let usual = || xdg_mime_default(db, &types[0]).filter(|id| !removed.contains(id));
     let default = default.or_else(|| installed(&usual()?));
 
     let mut seen: HashSet<&str> = HashSet::new();
@@ -2564,7 +2578,7 @@ mod tests {
             .insert("text/plain".into(), s(&["missing.desktop", "b.desktop"]));
         // each application once, and the default is marked
         let ids = |db: &AppDb, mime| -> String {
-            let apps = compute_apps_for_mime(db, mime);
+            let apps = compute_apps_for_mime(db, mime, &[]);
             let one = |a: &DesktopApp| match a.is_default {
                 true => format!("[{}]", &a.id[..1]),
                 false => a.id[..1].to_owned(),
@@ -2604,6 +2618,33 @@ mod tests {
             assert_eq!(ids(&db, "a/b"), listed);
         }
         db.mimeapps.removed.remove("a/b");
+        // one that was removed for a type doesn't come back for a more general one, or a later look
+        let removed = ["h.desktop", "z.desktop"].map(str::to_owned).into();
+        db.mimeapps.removed.insert("x/book".into(), removed);
+        let later = |db: &AppDb| compute_apps_for_mime(db, "x/zip", &["x/book".into()]);
+        for added in ["z.desktop", "u.desktop"] {
+            db.mimeapps.added.insert("x/zip".into(), s(&[added]));
+            let listed = if added == "z.desktop" { "" } else { "u" };
+            assert_eq!(ids(&db, "x/book"), listed);
+            assert_eq!(later(&db).len(), listed.len());
+        }
+        db.mimeapps.added.remove("x/zip");
+        // unless the user has chosen it for that one
+        db.mimeapps
+            .defaults
+            .insert("x/zip".into(), s(&["z.desktop"]));
+        assert_eq!(ids(&db, "x/book"), "[z]");
+        assert_eq!(later(&db)[0].id, "z.desktop");
+        db.mimeapps.defaults.remove("x/zip");
+        // nor what was removed for the more general one
+        let of_parent = db.mimeapps.removed.remove("x/book").unwrap();
+        db.mimeapps.removed.insert("x/zip".into(), of_parent);
+        db.mimeapps
+            .removed
+            .insert("x/book".into(), ["h.desktop".to_owned()].into());
+        lock(&db.xdg_defaults).insert("x/book".into(), Some("z.desktop".into()));
+        assert_eq!(ids(&db, "x/book"), "");
+        db.mimeapps.removed.clear();
         // or that other programs take, if it is one of these
         db.names.insert("x/zip".into(), s(&["x/zip"]));
         for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
