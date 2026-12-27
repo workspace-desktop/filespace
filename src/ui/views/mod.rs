@@ -886,11 +886,14 @@ fn double_clicked(
     // as if they were at the last place. So those before the last one count for what was there on the
     // screen.
     let (events, end, now) = ui.input(|i| (i.events.clone(), i.pointer.latest_pos(), i.time));
-    let near = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let last_one = events
-        .iter()
-        .rposition(|e| matches!(e, Event::PointerButton { .. }));
-    let (mut clicks, mut in_a_row, mut plain) = (0, true, true);
+    let far = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let mut buttons = events.iter().enumerate().rev();
+    let last_one = buttons.find_map(|(i, e)| match e {
+        Event::PointerButton { pos, .. } => Some((i, *pos)),
+        _ => None,
+    });
+    // For each of the clicks here, whether it is without Ctrl and Shift.
+    let (mut clicks, mut in_a_row) = (Vec::new(), true);
     for (i, event) in events.iter().enumerate() {
         let Event::PointerButton {
             pos,
@@ -904,30 +907,33 @@ fn double_clicked(
         if *button == Primary && *pressed {
             continue;
         }
-        let near = end.is_some_and(|end| pos.distance(end) < near);
-        let there = || Some(i) == last_one || under(ui.ctx(), *pos) == Some(resp.id);
-        if *button == Primary && near && there() {
-            clicks += 1;
-            plain = !modifiers.ctrl && !modifiers.shift && !modifiers.command;
+        let near = |to: Option<Pos2>| to.is_some_and(|to| pos.distance(to) < far);
+        // (the pointer can have gone on after the last one)
+        let is_last = last_one.is_some_and(|(last, _)| last == i) && near(end);
+        let there = || is_last || under(ui.ctx(), *pos) == Some(resp.id);
+        if *button == Primary && near(last_one.map(|(_, pos)| pos)) && there() {
+            clicks.push(!modifiers.ctrl && !modifiers.shift && !modifiers.command);
         } else {
-            (clicks, in_a_row) = (0, false);
+            (clicks, in_a_row) = (Vec::new(), false);
         }
     }
     let last = last_click.take();
-    if clicks == 0 {
+    if clicks.is_empty() {
         return false;
     }
     // (egui starts again after a click elsewhere in the window)
     if !resp.double_clicked() && !resp.triple_clicked() {
-        (clicks, in_a_row) = (1, false);
+        clicks.drain(..clicks.len() - 1);
+        in_a_row = false;
     }
     let limit = crate::ui::theme::double_click_time(ui.ctx());
     let before = match last {
         Some((last, at, clicks)) if in_a_row && last == target && now - at < limit => clicks,
         _ => 0,
     };
-    *last_click = Some((target.into(), now, before + clicks));
-    plain && before < 2 && before + clicks >= 2
+    *last_click = Some((target.into(), now, before + clicks.len()));
+    let second = 1usize.checked_sub(before).and_then(|n| clicks.get(n));
+    second.is_some_and(|plain| *plain)
 }
 
 /// What egui takes a click at `pos` for: the nearest widget that was drawn there.
