@@ -425,6 +425,11 @@ fn a_key_that_is_held_on_does_not_delete_for_good() {
         screen.frame(enter[..1].to_vec());
         std::thread::sleep(Duration::from_millis(10));
     }
+    // It doesn't press the button that has the keyboard, either.
+    for _ in 0..2 {
+        screen.frame(key(Key::Tab, Modifiers::NONE).to_vec());
+        screen.frame(enter[..1].to_vec());
+    }
     let Some(Popup::Dialog(Dialog::Confirm { then, .. })) = &screen.app.popup else {
         panic!("no question");
     };
