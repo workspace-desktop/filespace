@@ -797,6 +797,8 @@ fn a_path_that_is_not_finished_ends_with_the_next_field() {
         screen.frame(vec![Event::Text("x".into())]);
         screen.frame(vec![]);
         assert_eq!(path(&screen).as_deref(), Some("x"), "{next:?}");
+        let types = egui::Id::new(("types", screen.app.ws.tab().id));
+        assert!(!egui::Popup::is_id_open(&ctx, types), "{next:?}");
         assert_eq!(screen.app.ws.tab().query.text, "", "{next:?}");
         screen.frame(key(Key::Escape, Modifiers::NONE));
         screen.frame(vec![]);
