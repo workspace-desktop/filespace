@@ -3867,11 +3867,15 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
 /// Whether this error of [`link`] means that a file can't get a second name.
 fn has_no_links(e: &io::Error) -> bool {
     const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
-    let e = e.raw_os_error();
-    matches!(
-        e,
-        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP)
-    )
+    // (EACCES is what sshfs makes of a server's EPERM. If the folder can't be written to, nothing else can be done either.)
+    let no = [
+        libc::EPERM,
+        libc::EACCES,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        ENOTSUPP,
+    ];
+    e.raw_os_error().is_some_and(|e| no.contains(&e))
 }
 
 /// Rename an item that isn't a folder, and reserve its new name with an empty file first.
@@ -6796,12 +6800,17 @@ pub mod tests {
         all.iter().any(|(dir, k)| *k == kind && is_in(dir))
     }
     /// A Mac follows links. Also, somebody there puts a link to the old name in the place of each new one that
-    /// isn't hidden. Neither there nor on Windows can a file that is only read get one: that stands in for one of
-    /// another user.
+    /// isn't hidden. On no server can a file that is only read get one: that stands in for one of another user.
     pub(super) fn odd_link(from: &Path, to: &Path) -> Option<io::Result<()>> {
         let is_others = || fs::metadata(from).is_ok_and(|m| m.mode() & 0o777 == 0o400);
-        if (is_odd(from, "mac") || is_odd(from, "windows")) && is_others() {
-            return Some(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        let answers = [
+            ("linux", libc::EACCES),
+            ("mac", libc::EACCES),
+            ("windows", libc::EPERM),
+        ];
+        let answer = answers.iter().find(|(server, _)| is_odd(from, server));
+        if let Some((_, e)) = answer.filter(|_| is_others()) {
+            return Some(Err(io::Error::from_raw_os_error(*e)));
         }
         if !is_odd(from, "mac") {
             return None;
