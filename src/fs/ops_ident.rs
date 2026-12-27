@@ -57,6 +57,43 @@ impl Ident {
     }
 }
 
+/// What a drive says about its items.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Drive {
+    /// A number of its own for each item, and the exact date it was given.
+    #[default]
+    Exact,
+    /// FAT and SMB: the number can change by itself, or the date gets rounded.
+    Rounding,
+    /// FUSE, such as sshfs: there can be a number for each name, and anything as a date.
+    ByName,
+}
+
+impl Drive {
+    /// The one that has the folder `dir`.
+    pub fn of(dir: &Path) -> Drive {
+        const SMB: [i64; 2] = [0xFF53_4D42, 0xFE53_4D42];
+        match fs_kind(dir) {
+            _ if is_fuse(dir) => Drive::ByName,
+            Some(kind) if SMB.contains(&kind) => Drive::Rounding,
+            _ if lacks_unix_perms(dir) => Drive::Rounding,
+            _ => Drive::Exact,
+        }
+    }
+
+    /// Is `now` still what was `made` on this drive, unchanged, though maybe with another name? What is
+    /// in a folder doesn't count.
+    pub fn is_same(self, made: &fs::Metadata, now: &fs::Metadata) -> bool {
+        let (was, is) = (Ident::of(made), Ident::of(now));
+        if self == Drive::Exact {
+            return made.file_type() == now.file_type() && was.unchanged(now);
+        }
+        let is_close = (was.mtime - is.mtime).abs() <= 2;
+        let is_dated = is_close || self == Drive::Rounding && was.same_object(now);
+        made.file_type() == now.file_type() && (is.is_dir || was.size == is.size && is_dated)
+    }
+}
+
 /// Is another program still writing to the regular file `p`? `Err` if that can't be found out, for
 /// example because its permissions have changed.
 pub fn open_for_writing(p: &Path) -> io::Result<bool> {
@@ -107,6 +144,15 @@ fn has_writer(f: &File) -> Option<bool> {
     let known = unsafe { libc::fstatfs(fd, &mut st) } == 0;
     let kind = st.f_type as i64;
     (refused == Some(libc::EAGAIN) && known && kind != NFS && !SMB.contains(&kind)).then_some(true)
+}
+
+/// Does another program of this computer have `p` open for writing? No, if the drive doesn't tell.
+pub fn has_writer_here(p: &Path) -> bool {
+    // (more than once, see `open_for_writing`)
+    (0..5).all(|n| {
+        std::thread::sleep(Duration::from_millis(10 * n));
+        open_to_look(p).is_ok_and(|f| has_writer(&f) == Some(true))
+    })
 }
 
 /// Found out by watching: was the file changed just now, and does it change again?
@@ -254,7 +300,7 @@ fn clear(
         r => r?,
     }
     if force {
-        make_dirs_writable(&dir, &inside, on);
+        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours);
         super::ops::refuse_other_fs(p, &inside)?;
     }
     empty_dir(&inside, on, Path::new(""), is_ours)
@@ -360,15 +406,24 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
 }
 
 /// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
-/// same place `on` writable. Each is opened first, so nothing that takes its place is changed.
-fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
+/// same place `on` writable, if they are ours (see [`empty_dir`]). Each is opened first, so nothing that
+/// takes its place is changed.
+fn make_dirs_writable(
+    dir: &File,
+    path: &Path,
+    on: Place,
+    rel: &Path,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) {
     let Ok(mode) = mode_now(dir) else { return };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
+        let rel = rel.join(e.file_name());
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
+            && sub.metadata().is_ok_and(|m| is_ours(&rel, &m))
         {
-            make_dirs_writable(&sub, &path, on);
+            make_dirs_writable(&sub, &path, on, &rel, is_ours);
         }
     }
 }
@@ -381,6 +436,13 @@ fn mode_now(f: &File) -> io::Result<u32> {
         Some(mode) => Ok(mode),
         None => f.metadata().map(|m| m.permissions().mode()),
     }
+}
+
+/// `lstat`, asked for anew on a network drive. (For a moment after a file on an SMB drive was closed, the
+/// kernel can have the time of that as its date.)
+pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
+    ask_anew(libc::AT_FDCWD, &cpath(p)?);
+    fs::symlink_metadata(p)
 }
 
 /// Have the kernel ask the server for the state of the item at `path` below `dir`, and get its mode.
@@ -771,6 +833,44 @@ mod tests {
             v.extend(id.to_le_bytes());
         }
         v
+    }
+
+    #[test]
+    fn a_copy_is_told_from_another_file_as_well_as_the_drive_can() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let make = |name: &str, text: &str, seconds| {
+            let path = temp.path().join(name);
+            fs::write(&path, text).unwrap();
+            let time = old + Duration::from_millis(seconds);
+            File::open(&path).unwrap().set_modified(time).unwrap();
+            fs::symlink_metadata(path).unwrap()
+        };
+        let made = make("made", "text", 0);
+        let of = |now: &fs::Metadata| {
+            [Drive::Exact, Drive::Rounding, Drive::ByName].map(|drive| drive.is_same(&made, now))
+        };
+        assert_eq!(of(&made), [true; 3]);
+        for (text, later, same) in [
+            ("text", 0, [false, true, true]),
+            ("text", 1000, [false, true, true]),
+            ("text", 60_000, [false; 3]),
+            ("texts", 0, [false; 3]),
+        ] {
+            assert_eq!(of(&make("other", text, later)), same, "{text}, {later}");
+        }
+        // the same file, dated anew or written to
+        assert_eq!(of(&make("made", "text", 60_000)), [false, true, false]);
+        assert_eq!(of(&make("made", "texts", 0)), [false; 3]);
+        // a folder, whatever has been put into it
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let was = fs::symlink_metadata(&folder).unwrap();
+        fs::write(folder.join("file"), "").unwrap();
+        let now = fs::symlink_metadata(&folder).unwrap();
+        for drive in [Drive::Exact, Drive::Rounding, Drive::ByName] {
+            assert!(drive.is_same(&was, &now) && !drive.is_same(&made, &now));
+        }
     }
 
     #[test]
