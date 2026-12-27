@@ -1603,7 +1603,7 @@ fn remove_output(out: &Path, file: File, made: FileId) {
             .open(&aside)?;
         let is_forgotten = forget(&now);
         #[cfg(test)]
-        let is_forgotten = is_forgotten || !tests::is_remembered(&aside);
+        let is_forgotten = tests::is_forgotten(&aside).unwrap_or(is_forgotten);
         if !is_forgotten {
             return Ok(false);
         }
@@ -1919,12 +1919,13 @@ mod tests {
         super::split_set(archive, None)
     }
 
-    /// Folders where it counts if a file isn't forgotten. (The tests are on a local drive, where new files aren't at once,
-    /// or never if they are in the memory only.)
+    /// Folders where files are never forgotten. On the other stand-ins for a drive they always are. (Local drives forget
+    /// new files after a while, or never if they are in the memory only.)
     static REMEMBERED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
-    pub fn is_remembered(p: &Path) -> bool {
+    pub fn is_forgotten(p: &Path) -> Option<bool> {
+        crate::fs::ops_ident::tests::kind(p)?;
         let all = REMEMBERED.lock().unwrap();
-        all.iter().any(|dir| p.starts_with(dir))
+        Some(!all.iter().any(|dir| p.starts_with(dir)))
     }
 
     #[test]
