@@ -2,7 +2,7 @@
 //! identity, extended attributes, durability and file-system capability probes.
 //! Everything here is a thin, side-effect-explicit wrapper over `lstat`/libc calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
@@ -584,17 +584,23 @@ fn last_change(m: &fs::Metadata) -> (i64, i64) {
     (m.ctime(), m.ctime_nsec())
 }
 
-/// The kind of a drive that has the folder `dir`. If the system doesn't say, it is one that needs all the
-/// care there is.
-fn kind_of(known: Option<String>, dir: &Path) -> String {
-    known.unwrap_or_else(|| {
-        let kind = match fs_kind(dir) {
-            Some(NFS_SUPER_MAGIC) => "nfs4",
-            Some(FUSE_SUPER_MAGIC) => "fuse.sshfs",
-            _ => "",
-        };
-        kind.into()
-    })
+/// The kind of a drive that has the folder `dir`. If the system only says a part of it, it is one that
+/// needs all the care there is.
+fn kind_of(known: Option<String>, dir: &Path) -> io::Result<String> {
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let kind = match fs_kind(dir) {
+        Some(NFS_SUPER_MAGIC) => "nfs4",
+        Some(FUSE_SUPER_MAGIC) => "fuse.sshfs",
+        Some(_) => "",
+        None => {
+            return Err(io::Error::other(
+                "The system doesn't say what drive it is on",
+            ));
+        }
+    };
+    Ok(kind.into())
 }
 
 impl LastLook {
@@ -630,8 +636,10 @@ impl LastLook {
     fn drive(&mut self, p: &Path) -> io::Result<&str> {
         let dir = p.parent().unwrap_or(p).join(".");
         let number = fs::metadata(&dir)?.dev();
-        let kind = || kind_of(super::mounts::fs_type(number), &dir);
-        Ok(self.drives.entry(number).or_insert_with(kind))
+        Ok(match self.drives.entry(number) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(kind_of(super::mounts::fs_type(number), &dir)?),
+        })
     }
 
     /// An NFS 4 server can promise to tell before a file that was opened here is changed. While it does, this
@@ -732,6 +740,11 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
 /// Is the file system holding `p` a program (FUSE)?
 pub fn is_fuse(p: &Path) -> bool {
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
+}
+
+/// The same, or the system doesn't say.
+pub fn can_be_fuse(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == FUSE_SUPER_MAGIC)
 }
 
 /// Is `p` on an NFS server, as far as we know?
@@ -1211,10 +1224,13 @@ pub mod tests {
         for (is, kind) in [("nfs", "nfs4"), ("fuse", "fuse.sshfs")] {
             let dir = temp.path().join(is);
             stand_in(dir.clone(), is);
-            assert_eq!(kind_of(None, &dir), kind);
-            assert_eq!(kind_of(Some("nfs".into()), &dir), "nfs");
+            assert_eq!(kind_of(None, &dir).unwrap(), kind);
+            assert_eq!(kind_of(Some("nfs".into()), &dir).unwrap(), "nfs");
         }
-        assert_eq!(kind_of(None, temp.path()), "");
+        assert_eq!(kind_of(None, temp.path()).unwrap(), "");
+        // (nothing is removed from one that nobody knows)
+        stand_in(temp.path().join("none"), "?");
+        assert!(kind_of(None, &temp.path().join("none")).is_err());
     }
 
     #[test]
