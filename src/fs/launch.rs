@@ -2798,7 +2798,7 @@ mod tests {
         db.mimeapps
             .removed
             .insert("x/zip".into(), ["u.desktop".to_owned()].into());
-        let later = compute_apps_for_mime(&db, "a/b", &["x/book".into()]);
+        let later = compute_apps_for_mime(&db, "a/b", &["x/book".into()]).0;
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].id, "t.desktop");
         db.mimeapps.removed.clear();
