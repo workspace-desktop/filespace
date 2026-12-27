@@ -2208,23 +2208,23 @@ fn draw_timeline_section(
         let draw_handle = |rect: Rect, corners: CornerRadius, resp: Option<&egui::Response>| {
             let hot = resp.is_some_and(|r| r.hovered() || r.dragged());
             let focused = resp.is_some_and(egui::Response::has_focus);
-            let fill = if hot {
-                theme.cursor
+            let (fill, label) = if hot {
+                (theme.cursor, theme.cursor_label())
             } else {
-                theme.accent
+                (theme.accent, theme.accent_label())
             };
             track_painter.rect_filled(rect, corners, fill);
             if focused {
                 track_painter.rect_stroke(
                     rect,
                     corners,
-                    Stroke::new(1.5, theme.selection_text),
+                    Stroke::new(1.5, label),
                     StrokeKind::Inside,
                 );
             }
             let cx = rect.center().x;
             let cy = rect.center().y;
-            let grip = Stroke::new(1.5, theme.selection_text.linear_multiply(0.88));
+            let grip = Stroke::new(1.5, label.linear_multiply(0.88));
             track_painter.vline(cx - 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
             track_painter.vline(cx + 1.75, (cy - grip_half_h)..=(cy + grip_half_h), grip);
         };
@@ -2978,7 +2978,7 @@ fn draw_footer(
         theme.accent.linear_multiply(0.38)
     };
     let save_fg = if can_save {
-        theme.selection_text
+        theme.accent_label()
     } else {
         theme.selection_text.linear_multiply(0.65)
     };

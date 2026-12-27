@@ -22,6 +22,8 @@ mod native_dnd;
 mod new_files;
 #[path = "../query.rs"]
 mod query;
+#[path = "../shell_theme/mod.rs"]
+mod shell_theme;
 #[path = "../ui/mod.rs"]
 mod ui;
 #[path = "../window.rs"]

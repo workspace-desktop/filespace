@@ -95,6 +95,129 @@ fn typing_while_a_free_placement_folder_shrinks() {
     }
 }
 
+/// Themes of the Workspace desktop in the whole window.
+#[test]
+fn borders_are_where_a_theme_has_them() {
+    const PROFILE: &str = "COCKPIT_TEST_THEME_BORDERS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::borders_are_where_a_theme_has_them",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), Some(profile), false);
+    let size = egui::vec2(1100.0, 650.0);
+    let mut time = 0.0;
+    let mut draw = |app: &mut CockpitApp| {
+        time += 1.0;
+        let input = egui::RawInput {
+            time: Some(time),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        type Found = (Vec<egui::epaint::RectShape>, Vec<egui::epaint::PathShape>);
+        fn collect(shape: egui::Shape, found: &mut Found) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| collect(s, found)),
+                egui::Shape::Rect(rect) => found.0.push(rect),
+                egui::Shape::Path(line) => found.1.push(line),
+                _ => {}
+            }
+        }
+        let mut found = Found::default();
+        for shape in output.shapes {
+            collect(shape.shape, &mut found);
+        }
+        found
+    };
+
+    // The filter shows the keyboard like the fields that egui draws. A button with the pointer on
+    // it has the border that shows it elsewhere.
+    let css = "
+        .settings-card button:hover { border: 1px solid #ff0000; }
+        entry { border: 1px solid #00ff00; }";
+    app.desktop.accent = [255, 0, 0];
+    for glass in [false, true] {
+        app.desktop.shell_theme = glass.then(|| crate::shell_theme::ShellTheme::parse(css));
+        app.theme = crate::ui::theme::apply(&ctx, &app.cfg, &app.desktop);
+        let accent = app.theme.accent;
+        let shown = match glass {
+            false => egui::Stroke::new(1.0, accent),
+            true => egui::Stroke::new(2.0, accent.gamma_multiply(0.65)),
+        };
+        for focused in [false, true] {
+            let filter = egui::Id::new(("filter", app.ws.tab().id));
+            ctx.memory_mut(|m| match focused {
+                true => m.request_focus(filter),
+                false => m.surrender_focus(filter),
+            });
+            let mut found = draw(&mut app).0;
+            found.retain(|r| r.rect.height() == 28.0);
+            let has_it = found.iter().any(|r| r.stroke == shown);
+            assert_eq!(has_it, focused, "{glass} {found:?}");
+        }
+    }
+
+    // That of the sidebar goes around all of it below the header, next to egui's line between the
+    // panels. The keys in the palette have the color of the sidebar, but not its border.
+    app.run(&ctx, CommandId::CommandPalette);
+    for _ in 0..3 {
+        draw(&mut app); // it finds its size and fades in
+    }
+    let top = crate::ui::chrome::HEADER_H;
+    let sidebar = egui::Rect::from_min_max(
+        egui::pos2(0.0, top),
+        egui::pos2(app.cfg.sidebar_width - 1.0, size.y),
+    );
+    for border in [
+        "border: 2px solid #0000ff",
+        "border-right: 3px solid #0000ff",
+    ] {
+        let css = format!(".settings-sidebar {{ {border}; }}");
+        app.desktop.shell_theme = Some(crate::shell_theme::ShellTheme::parse(&css));
+        app.theme = crate::ui::theme::apply(&ctx, &app.cfg, &app.desktop);
+        let (rects, lines) = draw(&mut app);
+        let key = egui::Stroke::new(1.0, app.theme.separator);
+        assert!(
+            rects
+                .iter()
+                .any(|r| r.stroke == key && r.corner_radius == 3.into())
+        );
+        let around = egui::Stroke::new(2.0, egui::Color32::BLUE);
+        let around = rects.iter().filter(|r| r.stroke == around);
+        let around: Vec<_> = around.map(|r| r.rect).collect();
+        // (such a line can fade, unlike those of icons)
+        let fades = |line: &&egui::epaint::PathShape| {
+            matches!(line.stroke.color, egui::epaint::ColorMode::UV(_))
+        };
+        let lines = lines.iter().filter(fades).filter(|l| l.stroke.width == 3.0);
+        let lines: Vec<_> = lines.map(|line| line.visual_bounding_rect()).collect();
+        if border.starts_with("border:") {
+            assert_eq!((&around[..], &lines[..]), (&[sidebar][..], &[][..]));
+        } else {
+            assert_eq!((around.len(), lines.len()), (0, 1), "{around:?} {lines:?}");
+            assert_eq!(lines[0].right(), sidebar.right());
+        }
+    }
+}
+
 #[test]
 fn watched_and_owned_changes_preserve_open_views() {
     // The controller normally reads the desktop profile. Isolate that initialization

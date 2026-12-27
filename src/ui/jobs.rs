@@ -111,7 +111,7 @@ fn card(ui: &mut egui::Ui, j: &JobStatus, t: &Theme, now: f64, actions: &mut Vec
     egui::Frame::new()
         .fill(t.popup)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(if t.corner_radius > 0 { 6 } else { 0 })
+        .corner_radius(t.round(6.0))
         .inner_margin(Margin::symmetric(10, 8))
         .shadow(egui::Shadow {
             offset: [0, 3],
@@ -390,7 +390,7 @@ fn conflict_modal(ctx: &egui::Context, ops: &OpService, t: &Theme, id: JobId, c:
     let frame = egui::Frame::new()
         .fill(t.popup)
         .stroke(Stroke::new(1.0, t.separator))
-        .corner_radius(if t.corner_radius > 0 { 8 } else { 0 })
+        .corner_radius(t.round(8.0))
         .inner_margin(Margin::same(16));
     egui::Modal::new(Id::new(("conflict-modal", id)))
         .frame(frame)

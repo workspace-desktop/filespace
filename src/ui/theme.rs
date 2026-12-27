@@ -7,10 +7,11 @@
 
 use crate::config::{Config, ThemeChoice};
 use crate::desktop::DesktopSettings;
+use crate::shell_theme::Parts;
 use egui::{Color32, CornerRadius, FontId, Margin, Shadow, Stroke, TextStyle, vec2};
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +27,8 @@ pub struct Theme {
     pub text: Color32,
     pub text_dim: Color32,
     pub accent: Color32,
+    /// Text on the accent color.
+    pub on_accent: Color32,
     /// Selected row/item background.
     pub selection: Color32,
     pub selection_text: Color32,
@@ -41,6 +44,14 @@ pub struct Theme {
     /// Storage usage bar fill (and >90% warning uses `warning`).
     pub usage: Color32,
     pub corner_radius: u8,
+    /// Of menus and windows inside the app.
+    pub menu_radius: u8,
+    /// Of dialogs, Options and the command palette. Workspace themes give them the menus' size.
+    pub dialog_radius: u8,
+    /// How round everything else is, next to its usual shape. 0 is square. See [`Self::round`].
+    pub rounding: f32,
+    /// What the theme of the Workspace desktop makes of each part. See [`crate::ui::glass`].
+    pub parts: Option<Arc<Parts>>,
     /// Row height for Details/List/Tree in points.
     pub row_height: f32,
     /// Window controls from the desktop's button layout (e.g. GNOME "appmenu:close" →
@@ -50,6 +61,49 @@ pub struct Theme {
 }
 
 impl Theme {
+    /// The corner radius of something that usually has `radius`.
+    pub fn round(&self, radius: f32) -> f32 {
+        radius * self.rounding
+    }
+
+    /// Of labels and marks on the accent color that have had the color of chosen rows. Color
+    /// schemes from a file name one for those, but none for this.
+    pub fn accent_label(&self) -> Color32 {
+        match self.parts {
+            Some(_) => self.on_accent,
+            None => self.selection_text,
+        }
+    }
+
+    /// The same on the cursor's color. Where the accent can't be seen, that is the color of text.
+    pub fn cursor_label(&self) -> Color32 {
+        if self.parts.is_some() && self.cursor != self.accent {
+            self.bg
+        } else {
+            self.accent_label()
+        }
+    }
+
+    /// The border of menus and dialogs.
+    pub fn rim(&self) -> Stroke {
+        match &self.parts {
+            Some(parts) => parts.menu.border,
+            None => Stroke::new(1.0, self.separator),
+        }
+    }
+
+    /// The chosen row of a sidebar.
+    pub fn chosen_row(&self) -> Color32 {
+        let parts = self.parts.as_ref();
+        parts.map_or(self.selection, |parts| parts.sidebar_row_chosen)
+    }
+
+    /// Behind text that is chosen, and in the part of a slider before its thumb.
+    pub fn chosen_text(&self) -> Color32 {
+        let parts = self.parts.as_ref();
+        parts.map_or(self.selection, |parts| parts.chosen_text)
+    }
+
     pub fn cockpit_dark() -> Theme {
         Theme {
             name: "Cockpit Dark".into(),
@@ -60,6 +114,7 @@ impl Theme {
             text: Color32::from_rgb(0xd7, 0xdc, 0xe2),
             text_dim: Color32::from_rgb(0x84, 0x8d, 0x97),
             accent: Color32::from_rgb(0x1a, 0x9c, 0xc4),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x12, 0x7d, 0x9e),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x5c, 0xc8, 0xe8),
@@ -72,6 +127,10 @@ impl Theme {
             success: Color32::from_rgb(0x5f, 0xbf, 0x77),
             usage: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             corner_radius: 4,
+            menu_radius: 12,
+            dialog_radius: 8,
+            rounding: 1.0,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -88,6 +147,7 @@ impl Theme {
             text: Color32::from_rgb(0x1f, 0x24, 0x29),
             text_dim: Color32::from_rgb(0x6a, 0x73, 0x7d),
             accent: Color32::from_rgb(0x0f, 0x7f, 0xa8),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x1a, 0x9c, 0xc4),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x0f, 0x7f, 0xa8),
@@ -100,6 +160,10 @@ impl Theme {
             success: Color32::from_rgb(0x2f, 0x9e, 0x4f),
             usage: Color32::from_rgb(0x0f, 0x7f, 0xa8),
             corner_radius: 4,
+            menu_radius: 12,
+            dialog_radius: 8,
+            rounding: 1.0,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -117,6 +181,7 @@ impl Theme {
             text: Color32::from_rgb(0xd6, 0xdc, 0xea),
             text_dim: Color32::from_rgb(0x7c, 0x87, 0x9f),
             accent: Color32::from_rgb(0x6c, 0x8e, 0xf5),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x34, 0x55, 0xb0),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x9d, 0xb5, 0xff),
@@ -129,6 +194,10 @@ impl Theme {
             success: Color32::from_rgb(0x67, 0xc5, 0x8f),
             usage: Color32::from_rgb(0x6c, 0x8e, 0xf5),
             corner_radius: 4,
+            menu_radius: 12,
+            dialog_radius: 8,
+            rounding: 1.0,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -146,6 +215,7 @@ impl Theme {
             text: Color32::from_rgb(0xdd, 0xdd, 0xdf),
             text_dim: Color32::from_rgb(0x8b, 0x8b, 0x90),
             accent: Color32::from_rgb(0x8f, 0xa8, 0xc8),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0x4a, 0x5a, 0x70),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0xb4, 0xc8, 0xe2),
@@ -158,6 +228,10 @@ impl Theme {
             success: Color32::from_rgb(0x7c, 0xb8, 0x82),
             usage: Color32::from_rgb(0x8f, 0xa8, 0xc8),
             corner_radius: 4,
+            menu_radius: 12,
+            dialog_radius: 8,
+            rounding: 1.0,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -175,6 +249,7 @@ impl Theme {
             text: Color32::from_rgb(0x2c, 0x27, 0x22),
             text_dim: Color32::from_rgb(0x7a, 0x70, 0x65),
             accent: Color32::from_rgb(0xb4, 0x55, 0x2c),
+            on_accent: Color32::WHITE,
             selection: Color32::from_rgb(0xc4, 0x67, 0x3c),
             selection_text: Color32::WHITE,
             cursor: Color32::from_rgb(0x95, 0x42, 0x1f),
@@ -187,6 +262,10 @@ impl Theme {
             success: Color32::from_rgb(0x3d, 0x8a, 0x4a),
             usage: Color32::from_rgb(0xb4, 0x55, 0x2c),
             corner_radius: 4,
+            menu_radius: 12,
+            dialog_radius: 8,
+            rounding: 1.0,
+            parts: None,
             row_height: 22.0,
             window_buttons_left: vec![],
             window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -213,6 +292,7 @@ impl Theme {
                 text,
                 text_dim: mix(bg, text, 0.55),
                 accent,
+                on_accent: Color32::WHITE,
                 selection: a(accent, 0.30),
                 selection_text: text,
                 cursor: accent,
@@ -225,6 +305,10 @@ impl Theme {
                 success: rgb(0x78, 0xe9, 0xab),
                 usage: accent,
                 corner_radius: 6,
+                menu_radius: 12,
+                dialog_radius: 8,
+                rounding: 1.0,
+                parts: None,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -241,6 +325,7 @@ impl Theme {
                 text,
                 text_dim: mix(bg, Color32::BLACK, 0.55),
                 accent,
+                on_accent: Color32::WHITE,
                 selection: a(accent, 0.25),
                 selection_text: text,
                 cursor: accent,
@@ -253,6 +338,10 @@ impl Theme {
                 success: rgb(0x1b, 0x85, 0x53),
                 usage: accent,
                 corner_radius: 6,
+                menu_radius: 12,
+                dialog_radius: 8,
+                rounding: 1.0,
+                parts: None,
                 row_height: 36.0,
                 window_buttons_left: vec![],
                 window_buttons_right: vec!["minimize".into(), "maximize".into(), "close".into()],
@@ -546,18 +635,8 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     } else {
         egui::Visuals::light()
     };
-    let rounded = cfg.rounded_corners;
-    let r = if rounded {
-        CornerRadius::same(t.corner_radius.max(3))
-    } else {
-        CornerRadius::ZERO
-    };
-    // libadwaita: popovers and windows 12, buttons 6
-    let big_r = if rounded {
-        CornerRadius::same(12)
-    } else {
-        CornerRadius::ZERO
-    };
+    let r = CornerRadius::same(t.corner_radius);
+    let big_r = CornerRadius::same(t.menu_radius);
     let shade = if t.dark {
         Color32::BLACK
     } else {
@@ -598,7 +677,7 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     v.hyperlink_color = t.accent;
     v.warn_fg_color = t.warning;
     v.error_fg_color = t.error;
-    v.selection.bg_fill = t.selection;
+    v.selection.bg_fill = t.chosen_text();
     v.selection.stroke = Stroke::new(1.0, t.selection_text);
     v.text_cursor.stroke = Stroke::new(2.0, t.cursor);
     v.striped = cfg.alternating_rows;
@@ -642,6 +721,22 @@ fn visuals_for(t: &Theme, cfg: &Config) -> egui::Visuals {
     w.open.bg_stroke = Stroke::NONE;
     w.open.fg_stroke = Stroke::new(1.0, t.text);
     w.open.corner_radius = r;
+    if let Some(parts) = &t.parts {
+        for (state, part) in [
+            (&mut w.inactive, &parts.button),
+            (&mut w.hovered, &parts.button_hovered),
+            (&mut w.active, &parts.button_pressed),
+            (&mut w.open, &parts.button_hovered),
+        ] {
+            state.weak_bg_fill = part.flat;
+            state.bg_stroke = part.border;
+        }
+        v.window_stroke = parts.menu.border;
+        for shadow in [&mut v.window_shadow, &mut v.popup_shadow] {
+            shadow.color = Color32::from_black_alpha(36);
+        }
+        v.text_edit_bg_color = Some(parts.field.flat);
+    }
     v
 }
 
@@ -713,13 +808,18 @@ fn configure_style(style: &mut egui::Style, cfg: &Config, t: &Theme, fs: f32, mo
 fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) -> Theme {
     if t.name == SYSTEM_SCHEME {
         let [r, g, b] = desktop.accent;
-        t = Theme::system(t.dark, Color32::from_rgb(r, g, b));
+        let accent = Color32::from_rgb(r, g, b);
+        t = match &desktop.shell_theme {
+            Some(shell) if cfg.match_workspace && cfg.theme == ThemeChoice::FollowSystem => {
+                shell.theme(t.dark, accent)
+            }
+            Some(shell) if cfg.match_workspace => shell.theme_in(t.dark, accent),
+            _ => Theme::system(t.dark, accent),
+        };
     }
-    t.corner_radius = if cfg.rounded_corners {
-        t.corner_radius.max(3)
-    } else {
-        0
-    };
+    if !cfg.rounded_corners {
+        (t.corner_radius, t.menu_radius, t.dialog_radius, t.rounding) = (0, 0, 0, 0.0);
+    }
     t.row_height = row_height_for(cfg.density, fs);
     t.window_buttons_left = desktop.buttons_left.clone();
     t.window_buttons_right = desktop.buttons_right.clone();
@@ -742,10 +842,11 @@ pub fn resolve_dark(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings
 /// Resolve the theme for the current config + desktop settings and apply egui visuals, font
 /// sizes, spacing (density), rounding and wheel scroll speed. Called when either changes.
 ///
-/// egui keeps separate dark and light styles: the dark one receives `cfg.dark_scheme`, the
-/// light one `cfg.light_scheme`, and the active egui theme is set to the resolved choice so
-/// popups/menus and the main window always agree. The "System" scheme takes the desktop's
-/// accent color; every scheme takes the desktop's window-button layout.
+/// Dark mode takes `cfg.dark_scheme` and light mode `cfg.light_scheme`. egui keeps separate
+/// dark and light styles, and the active one is set to that of the scheme, so popups/menus and
+/// the main window always agree. The "System" scheme takes the desktop's accent color, and on
+/// Workspace its whole theme, which can be light in dark mode; every scheme takes the desktop's
+/// window-button layout.
 pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Theme {
     let dark = resolve_dark(ctx, cfg, desktop);
     let fs = effective_font_size(cfg, desktop);
@@ -755,20 +856,16 @@ pub fn apply(ctx: &egui::Context, cfg: &Config, desktop: &DesktopSettings) -> Th
         fs - 0.5
     }
     .clamp(8.0, 40.0);
-    let dark_t = with_metrics(find_scheme(&cfg.dark_scheme, true), cfg, desktop, fs);
-    let light_t = with_metrics(find_scheme(&cfg.light_scheme, false), cfg, desktop, fs);
-    ctx.style_mut_of(egui::Theme::Dark, |s| {
-        configure_style(s, cfg, &dark_t, fs, mono)
-    });
-    ctx.style_mut_of(egui::Theme::Light, |s| {
-        configure_style(s, cfg, &light_t, fs, mono)
-    });
-    ctx.set_theme(if dark {
-        egui::Theme::Dark
+    let name = if dark {
+        &cfg.dark_scheme
     } else {
-        egui::Theme::Light
-    });
-    let t = if dark { dark_t } else { light_t };
+        &cfg.light_scheme
+    };
+    let t = with_metrics(find_scheme(name, dark), cfg, desktop, fs);
+    let egui_theme = egui::Theme::from_dark_mode(t.dark);
+    ctx.style_mut_of(egui_theme, |s| configure_style(s, cfg, &t, fs, mono));
+    ctx.set_theme(egui_theme);
+    crate::ui::glass::apply(ctx, &t);
     let step = wheel_step(t.row_height, cfg.scroll_speed);
     ctx.options_mut(|o| o.input_options.line_scroll_speed = step);
     t
@@ -873,5 +970,49 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(effective_font_size(&cfg, &desktop), 20.0);
+    }
+
+    #[test]
+    fn a_light_workspace_theme_is_light_in_dark_mode_too() {
+        let css = ".theshell-settings { background: #ffffea; color: #000000; }";
+        let desktop = DesktopSettings {
+            prefer_dark: Some(true),
+            shell_theme: Some(crate::shell_theme::ShellTheme::parse(css)),
+            ..Default::default()
+        };
+        let paper = Color32::from_rgb(0xff, 0xff, 0xea);
+        let system = Config::default();
+        let ctx = egui::Context::default();
+        for (cfg, light) in [
+            (system.clone(), true),
+            (
+                Config {
+                    theme: ThemeChoice::Dark,
+                    ..system.clone()
+                },
+                false,
+            ),
+            (
+                Config {
+                    match_workspace: false,
+                    ..system.clone()
+                },
+                false,
+            ),
+            (
+                Config {
+                    dark_scheme: "Cockpit Dark".into(),
+                    ..system.clone()
+                },
+                false,
+            ),
+            (system, true),
+        ] {
+            let t = apply(&ctx, &cfg, &desktop);
+            assert_eq!((t.dark, t.bg == paper), (!light, light));
+            // egui's own parts go along.
+            let visuals = &ctx.global_style().visuals;
+            assert_eq!((visuals.dark_mode, visuals.panel_fill), (t.dark, t.bg));
+        }
     }
 }

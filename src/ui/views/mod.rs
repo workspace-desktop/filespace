@@ -1352,7 +1352,7 @@ pub fn drop_logic(
     if hovered_dir.is_none() && ok {
         ui.painter().rect_stroke(
             clip.shrink(1.0),
-            4.0,
+            sh.theme.round(4.0),
             Stroke::new(2.0, sh.theme.accent),
             StrokeKind::Inside,
         );
@@ -1402,7 +1402,7 @@ pub fn paint_drag_preview(ctx: &egui::Context, theme: &Theme, default: DropChoic
     let r = Rect::from_min_size(p + vec2(14.0, 10.0), galley.size() + vec2(16.0, 8.0));
     painter.rect(
         r,
-        4.0,
+        theme.round(4.0),
         theme.popup,
         Stroke::new(1.0, theme.accent),
         StrokeKind::Inside,
