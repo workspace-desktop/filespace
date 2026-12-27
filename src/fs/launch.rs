@@ -684,11 +684,13 @@ fn find_and_open(path: &Path) -> Result<(), String> {
 /// that of Xfce adds them to the panel: it opens as a text.
 fn may_be_launcher(path: &Path) -> bool {
     const MOST: u64 = 1 << 20;
+    const STARTS: [&[u8]; 2] = [b"Exec", b"DBusActivatable"];
     // (this is all that Xfce looks at, so a file that is just called `.desktop` counts, too)
     let name = path.as_os_str().as_bytes().to_ascii_lowercase();
     let names_program = |text: Vec<u8>| {
-        let mut lines = text.split(|b| *b == b'\n');
-        lines.any(|line| line.trim_ascii_start().starts_with(b"Exec")) || text.len() as u64 == MOST
+        let mut lines = text.split(|b| *b == b'\n').map(<[u8]>::trim_ascii_start);
+        let starts = |line: &[u8]| STARTS.iter().any(|key| line.starts_with(key));
+        lines.any(starts) || text.len() as u64 == MOST
     };
     // (others are links to websites, for example)
     name.ends_with(b".desktop") && head_of(path, MOST).is_none_or(names_program)
@@ -777,12 +779,19 @@ pub fn open_with_desktop(target: &str) -> Result<(), String> {
 /// Parent types (shared-mime-info subclasses, and text/* → text/plain) are included.
 pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     let db = db();
-    if let Some(v) = lock(&db.for_mime).get(mime) {
-        return v.clone();
+    if let Some((known, _)) = lock(&db.for_mime).get(mime) {
+        return known.clone();
     }
-    let v = compute_apps_for_mime(&db, mime);
-    lock(&db.for_mime).insert(mime.to_string(), v.clone());
-    v
+    let (apps, all_answered) = compute_apps_for_mime(&db, mime);
+    let mut lists = lock(&db.for_mime);
+    // (if that took too long, somebody else can have got all the answers by now)
+    if let Some((known, true)) = lists.get(mime)
+        && !all_answered
+    {
+        return known.clone();
+    }
+    lists.insert(mime.to_string(), (apps.clone(), all_answered));
+    apps
 }
 
 /// All visible applications (for "Other application…").
@@ -797,14 +806,14 @@ pub fn refresh_apps() {
     static READING: Mutex<()> = Mutex::new(());
     let _reading = lock(&READING);
     let known = lock(&DB).clone();
-    let current = |db: Arc<AppDb>| {
+    let current = |db: &Arc<AppDb>| {
         let programs: Vec<_> = db.programs.keys().cloned().collect();
         db.sources.iter().all(|was| source(&was.0) == *was)
             && look_for(&programs).is_none_or(|now| now == db.programs)
     };
-    if !known.is_some_and(current) {
+    if !known.as_ref().is_some_and(current) {
         // (without the lock on the list: these files can be on a slow drive)
-        let new = load_db();
+        let new = load_db(known.as_deref());
         *lock(&DB) = Some(Arc::new(new));
     }
 }
@@ -928,7 +937,8 @@ fn find_from(folder: &Path, name: &OsStr) -> Option<PathBuf> {
         let p = folder.join(name);
         return is_executable(&p).then_some(p);
     }
-    let path = std::env::var_os("PATH")?;
+    // (without a `$PATH`, the system looks there)
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
     std::env::split_paths(&path)
         .map(|d| folder.join(d).join(name))
         .find(|p| is_executable(p))
@@ -1673,16 +1683,19 @@ struct AppEntry {
     wanted: Option<String>,
 }
 
+/// A program that an entry needs: the folder that it wants to run in, and the name.
+type Program = (PathBuf, OsString);
+
 impl AppEntry {
     /// The programs that it needs. An application that was removed can leave its entry behind.
-    fn programs(&self) -> impl Iterator<Item = PathBuf> {
+    fn programs(&self) -> impl Iterator<Item = Program> {
         let words = split_exec(&self.exec).unwrap_or_default();
         let start = words.first().map(|word| word.replace("%%", "%"));
-        let start = start.unwrap_or_default();
-        // (one like `./start` is in the folder that it wants to run in)
-        let folder = self.path.clone().filter(|_| start.contains('/'));
-        let start = folder.unwrap_or_default().join(start);
-        self.wanted.iter().map(PathBuf::from).chain([start])
+        // (one like `./start` is in that folder, and so are those in a part of `$PATH` like `bin`)
+        let folder = self.path.clone().unwrap_or_default();
+        let start = (folder, start.unwrap_or_default().into());
+        let wanted = self.wanted.iter().map(|name| (PathBuf::new(), name.into()));
+        wanted.chain([start])
     }
 
     /// Its commands to open `files`.
@@ -1754,9 +1767,11 @@ struct AppDb {
     all: Vec<DesktopApp>,
     sources: Vec<Source>,
     /// The programs that the entries need, and whether each was there.
-    programs: HashMap<PathBuf, bool>,
-    /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
-    for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
+    programs: HashMap<Program, bool>,
+    /// The applications for the types that were asked for so far, and whether `xdg-mime` had an
+    /// answer in time each time.
+    for_mime: Mutex<HashMap<String, (Vec<DesktopApp>, bool)>>,
+    /// Its answers. One that says that there is no default is empty.
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
 }
 
@@ -1966,9 +1981,22 @@ fn parse_entry(
 
 /// Whether each of these programs is there. No answer if one is on a network drive that is gone: a
 /// look at it never ends.
-fn look_for(programs: &[PathBuf]) -> Option<HashMap<PathBuf, bool>> {
-    let there = |name: &Path| name.to_str().and_then(find_in_path).is_some();
-    let found = super::mounts::look_within(ANSWER_TIME, programs, there).ok()?;
+fn look_for(programs: &[Program]) -> Option<HashMap<Program, bool>> {
+    let paths: Vec<_> = programs
+        .iter()
+        .map(|(folder, name)| folder.join(name))
+        .collect();
+    // (they are asked for in this order)
+    let asked = programs.to_vec();
+    let asked = Mutex::new(asked.into_iter());
+    let there = move |_: &Path| {
+        let (folder, name) = lock(&asked).next()?;
+        // (it starts in Cockpit's own if that one isn't there)
+        let folder = Some(folder).filter(|folder| folder.is_dir());
+        find_from(&folder.unwrap_or_default(), &name)
+    };
+    let found = super::mounts::look_within(ANSWER_TIME, &paths, there).ok()?;
+    let found = found.iter().map(Option::is_some);
     Some(programs.iter().cloned().zip(found).collect())
 }
 
@@ -2000,7 +2028,8 @@ fn collect_desktop_files(
     }
 }
 
-fn load_db() -> AppDb {
+/// Read all entries. `before` is the last list, if there is one.
+fn load_db(before: Option<&AppDb>) -> AppDb {
     let locales = locale_keys();
     let desktops = current_desktops();
     let mut db = AppDb::default();
@@ -2023,13 +2052,15 @@ fn load_db() -> AppDb {
     let entries = found.iter().filter_map(|(_, entry)| entry.as_ref());
     let programs: HashSet<_> = entries.flat_map(AppEntry::programs).collect();
     let programs: Vec<_> = programs.into_iter().collect();
-    // (without an answer all of them count as there)
-    let all = || programs.iter().map(|name| (name.clone(), true)).collect();
-    db.programs = look_for(&programs).unwrap_or_else(all);
+    // (without an answer, it stays as it was, and new ones count as there)
+    let was_there = |program: &Program| before.and_then(|db| db.programs.get(program).copied());
+    let known = |program: &Program| (program.clone(), was_there(program).unwrap_or(true));
+    let known = || programs.iter().map(known).collect();
+    db.programs = look_for(&programs).unwrap_or_else(known);
     let mut seen: HashSet<String> = HashSet::new();
     for (id, entry) in found {
         // One hides those with its name in later folders, unless its program is gone.
-        let there = |name| db.programs[&name];
+        let there = |program| db.programs[&program];
         let there = entry.iter().flat_map(AppEntry::programs).all(there);
         if there
             && seen.insert(id.clone())
@@ -2189,17 +2220,30 @@ fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
     out
 }
 
+/// What `xdg-mime` says about a type. `None` if it had no answer in time.
 fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
-    if let Some(v) = lock(&db.xdg_defaults).get(mime) {
-        return v.clone();
+    if let Some(known) = lock(&db.xdg_defaults).get(mime) {
+        return known.clone();
     }
-    let v = run_capture("xdg-mime", ["query", "default", mime], ANSWER_TIME)
-        .filter(|s| s.ends_with(".desktop"));
-    lock(&db.xdg_defaults).insert(mime.to_string(), v.clone());
-    v
+    let answer = run_capture("xdg-mime", ["query", "default", mime], ANSWER_TIME);
+    let mut answers = lock(&db.xdg_defaults);
+    let known = answers.entry(mime.to_string()).or_default();
+    // (somebody else can have got one in the meantime)
+    if answer.is_some() {
+        *known = answer;
+    }
+    known.clone()
 }
 
-fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
+/// The applications for a type, the default one first, and whether `xdg-mime` had an answer in time
+/// for all that it was asked.
+fn compute_apps_for_mime(db: &AppDb, mime: &str) -> (Vec<DesktopApp>, bool) {
+    let all_answered = std::cell::Cell::new(true);
+    let ask = |name: &String| {
+        let answer = xdg_mime_default(db, name);
+        all_answered.set(all_answered.get() && answer.is_some());
+        answer.filter(|id| id.ends_with(".desktop"))
+    };
     let installed = |id: &String| db.by_id.get(id).map(|&i| &db.entries[i]);
     let listed = |lists: &HashMap<String, Vec<String>>, m: &String| -> Vec<&AppEntry> {
         let ids = lists.get(m).into_iter().flatten();
@@ -2233,8 +2277,12 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
                     // answer in time for one, it isn't asked for the others.)
                     let start = Instant::now();
                     let names = db.names.get(m).into_iter().flatten();
-                    let mut names = names.take_while(|_| start.elapsed() < ANSWER_TIME);
-                    let usual = names.find_map(|name| xdg_mime_default(db, name));
+                    let mut names = names.take_while(|_| {
+                        let in_time = start.elapsed() < ANSWER_TIME;
+                        all_answered.set(all_answered.get() && in_time);
+                        in_time
+                    });
+                    let usual = names.find_map(ask);
                     let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
                     usual.or(Some(first))
                 }
@@ -2245,16 +2293,17 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
         all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
     // (`xdg-mime` doesn't know what the user has removed)
-    let usual = || xdg_mime_default(db, &types[0]).filter(|id| !removed(&types[0], id));
+    let usual = || ask(&types[0]).filter(|id| !removed(&types[0], id));
     let default = default.or_else(|| installed(&usual()?));
 
     let mut seen: HashSet<&str> = HashSet::new();
     let default = default.into_iter().map(|e| (e, true));
-    default
+    let apps = default
         .chain(all.into_iter().map(|e| (e, false)))
         .filter(|(e, _)| seen.insert(&e.id))
         .map(|(e, is_default)| e.to_app(is_default))
-        .collect()
+        .collect();
+    (apps, all_answered.get())
 }
 
 #[cfg(test)]
@@ -2665,7 +2714,7 @@ mod tests {
             .insert("text/plain".into(), s(&["missing.desktop", "b.desktop"]));
         // each application once, and the default is marked
         let ids = |db: &AppDb, mime| -> String {
-            let apps = compute_apps_for_mime(db, mime);
+            let (apps, _) = compute_apps_for_mime(db, mime);
             let one = |a: &DesktopApp| match a.is_default {
                 true => format!("[{}]", &a.id[..1]),
                 false => a.id[..1].to_owned(),
@@ -3124,6 +3173,8 @@ mod tests {
         let [start, percent] = ["start", "100%%"].map(|name| tmp.path().join(name));
         let [start, percent] = [start, percent].map(|path| path.display().to_string());
         let folder = format!("Path={}\n", tmp.path().display());
+        // (that folder isn't there, so it starts in this one)
+        let gone = "Path=/nowhere\n";
         for (exec, more, there) in [
             ("sh -c \"a %f\"", "", true),
             ("env A=b nowhere", "", true),
@@ -3138,6 +3189,8 @@ mod tests {
             ("./start %f", "", false),
             ("./notes %f", &folder, false),
             ("start %f", &folder, false),
+            ("sh", gone, true),
+            ("src/../src/start", gone, false),
             // it can say which one to look for
             ("sh", "TryExec=env\n", true),
             ("sh", "TryExec=\n", true),

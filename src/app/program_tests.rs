@@ -674,6 +674,7 @@ fn a_launcher_starts_its_program() {
     let long = String::from_utf8_lossy(&text).replace(" %U", &" ran".repeat(2000));
     let big = [&b"# more\n".repeat(150_000)[..], &text].concat();
     let hidden = [&text[..], b"Hidden=true\n"].concat();
+    let bus = b"[Desktop Entry]\nType=Application\nName=Bus\nDBusActivatable=true\n";
     let indented = String::from_utf8_lossy(&hidden).replace("Exec", " \tExec");
     for (name, text) in [
         ("long.desktop", long.into_bytes()),
@@ -685,6 +686,8 @@ fn a_launcher_starts_its_program() {
         ("hidden.desktop", hidden),
         ("indented.desktop", indented.into_bytes()),
         ("latin.desktop", [&text[..], b"Comment=\xfc\n"].concat()),
+        // (one that starts it in another way than with a command)
+        ("org.example.Bus.desktop", bus.to_vec()),
         ("LOUD.DESKTOP", text.clone()),
         (".desktop", text.clone()),
         ("closed.desktop", text),
@@ -1083,8 +1086,12 @@ fn applications_are_those_whose_program_is_there() {
     assert_eq!(known(), "Far");
     let end = silence(&far);
     assert_eq!(known(), "Far");
+    // also if the list changes, except for what is new in it
+    install(&system, "new", "New", "Exec=nowhere");
+    assert_eq!(known(), "Far New");
     drop(end);
     answers(&far);
+    assert_eq!(known(), "Far");
 
     // One in the folder of the user goes before that of the system with its name, and can hide it.
     // But not if its program is gone.
@@ -1098,6 +1105,85 @@ fn applications_are_those_whose_program_is_there() {
         install(&system, id, id, "Exec=editor");
     }
     assert_eq!(known(), "b c Far Own");
+
+    // A part of `$PATH` can be in the folder where a program starts.
+    fs::create_dir_all(home.join("there/tools")).unwrap();
+    fs::copy(home.join("bin/editor"), home.join("there/tools/viewer2")).unwrap();
+    let folder = format!("Path={}", home.join("there").display());
+    install(
+        &system,
+        "there",
+        "There",
+        &format!("Exec=viewer2\n{folder}"),
+    );
+    install(
+        &system,
+        "wanted",
+        "Wanted",
+        &format!("Exec=editor\nTryExec=viewer2\n{folder}"),
+    );
+    install(&system, "usual", "Usual", "Exec=sh");
+    let path = std::env::var_os("PATH").unwrap();
+    let path = [PathBuf::from("tools")]
+        .into_iter()
+        .chain(std::env::split_paths(&path));
+    // SAFETY: this process runs only this test, and nothing in it reads the environment now
+    unsafe { std::env::set_var("PATH", std::env::join_paths(path).unwrap()) };
+    assert_eq!(known(), "b c Far Own There Usual");
+    // without one, the system goes by its own
+    // SAFETY: as above
+    unsafe { std::env::remove_var("PATH") };
+    let known = known();
+    assert!(
+        known.contains("Usual") && !known.contains("There"),
+        "{known}"
+    );
+}
+
+/// An answer that comes too late for one list is there for the next.
+#[test]
+fn a_late_answer_does_not_count_for_less() {
+    let Some(home) = own_home("a_late_answer_does_not_count_for_less") else {
+        return;
+    };
+    let (apps, types) = (home.join("data/applications"), home.join("data/mime"));
+    for folder in [&apps, &types] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for (name, mimes) in [("editor", "text/csv;x/one;"), ("ide", "text/csv;x/two;")] {
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\nMimeType={mimes}\n"
+        );
+        fs::write(apps.join(format!("{name}.desktop")), entry).unwrap();
+    }
+    fs::write(
+        types.join("aliases"),
+        "text/table text/csv\nx/one x/right\nx/two x/right\n",
+    )
+    .unwrap();
+    let (slow, held) = (home.join("slow-types"), home.join("held"));
+    // (`xdg-mime` only knows an application for the second name of the other type, which isn't asked
+    // for any more by then)
+    for (mime, other_name) in [("text/csv", "text/table"), ("x/right", "x/two")] {
+        fs::write(&slow, "").unwrap();
+        let early = std::thread::spawn(move || default_of(mime));
+        let start = Instant::now();
+        while !held.exists() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // the first question hangs, and the next one has an answer
+        assert_eq!(default_of(mime), "ide");
+        assert_eq!(early.join().unwrap(), "ide");
+        fs::remove_file(&held).unwrap();
+        assert_eq!(default_of(mime), "ide");
+        // it goes by the same answers
+        assert_eq!(default_of(other_name), "ide");
+    }
+}
+
+fn default_of(mime: &str) -> String {
+    launch::apps_for_mime(mime).swap_remove(0).name
 }
 
 #[test]
