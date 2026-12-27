@@ -1956,25 +1956,36 @@ impl<'a> Runner<'a> {
                 at,
             };
         }
+        let named = ident::look_anew(dst).ok();
         let complete = self.finish_move(src, &out.man, dst);
-        self.note_move(src, dst, &out.man, complete);
+        self.note_move(src, dst, &out.man, named, complete);
         Placed { complete, at }
     }
 
     /// `src` was moved to `dst` by copying it. Both places have a part of it if some of the original could
     /// not be removed (`!complete`). Undo leaves it as it is then, but has to know about it to say so. If the
-    /// rest of the original is gone by then, it only moves back what the job has put there.
-    fn note_move(&mut self, src: &Path, dst: &Path, man: &Manifest, complete: bool) {
+    /// rest of the original is gone by then, it only moves back what the job has put there. `named` is what
+    /// was there when it had just got its name: not every drive can tell later on what the job has made.
+    fn note_move(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        man: &Manifest,
+        named: Option<fs::Metadata>,
+        complete: bool,
+    ) {
         let old = self.named(src);
         if !complete {
             let is_ours = |now: &fs::Metadata| {
                 let root = man.entries.first();
+                let is_named = named.is_some_and(|named| Ident::of(&named).unchanged(now));
                 root.is_some_and(|root| man.is_there(root, now))
+                    && (is_named || man.drive != Drive::ByName)
             };
-            let Some(now) = ident::look_anew(dst).ok().filter(is_ours) else {
-                return; // (what is there isn't ours any more)
-            };
-            self.moved_in_part.insert(old.clone(), Ident::of(&now));
+            let now = ident::look_anew(dst).ok().filter(is_ours);
+            // (Undo leaves everything alone that isn't known to be ours)
+            let now = now.map_or(Ident::NONE, |now| Ident::of(&now));
+            self.moved_in_part.insert(old.clone(), now);
         }
         self.undo_moves.push((dst.to_path_buf(), old));
     }
@@ -2166,8 +2177,9 @@ impl<'a> Runner<'a> {
         self.progressed = true;
         let mut complete = true;
         if mv {
+            let named = ident::look_anew(dst).ok();
             complete = self.finish_move(src, &out.man, dst);
-            self.note_move(src, dst, &out.man, complete);
+            self.note_move(src, dst, &out.man, named, complete);
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
             self.note_copy(dst, &out);
@@ -2720,12 +2732,13 @@ impl<'a> Runner<'a> {
         match (renamed, ident::look_anew(&aside)) {
             (Ok(()), Ok(now)) => Ok((aside, now)),
             (Err(why), Err(e)) if e.kind() == ErrorKind::NotFound && is_refusal(&why) => {
-                let now = self.last_look.at(p)?;
-                // (only a file was opened for that: a link could be anything by now)
-                match now.is_file() {
-                    true => Ok((p.to_path_buf(), now)),
-                    false => Err(why),
-                }
+                // (what sshfs says about the old name can be outdated, so nothing is removed)
+                self.last_look.at(p)?;
+                // (it is there, so nobody must take that for the end of it)
+                Err(match why.kind() {
+                    ErrorKind::NotFound => io::Error::other(why.to_string()),
+                    _ => why,
+                })
             }
             // (It can be done all the same, if only the answer of the server got lost. But sshfs takes it
             // for another item then.)
@@ -3874,7 +3887,7 @@ fn remove_old_name(from: &Path, to: &Path) -> io::Result<bool> {
 
 /// Give what another program has saved its name back. If that program has already saved the next version
 /// there, it gets a name like a copy has, so that it doesn't stay hidden. Returns where it is now.
-fn give_back(item: &Path, name: &Path) -> io::Result<PathBuf> {
+pub(super) fn give_back(item: &Path, name: &Path) -> io::Result<PathBuf> {
     let is_dir = fs::symlink_metadata(item).is_ok_and(|m| m.is_dir());
     let dir = name.parent().unwrap_or(Path::new("/"));
     let old = name.file_name().unwrap_or_default().to_string_lossy();
@@ -4030,7 +4043,7 @@ pub(super) fn temp_name(dir: &Path, like: &Path) -> PathBuf {
 }
 
 /// A [`temp_name`] for a moment, which isn't remembered: there can be one for each file of a large job.
-fn passing_name(dir: &Path, like: &Path) -> PathBuf {
+pub(super) fn passing_name(dir: &Path, like: &Path) -> PathBuf {
     let base = like
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -5546,26 +5559,58 @@ pub mod tests {
         write(&t.p("a"), "old");
         let (shared, ctx) = (Shared::default(), egui::Context::default());
         let mut r = test_runner(&shared, &ctx);
-        let copy = r.copy_tree(&t.p("a"), &t.p("b"), false);
-        for text in ["theirs", "old"] {
-            write(&t.p("c"), text);
-            fs::rename(t.p("c"), t.p("d")).unwrap();
-            if text == "old" {
-                fs::rename(t.p("b"), t.p("d")).unwrap();
+        let mut copy = r.copy_tree(&t.p("a"), &t.p("b"), false);
+        fs::rename(t.p("b"), t.p("d")).unwrap();
+        for drive in [Drive::Exact, Drive::ByName] {
+            copy.man.drive = drive;
+            let named = ident::look_anew(&t.p("d")).ok();
+            let ours = Ident::lstat(&t.p("d")).unwrap();
+            // it can't be looked at, or something else has its place, also something as long
+            for there in ["ours", "", "theirs", "new"] {
+                if there != "ours" {
+                    let _ = fs::rename(t.p("d"), t.p(if there.is_empty() { "e" } else { "f" }));
+                }
+                if there == "theirs" || there == "new" {
+                    write(&t.p("d"), there);
+                }
+                r.note_move(&t.p("a"), &t.p("d"), &copy.man, named.clone(), false);
+                let known = if there == "ours" { ours } else { Ident::NONE };
+                assert_eq!(r.moved_in_part[&t.p("a")], known, "{drive:?} {there}");
             }
-            r.note_move(&t.p("a"), &t.p("d"), &copy.man, false);
-            let count = usize::from(text == "old");
-            assert_eq!((r.undo_moves.len(), r.moved_in_part.len()), (count, count));
+            fs::rename(t.p("e"), t.p("d")).unwrap();
         }
+        // (the others can tell by themselves)
+        for (drive, is_known) in [(Drive::Exact, true), (Drive::ByName, false)] {
+            copy.man.drive = drive;
+            r.note_move(&t.p("a"), &t.p("d"), &copy.man, None, false);
+            assert_eq!(r.moved_in_part[&t.p("a")] != Ident::NONE, is_known);
+        }
+        // each time, Undo has something to say, so it doesn't go on to what was done before
+        assert_eq!(r.undo_moves.len(), 10);
+        // and it leaves what isn't known to be ours
+        let mut s = svc();
+        fs::remove_file(t.p("a")).unwrap();
+        let id = s.undo(UndoRecord::Moves {
+            moves: vec![(t.p("d"), t.p("a"))],
+            folders: vec![],
+            in_part: vec![(t.p("d"), Ident::NONE)],
+        });
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.status.errors[0], (t.p("d"), CHANGED_UNDO_MSG.into()));
+        assert!(t.p("d").exists() && !t.p("a").exists());
     }
 
-    /// A link can't be opened for a last look. So it stays if it can't get another name for that.
+    /// Only a new name shows what is there by now. So an item stays if it can't get one.
     #[test]
-    fn a_link_that_cannot_be_renamed_on_sshfs_is_not_deleted() {
+    fn what_cannot_be_renamed_on_sshfs_is_not_deleted() {
         let t = TempDir::new("fixedlink");
         ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
         fs::create_dir(t.p("sshfs")).unwrap();
-        for is_link in [false, true] {
+        for (is_link, error, said) in [
+            (false, libc::EACCES, "Permission denied"),
+            (true, libc::EACCES, "Permission denied"),
+            (true, libc::ENOENT, "No such file"),
+        ] {
             let item = t.p("sshfs/notrash");
             match is_link {
                 true => symlink("x", &item).unwrap(),
@@ -5575,13 +5620,15 @@ pub mod tests {
             let mut r = test_runner(&shared, &ctx);
             let was = Ident::lstat(&item).unwrap();
             r.selected.insert(item.clone(), Some(was));
-            let refused = (item.clone(), libc::EACCES, NOTHING);
+            let refused = (item.clone(), error, NOTHING);
             ANSWERS.lock().unwrap().push(refused);
             r.delete_all(std::slice::from_ref(&item));
-            assert_eq!(exists_nofollow(&item), is_link);
-            let said: Vec<_> = r.st.errors.iter().map(|(_, why)| &**why).collect();
-            assert_eq!(said.len(), usize::from(is_link), "{said:?}");
-            assert!(said.iter().all(|why| why.contains("Permission denied")));
+            assert!(exists_nofollow(&item));
+            let [(_, why)] = &r.st.errors[..] else {
+                panic!("{:?}", r.st.errors);
+            };
+            assert!(why.contains(said), "{why}");
+            fs::remove_file(&item).unwrap();
         }
         // no name that an item had for a moment is remembered
         write(&t.p("sshfs/notrash"), "x");
@@ -6946,7 +6993,20 @@ pub mod tests {
         };
         const IO: &str = "Input/output error";
         for (what, error, done, left, messages) in [
-            ("refused", libc::EACCES, NOTHING, None, &[][..]),
+            (
+                "refused",
+                libc::EACCES,
+                NOTHING,
+                Some("old"),
+                &["Permission denied"][..],
+            ),
+            (
+                "no such",
+                libc::ENOENT,
+                NOTHING,
+                Some("old"),
+                &["No such file"],
+            ),
             ("unknown", libc::EIO, NOTHING, Some("old"), &[IO]),
             // it is done, and only the answer got lost
             ("done", libc::EIO, RENAMED, Some("old"), &[IO]),

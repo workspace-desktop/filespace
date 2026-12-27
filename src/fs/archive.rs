@@ -420,10 +420,14 @@ fn compress_with(
         let own = super::ops_ident::made_dir(&tmp).map_err(unusable)?;
         // (what the folder around it says about new ones can close it to the user, too)
         let (at, is_usable) = (inside(&own.0), super::trash::writable);
-        if !is_usable(&at) {
-            let _ = fs::set_permissions(&at, fs::Permissions::from_mode(0o700));
+        // (whether new files get its group)
+        let has_group = || own.0.metadata().map(|m| m.mode() & 0o2000);
+        let mut is_right = is_usable(&at);
+        if !is_right && let Ok(group) = has_group() {
+            let _ = fs::set_permissions(&at, fs::Permissions::from_mode(0o700 | group));
+            is_right = is_usable(&at) && has_group().is_ok_and(|now| now == group);
         }
-        if !is_usable(&at) {
+        if !is_right {
             let _ = fs::remove_dir(&tmp);
             return Err(unusable(ErrorKind::PermissionDenied.into()));
         }
@@ -449,14 +453,16 @@ fn compress_with(
             "{e}. 7-Zip needs one; choose another format or folder."
         ));
     }
-    // On a drive without permissions, others can put something into that folder, too. All that 7-Zip makes there has
-    // the name of the archive in front. The other programs make nothing by themselves, and `run_tool` removes their
-    // output, if it is still that one.
+    // On a drive without permissions, others can put something into that folder, too. All that 7-Zip makes there are
+    // files with the name of the archive, or with that and “.tmp”. The other programs make nothing by themselves, and
+    // `run_tool` removes their output, if it is still that one.
     let running = std::cell::Cell::new(0);
-    let is_ours = |p: &Path, _: &fs::Metadata| {
+    let is_ours = |p: &Path, now: &fs::Metadata| {
         let by_itself = plans[running.get()].stdout.is_none();
         let name = archive.file_name().unwrap_or_default().as_bytes();
-        by_itself && p.as_os_str().as_bytes().starts_with(name)
+        let more = p.as_os_str().as_bytes().strip_prefix(name);
+        let is_named = more.is_some_and(|more| more.is_empty() || more.starts_with(b".tmp"));
+        by_itself && now.is_file() && is_named
     };
     let clear = || {
         let Ok((folder, made)) = &own else {
@@ -482,7 +488,8 @@ fn compress_with(
         // (7-Zip has made it by itself)
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
         let placed = place_unique(&archive, dest_dir, dest_name, false);
-        if placed.is_err() && file_at(&archive) == Some(made) {
+        // (on sshfs, nothing tells whether it still is that one)
+        if placed.is_err() && !is_on_sshfs(&archive) && file_at(&archive) == Some(made) {
             let _ = fs::remove_file(&archive);
         }
         let placed = placed?;
@@ -503,7 +510,7 @@ fn compress_with(
     if let Ok((_, made)) = &own {
         remove_temp_dir(&tmp, *made, &is_ours);
     }
-    let left = own.is_ok() && fs::symlink_metadata(&tmp).is_ok();
+    let left = fs::symlink_metadata(&tmp).is_ok();
     // (errors are about the name that was asked for)
     let name = archive.file_name().unwrap_or(dest_name).to_string_lossy();
     result.map_err(|e| {
@@ -513,8 +520,11 @@ fn compress_with(
         };
         match left && e != CANCELED {
             true => {
-                let folder = tmp.file_name().unwrap_or_default().to_string_lossy();
-                format!("{e}. Something is left in the hidden folder “{folder}”")
+                let hidden = tmp.file_name().unwrap_or_default().to_string_lossy();
+                let place = own
+                    .as_ref()
+                    .map_or("under the hidden name", |_| "in the hidden folder");
+                format!("{e}. Something is left {place} “{hidden}”")
             }
             false => e,
         }
@@ -1550,6 +1560,34 @@ fn file_at(p: &Path) -> Option<FileId> {
     now.filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()))
 }
 
+/// Remove the open `file`, which seems to be the one at `out`. sshfs has a number for each name, and remembers for a
+/// while which file had it. Only ours is empty then, and sshfs has to ask the server what has a new name.
+fn remove_output(out: &Path, file: File) {
+    let on_sshfs = is_on_sshfs(out);
+    let is_empty = on_sshfs && file.set_len(0).is_ok();
+    // (a server only forgets a file that is closed)
+    drop(file);
+    if !on_sshfs {
+        let _ = fs::remove_file(out);
+        return;
+    }
+    let aside = super::ops::passing_name(out.parent().unwrap_or(out), out);
+    if !is_empty || fs::rename(out, &aside).is_err() {
+        return;
+    }
+    if super::ops_ident::look_anew(&aside).is_ok_and(|now| now.is_file() && now.len() == 0) {
+        let _ = fs::remove_file(&aside);
+    } else {
+        let _ = super::ops::give_back(&aside, out);
+    }
+}
+
+/// (Also if that can't be found out.)
+fn is_on_sshfs(p: &Path) -> bool {
+    let drive = super::ops_ident::LastLook::default().is_on_sshfs(p);
+    drive.unwrap_or(true)
+}
+
 /// Run one tool, and make the file for its output, if it gets one. Returns which one that is.
 fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<Option<FileId>, ToolErr> {
     let Some(out) = &plan.stdout else {
@@ -1565,10 +1603,11 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<Option<FileId>, ToolErr>
     // and doesn't count as what the program has made.
     let made = file.metadata().map(|m| (m.dev(), m.ino())).ok();
     let made = made.filter(|made| file_at(out) == Some(*made));
-    // (a server only forgets a file that is closed)
-    drop(file);
     if result.is_err() && made.is_some() {
-        let _ = fs::remove_file(out);
+        remove_output(out, file);
+    } else {
+        // (a server only forgets a file that is closed)
+        drop(file);
     }
     result?;
     made.map(Some)
@@ -2959,7 +2998,7 @@ mod tests {
         let mut tools = Tools {
             bsdtar: program(&d, "bsdtar", "echo part; exit 1"),
             sevenz: sevenz(
-                "before=$(ls -A \"${to%/*}\")\necho \"before: $before\" | tee \"$to\" > \"$to.other\"",
+                "before=$(ls -A \"${to%/*}\")\necho \"before: $before\" | tee \"$to\" > \"$to.tmp1\"",
             ),
             ..Default::default()
         };
@@ -2969,7 +3008,7 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(out.join("a.zip")).unwrap(), "before: \n");
         assert_eq!(names(&out), ["a.zip"]);
-        tools.sevenz = sevenz("echo part | tee \"$to\" > \"$to.other\"; exit 2");
+        tools.sevenz = sevenz("echo part | tee \"$to\" > \"$to.tmp1\"; exit 2");
         tools.bsdtar = program(&d, "bsdtar", "echo before: $(ls -A \"$d\"/out/.a.*)");
         assert_eq!(
             compress(&tools, ArchiveFormat::SevenZ, &no),
@@ -2997,16 +3036,21 @@ mod tests {
         assert!(names(&private).is_empty() && names(&d.join("moved")).is_empty());
         fs::remove_file(out.join(names(&out).iter().find(link).unwrap())).unwrap();
 
-        // Someone else puts a link in the place of the archive.
-        let taken = Err("a.zip: Another item has taken its place".into());
+        // Someone else puts a link in the place of the archive. It stays there, as 7-Zip makes none.
         tools.sevenz = sevenz("ln -s \"$d/file\" \"$to\"");
-        assert_eq!(compress(&tools, ArchiveFormat::Zip, &no), taken);
+        let error = compress(&tools, ArchiveFormat::Zip, &no).unwrap_err();
+        let hidden = names(&out).into_iter().find(|name| link(&name)).unwrap();
+        let taken =
+            "a.zip: Another item has taken its place. Something is left in the hidden folder";
+        assert_eq!(error, format!("{taken} “{hidden}”"));
+        assert_eq!(names(&out.join(&hidden)), ["archive.zip"]);
+        fs::remove_dir_all(out.join(hidden)).unwrap();
         assert_eq!(names(&out), ["a (2).zip", "a.zip"]);
 
         // It is canceled, and a server still makes files that the program had asked for.
         tools.sevenz = sevenz(
             "setsid sh -c 'while kill -0 $0; do :; done\n\
-             n=0; while [ $n -lt 300 ]; do : > \"$1.$n\" || exit; n=$((n+1)); done' \\\n\
+             n=0; while [ $n -lt 300 ]; do : > \"$1.tmp$n\" || exit; n=$((n+1)); done' \\\n\
              $$ \"$to\" 2> /dev/null &\n\
              echo part > \"$to\"; : > \"$d/started\"; sleep 60",
         );
@@ -3263,6 +3307,19 @@ mod tests {
             eprintln!("skipped: no ACLs on this file system");
             return;
         }
+        // new files get the group of the folder, if it says so
+        let zip = "stat -c %a \"$d\"/out/.a.* > \"$d/mode\"; echo new";
+        let tools = Tools {
+            zip: program(&d, "zip", zip),
+            ..Default::default()
+        };
+        for (mode, inside) in [(0o755, "700\n"), (0o2755, "2700\n")] {
+            fs::set_permissions(&out, fs::Permissions::from_mode(mode)).unwrap();
+            let sources = std::slice::from_ref(&file);
+            compress_with(&tools, sources, &out.join("a.zip"), ArchiveFormat::Zip, &no).unwrap();
+            assert_eq!(fs::read_to_string(d.join("mode")).unwrap(), inside);
+            fs::remove_file(out.join("a.zip")).unwrap();
+        }
         let mut made = vec![];
         for (name, tools) in each_alone(available_tools()) {
             for format in ArchiveFormat::ALL {
@@ -3305,8 +3362,10 @@ mod tests {
         );
         let second = program(&d, "zip", "touch \"$d/started\"; echo new");
         let sevenz = |end: &str| {
-            let script =
-                format!("{to}\necho new > \"$to\"; echo part > \"$to.tmp\"; {theirs}\n{end}");
+            let script = format!(
+                "{to}\necho new > \"$to\"; echo part > \"$to.tmp\"; {theirs}\n\
+                    echo old > \"$to.old\"; mkdir \"$to.tmp2\"; echo important > \"$to.tmp2/x\"\n{end}"
+            );
             program(&d, "7z", &script)
         };
         let compress = |tools: &Tools, cancel: &AtomicBool| {
@@ -3324,7 +3383,11 @@ mod tests {
             let all = names(&out);
             assert_eq!(all.len(), 1, "{all:?}");
             let folder = out.join(&all[0]);
-            let text = |name: &String| fs::read_to_string(folder.join(name)).unwrap();
+            let text = |name: &String| {
+                let item = folder.join(name);
+                let file = if item.is_dir() { item.join("x") } else { item };
+                fs::read_to_string(file).unwrap()
+            };
             let left: Vec<_> = names(&folder).iter().map(text).collect();
             fs::remove_dir_all(&folder).unwrap();
             (left, format!(" left in the hidden folder “{}”", all[0]))
@@ -3384,7 +3447,39 @@ mod tests {
                         .contains(" left in the hidden folder “.a.zip.")
                 );
             }
-            assert_eq!(left().0, ["more\n"], "{end}");
+            assert_eq!(left().0, ["old\n", "important\n", "more\n"], "{end}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// sshfs still knows the archive under its name after another computer has replaced it.
+    #[test]
+    fn what_has_replaced_an_archive_that_failed_stays() {
+        use crate::fs::ops_ident::tests::{OUTDATED, stand_in};
+        let d = fs::canonicalize(tmpdir("replaced")).unwrap();
+        for (kind, is_replaced) in [("ext4", false), ("fuse.sshfs", false), ("fuse.sshfs", true)] {
+            let dir = d.join(format!("{kind}-{is_replaced}"));
+            fs::create_dir(&dir).unwrap();
+            stand_in(dir.clone(), kind);
+            let [out, moved] = ["out", "moved"].map(|name| dir.join(name));
+            let mut script = "echo part".to_owned();
+            if is_replaced {
+                let [out, moved] = [&out, &moved].map(|p| p.display());
+                script += &format!("; mv '{out}' '{moved}'; echo theirs > '{out}'");
+                let outdated = (out.to_string().into(), moved.to_string().into(), 1);
+                OUTDATED.lock().unwrap().push(outdated);
+            }
+            script += "; exit 1";
+            let mut plan = Plan::new(&program(&d, "tool", &script).unwrap(), &[]);
+            plan.stdout = Some(out.clone());
+            assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
+            let left = names(&dir);
+            if is_replaced {
+                assert_eq!(left, ["moved", "out"]);
+                assert_eq!(fs::read_to_string(&out).unwrap(), "theirs\n");
+            } else {
+                assert_eq!(left, [""; 0], "{kind}");
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -3448,9 +3543,13 @@ mod tests {
                         let mut left = names(&out);
                         let hidden = left.remove(0);
                         let mut link = out.join(&hidden);
+                        let place = match has_folder {
+                            true => "in the hidden folder",
+                            false => "under the hidden name",
+                        };
+                        let said = format!(" left {place} “{hidden}”");
+                        assert!(error.ends_with(&said), "{name}: {error}");
                         if has_folder {
-                            let left = format!(" left in the hidden folder “{hidden}”");
-                            assert!(error.ends_with(&left), "{name}: {error}");
                             link.push(format!("archive{}", format.extension()));
                         }
                         assert_eq!(fs::read_link(&link).unwrap(), private);

@@ -29,6 +29,16 @@ pub struct Ident {
 }
 
 impl Ident {
+    /// For something that can't be told from others: no item has it.
+    pub const NONE: Ident = Ident {
+        dev: 0,
+        ino: 0,
+        is_dir: false,
+        mtime: 0,
+        mtime_nsec: 0,
+        size: 0,
+    };
+
     pub fn of(m: &fs::Metadata) -> Ident {
         Ident {
             dev: m.dev(),
@@ -978,8 +988,8 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     const DELETE_IN_IT: u32 = 0x40;
     // To read the attributes and the list, which everyone may, and to wait until something is saved.
     const ALWAYS: u32 = 0x8 | 0x80 | 0x2_0000 | 0x10_0000;
-    // To write the attributes, change the list and give it to somebody else, which its owner may.
-    const OF_THE_OWNER: u32 = 0x10 | 0x100 | 0x4_0000 | 0x8_0000;
+    // To write the attributes and change the list, which its owner may.
+    const OF_THE_OWNER: u32 = 0x10 | 0x100 | 0x4_0000;
     const BITS: u32 = READ | WRITE | RUN | DELETE_IN_IT;
     let number = |at: usize| Some(u32::from_be_bytes(*list.get(at..)?.first_chunk()?));
     // For the owner, the group and everyone. The first entry about a right counts.
@@ -1640,6 +1650,8 @@ pub mod tests {
             // others may change its permissions or its owner, or nobody may look at them
             (&with("A:0:GROUP@:40000"), 0o644, true),
             (&with("A:0:EVERYONE@:80000"), 0o644, true),
+            // (on Linux, not even its owner may give it away)
+            (&with("A:0:OWNER@:80000"), 0o644, true),
             (&with("D:0:EVERYONE@:20000"), 0o644, true),
             // or change its dates or attributes, which its owner may
             (&with("A:0:EVERYONE@:100"), 0o644, true),
