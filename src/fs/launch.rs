@@ -326,7 +326,8 @@ fn read_launcher(f: &std::fs::File, path: &Path) -> Option<Launcher> {
         command = format!("cd {} && {command}", word(&folder.to_string_lossy()));
     }
     // (to start it would wait for its drive as well)
-    find_in_path(words.first()?);
+    let from = folder.as_deref().unwrap_or(Path::new(""));
+    find_from(from, OsStr::new(words.first()?));
     (command.len() <= 5000).then_some(Launcher {
         entry,
         folder,
@@ -434,6 +435,13 @@ impl ApprovedPrograms {
         });
         let excess = self.0.len().saturating_sub(MAX_APPROVED);
         self.0.drain(..excess);
+    }
+
+    /// Ask about the file at `path` again. Returns whether it was remembered.
+    pub fn forget(&mut self, path: &Path) -> bool {
+        let before = self.0.len();
+        self.0.retain(|a| a.file.path != path);
+        self.0.len() < before
     }
 
     /// Three-way merge for `userdata.json` written by several windows: approvals either side
@@ -555,6 +563,9 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
     #[cfg(test)]
     tests::meanwhile(path);
     let now = || f.metadata().map_err(|e| e.to_string());
+    if ProgramStamp::new(path, &now()?) != asked.file {
+        return Err(CHANGED.into());
+    }
     let stamp = if asked.enable {
         let mode = m.permissions().mode();
         // Enabling execute must never activate dormant set-user-ID or set-group-ID bits.
@@ -571,10 +582,8 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
             return Err(CHANGED.into());
         }
         ProgramStamp::new(path, &now)
-    } else if ProgramStamp::new(path, &now()?) == asked.file {
-        asked.file.clone()
     } else {
-        return Err(CHANGED.into());
+        asked.file.clone()
     };
     let command = match asked.kind {
         // the very file that was checked, whatever `path` names by now
@@ -592,6 +601,8 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
             let mut cmd = Command::new(&command[0]);
             cmd.args(&command[1..]).current_dir(folder);
             let program = command[0].to_string_lossy();
+            // (to start it would wait for its drive)
+            find_at_once(folder, &command[0])?;
             spawn_command(cmd).map_err(|e| format!("{program}: {e}"))?;
         }
     }
@@ -847,21 +858,34 @@ pub fn spawn_command(mut cmd: Command) -> Result<(), String> {
 
 /// Find an executable by name in $PATH (or check an explicit path).
 pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    find_from(Path::new(""), OsStr::new(name))
+}
+
+/// [`find_in_path`] for a program that is started in `folder`.
+fn find_from(folder: &Path, name: &OsStr) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
-    if name.contains('/') {
-        let p = PathBuf::from(name);
+    if name.as_bytes().contains(&b'/') {
+        let p = folder.join(name);
         return is_executable(&p).then_some(p);
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
-        .map(|d| d.join(name))
+        .map(|d| folder.join(d).join(name))
         .find(|p| is_executable(p))
 }
 
 /// How long another program can take for an answer. (Tests start many at once.)
 const ANSWER_TIME: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 500 });
+
+/// Whether [`find_from`] finds the program. `Err` if that needs a drive that is gone, which must not
+/// hold up the window.
+fn find_at_once(folder: &Path, name: &OsStr) -> Result<bool, String> {
+    let (from, program) = (folder.to_owned(), name.to_owned());
+    let find = move |_: &Path| find_from(&from, &program).is_some();
+    Ok(super::mounts::look(&[folder.join(name)], find)? == [true])
+}
 
 /// Run a command with a timeout, returning trimmed stdout on success.
 fn run_capture(
@@ -1045,7 +1069,27 @@ const TERMINALS: &[&str] = &[
     "xterm",
 ];
 
+/// More that take a command after `-e`.
+const LIKE_XTERM: &[&str] = &[
+    "uxterm",
+    "lxterm",
+    "rxvt",
+    "urxvt",
+    "urxvtc",
+    "st",
+    "stterm",
+    "rio",
+    "cool-retro-term",
+    "qterminal",
+];
+
+/// The first terminal there is. One on a drive that is gone counts as none.
 fn detect_terminal() -> Option<Terminal> {
+    let found = super::mounts::look(&[PathBuf::from("terminal")], |_| find_terminal());
+    found.ok()?.pop()?
+}
+
+fn find_terminal() -> Option<Terminal> {
     if let Ok(t) = std::env::var("TERMINAL") {
         let base: Vec<String> = split_command(&t).unwrap_or_default();
         if let Some(prog) = base.first()
@@ -1070,14 +1114,18 @@ fn detect_terminal() -> Option<Terminal> {
 /// Cockpit knows to hand a command to, or else the one found.
 fn command_terminal(own: &str) -> Option<Terminal> {
     let own = split_command(own).ok().and_then(|v| v.into_iter().next());
-    let own = own.filter(|p| find_in_path(p).is_some()).map(|p| Terminal {
+    let own = own.map(|p| Terminal {
         kind: term_kind(&p),
         base: vec![p],
     });
-    match own {
-        Some(t) if t.kind != TermKind::Generic => Some(t),
-        _ => detect_terminal().or(own),
-    }
+    // (a template can also start a terminal through another program, such as `sh`)
+    let known = |t: &Terminal| {
+        let name = base_name(&t.base[0]);
+        t.kind != TermKind::Generic || TERMINALS.contains(&name) || LIKE_XTERM.contains(&name)
+    };
+    let there = |t: &Terminal| find_at_once(Path::new(""), OsStr::new(&t.base[0])) == Ok(true);
+    own.filter(|t| known(t) && there(t))
+        .or_else(detect_terminal)
 }
 
 /// Whether there is a terminal to run something in (see [`run`]).
@@ -2980,7 +3028,8 @@ mod tests {
 
     /// Stand in for a drive that is gone, which holds up whoever asks for something on it.
     pub(super) fn ask_drive(path: &Path) {
-        if path.components().any(|c| c.as_os_str() == "gone-drive") {
+        let link = path.ends_with("Game/link/start");
+        if link || path.components().any(|c| c.as_os_str() == "gone-drive") {
             std::thread::sleep(Duration::from_secs(8));
         }
     }
@@ -2989,18 +3038,25 @@ mod tests {
     fn a_launcher_never_waits_for_a_drive_that_is_gone() {
         let tmp = tempfile::tempdir().unwrap();
         let start = std::time::Instant::now();
+        let game = tmp.path().join("Game");
+        std::fs::create_dir(&game).unwrap();
+        // (a link to it, as the program finds it from its folder)
+        let link = format!("Exec=./link/start\nPath={}\n", game.display());
         for (name, rest) in [
-            ("folder.desktop", "Exec=game\nPath=/gone-drive\n"),
-            ("try.desktop", "Exec=game\nTryExec=/gone-drive/game\n"),
-            ("program.desktop", "Exec=/gone-drive/game\n"),
+            ("folder", "Exec=game\nPath=/gone-drive\n"),
+            ("try", "Exec=game\nTryExec=/gone-drive/game\n"),
+            ("program", "Exec=/gone-drive/game\n"),
+            ("link", &link),
         ] {
-            let path = tmp.path().join(name);
-            let text = "[Desktop Entry]\nType=Application\nName=Game\n";
-            std::fs::write(&path, format!("{text}{rest}")).unwrap();
+            let text = format!("[Desktop Entry]\nType=Application\nName=Game\n{rest}");
+            let path = tmp.path().join(format!("{name}.desktop"));
+            std::fs::write(&path, &text).unwrap();
             let error =
                 open_default(&path, &ApprovedPrograms::default(), true, "", drop).unwrap_err();
             assert!(error.contains("not responding"), "{name}: {error}");
-            // (it has gone since the question)
+            // It has gone since the question. (A path that didn't answer isn't asked again.)
+            let path = tmp.path().join(format!("{name}-later.desktop"));
+            std::fs::write(&path, &text).unwrap();
             let asked = Runnable {
                 file: ProgramStamp::new(&path, &path.metadata().unwrap()),
                 kind: Kind::Launcher("game".into()),
@@ -3012,31 +3068,59 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(8));
     }
 
-    /// Stand in for an editor: these files get another line right before they would run.
-    static MEANWHILE: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+    #[test]
+    fn a_program_never_waits_for_a_drive_that_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let path = tmp.path().join("script.sh");
+        std::fs::write(&path, "#!/gone-drive/python -u\n").unwrap();
+        let asked = Runnable {
+            file: ProgramStamp::new(&path, &path.metadata().unwrap()),
+            kind: Kind::Script,
+            enable: false,
+        };
+        let error = run(&asked, None).unwrap_err();
+        assert!(error.contains("not responding"), "{error}");
+        has_terminal("/gone-drive/kitty --directory {dir}");
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+
+    /// Stand in for another program: right before they would run, these files get another line, or
+    /// other permissions.
+    static MEANWHILE: Mutex<Vec<(PathBuf, Option<u32>)>> = Mutex::new(vec![]);
     pub(super) fn meanwhile(path: &Path) {
         use std::io::Write;
-        if MEANWHILE.lock().unwrap().iter().any(|p| p == path) {
-            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-            file.write_all(b"touch bad\n").unwrap();
+        let all = MEANWHILE.lock().unwrap();
+        match all.iter().rev().find(|(p, _)| p == path) {
+            Some((_, Some(mode))) => {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)).unwrap()
+            }
+            Some((_, None)) => {
+                let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b"touch bad\n").unwrap();
+            }
+            None => {}
         }
     }
 
     #[test]
     fn a_file_that_changes_right_before_it_runs_does_not_run() {
         let tmp = tempfile::tempdir().unwrap();
-        for (kind, enable, mode) in [
-            (Kind::Script, false, 0o755),
-            (Kind::Program, false, 0o755),
-            (Kind::Program, true, 0o644),
+        for (kind, enable, mode, other) in [
+            (Kind::Script, false, 0o755, None),
+            (Kind::Program, false, 0o755, None),
+            (Kind::Program, true, 0o644, None),
+            (Kind::Program, true, 0o644, Some(0o600)),
         ] {
             let path = tmp.path().join("script.sh");
             std::fs::write(&path, "#!/bin/sh\ntouch ran\n").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-            MEANWHILE.lock().unwrap().push(path.clone());
+            MEANWHILE.lock().unwrap().push((path.clone(), other));
             let file = ProgramStamp::new(&path, &path.metadata().unwrap());
             let asked = Runnable { file, kind, enable };
             assert!(run(&asked, None).unwrap_err().contains("changed"));
+            let now = path.metadata().unwrap().permissions().mode() & 0o7777;
+            assert_eq!(now, other.unwrap_or(mode));
         }
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
