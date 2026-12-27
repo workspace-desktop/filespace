@@ -198,7 +198,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         }
         let sortable = c.sort().is_some();
         if resp.hovered() && sortable {
-            painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), 6.0, theme.hover);
+            painter.rect_filled(r.shrink2(vec2(2.0, 3.0)), theme.round(6.0), theme.hover);
         }
         let resp = if sortable {
             resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -394,7 +394,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     ui,
                     tab,
                     e,
-                    (rect.shrink2(vec2(4.0, 1.0)), 6.0),
+                    (rect.shrink2(vec2(4.0, 1.0)), theme.round(6.0)),
                     look,
                     env.focused,
                     theme,
@@ -591,7 +591,7 @@ fn group_header(ui: &Ui, tab: &mut Tab, theme: &Theme, env: &ViewEnv, g: usize, 
     let resp = ui.interact(rect, Id::new(("group_hdr", tab.id, g)), Sense::click());
     let painter = ui.painter();
     if resp.hovered() {
-        painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), 6.0, theme.hover);
+        painter.rect_filled(rect.shrink2(vec2(4.0, 1.0)), theme.round(6.0), theme.hover);
     }
     let caret = if collapsed {
         egui_phosphor::regular::CARET_RIGHT

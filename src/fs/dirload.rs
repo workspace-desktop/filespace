@@ -819,7 +819,8 @@ fn entry_from_dirent(de: &std::fs::DirEntry, rel_parent: Option<&str>) -> Option
 
 // ------------------------------------------------------------------------------ watching
 
-fn relevant(ev: &notify::Event) -> bool {
+/// Whether something changed, rather than was read.
+pub fn relevant(ev: &notify::Event) -> bool {
     use notify::EventKind;
     use notify::event::{AccessKind, AccessMode};
     match ev.kind {

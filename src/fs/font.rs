@@ -2,16 +2,56 @@
 use std::{
     io::Read,
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 const LIMIT: usize = 32 * 1024 * 1024;
+/// The preview helper draws the specimen of a font when it is asked for a picture of this size.
+pub const WIDTH: u32 = 1400;
+const HEIGHT: u32 = 820;
 pub struct Specimen {
     pub family: String,
     pub style: String,
     pub glyphs: u16,
     pub image: egui::ColorImage,
 }
+pub fn is_font(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    ext.is_some_and(|ext| {
+        ["otf", "ttf", "woff"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+/// Whether the preview helper is asked for a specimen, and not for a picture.
+pub fn is_specimen(path: &Path, width: u32) -> bool {
+    width == WIDTH && is_font(path)
+}
 pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
+    let (family, style, glyphs) = describe(&read(path)?)?;
+    // A letter can be built from others in a way that takes any amount of time and memory.
+    let image = match crate::ui::preload::shared() {
+        Some(helper) => {
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            let stopped = || cancel.load(Ordering::Relaxed);
+            helper.decoded(path, mtime, WIDTH, stopped)?.0
+        }
+        None => draw_file(path, cancel)?,
+    };
+    Ok(Specimen {
+        family,
+        style,
+        glyphs,
+        image,
+    })
+}
+/// The picture of a specimen, drawn in this process.
+pub fn draw_file(path: &Path, cancel: &AtomicBool) -> Result<egui::ColorImage, String> {
+    draw(read(path)?, cancel)
+}
+fn read(path: &Path) -> Result<Vec<u8>, String> {
     let mut data = Vec::new();
     super::launch::open_regular_file(path)
         .map_err(|e| e.to_string())?
@@ -27,7 +67,7 @@ pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
     if data.starts_with(b"wOF2") {
         return Err("WOFF2 is not supported yet; use the OTF, TTF or WOFF version".into());
     }
-    render(data, cancel)
+    Ok(data)
 }
 fn u32be(data: &[u8], offset: usize) -> Result<usize, String> {
     Ok(u32::from_be_bytes(
@@ -103,6 +143,60 @@ fn unpack_woff(data: &[u8]) -> Result<Vec<u8>, String> {
         return Err("Incorrect WOFF font size".into());
     }
     Ok(out)
+}
+fn parse(data: &[u8]) -> Result<ttf_parser::Face<'_>, String> {
+    ttf_parser::Face::parse(data, 0).map_err(|e| format!("Cannot read font: {e:?}"))
+}
+/// The family, the style and how many glyphs there are. Reads only the two tables with that: some of
+/// the others can keep `parse` busy for minutes.
+fn describe(data: &[u8]) -> Result<(String, String, u16), String> {
+    use ttf_parser::{RawFace, Tag, maxp, name, name_id};
+    let font = RawFace::parse(data, 0).map_err(|e| format!("Cannot read font: {e:?}"))?;
+    let table = |tag| font.table(Tag::from_bytes(tag));
+    let sizes = table(b"maxp").and_then(maxp::Table::parse);
+    let glyphs = sizes.ok_or("Cannot read font")?.number_of_glyphs.get();
+    let names = table(b"name").and_then(name::Table::parse);
+    let names = names.unwrap_or_default().names;
+    // (there can be 65,535 names of 64 KB each)
+    let name = |id| {
+        names
+            .into_iter()
+            .filter(|n| n.name_id == id && n.is_unicode())
+            .find_map(|n| {
+                let units = n.name.as_chunks().0.iter().copied();
+                char::decode_utf16(units.map(u16::from_be_bytes))
+                    .take(200)
+                    .collect::<Result<String, _>>()
+                    .ok()
+            })
+    };
+    let family = name(name_id::TYPOGRAPHIC_FAMILY)
+        .or_else(|| name(name_id::FAMILY))
+        .unwrap_or("Font preview".into());
+    let style = name(name_id::TYPOGRAPHIC_SUBFAMILY)
+        .or_else(|| name(name_id::SUBFAMILY))
+        .unwrap_or_default();
+    Ok((family, style, glyphs))
+}
+/// Hide the letters that are SVG documents, so that the plain ones are drawn that a font has beside
+/// them. usvg would read such a document like any other: it can show files of the user, or lead usvg
+/// around in circles.
+fn hide_svg_letters(data: &mut [u8]) {
+    // (a collection starts with the places of its fonts)
+    let first = match data.starts_with(b"ttcf") {
+        true => u32be(data, 12).unwrap_or(0),
+        false => 0,
+    };
+    let Some(font) = data.get_mut(first..).filter(|font| font.len() > 12) else {
+        return;
+    };
+    let (head, tables) = font.split_at_mut(12);
+    let count = u16::from_be_bytes([head[4], head[5]]);
+    for table in tables.as_chunks_mut::<16>().0.iter_mut().take(count.into()) {
+        if table.starts_with(b"SVG ") {
+            table[..4].copy_from_slice(b"SVG!"); // (they stay in order)
+        }
+    }
 }
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -240,25 +334,14 @@ fn cmap_samples(
     }
     Ok(chars)
 }
-fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
+fn draw(mut data: Vec<u8>, cancel: &AtomicBool) -> Result<egui::ColorImage, String> {
     use resvg::{tiny_skia, usvg};
+    use usvg::fontdb;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("Cannot read font: {e:?}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id)
-            .find_map(|n| n.to_string())
-    };
-    let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
-        .unwrap_or("Font preview".into());
-    let style = name(ttf_parser::name_id::TYPOGRAPHIC_SUBFAMILY)
-        .or_else(|| name(ttf_parser::name_id::SUBFAMILY))
-        .unwrap_or_default();
-    let glyphs = face.number_of_glyphs();
+    hide_svg_letters(&mut data);
+    let face = parse(&data)?;
     let cost = cmap_cost(&face)?;
     let latin = "AaBbCc".chars().all(|c| face.glyph_index(c).is_some());
     let samples: Vec<(u32, u32, String)> = if latin {
@@ -293,17 +376,21 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
             })
             .collect()
     };
-    let mut db = usvg::fontdb::Database::new();
-    db.load_font_data(data);
-    let render_family = db
-        .faces()
-        .next()
-        .and_then(|f| f.families.first())
-        .map(|f| f.0.clone())
-        .ok_or("No usable font face")?;
+    // Only the first font of a collection, whatever it calls itself.
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fontdb::FaceInfo {
+        id: fontdb::ID::dummy(),
+        source: fontdb::Source::Binary(Arc::new(data)),
+        index: 0,
+        families: vec![("specimen".into(), fontdb::Language::English_UnitedStates)],
+        post_script_name: String::new(),
+        style: fontdb::Style::Normal,
+        weight: fontdb::Weight::NORMAL,
+        stretch: fontdb::Stretch::Normal,
+        monospaced: false,
+    });
     let mut svg = format!(
-        "<svg xmlns='http://www.w3.org/2000/svg' width='1400' height='820'><g fill='white' font-family='{}'>",
-        xml(&render_family)
+        "<svg xmlns='http://www.w3.org/2000/svg' width='{WIDTH}' height='{HEIGHT}'><g fill='white' font-family='specimen'>"
     );
     for (size, y, text) in samples {
         svg.push_str(&format!(
@@ -313,14 +400,15 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
     }
     svg.push_str("</g></svg>");
     let options = usvg::Options {
-        fontdb: std::sync::Arc::new(db),
+        fontdb: Arc::new(db),
         ..Default::default()
     };
     let tree = usvg::Tree::from_str(&svg, &options).map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Cancelled".into());
     }
-    let mut pixels = tiny_skia::Pixmap::new(1400, 820).ok_or("Could not allocate font preview")?;
+    let mut pixels =
+        tiny_skia::Pixmap::new(WIDTH, HEIGHT).ok_or("Could not allocate font preview")?;
     resvg::render(
         &tree,
         tiny_skia::Transform::identity(),
@@ -329,12 +417,11 @@ fn render(data: Vec<u8>, cancel: &AtomicBool) -> Result<Specimen, String> {
     if !pixels.data().chunks_exact(4).any(|p| p[3] > 0) {
         return Err("This font has no renderable outlines".into());
     }
-    Ok(Specimen {
-        family,
-        style,
-        glyphs,
-        image: egui::ColorImage::from_rgba_premultiplied([1400, 820], pixels.data()),
-    })
+    let size = [WIDTH as usize, HEIGHT as usize];
+    Ok(egui::ColorImage::from_rgba_premultiplied(
+        size,
+        pixels.data(),
+    ))
 }
 
 #[cfg(test)]
@@ -391,15 +478,14 @@ mod tests {
     fn compressed_woff_renders_same_specimen_as_sfnt() {
         let data = fixture();
         let cancel = AtomicBool::new(false);
-        let original = render(data.clone(), &cancel).unwrap();
-        let restored = render(unpack_woff(&woff(&data)).unwrap(), &cancel).unwrap();
-        assert_eq!(original.family, restored.family);
-        assert_eq!(original.glyphs, restored.glyphs);
-        assert_eq!(original.image.pixels, restored.image.pixels);
-        assert!(original.image.pixels.iter().any(|p| p.a() > 0));
+        let restored = unpack_woff(&woff(&data)).unwrap();
+        assert_eq!(describe(&data), describe(&restored));
+        let [original, restored] = [data, restored].map(|data| draw(data, &cancel).unwrap());
+        assert_eq!(original.pixels, restored.pixels);
+        assert!(original.pixels.iter().any(|p| p.a() > 0));
     }
     #[test]
-    fn rejects_bad_woff_and_cancelled_render() {
+    fn rejects_bad_woff_and_cancelled_draw() {
         let mut data = woff(&fixture());
         assert!(unpack_woff(&data[..43]).is_err());
         data[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -407,8 +493,8 @@ mod tests {
         let mut data = woff(&fixture());
         data[48..52].copy_from_slice(&0u32.to_be_bytes());
         assert!(unpack_woff(&data).is_err());
-        assert!(render(fixture(), &AtomicBool::new(true)).is_err());
-        assert!(render(vec![0; 100], &AtomicBool::new(false)).is_err());
+        assert!(draw(fixture(), &AtomicBool::new(true)).is_err());
+        assert!(draw(vec![0; 100], &AtomicBool::new(false)).is_err());
     }
     /// The fixture font with its `cmap` replaced by `records` copies of one subtable.
     fn with_cmap(records: u16, subtable: &[u8]) -> Vec<u8> {
@@ -451,7 +537,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         // One format 12 group covering almost all of u32: walking it would take billions of steps.
         let start = std::time::Instant::now();
-        let _ = render(
+        let _ = draw(
             with_cmap(1, &groups(12, &[(0x100, 0xFFFF_FFF0, 1)])),
             &cancel,
         );
@@ -461,10 +547,10 @@ mod tests {
             .map(|i| (0x1000_0000 + i * 2, 0x1000_0000 + i * 2, 1))
             .collect();
         assert!(
-            render(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex"))
+            draw(with_cmap(1, &groups(13, &many)), &cancel).is_err_and(|e| e.contains("complex"))
         );
         let one = groups(12, &[(0x100, 0x200, 1)]);
-        assert!(render(with_cmap(65, &one), &cancel).is_err_and(|e| e.contains("complex")));
+        assert!(draw(with_cmap(65, &one), &cancel).is_err_and(|e| e.contains("complex")));
     }
     #[test]
     fn supplementary_private_use_font_still_previews() {
@@ -476,7 +562,7 @@ mod tests {
             .0;
         for (records, code) in [(1, 0xF0001), (4, 0x100001), (5, 0xF0001), (64, 0x100001)] {
             let font = with_cmap(records, &groups(12, &[(code, code, glyph.into())]));
-            render(font, &AtomicBool::new(false))
+            draw(font, &AtomicBool::new(false))
                 .unwrap_or_else(|e| panic!("{records} records, U+{code:X}: {e}"));
         }
     }
@@ -500,12 +586,222 @@ mod tests {
                 ],
             ),
         );
-        let specimen = render(font, &AtomicBool::new(false)).unwrap();
-        let expected = render(
+        let specimen = draw(font, &AtomicBool::new(false)).unwrap();
+        let expected = draw(
             with_cmap(1, &groups(12, &[(0xE0A0, 0xE0A0, glyph)])),
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert_eq!(specimen.image.pixels, expected.image.pixels);
+        assert_eq!(specimen.pixels, expected.pixels);
+    }
+
+    /// The fixture font with this table, for the place `at` of a file.
+    fn with_table(tag: &[u8; 4], table: Vec<u8>, at: usize) -> Vec<u8> {
+        let font = fixture();
+        let count = u16::from_be_bytes([font[4], font[5]]);
+        let mut tables = vec![(tag.to_vec(), table)];
+        for record in font[12..].as_chunks::<16>().0.iter().take(count.into()) {
+            let [start, length] = [8, 12].map(|at| u32be(record, at).unwrap());
+            if !record.starts_with(tag) {
+                tables.push((record[..4].to_vec(), font[start..start + length].to_vec()));
+            }
+        }
+        tables.sort();
+        let count = (tables.len() as u16).to_be_bytes();
+        let mut out = [&font[..4], &count, &[0; 6]].concat();
+        let start = at + out.len() + 16 * tables.len();
+        let mut contents = Vec::new();
+        for (tag, table) in tables {
+            let place = [0, start + contents.len(), table.len()].map(|n| (n as u32).to_be_bytes());
+            out.extend(tag.into_iter().chain(place.concat()));
+            contents.extend(table);
+            contents.resize(contents.len().next_multiple_of(4), 0);
+        }
+        out.extend(contents);
+        out
+    }
+    fn letter_a() -> u16 {
+        let font = fixture();
+        parse(&font).unwrap().glyph_index('A').unwrap().0
+    }
+    #[test]
+    fn letters_that_are_svg_documents_are_not_drawn() {
+        let document =
+            b"<svg xmlns='http://www.w3.org/2000/svg'><path d='M0 0h999v-999h-999z'/></svg>";
+        let letter = letter_a().to_be_bytes();
+        let list = [&[0, 1][..], &letter, &letter, &14u32.to_be_bytes()].concat();
+        let length = (document.len() as u32).to_be_bytes();
+        let table = [
+            &[0, 0, 0, 0, 0, 10, 0, 0, 0, 0],
+            &list[..],
+            &length,
+            document,
+        ]
+        .concat();
+        let collection = [
+            b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10",
+            &with_table(b"SVG ", table.clone(), 16)[..],
+        ];
+        let cancel = AtomicBool::new(false);
+        let plain = draw(fixture(), &cancel).unwrap();
+        for font in [with_table(b"SVG ", table, 0), collection.concat()] {
+            assert_eq!(describe(&font), describe(&fixture()));
+            assert_eq!(draw(font, &cancel).unwrap().pixels, plain.pixels);
+        }
+        // Whatever is cut off, this doesn't fail.
+        for length in 0..40 {
+            for start in [&b"ttcf"[..], &[0, 1, 0, 0, 0xFF, 0xFF], &[0xFF; 40]] {
+                let mut data = start.to_vec();
+                data.resize(length, 0xFF);
+                hide_svg_letters(&mut data);
+            }
+        }
+    }
+    /// 40,000 groups of letters that share 60 KB of settings, without the one that is looked for.
+    fn groups_with_long_settings() -> Vec<u8> {
+        const GROUPS: usize = 40_000;
+        const SETTINGS: usize = 60_000;
+        let number = |n: usize| [&[29][..], &(n as u32).to_be_bytes()].concat();
+        let list = 26; // where the list of groups is, and the settings behind it
+        let settings = list + 5 + (GROUPS + 1) * 4 + GROUPS * 11;
+        let mut table = vec![2, 0, 5, 0, 13];
+        table.extend([number(22), vec![17], number(list), vec![12, 36]].concat());
+        table.extend([0; 8]); // no shared parts and no letters
+        table.extend((GROUPS as u32).to_be_bytes());
+        table.push(4);
+        for group in 0..=GROUPS {
+            table.extend((1 + group as u32 * 11).to_be_bytes());
+        }
+        let group = [number(SETTINGS), number(settings), vec![18]].concat();
+        table.extend(group.repeat(GROUPS));
+        assert_eq!(table.len(), settings);
+        table.resize(settings + SETTINGS, 0);
+        with_table(b"CFF2", table, 0)
+    }
+    /// As many names as there can be, all with the same 64 KB, which end in half a letter.
+    fn endless_names(id: u16) -> Vec<u8> {
+        let mut table = [0, u16::MAX, 0].map(u16::to_be_bytes).concat();
+        let record = [3, 1, 0x409, id, u16::MAX - 1, 0].map(u16::to_be_bytes);
+        table.extend(record.concat().repeat(u16::MAX.into()));
+        table.extend([0, b'n'].repeat(usize::from(u16::MAX / 2) - 1));
+        table.extend([0xD8, 0]);
+        with_table(b"name", table, 0)
+    }
+    /// Cockpit reads the name itself.
+    #[test]
+    fn the_name_of_a_hostile_font_is_found_quickly() {
+        let (family, style, glyphs) = describe(&fixture()).unwrap();
+        let long = "n".repeat(200);
+        for (font, names) in [
+            (groups_with_long_settings(), [&*family, &*style]),
+            (endless_names(1), [&*long, ""]),
+            (endless_names(17), ["Font preview", &*long]),
+            (endless_names(9), ["Font preview", ""]),
+        ] {
+            let start = std::time::Instant::now();
+            let found = describe(&font).unwrap();
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            assert_eq!((names, glyphs), ([&*found.0, &*found.1], found.2));
+        }
+        // Names that can't be read don't hide the others.
+        let name = |text: &[u8]| {
+            let mut table = [0, 3, 42].map(u16::to_be_bytes).concat();
+            let mut names = Vec::new();
+            for (platform, name) in [(1, &b"Macintosh "[..]), (3, &[0xD8, 0]), (3, text)] {
+                let [length, start] = [name, &names].map(|bytes| bytes.len() as u16);
+                let record = [platform, platform / 3, 0, 1, length, start];
+                table.extend(record.map(u16::to_be_bytes).concat());
+                names.extend(name);
+            }
+            table.extend(names);
+            describe(&with_table(b"name", table, 0)).unwrap().0
+        };
+        assert_eq!(name(&[0, b'O', 0xD8, 0x3D, 0xDE, 0x00, 0]), "O\u{1F600}");
+        assert_eq!(name(&[0, b'O', 0xDE, 0x00]), "Font preview");
+        // Without a list of its letters it isn't a font.
+        assert!(describe(&with_table(b"maxp", Vec::new(), 0)).is_err());
+    }
+    /// An "A" of 60 layers, each of which shows the next one twice.
+    fn endless() -> Vec<u8> {
+        const LAYERS: usize = 60;
+        let mut table = vec![0; 34];
+        table[1] = 1; // version
+        table[17] = 34; // where the list of letters is
+        table.extend([0, 0, 0, 1]);
+        table.extend(letter_a().to_be_bytes());
+        table.extend(10u32.to_be_bytes());
+        for _ in 0..LAYERS {
+            table.extend([32, 0, 0, 8, 3, 0, 0, 8]);
+        }
+        table.extend([2, 0, 0, 0x40, 0]); // a color
+        with_table(b"COLR", table, 0)
+    }
+    /// This test would end with Cockpit if that drew the letters itself.
+    #[test]
+    fn only_a_font_in_its_own_size_is_a_specimen() {
+        for (name, width, is_one) in [
+            ("a.TTF", WIDTH, true),
+            ("a.ttf", 64, false),
+            ("a.png", WIDTH, false),
+        ] {
+            assert_eq!(is_specimen(name.as_ref(), width), is_one, "{name} {width}");
+        }
+    }
+
+    #[test]
+    fn a_hostile_font_only_fails() {
+        use crate::ui::preload::helper_pid;
+        const DIR: &str = "COCKPIT_TEST_FONTS";
+        let Some(dir) = std::env::var_os(DIR).map(std::path::PathBuf::from) else {
+            let tmp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::font::tests::a_hostile_font_only_fails",
+                    "--nocapture",
+                ])
+                .env(DIR, tmp.path())
+                .env("COCKPIT_PRELOAD_HELPER", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        // The helper has this limit, too, instead of its own of gigabytes.
+        let limit = libc::rlimit {
+            rlim_cur: 600 << 20,
+            rlim_max: 600 << 20,
+        };
+        // SAFETY: only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_DATA, &limit) }, 0);
+        let [good, bad] = ["good.ttf", "bad.TTF"].map(|name| dir.join(name));
+        std::fs::write(&good, fixture()).unwrap();
+        std::fs::write(&bad, endless()).unwrap();
+        let cancel = AtomicBool::new(false);
+        let font = load(&good, &cancel).unwrap();
+        assert_eq!(font.image, draw(fixture(), &cancel).unwrap());
+        assert!(!font.family.is_empty() && font.glyphs > 100);
+        let helper = helper_pid();
+        assert!(helper.is_some());
+        // Another file with the same name and date, which has a name but can't be drawn.
+        let date = std::fs::metadata(&good).unwrap().modified().unwrap();
+        let mut other = fixture();
+        let head = other.windows(4).position(|tag| tag == b"head").unwrap();
+        other[head] = b'x';
+        for (font, is_drawn) in [(other, false), (fixture(), true)] {
+            std::fs::write(&good, font).unwrap();
+            let file = std::fs::File::options().write(true).open(&good).unwrap();
+            file.set_modified(date).unwrap();
+            assert_eq!(load(&good, &cancel).is_ok(), is_drawn);
+        }
+        assert_eq!(helper_pid(), helper);
+        let failed = load(&bad, &cancel).err();
+        println!("{failed:?}");
+        assert!(failed.is_some());
+        assert!(load(&good, &cancel).is_ok() && helper_pid() != helper);
+        assert_eq!(
+            load(&good, &AtomicBool::new(true)).err().as_deref(),
+            Some("Cancelled")
+        );
     }
 }

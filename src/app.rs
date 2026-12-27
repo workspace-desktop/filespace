@@ -2829,14 +2829,16 @@ impl CockpitApp {
                         (ui.available_width() - 320.0 - if insp_right { 264.0 } else { 0.0 })
                             .max(0.0),
                     )
-                    .frame(
-                        egui::Frame::new()
-                            .fill(sh.theme.surface)
-                            .corner_radius(corners_at(&ctx, true, false, true, false)),
-                    )
+                    .frame(egui::Frame::new())
                     .show(ui, |ui| {
                         side_header(ui, &mut sh, Side::Sidebar);
-                        ui::sidebar::show(ui, &mut sh, ws)
+                        // On Workspace a border can go all around it, below the header.
+                        let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
+                        egui::Frame::new()
+                            .fill(part.map_or(sh.theme.surface, |part| part.flat))
+                            .stroke(part.map(|part| part.border).unwrap_or_default())
+                            .corner_radius(corners_at(&ctx, false, false, true, false))
+                            .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws))
                     });
                 sizes.0 = Some(r.response.rect.width());
             }
@@ -3199,7 +3201,7 @@ impl CockpitApp {
                                 theme.separator
                             },
                         ))
-                        .corner_radius(6)
+                        .corner_radius(theme.round(6.0))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
@@ -3412,7 +3414,7 @@ impl eframe::App for CockpitApp {
                     egui::Frame::new()
                         .fill(self.theme.popup)
                         .stroke(egui::Stroke::new(1., self.theme.separator))
-                        .corner_radius(6)
+                        .corner_radius(self.theme.round(6.0))
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {
