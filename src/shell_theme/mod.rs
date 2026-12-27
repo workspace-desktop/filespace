@@ -27,6 +27,9 @@ const LAUNCHER_ROW: &str = "window.theshell-launcher > list > row:hover";
 /// Tenths of the usual color for what is chosen. With less it could hardly be seen.
 const FAINTEST: u8 = 2;
 
+/// The least contrast of what is chosen to what is below it.
+const SEEN: f32 = 1.05;
+
 /// How those look before a theme changes them, like the style sheets of Workspace's programs.
 /// Cockpit gives the names with `--cockpit` their values.
 static STOCK: LazyLock<Sheet> = LazyLock::new(|| {
@@ -372,7 +375,42 @@ impl ShellTheme {
             };
             let mut shares = (FAINTEST..=10).rev().map(|tenths| share(color, tenths));
             let strongest = shares.find(can_be_read);
-            strongest.unwrap_or_else(|| share(color, FAINTEST))
+            strongest.ok_or_else(|| share(color, FAINTEST))
+        };
+        // All the colors that something can be on.
+        let mut seen_on = Vec::new();
+        for (look, below) in [
+            (&window, view),
+            (&title, back),
+            (&sidebar, back),
+            (&card, back),
+            (&menu, base),
+            (&card, color32(menu.flat())),
+        ] {
+            let flat = on(look.flat(), below);
+            for (look, below) in [(look, below), (&field, flat)] {
+                seen_on.extend(look.colors().map(|color| on(color, below)));
+            }
+        }
+        seen_on.sort_unstable_by_key(|color| color.to_array());
+        seen_on.dedup();
+        // What is chosen has the color of the accent, unless a part has that too: then it is darker or lighter there.
+        let mark = |own: Color32, below: &[Color32], seen_on: &[Color32]| {
+            let is_seen = |color: &Color32| {
+                let on_it = |below: &Color32| contrast(on(rgba(*color), *below), *below) >= SEEN;
+                seen_on.iter().all(on_it)
+            };
+            let away = if dark { Color32::BLACK } else { Color32::WHITE };
+            let others = [away, text].map(|color| color.gamma_multiply(0.3));
+            let colors = [own].into_iter().chain(others);
+            let colors: Vec<_> = colors.map(|color| faint(color, below)).collect();
+            let mut readable = colors.iter().flatten();
+            // (at least it can be read)
+            let color = readable
+                .clone()
+                .find(|color| is_seen(color))
+                .or(readable.next());
+            color.copied().unwrap_or_else(|| share(own, FAINTEST))
         };
         // Much is drawn flat in a share of the text color.
         const SHARES: usize = 100;
@@ -385,7 +423,8 @@ impl ShellTheme {
         };
         // Even the row of the stock look can hide the text on a part that the theme has changed.
         let row = |theme: &Contract, part: &str, below: &[Color32]| {
-            faint(color32(look(theme, part, below, 4.5).flat()), below)
+            let color = color32(look(theme, part, below, 4.5).flat());
+            faint(color, below).unwrap_or_else(|faintest| faintest)
         };
         // The text on a main button may differ, as long as it can be read there.
         let main = |theme: &Contract| {
@@ -409,6 +448,13 @@ impl ShellTheme {
             })
             .unwrap_or_else(|| (main(&stock), label(accent, 3.0)));
         let [main, main_hovered] = main.map(|look| Part::new(accent, look));
+        let sidebar_row_chosen = {
+            // The list of pages in the options has it too.
+            let below = [sidebar_back, menu_back];
+            let own = row(windows, &format!("{SIDEBAR} > list > row:selected"), &below);
+            let sidebar = sidebar.colors().map(|color| on(color, back));
+            mark(own, &below, &sidebar.collect::<Vec<_>>())
+        };
         let mut parts = Parts {
             window: part(window, None),
             surface: part(sidebar.clone().without_edges(), Some(back)),
@@ -438,19 +484,14 @@ impl ShellTheme {
                 &format!("{SIDEBAR} > list > row:hover"),
                 &[sidebar_back],
             ),
-            sidebar_row_chosen: row(
-                windows,
-                &format!("{SIDEBAR} > list > row:selected"),
-                // The list of pages in the options has it too.
-                &[sidebar_back, menu_back],
-            ),
+            sidebar_row_chosen,
             menu_row_hovered: row(
                 &themed,
                 &format!("{MENU} > button.menu-item:hover"),
                 &[menu_back],
             ),
             menu_line: color32(themed.look(&format!("{MENU} > separator")).flat()),
-            chosen_text: faint(chosen, &all_backs),
+            chosen_text: mark(chosen, &all_backs, &seen_on),
             menu: part(menu, None),
         };
         // Its border tells a button in the accent color that the pointer is on it.
@@ -471,7 +512,10 @@ impl ShellTheme {
         theme.selection_text = unlike(text, &mut borders);
         theme.text_dim = readable(mix(text, back, 0.45), &all_backs, text);
         theme.hover = row(&themed, LAUNCHER_ROW, &surfaces);
-        theme.selection = faint(chosen, &surfaces);
+        theme.selection = mark(chosen, &surfaces, &seen_on);
+        if seen_on.iter().any(|below| contrast(accent, *below) < 1.2) {
+            theme.cursor = text;
+        }
         let line = windows.look(&format!("{WINDOW} > separator.settings-split-sep"));
         theme.separator = on(line.flat(), back);
         theme.on_accent = on_accent;
@@ -487,6 +531,8 @@ impl ShellTheme {
             &mut theme.alt_row,
             &mut theme.selection,
             &mut theme.separator,
+            // (the button of a question about something that can't be undone)
+            &mut theme.error,
         ] {
             if taken.contains(flat) {
                 *flat = unlike(*flat, &mut taken);
@@ -538,11 +584,27 @@ fn unlike(color: Color32, taken: &mut Vec<Color32>) -> Color32 {
     color
 }
 
-/// The color of `look` on `below` where `text` is the hardest to read.
+/// A color that makes `text` at least as hard to read as `look` on `below` does anywhere, also with something
+/// see-through on both. So it has the most (or the least) red, green and blue of a gradient, wherever each of
+/// them is: with green on it, another place can be the hardest than without.
 fn hardest(text: Color32, look: &Look, below: Color32) -> Color32 {
-    let colors = look.colors().map(|color| on(color, below));
-    let hardest = colors.min_by(|a, b| contrast(text, *a).total_cmp(&contrast(text, *b)));
-    hardest.unwrap_or(below)
+    let (mut least, mut most) = ([u8::MAX; 3], [0; 3]);
+    for color in look.colors() {
+        let [r, g, b, _] = on(color, below).to_array();
+        for (i, channel) in [r, g, b].into_iter().enumerate() {
+            least[i] = least[i].min(channel);
+            most[i] = most[i].max(channel);
+        }
+    }
+    let [least, most] = [least, most].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    if luminance(text) >= luminance(most) {
+        most
+    } else if luminance(text) <= luminance(least) {
+        least
+    } else {
+        // (it may be as bright as the text somewhere)
+        text
+    }
 }
 
 fn hex(color: Color32) -> String {
@@ -975,6 +1037,91 @@ mod tests {
             let chosen = on(rgba(theme.chosen_text()), below);
             assert!(contrast(theme.text, chosen) >= 4.5, "{chosen:?}");
             assert!(contrast(chosen, below) > 1.05, "{chosen:?} is seen");
+        }
+    }
+
+    /// With the selection on it, another place of a gradient can be the hardest to read.
+    #[test]
+    fn chosen_text_can_be_read_all_over_a_gradient() {
+        // (white text is harder to read on the first color, but not with the accent on it)
+        let gradients = [
+            ("#00ff00", "#e60000", "#008000"),
+            ("#00ffff", "#a818f0", "#007878"),
+        ];
+        let parts = ["entry", ".theshell-menu", ".theshell-settings"];
+        for (part, (accent, from, to)) in parts.iter().flat_map(|part| gradients.map(|g| (part, g)))
+        {
+            let css = format!(
+                ":root {{ --theshell-accent: {accent}; }}
+                .theshell-settings {{ color: #ffffff; }}
+                .theshell-settings {part}, {part} {{
+                    background: linear-gradient(to right, {from} 10%, {to} 30%);
+                }}"
+            );
+            let theme = ShellTheme::parse(&css).theme(true, BLUE);
+            let parts = theme.parts.as_ref().unwrap();
+            for part in [&parts.window, &parts.menu, &parts.card] {
+                let backs = part.look.colors().map(|color| on(color, theme.bg));
+                for back in backs.collect::<Vec<_>>() {
+                    let chosen = on(rgba(theme.selection), back);
+                    assert!(contrast(theme.text, chosen) >= 4.5, "{chosen:?}, {css}");
+                    for field in parts.field.look.colors() {
+                        let field = on(field, back);
+                        let chosen = on(rgba(theme.chosen_text()), field);
+                        assert!(contrast(theme.text, chosen) >= 4.5, "{chosen:?}, {css}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_chosen_is_seen_on_the_color_of_the_accent() {
+        for (dark, accent, text, others) in [
+            (true, "#555555", "#ffffff", ""),
+            (true, "#555555", "#ffffff", "entry { background: #000000; }"),
+            (false, "#aaaaaa", "#000000", ""),
+            (
+                false,
+                "#aaaaaa",
+                "#000000",
+                "entry { background: #ffffff; }",
+            ),
+        ] {
+            let css = format!(
+                ":root {{ --theshell-accent: {accent}; }}
+                .theshell-settings, .settings-sidebar, entry {{ background: {accent}; color: {text}; }}
+                .settings-sidebar > list > row:selected {{ background: {accent}; }}
+                {others}"
+            );
+            let theme = ShellTheme::parse(&css).theme(dark, BLUE);
+            assert_eq!(hex(theme.accent), accent);
+            assert!(contrast(theme.bg, theme.accent) < 1.02);
+            let side = theme.parts.as_ref().unwrap().sidebar.look.flat();
+            let side = on(side, theme.bg);
+            let row = on(rgba(theme.chosen_row()), side);
+            assert!(contrast(row, side) >= SEEN && contrast(theme.text, row) >= 4.5);
+            let field = theme.parts.as_ref().unwrap().field.look.flat();
+            let field = on(field, theme.bg);
+            for (chosen, back) in [(theme.selection, theme.bg), (theme.chosen_text(), field)] {
+                let chosen = on(rgba(chosen), back);
+                assert!(contrast(chosen, back) >= SEEN, "{chosen:?}, {css}");
+                assert!(contrast(theme.text, chosen) >= 4.5, "{chosen:?}, {css}");
+            }
+            for back in [theme.bg, field] {
+                assert!(contrast(theme.cursor, back) >= 1.2, "{css}");
+            }
+            assert!(contrast(theme.cursor_label(), theme.cursor) >= 4.5, "{css}");
+        }
+        // Usually, it all has that color.
+        for (dark, name) in [true, false]
+            .into_iter()
+            .flat_map(|dark| ACCENTS.map(|name| (dark, name)))
+        {
+            let [r, g, b] = crate::desktop::gnome_accent(name).unwrap();
+            let theme = ShellTheme::parse("").theme(dark, Color32::from_rgb(r, g, b));
+            assert_eq!(theme.cursor, theme.accent, "{name}");
+            assert_eq!(theme.cursor_label(), theme.on_accent, "{name}");
         }
     }
 

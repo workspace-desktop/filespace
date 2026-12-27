@@ -197,7 +197,8 @@ fn confirm(
 ) -> bool {
     let theme = sh.theme.clone();
     let destructive = is_destructive(title, then);
-    let entered = enter && !palette::take_key(ctx, Key::Enter).is_empty();
+    // (held on from before the question, it is no answer)
+    let entered = enter && palette::take_press(ctx, Key::Enter);
     let escape = !palette::take_key(ctx, Key::Escape).is_empty();
     if escape {
         return false;

@@ -9,16 +9,22 @@ use egui::{Event, PointerButton, pos2};
 impl DropView {
     /// Click on `pos` at each of `times`, in seconds.
     fn click(&mut self, pos: Pos2, times: &[f64]) {
-        for time in times {
-            self.time = Some(*time);
-            self.frame(vec![Event::PointerMoved(pos), press(pos, true)]);
-            self.frame(vec![press(pos, false)]);
-        }
+        self.click_with(Modifiers::NONE, pos, times);
     }
 
     fn click_with(&mut self, modifiers: Modifiers, pos: Pos2, times: &[f64]) {
         self.frame(vec![Event::ModifiersChanged(modifiers)]);
-        self.click(pos, times);
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        for time in times {
+            self.time = Some(*time);
+            self.frame(vec![Event::PointerMoved(pos), button(true)]);
+            self.frame(vec![button(false)]);
+        }
         self.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
     }
 
@@ -101,6 +107,11 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     view.click(on_file, &[100.1]);
     view.opened(&[]);
     assert_eq!(view.tab.selection, [file.clone()].into());
+    // two places on the same one
+    let (left, right) = (on_file - egui::vec2(9., 0.), on_file + egui::vec2(9., 0.));
+    view.click(left, &[150.]);
+    view.click(right, &[150.1]);
+    view.opened(&[]);
     // more than two clicks
     view.click(on_file, &[200., 200.1, 200.2, 200.3, 200.4]);
     view.opened(&[&file]);
@@ -120,6 +131,7 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     for (time, button) in [
         (353., PointerButton::Middle),
         (356., PointerButton::Secondary),
+        (359., PointerButton::Extra1),
     ] {
         view.click(on_file, &[time]);
         view.time = Some(time + 0.1);
@@ -135,12 +147,26 @@ fn only_the_second_click_on_the_same_item_opens_it() {
         view.opened(&[]);
     }
     // a click elsewhere in the window between two clicks
-    view.click(on_file, &[360.]);
-    view.click(pos2(1000., 10.), &[360.1]);
-    view.click(on_file, &[360.2]);
+    view.click(on_file, &[363.]);
+    view.click(pos2(1000., 10.), &[363.1]);
+    view.click(on_file, &[363.2]);
     view.opened(&[]);
-    view.click(on_file, &[360.3]);
+    view.click(on_file, &[363.3]);
     view.opened(&[&file]);
+    // or at the same place, but in another tab
+    let mut other = Tab::new(view.tab.location.clone(), Default::default());
+    other.prefs.mode = ViewMode::List;
+    view.click(on_file, &[366.]);
+    std::mem::swap(&mut view.tab, &mut other);
+    let above = view.tab.location.clone();
+    view.show(&above, &[&folder, &file]);
+    view.frame(vec![]);
+    assert!(view.row(&file).contains(on_file));
+    view.click(on_file, &[366.1]);
+    std::mem::swap(&mut view.tab, &mut other);
+    view.frame(vec![]);
+    view.click(on_file, &[366.2]);
+    view.opened(&[]);
 
     // Folders open with one click. A click right after that is for what they show there.
     view.cfg.click_mode = ClickMode::SingleFolders;
@@ -220,5 +246,178 @@ fn a_window_that_was_busy_gets_both_clicks_at_once() {
         view.time = Some(1200.);
         view.frame([last, last, first].into_iter().flat_map(click).collect());
         view.opened(&[&folder]);
+        // or between the last row and the background
+        let edge = [lower.bottom() - 1., lower.bottom() + 1.].map(|y| pos2(x, y));
+        view.time = Some(1300.);
+        view.frame([on_folder, edge[0], edge[1]].map(click).concat());
+        view.opened(&[]);
+        assert!(view.tab.selection.is_empty(), "{mode:?}");
+        view.time = Some(1400.);
+        view.frame([on_folder, edge[1], edge[1]].map(click).concat());
+        view.opened(&[Path::new("..")]);
+    }
+}
+
+#[test]
+fn a_file_that_comes_under_a_double_click_is_not_opened() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let new = view.tab.location.join("aa");
+        std::fs::write(&new, "").unwrap();
+        let pos = view.row(&file).center();
+        let click = [press(pos, true), press(pos, false)];
+        view.time = Some(100.);
+        // it is there before the clicks are looked at
+        super::drop_tests::fill(&mut view.tab, &[&folder, &new, &file]);
+        view.frame([&[Event::PointerMoved(pos)], &click[..], &click].concat());
+        view.opened(&[]);
+        assert!(view.row(&new).contains(pos), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_drag_between_two_clicks_is_none_of_them() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        let pos = view.row(&file).center();
+        let aside = pos + egui::vec2(9., 0.);
+        let click = [press(pos, true), press(pos, false)];
+        let drag = [
+            Event::PointerMoved(aside),
+            press(aside, true),
+            Event::PointerMoved(pos),
+            press(pos, false),
+        ];
+        let all = [&[Event::PointerMoved(pos)], &click[..], &drag, &click].concat();
+        view.time = Some(100.);
+        view.frame(all);
+        view.opened(&[]);
+    }
+}
+
+#[test]
+fn a_click_with_another_button_is_none_for_the_item() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let (on_folder, on_file) = (view.row(&folder).center(), view.row(&file).center());
+        let click = |pos, button| {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            [Event::PointerMoved(pos), button(true), button(false)]
+        };
+        for (time, other) in [(100., PointerButton::Middle), (200., PointerButton::Extra1)] {
+            // all in one frame, on two items or on the same one
+            for (time, first) in [(time, on_folder), (time + 10., on_file)] {
+                view.time = Some(time);
+                let clicks = [click(first, PointerButton::Primary), click(on_file, other)];
+                view.frame(clicks.concat());
+                view.actions.clear(); // (the middle button opens another tab)
+                view.click(on_file, &[time + 0.1]);
+                view.opened(&[]);
+                view.click(on_file, &[time + 0.2]);
+                view.opened(&[&file]);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_pointer_may_go_on_after_a_click() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let (row, on_folder) = (view.row(&file), view.row(&folder).center());
+        let on_file = pos2(row.left() + 16., row.center().y);
+        let further = on_file + egui::vec2(20., 0.);
+        assert!(row.contains(further), "{mode:?}");
+        let click = [press(on_file, true), press(on_file, false)];
+        // (also to another item: each click has a pass of its own, see `Presses`)
+        for (time, end) in [(100., further), (200., on_folder)] {
+            for both in [true, false] {
+                let time = time + if both { 0. } else { 50. };
+                view.time = Some(time);
+                let to = |pos| vec![Event::PointerMoved(pos)];
+                let first = [to(on_file), click.to_vec()].concat();
+                let mut second = [click.to_vec(), to(end)].concat();
+                if both {
+                    second.splice(..0, first);
+                } else {
+                    view.frame(first);
+                    view.time = Some(time + 0.1);
+                }
+                view.frame(second);
+                view.opened(&[&file]);
+            }
+        }
+    }
+}
+
+#[test]
+fn ctrl_counts_as_it_was_at_the_click() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        let pos = view.row(&file).center();
+        for (start, modifiers, opens) in [
+            (100., Modifiers::CTRL, false),
+            (110., Modifiers::SHIFT, false),
+            (120., Modifiers::NONE, true),
+        ] {
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            // it is pressed, or let go, before the frame ends
+            let (held, after) = match opens {
+                true => (Modifiers::NONE, Modifiers::CTRL),
+                false => (modifiers, Modifiers::NONE),
+            };
+            for time in [start, start + 0.35] {
+                view.time = Some(time);
+                view.frame(vec![
+                    Event::ModifiersChanged(held),
+                    Event::PointerMoved(pos),
+                ]);
+                view.frame(vec![button(true)]);
+                view.frame(vec![button(false), Event::ModifiersChanged(after)]);
+            }
+            let expected: &[&Path] = if opens { &[&file] } else { &[] };
+            view.opened(expected);
+            view.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        }
+        // all of them in one frame: the second one tells
+        const PLAIN: Modifiers = Modifiers::NONE;
+        for (time, held, opens) in [
+            (130., vec![PLAIN, Modifiers::CTRL, PLAIN], false),
+            (140., vec![PLAIN, PLAIN, Modifiers::CTRL], true),
+            (150., vec![Modifiers::SHIFT, PLAIN], true),
+        ] {
+            let button = |pressed, modifiers| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            let clicks = held
+                .iter()
+                .map(|held| [button(true, *held), button(false, *held)]);
+            view.time = Some(time);
+            view.frame(clicks.flatten().collect());
+            let expected: &[&Path] = if opens { &[&file] } else { &[] };
+            view.opened(expected);
+        }
+        // nor does the folder above open like that
+        let below = pos2(300., 500.);
+        view.click_with(Modifiers::CTRL, below, &[200., 200.1]);
+        view.opened(&[]);
     }
 }

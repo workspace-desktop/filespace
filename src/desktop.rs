@@ -863,16 +863,19 @@ fn watch_loop(
         Desktop::Gnome | Desktop::Workspace | Desktop::Other => &[
             "org.gnome.desktop.interface",
             "org.gnome.desktop.wm.preferences",
+            "org.gnome.desktop.peripherals.mouse",
         ],
         Desktop::Cinnamon => &[
             "org.gnome.desktop.interface",
             "org.cinnamon.desktop.interface",
             "org.cinnamon.desktop.wm.preferences",
+            "org.cinnamon.desktop.peripherals.mouse",
         ],
         Desktop::Mate => &[
             "org.gnome.desktop.interface",
             "org.mate.interface",
             "org.mate.Marco.general",
+            "org.mate.peripherals-mouse",
         ],
         _ => &[],
     };
