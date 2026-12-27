@@ -3884,45 +3884,60 @@ fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Whether hard links on the FUSE drive with the folder of `file` do what POSIX says, so that [`remove_old_name`] can go by
 /// them. With sshfs, that is up to the server: on Windows, a rename to another name of the same file removes the
-/// first name, and Macs make a second name of the file that a link leads to, not of the link. This is tried with
-/// hidden files of our own. Without an answer, it says no.
+/// first name, and Macs make a second name of the file that a link leads to, not of the link. This is tried in a
+/// hidden folder of our own. Without an answer, it says no.
 fn has_usual_links(file: &Path) -> bool {
     /// When it was tried, how long that took, and what came out.
     type Known = (Instant, Duration, bool);
     static KNOWN: LazyLock<Mutex<HashMap<(u64, PathBuf), Known>>> = LazyLock::new(Mutex::default);
     let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let dir = file.parent().unwrap_or(Path::new("/"));
-    let Ok(drive) = fs::metadata(dir) else {
-        return false;
-    };
-    // (the stand-ins for drives in tests are folders of the same one)
-    let dir_in_test = if cfg!(test) { dir } else { Path::new("") };
-    let key = (drive.dev(), dir_in_test.to_path_buf());
-    // Another drive can get the same number later, so this isn't used for long.
+    // (A server can have a drive of another kind in any folder. Without a number for the mount, which can be another one
+    // by the next time, it is tried each time.)
+    let key = ident::mount_number(dir).map(|mount| (mount, dir.to_path_buf()));
     let is_new = |(at, took, _): &Known| at.elapsed() < (*took * 20).max(Duration::from_secs(10));
-    if let Some((.., is_usual)) = known().get(&key).filter(|known| is_new(known)) {
+    if let Some(key) = &key
+        && let Some((.., is_usual)) = known().get(key).filter(|known| is_new(known))
+    {
         return *is_usual;
     }
     let start = Instant::now();
-    let names = [(); 4].map(|()| passing_name(dir, file));
-    let [first, second, link_to_it, link_again] = &names;
+    let own = passing_name(dir, Path::new("links"));
+    if fs::DirBuilder::new().mode(0o700).create(&own).is_err() {
+        return false;
+    }
+    // (in the order in which they are removed: with an option of sshfs, a link without its file can't be)
+    let names = ["link again", "link", "second", "first"].map(|name| own.join(name));
+    let [link_again, link_to_it, second, first] = &names;
+    // (what has something in it isn't from here)
+    let is_ours = |m: &fs::Metadata| m.is_symlink() || m.is_file() && m.len() == 0;
+    let remove = |name: &PathBuf| match fs::symlink_metadata(name)? {
+        now if is_ours(&now) => fs::remove_file(name),
+        _ => Err(ErrorKind::AlreadyExists.into()),
+    };
     let try_out = || -> io::Result<bool> {
+        File::create_new(first)?;
+        #[cfg(test)]
+        tests::meanwhile(first, first);
         link(first, second)?;
         rename_over(first, second)?;
         // (nothing should have happened, so both names are still there)
-        fs::remove_file(first)?;
-        std::os::unix::fs::symlink(second.file_name().unwrap_or_default(), link_to_it)?;
+        remove(first)?;
+        std::os::unix::fs::symlink("second", link_to_it)?;
         link(link_to_it, link_again)?;
         Ok(fs::symlink_metadata(link_again)?.is_symlink())
     };
-    if File::create_new(first).is_err() {
-        return false;
-    }
     let is_usual = try_out().unwrap_or(false);
     for name in &names {
-        let _ = fs::remove_file(name);
+        // (one can be there although the drive said no when it was made)
+        let _ = remove(name);
     }
-    known().insert(key, (Instant::now(), start.elapsed(), is_usual));
+    let _ = fs::remove_dir(&own);
+    if let Some(key) = key {
+        let mut known = known();
+        known.retain(|_, known| is_new(known));
+        known.insert(key, (Instant::now(), start.elapsed(), is_usual));
+    }
     is_usual
 }
 
@@ -6660,8 +6675,11 @@ pub mod tests {
     pub(in crate::fs) static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
     pub(super) fn meanwhile(from: &Path, to: &Path) {
         let mut all = MEANWHILE.lock().unwrap();
-        // (or in a folder, whatever the name there)
-        let is_there = |p: &PathBuf| p == from || Some(&**p) == from.parent();
+        // (or in a folder, whatever the name there, or in the one for a trial of links in it)
+        let is_there = |p: &PathBuf| {
+            let trial = from.parent().filter(|dir| is_temp_name(dir));
+            p == from || [from.parent(), trial.and_then(Path::parent)].contains(&Some(&**p))
+        };
         if let Some((_, text)) = all.iter_mut().find(|(p, _)| is_there(p)) {
             if text.is_empty() {
                 fs::remove_file(from).unwrap();
@@ -6686,7 +6704,7 @@ pub mod tests {
             return None;
         }
         let done = fs::canonicalize(from).and_then(|file| fs::hard_link(file, to));
-        if done.is_ok() && !is_temp_name(to) {
+        if done.is_ok() && !is_temp_name(to) && !to.parent().is_some_and(is_temp_name) {
             fs::remove_file(to).unwrap();
             symlink(from, to).unwrap();
         }
@@ -6740,6 +6758,21 @@ pub mod tests {
             }
             assert_eq!(has_usual_links(&dir.join("a")), is_usual);
         }
+        // What another program saves in the place of a file for that stays.
+        let dir = t.p("busy");
+        fs::create_dir(&dir).unwrap();
+        MEANWHILE.lock().unwrap().push((dir.clone(), "new".into()));
+        has_usual_links(&dir.join("a"));
+        let in_dir = |dir: &Path| -> Vec<_> {
+            let all = fs::read_dir(dir).unwrap();
+            all.map(|e| e.unwrap().path()).collect()
+        };
+        let [own] = &in_dir(&dir)[..] else { panic!() };
+        let left: Vec<_> = in_dir(own).iter().map(|p| read(p)).collect();
+        assert!(
+            !left.is_empty() && left.iter().all(|text| text == "new"),
+            "{left:?}"
+        );
     }
 
     #[test]
