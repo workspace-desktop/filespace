@@ -1,4 +1,5 @@
 //! Cockpit's own file icons, in the style of its folder icon.
+use crate::fs::archive::numbered_part;
 use crate::model::{Entry, EntryKind};
 use egui_phosphor::regular as ph;
 use std::ffi::OsStr;
@@ -82,7 +83,8 @@ impl FileIcon {
                 if stem.is_empty() {
                     return None;
                 }
-                return Self::of_ext(lower(ext, &mut buffer));
+                let part = || numbered_part(name).map(|_| Self::Archive);
+                return Self::of_ext(lower(ext, &mut buffer)).or_else(part);
             }
         };
         Some(icon)
@@ -323,6 +325,8 @@ mod tests {
             ("song.xm", FileIcon::Audio),
             ("Game.AppImage", FileIcon::App),
             ("arch.iso", FileIcon::Disk),
+            ("Photos.ZIP.001", FileIcon::Archive),
+            ("notes.txt.001", FileIcon::File),
             ("hello.eml", FileIcon::Mail),
             ("something.unheard-of", FileIcon::File),
             ("something", FileIcon::File),

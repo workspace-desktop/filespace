@@ -884,13 +884,17 @@ fn extended_preview(path: &Path, mime: &str, cancel: &AtomicBool) -> Option<Cont
             MediaKind::Audio
         }));
     }
+    // (one part alone can't be listed)
+    let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+    let part = name.is_some_and(|n| crate::fs::archive::numbered_part(n).is_some());
     let (title, result, thumbnail) = if mime == "application/pdf" || ext == "pdf" {
         (
             "PDF · text from the first 10 pages",
             crate::fs::preview::pdf(path, cancel),
             thumbnail,
         )
-    } else if crate::fs::archive::is_archive(path) || matches!(ext.as_str(), "jar" | "apk" | "epub")
+    } else if (crate::fs::archive::is_archive(path) && !part)
+        || matches!(ext.as_str(), "jar" | "apk" | "epub")
     {
         (
             "Archive contents",

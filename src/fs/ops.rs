@@ -271,7 +271,7 @@ const AUTO_EXPIRE: Duration = Duration::from_secs(6);
 /// Minimum interval between progress publications (~30 Hz).
 const FLUSH_INTERVAL: Duration = Duration::from_millis(33);
 const COPY_BUF: usize = 1 << 20;
-const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
+pub(super) const CHANGED_MSG: &str = "This item changed since it was selected; skipped";
 const REPLACED: &str = "Another program has replaced the copy while it was being made";
 const CHANGED_UNDO_MSG: &str = "This item changed after the operation; Undo left it alone";
 
@@ -707,6 +707,10 @@ fn what(paths: &[PathBuf]) -> String {
     }
 }
 
+fn extracting(archives: &[PathBuf]) -> String {
+    format!("Extracting {}", what(archives))
+}
+
 fn title_for(task: &Task, undo: bool) -> String {
     let t = match task {
         Task::Req(r) => match r {
@@ -731,7 +735,7 @@ fn title_for(task: &Task, undo: bool) -> String {
             OpRequest::FromTemplate { template, .. } => {
                 format!("Creating “{}”", display_name(template))
             }
-            OpRequest::Extract { archives, .. } => format!("Extracting {}", what(archives)),
+            OpRequest::Extract { archives, .. } => extracting(archives),
             OpRequest::Convert { jobs } => match jobs.as_slice() {
                 [one] => format!("Converting “{}”", display_name(&one.source)),
                 many => format!("Converting {} files", many.len()),
@@ -2318,7 +2322,7 @@ impl<'a> Runner<'a> {
             }
             if rel.as_os_str().is_empty() {
                 match ident::made_dir(dst) {
-                    Ok(id) => man.folder = Some(id),
+                    Ok((_, id)) => man.folder = Some(id),
                     Err(e) => {
                         self.io_err(src, &e);
                         return (false, false);
@@ -3276,6 +3280,9 @@ impl<'a> Runner<'a> {
                 dest_dir.display()
             ));
         }
+        // (it asks the files, which can take long)
+        let archives = archive::one_per_set(archives.to_vec());
+        self.st.title = extracting(&archives);
         self.st.total_items += archives.len() as u64;
         let sizes: Vec<u64> = archives
             .iter()
@@ -3294,7 +3301,8 @@ impl<'a> Runner<'a> {
             if self.verify(a, false) {
                 // the job's cancel flag is the tool runner's: canceling kills the running tool
                 let cancel = self.cancel.clone();
-                match archive::extract(a, dest_dir, &cancel) {
+                let chosen = self.selected.get(a).copied().flatten();
+                match archive::extract(a, chosen, dest_dir, &cancel) {
                     Ok(p) => self.note_produced(p),
                     Err(_) if self.canceled() => break,
                     Err(e) => self.err(a, e),
@@ -7988,7 +7996,7 @@ pub mod tests {
         write(&theirs.join("sub/f"), "keep");
         assert!(ident::made_dir(&theirs).is_err()); // (not empty: not the one just created)
         fs::create_dir(&tmp).unwrap();
-        let id = ident::made_dir(&tmp).unwrap();
+        let (_, id) = ident::made_dir(&tmp).unwrap();
         write(&tmp.join("ro/f"), "ours");
         fs::set_permissions(tmp.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
         // something else has the name now
@@ -8275,6 +8283,43 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert_eq!(d.state, JobState::Completed);
         assert!(!t.p("out/Pack").exists());
         assert!(dest.exists());
+    }
+
+    #[test]
+    fn several_parts_of_an_archive_are_one() {
+        let Some(format) = archive_format() else {
+            return;
+        };
+        let t = TempDir::new("arcparts");
+        write(&t.p("one.txt"), "1");
+        fs::create_dir(t.p("out")).unwrap();
+        let mut s = svc();
+        let whole = t.p(&format!("set{}", format.extension()));
+        let compress = OpRequest::Compress {
+            sources: vec![t.p("one.txt")],
+            dest: whole.clone(),
+            format,
+        };
+        assert_eq!(run(&mut s, compress).state, JobState::Completed);
+        let bytes = fs::read(&whole).unwrap();
+        let (one, two) = bytes.split_at(bytes.len() / 2);
+        let parts = [("001", one), ("002", two)].map(|(n, bytes)| {
+            let part = t.p(&format!("set{}.{n}", format.extension()));
+            fs::write(&part, bytes).unwrap();
+            part
+        });
+        let d = run(
+            &mut s,
+            OpRequest::Extract {
+                archives: parts.to_vec(),
+                dest_dir: t.p("out"),
+            },
+        );
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(d.created, vec![t.p("out/one.txt")]);
+        assert_eq!((d.status.total_items, d.status.done_items), (1, 1));
+        let title = format!("Extracting “{}”", display_name(&parts[0]));
+        assert_eq!(d.status.title, title);
     }
 
     #[test]

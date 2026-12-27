@@ -246,15 +246,16 @@ pub(super) fn mount_inside(root: &Path, mounts: &[PathBuf]) -> Option<PathBuf> {
     mounts.iter().find(|m| m.starts_with(root)).cloned()
 }
 
-/// Identity (device, inode) of the folder just created at `p`. In a folder others can write to,
-/// something else could have taken the name already: only an empty folder can be ours. Whatever
-/// it is, it must not be used if this fails.
-pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
+/// The folder just created at `p`, opened, and its identity (device, inode). In a folder others can
+/// write to, something else could have taken the name already: only an empty folder can be ours.
+/// Whatever it is, it must not be used if this fails.
+pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
     let (dir, inside) = pin_dir(p)?;
     if fs::read_dir(&inside)?.next().is_some() {
         return Err(io::Error::other(TAKEN));
     }
-    dir.metadata().map(|m| (m.dev(), m.ino()))
+    let m = dir.metadata()?;
+    Ok((dir, (m.dev(), m.ino())))
 }
 
 /// Delete the folder `p` with everything in it, but only if it is the folder `expected` (device,
@@ -964,6 +965,19 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
 const ACL: &CStr = c"system.posix_acl_access";
 const DEFAULT_ACL: &CStr = c"system.posix_acl_default";
 
+/// The access ACL of an open file, if it has more access rules than its permission bits.
+pub fn access_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
+    read_acl(file, ACL)
+}
+
+fn read_acl(f: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
+    match get(XEnd::Fd(f.as_raw_fd()), name) {
+        Ok(acl) => Ok(Some(acl)),
+        Err(e) if no_acl(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Who may do what with a file or folder: permission bits, the group they mean, and access control
 /// lists.
 #[derive(Clone, Debug, PartialEq)]
@@ -978,17 +992,12 @@ pub struct Access {
 
 impl Access {
     pub fn of(f: &File) -> io::Result<Access> {
-        let read = |name| match get(XEnd::Fd(f.as_raw_fd()), name) {
-            Ok(v) => Ok(Some(v)),
-            Err(e) if no_acl(&e) => Ok(None),
-            Err(e) => Err(e),
-        };
         let meta = f.metadata()?;
         Ok(Access {
             mode: meta.mode() & 0o7777,
             group: Some(meta.gid()),
-            acl: read(ACL)?,
-            default_acl: read(DEFAULT_ACL)?,
+            acl: access_acl(f)?,
+            default_acl: read_acl(f, DEFAULT_ACL)?,
         })
     }
 
@@ -1089,6 +1098,18 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
     let c = cpath(p)?;
     let n = CString::new(name).unwrap();
     get(XEnd::Path(&c), &n)
+}
+
+/// An ACL with these entries (tag, permission bits, user or group).
+#[cfg(test)]
+pub fn acl_for_test(entries: &[(u16, u16, u32)]) -> Vec<u8> {
+    let mut v = 2u32.to_le_bytes().to_vec();
+    for (tag, perm, id) in entries {
+        v.extend(tag.to_le_bytes());
+        v.extend(perm.to_le_bytes());
+        v.extend(id.to_le_bytes());
+    }
+    v
 }
 
 #[cfg(test)]
@@ -1344,16 +1365,6 @@ pub mod tests {
         assert_eq!(error.kind(), ErrorKind::NotFound);
     }
 
-    fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
-        let mut v = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in entries {
-            v.extend(tag.to_le_bytes());
-            v.extend(perm.to_le_bytes());
-            v.extend(id.to_le_bytes());
-        }
-        v
-    }
-
     #[test]
     fn a_copy_is_told_from_another_file_as_well_as_the_drive_can() {
         let temp = tempfile::tempdir().unwrap();
@@ -1449,7 +1460,7 @@ pub mod tests {
         assert_eq!(mode(&d), 0o754);
 
         // the owning group is denied, one user may read: the mode alone (0640) hides that
-        let named = acl(&[
+        let named = acl_for_test(&[
             (1, 6, ANY),
             (2, 4, 65534),
             (4, 0, ANY),
