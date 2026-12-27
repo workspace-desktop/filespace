@@ -777,6 +777,8 @@ pub fn written(file: &File) -> io::Result<()> {
     }
 }
 
+const NOT_CHECKED: &str = "It can't be checked whether the drive took everything";
+
 /// The same for what other programs write to a drive. Some of them (bsdtar, unzip) don't look whether a file
 /// could be closed, and say that all went well.
 pub struct WriteCheck {
@@ -836,7 +838,7 @@ impl WriteCheck {
         // With sshfs, the error is gone. But where something didn't fit, this doesn't either.
         let mut data = vec![0; 256 << 10];
         File::open("/dev/urandom")?.read_exact(&mut data)?;
-        let mut result = Ok(());
+        let mut result = Err(io::Error::other(NOT_CHECKED));
         for folder in folders {
             let p = super::ops::temp_name(folder, "room".as_ref());
             #[cfg(not(test))]
@@ -1656,9 +1658,9 @@ pub mod tests {
         }
     }
 
-    /// Whether it is can't be seen where the user may only make folders.
+    /// Whether it is full can't be seen where the user may only make folders.
     #[test]
-    fn a_drive_that_takes_no_files_does_not_count_as_full() {
+    fn a_drive_that_takes_no_test_file_is_an_error() {
         let dir = std::env::temp_dir().join(format!("cockpit-no-files-{}", std::process::id()));
         let inner = dir.join("extracted");
         fs::create_dir_all(&inner).unwrap();
@@ -1666,13 +1668,23 @@ pub mod tests {
         fill(&inner);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
         let check = |folders: &[&Path]| WriteCheck::start(&dir).unwrap().finish(folders);
-        assert!(check(&[&dir]).is_ok());
-        // (but it can be seen in the folder that was made; root may make files in both)
-        let full = check(&[&dir, &inner]).map_err(|e| e.raw_os_error());
+        // (root may make files everywhere)
         let is_root = File::create_new(dir.join("file")).is_ok();
+        let not_checked = |folders: &[&Path]| {
+            let error = check(folders).map_err(|e| e.to_string());
+            assert!(is_root || error == Err(NOT_CHECKED.into()), "{error:?}");
+        };
+        not_checked(&[&dir]);
+        // it can be seen in the folder that was made
+        let full = check(&[&dir, &inner]).map_err(|e| e.raw_os_error());
         assert!(is_root || full == Err(Some(libc::ENOSPC)), "{full:?}");
         assert!(fs::read_dir(&inner).unwrap().next().is_none());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        // (unless the archive has closed that, too)
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+        not_checked(&[&dir, &inner]);
+        for folder in [&dir, &inner] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
