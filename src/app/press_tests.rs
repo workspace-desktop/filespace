@@ -1153,6 +1153,8 @@ fn a_key_after_those_for_a_field_is_typed_there() {
             screen.frame(open);
             let mut keys = key(Key::Delete, Modifiers::NONE);
             keys.push(Event::Text("t".into()));
+            keys.extend(key(Key::Delete, Modifiers::NONE));
+            keys.push(Event::Text("y".into()));
             screen.frame(keys);
             screen.frame(vec![Event::Text("x".into())]);
             let tab = screen.app.ws.tab();
@@ -1165,7 +1167,7 @@ fn a_key_after_those_for_a_field_is_typed_there() {
                 ("path", path),
             ];
             for (field, text) in typed {
-                let expected = if field == name { "tx" } else { "" };
+                let expected = if field == name { "tyx" } else { "" };
                 assert_eq!(text, expected, "{field} after {name}, {again}");
             }
             assert!(file.exists() && screen.app.ops.jobs().is_empty(), "{name}");
@@ -1205,7 +1207,14 @@ fn an_arrow_after_the_keys_for_a_field_leaves_the_files_alone() {
         (Details, Key::End),
         (Details, Key::Escape),
     ] {
-        for open in [key(Key::F, ctrl | Modifiers::SHIFT), key(Key::F, ctrl)] {
+        let types = key(Key::F, ctrl | Modifiers::SHIFT);
+        let filter = key(Key::F, ctrl);
+        for (open, later) in [
+            (&types, false),
+            (&types, true),
+            (&filter, false),
+            (&filter, true),
+        ] {
             let tab = screen.app.ws.tab_mut();
             tab.prefs.mode = mode;
             tab.visible_dirty = true;
@@ -1213,13 +1222,22 @@ fn an_arrow_after_the_keys_for_a_field_leaves_the_files_alone() {
             tab.cursor = Some(files[0].clone());
             screen.shows(&[&files[0], &files[1]]);
             assert_eq!(screen.app.ws.tab().selection.len(), 1);
-            screen.frame(open);
+            screen.frame(open.clone());
+            if later {
+                screen.frame(vec![]);
+            }
             screen.frame(key(pressed, Modifiers::NONE));
             screen.frame(vec![]);
             let tab = screen.app.ws.tab();
             assert_eq!(tab.location, dir, "{mode:?} {pressed:?}");
             let chosen: Vec<_> = tab.selection.iter().collect();
-            assert_eq!(chosen, [&files[0]], "{mode:?} {pressed:?}");
+            // (Escape in the empty filter is for the selection as well)
+            let stays = pressed != Key::Escape || *open == types;
+            assert_eq!(
+                chosen,
+                [&files[0]][usize::from(!stays)..],
+                "{mode:?} {pressed:?} {later}"
+            );
             for _ in 0..2 {
                 screen.frame(key(Key::Escape, Modifiers::NONE));
                 screen.frame(vec![]);

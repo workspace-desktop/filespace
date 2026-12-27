@@ -3511,7 +3511,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        if self.dialog_open(&ctx) {
+        // (what comes after the keys for the list of file types is typed into its search)
+        let types = ui::panel::type_search_id(self.ws.tab().id);
+        if self.dialog_open(&ctx) && !ctx.memory(|m| m.has_focus(types)) {
             ui::presses::forget(&ctx);
         }
 

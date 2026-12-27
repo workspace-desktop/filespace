@@ -2566,7 +2566,7 @@ fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
     bytes
 }
 
-fn type_search_id(tab: crate::workspace::TabId) -> Id {
+pub fn type_search_id(tab: crate::workspace::TabId) -> Id {
     Id::new(("type_search_edit", tab))
 }
 
