@@ -118,8 +118,9 @@ a release requirement.
 - **Trash**: dropping onto Trash in the sidebar trashes properly. Right-click Trash in the
   sidebar to empty it. Inside the trash you get Restore and Empty Trash, and undoing a
   trash restores the exact entry.
-- **AppImages** run directly. If one is not executable yet, Cockpit asks whether to make it
-  executable and run it.
+- **Programs**: AppImages and compiled programs run directly, after a warning the first time
+  you open one. If one is not marked as executable yet, Cockpit does that as well. Scripts
+  open in your text editor.
 - **Batch rename**: a live preview pipeline (find/replace, insert, remove, case,
   numbering, dates) with validation before anything touches the disk.
 - **Command palette** (Ctrl+Shift+P / F1): every command, with descriptions and
@@ -140,7 +141,11 @@ a release requirement.
 - **Quick Access** sidebar: places, bookmarks, drives with usage bars and eject, and
   (optionally, **Options → Files → Show recent locations in sidebar**) recently visited folders.
 - Themes (dark and light, plus custom JSON schemes in `~/.config/cockpit/themes`),
-  density, fonts, and an animation toggle.
+  density, fonts, and an animation toggle. On the Workspace desktop, the default System
+  scheme reads the Workspace theme itself, also one you wrote: colors, gradients, borders,
+  light and corners of its windows, cards, menus and buttons. It follows the theme as soon as
+  you switch, and is light with a light theme in dark mode too, like Workspace's own windows
+  (Options → Appearance).
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
 separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus
