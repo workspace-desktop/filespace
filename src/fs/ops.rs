@@ -3756,9 +3756,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, everything on drives without hard links, links on FUSE file systems, and on NFS all
-///   but new copies get the new name reserved by creating an empty item there, which `rename` then
-///   replaces.
+/// - directories, everything on drives without hard links or with odd ones, links on FUSE file systems,
+///   and on NFS all but new copies get the new name reserved by creating an empty item there, which
+///   `rename` then replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
     if m.is_dir() {
@@ -3794,15 +3794,13 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
     let is_new_copy =
         made_up_names().contains(from) && !items_set_aside().iter().any(|(p, _)| p == from);
-    if !is_new_copy && on(ident::can_be_nfs) || m.is_symlink() && on(ident::can_be_fuse) {
+    if !is_new_copy && on(ident::can_be_nfs)
+        || on(ident::can_be_fuse) && (m.is_symlink() || !has_usual_links(to))
+    {
         return reserve();
     }
-    let cf = cstr(from)?;
-    let ct = cstr(to)?;
-    // SAFETY: valid C strings. Flags 0: a symlink is linked itself, not its target.
-    if unsafe { libc::linkat(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), 0) } != 0 {
+    if let Err(e) = link(from, to) {
         const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
-        let e = io::Error::last_os_error();
         return match e.raw_os_error() {
             Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP) => reserve(),
             _ => Err(e),
@@ -3825,7 +3823,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     };
     let removed = match (number(from), number(to)) {
         (Ok(a), Ok(b)) if a == b => remove(),
-        (Ok(_), Ok(_)) if on(ident::is_fuse) => match remove_old_name(from, to) {
+        (Ok(_), Ok(_)) if on(ident::can_be_fuse) => match remove_old_name(from, to) {
             // One of them was replaced. Its size and date tell which one, unless they are the same, or both
             // were replaced, or the server doesn't answer. Then nothing here may count as ours any more.
             Ok(false) => {
@@ -3858,7 +3856,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     if let Err(e) = &removed
         && e.kind() == ErrorKind::PermissionDenied
     {
-        if on(ident::is_fuse) {
+        if on(ident::can_be_fuse) {
             // (there, only this can tell whether it still is what we have linked)
             let _ = remove_old_name(to, from);
         } else if let Some(linked) = linked {
@@ -3866,6 +3864,66 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     removed
+}
+
+/// Give a file, or a link itself, a second name.
+fn link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(done) = tests::odd_link(from, to) {
+        return done;
+    }
+    fs::hard_link(from, to)
+}
+
+/// Rename a file, also to another name of the same file.
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_odd_rename(from, to);
+    fs::rename(from, to)
+}
+
+/// Whether hard links on the FUSE drive with the folder of `file` do what POSIX says, so that [`remove_old_name`] can go by
+/// them. With sshfs, that is up to the server: on Windows, a rename to another name of the same file removes the
+/// first name, and Macs make a second name of the file that a link leads to, not of the link. This is tried with
+/// hidden files of our own. Without an answer, it says no.
+fn has_usual_links(file: &Path) -> bool {
+    /// When it was tried, how long that took, and what came out.
+    type Known = (Instant, Duration, bool);
+    static KNOWN: LazyLock<Mutex<HashMap<(u64, PathBuf), Known>>> = LazyLock::new(Mutex::default);
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    let Ok(drive) = fs::metadata(dir) else {
+        return false;
+    };
+    // (the stand-ins for drives in tests are folders of the same one)
+    let dir_in_test = if cfg!(test) { dir } else { Path::new("") };
+    let key = (drive.dev(), dir_in_test.to_path_buf());
+    // Another drive can get the same number later, so this isn't used for long.
+    let is_new = |(at, took, _): &Known| at.elapsed() < (*took * 20).max(Duration::from_secs(10));
+    if let Some((.., is_usual)) = known().get(&key).filter(|known| is_new(known)) {
+        return *is_usual;
+    }
+    let start = Instant::now();
+    let names = [(); 4].map(|()| passing_name(dir, file));
+    let [first, second, link_to_it, link_again] = &names;
+    let try_out = || -> io::Result<bool> {
+        link(first, second)?;
+        rename_over(first, second)?;
+        // (nothing should have happened, so both names are still there)
+        fs::remove_file(first)?;
+        std::os::unix::fs::symlink(second.file_name().unwrap_or_default(), link_to_it)?;
+        link(link_to_it, link_again)?;
+        Ok(fs::symlink_metadata(link_again)?.is_symlink())
+    };
+    if File::create_new(first).is_err() {
+        return false;
+    }
+    let is_usual = try_out().unwrap_or(false);
+    for name in &names {
+        let _ = fs::remove_file(name);
+    }
+    known().insert(key, (Instant::now(), start.elapsed(), is_usual));
+    is_usual
 }
 
 /// Remove the name `to`, which we have just given to the file `linked`, unless another program has
@@ -3884,13 +3942,13 @@ fn unlink_again(to: &Path, linked: &Ident) {
 fn remove_old_name(from: &Path, to: &Path) -> io::Result<bool> {
     let dir = from.parent().unwrap_or(Path::new("/"));
     let [old, new] = [(); 2].map(|()| passing_name(dir, from));
-    fs::hard_link(to, &new)?;
+    link(to, &new)?;
     if let Err(e) = fs::rename(from, &old) {
         let _ = fs::remove_file(&new);
         let is_gone = e.kind() == ErrorKind::NotFound;
         return if is_gone { Ok(true) } else { Err(e) };
     }
-    if fs::rename(&old, &new).is_err() {
+    if rename_over(&old, &new).is_err() {
         // (such as a folder, which has replaced the file)
         if give_back(&old, from).is_ok() {
             let _ = fs::remove_file(&new);
@@ -6205,7 +6263,7 @@ pub mod tests {
             ("C".into(), "b c c2 ro".into())
         );
         fs::rename(t.p("c2"), t.p("c")).unwrap();
-        assert!(!ident::is_fuse(&t.0));
+        assert!(!ident::can_be_fuse(&t.0));
         symlink("nowhere", t.p("ln")).unwrap();
         rename_noreplace_fallback(&t.p("ln"), &t.p("ln2")).unwrap();
         assert_eq!(fs::read_link(t.p("ln2")).unwrap(), PathBuf::from("nowhere"));
@@ -6612,6 +6670,72 @@ pub mod tests {
                 fs::rename(from.with_extension("new"), from).unwrap();
             }
             *text = read(to);
+        }
+    }
+
+    /// Stand in for servers with hard links of their own kind: a "mac" or "windows".
+    static ODD_LINKS: Mutex<Vec<(PathBuf, &str)>> = Mutex::new(vec![]);
+    fn is_odd(p: &Path, kind: &str) -> bool {
+        let all = ODD_LINKS.lock().unwrap();
+        all.iter().any(|(dir, k)| *k == kind && p.starts_with(dir))
+    }
+    /// A Mac follows links. Also, somebody there puts a link to the old name in the place of each new one that
+    /// isn't hidden.
+    pub(super) fn odd_link(from: &Path, to: &Path) -> Option<io::Result<()>> {
+        if !is_odd(from, "mac") {
+            return None;
+        }
+        let done = fs::canonicalize(from).and_then(|file| fs::hard_link(file, to));
+        if done.is_ok() && !is_temp_name(to) {
+            fs::remove_file(to).unwrap();
+            symlink(from, to).unwrap();
+        }
+        Some(done)
+    }
+    /// Windows removes the first of two names of the same file.
+    pub(super) fn before_odd_rename(from: &Path, to: &Path) {
+        let number = |p| fs::symlink_metadata(p).ok().map(|m| m.ino());
+        if is_odd(from, "windows") && number(from) == number(to) {
+            let aside = from.with_extension("aside");
+            fs::rename(to, &aside).unwrap();
+            fs::remove_file(aside).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_with_odd_hard_links_loses_nothing() {
+        let t = TempDir::new("oddlinks");
+        for (server, is_usual) in [("linux", true), ("mac", false), ("windows", false)] {
+            let dir = t.p(server);
+            fs::create_dir(&dir).unwrap();
+            ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+            ODD_LINKS.lock().unwrap().push((dir.clone(), server));
+            let names = || {
+                let names = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+                let mut names: Vec<_> = names.map(|n| n.into_string().unwrap()).collect();
+                names.sort();
+                names.join(" ")
+            };
+            write(&dir.join("a"), "A");
+            assert_eq!(has_usual_links(&dir.join("a")), is_usual, "{server}");
+            assert_eq!(names(), "a", "{server}");
+            rename_noreplace_fallback(&dir.join("a"), &dir.join("b")).unwrap();
+            assert_eq!(names(), "b", "{server}");
+            let is_link = fs::symlink_metadata(dir.join("b")).unwrap().is_symlink();
+            assert!(!is_link && read(&dir.join("b")) == "A", "{server}");
+            // a name that is taken stays that
+            write(&dir.join("c"), "C");
+            let e = rename_noreplace_fallback(&dir.join("b"), &dir.join("c")).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}");
+            assert_eq!(read(&dir.join("b")) + &read(&dir.join("c")), "AC");
+            assert_eq!(names(), "b c", "{server}");
+        }
+        // Where nothing can be tried, it isn't usual, and it is tried again later.
+        let dir = t.p("closed");
+        write(&dir.join("a"), "A");
+        for (mode, is_usual) in [(0o555, false), (0o755, true)] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(has_usual_links(&dir.join("a")), is_usual);
         }
     }
 

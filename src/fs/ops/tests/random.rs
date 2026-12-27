@@ -442,7 +442,9 @@ fn disturb(
         }
         if rng.chance(50) {
             let to = rng.pick(&dirs).join(format!("moved {}", rng.below(5)));
-            let new = written.iter().find(|(_, at)| **at == p).map(|(n, _)| *n);
+            // (the newest one: an earlier one with that name may have been deleted with its folder)
+            let mut there = written.iter().rev().filter(|(_, at)| **at == p);
+            let new = there.next().map(|(n, _)| *n);
             let number = new.or_else(|| match read_item(&p) {
                 Some(Item::File(n)) if !only_new => Some(n),
                 _ => None,
@@ -717,10 +719,11 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
             let temporary = name.contains(".cockpit-") && name.contains(&own);
             // (On sshfs, the other program's renames take several steps as well. If the folder gets
-            // another name in between, a second name of its file stays there. That one can be moved
-            // along later.)
+            // another name in between, a second name of its file stays there, or an empty file with which
+            // the drive was tried. That can be moved along later.)
             let was_there = || before.keys().any(|old| old.file_name() == p.file_name());
-            let others = name.contains("/.other program ") && (disturbed || was_there());
+            let names = ["/.other program ", "/.moved "];
+            let others = names.iter().any(|own| name.contains(own)) && (disturbed || was_there());
             assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
             if is_archive(p) {
                 continue;
