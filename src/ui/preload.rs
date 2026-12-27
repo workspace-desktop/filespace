@@ -1584,13 +1584,16 @@ fn finish_decoded_asset(
     let rgba: Arc<[u8]> = Arc::from(decoded.rgba);
     let (evicted, used) = {
         let mut cache = state.cache.lock();
-        let evicted = cache.insert_asset(
-            key,
-            decoded.width,
-            decoded.height,
-            rgba.clone(),
-            decoded.dims,
-        );
+        // (A font's name is always read anew, so its specimen has to be, too: another font can have
+        // the same date.)
+        let evicted = !crate::fs::font::is_specimen(&key.path, key.bucket)
+            && cache.insert_asset(
+                key,
+                decoded.width,
+                decoded.height,
+                rgba.clone(),
+                decoded.dims,
+            );
         (evicted, cache.used_bytes as u64)
     };
     {

@@ -75,6 +75,15 @@ impl Theme {
         }
     }
 
+    /// The same on the cursor's color. Where the accent can't be seen, that is the color of text.
+    pub fn cursor_label(&self) -> Color32 {
+        if self.parts.is_some() && self.cursor != self.accent {
+            self.bg
+        } else {
+            self.accent_label()
+        }
+    }
+
     /// The border of menus and dialogs.
     pub fn rim(&self) -> Stroke {
         match &self.parts {

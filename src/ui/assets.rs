@@ -1176,7 +1176,7 @@ fn load_file(q: &Queue, key: &Key, cover: Option<&AtomicBool>) -> Loaded {
     if !meta.is_file() {
         return Loaded::Failed("Not a regular file".into());
     }
-    if key.bucket == crate::fs::font::WIDTH && crate::fs::font::is_font(path) {
+    if crate::fs::font::is_specimen(path, key.bucket) {
         return match crate::fs::font::draw_file(path, cancel) {
             Ok(image) => Loaded::Image(image, None),
             Err(e) => Loaded::Failed(e),

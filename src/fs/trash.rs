@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ops::{is_own, open_dir};
 use chrono::{Local, NaiveDateTime, TimeZone};
+use parking_lot::Mutex;
 
 /// One item in a trash folder.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +49,12 @@ pub struct TrashInfo {
 
 /// All items in all of the user's trash folders, newest first.
 pub fn list() -> Result<Vec<TrashItem>, String> {
-    let mut out: Vec<TrashItem> = record_paths(false)?
+    list_with(&mut Vec::new())
+}
+
+/// [`list`], with a message in `unknown` for each folder that may be another one.
+fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
+    let mut out: Vec<TrashItem> = record_paths(false, unknown)?
         .iter()
         .filter_map(|(folder, info)| item_from_info(folder, info))
         .collect();
@@ -63,7 +69,7 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
 /// The path of every record in the user's trash folders, and where its item came from. On a drive
 /// that is mounted in several places, for each of them.
 pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    Ok(record_paths(true)?
+    Ok(record_paths(true, &mut Vec::new())?
         .into_iter()
         .filter_map(|(folder, info)| {
             let original = read_info(&folder, &info)?.original_path;
@@ -72,21 +78,27 @@ pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
         .collect())
 }
 
-/// Every trash folder with each of its `.trashinfo` files. For `all_paths` see [`trash_folders`].
-fn record_paths(all_paths: bool) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+/// Every trash folder with each of its `.trashinfo` files. For the rest see [`trash_folders`].
+fn record_paths(
+    all_paths: bool,
+    unknown: &mut Vec<String>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
     let mut out = Vec::new();
-    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths) {
-        for ent in fs::read_dir(folder.join("info")).into_iter().flatten() {
-            let Ok(info) = ent.map(|e| e.path()) else {
-                continue;
-            };
-            if info.extension().is_some_and(|e| e == "trashinfo") {
-                out.push((folder.clone(), info));
-            }
-        }
+    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths, unknown) {
+        out.extend(records_in(&folder).map(|info| (folder.clone(), info)));
     }
     Ok(out)
+}
+
+/// The `.trashinfo` files in the trash folder `trash`.
+fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> {
+    let all = fs::read_dir(trash.join("info")).into_iter().flatten();
+    all.filter_map(|e| Some(e.ok()?.path())).filter(|info| {
+        // (the item of one called `...trashinfo` would be the trash folder itself)
+        info.extension().is_some_and(|e| e == "trashinfo")
+            && info.file_stem().is_some_and(|s| s != "." && s != "..")
+    })
 }
 
 /// Restore `items` to their original locations. Nothing is ever overwritten: an item whose
@@ -239,8 +251,10 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
                 if is_free || e.kind() == ErrorKind::AlreadyExists {
                     let _ = fs::remove_file(&info_path);
                 }
+                if e.kind() == ErrorKind::AlreadyExists {
+                    continue;
+                }
                 match e.raw_os_error() {
-                    Some(libc::EEXIST) => continue,
                     Some(libc::EXDEV) => {
                         return Err(format!(
                             "{NO_TRASH_ON_DRIVE} (it is on another file system than the Trash)"
@@ -297,8 +311,10 @@ fn can_put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> bool {
     if top == topdir(&home, mounts) {
         return usable(&home);
     }
-    if let Some(t) = existing_volume_trash(top, uid) {
-        return usable(&t);
+    match existing_volume_trash(top, uid) {
+        Ok(Some(t)) => return usable(&t),
+        Ok(None) => {}
+        Err(_) => return false,
     }
     // where `volume_trash` would create it (not where something that isn't ours is in the way)
     let own = top.join(format!(".Trash-{uid}"));
@@ -328,53 +344,89 @@ fn shared_trash(topdir: &Path) -> Option<PathBuf> {
 }
 
 /// The trash folder of the volume mounted at `topdir`.
-fn existing_volume_trash(topdir: &Path, uid: u32) -> Option<PathBuf> {
-    volume_trashes(topdir, uid).next()
+fn existing_volume_trash(topdir: &Path, uid: u32) -> Result<Option<PathBuf>, String> {
+    volume_trashes(topdir, uid).next().transpose()
+}
+
+/// [`is_own`] for the trash folder `trash`. Once it is known to be the user's, it is also found when
+/// its drive is full, where that can't be found out again.
+fn is_ours(trash: &Path, uid: u32) -> io::Result<bool> {
+    static KNOWN: Mutex<Vec<(u64, u64, u32, u32)>> = Mutex::new(Vec::new());
+    let Ok(dir) = open_dir(trash) else {
+        return Ok(false);
+    };
+    let m = dir.metadata()?;
+    let this = (m.dev(), m.ino(), m.uid(), uid);
+    let own = is_own(&dir, uid);
+    let mut known = KNOWN.lock();
+    let is_known = known.contains(&this);
+    if matches!(own, Ok(true)) && !is_known {
+        known.push(this);
+    }
+    own.or_else(|e| if is_known { Ok(true) } else { Err(e) })
 }
 
 /// The user's trash folders on the volume mounted at `topdir`, the one to use first. Each must be
 /// a real folder of the user ([`is_own`]; another user could have planted it, e.g. as a symlink to a
 /// folder they can read), and so must `files` and `info` in it be real ones: Empty Trash deletes
 /// what is in there, wherever a link leads. [`volume_trash`] must not create one that isn't found
-/// here: Undo and Empty Trash look here too.
-fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = PathBuf> {
+/// here: Undo and Empty Trash look here too. `Err` for one that may be the user's or not.
+fn volume_trashes(topdir: &Path, uid: u32) -> impl Iterator<Item = Result<PathBuf, String>> {
     shared_trash(topdir)
         .map(|admin| admin.join(uid.to_string()))
         .into_iter()
         .chain([topdir.join(format!(".Trash-{uid}"))])
-        .filter(move |trash| {
+        .filter_map(move |trash| {
             let inside = |d| match fs::symlink_metadata(trash.join(d)) {
                 Ok(m) => m.is_dir(),
                 Err(e) => e.kind() == ErrorKind::NotFound,
             };
-            inside("files") && inside("info") && open_dir(trash).is_ok_and(|dir| is_own(&dir, uid))
+            if !inside("files") || !inside("info") {
+                return None;
+            }
+            match is_ours(&trash, uid) {
+                Ok(ours) => ours.then_some(Ok(trash)),
+                Err(e) => Some(Err(format!(
+                    "The Trash folder “{}” could not be checked: {}",
+                    trash.display(),
+                    super::ops::io_msg(&e)
+                ))),
+            }
         })
 }
 
 /// [`existing_volume_trash`], created when missing: in the shared `.Trash` if there is one (the
 /// volume's top folder is often not writable then), else as `.Trash-$UID`.
 fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
-    if let Some(t) = existing_volume_trash(topdir, uid) {
+    if let Some(t) = existing_volume_trash(topdir, uid)? {
         return Ok(t);
     }
+    // What is put into it can be what fills the drive: so it is found out before that whether it is
+    // the user's ([`is_ours`]).
+    let create = |new: &Path| -> io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(new)?;
+        let ours = is_ours(new, uid);
+        if !matches!(ours, Ok(true)) {
+            let _ = fs::remove_dir(new);
+        }
+        ours?
+            .then_some(())
+            .ok_or_else(|| ErrorKind::PermissionDenied.into())
+    };
+    let is_there =
+        |t: &Path| existing_volume_trash(topdir, uid).is_ok_and(|now| now.as_deref() == Some(t));
     if let Some(mine) = shared_trash(topdir).map(|admin| admin.join(uid.to_string())) {
-        let created = fs::DirBuilder::new().mode(0o700).create(&mine);
         // (or another program created it in the meantime)
-        if created.is_ok() || existing_volume_trash(topdir, uid).is_some_and(|t| t == mine) {
+        if create(&mine).is_ok() || is_there(&mine) {
             return Ok(mine);
         }
     }
     let own = topdir.join(format!(".Trash-{uid}"));
     let unusable = |why: String| Err(format!("{NO_TRASH_ON_DRIVE} ({why})"));
-    match fs::DirBuilder::new().mode(0o700).create(&own) {
+    match create(&own) {
         Ok(()) => Ok(own),
         // (another program created it in the meantime)
-        Err(e)
-            if e.kind() == ErrorKind::AlreadyExists
-                && existing_volume_trash(topdir, uid).is_some_and(|t| t == own) =>
-        {
-            Ok(own)
-        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists && is_there(&own) => Ok(own),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
             unusable(format!("“{}” is not a folder of yours", own.display()))
         }
@@ -397,6 +449,11 @@ pub(super) fn mount_points() -> io::Result<Vec<PathBuf>> {
         })
         .map(|dir| PathBuf::from(OsString::from_vec(unescape_octal(dir))))
         .collect();
+    // (scripts/file-safety-test.sh must not touch the real drives)
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("COCKPIT_FILE_TEST") {
+        v.retain(|dir| dir.starts_with(&root));
+    }
     v.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
     Ok(v)
 }
@@ -477,8 +534,10 @@ fn percent_encode_path(p: &Path) -> String {
 
 /// Permanently delete every item in every trash folder. Returns how many items were removed.
 pub fn empty() -> Result<usize, String> {
-    let items = list()?;
-    purge(&items)
+    let mut unknown = Vec::new();
+    let items = list_with(&mut unknown)?;
+    let done = purge(&items)?;
+    summarize(unknown).map(|()| done)
 }
 
 /// Permanently delete `items` (their files and their `.trashinfo` records). Returns how many
@@ -698,16 +757,20 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
 }
 
 /// All of the user's trash folders. One that is reachable through several mounts (a bind mount)
-/// is listed once, or with `all_paths` under each of its paths.
+/// is listed once, or with `all_paths` under each of its paths. `unknown` gets a message for each
+/// folder that may be another one.
 fn trash_folders(
     home: Option<PathBuf>,
     mounts: &[PathBuf],
     uid: u32,
     all_paths: bool,
+    unknown: &mut Vec<String>,
 ) -> Vec<PathBuf> {
     let (mut paths, mut folders) = (HashSet::new(), HashSet::new());
     home.into_iter()
+        .map(Ok)
         .chain(mounts.iter().flat_map(|top| volume_trashes(top, uid)))
+        .filter_map(|t| t.map_err(|why| unknown.push(why)).ok())
         .filter(|t| {
             fs::metadata(t).is_ok_and(|m| {
                 let new = folders.insert((m.dev(), m.ino()));
@@ -854,7 +917,7 @@ mod tests {
         let alias = t.join("the same drive");
         std::os::unix::fs::symlink(&usb, &alias).unwrap();
         let mounts = [usb.clone(), t.join("gone"), alias.clone(), usb.clone()];
-        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false);
+        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false, &mut vec![]);
         // a shared folder without the sticky bit is not trusted
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
@@ -864,7 +927,7 @@ mod tests {
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::remove_file(shared.join("files")).unwrap();
         // Undo looks for the path that an item was moved from, which can be any of them.
-        let all = trash_folders(None, &mounts, uid(), true);
+        let all = trash_folders(None, &mounts, uid(), true, &mut vec![]);
         let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
         assert_eq!(tops, [&usb, &usb, &alias, &alias]);
 
@@ -921,6 +984,21 @@ mod tests {
                 vol.join(format!(".Trash-{me}"))
             };
             let mounts = [vol.clone(), PathBuf::from("/")];
+            let folders =
+                |unknown: &mut Vec<String>| trash_folders(None, &mounts, me, false, unknown);
+            let full = |now: bool| {
+                let mut all = super::super::ops::FULL.lock();
+                all.retain(|dir| *dir != trash);
+                all.extend(now.then(|| trash.clone()));
+            };
+            // nothing is put into a new one that would not be found again
+            if !shared {
+                fs::write(vol.join("a"), "a").unwrap();
+                full(true);
+                put_with(&vol.join("a"), &home, &mounts, me).unwrap_err();
+                assert!(vol.join("a").exists() && !trash.exists());
+                full(false);
+            }
             // the second one finds the folder that the first one has made
             for name in ["a", "b"] {
                 fs::write(vol.join(name), name).unwrap();
@@ -930,18 +1008,34 @@ mod tests {
                     fs::read_to_string(trash.join("files").join(name)).unwrap(),
                     name
                 );
+                // (also if that has filled the drive)
+                full(true);
+                assert_eq!(folders(&mut vec![]), std::slice::from_ref(&trash));
+                full(false);
             }
             // so do Undo and Empty Trash
-            assert_eq!(
-                trash_folders(None, &mounts, me, false),
-                std::slice::from_ref(&trash)
-            );
+            assert_eq!(folders(&mut vec![]), std::slice::from_ref(&trash));
             // and what tells who the owner is doesn't stay there
             assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
             // Where it can't be told, the folder may be somebody else's.
             fs::set_permissions(&trash, fs::Permissions::from_mode(0o500)).unwrap();
-            assert!(uid() == 0 || trash_folders(None, &mounts, me, false).is_empty());
+            assert!(uid() == 0 || folders(&mut vec![]).is_empty());
             fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
+            // On a full drive it can't be told either: this one is known to be the user's.
+            let mut unknown = vec![];
+            full(true);
+            assert_eq!(folders(&mut unknown), std::slice::from_ref(&trash));
+            assert!(unknown.is_empty());
+            // (one that isn't known is told, and not used)
+            fs::rename(&trash, vol.join("before")).unwrap();
+            fs::create_dir(&trash).unwrap();
+            assert!(folders(&mut unknown).is_empty());
+            assert!(unknown[0].contains("No space left"), "{unknown:?}");
+            fs::write(vol.join("c"), "c").unwrap();
+            assert!(!can_put_with(&vol.join("c"), &home, &mounts, me));
+            let error = put_with(&vol.join("c"), &home, &mounts, me).unwrap_err();
+            assert!(!error.contains(NO_TRASH_ON_DRIVE), "{error}");
+            assert!(vol.join("c").exists());
         }
         fs::remove_dir_all(&t).unwrap();
     }
@@ -960,6 +1054,13 @@ mod tests {
             "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n",
         )
         .unwrap();
+        // (these are not about an item in there, but about the folders)
+        for odd in ["..", "."] {
+            let info = root.join(format!("info/{odd}.trashinfo"));
+            fs::write(info, "[Trash Info]\nPath=x\n").unwrap();
+        }
+        let infos: Vec<PathBuf> = records_in(&root).collect();
+        assert_eq!(infos, [root.join("info/a b.txt.trashinfo")]);
         fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
         fs::set_permissions(
             root.join("files/dir/inner/locked"),
@@ -1079,7 +1180,7 @@ mod tests {
     /// lost. Then it keeps its record.
     #[test]
     fn what_is_in_the_trash_has_a_record() {
-        use super::super::ops::tests::{ANSWERS, NOTHING, RENAMED};
+        use super::super::ops::tests::{ANSWERS, MEANWHILE, NOTHING, RENAMED};
         let base = fs::canonicalize(tmpdir("answer")).unwrap();
         let home = base.join("home/.local/share/Trash");
         let item = base.join("a");
@@ -1105,6 +1206,17 @@ mod tests {
         put_with(&base.join("b"), &home, &["/".into()], uid()).unwrap();
         assert_eq!(names("files"), "a b b.2");
         assert_eq!(names("info"), "a.trashinfo b.2.trashinfo");
+        // nor is what takes the name on a drive that has to give the item a second one for a moment
+        fs::write(base.join("c"), "c").unwrap();
+        let step = (base.join("c"), libc::EINVAL, NOTHING);
+        ANSWERS.lock().unwrap().push(step);
+        let theirs = (home.join("files/c"), "another".to_owned());
+        MEANWHILE.lock().unwrap().push(theirs);
+        put_with(&base.join("c"), &home, &["/".into()], uid()).unwrap();
+        assert_eq!(names("files"), "a b b.2 c c.2");
+        assert_eq!(names("info"), "a.trashinfo b.2.trashinfo c.2.trashinfo");
+        assert_eq!(fs::read(home.join("files/c.2")).unwrap(), b"c");
+        assert!(!base.join("c").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
