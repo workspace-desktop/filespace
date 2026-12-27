@@ -373,6 +373,8 @@ impl InspectorState {
 
 #[derive(Default)]
 pub struct InspectorRuntime {
+    /// Where the properties were drawn in the last frame.
+    properties: Option<InspectorDock>,
     /// Path the current zoom/pan belong to; switching files resets to fit.
     view_path: Option<PathBuf>,
     load: Option<Load>,
@@ -1355,6 +1357,7 @@ fn entry_version(e: &Entry) -> u64 {
 pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: &Workspace) {
     let ctx = ui.ctx().clone();
     let tab = ws.tab();
+    state.rt.properties = None;
 
     state.web.online = None;
     let download = state.web.advance(&ctx, sh.cfg).map(Path::to_path_buf);
@@ -1530,6 +1533,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
 
     // ---- properties (docked opposite to the inspector's own dock direction)
     if state.show_properties && !state.trimming() && state.web.item.is_none() {
+        state.rt.properties = Some(sh.cfg.inspector_dock);
         let card = crate::ui::glass::card(sh.theme).map(|card| card.outer_margin(8));
         let flat = card.is_none();
         let frame = card.unwrap_or_else(|| {
@@ -1545,12 +1549,18 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     true,
                 ))
         });
-        let body =
-            |ui: &mut egui::Ui, sh: &mut Shared| properties(ui, sh, &path, entry.as_ref(), insp);
+        // In a part of its own: egui makes a panel as large as what is in it, and a table only gets
+        // narrower a frame later.
+        let body = |ui: &mut egui::Ui, sh: &mut Shared| {
+            let rect = ui.available_rect_before_wrap();
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            properties(&mut inside, sh, &path, entry.as_ref(), insp);
+            ui.advance_cursor_after_rect(rect);
+        };
         match sh.cfg.inspector_dock {
             InspectorDock::Right => {
                 egui::Panel::bottom("inspector-properties")
-                    .resizable(true)
+                    .resizable(false) // see `properties_edge`
                     .default_size(230.0)
                     .min_size(60.0)
                     .show_separator_line(flat)
@@ -1559,9 +1569,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
             }
             InspectorDock::Bottom => {
                 egui::Panel::right("inspector-properties-side")
-                    .resizable(true)
+                    .resizable(false)
                     .default_size(320.0)
                     .min_size(160.0)
+                    // (so that its line stays away from the one of the sidebar)
+                    .max_size((ui.available_width() - 40.0).max(160.0))
                     .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
@@ -2291,6 +2303,18 @@ fn tool_text_button(
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
     resp.on_hover_text(tip)
+}
+
+/// The line between the content and the properties. Call after [`show`].
+pub fn properties_edge(ui: &egui::Ui, state: &InspectorState, theme: &Theme) {
+    let Some(dock) = state.rt.properties else {
+        return;
+    };
+    let (panel, dock, reach) = match dock {
+        InspectorDock::Right => ("inspector-properties", chrome::Dock::Bottom, [4.0, 4.0]),
+        InspectorDock::Bottom => ("inspector-properties-side", chrome::Dock::Right, [2.0, 5.0]),
+    };
+    chrome::panel_edge(ui, theme, panel, dock, reach);
 }
 
 /// Which groups of buttons fit the content.
@@ -4373,6 +4397,7 @@ fn properties(
     egui::ScrollArea::vertical()
         .id_salt("inspector-props-scroll")
         .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
         .show(ui, |ui| {
             egui::Grid::new("inspector-props-grid")
                 .num_columns(2)

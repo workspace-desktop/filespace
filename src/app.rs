@@ -2851,14 +2851,14 @@ impl CockpitApp {
 
             // window chrome (ui::chrome): the sidebar and a right-docked inspector get a header-bar
             // segment on top; surfaces touching a window corner are rounded
-            use ui::chrome::{Side, corners_at, side_header};
+            use ui::chrome::{Dock, Side, corners_at, panel_edge, side_header};
             let side = sh.cfg.show_sidebar;
             let insp_right =
                 sh.cfg.show_inspector && sh.cfg.inspector_dock == config::InspectorDock::Right;
             let insp_bottom = sh.cfg.show_inspector && !insp_right;
             if side {
                 let r = egui::Panel::left("sidebar")
-                    .resizable(true)
+                    .resizable(false) // see `panel_edge`
                     .default_size(sh.cfg.sidebar_width)
                     .min_size(140.0)
                     .max_size(
@@ -2891,7 +2891,7 @@ impl CockpitApp {
                     corners_at(&ctx, false, false, !side, true)
                 };
                 let r = panel
-                    .resizable(true)
+                    .resizable(false)
                     .default_size(sh.cfg.inspector_size)
                     .min_size(if right { 240.0 } else { 160.0 })
                     .max_size(if right {
@@ -2904,7 +2904,8 @@ impl CockpitApp {
                         if right {
                             side_header(ui, &mut sh, Side::Inspector);
                         }
-                        ui::inspector::show(ui, inspector, &mut sh, ws)
+                        ui::inspector::show(ui, inspector, &mut sh, ws);
+                        ui::inspector::properties_edge(ui, inspector, sh.theme);
                     });
                 sizes.1 = Some(if right {
                     r.response.rect.width()
@@ -2922,6 +2923,15 @@ impl CockpitApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
+            // Short on the left, where the panes have their scroll bars.
+            if side {
+                panel_edge(ui, sh.theme, "sidebar", Dock::Left, [2.0, 5.0]);
+            }
+            if insp_right {
+                panel_edge(ui, sh.theme, "inspector-right", Dock::Right, [2.0, 5.0]);
+            } else if insp_bottom {
+                panel_edge(ui, sh.theme, "inspector-bottom", Dock::Bottom, [4.0, 4.0]);
+            }
             ui::views::note_keyboard(&ctx);
 
             // popups
@@ -2935,6 +2945,9 @@ impl CockpitApp {
                     new_favs = s.favorites_changed.clone();
                 }
                 Some(Popup::Options(s)) => {
+                    // The sizes that the panels really have, so only a slider changes them.
+                    s.draft.sidebar_width = sh.cfg.sidebar_width;
+                    s.draft.inspector_size = sh.cfg.inspector_size;
                     let (keep, c) = ui::options::show(&ctx, s, &mut sh);
                     close = !keep;
                     new_cfg = c;
@@ -2955,6 +2968,17 @@ impl CockpitApp {
                 let hidden_changed = c.show_hidden != self.cfg.show_hidden;
                 if c.inspector_follow_playhead != self.cfg.inspector_follow_playhead {
                     self.inspector.playback.resume_follow();
+                }
+                use ui::chrome::set_panel_size;
+                if c.sidebar_width != self.cfg.sidebar_width {
+                    set_panel_size(&ctx, "sidebar", c.sidebar_width);
+                }
+                if c.inspector_size != self.cfg.inspector_size {
+                    let panel = match c.inspector_dock {
+                        config::InspectorDock::Right => "inspector-right",
+                        config::InspectorDock::Bottom => "inspector-bottom",
+                    };
+                    set_panel_size(&ctx, panel, c.inspector_size);
                 }
                 self.cfg = c;
                 self.cfg_dirty = true;

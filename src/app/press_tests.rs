@@ -895,3 +895,181 @@ fn the_window_moves_only_while_the_button_is_down() {
         assert_eq!(screen.grabs, []);
     }
 }
+
+/// Whether it is held still first, let go at once, or in the very frame in which it was moved.
+#[test]
+fn the_line_of_a_panel_stays_where_it_is_dropped() {
+    let Some(profile) = own_profile("the_line_of_a_panel_stays_where_it_is_dropped") else {
+        return;
+    };
+    // (its path is wider than the properties)
+    let dir = profile.join("a folder with a long name ".repeat(4));
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.app.cfg.show_inspector = true;
+    screen.shows(&[&file]);
+    screen.frame(screen.click(&file).concat());
+
+    use crate::config::InspectorDock::{Bottom, Right};
+    let css = ".settings-card { background: #202020; }";
+    for glass in [false, true] {
+        let theme = glass.then(|| crate::shell_theme::ShellTheme::parse(css));
+        screen.app.desktop.shell_theme = theme;
+        let (cfg, desktop) = (&screen.app.cfg, &screen.app.desktop);
+        screen.app.theme = crate::ui::theme::apply(&screen.ctx, cfg, desktop);
+        assert_eq!(crate::ui::glass::card(&screen.app.theme).is_some(), glass);
+        // Each with the side of the window where it is, how far before its line that can be grabbed,
+        // and sizes down to its smallest one.
+        for (dock, panel, axis, side, reach, sizes) in [
+            (Right, "sidebar", 0, 0., 2., [250., 180., 141.]),
+            (Right, "inspector-right", 0, 1100., 2., [400., 300., 241.]),
+            (Right, "inspector-properties", 1, 650., 4., [150., 80., 61.]),
+            (Bottom, "inspector-bottom", 1, 650., 4., [300., 200., 161.]),
+            (
+                Bottom,
+                "inspector-properties-side",
+                0,
+                1100.,
+                2.,
+                [250., 200., 161.],
+            ),
+        ] {
+            screen.app.cfg.inspector_dock = dock;
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = |screen: &Screen| {
+                let id = egui::Id::new(panel).with("edge");
+                screen.ctx.read_response(id).unwrap().rect
+            };
+            // (between two frames, egui says where something was in the one before the last)
+            let size = |screen: &Screen| (edge(screen).min[axis] + reach - side).abs();
+            let hand = |screen: &Screen, size: f32| {
+                let mut pos = edge(screen).center();
+                pos[axis] = (side - size).abs();
+                click(pos)
+            };
+            for way in ["held", "let go", "in one frame"] {
+                let [there, press, _] = hand(&screen, size(&screen));
+                screen.frame(there);
+                screen.frame(press);
+                for wanted in sizes {
+                    let [to, _, release] = hand(&screen, wanted);
+                    let last = wanted == sizes[2];
+                    if last && way == "in one frame" {
+                        screen.frame([to, release].concat());
+                        continue;
+                    }
+                    screen.frame(to);
+                    if way == "held" {
+                        screen.frame(vec![]);
+                        for _ in 0..3 {
+                            screen.frame(vec![]);
+                            assert_eq!(size(&screen), wanted, "{panel} {way} {glass}");
+                        }
+                    }
+                    if last {
+                        screen.frame(release);
+                    }
+                }
+                for _ in 0..3 {
+                    screen.frame(vec![]);
+                    assert_eq!(size(&screen), sizes[2], "{panel} {way} {glass}");
+                }
+            }
+        }
+        // As wide as they can be, the lines of the sidebar and of the properties are still apart.
+        let panels = ["sidebar", "inspector-properties-side"];
+        for (panel, size) in panels.into_iter().zip([777., 320.]) {
+            crate::ui::chrome::set_panel_size(&screen.ctx, panel, size);
+        }
+        let lines = |screen: &mut Screen| {
+            for _ in 0..3 {
+                screen.frame(vec![]);
+            }
+            let edge = |panel| egui::Id::new(panel).with("edge");
+            panels.map(|panel| screen.ctx.read_response(edge(panel)).unwrap().rect)
+        };
+        let [sidebar, properties] = lines(&mut screen);
+        assert_eq!(sidebar.left(), 775.);
+        assert!(sidebar.right() < properties.left(), "{properties}");
+        let by = egui::vec2(30., 0.);
+        let line = pos2(properties.left() + 2., properties.center().y);
+        let [there, press, _] = click(line);
+        let [to, _, release] = click(line + by);
+        for step in [there, press, to, release] {
+            screen.frame(step);
+        }
+        assert_eq!(lines(&mut screen), [sidebar, properties.translate(by)]);
+    }
+}
+
+/// The sizes change while Options is open: the Inspector goes to the bottom, where it had another one
+/// before, and the sidebar gives way in a smaller window.
+#[test]
+fn only_its_slider_changes_the_size_of_a_panel() {
+    let Some(profile) = own_profile("only_its_slider_changes_the_size_of_a_panel") else {
+        return;
+    };
+    let mut screen = Screen::new(profile);
+    screen.app.cfg.show_inspector = true;
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::Options);
+    screen.frame(vec![]);
+    screen.frame(vec![]);
+    for (panel, size) in [("inspector-bottom", 250.), ("sidebar", 190.)] {
+        crate::ui::chrome::set_panel_size(&ctx, panel, size);
+    }
+    let field = |screen: &mut Screen, name: &str| {
+        let bottom = crate::config::InspectorDock::Bottom;
+        screen.app.cfg.inspector_dock = bottom;
+        let Some(Popup::Options(options)) = &mut screen.app.popup else {
+            panic!("no options");
+        };
+        options.draft.inspector_dock = bottom;
+        options.search = name.into();
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let texts = screen.frame(vec![]);
+        texts.iter().rfind(|(text, _)| text == " px").unwrap().1
+    };
+    let sizes = |screen: &mut Screen| {
+        for _ in 0..3 {
+            screen.frame(vec![]);
+        }
+        let cfg = &screen.app.cfg;
+        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+    };
+    let mut slide = |name: &str| {
+        let unit = field(&mut screen, name);
+        for step in click(unit + vec2(60., 0.)) {
+            screen.frame(step);
+        }
+        sizes(&mut screen)
+    };
+    let [zoom, sidebar, inspector] = slide("Default icon size");
+    assert_ne!(zoom, crate::config::Config::default().default_view.zoom);
+    assert_eq!([sidebar, inspector], [190., 250.]);
+    let [same, sidebar, inspector] = slide("Inspector size");
+    assert_eq!([same, sidebar], [zoom, 190.]);
+    assert_ne!(inspector, 250.);
+    let [same, sidebar, still] = slide("Sidebar width");
+    assert_eq!([same, still], [zoom, inspector]);
+    assert_ne!(sidebar, 190.);
+    // or the number typed there, once it is complete
+    for (name, number) in [("Sidebar width", "240"), ("Inspector size", "280")] {
+        let unit = field(&mut screen, name);
+        for step in click(unit) {
+            screen.frame(step);
+        }
+        for digit in number.chars() {
+            screen.frame(vec![Event::Text(digit.into())]);
+            screen.frame(vec![]);
+        }
+        screen.frame(key(Key::Enter, Modifiers::NONE));
+        sizes(&mut screen);
+    }
+    assert_eq!(sizes(&mut screen), [zoom, 240., 280.]);
+}

@@ -95,6 +95,10 @@ First public version (0.1.0), not yet tagged.
 - When the computer is slow for a moment, a quick drag takes the file it began on, and Delete
   the one that was selected when the key was pressed.
 - Media files can no longer make the playback process connect to the web by themselves.
+- Dragging a line between two columns in Details moves that line with the pointer, in narrow
+  panels too. The columns next to it change, and the others keep their width.
+- The edges of the sidebar, the Inspector and its properties can be dragged from both sides,
+  and the sidebar and Inspector sizes in Options take effect.
 - A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
