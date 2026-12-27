@@ -356,20 +356,19 @@ impl ShellTheme {
         let card = surface(windows, CARD, &|look| {
             on_window(look) && carries(text, hardest(text, look, menu_back))
         });
-        // All that a button or a field can be on, where it makes a text of this color the hardest to read.
-        let surfaces_for = |text: Color32| {
-            let hard = hardest(text, &window, view);
-            let menu = hardest(text, &menu, base);
+        // All that a button or a field can be on.
+        let ranges = {
+            let [window_range, menu_range] = [range(&window, [view; 2]), range(&menu, [base; 2])];
             [
-                hard,
-                hardest(text, &title, hard),
-                hardest(text, &sidebar, hard),
-                menu,
-                hardest(text, &card, hard),
-                hardest(text, &card, menu),
+                window_range,
+                range(&title, window_range),
+                range(&sidebar, window_range),
+                menu_range,
+                range(&card, window_range),
+                range(&card, menu_range),
             ]
         };
-        let surfaces = surfaces_for(text);
+        let surfaces = ranges.map(|colors| hardest_of(text, colors));
         let look = |theme: &Contract, part: &str, below: &[Color32], least: f32| {
             let look = theme.look(part);
             let on_it = |below| contrast(text, hardest(text, &look, below)) >= least;
@@ -460,10 +459,11 @@ impl ShellTheme {
                 let label = [own, Color32::WHITE, Color32::BLACK]
                     .into_iter()
                     .find(|&label| {
-                        let surfaces = surfaces_for(label);
                         looks.iter().all(|look| {
-                            let on_it = |below| contrast(label, hardest(label, look, below));
-                            surfaces.iter().all(|below| on_it(*below) >= 3.0)
+                            let on_it = |below| hardest_of(label, range(look, below));
+                            ranges
+                                .iter()
+                                .all(|below| contrast(label, on_it(*below)) >= 3.0)
                         })
                     })?;
                 Some((looks, label))
@@ -629,19 +629,32 @@ fn unlike(color: Color32, taken: &mut Vec<Color32>) -> Color32 {
     color
 }
 
+/// The least and the most red, green and blue of `look` on everything between the two colors of `below`,
+/// wherever each of them is.
+fn range(look: &Look, below: [Color32; 2]) -> [Color32; 2] {
+    let (mut least, mut most) = ([u8::MAX; 3], [0; 3]);
+    for color in look.colors() {
+        for below in below {
+            let [r, g, b, _] = on(color, below).to_array();
+            for (i, channel) in [r, g, b].into_iter().enumerate() {
+                least[i] = least[i].min(channel);
+                most[i] = most[i].max(channel);
+            }
+        }
+    }
+    [least, most].map(|[r, g, b]| Color32::from_rgb(r, g, b))
+}
+
 /// A color that makes `text` at least as hard to read as `look` on `below` does anywhere, also with something
 /// see-through on both. So it has the most (or the least) red, green and blue of a gradient, wherever each of
 /// them is: with green on it, another place can be the hardest than without.
 fn hardest(text: Color32, look: &Look, below: Color32) -> Color32 {
-    let (mut least, mut most) = ([u8::MAX; 3], [0; 3]);
-    for color in look.colors() {
-        let [r, g, b, _] = on(color, below).to_array();
-        for (i, channel) in [r, g, b].into_iter().enumerate() {
-            least[i] = least[i].min(channel);
-            most[i] = most[i].max(channel);
-        }
-    }
-    let [least, most] = [least, most].map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    hardest_of(text, range(look, [below; 2]))
+}
+
+/// The same for a [`range`]. Nothing can be told of what is on top of it if the text is as bright as something
+/// in there, so another part needs the range itself.
+fn hardest_of(text: Color32, [least, most]: [Color32; 2]) -> Color32 {
     if luminance(text) >= luminance(most) {
         most
     } else if luminance(text) <= luminance(least) {
@@ -1294,6 +1307,13 @@ mod tests {
                 button.suggested-action { color: #000; background: transparent; }",
                 "",
             ),
+            // The label is brighter than one end of the window and darker than the other.
+            (
+                ".theshell-settings, .theshell-menu, .titlebar, .settings-sidebar {
+                    background: linear-gradient(#00f 10%, #000 30%); }
+                button.suggested-action { color: #444; background: alpha(#fff, 0.4); }",
+                "",
+            ),
         ] {
             let theme = ShellTheme::parse(css).theme(true, BLUE);
             let parts = theme.parts.as_ref().unwrap();
@@ -1365,6 +1385,53 @@ mod tests {
             assert_eq!(hidden_marks(&theme, &css), [""; 0], "{css}");
         }
         assert!(gradients > 50, "{gradients}");
+    }
+
+    /// The label is a little further away than one end of the window, and the button turns that round.
+    #[test]
+    fn a_see_through_main_button_has_a_label_that_can_be_read() {
+        for (dark, window, label, button) in [
+            (true, "#5c5c5c 10%, #000 30%", "#5d5d5d", "#fff, 0.51"),
+            (false, "#9c9c9c 10%, #fff 30%", "#989898", "#000, 0.52"),
+        ] {
+            let css = format!(
+                ".theshell-settings, .theshell-menu, .titlebar, .settings-sidebar {{
+                    background: linear-gradient({window}); }}
+                button.suggested-action {{ color: {label}; background: alpha({button}); }}"
+            );
+            let theme = ShellTheme::parse(&css).theme(dark, BLUE);
+            assert!(!theme.parts.as_ref().unwrap().window.look.is_flat());
+            hidden_marks(&theme, &css);
+        }
+    }
+
+    /// See-through ones, on gradients that can have the color of the label somewhere.
+    #[test]
+    fn the_label_of_a_random_main_button_can_be_read() {
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) % below
+        };
+        let mut own_labels = 0;
+        for _ in 0..400 {
+            let [from, label, back] = [0; 3].map(|_| random(1 << 24));
+            // (a dark one, as the text is white)
+            let from = from & 0x3f_3fff;
+            let css = format!(
+                ".theshell-settings, .theshell-menu, .titlebar, .settings-sidebar {{
+                    background: linear-gradient(#{from:06x} 10%, #000 30%); }}
+                button.suggested-action {{ color: #{label:06x};
+                    background: alpha(#{back:06x}, 0.{:02}); }}",
+                random(100)
+            );
+            let theme = ShellTheme::parse(&css).theme(true, BLUE);
+            own_labels += usize::from(hex(theme.on_accent) == format!("#{label:06x}"));
+            hidden_marks(&theme, &css);
+        }
+        assert!(own_labels > 50, "{own_labels}");
     }
 
     #[test]
