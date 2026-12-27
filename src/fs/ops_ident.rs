@@ -699,6 +699,9 @@ const NFS_SUPER_MAGIC: i64 = 0x6969;
 fn fs_kind(p: &Path) -> Option<i64> {
     #[cfg(test)]
     if let Some(kind) = tests::kind(p) {
+        if kind == "?" {
+            return None;
+        }
         let is_fuse = kind.starts_with("fuse");
         return Some(if is_fuse {
             FUSE_SUPER_MAGIC
@@ -731,25 +734,28 @@ pub fn is_fuse(p: &Path) -> bool {
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
 }
 
-/// Is `p` on an NFS server?
-pub fn is_nfs(p: &Path) -> bool {
-    fs_kind(p) == Some(NFS_SUPER_MAGIC)
+/// Is `p` on an NFS server, as far as we know?
+pub fn can_be_nfs(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == NFS_SUPER_MAGIC)
 }
 
 /// Does a file get the date that is meant for a link to it, on the drive with the folder `dir`? That is
-/// so with SFTP: these programs pass on the path of the link, and the server follows it.
+/// so with SFTP: these programs pass on the path of the link, and the server follows it. (If the system
+/// doesn't say what it is, that could be one.)
 pub fn dates_follow_links(dir: &Path) -> bool {
-    if !is_fuse(dir) {
+    if fs_kind(dir).is_some_and(|kind| kind != FUSE_SUPER_MAGIC) {
         return false;
     }
     let kind = fs::metadata(dir).ok();
     let kind = kind.and_then(|m| super::mounts::fs_type(m.dev()));
     #[cfg(test)]
-    let kind = tests::kind(dir).map(str::to_owned).or(kind);
-    matches!(
-        kind.as_deref(),
-        Some("fuse.sshfs" | "fuse.gvfsd-fuse" | "fuse.kio-fuse")
-    )
+    let kind = match tests::kind(dir) {
+        Some(known) => Some(known.to_owned()).filter(|kind| !kind.ends_with('?')),
+        None => kind,
+    };
+    kind.is_none_or(|kind| {
+        ["fuse.sshfs", "fuse.gvfsd-fuse", "fuse.kio-fuse"].contains(&kind.as_str())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
