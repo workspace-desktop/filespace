@@ -38,7 +38,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::fs::archive::{self, ArchiveFormat};
 use crate::fs::mounts::{PATIENCE, statvfs};
@@ -185,7 +185,7 @@ pub struct TrashRef {
 pub enum UndoRecord {
     /// (current path, original path) pairs to rename back.
     Renames(Vec<(PathBuf, PathBuf)>),
-    /// (current path, original path) pairs to move back, and the folders a merge has removed.
+    /// (current path, original path) pairs to move back, and the folders a merge has emptied, or a part of them.
     Moves {
         moves: Vec<(PathBuf, PathBuf)>,
         folders: Vec<GoneFolder>,
@@ -213,8 +213,8 @@ pub enum UndoRecord {
 pub struct GoneFolder {
     path: PathBuf,
     access: ident::Access,
-    /// If it is still there: which one it is, and whose.
-    kept: Option<(Ident, u32)>,
+    /// If it is still there: which one it is, whose, and since when it exists, if the drive knows.
+    kept: Option<(Ident, u32, Option<SystemTime>)>,
     /// How many of the moves were done before.
     after: usize,
 }
@@ -1817,7 +1817,7 @@ impl<'a> Runner<'a> {
         names.sort();
         let path = self.named(src);
         self.merging.push(OpenFolder { path, dir });
-        let moved = self.undo_moves.len();
+        let before = (self.undo_moves.len(), self.undo_folders.len());
         for n in names {
             if self.canceled() {
                 complete = false;
@@ -1829,7 +1829,8 @@ impl<'a> Runner<'a> {
         let merged = self.merging.pop();
         if let Some(OpenFolder { dir, .. }) = merged.filter(|_| mv) {
             let access = ident::Access::of(&dir).unwrap_or_else(|_| ident::Access::private());
-            let mut kept = dir.metadata().ok().map(|m| (Ident::of(&m), m.uid()));
+            let which = |m: fs::Metadata| (Ident::of(&m), m.uid(), m.created().ok());
+            let mut kept = dir.metadata().ok().map(which);
             // Only an empty folder is removed: anything that arrived meanwhile keeps it. Another
             // folder that has its name by now stays.
             let is_there = || is_at(&dir, src);
@@ -1855,7 +1856,7 @@ impl<'a> Runner<'a> {
                 }
             }
             // (what was moved out of it must not get into another one, either)
-            if kept.is_none() || self.undo_moves.len() > moved {
+            if kept.is_none() || (self.undo_moves.len(), self.undo_folders.len()) != before {
                 self.undo_folders.push(GoneFolder {
                     path: self.named(src),
                     access,
@@ -2345,11 +2346,21 @@ impl<'a> Runner<'a> {
                 }
             };
             // (asked first: what is written until the file is closed shows up as a change below)
-            if m.is_file() && ident::open_for_writing(&p) {
-                self.err(
-                    &p,
-                    "Another program is still writing to this file; the original was kept",
-                );
+            let written = if m.is_file() {
+                ident::open_for_writing(&p)
+            } else {
+                Ok(false)
+            };
+            let why = match written {
+                Ok(false) => None,
+                Ok(true) => Some("Another program is still writing to this file".into()),
+                Err(x) => Some(format!(
+                    "The original could not be checked ({})",
+                    io_msg(&x)
+                )),
+            };
+            if let Some(why) = why {
+                self.err(&p, format!("{why}; the original was kept"));
                 all = false;
                 continue;
             }
@@ -2633,7 +2644,7 @@ impl<'a> Runner<'a> {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
         let mut folders = folders.iter().rev().peekable();
-        // folders that could not be restored: everything in them stays as it is
+        // what could not be restored: if it is a folder, everything in it stays as it is
         let mut lost: Vec<&Path> = Vec::new();
         let within = |p: &Path, lost: &[&Path]| lost.iter().any(|folder| p.starts_with(folder));
         // the folders around the current item, as far as they were brought back
@@ -2664,6 +2675,7 @@ impl<'a> Runner<'a> {
             self.touch(orig.parent());
             open.retain(|o| orig.starts_with(&o.path));
             let to = OpenFolder::real(&open, orig);
+            let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
             } else if exists_nofollow(&to) {
@@ -2679,8 +2691,11 @@ impl<'a> Runner<'a> {
                 for (now, _) in &mut self.undo_moves[known..] {
                     *now = OpenFolder::named(&open, now);
                 }
-                self.created
-                    .extend(at.map(|at| OpenFolder::named(&open, &at)));
+                back = at.map(|at| OpenFolder::named(&open, &at));
+                self.created.extend(back.clone());
+            }
+            if back.as_ref() != Some(orig) {
+                lost.push(orig);
             }
             self.item_done();
         }
@@ -2702,16 +2717,18 @@ impl<'a> Runner<'a> {
         };
         if exists_nofollow(to) {
             // Someone else's, or one that lets others in, must not get what was in this one. (Its
-            // number alone doesn't tell: a new one can get it.)
+            // number alone doesn't tell: a new one can get it. So does a time that isn't known.)
             let is_kept = |dir: &File| {
-                let (Some((kept, owner)), Ok(now)) = (kept, dir.metadata()) else {
+                let (Some((kept, owner, Some(since))), Ok(now)) = (kept, dir.metadata()) else {
                     return false;
                 };
-                kept.same_object(&now) && *owner == now.uid()
+                let same = kept.same_object(&now) && *owner == now.uid();
+                same && now.created().is_ok_and(|now| now == *since)
             };
             let is_alike = |dir: &File| ident::Access::of(dir).is_ok_and(|a| a == *access);
             return match open_dir(to) {
-                Ok(dir) if is_kept(&dir) || is_alike(&dir) && is_own(&dir, me) => Some(dir),
+                Ok(dir) if is_kept(&dir) => Some(dir),
+                Ok(dir) if is_alike(&dir) && is_own(&dir, me).unwrap_or(false) => Some(dir),
                 _ => taken(),
             };
         }
@@ -2728,7 +2745,7 @@ impl<'a> Runner<'a> {
         };
         // Another user may have put something else there already.
         let empty = fs::read_dir(ident::open_path(&dir)).is_ok_and(|mut i| i.next().is_none());
-        if !empty || !is_own(&dir, me) {
+        if !empty || !is_own(&dir, me).unwrap_or(false) {
             return taken();
         }
         self.progressed = true;
@@ -3331,22 +3348,40 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
 }
 
 /// Does this open folder belong to the user with the number `user`? On some drives, everything of
-/// theirs has another owner; a file that is created in it for a moment tells which.
-pub(super) fn is_own(dir: &File, user: u32) -> bool {
+/// theirs has another owner; a file that is created in it for a moment tells which. `Err` if there
+/// is no room for that. (Who may not create one doesn't own it.)
+pub(super) fn is_own(dir: &File, user: u32) -> io::Result<bool> {
     let owner = |f: &File| f.metadata().map(|m| m.uid());
-    let Ok(uid) = owner(dir) else { return false };
+    let uid = owner(dir)?;
     if uid == user {
-        return true;
+        return Ok(true);
     }
     let probe = temp_name(&ident::open_path(dir), Path::new("owner"));
-    let Ok(file) = File::create_new(&probe) else {
-        return false;
+    let file = File::create_new(&probe);
+    #[cfg(test)]
+    let file = match fs::read_link(ident::open_path(dir)) {
+        Ok(at) if FULL.lock().contains(&at) => {
+            fs::remove_file(&probe)?;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC))
+        }
+        _ => file,
     };
-    let same = owner(&file).is_ok_and(|user| user == uid);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => {
+            return Err(e);
+        }
+        Err(_) => return Ok(false),
+    };
+    let same = owner(&file).map(|user| user == uid);
     drop(file); // (NFS only renames one that is still open)
     let _ = fs::remove_file(&probe);
     same
 }
+
+/// Folders in which tests can't create anything more.
+#[cfg(test)]
+pub(super) static FULL: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
 /// Open the folder `p` itself, not one that a symlink leads to.
 pub(super) fn open_dir(p: &Path) -> io::Result<File> {
@@ -4505,8 +4540,8 @@ mod tests {
         let mut download = File::create(t.p("download")).unwrap();
         download.write_all(b"first half").unwrap();
         write(&t.p("closed"), "x");
-        assert!(ident::open_for_writing(&t.p("download")));
-        assert!(!ident::open_for_writing(&t.p("closed")));
+        assert!(ident::open_for_writing(&t.p("download")).unwrap());
+        assert!(!ident::open_for_writing(&t.p("closed")).unwrap());
         let mut s = svc();
         let d = run(
             &mut s,
@@ -4520,8 +4555,13 @@ mod tests {
         download.write_all(b", second half").unwrap();
         assert_eq!(read(&t.p("download")), "first half, second half");
         assert!(!t.p("closed").exists() && other.path().join("closed").exists());
+        // one that may not be opened any more can't be checked
+        fs::set_permissions(t.p("download"), fs::Permissions::from_mode(0o200)).unwrap();
+        let checked = ident::open_for_writing(&t.p("download"));
+        assert!(checked.is_err() || crate::fs::trash::uid() == 0);
+        fs::set_permissions(t.p("download"), fs::Permissions::from_mode(0o600)).unwrap();
         drop(download);
-        assert!(!ident::open_for_writing(&t.p("download")));
+        assert!(!ident::open_for_writing(&t.p("download")).unwrap());
     }
 
     #[test]
@@ -5488,7 +5528,7 @@ mod tests {
         let me = crate::fs::trash::uid();
         // (for a user with another number, this is a drive where all they make belongs to `me`)
         for user in [me, me + 1] {
-            let own = |p: &Path| is_own(&open_dir(p).unwrap(), user);
+            let own = |p: &Path| is_own(&open_dir(p).unwrap(), user).unwrap();
             assert!(own(&t.p("")));
             if me == 0 {
                 return; // these belong to root
@@ -5674,7 +5714,7 @@ mod tests {
         }
 
         // a part of it stays there: what was moved only goes back into that one
-        for is_swapped in [true, false] {
+        for (is_swapped, is_new) in [(true, false), (false, false), (false, true)] {
             let id = start(&mut s, &["src/d"]);
             fs::remove_file(t.p("src/other/z")).unwrap();
             answer(&s, id, "src/d", Merge, &|| ());
@@ -5685,15 +5725,24 @@ mod tests {
             });
             answer(&s, id, "src/d/sub", Skip, &|| ());
             answer(&s, id, "src/d/z", Overwrite, &|| ());
-            let d = wait_with(&mut s, id, &[]);
+            let mut d = wait_with(&mut s, id, &[]);
             assert_eq!(read(&t.p("dst/d/z")), "mine", "{:?}", d.status.errors);
             if !is_swapped {
                 // (the user can let others in meanwhile)
                 fs::set_permissions(t.p("src/d"), fs::Permissions::from_mode(0o755)).unwrap();
             }
+            if is_new {
+                let Some(UndoRecord::Replaced { folders, .. }) = &mut d.undo else {
+                    panic!("{:?}", d.undo);
+                };
+                // (as if a new one had got its number)
+                let (.., since) = folders[0].kept.as_mut().unwrap();
+                *since = since.map(|t| t - Duration::from_secs(1));
+            }
+            let is_other = is_swapped || is_new;
             let d = undo(&mut s, d);
-            assert_eq!(t.p("src/d/z").exists(), !is_swapped);
-            let (at, errors) = if is_swapped {
+            assert_eq!(t.p("src/d/z").exists(), !is_other);
+            let (at, errors) = if is_other {
                 ("dst/d/z", 3) // (the folder, the file, and the one it has replaced)
             } else {
                 ("src/d/z", 0)
@@ -5741,6 +5790,56 @@ mod tests {
         assert_eq!(read(&t.p("src/parent/b")), "B");
         assert_eq!(read(&t.p("dst/child/c")), "C");
         assert!(!t.p("dst/parent").exists() && !t.p("dst/child/a").exists());
+    }
+
+    /// Nothing gets into a folder that has taken the place of one that Undo could not bring back.
+    #[test]
+    fn undoing_a_merge_stays_out_of_other_folders() {
+        // one that was moved as a whole
+        let t = TempDir::new("mergeother");
+        write(&t.p("src/parent/child/a"), "A");
+        write(&t.p("src/parent/b"), "B");
+        write(&t.p("dst/child/c"), "C");
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/parent/child"), t.p("src/parent")],
+            dest_dir: t.p("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        fs::create_dir(t.p("src/parent")).unwrap();
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert_eq!(fs::read_dir(t.p("src/parent")).unwrap().count(), 0);
+        assert_eq!(read(&t.p("dst/child/a")), "A");
+        assert_eq!(read(&t.p("dst/parent/b")), "B");
+
+        // one from which only empty folders were taken
+        let t = TempDir::new("mergeempty");
+        fs::create_dir_all(t.p("src/d/a")).unwrap();
+        write(&t.p("src/d/z"), "Z");
+        fs::create_dir_all(t.p("dst/d/a")).unwrap();
+        write(&t.p("dst/d/z"), "old");
+        let id = s.submit(OpRequest::Move {
+            sources: vec![t.p("src/d")],
+            dest_dir: t.p("dst"),
+        });
+        let answers = [
+            (ConflictChoice::Merge, false),
+            (ConflictChoice::Merge, false),
+            (ConflictChoice::Cancel, false),
+        ];
+        let d = wait_with(&mut s, id, &answers);
+        assert_eq!(d.state, JobState::Canceled);
+        assert!(!t.p("src/d/a").exists() && t.p("src/d/z").exists());
+        fs::rename(t.p("src/d"), t.p("aside")).unwrap();
+        fs::create_dir(t.p("src/d")).unwrap();
+        fs::set_permissions(t.p("src/d"), fs::Permissions::from_mode(0o777)).unwrap();
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert!(matches!(d.state, JobState::Failed(_)), "{:?}", d.state);
+        assert_eq!(fs::read_dir(t.p("src/d")).unwrap().count(), 0);
     }
 
     #[test]

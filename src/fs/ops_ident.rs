@@ -57,19 +57,20 @@ impl Ident {
     }
 }
 
-/// Is another program still writing to the regular file `p`?
-pub fn open_for_writing(p: &Path) -> bool {
+/// Is another program still writing to the regular file `p`? `Err` if that can't be found out, for
+/// example because its permissions have changed.
+pub fn open_for_writing(p: &Path) -> io::Result<bool> {
     // (a program that has just closed the file keeps it open for a moment longer if it was
     // starting another program at that time)
     for n in 0..5 {
         std::thread::sleep(Duration::from_millis(10 * n));
-        match has_writer(p) {
+        match has_writer(&open_to_look(p)?) {
             Some(true) => {}
-            Some(false) => return false,
+            Some(false) => return Ok(false),
             None => return still_changes(p),
         }
     }
-    true
+    Ok(true)
 }
 
 fn open_to_look(p: &Path) -> io::Result<File> {
@@ -79,10 +80,9 @@ fn open_to_look(p: &Path) -> io::Result<File> {
         .open(p)
 }
 
-/// Has any program the file open for writing? `None` if the kernel can't tell: the file belongs to
+/// Has any program the file `f` open for writing? `None` if the kernel can't tell: the file belongs to
 /// someone else, or it is on a drive without leases or on a network drive.
-fn has_writer(p: &Path) -> Option<bool> {
-    let f = open_to_look(p).ok()?;
+fn has_writer(f: &File) -> Option<bool> {
     let fd = f.as_raw_fd();
     const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
     // A read lease is refused while there is a writer. A program that opens the file for writing
@@ -110,17 +110,17 @@ fn has_writer(p: &Path) -> Option<bool> {
 }
 
 /// Found out by watching: was the file changed just now, and does it change again?
-fn still_changes(p: &Path) -> bool {
+fn still_changes(p: &Path) -> io::Result<bool> {
     const QUIET: Duration = Duration::from_secs(2);
     // (opening the file makes a network drive ask its server for the current state)
     let modified = || open_to_look(p)?.metadata()?.modified();
-    let Ok(before) = modified() else { return false };
+    let before = modified()?;
     let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
     if age >= QUIET {
-        return false;
+        return Ok(false);
     }
     std::thread::sleep(QUIET);
-    modified().is_ok_and(|now| now != before)
+    Ok(modified()? != before)
 }
 
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
@@ -688,8 +688,8 @@ mod tests {
             File::create(p).unwrap().set_modified(at).unwrap();
         }
         let started = std::time::Instant::now();
-        assert!(!still_changes(&old) && !still_changes(&done));
-        assert!(!still_changes(&temp.path().join("gone")));
+        assert!(!still_changes(&old).unwrap() && !still_changes(&done).unwrap());
+        assert!(still_changes(&temp.path().join("gone")).is_err());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "waited for nothing"
@@ -698,8 +698,8 @@ mod tests {
         fs::write(&done, "x").unwrap();
         let mut f = File::create(&download).unwrap();
         std::thread::scope(|s| {
-            let watched = s.spawn(|| still_changes(&download));
-            let finished = s.spawn(|| still_changes(&done));
+            let watched = s.spawn(|| still_changes(&download).unwrap());
+            let finished = s.spawn(|| still_changes(&done).unwrap());
             while !watched.is_finished() {
                 std::io::Write::write_all(&mut f, b"more").unwrap();
                 std::thread::sleep(Duration::from_millis(50));
