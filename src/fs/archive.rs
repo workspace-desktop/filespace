@@ -456,9 +456,11 @@ fn compress_with(
             return true;
         };
         let _ = super::ops_ident::clear_own_tree(&tmp, *made, &is_ours);
-        running.set(running.get() + 1);
         // (7-Zip would change an archive that is there)
-        fs::read_dir(inside(folder)).is_ok_and(|mut items| items.next().is_none())
+        let is_empty = fs::read_dir(inside(folder)).is_ok_and(|mut items| items.next().is_none());
+        // (or no other program runs)
+        running.set(running.get() + usize::from(is_empty));
+        is_empty
     };
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
@@ -3310,14 +3312,15 @@ mod tests {
             fs::remove_dir_all(&folder).unwrap();
             (left, format!(" left in the hidden folder “{}”", all[0]))
         };
-        let tools = Tools {
+        let mut tools = Tools {
             bsdtar: first,
             zip: second,
             sevenz: sevenz("touch \"$d/started\""),
             ..Default::default()
         };
-        // It is moved away, and there is another one in its place. No other program changes or replaces that.
-        for case in ["works", "fails", "waits"] {
+        // It is moved away, and there is another one in its place. No other program changes or replaces that,
+        // and it doesn't count as made by 7-Zip, which would be the next one the last time.
+        for case in ["works", "fails", "waits", "fails"] {
             let _ = fs::write(d.join(case), "");
             let cancel = AtomicBool::new(false);
             let error = std::thread::scope(|scope| {
@@ -3343,6 +3346,10 @@ mod tests {
             assert_eq!(error.ends_with(&place), case != "waits", "{error}");
             assert_eq!(d.join("started").exists(), case == "waits", "{case}");
             let _ = fs::remove_file(d.join(case));
+            if case == "waits" {
+                fs::remove_file(d.join("started")).unwrap();
+                tools.zip = None;
+            }
         }
         // of what 7-Zip has made, nothing stays
         for (end, works) in [("exit 2", false), ("rm \"$to.tmp\"", true)] {

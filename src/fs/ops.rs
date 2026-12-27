@@ -2715,7 +2715,7 @@ impl<'a> Runner<'a> {
         if !self.last_look.is_on_sshfs(p)? || fs::symlink_metadata(p)?.is_dir() {
             return Ok((p.to_path_buf(), self.last_look.at_last(p)?));
         }
-        let aside = temp_name(p.parent().unwrap_or(Path::new("/")), p);
+        let aside = passing_name(p.parent().unwrap_or(Path::new("/")), p);
         let renamed = rename(p, &aside);
         match (renamed, ident::look_anew(&aside)) {
             (Ok(()), Ok(now)) => Ok((aside, now)),
@@ -3849,7 +3849,7 @@ fn unlink_again(to: &Path, linked: &Ident) {
 /// Returns whether the old name is gone.
 fn remove_old_name(from: &Path, to: &Path) -> io::Result<bool> {
     let dir = from.parent().unwrap_or(Path::new("/"));
-    let [old, new] = [(); 2].map(|()| temp_name(dir, from));
+    let [old, new] = [(); 2].map(|()| passing_name(dir, from));
     fs::hard_link(to, &new)?;
     if let Err(e) = fs::rename(from, &old) {
         let _ = fs::remove_file(&new);
@@ -4024,6 +4024,13 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// name has the number of this process in it and the microsecond in which that started, so nobody else
 /// comes to it by accident.)
 pub(super) fn temp_name(dir: &Path, like: &Path) -> PathBuf {
+    let p = passing_name(dir, like);
+    made_up_names().insert(p.clone());
+    p
+}
+
+/// A [`temp_name`] for a moment, which isn't remembered: there can be one for each file of a large job.
+fn passing_name(dir: &Path, like: &Path) -> PathBuf {
     let base = like
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -4040,7 +4047,6 @@ pub(super) fn temp_name(dir: &Path, like: &Path) -> PathBuf {
         let n = first_number() + TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let p = dir.join(format!(".{base}.cockpit-{}-{n}", std::process::id()));
         if !exists_nofollow(&p) {
-            made_up_names().insert(p.clone());
             return p;
         }
     }
@@ -5577,6 +5583,15 @@ pub mod tests {
             assert_eq!(said.len(), usize::from(is_link), "{said:?}");
             assert!(said.iter().all(|why| why.contains("Permission denied")));
         }
+        // no name that an item had for a moment is remembered
+        write(&t.p("sshfs/notrash"), "x");
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        r.delete_all(&[t.p("sshfs/notrash")]);
+        assert!(!exists_nofollow(&t.p("sshfs/notrash")), "{:?}", r.st.errors);
+        write(&t.p("sshfs/a"), "x");
+        rename_noreplace_fallback(&t.p("sshfs/a"), &t.p("sshfs/b")).unwrap();
+        assert!(made_up_names().iter().all(|p| !p.starts_with(&t.0)));
     }
 
     /// Its folder is closed to the user, or its drive is gone, after it could not be deleted.
