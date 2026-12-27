@@ -1948,6 +1948,10 @@ mod tests {
                 "/x/g.part10.rar",
                 "/x/h.part100.rar",
                 "/x/h.part001.rar",
+                "/x/i.part1000.rar",
+                "/x/i.part001.rar",
+                "/x/j.part100.rar",
+                "/x/j.part1000.rar",
             ])),
             paths(&[
                 "/x/a.zip.002",
@@ -1965,6 +1969,8 @@ mod tests {
                 "/x/f.part001.rar",
                 "/x/g.part01.rar",
                 "/x/h.part001.rar",
+                "/x/i.part001.rar",
+                "/x/j.part100.rar",
             ])
         );
     }

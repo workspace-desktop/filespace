@@ -1761,6 +1761,13 @@ impl<'a> Runner<'a> {
 
     /// Remove a copy that got no name, as far as it was made.
     fn discard(&mut self, tmp: &Path, out: &CopyOut) {
+        // (from now on, others can have something under a name like that)
+        if !made_up_names().remove(tmp) && is_temp_name(tmp) {
+            return self.err(
+                tmp,
+                "It was left there, as it can be from another program by now",
+            );
+        }
         if out.created_root
             && let Err(e) = remove_staging(tmp, out)
         {
@@ -3753,7 +3760,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
     let is_new_copy =
         made_up_names().contains(from) && !items_set_aside().iter().any(|(p, _)| p == from);
-    if !is_new_copy && on(ident::can_be_nfs) || m.is_symlink() && on(ident::is_fuse) {
+    if !is_new_copy && on(ident::can_be_nfs) || m.is_symlink() && on(ident::can_be_fuse) {
         return reserve();
     }
     let cf = cstr(from)?;
@@ -3785,16 +3792,22 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let removed = match (number(from), number(to)) {
         (Ok(a), Ok(b)) if a == b => remove(),
         (Ok(_), Ok(_)) if on(ident::is_fuse) => match remove_old_name(from, to) {
-            // One of them was replaced. (Its size and date tell which one, unless they are the same.)
+            // One of them was replaced. Its size and date tell which one, unless they are the same, or both
+            // were replaced, or the server doesn't answer. Then nothing here may count as ours any more.
             Ok(false) => {
-                let [is_old, is_new] = [from, to]
-                    .map(|p| ident::look_anew(p).is_ok_and(|now| drive.is_same(&m, &now)));
-                match (is_old, is_new) {
-                    (false, true) => Ok(()),
-                    (true, true) => Err(io::Error::other(
-                        "Another program has just saved something here; look at both items",
-                    )),
-                    (_, false) => Err(ErrorKind::AlreadyExists.into()),
+                let is_it = |p| match ident::look_anew(p) {
+                    Ok(now) => Some(drive.is_same(&m, &now)),
+                    Err(e) => (e.kind() == ErrorKind::NotFound).then_some(false),
+                };
+                match (is_it(from), is_it(to)) {
+                    (Some(false), Some(true)) => Ok(()),
+                    (Some(true), Some(false)) => Err(ErrorKind::AlreadyExists.into()),
+                    _ => {
+                        made_up_names().remove(from);
+                        Err(io::Error::other(
+                            "Another program has just saved something here; look at both items",
+                        ))
+                    }
                 }
             }
             done => done.map(|_| ()),
@@ -6302,6 +6315,33 @@ pub mod tests {
         }
         mode(0o700);
         assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 3);
+        // nor if a server doesn't answer, or if something else has both names by now
+        let [from, to] = ["sshfs/a", "sshfs/d"].map(|name| t.p(name));
+        for (saved, is_silent, left) in [
+            ([Some("newer"), None], true, ("newer", "old")),
+            ([None, Some("newest")], true, ("old", "newest")),
+            ([Some("newer"), Some("newest")], false, ("newer", "newest")),
+        ] {
+            write(&from, "old");
+            for (p, text) in [&from, &to].into_iter().zip(saved) {
+                let saved = text.map(|text| (p.clone(), text.into()));
+                MEANWHILE.lock().unwrap().extend(saved);
+            }
+            if is_silent {
+                let silent = (to.clone(), from.join("below"), usize::MAX);
+                ident::tests::OUTDATED.lock().unwrap().push(silent);
+            }
+            let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+            let mine = |p: &PathBuf| *p == from || *p == to;
+            MEANWHILE.lock().unwrap().retain(|(p, _)| !mine(p));
+            let mut outdated = ident::tests::OUTDATED.lock().unwrap();
+            outdated.retain(|(p, ..)| !mine(p));
+            drop(outdated);
+            assert_eq!(e.kind(), ErrorKind::Other, "{saved:?}: {e}");
+            assert_eq!((&*read(&from), &*read(&to)), left);
+            fs::remove_file(&to).unwrap();
+        }
+        assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 3);
         // the same if another program has replaced it by then
         fs::hard_link(t.p("closed/a"), t.p("b")).unwrap();
         let linked = Ident::of(&fs::symlink_metadata(t.p("b")).unwrap());
@@ -6316,6 +6356,45 @@ pub mod tests {
         ident::tests::OUTDATED.lock().unwrap().push(outdated);
         unlink_again(&t.p("b"), &linked);
         assert_eq!(read(&t.p("b")), "old");
+    }
+
+    /// Whose file has which name can stay unclear on sshfs. Then the copy stays, too.
+    #[test]
+    fn a_copy_is_only_removed_while_its_hidden_name_is_ours() {
+        let t = TempDir::new("unclear");
+        ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
+        fs::create_dir(t.p("sshfs")).unwrap();
+        let (src, dst) = (t.p("src/a"), t.p("sshfs/a"));
+        for mv in [false, true] {
+            let (shared, ctx) = (Shared::default(), egui::Context::default());
+            let mut r = test_runner(&shared, &ctx);
+            // (with the same size and about the same date as what is saved there, also if that takes long)
+            write(&src, "old");
+            let soon = std::time::SystemTime::now() + Duration::from_secs(2);
+            let file = File::options().write(true).open(&src).unwrap();
+            file.set_modified(soon).unwrap();
+            drop(file);
+            let errors = [libc::EXDEV, libc::EINVAL];
+            let errors = errors[usize::from(!mv)..].iter();
+            let errors = errors.map(|error| (dst.clone(), *error, 1));
+            KEPT_NAMES.lock().unwrap().extend(errors);
+            MEANWHILE.lock().unwrap().push((dst.clone(), "new".into()));
+            let placed = r.place_new(&src, &dst, mv);
+            MEANWHILE.lock().unwrap().retain(|(p, _)| *p != dst);
+            assert!(!placed.complete && placed.at.is_none());
+            assert_eq!((read(&src), read(&dst)), ("old".into(), "new".into()));
+            fs::remove_file(&dst).unwrap();
+            let left = fs::read_dir(t.p("sshfs")).unwrap();
+            let left: Vec<_> = left.map(|e| e.unwrap().path()).collect();
+            assert!(left.len() == 1 && is_temp_name(&left[0]), "{left:?}");
+            assert_eq!(read(&left[0]), "old");
+            let said: Vec<_> = r.st.errors.iter().map(|(p, why)| (p, &**why)).collect();
+            assert!(said[0].0 == &left[0] && said[0].1.contains("left there"));
+            assert!(said[1].0 == &src && said[1].1.contains("look at both items"));
+            assert_eq!(said.len(), 2, "{said:?}");
+            assert!(!made_up_names().contains(&left[0]));
+            fs::remove_file(&left[0]).unwrap();
+        }
     }
 
     /// Another program saves something in a copy that isn't whole yet, which then gets no name.
@@ -6380,7 +6459,8 @@ pub mod tests {
                 fs::rename(t.p("theirs"), &tmp).unwrap();
             }
             r.discard(&tmp, &out);
-            assert_eq!(tmp.exists(), taken);
+            // (nothing is ours any more under this name, whatever comes there)
+            assert!(tmp.exists() == taken && !made_up_names().contains(&tmp));
             assert_eq!(r.st.errors.len(), 3, "{:?}", r.st.errors);
         }
         // and one that is not even finished
@@ -6465,6 +6545,8 @@ pub mod tests {
         assert!(rename_noreplace(&t.p("nfs/a"), &lost).is_err() && lost.exists());
         let lost = lost.file_name().unwrap().to_str().unwrap();
         ident::tests::stand_in(t.p("unknown"), "?");
+        let link = temp_name(&t.p("unknown"), Path::new("link"));
+        let link = link.file_name().unwrap().to_str().unwrap();
         // (numbers that this run could have given, but hasn't)
         let pid = std::process::id();
         let not_given = [first_number() + (1 << 30), u64::MAX];
@@ -6480,6 +6562,8 @@ pub mod tests {
             ("sshfs/link", None, "new", ""),
             // (that could be NFS)
             ("unknown/a", None, "new", ""),
+            // (or sshfs)
+            (&format!("unknown/{link}"), None, "new", ""),
             // or it stays, as it isn't the same file any more
             ("sshfs/a", Some("newer"), "old", "old"),
             ("a", Some("new"), "old", "old"),
@@ -6490,8 +6574,9 @@ pub mod tests {
             // (a copy that this run has made: the new name shows it as a whole at once)
             (&format!("nfs/{tmp}"), Some("new"), "old", "old"),
         ] {
+            let is_link = from.contains("link");
             let (from, to) = (t.p(from), t.p(from).with_file_name("b"));
-            if from.ends_with("link") {
+            if is_link {
                 symlink(t.p("file"), &from).unwrap();
             } else {
                 write(&from, "old");
