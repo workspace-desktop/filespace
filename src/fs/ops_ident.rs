@@ -1252,6 +1252,10 @@ pub mod tests {
     static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
     pub(super) fn kind(p: &Path) -> Option<&'static str> {
         let kinds = KINDS.lock().unwrap();
+        // (the way into an open folder)
+        let open = p.parent().filter(|dir| dir.starts_with("/proc/self/fd"));
+        let open = open.and_then(|dir| fs::read_link(dir).ok());
+        let p = open.as_deref().unwrap_or(p);
         let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
         known.map(|(_, kind)| *kind)
     }

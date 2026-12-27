@@ -3481,6 +3481,34 @@ mod tests {
                 assert_eq!(left, [""; 0], "{kind}");
             }
         }
+        // A finished archive can't get its name, because the folder is read-only by then.
+        let file = d.join("file");
+        fs::write(&file, "x").unwrap();
+        for (kind, stays) in [("ext4", false), ("fuse.sshfs", true)] {
+            let dir = d.join(format!("closed-{kind}"));
+            fs::create_dir(&dir).unwrap();
+            stand_in(dir.clone(), kind);
+            let script = format!("echo made; chmod 555 '{}'", dir.display());
+            let tools = Tools {
+                bsdtar: program(&d, "bsdtar", &script),
+                ..Default::default()
+            };
+            let sources = std::slice::from_ref(&file);
+            let (to, format) = (dir.join("a.zip"), ArchiveFormat::Zip);
+            let error = compress_with(&tools, sources, &to, format, &AtomicBool::new(false));
+            assert!(error.unwrap_err().contains("Something is left"), "{kind}");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let hidden = names(&dir);
+            let [hidden] = &hidden[..] else {
+                panic!("{hidden:?}");
+            };
+            let left = names(&dir.join(hidden));
+            assert_eq!(left.len(), usize::from(stays), "{kind}: {left:?}");
+            if let [archive] = &left[..] {
+                let made = fs::read_to_string(dir.join(hidden).join(archive)).unwrap();
+                assert_eq!(made, "made\n");
+            }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
