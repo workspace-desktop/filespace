@@ -3757,8 +3757,8 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
 /// - files on FUSE file systems with odd hard links get a hidden name in between: [`rename_in_steps`];
-/// - directories, everything on drives without hard links, links on FUSE file systems, and on NFS all
-///   but new copies get the new name reserved by creating an empty item there, which `rename` then
+/// - directories, everything on drives without hard links, links and special files on FUSE file systems,
+///   and on NFS all but new copies get the new name reserved by creating an empty item there, which `rename` then
 ///   replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
@@ -3780,14 +3780,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir(to)?;
         return rename_to_reserved(from, to);
     }
-    let reserve = || {
-        // (Here the race could cost another process the file that it puts in the place of our
-        // reservation right before the rename. No system call prevents that.)
-        File::create_new(to)?;
-        #[cfg(test)]
-        tests::meanwhile(from, to);
-        rename_to_reserved(from, to)
-    };
+    let reserve = || rename_to_empty_file(from, to);
     let on = |kind: fn(&Path) -> bool| from.parent().is_some_and(kind);
     // On NFS, it takes a while until we know what another computer has saved under the old name, and it
     // would be removed with that name. A rename takes it along. (An item that was given a temporary
@@ -3799,7 +3792,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         return reserve();
     }
     if on(ident::can_be_fuse) {
-        if m.is_symlink() {
+        if !m.is_file() {
             return reserve();
         }
         match links_at(to) {
@@ -3809,11 +3802,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     if let Err(e) = link(from, to) {
-        const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
-        return match e.raw_os_error() {
-            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP) => reserve(),
-            _ => Err(e),
-        };
+        return if has_no_links(&e) { reserve() } else { Err(e) };
     }
     #[cfg(test)]
     tests::meanwhile(to, to);
@@ -3875,6 +3864,26 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     removed
 }
 
+/// Whether this error of [`link`] means that a file can't get a second name.
+fn has_no_links(e: &io::Error) -> bool {
+    const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
+    let e = e.raw_os_error();
+    matches!(
+        e,
+        Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP)
+    )
+}
+
+/// Rename an item that isn't a folder, and reserve its new name with an empty file first.
+fn rename_to_empty_file(from: &Path, to: &Path) -> io::Result<()> {
+    // (Here the race could cost another process the file that it puts in the place of our
+    // reservation right before the rename. No system call prevents that.)
+    File::create_new(to)?;
+    #[cfg(test)]
+    tests::meanwhile(from, to);
+    rename_to_reserved(from, to)
+}
+
 /// Give a file, or a link itself, a second name.
 fn link(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
@@ -3914,7 +3923,11 @@ fn rename_in_steps(from: &Path, to: &Path) -> io::Result<()> {
         if !file.is_file() {
             return Err(io::Error::other("Another program has just replaced it"));
         }
-        link(&hidden, to)?;
+        match link(&hidden, to) {
+            // (this one can't, for example because it is another user's)
+            Err(e) if has_no_links(&e) => return rename_to_empty_file(&hidden, to),
+            done => done?,
+        }
         #[cfg(test)]
         tests::meanwhile(to, to);
         // (its last other name only goes if this one is there)
@@ -6782,8 +6795,13 @@ pub mod tests {
         all.iter().any(|(dir, k)| *k == kind && is_in(dir))
     }
     /// A Mac follows links. Also, somebody there puts a link to the old name in the place of each new one that
-    /// isn't hidden.
+    /// isn't hidden. Neither there nor on Windows can a file that is only read get one: that stands in for one of
+    /// another user.
     pub(super) fn odd_link(from: &Path, to: &Path) -> Option<io::Result<()>> {
+        let is_others = || fs::metadata(from).is_ok_and(|m| m.mode() & 0o777 == 0o400);
+        if (is_odd(from, "mac") || is_odd(from, "windows")) && is_others() {
+            return Some(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        }
         if !is_odd(from, "mac") {
             return None;
         }
@@ -6851,6 +6869,18 @@ pub mod tests {
                 (names(), read(&dir.join("e"))),
                 ("b c d e".into(), "E".into())
             );
+            // what can't get a second name is renamed all the same, also a special file
+            fs::set_permissions(dir.join("e"), fs::Permissions::from_mode(0o400)).unwrap();
+            let _socket = std::os::unix::net::UnixListener::bind(dir.join("f")).unwrap();
+            for (from, to, all) in [("e", "g", "b c d f g"), ("f", "h", "b c d g h")] {
+                let [from, to] = [from, to].map(|name| dir.join(name));
+                let e = rename_noreplace_fallback(&from, &dir.join("c")).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}");
+                assert!(exists_nofollow(&from), "{server}: {}", names());
+                rename_noreplace_fallback(&from, &to).unwrap();
+                assert_eq!(names(), all, "{server}");
+            }
+            assert_eq!(read(&dir.join("g")) + &read(&dir.join("c")), "EC");
         }
         // The path of an open folder can be that of another one later.
         let [linux, mac] = ["linux", "mac"].map(|server| File::open(t.p(server)).unwrap());
