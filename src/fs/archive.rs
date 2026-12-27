@@ -458,7 +458,8 @@ fn compress_with(
     // `run_tool` removes their output, if it is still that one.
     let running = std::cell::Cell::new(0);
     let is_ours = |p: &Path, now: &fs::Metadata| {
-        let by_itself = plans[running.get()].stdout.is_none();
+        let plan = &plans[running.get()];
+        let by_itself = plan.stdout.is_none() && plan.started.get();
         let name = archive.file_name().unwrap_or_default().as_bytes();
         let more = p.as_os_str().as_bytes().strip_prefix(name);
         let is_named = more.is_some_and(|more| more.is_empty() || more.starts_with(b".tmp"));
@@ -489,7 +490,7 @@ fn compress_with(
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
         let placed = place_unique(&archive, dest_dir, dest_name, false);
         // (on sshfs, nothing tells whether it still is that one)
-        if placed.is_err() && !is_on_sshfs(&archive) && file_at(&archive) == Some(made) {
+        if placed.is_err() && !is_on_sshfs(&archive) && is_still(&archive, made) {
             let _ = fs::remove_file(&archive);
         }
         let placed = placed?;
@@ -1259,6 +1260,8 @@ struct Plan {
     stdout: Option<PathBuf>,
     /// Open files that stay open in the program.
     files: Vec<RawFd>,
+    /// Whether the program has run, or still does.
+    started: std::cell::Cell<bool>,
 }
 
 impl Plan {
@@ -1271,6 +1274,7 @@ impl Plan {
             stdin: None,
             stdout: None,
             files: Vec::new(),
+            started: Default::default(),
         }
     }
     fn cwd(mut self, d: &Path) -> Plan {
@@ -1560,22 +1564,41 @@ fn file_at(p: &Path) -> Option<FileId> {
     now.filter(|m| m.is_file()).map(|m| (m.dev(), m.ino()))
 }
 
-/// Remove the open `file`, which seems to be the one at `out`. sshfs has a number for each name, and remembers for a
-/// while which file had it. Only ours is empty then, and sshfs has to ask the server what has a new name.
-fn remove_output(out: &Path, file: File) {
-    let on_sshfs = is_on_sshfs(out);
-    let is_empty = on_sshfs && file.set_len(0).is_ok();
-    // (a server only forgets a file that is closed)
-    drop(file);
-    if !on_sshfs {
-        let _ = fs::remove_file(out);
+/// Is the file `made` still the one that is called `p`? For the last look before that is removed.
+fn is_still(p: &Path, made: FileId) -> bool {
+    let now = super::ops_ident::LastLook::default().at_last(p);
+    now.is_ok_and(|now| now.is_file() && (now.dev(), now.ino()) == made)
+}
+
+/// Remove the open `file`, which was `made` and seems to be the one at `out`. sshfs has a number for each name, and
+/// remembers for a while which file had it. But it has to ask the server what has a new name, and if that has what was
+/// just written to ours, it is ours.
+fn remove_output(out: &Path, file: File, made: FileId) {
+    if !is_on_sshfs(out) {
+        // (a server only forgets a file that is closed)
+        drop(file);
+        if is_still(out, made) {
+            let _ = fs::remove_file(out);
+        }
         return;
     }
     let aside = super::ops::passing_name(out.parent().unwrap_or(out), out);
-    if !is_empty || fs::rename(out, &aside).is_err() {
+    let mark = aside.as_os_str().as_bytes();
+    let marked = file.set_len(0).and_then(|()| file.write_all_at(mark, 0));
+    drop(file);
+    if marked.is_err() || fs::rename(out, &aside).is_err() {
         return;
     }
-    if super::ops_ident::look_anew(&aside).is_ok_and(|now| now.is_file() && now.len() == 0) {
+    let is_ours = || {
+        let mut text = Vec::new();
+        let now = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&aside)?;
+        now.take(mark.len() as u64 + 1).read_to_end(&mut text)?;
+        io::Result::Ok(text == mark)
+    };
+    if is_ours().unwrap_or(false) {
         let _ = fs::remove_file(&aside);
     } else {
         let _ = super::ops::give_back(&aside, out);
@@ -1603,8 +1626,8 @@ fn run_tool(plan: &Plan, cancel: &AtomicBool) -> Result<Option<FileId>, ToolErr>
     // and doesn't count as what the program has made.
     let made = file.metadata().map(|m| (m.dev(), m.ino())).ok();
     let made = made.filter(|made| file_at(out) == Some(*made));
-    if result.is_err() && made.is_some() {
-        remove_output(out, file);
+    if let (Err(_), Some(made)) = (&result, made) {
+        remove_output(out, file, made);
     } else {
         // (a server only forgets a file that is closed)
         drop(file);
@@ -1655,6 +1678,7 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let mut child = cmd
         .spawn()
         .map_err(|e| ToolErr::NotRun(format!("{tool}: {e}")))?;
+    plan.started.set(true);
     let mut stderr = child.stderr.take();
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -3452,21 +3476,77 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
-    /// sshfs still knows the archive under its name after another computer has replaced it.
+    /// A program that can't be started has made nothing, whatever is in the hidden folder by then.
+    #[test]
+    fn what_is_there_without_a_program_stays() {
+        let d = fs::canonicalize(tmpdir("not-started")).unwrap();
+        let (out, file) = (d.join("out"), d.join("file"));
+        fs::create_dir(&out).unwrap();
+        fs::write(&file, "x").unwrap();
+        let tools = Tools {
+            sevenz: Some(d.join("7z")),
+            ..Default::default()
+        };
+        let done = AtomicBool::new(false);
+        // Someone else puts a file there as soon as the folder is, if that is quick enough.
+        let put = || {
+            let (mut seen, mut theirs) = (Vec::new(), Vec::new());
+            while !done.load(Ordering::Relaxed) {
+                for folder in names(&out) {
+                    if !seen.contains(&folder) {
+                        let file = out.join(&folder).join("archive.7z");
+                        theirs.extend(File::create_new(&file).map(|_| file));
+                        seen.push(folder);
+                    }
+                }
+            }
+            theirs
+        };
+        let theirs = std::thread::scope(|scope| {
+            let put = scope.spawn(put);
+            let (start, mut kept) = (Instant::now(), 0);
+            for n in 0.. {
+                let (sources, no) = (std::slice::from_ref(&file), AtomicBool::new(n % 2 == 1));
+                let (to, format) = (out.join("a.7z"), ArchiveFormat::SevenZ);
+                let before = names(&out).len();
+                let error = compress_with(&tools, sources, &to, format, &no).unwrap_err();
+                // (a folder that isn't empty from the start isn't used)
+                let is_used = error.starts_with("7z: ") || error == CANCELED;
+                kept += usize::from(is_used && names(&out).len() > before);
+                if kept > 3 || start.elapsed().as_secs() > 10 {
+                    break;
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            put.join().unwrap()
+        });
+        assert!(theirs.iter().all(|file| file.exists()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Network drives still know the archive under its name after someone else has replaced it.
     #[test]
     fn what_has_replaced_an_archive_that_failed_stays() {
         use crate::fs::ops_ident::tests::{OUTDATED, stand_in};
         let d = fs::canonicalize(tmpdir("replaced")).unwrap();
-        for (kind, is_replaced) in [("ext4", false), ("fuse.sshfs", false), ("fuse.sshfs", true)] {
-            let dir = d.join(format!("{kind}-{is_replaced}"));
+        // (theirs can still be empty)
+        for (kind, theirs) in [
+            ("ext4", None),
+            ("cifs", None),
+            ("cifs", Some("theirs")),
+            ("fuse.sshfs", None),
+            ("fuse.sshfs", Some("theirs")),
+            ("fuse.sshfs", Some("")),
+        ] {
+            let dir = d.join(format!("{kind}-{theirs:?}"));
             fs::create_dir(&dir).unwrap();
             stand_in(dir.clone(), kind);
             let [out, moved] = ["out", "moved"].map(|name| dir.join(name));
             let mut script = "echo part".to_owned();
-            if is_replaced {
+            if let Some(theirs) = theirs {
                 let [out, moved] = [&out, &moved].map(|p| p.display());
-                script += &format!("; mv '{out}' '{moved}'; echo theirs > '{out}'");
-                let outdated = (out.to_string().into(), moved.to_string().into(), 1);
+                script += &format!("; mv '{out}' '{moved}'; printf '{theirs}' > '{out}'");
+                let outdated = (out.to_string().into(), moved.to_string().into(), usize::MAX);
                 OUTDATED.lock().unwrap().push(outdated);
             }
             script += "; exit 1";
@@ -3474,9 +3554,9 @@ mod tests {
             plan.stdout = Some(out.clone());
             assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
             let left = names(&dir);
-            if is_replaced {
-                assert_eq!(left, ["moved", "out"]);
-                assert_eq!(fs::read_to_string(&out).unwrap(), "theirs\n");
+            if let Some(theirs) = theirs {
+                assert_eq!(left, ["moved", "out"], "{kind}");
+                assert_eq!(fs::read_to_string(&out).unwrap(), theirs);
             } else {
                 assert_eq!(left, [""; 0], "{kind}");
             }

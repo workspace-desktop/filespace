@@ -1978,9 +1978,13 @@ impl<'a> Runner<'a> {
         if !complete {
             let is_ours = |now: &fs::Metadata| {
                 let root = man.entries.first();
-                let is_named = named.is_some_and(|named| Ident::of(&named).unchanged(now));
+                let is_named = named.is_some_and(|named| match man.drive {
+                    Drive::ByName => Ident::of(&named).unchanged(now),
+                    // (the date can get rounded meanwhile)
+                    _ => Ident::of(&named).same_object(now),
+                });
                 root.is_some_and(|root| man.is_there(root, now))
-                    && (is_named || man.drive != Drive::ByName)
+                    && (is_named || man.drive == Drive::Exact)
             };
             let now = ident::look_anew(dst).ok().filter(is_ours);
             // (Undo leaves everything alone that isn't known to be ours)
@@ -2765,7 +2769,8 @@ impl<'a> Runner<'a> {
         }
         let note = match give_back(taken, p) {
             Ok(at) if at == p => return true,
-            Err(e) if e.kind() == ErrorKind::NotFound => return false,
+            // (a server can also refuse the rename like that)
+            Err(e) if e.kind() == ErrorKind::NotFound && self.is_gone(taken) => return false,
             Ok(at) => format!(
                 "It is called “{}” now, because another item has taken its name",
                 display_name(&at)
@@ -2778,6 +2783,11 @@ impl<'a> Runner<'a> {
         };
         self.err(p, note);
         true
+    }
+
+    fn is_gone(&mut self, p: &Path) -> bool {
+        let now = self.last_look.at(p);
+        now.is_err_and(|e| e.kind() == ErrorKind::NotFound)
     }
 
     // ----- duplicate / link --------------------------------------------------------------
@@ -3083,6 +3093,8 @@ impl<'a> Runner<'a> {
             self.touch(cur.parent());
             self.touch(orig.parent());
             let to = OpenFolder::real(&self.open, orig);
+            // (one look for all: the drive can fail to answer the next one)
+            let now = fs::symlink_metadata(cur).ok();
             let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
@@ -3092,9 +3104,9 @@ impl<'a> Runner<'a> {
                     cur,
                     format!("Left here, because “{folder}” has an item with its name"),
                 );
-            } else if !exists_nofollow(cur) {
+            } else if now.is_none() {
                 self.err(cur, "No such file or folder");
-            } else if self.verify(cur, true) {
+            } else if self.verify_as(cur, now, true, None) {
                 if let Some(par) = to.parent() {
                     let _ = fs::create_dir_all(par);
                 }
@@ -5561,7 +5573,7 @@ pub mod tests {
         let mut r = test_runner(&shared, &ctx);
         let mut copy = r.copy_tree(&t.p("a"), &t.p("b"), false);
         fs::rename(t.p("b"), t.p("d")).unwrap();
-        for drive in [Drive::Exact, Drive::ByName] {
+        for drive in [Drive::Exact, Drive::Rounding, Drive::ByName] {
             copy.man.drive = drive;
             let named = ident::look_anew(&t.p("d")).ok();
             let ours = Ident::lstat(&t.p("d")).unwrap();
@@ -5579,14 +5591,22 @@ pub mod tests {
             }
             fs::rename(t.p("e"), t.p("d")).unwrap();
         }
-        // (the others can tell by themselves)
-        for (drive, is_known) in [(Drive::Exact, true), (Drive::ByName, false)] {
+        // (on FUSE, the number is that of the name)
+        let was = ident::look_anew(&t.p("d")).unwrap();
+        write(&t.p("d"), "new");
+        r.note_move(&t.p("a"), &t.p("d"), &copy.man, Some(was.clone()), false);
+        assert_eq!(r.moved_in_part[&t.p("a")], Ident::NONE);
+        let file = File::options().write(true).open(t.p("d")).unwrap();
+        file.set_modified(was.modified().unwrap()).unwrap();
+        // (only the first kind can tell by itself)
+        let kinds = [Drive::Exact, Drive::Rounding, Drive::ByName];
+        for (drive, is_known) in kinds.into_iter().zip([true, false, false]) {
             copy.man.drive = drive;
             r.note_move(&t.p("a"), &t.p("d"), &copy.man, None, false);
             assert_eq!(r.moved_in_part[&t.p("a")] != Ident::NONE, is_known);
         }
         // each time, Undo has something to say, so it doesn't go on to what was done before
-        assert_eq!(r.undo_moves.len(), 10);
+        assert_eq!(r.undo_moves.len(), 16);
         // and it leaves what isn't known to be ours
         let mut s = svc();
         fs::remove_file(t.p("a")).unwrap();
@@ -7037,6 +7057,13 @@ pub mod tests {
                 None,
                 &["may be called “.notrash.cockpit-", IO],
             ),
+            (
+                "kept, no such",
+                libc::EIO,
+                CHANGED,
+                None,
+                &["may be called “.notrash.cockpit-", IO],
+            ),
         ] {
             for act in ["replace", "move", "delete"] {
                 if act == "replace" && what == "gone" {
@@ -7061,7 +7088,11 @@ pub mod tests {
                 let copy = r.copy_tree(&item, &t.p("copy"), true);
                 ANSWERS.lock().unwrap().push((item.clone(), error, done));
                 // (sshfs still knows the item by its old name)
-                let kept = [("kept", libc::EIO), ("known", libc::EEXIST)];
+                let kept = [
+                    ("kept", libc::EIO),
+                    ("kept, no such", libc::ENOENT),
+                    ("known", libc::EEXIST),
+                ];
                 if let Some((_, error)) = kept.iter().find(|(case, _)| *case == what) {
                     let kept = (item.clone(), *error, 1);
                     KEPT_NAMES.lock().unwrap().push(kept);
@@ -7096,10 +7127,8 @@ pub mod tests {
                 let (hidden, items): (Vec<_>, Vec<_>) = items.partition(|p| is_temp_name(p));
                 let named = items.iter().filter(|p| is_changed(p)).count();
                 let is_hidden = hidden.iter().any(is_changed);
-                assert_eq!(
-                    (named, is_hidden),
-                    (usize::from(what == "taken"), what == "kept")
-                );
+                let expected = (usize::from(what == "taken"), what.starts_with("kept"));
+                assert_eq!((named, is_hidden), expected, "{case}");
                 assert_eq!(hidden.len(), usize::from(is_hidden), "{case}");
             }
         }
