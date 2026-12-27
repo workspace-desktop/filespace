@@ -4562,6 +4562,15 @@ mod tests {
         fs::set_permissions(t.p("download"), fs::Permissions::from_mode(0o600)).unwrap();
         drop(download);
         assert!(!ident::open_for_writing(&t.p("download")).unwrap());
+        // so it is kept, also if that is only so once it was copied
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        let (from, to) = (t.p("download"), other.path().join("again"));
+        let out = r.copy_tree(&from, &to, true);
+        assert!(out.complete);
+        fs::set_permissions(&from, fs::Permissions::from_mode(0o200)).unwrap();
+        let is_gone = r.finish_move(&from, &out.man, &to);
+        assert!((!is_gone && from.exists()) || crate::fs::trash::uid() == 0);
     }
 
     #[test]
