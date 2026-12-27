@@ -78,32 +78,78 @@ impl Widths {
     }
 }
 
+/// Where the columns were when a drag began, and the widths that led to it.
+#[derive(Clone)]
+struct Lines(std::sync::Arc<[(Col, f32, f32)]>, Widths);
+
 const MIN_NAME: f32 = 140.0;
+/// The narrowest any other column gets.
+const MIN_COL: f32 = 48.0;
 
 /// Column x ranges (relative to the left edge) for the available width.
-/// In a narrow panel the metadata columns shrink (down to half their width) so Name keeps
-/// `MIN_NAME` and Size stays visible.
+/// In a narrow panel the metadata columns give up what they have above `MIN_COL`, so Name
+/// keeps `MIN_NAME` and Size stays visible.
 fn layout(cols: &[Col], w: &Widths, avail: f32) -> Vec<(Col, f32, f32)> {
-    let others: f32 = cols.iter().map(|c| w.get(*c)).sum();
-    let scale = if others > 0.0 && avail - others < MIN_NAME {
-        ((avail - MIN_NAME) / others).clamp(0.5, 1.0)
+    let others = || cols.iter().filter(|c| **c != Col::Name).map(|c| w.get(*c));
+    let missing = others().sum::<f32>() + MIN_NAME - avail;
+    let spare: f32 = others().map(|w| (w - MIN_COL).max(0.0)).sum();
+    let part = if spare > 0.0 {
+        (missing / spare).clamp(0.0, 1.0)
     } else {
-        1.0
+        0.0
     };
-    let name_w = (avail - others * scale).max(MIN_NAME);
+    let shown = |w: f32| (w - (w - MIN_COL).max(0.0) * part).floor();
+    let name = (avail - others().map(shown).sum::<f32>()).max(MIN_NAME);
     let mut x = 0.0;
     cols.iter()
         .map(|&c| {
             let cw = if c == Col::Name {
-                name_w
+                name
             } else {
-                (w.get(c) * scale).floor()
+                shown(w.get(c))
             };
             let r = (c, x, x + cw);
             x += cw;
             r
         })
         .collect()
+}
+
+/// The widths after the line on the left of column `line` was dragged `dx` from where it was in
+/// `lay`, which had the widths `w`. The line stays under the pointer: the column on the side it
+/// leaves grows, and the nearest one on the other side shrinks. Once that is at its narrowest, the
+/// next one does.
+fn drag_line(lay: &[(Col, f32, f32)], line: usize, dx: f32, mut w: Widths) -> Widths {
+    let dx = dx.round(); // as `layout` cuts off what is less than a point
+    let mut shown: Vec<f32> = lay.iter().map(|(_, x0, x1)| x1 - x0).collect();
+    let (grows, shrink): (_, Vec<_>) = if dx > 0.0 {
+        (line - 1, (line..lay.len()).collect())
+    } else {
+        (line, (0..line).rev().collect())
+    };
+    let mut left = dx.abs();
+    for i in shrink {
+        let least = if lay[i].0 == Col::Name {
+            MIN_NAME
+        } else {
+            MIN_COL
+        };
+        // (a pane can be some points and a half wide, which only Name shows)
+        let part = (shown[i] - least).floor().clamp(0.0, left);
+        shown[i] -= part;
+        shown[grows] += part;
+        left -= part;
+    }
+    if left == dx.abs() {
+        // It has not moved. (In a narrow panel `lay` has less than the widths that others show.)
+        return w;
+    }
+    for ((c, ..), shown) in lay.iter().zip(shown) {
+        if let Some(w) = w.get_mut(*c) {
+            *w = shown;
+        }
+    }
+    w
 }
 
 /// Convenience entry point (panel.rs uses `show_with` with the panel's own environment).
@@ -174,7 +220,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         hdr.bottom() - 0.5,
         Stroke::new(1.0, theme.separator),
     );
-    for &(c, x0, x1) in &lay {
+    for (i, &(c, x0, x1)) in lay.iter().enumerate() {
         let r = Rect::from_x_y_ranges(hdr.left() + x0..=hdr.left() + x1, hdr.y_range());
         let resp = ui.interact(r, Id::new(("details_hdr", tab.id, c as u8)), Sense::click());
         if c == Col::Name {
@@ -226,8 +272,19 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                 Align2::LEFT_CENTER,
             )
         };
-        let tr = painter.text(pos, align, c.label(), env.small.clone(), color);
-        if active || (resp.hovered() && sortable) {
+        let arrow_w = 5.0 + env.small.size;
+        let mut room = if right {
+            pos.x - r.left()
+        } else {
+            r.right() - 2.0 - pos.x
+        };
+        if active {
+            room -= arrow_w;
+        }
+        let label = painter.layout_job(plain_job(c.label(), color, &env.small, room));
+        let tr = align.anchor_size(pos, label.size());
+        painter.galley(tr.min, label, color);
+        if active || (resp.hovered() && sortable && tr.width() + arrow_w <= room) {
             // sort arrow: the current direction, or a faint hint of what a click would do
             let asc = if active {
                 tab.prefs.sort.ascending
@@ -262,7 +319,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             sh.run(cmd);
         }
         if c != Col::Name {
-            // resize handle on the left edge of each metadata column
+            // the line to the column before it can be dragged
             painter.vline(
                 r.left(),
                 r.y_range().shrink(8.0),
@@ -270,14 +327,26 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
             );
             let hr =
                 Rect::from_center_size(egui::pos2(r.left(), r.center().y), vec2(7.0, header_h));
-            let h = ui.interact(hr, Id::new(("details_resize", c as u8)), Sense::drag());
+            let h = ui.interact(
+                hr,
+                Id::new(("details_resize", tab.id, c as u8)),
+                Sense::drag(),
+            );
             if h.hovered() || h.dragged() {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
             }
-            if h.dragged() {
-                if let Some(wm) = widths.get_mut(c) {
-                    *wm = (*wm - h.drag_delta().x).clamp(48.0, 800.0);
-                }
+            // From the start of the drag, so going back undoes it.
+            let start_id = Id::new("details_drag_start");
+            if h.drag_started() {
+                let start = Lines(lay.clone().into(), widths);
+                ui.ctx().data_mut(|d| d.insert_temp(start_id, start));
+            }
+            if let Some(moved) = h.total_drag_delta()
+                && let Some(Lines(start, before)) = ui.ctx().data(|d| d.get_temp(start_id))
+                // A shortcut can add or remove Folder in the middle of a drag, which ends it.
+                && start.iter().map(|(c, ..)| c).eq(&cols)
+            {
+                widths = drag_line(&start, i, moved.x, before);
                 ui.ctx().data_mut(|d| d.insert_temp(widths_id, widths));
             }
         }
@@ -679,4 +748,230 @@ fn max_visible_size(ui: &Ui, tab: &Tab, items: &[&Entry], sh: &Shared) -> u64 {
         )
     });
     max
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COLS: [Col; 4] = [Col::Name, Col::Modified, Col::Type, Col::Size];
+
+    fn shown(w: &Widths, avail: f32) -> Vec<f32> {
+        let lay = layout(&COLS, w, avail);
+        lay.iter().map(|(_, x0, x1)| x1 - x0).collect()
+    }
+
+    #[test]
+    fn columns_fill_a_panel_of_any_width() {
+        for avail in [284.0, 300.0, 397.0, 498.0, 900.0] {
+            for modified in [48.0, 128.0, 700.0] {
+                let w = Widths {
+                    modified,
+                    ..Default::default()
+                };
+                let shown = shown(&w, avail);
+                assert_eq!(shown.iter().sum::<f32>(), avail, "{avail} {modified}");
+                assert!(shown[0] >= MIN_NAME && shown[1..].iter().all(|w| *w >= MIN_COL));
+            }
+        }
+        // Nothing is left to give, and a panel this narrow cuts off Size.
+        assert_eq!(shown(&Widths::default(), 200.0), [140.0, 48.0, 48.0, 48.0]);
+    }
+
+    #[test]
+    fn a_line_follows_the_pointer_and_leaves_the_far_columns_alone() {
+        for avail in [397.0, 900.0] {
+            let w = Widths::default();
+            let lay = layout(&COLS, &w, avail);
+            for line in 1..COLS.len() {
+                for dx in [-20.0, 15.0] {
+                    let after = layout(&COLS, &drag_line(&lay, line, dx, w), avail);
+                    // Name is almost at its narrowest in the narrow one.
+                    let room = if line == 1 { lay[0].2 - MIN_NAME } else { 40.0 };
+                    for other in 1..COLS.len() {
+                        let moved = if other == line { dx.max(-room) } else { 0.0 };
+                        assert_eq!(after[other].1, lay[other].1 + moved, "{avail} {line} {dx}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_drag_takes_from_one_column_after_the_other() {
+        let w = Widths::default();
+        let lay = layout(&COLS, &w, 600.0);
+        assert_eq!(shown(&w, 600.0), [242.0, 128.0, 120.0, 110.0]);
+        let right = drag_line(&lay, 1, 100.0, w);
+        assert_eq!(shown(&right, 600.0), [342.0, 48.0, 100.0, 110.0]);
+        let left = drag_line(&lay, 3, -500.0, w);
+        assert_eq!(shown(&left, 600.0), [140.0, 48.0, 48.0, 364.0]);
+        // The line only moves by whole points, like the columns.
+        let [less, more] = [99.6, 100.4].map(|dx| drag_line(&lay, 1, dx, w));
+        assert_eq!(shown(&less, 600.0), shown(&right, 600.0));
+        assert_eq!(shown(&more, 600.0), shown(&right, 600.0));
+    }
+
+    /// All panes have the same widths, and a narrow one shows less of them.
+    #[test]
+    fn a_line_that_cannot_move_changes_nothing_in_other_panes() {
+        let w = Widths::default();
+        for avail in [284.0, 284.5, 284.99] {
+            let lay = layout(&COLS, &w, avail);
+            for line in 1..COLS.len() {
+                for dx in [-50.0, -5.0, 0.0, 0.4, 5.0, 50.0] {
+                    let after = drag_line(&lay, line, dx, w);
+                    assert_eq!(
+                        shown(&after, 680.0),
+                        shown(&w, 680.0),
+                        "{avail} {line} {dx}"
+                    );
+                }
+            }
+        }
+        // As soon as it can move, it does.
+        let lay = layout(&COLS, &w, 285.5);
+        let after = drag_line(&lay, 1, -5.0, w);
+        assert_eq!(shown(&after, 285.5), [140.5, 49.0, 48.0, 48.0]);
+    }
+
+    /// Real pointer events, in two panes at once.
+    #[test]
+    fn a_line_can_be_dragged_again_and_again_in_either_pane() {
+        const PANEL: PanelId = PanelId(1);
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let cfg = crate::config::Config::default();
+        let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 1);
+        let mut actions = vec![];
+        let mut tabs = [0, 1].map(|_| Tab::new("/".into(), Default::default()));
+        let ids = [tabs[0].id, tabs[1].id];
+        let mut frame = |tabs: &mut [Tab; 2], events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut sh = Shared {
+                    cfg: &cfg,
+                    user: &Default::default(),
+                    theme: &theme,
+                    dirs: &dirs,
+                    clipboard: &Default::default(),
+                    templates: &[],
+                    mounts: &[],
+                    places: &[],
+                    assets: &mut assets,
+                    actions: &mut actions,
+                    open_popup: &mut None,
+                    focused_panel: PANEL,
+                };
+                // The first one is too narrow for all columns at their usual widths.
+                for (tab, x) in tabs.iter_mut().zip([0.0..=400.0, 420.0..=1100.0]) {
+                    let pane = Rect::from_x_y_ranges(x, 0.0..=300.0);
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(pane), |ui| {
+                        let env = ViewEnv::new(ui, &sh, tab, true, PANEL);
+                        show_with(ui, tab, &mut sh, &env);
+                    });
+                }
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let line = |pane: usize, col: Col| {
+            let id = Id::new(("details_resize", ids[pane], col as u8));
+            ctx.read_response(id).unwrap().rect.center()
+        };
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut tabs, vec![]);
+        frame(&mut tabs, vec![]);
+
+        // The widths are those of both panes, and the first one shows less than them. Neither a
+        // press nor going back to where it was changes them.
+        let lines =
+            || [0, 1].map(|pane| COLS.map(|col| (col != Col::Name).then(|| line(pane, col))));
+        let before = lines();
+        for way in [&[][..], &[0.4], &[25.0, -10.0, 0.0]] {
+            let from = line(0, Col::Modified);
+            frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+            frame(&mut tabs, vec![press(from, true)]);
+            for x in way {
+                let to = from + vec2(*x, 0.0);
+                frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+            }
+            let to = from + vec2(way.last().copied().unwrap_or(0.0), 0.0);
+            frame(&mut tabs, vec![press(to, false)]);
+            frame(&mut tabs, vec![]);
+            assert_eq!(lines(), before, "{way:?}");
+        }
+
+        for (pane, col, dx) in [
+            (0, Col::Modified, 25.0),
+            (0, Col::Modified, 15.0),
+            (0, Col::Modified, -30.0),
+            (0, Col::Size, -20.0),
+            (1, Col::Modified, 40.0),
+            (1, Col::Modified, -60.0),
+            (1, Col::Type, 30.0),
+            (0, Col::Type, 10.0),
+            (0, Col::Modified, 9.7),
+            (1, Col::Type, -20.3),
+        ] {
+            let from = line(pane, col);
+            let to = from + vec2(dx, 0.0);
+            frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+            frame(&mut tabs, vec![press(from, true)]);
+            // Too far and back again, which must not count.
+            for x in [dx / 2.0, dx * 1.5, dx] {
+                frame(
+                    &mut tabs,
+                    vec![egui::Event::PointerMoved(from + vec2(x, 0.0))],
+                );
+            }
+            frame(&mut tabs, vec![press(to, false)]);
+            frame(&mut tabs, vec![]);
+            let moved = line(pane, col).x - from.x;
+            assert!((moved - dx).abs() <= 0.5, "{pane} {col:?} {dx}: {moved}");
+        }
+
+        // The headings stay in their columns, however narrow those get.
+        let from = line(0, Col::Modified);
+        let to = from + vec2(300.0, 0.0);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut tabs, vec![press(from, true)]);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut tabs, vec![press(to, false)]);
+        let shapes = frame(&mut tabs, vec![]);
+        let [modified, kind] = [Col::Modified, Col::Type].map(|col| line(0, col).x);
+        assert_eq!(kind - modified, MIN_COL);
+        let heading = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Modified" => Some(t.visual_bounding_rect()),
+            _ => None,
+        });
+        let heading = heading.unwrap();
+        assert!(heading.left() > modified && heading.right() < kind);
+
+        // Folder appears while the line of Size is held, which must not move anything else.
+        let from = line(0, Col::Size);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(from)]);
+        frame(&mut tabs, vec![press(from, true)]);
+        tabs[0].query.flatten = true;
+        frame(&mut tabs, vec![]);
+        frame(&mut tabs, vec![]);
+        let before = [Col::Folder, Col::Modified, Col::Size].map(|col| line(0, col));
+        let to = from - vec2(30.0, 0.0);
+        frame(&mut tabs, vec![egui::Event::PointerMoved(to)]);
+        frame(&mut tabs, vec![press(to, false)]);
+        frame(&mut tabs, vec![]);
+        let after = [Col::Folder, Col::Modified, Col::Size].map(|col| line(0, col));
+        assert_eq!(after, before);
+    }
 }

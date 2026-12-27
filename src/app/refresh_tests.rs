@@ -350,6 +350,9 @@ fn watched_and_owned_changes_preserve_open_views() {
     until(&mut app, |a| {
         a.ws.all_tabs().all(|t| t.listing.state == ScanState::Done)
     });
+    // The column of `dir` may still be loading, and what a first load finds is not new. A
+    // refresh replaces that load, so both files below count as arrivals however late it is.
+    app.refresh_tab(first);
     let in_root = dir.join("from-cockpit.txt");
     app.execute(
         &ctx,
@@ -582,6 +585,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
         (false, key(egui::Key::L, ctrl)),
         (true, key(egui::Key::L, ctrl)),
         (false, key(egui::Key::F, ctrl)),
+        (false, key(egui::Key::F, ctrl | egui::Modifiers::SHIFT)),
         (false, key(egui::Key::F2, none)),
         (false, key(egui::Key::P, ctrl | egui::Modifiers::SHIFT)),
         (false, egui::Event::Text("h".into())),
@@ -600,14 +604,17 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
                     || tab.location_edit.is_some()
                     || tab.rename.is_some()
                     || tab.focus_filter
+                    || tab.open_types
                     || ctx.text_edit_focused(),
                 "{first:?} opened nothing"
             );
             assert!(app.ops.jobs().is_empty(), "{first:?}, together: {together}");
             // back to the files
             app.popup = None;
+            egui::Popup::close_all(&ctx);
             let tab = app.ws.tab_mut();
-            (tab.location_edit, tab.rename, tab.focus_filter) = (None, None, false);
+            (tab.location_edit, tab.rename) = (None, None);
+            (tab.focus_filter, tab.open_types) = (false, false);
             tab.query.text.clear();
             tab.visible_dirty = true;
             ctx.memory_mut(|m| {
@@ -754,6 +761,8 @@ fn keys_are_for_the_dialog_in_front() {
             events: released(events),
             ..Default::default()
         };
+        // (a key can wait for the next pass, which these frames don't have; see `press_tests`)
+        crate::ui::presses::together(&ctx, true);
         ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(passes.get()).unwrap());
         let mut output = ctx.run_ui(input, |ui| {
             app.handle_keys(ui.ctx());
@@ -925,7 +934,8 @@ fn keys_are_for_the_dialog_in_front() {
         let path = tab.location_edit.take().map(|(path, _)| path);
         let expected = match command {
             GoTo => (Some("x"), ""),
-            _ => ((!rename).then_some("ne"), "x"),
+            // (a path that isn't finished ends, so that it can't take the keys for the filter)
+            _ => (None, "x"),
         };
         assert_eq!((path.as_deref(), &*filter), expected, "{rename} {wait}");
         // the name ends as it does when the field is opened without the palette
@@ -1266,6 +1276,56 @@ fn keys_are_for_the_dialog_in_front() {
             .collect();
         assert_eq!(typed_in, [typed]);
     }
+    for id in tabs {
+        app.tab_mut(id).unwrap().location_edit = None;
+    }
+    frame(&mut app, None);
+
+    // the list of file types opens with its search ready for typing, whoever had the keyboard, and
+    // also if the panel is too narrow for its button
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    let cases =
+        [false, true].map(|narrow| cases.map(|(filter, palette)| (narrow, filter, palette)));
+    for (narrow, filter, palette) in cases.into_iter().flatten() {
+        if narrow && screen.get().width() > 800.0 {
+            screen.set(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 900.0),
+            ));
+            app.run(&ctx, CommandId::SplitRight);
+            app.run(&ctx, CommandId::SplitRight);
+        }
+        frame(&mut app, None);
+        if filter {
+            app.run(&ctx, CommandId::Filter);
+            frame(&mut app, None);
+        }
+        if palette {
+            open(&mut app);
+            app.popup = None;
+        }
+        app.run(&ctx, CommandId::TypeFilter);
+        frame(&mut app, None);
+        frame(&mut app, text("tx"));
+        let case = format!("{narrow} {filter} {palette}");
+        let tab = app.ws.tab();
+        assert_eq!(tab.query.text, "", "{case}");
+        let button = ctx.read_response(egui::Id::new(("f_types", tab.id)));
+        assert_eq!(button.is_some(), !narrow, "{case}");
+        // (this stays in the field, and has to be gone when the list is opened again)
+        let searched = egui::Id::new(("type_search", tab.id));
+        let searched = ctx.data(|d| d.get_temp::<String>(searched));
+        assert_eq!(searched.as_deref(), Some("tx"), "{case}");
+        let list = egui::Id::new(("types", tab.id));
+        let list = || ctx.read_response(list).map(|r| r.rect);
+        let window = screen.get();
+        assert!(list().is_some_and(|r| window.contains_rect(r)), "{case}");
+        frame(&mut app, Some(press(Key::Escape)));
+        // (egui still knows what the frame before had)
+        frame(&mut app, None);
+        frame(&mut app, None);
+        assert_eq!(list(), None, "{case}");
+    }
 }
 
 /// The offers to delete what cannot go to the Trash come by themselves, at any time, as do the
@@ -1499,7 +1559,137 @@ fn offers_to_delete_wait_and_need_a_click() {
 #[test]
 fn clicks_count_only_in_the_folder_they_were_in() {
     let mut tab = Tab::new("/a".into(), Default::default());
-    tab.last_click = Some(("/a/b".into(), 1., 2));
+    tab.last_click = Some(crate::workspace::LastClick {
+        target: "/a/b".into(),
+        time: 1.,
+        number: 2,
+        count: 2,
+    });
     reset_for_location(&mut tab, Default::default());
     assert_eq!(tab.last_click, None);
+}
+
+/// The first click makes that column the current one, and then its files are read.
+#[test]
+fn a_double_click_opens_a_file_in_any_column() {
+    use egui::{Event, Pos2};
+    const PROFILE: &str = "COCKPIT_TEST_COLUMNS";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::a_double_click_opens_a_file_in_any_column",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let dir = profile.join("files");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let (above, below) = (dir.join("above.txt"), inner.join("below.txt"));
+    for file in [&above, &below] {
+        fs::write(file, "").unwrap();
+    }
+    let ctx = egui::Context::default();
+    crate::ui::install_fonts(&ctx);
+    let mut time = 0.;
+    // draws the app; returns the files that are to be opened, and where which text is
+    let mut frame = |app: &mut CockpitApp, wait: f64, events: Vec<Event>| {
+        time += wait;
+        let size = egui::vec2(1100.0, 650.0);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, size)),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        app.process_events();
+        app.recompute_visible();
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        let mut opened = Vec::new();
+        for action in std::mem::take(&mut app.actions) {
+            match action {
+                Action::Open { path, .. } => opened.push(path),
+                action => app.execute(&ctx, action),
+            }
+        }
+        app.recompute_visible();
+        let texts = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => {
+                let center = t.visual_bounding_rect().center();
+                Some((t.galley.text().to_owned(), center))
+            }
+            _ => None,
+        });
+        (opened, texts.collect::<Vec<_>>())
+    };
+    let click = |pos| {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        [
+            vec![Event::PointerMoved(pos), button(true)],
+            vec![button(false)],
+        ]
+    };
+    // a file in the folder that is selected in the current one, and one beside the current folder
+    for (file, current) in [(&below, &dir), (&above, &inner)] {
+        let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
+        app.egui_fonts = true;
+        app.cfg.show_inspector = false;
+        app.cfg.show_sidebar = false;
+        app.ws.tab_mut().prefs.mode = crate::model::ViewMode::Columns;
+        let mut find = |app: &mut CockpitApp, text: &str| {
+            let start = Instant::now();
+            loop {
+                let (_, texts) = frame(app, 0.05, vec![]);
+                if let Some((_, pos)) = texts.iter().rfind(|(t, _)| t == text) {
+                    return *pos;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "no {text}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let folder = find(&mut app, "inner");
+        find(&mut app, "above.txt");
+        if *current == inner {
+            app.navigate(None, inner.clone(), Destination::CurrentTab);
+        } else {
+            app.ws.tab_mut().cursor = Some(inner.clone());
+            app.ws.tab_mut().selection = [inner.clone()].into();
+        }
+        find(&mut app, "below.txt");
+        let pos = find(&mut app, file.file_name().unwrap().to_str().unwrap());
+        assert!(pos.distance(folder) > 10. && app.ws.tab().location == *current);
+        for events in click(pos) {
+            assert!(frame(&mut app, 0.5, events).0.is_empty());
+        }
+        let start = Instant::now();
+        while !app.ws.tab().targets().contains(file) {
+            assert!(start.elapsed() < Duration::from_secs(8), "not selected");
+            std::thread::sleep(Duration::from_millis(5));
+            frame(&mut app, 0.001, vec![]);
+        }
+        assert_eq!(app.ws.tab().location, file.parent().unwrap());
+        let [pressed, released] = click(pos);
+        frame(&mut app, 0.1, pressed);
+        let (opened, _) = frame(&mut app, 0.05, released);
+        assert_eq!(opened, std::slice::from_ref(file));
+    }
 }

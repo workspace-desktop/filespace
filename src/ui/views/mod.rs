@@ -20,7 +20,7 @@ use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
-use crate::workspace::{Destination, PanelId, Tab};
+use crate::workspace::{Destination, LastClick, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -667,6 +667,9 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
     focused
         && tab.rename.is_none()
+        // (a command has just opened one that is drawn after the files)
+        && !tab.focus_filter
+        && !tab.open_types
         && !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
         && !behind_dialog(ui)
@@ -682,7 +685,8 @@ pub fn behind_dialog(ui: &Ui) -> bool {
 #[derive(Clone, Default)]
 struct Typing {
     field: Option<Id>,
-    /// The one that had it at the start of the frame, for a dialog that comes in the same one.
+    /// The one that had it at the start of the frame, for a dialog that comes in the same one, and also
+    /// if Escape has just taken it away.
     before: Option<Id>,
     /// Only while a dialog is open.
     state: Option<egui::text_edit::TextEditState>,
@@ -751,6 +755,7 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 state.store(ctx, id);
             }
         } else {
+            typing.before = typing.field;
             typing.field = field_with_keyboard(ctx);
         }
         // The arrow keys are for the text, unlike Tab. egui only knows that once the field had the
@@ -778,6 +783,12 @@ pub fn lost_keyboard(ui: &Ui, field: &Response) -> bool {
     // (`Response::has_focus` also says no while another window has the keyboard)
     let has_it = ui.memory(|m| m.has_focus(field.id));
     !behind_dialog(ui) && (field.lost_focus() || had_it && !has_it)
+}
+
+/// Is another text field the one that gets the keys of this frame, Escape included?
+pub fn other_field_has_keyboard(ctx: &egui::Context, field: Id) -> bool {
+    let typing = typing(ctx);
+    typing.field.or(typing.before).is_some_and(|id| id != field)
 }
 
 /// Remember which text field has the keyboard. Call this after the panels, where a click or a key
@@ -1013,33 +1024,65 @@ pub struct ItemOutcome {
 }
 
 /// Was `target` (an item, or `..` in this folder for the background, which goes up) clicked for
-/// the second time in a row, each time within the desktop's double-click time?
+/// the second time in a row, each time within the desktop's double-click time? With Ctrl or Shift,
+/// the second one selects more instead.
 ///
 /// egui counts the clicks at one place, whatever is there. The first item of a folder that a
 /// double click opened is often at the same place, so the next double click would be the clicks
-/// three and four, and do nothing. So the count starts again with every other target.
+/// three and four, and do nothing. So the count starts again with every other target, and with every
+/// click in between, with any button and wherever it is, such as in another tab.
 fn double_clicked(
     ui: &Ui,
-    last_click: &mut Option<(PathBuf, f64, usize)>,
+    last_click: &mut Option<LastClick>,
     target: &Path,
     resp: &Response,
 ) -> bool {
-    if resp.secondary_clicked() || resp.middle_clicked() {
-        *last_click = None;
-    }
-    if !resp.clicked_by(egui::PointerButton::Primary) {
+    use egui::PointerButton::Primary;
+    if !resp.clicked_by(Primary) {
         return false;
     }
-    // (egui starts again after a click elsewhere in the window)
+    // (egui starts again if the pointer has moved)
     let again = resp.double_clicked() || resp.triple_clicked();
-    let now = ui.input(|i| i.time);
-    let limit = crate::ui::theme::double_click_time(ui.ctx());
-    let before = match last_click.take() {
-        Some((last, at, clicks)) if again && last == target && now - at < limit => clicks,
-        _ => 0,
+    // (as they were at the click: what comes after it can be in the same pass)
+    let held = |e: &egui::Event| match e {
+        egui::Event::PointerButton {
+            button: Primary,
+            pressed: false,
+            modifiers,
+            ..
+        } => Some(*modifiers),
+        _ => None,
     };
-    *last_click = Some((target.into(), now, before + 1));
-    before == 1
+    let (now, held) = ui.input(|i| (i.time, i.events.iter().rev().find_map(held)));
+    let held = held.unwrap_or_default();
+    let limit = crate::ui::theme::double_click_time(ui.ctx());
+    let number = crate::ui::presses::let_go_count(ui.ctx());
+    let next = |last: &LastClick| {
+        again && last.target == target && now - last.time < limit && last.number + 1 == number
+    };
+    let before = last_click.take().filter(next).map_or(0, |last| last.count);
+    *last_click = Some(LastClick {
+        target: target.into(),
+        time: now,
+        number,
+        count: before + 1,
+    });
+    before == 1 && !held.ctrl && !held.shift && !held.command
+}
+
+/// Open `e` if this was the second click on it, unless the first one did.
+fn open_on_double_click(ui: &Ui, sh: &mut Shared, tab: &mut Tab, e: &Entry, resp: &Response) {
+    let open = match sh.cfg.click_mode {
+        ClickMode::Double => true,
+        ClickMode::SingleFolders => !e.is_dir(),
+        ClickMode::Single => false,
+    };
+    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && open {
+        sh.act(Action::Open {
+            path: e.path.clone(),
+            dest: Destination::CurrentTab,
+        });
+    }
 }
 
 /// Handle clicks, double-clicks, middle-clicks, context menu, drag source and folder drop
@@ -1080,21 +1123,7 @@ pub fn item_interact(
             }
         }
     }
-    let plain = !mods.ctrl && !mods.shift && !mods.command;
-    // (clicks that select more count too, but don't open anything)
-    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && plain {
-        let open = match sh.cfg.click_mode {
-            ClickMode::Double => true,
-            ClickMode::SingleFolders => !e.is_dir(),
-            ClickMode::Single => false,
-        };
-        if open {
-            sh.act(Action::Open {
-                path: e.path.clone(),
-                dest: Destination::CurrentTab,
-            });
-        }
-    }
+    open_on_double_click(ui, sh, tab, e, resp);
     if resp.middle_clicked() && e.is_dir() {
         sh.act(Action::Open {
             path: e.path.clone(),
@@ -1741,6 +1770,100 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn the_cursor_is_in_view_wherever_it_goes_in_a_long_folder() {
+        use crate::model::ViewMode;
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let mut sample = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        let entries = (0..400).map(|i| {
+            sample.name = format!("File {i}.txt");
+            sample.path = Path::new("/demo").join(&sample.name);
+            sample.clone()
+        });
+        let entries: Arc<Vec<Entry>> = Arc::new(entries.collect());
+        let mut now = 0.0;
+        for (mode, density) in [
+            (ViewMode::Details, 1),
+            (ViewMode::List, 1),
+            (ViewMode::Grid, 1),
+            (ViewMode::Tree, 1),
+            (ViewMode::Columns, 0),
+            (ViewMode::Columns, 1),
+            (ViewMode::Columns, 2),
+        ] {
+            let cfg = crate::config::Config {
+                density,
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+            let mut tab = Tab::new("/demo".into(), Default::default());
+            tab.prefs.mode = mode;
+            tab.listing.entries = entries.clone();
+            tab.listing.state = ScanState::Done;
+            tab.visible.order = (0..entries.len()).collect();
+            tab.tree_rows = Arc::new(entries.iter().map(|e| (0, e.clone())).collect());
+            columns::prepare(&mut tab, &cfg, &dirs, true, &Default::default());
+
+            for row in [0, 30, 60, 200, 399, 100] {
+                tab.cursor = Some(entries[row].path.clone());
+                tab.scroll_to_cursor = true;
+                let mut shapes = Vec::new();
+                for _ in 0..5 {
+                    now += 1.0; // scrolling takes a moment
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 600.))),
+                        time: Some(now),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let mut sh = Shared {
+                            cfg: &cfg,
+                            user: &Default::default(),
+                            theme: &theme,
+                            dirs: &dirs,
+                            clipboard: &Default::default(),
+                            templates: &[],
+                            mounts: &[],
+                            places: &[],
+                            assets: &mut assets,
+                            actions: &mut vec![],
+                            open_popup: &mut None,
+                            focused_panel: PanelId(1),
+                        };
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let env = ViewEnv::new(ui, &sh, &mut tab, true, PanelId(1));
+                            match mode {
+                                ViewMode::Details => {
+                                    details::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::List => list::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Grid => grid::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Columns => {
+                                    columns::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::Tree => tree::show_with(ui, &mut tab, &mut sh, &env),
+                            }
+                        });
+                    });
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                }
+                let name = &entries[row].name;
+                let in_view = shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => {
+                        shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    }
+                    _ => false,
+                });
+                assert!(in_view, "{mode:?}, density {density}, row {row}");
+            }
+        }
     }
 
     #[test]

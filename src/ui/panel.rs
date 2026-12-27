@@ -16,10 +16,10 @@ use crate::ui::{
     glass, icons,
     menu::{self, Row},
 };
-use crate::workspace::{Destination, Panel, Tab};
+use crate::workspace::{Destination, Field, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Rect, Response,
+    Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
     RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
@@ -855,66 +855,16 @@ fn crumbs(loc: &Path) -> Vec<Crumb> {
     out
 }
 
-fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
-    let theme = sh.theme;
-    let tid = tab.id;
-    let cy = rect.center().y;
-    let mut x = rect.left() + 8.0;
-    let mut next = |w: f32| {
-        let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, BUTTON));
-        x += w + 2.0;
-        r
-    };
-
-    let r = next(BUTTON);
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_back", tid)),
-        ph::ARROW_LEFT,
-        tab.can_back(),
-        false,
-        theme,
-    );
-    if tip(b, sh, "Back", Some(CommandId::GoBack)).clicked() {
-        sh.run(CommandId::GoBack);
-    }
-    let r = next(BUTTON);
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_fwd", tid)),
-        ph::ARROW_RIGHT,
-        tab.can_forward(),
-        false,
-        theme,
-    );
-    if tip(b, sh, "Forward", Some(CommandId::GoForward)).clicked() {
-        sh.run(CommandId::GoForward);
-    }
-    let r = next(BUTTON);
-    let can_up = tab.location.parent().is_some();
-    let b = icon_btn(
-        ui,
-        r,
-        Id::new(("hdr_up", tid)),
-        ph::ARROW_UP,
-        can_up,
-        false,
-        theme,
-    );
-    if tip(b, sh, "Up", Some(CommandId::GoUp)).clicked() {
-        sh.run(CommandId::GoUp);
-    }
-    let r = next(22.0);
+/// The button for the locations that this tab has been at.
+fn recent_locations(ui: &mut Ui, tab: &Tab, sh: &mut Shared, r: Rect) {
     let hist = icon_btn(
         ui,
         r,
-        Id::new(("hdr_hist", tid)),
+        Id::new(("hdr_hist", tab.id)),
         ph::CARET_DOWN,
         tab.history.len() > 1,
         false,
-        theme,
+        sh.theme,
     );
     let hist = tip(hist, sh, "Recent locations in this tab", None);
     menu::popup(egui::Popup::menu(&hist), |ui| {
@@ -948,6 +898,92 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
             }
         }
     });
+}
+
+/// The star that bookmarks the folder that is shown.
+fn bookmark_star(ui: &mut Ui, tab: &Tab, sh: &mut Shared, r: Rect) {
+    let theme = sh.theme;
+    let bookmarked = sh.user.is_bookmarked(&tab.location);
+    let sb = ui.interact(r, Id::new(("hdr_star", tab.id)), Sense::click());
+    {
+        let p = ui.painter();
+        if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
+            p.rect_filled(r, theme.round(6.0), c);
+        }
+        let (font, color) = if bookmarked {
+            (FontId::new(16.0, icons::fill_family()), theme.accent)
+        } else {
+            (
+                FontId::proportional(16.0),
+                if sb.hovered() {
+                    theme.text
+                } else {
+                    theme.text_dim
+                },
+            )
+        };
+        p.text(r.center(), Align2::CENTER_CENTER, ph::STAR, font, color);
+    }
+    let sb = tip(
+        sb,
+        sh,
+        if bookmarked {
+            "Remove bookmark"
+        } else {
+            "Bookmark this folder"
+        },
+        Some(CommandId::AddBookmark),
+    );
+    if sb.clicked() {
+        sh.act(if bookmarked {
+            Action::RemoveBookmark(tab.location.clone())
+        } else {
+            Action::AddBookmark(tab.location.clone())
+        });
+    }
+}
+
+fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
+    let theme = sh.theme;
+    let tid = tab.id;
+    let cy = rect.center().y;
+    let view_w = 58.0;
+    // The panel menu and the view button are always there. These get the room that is left.
+    let mut room = rect.width() - 16.0 - BUTTON - 6.0 - view_w;
+    let [up, back, star, forward, recent] = [BUTTON, BUTTON, BUTTON, BUTTON, 22.0].map(|w| {
+        room -= w + 2.0;
+        room >= 0.0
+    });
+    let mut x = rect.left() + 8.0;
+    let mut next = |w: f32| {
+        let r = Rect::from_center_size(pos2(x + w / 2.0, cy), vec2(w, BUTTON));
+        x += w + 2.0;
+        r
+    };
+
+    use CommandId::{GoBack, GoForward, GoUp};
+    for (command, is_shown) in [(GoBack, back), (GoForward, forward), (GoUp, up)] {
+        let (id, name, glyph, is_enabled) = match command {
+            GoBack => ("hdr_back", "Back", ph::ARROW_LEFT, tab.can_back()),
+            GoForward => ("hdr_fwd", "Forward", ph::ARROW_RIGHT, tab.can_forward()),
+            _ => (
+                "hdr_up",
+                "Up",
+                ph::ARROW_UP,
+                tab.location.parent().is_some(),
+            ),
+        };
+        if is_shown {
+            let id = Id::new((id, tid));
+            let b = icon_btn(ui, next(BUTTON), id, glyph, is_enabled, false, theme);
+            if tip(b, sh, name, Some(command)).clicked() {
+                sh.run(command);
+            }
+        }
+    }
+    if recent {
+        recent_locations(ui, tab, sh, next(22.0));
+    }
 
     // right side (right to left): panel menu, bookmark star, View & Sort button
     let menu_r = Rect::from_center_size(
@@ -955,14 +991,14 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         vec2(BUTTON, BUTTON),
     );
     let star_r = menu_r.translate(vec2(-(BUTTON + 2.0), 0.0));
+    let last_r = if star { star_r } else { menu_r };
     let mode = if tab.query.flatten {
         ViewMode::Details
     } else {
         tab.prefs.mode
     };
-    let view_w = 58.0;
     let view_r = Rect::from_center_size(
-        pos2(star_r.left() - 6.0 - view_w / 2.0, cy),
+        pos2(last_r.left() - 6.0 - view_w / 2.0, cy),
         vec2(view_w, BUTTON),
     );
 
@@ -1003,49 +1039,8 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         |ui| view_popover(ui, tab, sh),
     );
 
-    let bookmarked = sh.user.is_bookmarked(&tab.location);
-    let sb = ui.interact(star_r, Id::new(("hdr_star", tid)), Sense::click());
-    {
-        let p = ui.painter();
-        if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
-            p.rect_filled(star_r, theme.round(6.0), c);
-        }
-        let (font, color) = if bookmarked {
-            (FontId::new(16.0, icons::fill_family()), theme.accent)
-        } else {
-            (
-                FontId::proportional(16.0),
-                if sb.hovered() {
-                    theme.text
-                } else {
-                    theme.text_dim
-                },
-            )
-        };
-        p.text(
-            star_r.center(),
-            Align2::CENTER_CENTER,
-            ph::STAR,
-            font,
-            color,
-        );
-    }
-    let sb = tip(
-        sb,
-        sh,
-        if bookmarked {
-            "Remove bookmark"
-        } else {
-            "Bookmark this folder"
-        },
-        Some(CommandId::AddBookmark),
-    );
-    if sb.clicked() {
-        sh.act(if bookmarked {
-            Action::RemoveBookmark(tab.location.clone())
-        } else {
-            Action::AddBookmark(tab.location.clone())
-        });
+    if star {
+        bookmark_star(ui, tab, sh, star_r);
     }
     let mb = icon_btn(
         ui,
@@ -1057,7 +1052,21 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         theme,
     );
     let mb = tip(mb, sh, "Panel options", None);
-    menu::popup(egui::Popup::menu(&mb), |ui| panel_menu(ui, tab, sh));
+    let left_out = [
+        (GoBack, "Back", back),
+        (GoForward, "Forward", forward),
+        (GoUp, "Up", up),
+    ];
+    menu::popup(egui::Popup::menu(&mb), |ui| {
+        ui.set_min_width(240.0);
+        for (command, name, _) in left_out.into_iter().filter(|(.., is_shown)| !is_shown) {
+            menu::command(ui, sh, None, name, command);
+        }
+        if !forward {
+            menu::separator(ui);
+        }
+        panel_menu(ui, tab, sh)
+    });
 
     // path bar
     let area = Rect::from_x_y_ranges(
@@ -1077,7 +1086,7 @@ fn edit_location(tab: &mut Tab, sh: &mut Shared) {
     if sh.cfg.breadcrumb_popup {
         sh.run(CommandId::GoTo);
     } else {
-        tab.location_edit = Some((tab.location.display().to_string(), true));
+        tab.type_in(Field::Path);
     }
 }
 
@@ -1087,7 +1096,14 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
         let waits = views::behind_dialog(ui);
-        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // (it can still be open while another field has the keyboard, also one of another panel)
+        let has_keys = !waits && (first || !views::other_field_has_keyboard(ui.ctx(), id));
+        let escape = has_keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // (before it is drawn, so that it gets what is typed in this frame)
+        if first {
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
+        }
         let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
@@ -1095,11 +1111,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .desired_width(area.width() - 20.)
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
-        if first {
-            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
-            views::give_keyboard(ui, id, all);
-        }
-        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = has_keys && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }
@@ -1155,9 +1167,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
 
     let font = body_font(ui);
     let inner = area.shrink2(vec2(3.0, 3.0));
-    let segs = crumbs(&tab.location);
+    let mut segs = crumbs(&tab.location);
     let sep_w = 14.0;
-    let widths: Vec<f32> = segs
+    let mut widths: Vec<f32> = segs
         .iter()
         .map(|s| {
             let tw = if s.label.is_empty() {
@@ -1181,9 +1193,17 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let n = segs.len();
     // choose which segments to show: always first and last; fill from the end
     let ell_w = 30.0 + sep_w;
+    let max_tail = if sh.cfg.compact_paths { 2 } else { usize::MAX };
+    // The first one is only its icon if there isn't room for all of them.
+    let tail = n.saturating_sub(max_tail).max(1);
+    let dots = if tail > 1 { ell_w } else { 0.0 };
+    let all: f32 = widths[tail..].iter().map(|w| w + sep_w).sum();
+    if widths[0] + dots + all > avail {
+        segs[0].label.clear();
+        widths[0] = 38.0;
+    }
     let mut shown: Vec<usize> = vec![n - 1];
     let mut used = widths[n - 1] + if n > 1 { widths[0] + sep_w } else { 0.0 };
-    let max_tail = if sh.cfg.compact_paths { 2 } else { usize::MAX };
     let mut collapsed = false;
     for i in (1..n.saturating_sub(1)).rev() {
         let need = widths[i] + sep_w;
@@ -1231,7 +1251,8 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 sep(x);
                 x += sep_w;
                 let er = Rect::from_min_size(pos2(x, inner.top()), vec2(30.0, inner.height()));
-                let resp = ui.interact(er, Id::new(("crumb_ell", tid)), Sense::click());
+                let there = er.intersect(area);
+                let resp = ui.interact(there, Id::new(("crumb_ell", tid)), Sense::click());
                 if resp.hovered() {
                     painter.rect_filled(er, theme.round(6.0), theme.text.gamma_multiply(0.10));
                 }
@@ -1264,7 +1285,12 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         let w = widths[i].min(inner.right() - x - tag_w).max(24.0);
         let r = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
         x += w;
-        let resp = ui.interact(r, Id::new(("crumb", tid, i)), Sense::click());
+        // (without room for all of them, the last ones are beyond the end)
+        let resp = ui.interact(
+            r.intersect(area),
+            Id::new(("crumb", tid, i)),
+            Sense::click(),
+        );
         let drop_ok = drag
             .as_ref()
             .is_some_and(|d| resp.contains_pointer() && views::can_drop(&d.paths, &s.path));
@@ -1398,7 +1424,6 @@ fn crumb_menu(ui: &mut Ui, sh: &mut Shared, path: &Path) {
 
 /// Panel menu: filters and panel/layout actions (view and sort live in the View popover).
 fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
-    ui.set_min_width(240.0);
     menu::command(
         ui,
         sh,
@@ -1433,6 +1458,13 @@ fn panel_menu(ui: &mut Ui, tab: &Tab, sh: &mut Shared) {
         Some(tab.query.show_folders),
         "Show Folders",
         CommandId::ToggleFolders,
+    );
+    menu::command(
+        ui,
+        sh,
+        Some(tab.query.types.is_some()),
+        "Filter By Type",
+        CommandId::TypeFilter,
     );
     menu::separator(ui);
     menu::command(ui, sh, None, "New Tab", CommandId::NewTab);
@@ -2090,6 +2122,129 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
 
 // ================================================================================== footer
 
+/// The buttons beside the filter box: as many as there is room for before `end`. Returns where
+/// they end.
+fn filter_buttons(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, at: Pos2, end: f32) -> f32 {
+    let theme = sh.theme;
+    let tid = tab.id;
+    let mut x = at.x;
+    let mut slot = || {
+        let r = Rect::from_center_size(pos2(x + 15.0, at.y), vec2(30.0, 28.0));
+        let fits = r.right() + 4.0 <= end;
+        x += if fits { 32.0 } else { 0.0 };
+        fits.then_some(r)
+    };
+    if let Some(r) = slot() {
+        let b = icon_btn(
+            ui,
+            r,
+            Id::new(("f_expand", tid)),
+            ph::TREE_STRUCTURE,
+            true,
+            tab.query.flatten,
+            theme,
+        );
+        if tip(
+            b,
+            sh,
+            "Expand: search all subfolders",
+            Some(CommandId::ToggleExpand),
+        )
+        .clicked()
+        {
+            sh.run(CommandId::ToggleExpand);
+        }
+    }
+    let types_on = tab.query.types.is_some();
+    let list = Id::new(("types", tid));
+    let opens = std::mem::take(&mut tab.open_types);
+    if opens {
+        egui::Popup::open_id(ui.ctx(), list);
+        // (what is typed takes the place of the last search)
+        let last: Option<String> = ui.data(|d| d.get_temp(type_search(tid)));
+        let end = CCursor::new(last.map_or(0, |search| search.chars().count()));
+        let all = CCursorRange::two(CCursor::new(0), end);
+        views::give_keyboard(ui, type_search_id(tid), all);
+    }
+    let popup = if let Some(r) = slot() {
+        let tb = icon_btn(
+            ui,
+            r,
+            Id::new(("f_types", tid)),
+            ph::FUNNEL,
+            true,
+            types_on,
+            theme,
+        );
+        let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
+        egui::Popup::from_toggle_button_response(&tb).id(list)
+    } else {
+        // (its keys open it also where there is no room for the button)
+        let beside = Rect::from_center_size(at, vec2(0.0, 28.0));
+        egui::Popup::new(list, ui.ctx().clone(), beside, ui.layer_id()).open_memory(None)
+    };
+    popup
+        .style(menu::style)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .width(280.0)
+        .show(|ui| type_popup(ui, tab, sh));
+    if opens && !views::behind_dialog(ui) {
+        // (egui draws it unseen at first, which takes the keyboard away again)
+        ui.memory_mut(|m| m.request_focus(type_search_id(tid)));
+    }
+    let Some(r) = slot() else { return x };
+    let fb = icon_btn(
+        ui,
+        r,
+        Id::new(("f_folders", tid)),
+        ph::FOLDER,
+        true,
+        !tab.query.show_folders,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_folders {
+            "Hide folders"
+        } else {
+            "Show folders"
+        },
+        None,
+    )
+    .clicked()
+    {
+        tab.query.show_folders = !tab.query.show_folders;
+        tab.visible_dirty = true;
+    }
+    let Some(r) = slot() else { return x };
+    let fb = icon_btn(
+        ui,
+        r,
+        Id::new(("f_files", tid)),
+        ph::FILE,
+        true,
+        !tab.query.show_files,
+        theme,
+    );
+    if tip(
+        fb,
+        sh,
+        if tab.query.show_files {
+            "Hide files"
+        } else {
+            "Show files"
+        },
+        None,
+    )
+    .clicked()
+    {
+        tab.query.show_files = !tab.query.show_files;
+        tab.visible_dirty = true;
+    }
+    x
+}
+
 fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: bool) {
     let theme = sh.theme;
     let tid = tab.id;
@@ -2199,97 +2354,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         }
     }
 
-    // ---------------------------------------------------------------- toggles
-    let mut x = fbox.right() + 6.0;
-    let mut slot = || {
-        let r = Rect::from_center_size(pos2(x + 15.0, cy), vec2(30.0, 28.0));
-        x += 32.0;
-        r
-    };
-    let b = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_expand", tid)),
-        ph::TREE_STRUCTURE,
-        true,
-        tab.query.flatten,
-        theme,
-    );
-    if tip(
-        b,
-        sh,
-        "Expand: search all subfolders",
-        Some(CommandId::ToggleExpand),
-    )
-    .clicked()
-    {
-        sh.run(CommandId::ToggleExpand);
-    }
-    let types_on = tab.query.types.is_some();
-    let tb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_types", tid)),
-        ph::FUNNEL,
-        true,
-        types_on,
-        theme,
-    );
-    let tb = tip(tb, sh, "Filter by type", Some(CommandId::TypeFilter));
-    egui::Popup::from_toggle_button_response(&tb)
-        .style(menu::style)
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .width(280.0)
-        .show(|ui| type_popup(ui, tab, sh));
-    let fb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_folders", tid)),
-        ph::FOLDER,
-        true,
-        !tab.query.show_folders,
-        theme,
-    );
-    if tip(
-        fb,
-        sh,
-        if tab.query.show_folders {
-            "Hide folders"
-        } else {
-            "Show folders"
-        },
-        None,
-    )
-    .clicked()
-    {
-        tab.query.show_folders = !tab.query.show_folders;
-        tab.visible_dirty = true;
-    }
-    let fb = icon_btn(
-        ui,
-        slot(),
-        Id::new(("f_files", tid)),
-        ph::FILE,
-        true,
-        !tab.query.show_files,
-        theme,
-    );
-    if tip(
-        fb,
-        sh,
-        if tab.query.show_files {
-            "Hide files"
-        } else {
-            "Show files"
-        },
-        None,
-    )
-    .clicked()
-    {
-        tab.query.show_files = !tab.query.show_files;
-        tab.visible_dirty = true;
-    }
-    let left_end = x + 6.0;
+    let left_end = filter_buttons(ui, tab, sh, pos2(fbox.right() + 6.0, cy), rect.right()) + 6.0;
 
     // ---------------------------------------------------------------- right side (right to left)
     let mut rx = rect.right() - 10.0;
@@ -2503,14 +2568,23 @@ fn selection_bytes(ui: &Ui, tab: &Tab, sh: &Shared) -> u64 {
     bytes
 }
 
+pub fn type_search_id(tab: crate::workspace::TabId) -> Id {
+    Id::new(("type_search_edit", tab))
+}
+
+/// Where the text in that field is kept.
+fn type_search(tab: crate::workspace::TabId) -> Id {
+    Id::new(("type_search", tab))
+}
+
 fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
     let theme = sh.theme;
-    let sid = Id::new(("type_search", tab.id));
+    let sid = type_search(tab.id);
     let mut search: String = ui.ctx().data(|d| d.get_temp(sid)).unwrap_or_default();
     let n_types = tab.visible.type_counts.len();
     let r = ui.add(
         egui::TextEdit::singleline(&mut search)
-            .id(Id::new(("type_search_edit", tab.id)))
+            .id(type_search_id(tab.id))
             .hint_text(format!("{}  Filter {n_types} types…", ph::MAGNIFYING_GLASS))
             .desired_width(f32::INFINITY),
     );

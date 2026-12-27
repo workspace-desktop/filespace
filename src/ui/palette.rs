@@ -125,6 +125,14 @@ pub fn take_key(ctx: &egui::Context, key: Key) -> Vec<Modifiers> {
     })
 }
 
+/// The same, but whether it was pressed just now: not if it is only still held.
+pub fn take_press(ctx: &egui::Context, key: Key) -> bool {
+    let is_new = |e: &Event| matches!(e, Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key);
+    let pressed = ctx.input(|i| i.events.iter().any(is_new));
+    take_key(ctx, key);
+    pressed
+}
+
 /// Remove presses of `key` with exactly these modifiers (ctrl and command are treated alike).
 pub fn take_chord(ctx: &egui::Context, ctrl: bool, shift: bool, alt: bool, key: Key) -> bool {
     ctx.input_mut(|i| {
@@ -1208,7 +1216,12 @@ mod smoke {
         );
         assert!(env.actions.is_empty());
         // The files have to be known before anyone can say yes.
-        let enter = || vec![key(Key::Enter, Modifiers::NONE)];
+        let mut release = key(Key::Enter, Modifiers::NONE);
+        if let Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        // (one that is still held is no answer)
+        let enter = || vec![release.clone(), key(Key::Enter, Modifiers::NONE)];
         for (items, open) in [
             (SelectedSources::unanswered(vec![d.clone()]), true),
             (SelectedSources::capture(vec![d.clone()]), false),
@@ -1359,6 +1372,61 @@ mod smoke {
             env.open_popup,
             Some(Popup::Dialog(dialogs::Dialog::Prompt { .. }))
         ));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_dialog_is_not_higher_for_the_one_before_it() {
+        use crate::fs::launch::{Kind, ProgramStamp, Runnable};
+        use dialogs::Dialog;
+        let d = tmp("dialog-height");
+        let confirm = |text: &str| Dialog::Confirm {
+            title: "Close Tab".into(),
+            message: text.into(),
+            then: Action::Run(CommandId::CloseTab),
+            enter: true,
+        };
+        let message = |text: &str| Dialog::Message {
+            title: "Done".into(),
+            message: text.into(),
+        };
+        let run = |command: &str| Dialog::Run {
+            file: Runnable {
+                file: ProgramStamp {
+                    path: d.join("a.desktop"),
+                    dev: 0,
+                    ino: 0,
+                    ctime: 0,
+                    ctime_nsec: 0,
+                },
+                kind: Kind::Launcher(command.into()),
+                enable: false,
+            },
+            terminal: None,
+            remember: true,
+            just_opened: true,
+        };
+        // after a few frames in which nobody does anything
+        let height = |env: &mut Env, id: &str, mut dialog: Dialog| {
+            for _ in 0..3 {
+                env.frame(vec![], |c, sh, ws| dialogs::show(c, &mut dialog, sh, ws));
+            }
+            env.frame(vec![], |_, _, _| ());
+            let area = egui::AreaState::load(&env.ctx, egui::Id::new(id));
+            area.unwrap().size.unwrap().y
+        };
+        for id in ["cockpit_confirm", "cockpit_message", "cockpit_run"] {
+            let dialog = |text: &str| match id {
+                "cockpit_confirm" => confirm(text),
+                "cockpit_message" => message(text),
+                _ => run(text),
+            };
+            let alone = height(&mut Env::new(&d), id, dialog("short"));
+            let mut env = Env::new(&d);
+            let long = height(&mut env, id, dialog(&"long ".repeat(200)));
+            assert!(long > alone + 80.0, "{id}");
+            assert_eq!(height(&mut env, id, dialog("short")), alone, "{id}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 
