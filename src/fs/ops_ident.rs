@@ -2,14 +2,15 @@
 //! identity, extended attributes, durability and file-system capability probes.
 //! Everything here is a thin, side-effect-explicit wrapper over `lstat`/libc calls.
 
-use std::ffi::{CStr, CString};
+use std::collections::{HashMap, hash_map::Entry};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
 ///
@@ -162,7 +163,10 @@ pub fn has_writer_here(p: &Path) -> bool {
 fn still_changes(p: &Path) -> io::Result<bool> {
     const QUIET: Duration = Duration::from_secs(2);
     // (opening the file makes a network drive ask its server for the current state)
-    let modified = || open_to_look(p)?.metadata()?.modified();
+    let modified = || {
+        look_anew(p)?;
+        open_to_look(p)?.metadata()?.modified()
+    };
     let before = modified()?;
     let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
     if age >= QUIET {
@@ -436,26 +440,246 @@ fn make_dirs_writable(
 /// writable, and making it writable again would do nothing.
 fn mode_now(f: &File) -> io::Result<u32> {
     match ask_anew(f.as_raw_fd(), c"") {
-        Some(mode) => Ok(mode),
-        None => f.metadata().map(|m| m.permissions().mode()),
+        Ok(mode) => Ok(mode),
+        Err(_) => f.metadata().map(|m| m.permissions().mode()),
     }
 }
 
-/// `lstat`, asked for anew on a network drive. (For a moment after a file on an SMB drive was closed, the
-/// kernel can have the time of that as its date.)
-pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
-    ask_anew(libc::AT_FDCWD, &cpath(p)?);
-    fs::symlink_metadata(p)
-}
-
 /// Have the kernel ask the server for the state of the item at `path` below `dir`, and get its mode.
-fn ask_anew(dir: RawFd, path: &CStr) -> Option<u32> {
+fn ask_anew(dir: RawFd, path: &CStr) -> io::Result<u32> {
     let flags = libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC;
     // SAFETY: all fields of `statx` are plain numbers.
     let mut now: libc::statx = unsafe { std::mem::zeroed() };
     // SAFETY: the path is a C string, and `now` can be written to.
     let r = unsafe { libc::statx(dir, path.as_ptr(), flags, libc::STATX_BASIC_STATS, &mut now) };
-    (r == 0).then_some(now.stx_mode.into())
+    if r == 0 {
+        Ok(now.stx_mode.into())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// The state of the item at `p`, asked for anew on a network drive. For some seconds, the kernel goes
+/// by a server's last answer, about what is in a folder as well, or by the time at which a file was closed.
+/// That isn't good enough before something is removed, so it is an error if there is no answer now.
+pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(test)]
+    let p = &tests::seen(p);
+    // (with a dot, because the folder's own path can be a link)
+    for p in [p.parent().unwrap_or(p).join("."), p.to_path_buf()] {
+        if let Err(e) = ask_anew(libc::AT_FDCWD, &cpath(&p)?) {
+            match e.raw_os_error() {
+                // (an old kernel or a sandbox that doesn't know this call)
+                Some(libc::EINVAL | libc::ENOSYS | libc::EPERM) => {}
+                _ => return Err(e),
+            }
+        }
+    }
+    fs::symlink_metadata(p)
+}
+
+/// Have the kernel ask an NFS server which item is called `p`. As long as the folder hasn't changed, it
+/// goes by what it knows, and that can be out of date. When a file gets another name here, it takes the old
+/// one along, even if that is another file's by now. And Linux 7.1 overlooks a change if the server
+/// promises, along with the folder's state, to tell about those that follow. But it does ask before
+/// something new gets a name. This always fails: a folder can't have a second name.
+fn ask_by_name(p: &Path) -> io::Result<()> {
+    let (cwd, folder, c) = (libc::AT_FDCWD, c"/", cpath(p)?);
+    // SAFETY: both paths are C strings.
+    if unsafe { libc::linkat(cwd, folder.as_ptr(), cwd, c.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if !has_asked(&e, p) {
+            let why = format!("The server could not be asked whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
+        }
+    }
+    #[cfg(test)]
+    if tests::kind(p) == Some("nfs") {
+        tests::refreshed(p);
+    }
+    Ok(())
+}
+
+/// Whether the error of the call above comes from after the kernel's look at the name.
+fn has_asked(e: &io::Error, p: &Path) -> bool {
+    match e.raw_os_error() {
+        // (it is taken, or free but on another drive or a read-only one, or its folder is gone)
+        Some(libc::EEXIST | libc::EXDEV | libc::EROFS | libc::ENOENT) => true,
+        // (free, and on the same drive as `/`. A sandbox can forbid the call as well.)
+        Some(libc::EPERM) => {
+            fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        }
+        _ => false,
+    }
+}
+
+/// The last look at files before they are removed for good, or copied for that. Another computer can have
+/// saved a newer one under the same name, and `look_anew` doesn't always find that on network drives.
+#[derive(Default)]
+pub struct LastLook {
+    /// The kinds of the drives, by number.
+    drives: HashMap<u64, String>,
+    lists: HashMap<PathBuf, List>,
+}
+
+/// The items in a folder.
+struct List {
+    /// Their numbers, by name.
+    numbers: HashMap<OsString, u64>,
+    /// When some of them had last changed before that, by number.
+    changed: HashMap<u64, (i64, i64)>,
+    asked: Instant,
+    took: Duration,
+}
+
+impl List {
+    /// Read it, after a look at `item`. `old` is an earlier list of this folder.
+    fn of(dir: &Path, item: &fs::Metadata, old: Option<List>) -> io::Result<List> {
+        let asked = Instant::now();
+        let mut changed = HashMap::new();
+        if let Some(old) = old {
+            // This seems to be about several items here, and one list should do for as many as possible.
+            // (There can be very many of them, so looking at them takes no longer than the last list did.)
+            changed = old.changed;
+            for other in fs::read_dir(dir)?.flatten() {
+                if asked.elapsed() > old.took {
+                    break;
+                }
+                let is_new = !changed.contains_key(&other.ino());
+                if is_new
+                    && other.file_type().is_ok_and(|kind| !kind.is_dir())
+                    && let Ok(m) = other.metadata()
+                {
+                    changed.insert(m.ino(), last_change(&m));
+                }
+            }
+        }
+        changed.insert(item.ino(), last_change(item));
+        // (With the mount option `nocto`, the server isn't asked for the folder's state when that is opened.)
+        look_anew(&dir.join("."))?;
+        let number = |item: io::Result<fs::DirEntry>| item.map(|i| (i.file_name(), i.ino()));
+        let numbers = fs::read_dir(dir)?.map(number).collect::<io::Result<_>>()?;
+        #[cfg(test)]
+        tests::refreshed(dir);
+        Ok(List {
+            numbers,
+            changed,
+            asked,
+            took: asked.elapsed(),
+        })
+    }
+
+    /// Does `item` still have this name? If it had lost it since then, it would have changed as well. (Only
+    /// FAT drives don't note that. The folder's own time doesn't tell: along with a promise like the one
+    /// below, Linux 7.1 goes by what it knew before, or by the clock of this computer.)
+    fn goes_for(&self, name: &OsStr, item: &fs::Metadata) -> bool {
+        let number = item.ino();
+        let changed = self.changed.get(&number);
+        self.numbers.get(name) == Some(&number) && changed == Some(&last_change(item))
+    }
+}
+
+/// When the item itself last changed, which includes its names.
+fn last_change(m: &fs::Metadata) -> (i64, i64) {
+    (m.ctime(), m.ctime_nsec())
+}
+
+/// The kind of a drive that has the folder `dir`. If the system only says a part of it, it is one that
+/// needs all the care there is.
+fn kind_of(known: Option<String>, dir: &Path) -> io::Result<String> {
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let kind = match fs_kind(dir) {
+        Some(NFS_SUPER_MAGIC) => "nfs4",
+        Some(FUSE_SUPER_MAGIC) => "fuse.sshfs",
+        Some(_) => "",
+        None => {
+            return Err(io::Error::other(
+                "The system doesn't say what drive it is on",
+            ));
+        }
+    };
+    Ok(kind.into())
+}
+
+impl LastLook {
+    pub fn at(&mut self, p: &Path) -> io::Result<fs::Metadata> {
+        let drive = self.drive(p)?;
+        #[cfg(test)]
+        let drive = tests::kind(p).unwrap_or(drive);
+        let [is_sshfs, is_nfs3, is_nfs4] = ["fuse.sshfs", "nfs", "nfs4"].map(|kind| drive == kind);
+        if is_nfs3 || is_nfs4 {
+            ask_by_name(p)?;
+        }
+        let now = look_anew(p)?;
+        if is_nfs4 && !now.is_dir() {
+            return self.by_list(p, now);
+        }
+        if !is_sshfs || !now.is_file() {
+            return Ok(now);
+        }
+        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened. (The
+        // kernel can refuse that by what it knew, too.)
+        if let Err(e) = open_to_look(p) {
+            if e.kind() == ErrorKind::NotFound {
+                return Err(e);
+            }
+            let why = format!("It can't be opened to find out whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
+        }
+        #[cfg(test)]
+        tests::refreshed(p);
+        look_anew(p)
+    }
+
+    fn drive(&mut self, p: &Path) -> io::Result<&str> {
+        let dir = p.parent().unwrap_or(p).join(".");
+        let number = fs::metadata(&dir)?.dev();
+        Ok(match self.drives.entry(number) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(kind_of(super::mounts::fs_type(number), &dir)?),
+        })
+    }
+
+    /// An NFS 4 server can promise to tell before a file that was opened here is changed. While it does, this
+    /// computer never asks for the file's name again, although another one can have renamed the file just
+    /// before that and saved the next version under the old name. Only the list of the folder shows it.
+    fn by_list(&mut self, p: &Path, mut now: fs::Metadata) -> io::Result<fs::Metadata> {
+        let (dir, name) = (p.parent().unwrap_or(p), p.file_name().unwrap_or_default());
+        // (A list is used again for a while, so that they take a twentieth of the time at most.)
+        let is_new = |list: &List| list.asked.elapsed() < list.took * 20;
+        let mut list = self.lists.remove(dir);
+        let known = list.as_ref().filter(|list| is_new(list));
+        let mut is_right = known.is_some_and(|list| list.goes_for(name, &now));
+        for _ in 0..3 {
+            if is_right {
+                break;
+            }
+            let new = List::of(dir, &now, list)?;
+            // The list can be out of date as well. A new one usually corrects the name, too.
+            ask_by_name(p)?;
+            now = look_anew(p)?;
+            is_right = new.goes_for(name, &now);
+            list = Some(new);
+        }
+        let listed = list.as_ref().and_then(|list| list.numbers.get(name));
+        let is_listed = listed.is_some();
+        self.lists.retain(|_, list| is_new(list));
+        if let Some(list) = list {
+            self.lists.insert(dir.to_path_buf(), list);
+        }
+        if is_right {
+            return Ok(now);
+        }
+        // (For some servers, A is the same as a. Then the list has only one of them, and doesn't tell.)
+        Err(io::Error::other(match is_listed {
+            true => "This item has just changed, maybe on another computer; try again later",
+            false => {
+                "The server has no item with exactly this name in its list; load the folder again"
+            }
+        }))
+    }
 }
 
 /// fsync a directory so the entries created in it are durable.
@@ -476,8 +700,23 @@ pub fn sync_dir(p: &Path) -> io::Result<()> {
     }
 }
 
+const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
+const NFS_SUPER_MAGIC: i64 = 0x6969;
+
 /// The number of the kind of file system that holds `p`.
 fn fs_kind(p: &Path) -> Option<i64> {
+    #[cfg(test)]
+    if let Some(kind) = tests::kind(p) {
+        if kind == "?" {
+            return None;
+        }
+        let is_fuse = kind.starts_with("fuse");
+        return Some(if is_fuse {
+            FUSE_SUPER_MAGIC
+        } else {
+            NFS_SUPER_MAGIC
+        });
+    }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     // SAFETY: valid C string and a properly sized, writable statfs struct.
@@ -500,8 +739,36 @@ pub fn lacks_unix_perms(p: &Path) -> bool {
 
 /// Is the file system holding `p` a program (FUSE)?
 pub fn is_fuse(p: &Path) -> bool {
-    const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
+}
+
+/// The same, or the system doesn't say.
+pub fn can_be_fuse(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == FUSE_SUPER_MAGIC)
+}
+
+/// Is `p` on an NFS server, as far as we know?
+pub fn can_be_nfs(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == NFS_SUPER_MAGIC)
+}
+
+/// Does a file get the date that is meant for a link to it, on the drive with the folder `dir`? That is
+/// so with SFTP: these programs pass on the path of the link, and the server follows it. (If the system
+/// doesn't say what it is, that could be one.)
+pub fn dates_follow_links(dir: &Path) -> bool {
+    if fs_kind(dir).is_some_and(|kind| kind != FUSE_SUPER_MAGIC) {
+        return false;
+    }
+    let kind = fs::metadata(dir).ok();
+    let kind = kind.and_then(|m| super::mounts::fs_type(m.dev()));
+    #[cfg(test)]
+    let kind = match tests::kind(dir) {
+        Some(known) => Some(known.to_owned()).filter(|kind| !kind.ends_with('?')),
+        None => kind,
+    };
+    kind.is_none_or(|kind| {
+        ["fuse.sshfs", "fuse.gvfsd-fuse", "fuse.kio-fuse"].contains(&kind.as_str())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -588,7 +855,7 @@ fn dos_attributes(path: &CStr) -> Option<(u32, u32)> {
     };
     // On other drives nothing has them. On a share, they can have changed with the name.
     known()?;
-    let mode = ask_anew(libc::AT_FDCWD, path)?;
+    let mode = ask_anew(libc::AT_FDCWD, path).ok()?;
     Some((known()?, mode))
 }
 
@@ -825,8 +1092,257 @@ pub fn get_xattr_for_test(p: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Stand in for folders on drives of another kind ("fuse…", or NFS).
+    static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn kind(p: &Path) -> Option<&'static str> {
+        let kinds = KINDS.lock().unwrap();
+        let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
+        known.map(|(_, kind)| *kind)
+    }
+    pub fn stand_in(dir: PathBuf, kind: &'static str) {
+        KINDS.lock().unwrap().push((dir, kind));
+    }
+
+    /// Stand in for names that this computer takes for those of other files, until it has opened them,
+    /// asked an NFS 3 server for them or listed their folder that often.
+    pub static OUTDATED: std::sync::Mutex<Vec<(PathBuf, PathBuf, usize)>> =
+        std::sync::Mutex::new(vec![]);
+    pub(super) fn seen(p: &Path) -> PathBuf {
+        let all = OUTDATED.lock().unwrap();
+        let other = all.iter().find(|(name, ..)| name == p);
+        other.map_or(p, |(_, other, _)| other).to_path_buf()
+    }
+    pub(super) fn refreshed(p: &Path) {
+        let mut all = OUTDATED.lock().unwrap();
+        for (_, _, times) in all.iter_mut().filter(|(name, ..)| name.starts_with(p)) {
+            *times -= 1;
+        }
+        all.retain(|(_, _, times)| *times > 0);
+        drop(all);
+        let deeds = MEANWHILE.lock().unwrap().clone();
+        for (name, done) in deeds.iter().filter(|(name, _)| name.parent() == Some(p)) {
+            done(name);
+        }
+    }
+
+    /// Stand in for what another computer does to a file each time its folder is listed.
+    static MEANWHILE: std::sync::Mutex<Vec<Deed>> = std::sync::Mutex::new(vec![]);
+    type Deed = (PathBuf, fn(&Path));
+
+    const LONG: Duration = Duration::from_secs(60);
+
+    /// Have all lists used again, as if they had taken long.
+    pub fn keep_lists(look: &mut LastLook) {
+        for list in look.lists.values_mut() {
+            list.took = LONG;
+        }
+    }
+
+    #[test]
+    fn a_last_look_finds_what_another_computer_has_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        const NEVER: usize = usize::MAX;
+        for (kind, times, is_found) in [
+            ("nfs", 1, true),
+            ("nfs4", 1, true),
+            ("nfs4", NEVER, false),
+            ("fuse.sshfs", 1, true),
+        ] {
+            let dir = temp.path().join(format!("{kind}{times}"));
+            fs::create_dir(&dir).unwrap();
+            stand_in(dir.clone(), kind);
+            let [a, old, link, folder] = ["a", "a~", "link", "folder"].map(|name| dir.join(name));
+            fs::write(&old, "old").unwrap();
+            fs::write(&a, "new").unwrap();
+            std::os::unix::fs::symlink("gone", &link).unwrap();
+            fs::create_dir(&folder).unwrap();
+            let mut look = LastLook::default();
+            let mut number = |p: &Path| look.at(p).map(|m| m.ino());
+            let is = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
+            for p in [&a, &old, &link, &folder] {
+                assert_eq!(number(p).unwrap(), is(p), "{kind}");
+            }
+            OUTDATED
+                .lock()
+                .unwrap()
+                .push((a.clone(), old.clone(), times));
+            assert_eq!(look_anew(&a).unwrap().ino(), is(&old));
+            assert_eq!(number(&a).ok(), is_found.then(|| is(&a)), "{kind}");
+            // gone, or a name that an NFS server takes for another one (sshfs only remembers it)
+            let [gone, other] = ["b", "A"].map(|name| dir.join(name));
+            let outdated = (other.clone(), old.clone(), NEVER);
+            OUTDATED.lock().unwrap().push(outdated);
+            let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
+            let other = match kind {
+                "nfs" => Ok(is(&old)),
+                // (its list has another one)
+                "nfs4" => Err(ErrorKind::Other),
+                _ => Err(ErrorKind::NotFound),
+            };
+            assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
+            // or one that can't be opened, which sshfs doesn't ask for again
+            if kind == "fuse.sshfs" {
+                fs::set_permissions(&a, fs::Permissions::from_mode(0o200)).unwrap();
+                let outdated = (a.clone(), old.clone(), 1);
+                OUTDATED.lock().unwrap().push(outdated);
+                let e = number(&a).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+                assert!(e.to_string().contains("find out whether"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_counts_as_asked_for_only_if_the_kernel_has_looked() {
+        let temp = tempfile::tempdir().unwrap();
+        let [there, gone] = ["there", "gone"].map(|name| temp.path().join(name));
+        fs::write(&there, "").unwrap();
+        for p in [&there, &gone] {
+            ask_by_name(p).unwrap();
+        }
+        assert!(!gone.exists());
+        let e = ask_by_name(&there.join("below")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotADirectory);
+        for (error, if_there, if_gone) in [
+            (libc::EEXIST, true, true),
+            (libc::EXDEV, true, true),
+            (libc::EROFS, true, true),
+            (libc::ENOENT, true, true),
+            (libc::EPERM, false, true),
+            (libc::EIO, false, false),
+            (libc::EACCES, false, false),
+            (libc::ENOSYS, false, false),
+        ] {
+            let e = io::Error::from_raw_os_error(error);
+            let asked = [&there, &gone].map(|p| has_asked(&e, p));
+            assert_eq!(asked, [if_there, if_gone], "{e}");
+        }
+        // and a drive of an unknown kind is looked at the most careful way
+        for (is, kind) in [("nfs", "nfs4"), ("fuse", "fuse.sshfs")] {
+            let dir = temp.path().join(is);
+            stand_in(dir.clone(), is);
+            assert_eq!(kind_of(None, &dir).unwrap(), kind);
+            assert_eq!(kind_of(Some("nfs".into()), &dir).unwrap(), "nfs");
+        }
+        assert_eq!(kind_of(None, temp.path()).unwrap(), "");
+        // (nothing is removed from one that nobody knows)
+        stand_in(temp.path().join("none"), "?");
+        assert!(kind_of(None, &temp.path().join("none")).is_err());
+    }
+
+    #[test]
+    fn a_list_goes_for_files_that_have_not_changed_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("nfs");
+        stand_in(dir.clone(), "nfs4");
+        fs::create_dir_all(dir.join("folder")).unwrap();
+        let mut look = LastLook::default();
+        look.at(&dir.join("folder")).unwrap();
+        assert!(look.lists.is_empty());
+
+        let a = dir.join("a");
+        fs::write(&a, "").unwrap();
+        let now = fs::symlink_metadata(&a).unwrap();
+        let (number, changed) = (Some(now.ino()), Some(last_change(&now)));
+        let earlier = changed.map(|(sec, nsec)| (sec - 1, nsec));
+        for (number, changed, took, is_used) in [
+            (number, changed, LONG, true),
+            (number, changed, Duration::ZERO, false),
+            (number, earlier, LONG, false),
+            (number, None, LONG, false),
+            (Some(1), changed, LONG, false),
+            (None, changed, LONG, false),
+        ] {
+            let list = |took| List {
+                numbers: number
+                    .map(|number| ("a".into(), number))
+                    .into_iter()
+                    .collect(),
+                changed: changed
+                    .map(|changed| (now.ino(), changed))
+                    .into_iter()
+                    .collect(),
+                asked: Instant::now(),
+                took,
+            };
+            look.lists.insert(temp.path().into(), list(Duration::ZERO));
+            look.lists.insert(dir.clone(), list(took));
+            let asked = look.lists[&dir].asked;
+            assert_eq!(look.at(&a).unwrap().ino(), now.ino());
+            let case = (number, changed, took);
+            assert_eq!(look.lists[&dir].asked == asked, is_used, "{case:?}");
+            assert_eq!(look.lists.len(), 1, "{case:?}");
+        }
+
+        // the second list is good for all files there, if there is time for a look at them
+        for name in ["b", "c", "d"] {
+            fs::write(dir.join(name), "").unwrap();
+        }
+        for (took, lists, seen) in [(LONG, 2, 4), (Duration::ZERO, 4, 2)] {
+            let (mut look, mut count) = (LastLook::default(), 0);
+            for name in ["a", "b", "c", "d"] {
+                look.at(&dir.join(name)).unwrap();
+                let list = look.lists.get_mut(&dir).unwrap();
+                count += usize::from(list.took != took);
+                list.took = took;
+                if name == "b" {
+                    assert_eq!(list.changed.len(), seen, "{took:?}");
+                }
+            }
+            assert_eq!(count, lists, "{took:?}");
+        }
+
+        // Another computer saves a file with a backup, and this one doesn't see that until it lists the
+        // folder again. (What a drive's clock says can be some milliseconds old.)
+        const TICK: Duration = Duration::from_millis(20);
+        let save = |p: &Path| {
+            let old = p.with_extension("old");
+            if !old.exists() {
+                fs::rename(p, &old).unwrap();
+                std::thread::sleep(TICK);
+                fs::write(p, "new").unwrap();
+                OUTDATED.lock().unwrap().push((p.to_path_buf(), old, 1));
+            }
+        };
+        for is_meanwhile in [false, true] {
+            let p = dir.join(format!("saved {is_meanwhile}"));
+            fs::write(&p, "").unwrap();
+            let mut look = LastLook::default();
+            look.at(&a).unwrap();
+            keep_lists(&mut look);
+            if is_meanwhile {
+                MEANWHILE.lock().unwrap().push((p.clone(), save));
+            }
+            look.at(&dir.join("b")).unwrap();
+            keep_lists(&mut look);
+            save(&p);
+            assert_eq!(look.at(&p).unwrap().len(), 3, "{p:?}");
+        }
+        // it can also write to the same file, once or all the time
+        let [written, log] = ["written", "log"].map(|name| dir.join(name));
+        for p in [&written, &log] {
+            fs::write(p, "").unwrap();
+        }
+        let write = |p: &Path| {
+            std::thread::sleep(TICK);
+            if p.ends_with("log") || fs::metadata(p).unwrap().len() == 0 {
+                fs::write(p, "new").unwrap();
+            }
+        };
+        for p in [&written, &log] {
+            MEANWHILE.lock().unwrap().push((p.clone(), write));
+        }
+        assert_eq!(LastLook::default().at(&written).unwrap().len(), 3);
+        assert!(LastLook::default().at(&log).is_err());
+        // (the drive is asked about the folder right before that is listed)
+        let gone = (dir.clone(), temp.path().join("gone"), usize::MAX);
+        OUTDATED.lock().unwrap().push(gone);
+        let error = LastLook::default().at(&a).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
 
     fn acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
         let mut v = 2u32.to_le_bytes().to_vec();

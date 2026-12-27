@@ -58,6 +58,7 @@ enum Item {
     File(u64),
     /// Not a complete content (with the number it starts with, if any).
     Other(Option<u64>),
+    /// Where it leads: nowhere if the drive doesn't tell, as sshfs does for links out of it.
     Link(PathBuf),
 }
 
@@ -69,7 +70,7 @@ fn read_item(p: &Path) -> Option<Item> {
         return Some(Item::Folder);
     }
     if m.is_symlink() {
-        return Some(Item::Link(fs::read_link(p).ok()?));
+        return Some(Item::Link(fs::read_link(p).unwrap_or_default()));
     }
     if !m.is_file() {
         return Some(Item::Other(None));
@@ -762,10 +763,12 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
                     let rel = p.strip_prefix(src).unwrap();
                     let there = super::super::at(&to, rel);
                     let nested = below(&before, src).any(|(q, _)| sources.contains(q) && q != src);
+                    let found = after.get(&there);
+                    let untold =
+                        matches!(i, Item::Link(_)) && found == Some(&Item::Link(PathBuf::new()));
                     assert!(
-                        nested || after.get(&there) == Some(i),
-                        "{log}\n  REPORTED DONE, but {there:?} is {:?}, not {i:?}",
-                        after.get(&there)
+                        nested || untold || found == Some(i),
+                        "{log}\n  REPORTED DONE, but {there:?} is {found:?}, not {i:?}"
                     );
                 }
             }

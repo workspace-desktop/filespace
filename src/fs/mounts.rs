@@ -163,6 +163,15 @@ pub fn list_mounts() -> Vec<Mount> {
         .collect()
 }
 
+/// The kind of the file system with the device number `dev`, such as "fuse.sshfs".
+pub fn fs_type(dev: u64) -> Option<String> {
+    let dev = format!("{}:{}", libc::major(dev), libc::minor(dev));
+    let text = std::fs::read("/proc/self/mountinfo").ok()?;
+    let mounts = parse_mountinfo(&String::from_utf8_lossy(&text));
+    let mount = mounts.into_iter().find(|mount| mount.dev == dev);
+    mount.map(|mount| mount.fs_type)
+}
+
 fn label_for(mount_point: &str) -> String {
     if mount_point == "/" {
         return "File System".into();
@@ -680,6 +689,9 @@ mod tests {
         assert_eq!(m.dev, "0:105");
         assert_eq!(label_for("/"), "File System");
         assert_eq!(label_for("/run/media/u/My Stick"), "My Stick");
+        let proc = std::fs::metadata("/proc").unwrap();
+        let proc = std::os::unix::fs::MetadataExt::dev(&proc);
+        assert_eq!(fs_type(proc).as_deref(), Some("proc"));
     }
 
     #[test]
