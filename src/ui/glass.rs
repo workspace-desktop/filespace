@@ -691,6 +691,27 @@ mod tests {
         }
     }
 
+    /// Nor if the panel has not got the keyboard, which makes the color weaker.
+    #[test]
+    fn chosen_files_are_not_taken_for_a_part() {
+        let css = "
+            :root { --theshell-accent: #555555; }
+            .theshell-settings, .titlebar, .settings-sidebar, .settings-card { background: #404040; }
+            .theshell-menu { background: linear-gradient(to right, #222 40%, #404040 50%); }
+            entry { background: #ffffff3b; }
+            switch { background: linear-gradient(#fff 49%, #00000036 50%, #fff 51%); }";
+        let theme = theme(css, true, Color32::BLUE);
+        let ctx = egui::Context::default();
+        apply(&ctx, &theme);
+        let glass = ctx.plugin::<Glass>();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 24.0));
+        for fill in [theme.selection, theme.weaker_selection()] {
+            let mut shape = Shape::rect_filled(rect, 6.0, fill);
+            glass.lock().light(&mut shape, rect);
+            assert_eq!(shape, Shape::rect_filled(rect, 6.0, fill));
+        }
+    }
+
     /// Also where a theme gives all of them the same one, or none. And what stays flat is not
     /// taken for one of them.
     #[test]

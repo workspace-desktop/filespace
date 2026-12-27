@@ -559,6 +559,9 @@ impl ShellTheme {
                 *flat = unlike(*flat, &mut taken);
             }
         }
+        while taken.contains(&theme.weaker_selection()) {
+            theme.selection = unlike(theme.selection, &mut taken);
+        }
         let usual = f32::from(theme.corner_radius);
         let menu = parts.menu.radius();
         (theme.menu_radius, theme.dialog_radius) = (menu, menu);
