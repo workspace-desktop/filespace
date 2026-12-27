@@ -1576,6 +1576,7 @@ impl CockpitApp {
                     terminal: (!says_itself && launch::has_terminal(own)).then_some(script),
                     remember: !script,
                     file,
+                    just_opened: true,
                 });
             }
             Err(e) => self.toast_err(format!("Could not open {}: {e}", p.display())),

@@ -19,7 +19,6 @@ use crate::ui::{
 use crate::workspace::{Destination, PanelId, Tab};
 use egui::{Id, RichText, Ui};
 use egui_phosphor::regular as ph;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -57,24 +56,8 @@ fn check_cmd(ui: &mut Ui, sh: &mut Shared, checked: bool, label: &str, id: Comma
     menu::command(ui, sh, Some(checked), label, id);
 }
 
-/// Applications for a MIME type, cached per type in egui temp memory (scanning .desktop files
-/// every frame would be far too slow).
-fn apps_for(ctx: &egui::Context, mime: &str) -> Arc<Vec<DesktopApp>> {
-    let id = Id::new("cockpit_ctx_open_with_cache");
-    let cached = ctx.data(|d| d.get_temp::<Arc<HashMap<String, Arc<Vec<DesktopApp>>>>>(id));
-    if let Some(v) = cached.as_ref().and_then(|m| m.get(mime)) {
-        return v.clone();
-    }
-    let apps = Arc::new(launch::apps_for_mime(mime));
-    let mut map: HashMap<String, Arc<Vec<DesktopApp>>> =
-        cached.map(|m| (*m).clone()).unwrap_or_default();
-    if map.len() > 64 {
-        map.clear();
-    }
-    map.insert(mime.to_string(), apps.clone());
-    ctx.data_mut(|d| d.insert_temp(id, Arc::new(map)));
-    apps
-}
+/// The applications for "Open With" in the menu that was opened in this frame, once they are known.
+type Found = (u64, Option<Arc<Vec<DesktopApp>>>);
 
 /// Cached MIME type per path (mime_of may read the file head).
 fn mime_for(ctx: &egui::Context, path: &Path) -> String {
@@ -104,7 +87,7 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     let prev = ui
         .ctx()
         .data(|d| d.get_temp::<(u64, (Vec<PathBuf>, Option<PathBuf>))>(id));
-    match prev {
+    let just_opened = match prev {
         // shown last frame too: still the same menu
         Some((f, was)) if f + 1 >= frame => {
             if was != opened_for {
@@ -112,12 +95,14 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
                 return;
             }
             ui.ctx().data_mut(|d| d.insert_temp(id, (frame, was)));
+            false
         }
         _ => {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(id, (frame, opened_for)));
+            true
         }
-    }
+    };
     let n = targets.len();
     let cursor = tab
         .cursor_entry()
@@ -155,10 +140,34 @@ pub fn item_menu(ui: &mut egui::Ui, sh: &mut Shared, tab: &Tab) {
     }
 
     if all_files {
-        let first = files[0].clone();
-        let mime = mime_for(ui.ctx(), &first);
-        let apps = apps_for(ui.ctx(), &mime);
+        let found = Id::new("cockpit_ctx_open_with");
+        if just_opened {
+            // (other programs are asked, but it is mostly done when the pointer gets there)
+            let ctx = ui.ctx().clone();
+            let mime = mime_for(&ctx, &files[0]);
+            ctx.data_mut(|d| d.insert_temp::<Found>(found, (frame, None)));
+            std::thread::spawn(move || {
+                launch::refresh_apps();
+                let apps = Arc::new(launch::apps_for_mime(&mime));
+                ctx.data_mut(|d| {
+                    let now = d.get_temp_mut_or_default::<Found>(found);
+                    // (another menu can be open by now, whose list was there first)
+                    if now.0 == frame {
+                        now.1 = Some(apps);
+                    }
+                });
+                ctx.request_repaint();
+            });
+        }
         Row::new(ph::APP_WINDOW, "Open With").submenu(ui, |ui| {
+            let Some(apps) = ui.data(|d| d.get_temp::<Found>(found)).and_then(|f| f.1) else {
+                // (alone, so that nothing moves away from the pointer when the list comes. And with
+                // room for most names, as the menu stays as wide as it is.)
+                ui.set_min_width(300.0);
+                let text = RichText::new("Looking for applications…").italics();
+                ui.add_enabled(false, Row::new("", text));
+                return;
+            };
             for a in apps.iter().take(OPEN_WITH_TOP) {
                 let label = if a.is_default {
                     format!("{} (default)", a.name)

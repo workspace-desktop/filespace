@@ -57,6 +57,7 @@ impl Cockpit {
                 let paths = paths.clone();
                 let bridge = self.bridge.clone();
                 std::thread::spawn(move || {
+                    crate::fs::launch::refresh_apps();
                     let mime = paths
                         .first()
                         .map(|p| crate::fs::launch::mime_of(p))
@@ -186,6 +187,7 @@ impl Cockpit {
                 file,
                 terminal,
                 remember,
+                ..
             }) => Some(Action::RunProgram {
                 file,
                 terminal: terminal == Some(true),
@@ -453,6 +455,7 @@ impl Cockpit {
                 file,
                 terminal,
                 remember,
+                ..
             }) => {
                 rows = rows.child(dialogs::run_warning(file));
                 let boxes = [

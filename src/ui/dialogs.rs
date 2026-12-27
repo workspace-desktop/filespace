@@ -46,6 +46,7 @@ pub enum Dialog {
         terminal: Option<bool>,
         /// Run it without a question from now on.
         remember: bool,
+        just_opened: bool,
     },
     /// Single-line text prompt (new folder name, layout name…). Validates as you type.
     Prompt {
@@ -115,7 +116,8 @@ pub fn show(ctx: &egui::Context, dialog: &mut Dialog, sh: &mut Shared, ws: &Work
             file,
             terminal,
             remember,
-        } => run_or_open(ctx, sh, file, terminal, remember),
+            just_opened,
+        } => run_or_open(ctx, sh, file, terminal, remember, just_opened),
         Dialog::Prompt {
             title,
             text,
@@ -268,8 +270,19 @@ pub const RUN_UNASKED: &str = "Next time, run it without asking, unless it has c
 pub fn run_warning(file: &launch::Runnable) -> String {
     let path = &file.file.path;
     let name = path.file_name().unwrap_or(path.as_os_str());
-    // (with line breaks in it, the question could seem to say something else)
-    let plain = |text: &str| text.replace(char::is_control, "\u{fffd}");
+    // With line breaks in it, or signs that nobody sees, the question could seem to say something
+    // else. (These are all that Unicode calls ignorable, but for those that choose how the sign
+    // before them looks, as in emojis.)
+    let unseen = |c: char| match c {
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        '\u{17b4}'..='\u{17b5}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' => true,
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' => true,
+        // (these look like a space)
+        '\u{115f}'..='\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => true,
+        _ => c.is_control(),
+    };
+    let plain = |text: &str| text.replace(unseen, "\u{fffd}");
     let name = plain(&name.to_string_lossy());
     let (what, many) = match &file.kind {
         launch::Kind::Program if file.enable => (
@@ -313,6 +326,7 @@ fn run_or_open(
     file: &launch::Runnable,
     terminal: &mut Option<bool>,
     remember: &mut bool,
+    just_opened: &mut bool,
 ) -> bool {
     let theme = sh.theme.clone();
     if !palette::take_key(ctx, Key::Escape).is_empty() {
@@ -327,7 +341,12 @@ fn run_or_open(
             ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
             let warning = RichText::new(run_warning(file)).color(theme.text);
             let area = egui::ScrollArea::vertical().auto_shrink([false, true]);
-            area.max_height(260.0).show(ui, |ui| ui.label(warning));
+            let mut area = area.max_height(260.0);
+            if std::mem::take(just_opened) {
+                // (wherever the question before was left)
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| ui.label(warning));
         });
         ui.add_space(8.0);
         if let Some(terminal) = terminal {
@@ -1163,6 +1182,7 @@ fn open_with(
     let sess = session(ctx, id.with(paths), || OpenWithSession {
         apps: None,
         apps_pending: spawn_loader(ctx, "open-with", move || {
+            launch::refresh_apps();
             let mime = first_path.map(|p| launch::mime_of(&p)).unwrap_or_default();
             let apps = Arc::new(launch::apps_for_mime(&mime));
             (mime, apps)
@@ -1177,6 +1197,7 @@ fn open_with(
     let mut s = sess.lock();
     if *show_all && s.all_pending.is_none() {
         s.all_pending = Some(spawn_loader(ctx, "open-with-all", || {
+            launch::refresh_apps();
             Arc::new(launch::all_apps())
         }));
     }
