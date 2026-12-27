@@ -2072,6 +2072,7 @@ impl CockpitApp {
                     });
                     t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
+                    t.listing_before = false;
                     t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
@@ -3234,6 +3235,7 @@ impl eframe::App for CockpitApp {
             tab.selection.clear();
             tab.cursor = None;
         }
+        self.ws.tab_mut().deselect_before();
         // (This can select another file. What was pressed is for the one that was on the screen.)
         if !ui::presses::aimed(&ctx) {
             self.process_events();
@@ -3562,6 +3564,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.prefs_dirty = false;
     t.query.text.clear();
     t.query.flatten = false;
+    t.listing_before = true;
     t.selection.clear();
     t.cursor = None;
     t.anchor = None;

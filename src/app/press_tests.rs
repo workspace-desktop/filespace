@@ -410,6 +410,187 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     }
 }
 
+/// As above, but a key that is held has opened the other tab, or the list scrolls after the click.
+#[test]
+fn a_click_that_gets_lost_later_does_not_delete_another_file_either() {
+    let name = "a_click_that_gets_lost_later_does_not_delete_another_file_either";
+    let Some(profile) = own_profile(name) else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let files: Vec<PathBuf> = (100..300).map(|n| dir.join(format!("{n}.txt"))).collect();
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&files.iter().collect::<Vec<_>>());
+    let delete = key(Key::Delete, Modifiers::NONE);
+    let targets = |screen: &Screen| screen.app.ws.tab().targets();
+    let start = |screen: &mut Screen, file: &PathBuf| {
+        let tab = screen.app.ws.tab_mut();
+        tab.selection = [file.clone()].into();
+        tab.cursor = Some(file.clone());
+        tab.scroll_to_cursor = true;
+        for _ in 0..20 {
+            screen.frame(vec![]);
+        }
+    };
+    for animated in [true, false] {
+        screen.app.cfg.animations = animated;
+        for (page, from) in [(Key::End, 0), (Key::PageDown, 0), (Key::Home, 199)] {
+            // wherever a frame ends
+            for ends in 0..4 {
+                start(&mut screen, &files[from]);
+                let clicked = files.iter().filter(|f| screen.row(f).is_some()).nth(3);
+                let clicked = clicked.unwrap().clone();
+                let [_, press, release] = screen.click(&clicked);
+                let to = key(page, Modifiers::NONE).to_vec();
+                let clicked = screen.take(&[to, press, release], ends);
+                let left = targets(&screen);
+                let place = format!("{page:?} {ends:b} {animated}");
+                assert!(
+                    left.is_empty() || left.first() == clicked.as_ref(),
+                    "{place}: {left:?} {clicked:?}"
+                );
+            }
+        }
+    }
+
+    // a second tab with a file selected, and Ctrl+Page Down held on
+    let other = profile.join("other");
+    fs::create_dir(&other).unwrap();
+    let kept = other.join("1.txt");
+    fs::write(&kept, "").unwrap();
+    start(&mut screen, &files[0]);
+    let first = screen.click(&files[2]);
+    screen.app.navigate(None, other, Destination::NewTab);
+    screen.shows(&[&kept]);
+    let focused = screen.app.ws.focused;
+    let next = key(Key::PageDown, Modifiers::CTRL);
+    for ends in 0..32 {
+        let panel = screen.app.ws.panel_mut(focused).unwrap();
+        panel.active = 1;
+        panel.tabs[1].selection = [kept.clone()].into();
+        screen.frame(vec![]);
+        screen.frame(next[..1].to_vec());
+        assert_eq!(screen.app.ws.panel_mut(focused).unwrap().active, 0);
+        screen.frame(vec![]);
+        let [_, press, release] = first.clone();
+        let steps = [
+            next[..1].to_vec(),
+            next[1..].to_vec(),
+            press,
+            release,
+            delete.to_vec(),
+        ];
+        screen.take(&steps, ends);
+        screen.frame(vec![]);
+        assert!(
+            kept.exists() && screen.app.ops.jobs().is_empty(),
+            "{ends:b}"
+        );
+        assert_eq!(screen.app.ws.panel_mut(focused).unwrap().active, 1);
+    }
+}
+
+/// Keys that come before the files of a folder are there don't choose any of the one before.
+#[test]
+fn the_folder_that_was_opened_is_not_deleted() {
+    let Some(profile) = own_profile("the_folder_that_was_opened_is_not_deleted") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let [a, b] = ["a", "b"].map(|name| dir.join(name));
+    let inside = a.join("1.txt");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(&inside, "").unwrap();
+    let mut screen = Screen::new(dir.clone());
+    let press = |k| key(k, Modifiers::NONE).to_vec();
+    for ends in 0..8 {
+        screen.shows(&[&a, &b]);
+        screen.frame(screen.click(&a).concat());
+        let steps = [press(Key::Enter), press(Key::ArrowDown), press(Key::Delete)];
+        // (the new listing arrives between two frames at the earliest)
+        screen.take(&steps, ends);
+        assert_eq!(screen.app.ws.tab().location, a, "{ends:b}");
+        assert!(a.exists() && b.exists(), "{ends:b}");
+        // (that one can have been there already)
+        let start = Instant::now();
+        while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            screen.frame(vec![]);
+        }
+        assert!(a.exists() && b.exists(), "{ends:b}");
+        fs::write(&inside, "").unwrap();
+        screen
+            .app
+            .navigate(None, dir.clone(), Destination::CurrentTab);
+    }
+    // once they are there, any of them can be chosen, in a view of all folders in it too
+    screen.shows(&[&a, &b]);
+    screen.frame(key(Key::E, Modifiers::CTRL).to_vec());
+    let start = Instant::now();
+    while !screen.app.ws.tab().visible_paths().any(|p| *p == inside) {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        screen.frame(vec![]);
+    }
+    screen.app.ws.tab_mut().selection = [inside.clone()].into();
+    screen.frame(vec![]);
+    assert_eq!(screen.app.ws.tab().targets(), [inside]);
+}
+
+/// A file is dropped where it was dragged to on the screen, not in the Trash that a key has shown.
+#[test]
+fn files_are_not_dropped_in_a_tab_that_was_not_seen() {
+    let Some(profile) = own_profile("files_are_not_dropped_in_a_tab_that_was_not_seen") else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&file]);
+    let trash = profile.join("data/Trash/files");
+    fs::create_dir_all(&trash).unwrap();
+    screen
+        .app
+        .navigate(None, trash.clone(), Destination::NewTab);
+    let focused = screen.app.ws.focused;
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    for (seen, ends) in [(false, 0), (false, 1), (false, 2), (true, 7)] {
+        screen.app.ws.panel_mut(focused).unwrap().active = 0;
+        screen.shows(&[&file]);
+        let row = screen.row(&file).unwrap();
+        let start = row.left_center() + vec2(16., 0.);
+        let to = start + vec2(40., 200.);
+        screen.frame(vec![Event::PointerMoved(start), button(start, true)]);
+        screen.frame(vec![Event::PointerMoved(start + vec2(20., 20.))]);
+        screen.frame(vec![Event::PointerMoved(to)]);
+        assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
+        let next = key(Key::PageDown, Modifiers::CTRL).to_vec();
+        let empty = if seen {
+            vec![Event::PointerMoved(to)]
+        } else {
+            vec![]
+        };
+        screen.take(&[next, empty, vec![button(to, false)]], ends);
+        assert_eq!(screen.app.ws.tab().location, trash);
+        let wait = Instant::now();
+        while wait.elapsed() < Duration::from_millis(300) {
+            screen.frame(vec![]);
+        }
+        assert_eq!(file.exists(), !seen, "{ends:b}");
+    }
+}
+
 #[test]
 fn a_key_that_is_held_on_does_not_delete_for_good() {
     let Some(profile) = own_profile("a_key_that_is_held_on_does_not_delete_for_good") else {

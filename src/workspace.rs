@@ -146,6 +146,8 @@ pub struct Tab {
     pub location_edit: Option<(String, bool)>,
     pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
+    /// The listing is still that of the folder before, until the new one is read.
+    pub listing_before: bool,
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
     pub visible: VisibleItems,
@@ -229,6 +231,7 @@ impl Tab {
             location_edit: None,
             new_files: Default::default(),
             listing: Listing::default(),
+            listing_before: false,
             generation: 0,
             visible: VisibleItems::default(),
             canvas: None,
@@ -389,6 +392,15 @@ impl Tab {
                     .iter()
                     .map(|&i| &self.listing.entries[i].path),
             )
+        }
+    }
+
+    /// Select nothing of what the folder before had, while that is still shown.
+    pub fn deselect_before(&mut self) {
+        if self.listing_before {
+            let is_here = |p: &PathBuf| p.parent() == Some(self.location.as_path());
+            self.selection.retain(is_here);
+            self.cursor = self.cursor.take().filter(is_here);
         }
     }
 
