@@ -1438,11 +1438,11 @@ impl CockpitApp {
             }
             OpenInSystemFileManager => {
                 let dir = self.current_dir();
-                let r = std::process::Command::new("gio")
-                    .args(["open"])
-                    .arg(&dir)
-                    .spawn()
-                    .or_else(|_| std::process::Command::new("xdg-open").arg(&dir).spawn());
+                let mut gio = std::process::Command::new("gio");
+                gio.arg("open").arg(&dir);
+                let mut xdg = std::process::Command::new("xdg-open");
+                xdg.arg(&dir);
+                let r = launch::spawn_command(gio).or_else(|_| launch::spawn_command(xdg));
                 if let Err(e) = r {
                     self.toast_err(format!("Could not launch file manager: {e}"));
                 }
@@ -1552,28 +1552,32 @@ impl CockpitApp {
         if !self.answers(p) {
             return;
         }
-        // downloaded AppImages usually lack the execute bit: offer to set it instead of failing
-        if launch::is_appimage(p) && !launch::is_executable(p) {
-            let Some(id) = launch::file_id(p) else {
-                self.toast_err(format!("Could not open {} as a regular file", p.display()));
+        let (what, then) = match launch::open_default(p, &self.user.approved_programs) {
+            Ok(None) => return,
+            Ok(Some(launch::Ask::Run(stamp))) => ("is a program.", Action::RunProgram(stamp)),
+            Ok(Some(launch::Ask::EnableAndRun(id))) => (
+                "is a program, but not marked as executable yet. Cockpit will mark it first.",
+                Action::EnableAndRun(p.to_path_buf(), id),
+            ),
+            Err(e) => {
+                self.toast_err(format!("Could not open {}: {e}", p.display()));
                 return;
-            };
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            self.egui_ctx.request_repaint();
-            self.prompts.push_back(Dialog::Confirm {
-                title: "Run AppImage".into(),
-                message: format!("“{name}” is not marked as executable. Make it executable and run it?\n\nOnly run AppImages from sources you trust."),
-                then: Action::RunAppImage(p.to_path_buf(), id),
-                enter: true,
-            });
-            return;
-        }
-        if let Err(e) = launch::open_default(p) {
-            self.toast_err(format!("Could not open {}: {e}", p.display()));
-        }
+            }
+        };
+        let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+        // (with line breaks in it, the question could seem to say something else)
+        let name = name.replace(char::is_control, "\u{fffd}");
+        self.egui_ctx.request_repaint();
+        // (queued: several programs opened together are asked about one after another)
+        self.prompts.push_back(Dialog::Confirm {
+            title: "Run Program".into(),
+            message: format!(
+                "\u{201c}{name}\u{201d} {what} It will run with access to everything your account can reach.\n\n\
+                 Only run programs from sources you trust. Cockpit won't ask again for this file unless it changes."
+            ),
+            then,
+            enter: false,
+        });
     }
 
     /// Open the next question that came up by itself, once no other is on the screen.
@@ -1898,12 +1902,17 @@ impl CockpitApp {
                     self.cfg_dirty = true;
                 }
             }
-            Action::RunAppImage(p, id) => {
+            Action::EnableAndRun(p, id) => {
                 if !self.answers(&p) {
                     return;
                 }
-                if let Err(e) = launch::run_appimage(&p, id) {
-                    self.toast_err(format!("Could not run {}: {e}", p.display()));
+                match launch::enable_and_run(&p, id) {
+                    Ok(Some(stamp)) => {
+                        self.user.approved_programs.approve(stamp);
+                        self.user_dirty = true;
+                    }
+                    Ok(None) => {}
+                    Err(e) => self.toast_err(format!("Could not run {}: {e}", p.display())),
                 }
             }
             Action::AskDrop {
@@ -1962,6 +1971,22 @@ impl CockpitApp {
                 self.user.layouts.insert(name.clone(), self.ws.layout());
                 self.user_dirty = true;
                 self.toast(format!("Saved layout \"{name}\""));
+            }
+            Action::RunProgram(stamp) => {
+                let path = stamp.path.clone();
+                if !self.answers(&path) {
+                    return;
+                }
+                if launch::ProgramStamp::of(&path).as_ref() != Some(&stamp) {
+                    self.toast_err(format!(
+                        "{} changed after you were asked; open it again to confirm",
+                        path.display()
+                    ));
+                } else {
+                    self.user.approved_programs.approve(stamp);
+                    self.user_dirty = true;
+                    self.open_file(&path);
+                }
             }
             Action::Confirm {
                 title,
@@ -2515,6 +2540,7 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
         }
@@ -2799,14 +2825,16 @@ impl CockpitApp {
                         (ui.available_width() - 320.0 - if insp_right { 264.0 } else { 0.0 })
                             .max(0.0),
                     )
-                    .frame(
-                        egui::Frame::new()
-                            .fill(sh.theme.surface)
-                            .corner_radius(corners_at(&ctx, true, false, true, false)),
-                    )
+                    .frame(egui::Frame::new())
                     .show(ui, |ui| {
                         side_header(ui, &mut sh, Side::Sidebar);
-                        ui::sidebar::show(ui, &mut sh, ws)
+                        // On Workspace a border can go all around it, below the header.
+                        let part = sh.theme.parts.as_ref().map(|parts| &parts.sidebar);
+                        egui::Frame::new()
+                            .fill(part.map_or(sh.theme.surface, |part| part.flat))
+                            .stroke(part.map(|part| part.border).unwrap_or_default())
+                            .corner_radius(corners_at(&ctx, false, false, true, false))
+                            .show(ui, |ui| ui::sidebar::show(ui, &mut sh, ws))
                     });
                 sizes.0 = Some(r.response.rect.width());
             }
@@ -2854,6 +2882,7 @@ impl CockpitApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
+            ui::views::note_keyboard(&ctx);
 
             // popups
             let mut close = false;
@@ -3168,7 +3197,7 @@ impl CockpitApp {
                                 theme.separator
                             },
                         ))
-                        .corner_radius(6)
+                        .corner_radius(theme.round(6.0))
                         .inner_margin(egui::Margin::symmetric(12, 8))
                         .show(ui, |ui| {
                             ui.colored_label(
@@ -3369,7 +3398,7 @@ impl eframe::App for CockpitApp {
                     egui::Frame::new()
                         .fill(self.theme.popup)
                         .stroke(egui::Stroke::new(1., self.theme.separator))
-                        .corner_radius(6)
+                        .corner_radius(self.theme.round(6.0))
                         .inner_margin(10)
                         .show(ui, |ui| {
                             for line in self.diagnostics.lines() {
@@ -3662,3 +3691,7 @@ fn key_matches(name: &str, key: egui::Key) -> bool {
 #[cfg(test)]
 #[path = "app/refresh_tests.rs"]
 mod refresh_tests;
+
+#[cfg(test)]
+#[path = "app/program_tests.rs"]
+mod program_tests;

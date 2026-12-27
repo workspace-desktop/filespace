@@ -15,6 +15,11 @@ First public version (0.1.0), not yet tagged.
   desktop theme's folder as options (Options → Appearance → Folder icons).
 - File icons in the style of the folder icon, for 26 kinds of files and 40 languages and
   formats, with the desktop theme's as an option.
+- On the Workspace desktop, the System color scheme matches the Workspace theme, shipped or
+  your own, and changes with it. Options → Appearance → Match the Workspace theme turns that
+  off.
+- Without rounded corners (Options → Appearance → Rounded corners), rows, buttons and
+  selections are square as well.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
@@ -81,10 +86,14 @@ First public version (0.1.0), not yet tagged.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
 - Media files can no longer make the playback process connect to the web by themselves.
+- A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
+  pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
   copy their paths. Before, only the menu did.
+- While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
+  selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.

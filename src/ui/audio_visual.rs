@@ -1019,7 +1019,7 @@ pub(crate) fn render_rgba(
     width: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    render(path, mode, window, width, cancel)
+    super::assets::contained(|| render(path, mode, window, width, cancel))
 }
 
 /// Render `mode` for the whole track, or for `window` (start, length in seconds), as a

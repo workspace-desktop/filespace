@@ -184,9 +184,9 @@ impl ListView {
         });
         let back = rect.shrink2(vec2(4.0, 1.0));
         if chosen {
-            ui.painter().rect_filled(back, 4.0, t.selection);
+            ui.painter().rect_filled(back, t.round(4.0), t.selection);
         } else if playable && response.hovered() {
-            ui.painter().rect_filled(back, 4.0, t.hover);
+            ui.painter().rect_filled(back, t.round(4.0), t.hover);
         }
         let color = match (chosen, playable) {
             (true, _) => t.selection_text,

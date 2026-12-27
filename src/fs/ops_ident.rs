@@ -101,7 +101,10 @@ pub fn open_for_writing(p: &Path) -> io::Result<bool> {
     // starting another program at that time)
     for n in 0..5 {
         std::thread::sleep(Duration::from_millis(10 * n));
-        match has_writer(&open_to_look(p)?) {
+        // (it is closed again before the next look: a network drive only asks its server when it opens a
+        // file that isn't open already)
+        let writer = has_writer(&open_to_look(p)?);
+        match writer {
             Some(true) => {}
             Some(false) => return Ok(false),
             None => return still_changes(p),

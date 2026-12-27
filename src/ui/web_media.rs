@@ -384,7 +384,7 @@ impl WebState {
                     .add(super::dialogs::accent_button(
                         if gate == Gate::Ask { "Connect" } else { &play },
                         accent,
-                        egui::Color32::WHITE,
+                        sh.theme.on_accent,
                     ))
                     .clicked()
                 {

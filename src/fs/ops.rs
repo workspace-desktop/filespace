@@ -234,10 +234,12 @@ impl OpenFolder {
         ident::open_path(&self.dir)
     }
 
-    /// Where `p` is, seen from the last of the open folders if it belongs there.
+    /// Where `p` is, seen from the closest of the open folders around it, if there is one.
     fn real(open: &[OpenFolder], p: &Path) -> PathBuf {
-        let last = open.last();
-        last.and_then(|o| Some(o.open_path().join(p.strip_prefix(&o.path).ok()?)))
+        let around = open.iter().filter(|o| p.starts_with(&o.path));
+        around
+            .max_by_key(|o| o.path.components().count())
+            .and_then(|o| Some(o.open_path().join(p.strip_prefix(&o.path).ok()?)))
             .unwrap_or_else(|| p.to_path_buf())
     }
 
@@ -2854,11 +2856,29 @@ impl<'a> Runner<'a> {
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
+        // When the last item of each folder comes back. (There can be others between them.)
+        let mut needed: HashMap<&Path, usize> = folders
+            .iter()
+            .map(|f| (f.path.as_path(), usize::MAX))
+            .collect();
+        let items = pairs.iter().zip(1..).map(|((_, orig), done)| (orig, done));
+        for (p, done) in items.chain(folders.iter().map(|f| (&f.path, f.after))) {
+            for folder in p.ancestors() {
+                if let Some(last) = needed.get_mut(folder) {
+                    *last = done.min(*last);
+                }
+            }
+        }
         let mut folders = folders.iter().rev().peekable();
         // what could not be restored: if it is a folder, everything in it stays as it is
-        let mut lost: Vec<&Path> = Vec::new();
-        let within = |p: &Path, lost: &[&Path]| lost.iter().any(|folder| p.starts_with(folder));
+        let mut lost: HashSet<&Path> = HashSet::new();
+        let within = |p: &Path, lost: &HashSet<&Path>| p.ancestors().any(|a| lost.contains(a));
         for done in (0..=pairs.len()).rev() {
+            self.open.retain(|o| {
+                needed
+                    .get(o.path.as_path())
+                    .is_some_and(|last| *last <= done)
+            });
             while let Some(folder) = folders.next_if(|f| f.after >= done) {
                 if self.canceled() {
                     return;
@@ -2866,14 +2886,15 @@ impl<'a> Runner<'a> {
                 if within(&folder.path, &lost) {
                     continue;
                 }
-                self.open.retain(|o| folder.path.starts_with(&o.path));
                 let to = OpenFolder::real(&self.open, &folder.path);
                 match self.bring_back(folder, &to) {
                     Some(dir) => self.open.push(OpenFolder {
                         path: folder.path.clone(),
                         dir,
                     }),
-                    None => lost.push(&folder.path),
+                    None => {
+                        lost.insert(&folder.path);
+                    }
                 }
             }
             if done == 0 || self.canceled() {
@@ -2883,7 +2904,6 @@ impl<'a> Runner<'a> {
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
-            self.open.retain(|o| orig.starts_with(&o.path));
             let to = OpenFolder::real(&self.open, orig);
             let mut back = None;
             if within(orig, &lost) {
@@ -2905,7 +2925,7 @@ impl<'a> Runner<'a> {
                 self.created.extend(back.clone());
             }
             if back.as_ref() != Some(orig) {
-                lost.push(orig);
+                lost.insert(orig);
             }
             self.item_done();
         }
@@ -5873,6 +5893,9 @@ mod tests {
         fs::set_permissions(t.p("src/d/e"), open).unwrap();
     }
 
+    /// Stand in for another program: it removes the second folder just before something gets the
+    /// first name.
+    static REMOVED: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(vec![]);
     /// Stand in for names that a server doesn't give to anything, with its error and how often.
     static KEPT_NAMES: Mutex<Vec<(PathBuf, i32, usize)>> = Mutex::new(vec![]);
     /// Stand in for folders where things can be made, but not renamed.
@@ -5886,6 +5909,14 @@ mod tests {
     const DOS_ATTRIBUTES: &str = "user.cifs.dosattrib";
     /// The error of a rename there, or 0 if it is done.
     pub(super) fn no_rename(from: &Path, to: &Path) -> Option<i32> {
+        for (_, folder) in REMOVED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == to)
+        {
+            fs::remove_dir(folder).unwrap();
+        }
         let mut kept = KEPT_NAMES.lock().unwrap();
         let kept = kept
             .iter_mut()
@@ -7027,6 +7058,51 @@ mod tests {
         r.err(&around, "!");
         let names: Vec<PathBuf> = r.st.errors.into_iter().map(|(path, _)| path).collect();
         assert_eq!(names, [t.p("a/b/f"), t.p("a/x")]);
+    }
+
+    /// A folder that Undo has brought back is the one that gets its contents, also if something else
+    /// comes back before them. If it is gone by then, no other one is made for them.
+    #[test]
+    fn undoing_a_merge_keeps_hold_of_the_folders() {
+        for (removed, file) in [(false, true), (true, true), (true, false)] {
+            let t = TempDir::new("mergehold");
+            fs::create_dir_all(t.p("src/parent/in/child")).unwrap();
+            if file {
+                write(&t.p("src/parent/in/child/a"), "A");
+            }
+            write(&t.p("src/other"), "O");
+            fs::create_dir_all(t.p("dst/child")).unwrap();
+            fs::create_dir_all(t.p("dst/parent/in")).unwrap();
+            let mode = |p| fs::metadata(t.p(p)).unwrap().mode() & 0o777;
+            let private = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(t.p("src/parent/in"), private).unwrap();
+            let mut s = svc();
+            let id = s.submit(OpRequest::Move {
+                sources: ["src/parent/in/child", "src/other", "src/parent"]
+                    .map(|p| t.p(p))
+                    .into(),
+                dest_dir: t.p("dst"),
+            });
+            let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+            assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+            assert!(!t.p("src/parent").exists());
+            if removed {
+                let both = (t.p("src/other"), t.p("src/parent/in"));
+                REMOVED.lock().unwrap().push(both);
+            }
+            let id = s.undo(d.undo.unwrap());
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(read(&t.p("src/other")), "O");
+            if removed {
+                assert_eq!(d.state, JobState::Partial, "{:?}", d.status.errors);
+                assert_eq!(fs::read_dir(t.p("src/parent")).unwrap().count(), 0);
+                assert_eq!(t.p("dst/child/a").exists(), file);
+            } else {
+                assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+                assert_eq!(mode("src/parent/in"), 0o700);
+                assert_eq!(read(&t.p("src/parent/in/child/a")), "A");
+            }
+        }
     }
 
     /// Nothing gets into a folder that has taken the place of one that Undo could not bring back.

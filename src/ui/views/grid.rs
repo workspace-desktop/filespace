@@ -289,7 +289,15 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     drop: out.drop_ok,
                     alt: false,
                 };
-                let painter = paint_item(ui, tab, e, (rect, 10.0), look, env.focused, theme);
+                let painter = paint_item(
+                    ui,
+                    tab,
+                    e,
+                    (rect, theme.round(10.0)),
+                    look,
+                    env.focused,
+                    theme,
+                );
 
                 let icon_rect = Rect::from_center_size(
                     egui::pos2(rect.center().x, rect.top() + 7.0 + zoom / 2.0),
@@ -435,10 +443,14 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     for i in hits(vp.translate(-shift)) {
                         if tab.selection.contains(&items[i].path) {
                             let rect = rect_of(i).translate(origin.to_vec2() + shift);
-                            painter.rect_filled(rect, 6., theme.accent.gamma_multiply(0.18));
+                            painter.rect_filled(
+                                rect,
+                                theme.round(6.0),
+                                theme.accent.gamma_multiply(0.18),
+                            );
                             painter.rect_stroke(
                                 rect,
-                                6.,
+                                theme.round(6.0),
                                 Stroke::new(2., theme.accent),
                                 StrokeKind::Inside,
                             );
