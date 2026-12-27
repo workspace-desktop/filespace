@@ -3930,7 +3930,8 @@ fn rename_in_steps(from: &Path, to: &Path) -> io::Result<()> {
         }
         #[cfg(test)]
         tests::meanwhile(to, to);
-        // (its last other name only goes if this one is there)
+        // The file has its new name now. Who replaces it from here on would do so after any other rename, too. If that
+        // can be seen, the old name comes back all the same.
         let drive = Drive::of(to.parent().unwrap_or(Path::new("/")));
         if !drive.is_same(&file, &ident::look_anew(to)?) {
             return Err(ErrorKind::AlreadyExists.into());
