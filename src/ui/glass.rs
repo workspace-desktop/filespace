@@ -1055,6 +1055,45 @@ mod tests {
         assert_eq!([borders[1], borders[3]], [focus, Color32::GREEN].map(Some));
     }
 
+    /// The button of a question about something that can't be undone is red, also if the accent is that red.
+    #[test]
+    fn a_red_button_is_not_a_main_button() {
+        for (dark, main) in [
+            (true, "background: #ffffff; color: #000000;"),
+            (false, "background: #000000; color: #ffffff;"),
+        ] {
+            let ctx = egui::Context::default();
+            let css = format!("button.suggested-action {{ {main} }}");
+            let [r, g, b, _] = Theme::system(dark, Color32::RED).error.to_array();
+            let desktop = crate::desktop::DesktopSettings {
+                accent: [r, g, b],
+                prefer_dark: Some(dark),
+                shell_theme: Some(crate::shell_theme::ShellTheme::parse(&css)),
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &Default::default(), &desktop);
+            assert_eq!(theme.accent, Color32::from_rgb(r, g, b));
+            for (fill, is_main) in [(theme.accent, true), (theme.error, false)] {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.add(egui::Button::new("Delete").fill(fill));
+                });
+                output.textures_delta.clear();
+                let mut fills = Vec::new();
+                fn collect(shape: &Shape, fills: &mut Vec<Color32>) {
+                    match shape {
+                        Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, fills)),
+                        Shape::Rect(rect) => fills.push(rect.fill),
+                        _ => {}
+                    }
+                }
+                for shape in &output.shapes {
+                    collect(&shape.shape, &mut fills);
+                }
+                assert_eq!(fills.contains(&fill), !is_main, "{dark}: {fills:?}");
+            }
+        }
+    }
+
     #[test]
     fn a_slider_is_not_filled_behind_its_thumb() {
         // egui fills it with the color behind chosen text, which isn't always the one behind files.

@@ -2,7 +2,7 @@
 //! identity, extended attributes, durability and file-system capability probes.
 //! Everything here is a thin, side-effect-explicit wrapper over `lstat`/libc calls.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
@@ -29,6 +29,16 @@ pub struct Ident {
 }
 
 impl Ident {
+    /// For something that can't be told from others: no item has it.
+    pub const NONE: Ident = Ident {
+        dev: 0,
+        ino: 0,
+        is_dir: false,
+        mtime: 0,
+        mtime_nsec: 0,
+        size: 0,
+    };
+
     pub fn of(m: &fs::Metadata) -> Ident {
         Ident {
             dev: m.dev(),
@@ -58,19 +68,60 @@ impl Ident {
     }
 }
 
-/// Is another program still writing to the regular file `p`?
-pub fn open_for_writing(p: &Path) -> bool {
+/// What a drive says about its items.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Drive {
+    /// A number of its own for each item, and the exact date it was given.
+    #[default]
+    Exact,
+    /// FAT and SMB: the number can change by itself, or the date gets rounded.
+    Rounding,
+    /// FUSE, such as sshfs: there can be a number for each name, and anything as a date.
+    ByName,
+}
+
+impl Drive {
+    /// The one that has the folder `dir`.
+    pub fn of(dir: &Path) -> Drive {
+        const SMB: [i64; 2] = [0xFF53_4D42, 0xFE53_4D42];
+        match fs_kind(dir) {
+            _ if is_fuse(dir) => Drive::ByName,
+            Some(kind) if SMB.contains(&kind) => Drive::Rounding,
+            _ if lacks_unix_perms(dir) => Drive::Rounding,
+            _ => Drive::Exact,
+        }
+    }
+
+    /// Is `now` still what was `made` on this drive, unchanged, though maybe with another name? What is
+    /// in a folder doesn't count.
+    pub fn is_same(self, made: &fs::Metadata, now: &fs::Metadata) -> bool {
+        let (was, is) = (Ident::of(made), Ident::of(now));
+        if self == Drive::Exact {
+            return made.file_type() == now.file_type() && was.unchanged(now);
+        }
+        let is_close = (was.mtime - is.mtime).abs() <= 2;
+        let is_dated = is_close || self == Drive::Rounding && was.same_object(now);
+        made.file_type() == now.file_type() && (is.is_dir || was.size == is.size && is_dated)
+    }
+}
+
+/// Is another program still writing to the regular file `p`? `Err` if that can't be found out, for
+/// example because its permissions have changed.
+pub fn open_for_writing(p: &Path) -> io::Result<bool> {
     // (a program that has just closed the file keeps it open for a moment longer if it was
     // starting another program at that time)
     for n in 0..5 {
         std::thread::sleep(Duration::from_millis(10 * n));
-        match has_writer(p) {
+        // (it is closed again before the next look: a network drive only asks its server when it opens a
+        // file that isn't open already)
+        let writer = has_writer(&open_to_look(p)?);
+        match writer {
             Some(true) => {}
-            Some(false) => return false,
+            Some(false) => return Ok(false),
             None => return still_changes(p),
         }
     }
-    true
+    Ok(true)
 }
 
 fn open_to_look(p: &Path) -> io::Result<File> {
@@ -88,10 +139,9 @@ fn open_with(p: &Path, flags: i32) -> io::Result<File> {
         .open(p)
 }
 
-/// Has any program the file open for writing? `None` if the kernel can't tell: the file belongs to
+/// Has any program the file `f` open for writing? `None` if the kernel can't tell: the file belongs to
 /// someone else, or it is on a drive without leases or on a network drive.
-fn has_writer(p: &Path) -> Option<bool> {
-    let f = open_to_look(p).ok()?;
+fn has_writer(f: &File) -> Option<bool> {
     let fd = f.as_raw_fd();
     const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
     // A read lease is refused while there is a writer. A program that opens the file for writing
@@ -118,21 +168,30 @@ fn has_writer(p: &Path) -> Option<bool> {
     (refused == Some(libc::EAGAIN) && known && kind != NFS && !SMB.contains(&kind)).then_some(true)
 }
 
+/// Does another program of this computer have `p` open for writing? No, if the drive doesn't tell.
+pub fn has_writer_here(p: &Path) -> bool {
+    // (more than once, see `open_for_writing`)
+    (0..5).all(|n| {
+        std::thread::sleep(Duration::from_millis(10 * n));
+        open_to_look(p).is_ok_and(|f| has_writer(&f) == Some(true))
+    })
+}
+
 /// Found out by watching: was the file changed just now, and does it change again?
-fn still_changes(p: &Path) -> bool {
+fn still_changes(p: &Path) -> io::Result<bool> {
     const QUIET: Duration = Duration::from_secs(2);
     // (opening the file makes a network drive ask its server for the current state)
     let modified = || {
         look_anew(p)?;
         open_to_look(p)?.metadata()?.modified()
     };
-    let Ok(before) = modified() else { return false };
+    let before = modified()?;
     let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
     if age >= QUIET {
-        return false;
+        return Ok(false);
     }
     std::thread::sleep(QUIET);
-    modified().is_ok_and(|now| now != before)
+    Ok(modified()? != before)
 }
 
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
@@ -228,13 +287,41 @@ pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear_dir_tree(p, expected, force)?;
+    clear(p, expected, force, &|_, _| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
-/// [`remove_dir_tree`], but the folder `p` itself is kept.
-pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
+/// [`remove_own_tree`], but the folder `p` itself is kept.
+pub fn clear_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)
+}
+
+/// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
+/// others have added something, that stays, and the folders around it: then this is an error.
+///
+/// (Another program could still replace an item right between the look at it and its removal. No system
+/// call does both, and to move each item aside first would take what others save from its name, for good
+/// if Cockpit ended at that moment.)
+pub fn remove_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)?;
+    fs::remove_dir(p)
+}
+
+fn clear(
+    p: &Path,
+    expected: Option<(u64, u64)>,
+    force: bool,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
     if expected.is_some_and(|e| e != (m.dev(), m.ino())) {
@@ -249,10 +336,10 @@ pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io
         r => r?,
     }
     if force {
-        make_dirs_writable(&dir, &inside, on);
+        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours);
         super::ops::refuse_other_fs(p, &inside)?;
     }
-    empty_dir(&inside, on)
+    empty_dir(&inside, on, Path::new(""), is_ours)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -276,10 +363,16 @@ impl Place {
     }
 }
 
-/// Delete everything in the open folder that `inside` leads to (see [`pin_dir`]). Every folder in
+/// Delete everything that `is_ours` in the open folder that `inside` leads to (see [`pin_dir`]), which is
+/// at `rel` in the whole tree. Every folder in
 /// it is opened from the one around it and must be in the same place `on`: whatever names are
 /// exchanged or drives are mounted meanwhile, nothing on another drive is deleted.
-fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
+fn empty_dir(
+    inside: &Path,
+    on: Place,
+    rel: &Path,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         r => r,
@@ -287,13 +380,21 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
     let mut folders = Vec::new();
     for e in fs::read_dir(inside)? {
         let e = e?;
-        if e.file_type()?.is_dir() {
-            folders.push(e.path());
+        let rel = rel.join(e.file_name());
+        let meta = match e.metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            r => r?,
+        };
+        if !is_ours(&rel, &meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            folders.push((e.path(), rel));
         } else {
             unless_gone(fs::remove_file(e.path()))?;
         }
     }
-    for folder in folders {
+    for (folder, rel) in folders {
         let (dir, path) = match pin_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             r => r?,
@@ -303,8 +404,15 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
                 "Another drive was mounted in it meanwhile; the rest was not deleted",
             ));
         }
-        empty_dir(&path, on)?;
-        unless_gone(fs::remove_dir(&folder))?;
+        if !is_ours(&rel, &dir.metadata()?) {
+            continue;
+        }
+        empty_dir(&path, on, &rel, is_ours)?;
+        match unless_gone(fs::remove_dir(&folder)) {
+            // (what others have put there, so the rest can still go)
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -325,7 +433,7 @@ pub fn open_path(dir: &File) -> std::path::PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-pub(super) const TAKEN: &str = "Another item has taken its place";
+pub const TAKEN: &str = "Another item has taken its place";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
@@ -334,15 +442,24 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
 }
 
 /// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
-/// same place `on` writable. Each is opened first, so nothing that takes its place is changed.
-fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
+/// same place `on` writable, if they are ours (see [`empty_dir`]). Each is opened first, so nothing that
+/// takes its place is changed.
+fn make_dirs_writable(
+    dir: &File,
+    path: &Path,
+    on: Place,
+    rel: &Path,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) {
     let Ok(mode) = mode_now(dir) else { return };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
+        let rel = rel.join(e.file_name());
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
+            && sub.metadata().is_ok_and(|m| is_ours(&rel, &m))
         {
-            make_dirs_writable(&sub, &path, on);
+            make_dirs_writable(&sub, &path, on, &rel, is_ours);
         }
     }
 }
@@ -372,8 +489,8 @@ fn ask_anew(dir: RawFd, path: &CStr) -> io::Result<u32> {
 }
 
 /// The state of the item at `p`, asked for anew on a network drive. For some seconds, the kernel goes
-/// by a server's last answer, about what is in a folder as well. That isn't good enough before something
-/// is removed, so it is an error if there is no answer now.
+/// by a server's last answer, about what is in a folder as well, or by the time at which a file was closed.
+/// That isn't good enough before something is removed, so it is an error if there is no answer now.
 pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
     #[cfg(test)]
     let p = &tests::seen(p);
@@ -394,17 +511,35 @@ pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
 /// goes by what it knows, and that can be out of date. When a file gets another name here, it takes the old
 /// one along, even if that is another file's by now. And Linux 7.1 overlooks a change if the server
 /// promises, along with the folder's state, to tell about those that follow. But it does ask before
-/// something new gets a name. This always fails: a folder can't have a second name, least of all on
-/// another drive.
+/// something new gets a name. This always fails: a folder can't have a second name.
 fn ask_by_name(p: &Path) -> io::Result<()> {
-    let (cwd, proc, c) = (libc::AT_FDCWD, c"/proc", cpath(p)?);
+    let (cwd, folder, c) = (libc::AT_FDCWD, c"/", cpath(p)?);
     // SAFETY: both paths are C strings.
-    unsafe { libc::linkat(cwd, proc.as_ptr(), cwd, c.as_ptr(), 0) };
+    if unsafe { libc::linkat(cwd, folder.as_ptr(), cwd, c.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if !has_asked(&e, p) {
+            let why = format!("The server could not be asked whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
+        }
+    }
     #[cfg(test)]
     if tests::kind(p) == Some("nfs") {
         tests::refreshed(p);
     }
     Ok(())
+}
+
+/// Whether the error of the call above comes from after the kernel's look at the name.
+fn has_asked(e: &io::Error, p: &Path) -> bool {
+    match e.raw_os_error() {
+        // (it is taken, or free but on another drive or a read-only one, or its folder is gone)
+        Some(libc::EEXIST | libc::EXDEV | libc::EROFS | libc::ENOENT) => true,
+        // (free, and on the same drive as `/`. A sandbox can forbid the call as well.)
+        Some(libc::EPERM) => {
+            fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        }
+        _ => false,
+    }
 }
 
 /// The last look at files before they are removed for good, or copied for that. Another computer can have
@@ -478,6 +613,25 @@ fn last_change(m: &fs::Metadata) -> (i64, i64) {
     (m.ctime(), m.ctime_nsec())
 }
 
+/// The kind of a drive that has the folder `dir`. If the system only says a part of it, it is one that
+/// needs all the care there is.
+fn kind_of(known: Option<String>, dir: &Path) -> io::Result<String> {
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let kind = match fs_kind(dir) {
+        Some(NFS_SUPER_MAGIC) => "nfs4",
+        Some(FUSE_SUPER_MAGIC) => "fuse.sshfs",
+        Some(_) => "",
+        None => {
+            return Err(io::Error::other(
+                "The system doesn't say what drive it is on",
+            ));
+        }
+    };
+    Ok(kind.into())
+}
+
 impl LastLook {
     pub fn at(&mut self, p: &Path) -> io::Result<fs::Metadata> {
         let drive = self.drive(p)?;
@@ -495,10 +649,13 @@ impl LastLook {
             return Ok(now);
         }
         // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened (and
-        // mostly remembers the answer: see `Runner::take`)
-        match open_to_look(p) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
-            _ => {}
+        // mostly remembers the answer: see `Runner::take`). The kernel can refuse that by what it knew, too.
+        if let Err(e) = open_to_look(p) {
+            if e.kind() == ErrorKind::NotFound {
+                return Err(e);
+            }
+            let why = format!("It can't be opened to find out whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
         }
         #[cfg(test)]
         tests::refreshed(p);
@@ -537,9 +694,12 @@ impl LastLook {
     }
 
     fn drive(&mut self, p: &Path) -> io::Result<&str> {
-        let number = fs::metadata(p.parent().unwrap_or(p).join("."))?.dev();
-        let kind = || super::mounts::fs_type(number).unwrap_or_default();
-        Ok(self.drives.entry(number).or_insert_with(kind))
+        let dir = p.parent().unwrap_or(p).join(".");
+        let number = fs::metadata(&dir)?.dev();
+        Ok(match self.drives.entry(number) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(kind_of(super::mounts::fs_type(number), &dir)?),
+        })
     }
 
     /// An NFS 4 server can promise to tell before a file that was opened here is changed. While it does, this
@@ -563,17 +723,22 @@ impl LastLook {
             is_right = new.goes_for(name, &now);
             list = Some(new);
         }
-        // (not there: deleted by now, or a server for which A is the same as a)
         let listed = list.as_ref().and_then(|list| list.numbers.get(name));
         let is_listed = listed.is_some();
         self.lists.retain(|_, list| is_new(list));
         if let Some(list) = list {
             self.lists.insert(dir.to_path_buf(), list);
         }
-        if !is_right && is_listed {
-            return Err(just_changed());
+        if is_right {
+            return Ok(now);
         }
-        Ok(now)
+        // (For some servers, A is the same as a. Then the list has only one of them, and doesn't tell.)
+        Err(match is_listed {
+            true => just_changed(),
+            false => io::Error::other(
+                "The server has no item with exactly this name in its list; load the folder again",
+            ),
+        })
     }
 }
 
@@ -707,9 +872,12 @@ const NFS_SUPER_MAGIC: i64 = 0x6969;
 fn fs_kind(p: &Path) -> Option<i64> {
     #[cfg(test)]
     if let Some(kind) = tests::kind(p) {
-        let kinds = [("fuse", FUSE_SUPER_MAGIC), ("nfs", NFS_SUPER_MAGIC)];
-        let known = kinds.iter().find(|(name, _)| kind.starts_with(name));
-        return known.map(|(_, number)| *number);
+        return match kind {
+            "?" => None,
+            _ if kind.starts_with("fuse") => Some(FUSE_SUPER_MAGIC),
+            _ if kind.starts_with("nfs") => Some(NFS_SUPER_MAGIC),
+            _ => Some(0),
+        };
     }
     let c = cpath(p).ok()?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
@@ -736,25 +904,33 @@ pub fn is_fuse(p: &Path) -> bool {
     fs_kind(p) == Some(FUSE_SUPER_MAGIC)
 }
 
-/// Is `p` on an NFS server?
-pub fn is_nfs(p: &Path) -> bool {
-    fs_kind(p) == Some(NFS_SUPER_MAGIC)
+/// The same, or the system doesn't say.
+pub fn can_be_fuse(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == FUSE_SUPER_MAGIC)
+}
+
+/// Is `p` on an NFS server, as far as we know?
+pub fn can_be_nfs(p: &Path) -> bool {
+    fs_kind(p).is_none_or(|kind| kind == NFS_SUPER_MAGIC)
 }
 
 /// Does a file get the date that is meant for a link to it, on the drive with the folder `dir`? That is
-/// so with SFTP: these programs pass on the path of the link, and the server follows it.
+/// so with SFTP: these programs pass on the path of the link, and the server follows it. (If the system
+/// doesn't say what it is, that could be one.)
 pub fn dates_follow_links(dir: &Path) -> bool {
-    if !is_fuse(dir) {
+    if fs_kind(dir).is_some_and(|kind| kind != FUSE_SUPER_MAGIC) {
         return false;
     }
     let kind = fs::metadata(dir).ok();
     let kind = kind.and_then(|m| super::mounts::fs_type(m.dev()));
     #[cfg(test)]
-    let kind = tests::kind(dir).map(str::to_owned).or(kind);
-    matches!(
-        kind.as_deref(),
-        Some("fuse.sshfs" | "fuse.gvfsd-fuse" | "fuse.kio-fuse")
-    )
+    let kind = match tests::kind(dir) {
+        Some(known) => Some(known.to_owned()).filter(|kind| !kind.ends_with('?')),
+        None => kind,
+    };
+    kind.is_none_or(|kind| {
+        ["fuse.sshfs", "fuse.gvfsd-fuse", "fuse.kio-fuse"].contains(&kind.as_str())
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -911,8 +1087,11 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     const WRITE: u32 = 0x2 | 0x4; // (0x4: append)
     const RUN: u32 = 0x20;
     const DELETE_IN_IT: u32 = 0x40;
-    const DELETE: u32 = 0x1_0000;
-    const CHANGE_RIGHTS: u32 = 0x4_0000 | 0x8_0000; // (0x8_0000: give it to somebody else)
+    // To read the attributes and the list, which everyone may, and to wait until something is saved.
+    const ALWAYS: u32 = 0x8 | 0x80 | 0x2_0000 | 0x10_0000;
+    // To write the attributes and change the list, which its owner may.
+    const OF_THE_OWNER: u32 = 0x10 | 0x100 | 0x4_0000;
+    const BITS: u32 = READ | WRITE | RUN | DELETE_IN_IT;
     let number = |at: usize| Some(u32::from_be_bytes(*list.get(at..)?.first_chunk()?));
     // For the owner, the group and everyone. The first entry about a right counts.
     let (mut decided, mut allowed) = ([0; 3], [0; 3]);
@@ -920,18 +1099,15 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     for _ in 0..number(0)? {
         let [kind, flags, rights] = [number(at)?, number(at + 4)?, number(at + 8)?];
         let length = number(at + 12)? as usize;
-        // (No bit is about deleting the item or, for others than its owner, about changing the bits.)
-        let (whose, special) = match list.get(at + 16..)?.get(..length)? {
-            b"OWNER@" => (0..1, DELETE),
-            b"GROUP@" => (1..2, DELETE | CHANGE_RIGHTS),
-            b"EVERYONE@" => (0..3, DELETE | CHANGE_RIGHTS),
+        // (No bit is about anything else, such as deleting the item.)
+        let (whose, usual) = match list.get(at + 16..)?.get(..length)? {
+            b"OWNER@" => (0..1, BITS | ALWAYS | OF_THE_OWNER),
+            b"GROUP@" => (1..2, BITS | ALWAYS),
+            b"EVERYONE@" => (0..3, BITS | ALWAYS),
             _ => return Some(false),
         };
-        let special = match kind {
-            DENY => !(READ | WRITE | RUN | DELETE_IN_IT),
-            _ => special,
-        };
-        if rights & special != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
+        let usual = if kind == DENY { BITS } else { usual };
+        if rights & !usual != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
             return Some(false);
         }
         for who in whose {
@@ -1123,9 +1299,10 @@ pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
 
 /// Permission bits for a file whose group could not be kept. Members of the old group now
 /// count as "others" and members of the new group did before, so both get only what both had.
+/// (In a folder with the sticky bit, they can't remove what isn't theirs.)
 fn without_group(mode: u32) -> u32 {
     let both = (mode >> 3) & mode & 0o7;
-    mode & 0o700 | both << 3 | both
+    mode & 0o1700 | both << 3 | both
 }
 
 /// Neither this file nor (maybe) its file system has access control lists.
@@ -1176,6 +1353,10 @@ pub mod tests {
     static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
     pub(super) fn kind(p: &Path) -> Option<&'static str> {
         let kinds = KINDS.lock().unwrap();
+        // (the way into an open folder)
+        let open = p.parent().filter(|dir| dir.starts_with("/proc/self/fd"));
+        let open = open.and_then(|dir| fs::read_link(dir).ok());
+        let p = open.as_deref().unwrap_or(p);
         let known = kinds.iter().find(|(dir, _)| p.starts_with(dir));
         known.map(|(_, kind)| *kind)
     }
@@ -1274,8 +1455,9 @@ pub mod tests {
             let mut number = |p: &Path| look.at_last(p).map(|m| m.ino());
             let is = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
             // (some don't let us open them)
-            let locked = std::os::unix::fs::PermissionsExt::from_mode(0o0);
-            fs::set_permissions(&old, locked).unwrap();
+            if kind == "cifs" {
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o000)).unwrap();
+            }
             for p in [&a, &old, &link, &folder] {
                 assert_eq!(number(p).unwrap(), is(p), "{kind}");
             }
@@ -1294,12 +1476,60 @@ pub mod tests {
             OUTDATED.lock().unwrap().push(outdated);
             let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
             let other = match kind {
+                "nfs" => Ok(is(&old)),
                 "fuse.sshfs" => Err(ErrorKind::NotFound),
-                "cifs" => Err(ErrorKind::Other),
-                _ => Ok(is(&old)),
+                // (the list of the server has another one)
+                _ => Err(ErrorKind::Other),
             };
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
+            // or one that can't be opened, which sshfs doesn't ask for again
+            if kind == "fuse.sshfs" {
+                fs::set_permissions(&a, fs::Permissions::from_mode(0o200)).unwrap();
+                let outdated = (a.clone(), old.clone(), 1);
+                OUTDATED.lock().unwrap().push(outdated);
+                let e = number(&a).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+                assert!(e.to_string().contains("find out whether"), "{e}");
+            }
         }
+    }
+
+    #[test]
+    fn a_name_counts_as_asked_for_only_if_the_kernel_has_looked() {
+        let temp = tempfile::tempdir().unwrap();
+        let [there, gone] = ["there", "gone"].map(|name| temp.path().join(name));
+        fs::write(&there, "").unwrap();
+        for p in [&there, &gone] {
+            ask_by_name(p).unwrap();
+        }
+        assert!(!gone.exists());
+        let e = ask_by_name(&there.join("below")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotADirectory);
+        for (error, if_there, if_gone) in [
+            (libc::EEXIST, true, true),
+            (libc::EXDEV, true, true),
+            (libc::EROFS, true, true),
+            (libc::ENOENT, true, true),
+            (libc::EPERM, false, true),
+            (libc::EIO, false, false),
+            (libc::EACCES, false, false),
+            (libc::ENOSYS, false, false),
+        ] {
+            let e = io::Error::from_raw_os_error(error);
+            let asked = [&there, &gone].map(|p| has_asked(&e, p));
+            assert_eq!(asked, [if_there, if_gone], "{e}");
+        }
+        // and a drive of an unknown kind is looked at the most careful way
+        for (is, kind) in [("nfs", "nfs4"), ("fuse", "fuse.sshfs")] {
+            let dir = temp.path().join(is);
+            stand_in(dir.clone(), is);
+            assert_eq!(kind_of(None, &dir).unwrap(), kind);
+            assert_eq!(kind_of(Some("nfs".into()), &dir).unwrap(), "nfs");
+        }
+        assert_eq!(kind_of(None, temp.path()).unwrap(), "");
+        // (nothing is removed from one that nobody knows)
+        stand_in(temp.path().join("none"), "?");
+        assert!(kind_of(None, &temp.path().join("none")).is_err());
     }
 
     #[test]
@@ -1607,7 +1837,16 @@ pub mod tests {
             // others may change its permissions or its owner, or nobody may look at them
             (&with("A:0:GROUP@:40000"), 0o644, true),
             (&with("A:0:EVERYONE@:80000"), 0o644, true),
+            // (on Linux, not even its owner may give it away)
+            (&with("A:0:OWNER@:80000"), 0o644, true),
             (&with("D:0:EVERYONE@:20000"), 0o644, true),
+            // or change its dates or attributes, which its owner may
+            (&with("A:0:EVERYONE@:100"), 0o644, true),
+            (&with("A:0:GROUP@:10"), 0o644, true),
+            (&with("A:0:OWNER@:110"), 0o644, false),
+            (&with("A:0:EVERYONE@:8"), 0o644, false),
+            // or something that this doesn't know
+            (&with("A:0:OWNER@:200"), 0o644, true),
             // new items in the folder get this
             (&with("A:b:OWNER@:160187"), 0o644, true),
             // the server logs who reads it
@@ -1622,6 +1861,44 @@ pub mod tests {
                 let cut_off = &value[..value.len() - 4];
                 assert!(reported(cut_off), "{name} {entries} {mode:o}");
             }
+        }
+    }
+
+    #[test]
+    fn a_copy_is_told_from_another_file_as_well_as_the_drive_can() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let make = |name: &str, text: &str, seconds| {
+            let path = temp.path().join(name);
+            fs::write(&path, text).unwrap();
+            let time = old + Duration::from_millis(seconds);
+            File::open(&path).unwrap().set_modified(time).unwrap();
+            fs::symlink_metadata(path).unwrap()
+        };
+        let made = make("made", "text", 0);
+        let of = |now: &fs::Metadata| {
+            [Drive::Exact, Drive::Rounding, Drive::ByName].map(|drive| drive.is_same(&made, now))
+        };
+        assert_eq!(of(&made), [true; 3]);
+        for (text, later, same) in [
+            ("text", 0, [false, true, true]),
+            ("text", 1000, [false, true, true]),
+            ("text", 60_000, [false; 3]),
+            ("texts", 0, [false; 3]),
+        ] {
+            assert_eq!(of(&make("other", text, later)), same, "{text}, {later}");
+        }
+        // the same file, dated anew or written to
+        assert_eq!(of(&make("made", "text", 60_000)), [false, true, false]);
+        assert_eq!(of(&make("made", "texts", 0)), [false; 3]);
+        // a folder, whatever has been put into it
+        let folder = temp.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        let was = fs::symlink_metadata(&folder).unwrap();
+        fs::write(folder.join("file"), "").unwrap();
+        let now = fs::symlink_metadata(&folder).unwrap();
+        for drive in [Drive::Exact, Drive::Rounding, Drive::ByName] {
+            assert!(drive.is_same(&was, &now) && !drive.is_same(&made, &now));
         }
     }
 
@@ -1641,8 +1918,8 @@ pub mod tests {
             File::create(p).unwrap().set_modified(at).unwrap();
         }
         let started = std::time::Instant::now();
-        assert!(!still_changes(&old) && !still_changes(&done));
-        assert!(!still_changes(&temp.path().join("gone")));
+        assert!(!still_changes(&old).unwrap() && !still_changes(&done).unwrap());
+        assert!(still_changes(&temp.path().join("gone")).is_err());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "waited for nothing"
@@ -1651,8 +1928,8 @@ pub mod tests {
         fs::write(&done, "x").unwrap();
         let mut f = File::create(&download).unwrap();
         std::thread::scope(|s| {
-            let watched = s.spawn(|| still_changes(&download));
-            let finished = s.spawn(|| still_changes(&done));
+            let watched = s.spawn(|| still_changes(&download).unwrap());
+            let finished = s.spawn(|| still_changes(&done).unwrap());
             while !watched.is_finished() {
                 std::io::Write::write_all(&mut f, b"more").unwrap();
                 std::thread::sleep(Duration::from_millis(50));
@@ -1720,6 +1997,8 @@ pub mod tests {
         assert_eq!(without_group(0o644), 0o644);
         assert_eq!(without_group(0o604), 0o600);
         assert_eq!(without_group(0o775), 0o755);
+        assert_eq!(without_group(0o1777), 0o1777);
+        assert_eq!(without_group(0o7770), 0o1700);
     }
 
     /// A group that the user is in, but that new files don't get, and one that they are not in.
@@ -1729,7 +2008,8 @@ pub mod tests {
         let mut groups = vec![0; usize::try_from(n).unwrap()];
         // SAFETY: the list has room for `n`.
         assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
-        let member = groups.iter().copied().find(|g| *g != own);
+        // (in a sandbox, 65534 stands for the groups that only exist outside: no file in there can get them)
+        let member = groups.iter().copied().find(|g| *g != own && *g != 65534);
         // SAFETY: always succeeds.
         groups.extend([own, unsafe { libc::getegid() }]);
         (member, (0..).find(|g| !groups.contains(g)).unwrap())

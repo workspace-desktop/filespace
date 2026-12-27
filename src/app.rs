@@ -15,7 +15,7 @@ use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
 use crate::ui::{self, Popup, Shared, Theme};
-use crate::workspace::{Axis, Destination, PanelId, Tab, TabId, Workspace};
+use crate::workspace::{Axis, Destination, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -860,8 +860,7 @@ impl CockpitApp {
             }
             GoTo => {
                 if self.egui_fonts && !self.cfg.breadcrumb_popup {
-                    let t = self.ws.tab_mut();
-                    t.location_edit = Some((t.location.display().to_string(), true));
+                    self.ws.tab_mut().type_in(Field::Path);
                 } else { self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir()))); }
             },
             OpenItem => {
@@ -1178,15 +1177,17 @@ impl CockpitApp {
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
-            Filter => self.ws.tab_mut().focus_filter = true,
+            Filter => self.ws.tab_mut().type_in(Field::Filter),
             ToggleExpand => {
                 let t = self.ws.tab_mut();
                 t.query.flatten = !t.query.flatten;
-                t.focus_filter = t.query.flatten;
+                if t.query.flatten {
+                    t.type_in(Field::Filter);
+                }
                 let id = t.id;
                 self.load_tab(id);
             }
-            TypeFilter => self.ws.tab_mut().focus_filter = true,
+            TypeFilter => self.ws.tab_mut().type_in(Field::Types),
             ClearFilter => {
                 let t = self.ws.tab_mut();
                 let was_flat = t.query.flatten;
@@ -1666,14 +1667,7 @@ impl CockpitApp {
             Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::RunOnFiles(id) => {
-                let tab = self.ws.tab();
-                // (the last two are about to take it)
-                let taken = self.dialog_open(ctx)
-                    || ctx.text_edit_focused()
-                    || tab.rename.is_some()
-                    || tab.focus_filter
-                    || matches!(tab.location_edit, Some((_, true)));
-                if !taken {
+                if !self.dialog_open(ctx) && !self.typing(ctx) {
                     self.run(ctx, id);
                 }
             }
@@ -1681,9 +1675,12 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
+                let last_click = self.tab_mut(tab).and_then(|t| t.last_click.take());
                 if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
                     && let Some(t) = self.tab_mut(id)
                 {
+                    // (it stays under the pointer, and the next click can be the second one on it)
+                    t.last_click = last_click;
                     t.pending_cursor = Some(path.clone());
                     t.pending_select = vec![path.clone()];
                     if t.listing.entries.iter().any(|entry| entry.path == path) {
@@ -2006,7 +2003,8 @@ impl CockpitApp {
                         self.user.approved_programs.approve(&file, terminal);
                         self.user_dirty = true;
                     }
-                    Ok(_) => {}
+                    // (it can have been remembered with a terminal that is gone)
+                    Ok(_) => self.user_dirty |= self.user.approved_programs.forget(&path),
                     Err(e) => self.toast_err(format!("Could not run {}: {e}", path.display())),
                 }
             }
@@ -2103,6 +2101,7 @@ impl CockpitApp {
                     });
                     t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
+                    t.listing_before = false;
                     t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
@@ -2574,6 +2573,16 @@ impl CockpitApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Is the keyboard for a text field, or for one that a command has just opened?
+    fn typing(&self, ctx: &egui::Context) -> bool {
+        let tab = self.ws.tab();
+        ctx.text_edit_focused()
+            || tab.rename.is_some()
+            || tab.focus_filter
+            || tab.open_types
+            || matches!(tab.location_edit, Some((_, true)))
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
@@ -2586,7 +2595,7 @@ impl CockpitApp {
         }
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
-        let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
+        let restricted = self.typing(ctx);
         let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
         // Selected text is copied instead, for example in the Inspector. egui does so for Ctrl+X
         // too.
@@ -2692,7 +2701,7 @@ impl CockpitApp {
             }
             let t = self.ws.tab_mut();
             t.query.text.push_str(&typed);
-            t.focus_filter = true;
+            t.type_in(Field::Filter);
             t.visible_dirty = true;
         }
     }
@@ -2846,14 +2855,14 @@ impl CockpitApp {
 
             // window chrome (ui::chrome): the sidebar and a right-docked inspector get a header-bar
             // segment on top; surfaces touching a window corner are rounded
-            use ui::chrome::{Side, corners_at, side_header};
+            use ui::chrome::{Dock, Side, corners_at, panel_edge, side_header};
             let side = sh.cfg.show_sidebar;
             let insp_right =
                 sh.cfg.show_inspector && sh.cfg.inspector_dock == config::InspectorDock::Right;
             let insp_bottom = sh.cfg.show_inspector && !insp_right;
             if side {
                 let r = egui::Panel::left("sidebar")
-                    .resizable(true)
+                    .resizable(false) // see `panel_edge`
                     .default_size(sh.cfg.sidebar_width)
                     .min_size(140.0)
                     .max_size(
@@ -2886,7 +2895,7 @@ impl CockpitApp {
                     corners_at(&ctx, false, false, !side, true)
                 };
                 let r = panel
-                    .resizable(true)
+                    .resizable(false)
                     .default_size(sh.cfg.inspector_size)
                     .min_size(if right { 240.0 } else { 160.0 })
                     .max_size(if right {
@@ -2899,7 +2908,8 @@ impl CockpitApp {
                         if right {
                             side_header(ui, &mut sh, Side::Inspector);
                         }
-                        ui::inspector::show(ui, inspector, &mut sh, ws)
+                        ui::inspector::show(ui, inspector, &mut sh, ws);
+                        ui::inspector::properties_edge(ui, inspector, sh.theme);
                     });
                 sizes.1 = Some(if right {
                     r.response.rect.width()
@@ -2917,6 +2927,15 @@ impl CockpitApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(sh.theme.bg).corner_radius(radius))
                 .show(ui, |ui| ui::workspace_view::show(ui, ws, &mut sh));
+            // Short on the left, where the panes have their scroll bars.
+            if side {
+                panel_edge(ui, sh.theme, "sidebar", Dock::Left, [2.0, 5.0]);
+            }
+            if insp_right {
+                panel_edge(ui, sh.theme, "inspector-right", Dock::Right, [2.0, 5.0]);
+            } else if insp_bottom {
+                panel_edge(ui, sh.theme, "inspector-bottom", Dock::Bottom, [4.0, 4.0]);
+            }
             ui::views::note_keyboard(&ctx);
 
             // popups
@@ -2930,6 +2949,9 @@ impl CockpitApp {
                     new_favs = s.favorites_changed.clone();
                 }
                 Some(Popup::Options(s)) => {
+                    // The sizes that the panels really have, so only a slider changes them.
+                    s.draft.sidebar_width = sh.cfg.sidebar_width;
+                    s.draft.inspector_size = sh.cfg.inspector_size;
                     let (keep, c) = ui::options::show(&ctx, s, &mut sh);
                     close = !keep;
                     new_cfg = c;
@@ -2950,6 +2972,17 @@ impl CockpitApp {
                 let hidden_changed = c.show_hidden != self.cfg.show_hidden;
                 if c.inspector_follow_playhead != self.cfg.inspector_follow_playhead {
                     self.inspector.playback.resume_follow();
+                }
+                use ui::chrome::set_panel_size;
+                if c.sidebar_width != self.cfg.sidebar_width {
+                    set_panel_size(&ctx, "sidebar", c.sidebar_width);
+                }
+                if c.inspector_size != self.cfg.inspector_size {
+                    let panel = match c.inspector_dock {
+                        config::InspectorDock::Right => "inspector-right",
+                        config::InspectorDock::Bottom => "inspector-bottom",
+                    };
+                    set_panel_size(&ctx, panel, c.inspector_size);
                 }
                 self.cfg = c;
                 self.cfg_dirty = true;
@@ -3259,6 +3292,13 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
+        if ui::presses::lost(&ctx) {
+            // (what is pressed next is for what this click was meant for, and not for these)
+            let tab = self.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = None;
+        }
+        self.ws.tab_mut().deselect_before();
         // (This can select another file. What was pressed is for the one that was on the screen.)
         if !ui::presses::aimed(&ctx) {
             self.process_events();
@@ -3424,6 +3464,9 @@ impl eframe::App for CockpitApp {
                 })
             });
         }
+        let folders = self.ws.all_tabs().map(|tab| (tab.id, &tab.location));
+        let folders = egui::Id::new(folders.collect::<Vec<_>>());
+        ui::presses::shows(&ctx, folders.value());
         self.draw(ui);
         if self.cfg.show_diagnostics {
             self.diagnostics.frame();
@@ -3469,7 +3512,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        if self.dialog_open(&ctx) {
+        // (what comes after the keys for the list of file types is typed into its search)
+        let types = ui::panel::type_search_id(self.ws.tab().id);
+        if self.dialog_open(&ctx) && !ctx.memory(|m| m.has_focus(types)) {
             ui::presses::forget(&ctx);
         }
 
@@ -3587,6 +3632,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.prefs_dirty = false;
     t.query.text.clear();
     t.query.flatten = false;
+    t.listing_before = true;
     t.selection.clear();
     t.cursor = None;
     t.anchor = None;

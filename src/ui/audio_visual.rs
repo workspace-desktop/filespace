@@ -1478,6 +1478,10 @@ mod tests {
         }
         cache.sync(&a, std::slice::from_ref(&b), &ctx);
         assert!(cache.slots.iter().any(|s| s.key == b && s.started));
+        // (b.wav doesn't exist, and a render that has failed has no slot any more: this one goes on)
+        for slot in &mut cache.slots {
+            slot.pixels = Default::default();
+        }
         // The views moved the cursor to B after drawing the Inspector. Its
         // inspection is pending, and its freshly computed neighbors exclude B.
         // The same foreground update now runs during inspection and after metadata arrives.
@@ -2008,7 +2012,8 @@ mod tests {
         // DetailVisual must similarly allow resubmission without burning its retry budget.
         let mut detail = DetailVisual::default();
         detail.request(&key, 0.0, 1.0, 512, &ctx);
-        *detail.result.lock().unwrap() = Some(DetailOutput::Dropped);
+        // (in a new place, as that render fails some time later)
+        detail.result = Arc::new(Mutex::new(Some(DetailOutput::Dropped)));
         assert!(detail.ready(&key, 0.0..1.0, &ctx).is_none());
         assert!(!detail.failed);
         assert!(!detail.retried);

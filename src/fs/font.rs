@@ -25,6 +25,10 @@ pub fn is_font(path: &Path) -> bool {
             .any(|known| ext.eq_ignore_ascii_case(known))
     })
 }
+/// Whether the preview helper is asked for a specimen, and not for a picture.
+pub fn is_specimen(path: &Path, width: u32) -> bool {
+    width == WIDTH && is_font(path)
+}
 pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Specimen, String> {
     let (family, style, glyphs) = describe(&read(path)?)?;
     // A letter can be built from others in a way that takes any amount of time and memory.
@@ -734,6 +738,17 @@ mod tests {
     }
     /// This test would end with Cockpit if that drew the letters itself.
     #[test]
+    fn only_a_font_in_its_own_size_is_a_specimen() {
+        for (name, width, is_one) in [
+            ("a.TTF", WIDTH, true),
+            ("a.ttf", 64, false),
+            ("a.png", WIDTH, false),
+        ] {
+            assert_eq!(is_specimen(name.as_ref(), width), is_one, "{name} {width}");
+        }
+    }
+
+    #[test]
     fn a_hostile_font_only_fails() {
         use crate::ui::preload::helper_pid;
         const DIR: &str = "COCKPIT_TEST_FONTS";
@@ -768,6 +783,18 @@ mod tests {
         assert!(!font.family.is_empty() && font.glyphs > 100);
         let helper = helper_pid();
         assert!(helper.is_some());
+        // Another file with the same name and date, which has a name but can't be drawn.
+        let date = std::fs::metadata(&good).unwrap().modified().unwrap();
+        let mut other = fixture();
+        let head = other.windows(4).position(|tag| tag == b"head").unwrap();
+        other[head] = b'x';
+        for (font, is_drawn) in [(other, false), (fixture(), true)] {
+            std::fs::write(&good, font).unwrap();
+            let file = std::fs::File::options().write(true).open(&good).unwrap();
+            file.set_modified(date).unwrap();
+            assert_eq!(load(&good, &cancel).is_ok(), is_drawn);
+        }
+        assert_eq!(helper_pid(), helper);
         let failed = load(&bad, &cancel).err();
         println!("{failed:?}");
         assert!(failed.is_some());
