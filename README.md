@@ -148,7 +148,8 @@ a release requirement.
   scheme reads the Workspace theme itself, also one you wrote: colors, gradients, borders,
   light and corners of its windows, cards, menus and buttons. It follows the theme as soon as
   you switch, and is light with a light theme in dark mode too, like Workspace's own windows
-  (Options → Appearance).
+  (Options → Appearance). Where a theme would hide text, Cockpit takes its own colors. It also
+  tries to keep the cursor and what is selected visible, but on some gradients no color is.
 
 Enable **Performance overlay** in the main menu or **Options → Cache & Preloading** to see
 separate resident RAM (RSS) for `cockpit`, `cockpit-preload`, and `cockpit-media`, plus

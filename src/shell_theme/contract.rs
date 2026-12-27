@@ -20,6 +20,9 @@ const WORK: usize = 32 << 20;
 /// points. Text starts a little further in, and what is beside the part a little further out.
 pub const EDGE: f32 = 4.0;
 
+/// How many points of a gradient are drawn along each side. The colors between two of them are mixed.
+pub const SIDE: usize = 12;
+
 /// How many images or shadows a part may have. Each shadow is drawn in every frame.
 const LAYERS: usize = 8;
 
@@ -127,6 +130,8 @@ pub struct Look {
     background: Rgba,
     /// The uppermost first.
     images: Vec<Paint>,
+    /// How many times as wide as high its gradients are drawn.
+    aspect: f32,
     /// The background ends at the border and does not go on below it.
     pub inside_border: bool,
     /// Width and color of the upper, right, lower and left border.
@@ -136,12 +141,12 @@ pub struct Look {
 }
 
 impl Look {
-    /// The color at a point from 0 to 1 of a part that is `aspect` times as wide as high.
-    pub fn at(&self, x: f32, y: f32, aspect: f32) -> Rgba {
+    /// The color at a point from 0 to 1.
+    pub fn at(&self, x: f32, y: f32) -> Rgba {
         let colors = self.images.iter().rev().map(|image| match image {
             Paint::Color(color) => *color,
             Paint::Gradient(degrees, stops) => {
-                let (right, down) = slope(*degrees, aspect);
+                let (right, down) = slope(*degrees, self.aspect);
                 between(stops, (x - 0.5) * right + (y - 0.5) * down + 0.5)
             }
         });
@@ -170,7 +175,7 @@ impl Look {
 
     /// The one color that stands for all of it.
     pub fn flat(&self) -> Rgba {
-        self.at(0.5, 0.5, 1.0)
+        self.at(0.5, 0.5)
     }
 
     /// The border that goes all around, of which an edge may have more. None if the sides have
@@ -185,9 +190,10 @@ impl Look {
         }
     }
 
-    /// Its colors from edge to edge, also those between stops that are close together.
+    /// Its colors from edge to edge: those that are drawn, and those between stops that are close together.
     pub fn colors(&self) -> impl Iterator<Item = Rgba> {
-        let across = || (0..=16).map(|step| step as f32 / 16.0);
+        const STEPS: usize = 2 * (SIDE - 1);
+        let across = || (0..=STEPS).map(|step| step as f32 / STEPS as f32);
         let mut points = vec![(0.5, 0.5)];
         if !self.is_flat() {
             points.extend(across().flat_map(|x| across().map(move |y| (x, y))));
@@ -196,7 +202,7 @@ impl Look {
             let Paint::Gradient(degrees, stops) = image else {
                 continue;
             };
-            let (right, down) = slope(*degrees, 1.0);
+            let (right, down) = slope(*degrees, self.aspect);
             for ends in stops.windows(2) {
                 let (from, to) = (ends[0].0, ends[1].0);
                 // Two colors can meet right at a stop.
@@ -216,7 +222,7 @@ impl Look {
         }
         let inside = |at: f32| (0.0..=1.0).contains(&at);
         points.retain(|(x, y)| inside(*x) && inside(*y));
-        points.into_iter().map(|(x, y)| self.at(x, y, 1.0))
+        points.into_iter().map(|(x, y)| self.at(x, y))
     }
 
     pub fn is_flat(&self) -> bool {
@@ -459,11 +465,13 @@ impl<'a> Contract<'a> {
     /// What the theme makes of a part. This is written like a selector with `>` only, from the
     /// window inward, and has every class and state of each: `window.theshell-settings > button`.
     pub fn look(&self, part: &str) -> Look {
+        let aspect = super::aspect(part);
         let part = selector(part).unwrap_or_default();
         let mut look = Look {
             color: Rgba([1.0; 4]),
             background: Rgba::CLEAR,
             images: Vec::new(),
+            aspect,
             inside_border: false,
             border: [NO_BORDER; 4],
             radius: 0.0,
@@ -1079,7 +1087,7 @@ mod tests {
     #[test]
     fn gradients_lie_on_top_of_each_other() {
         let white = |part: f32| Rgba([1.0, 1.0, 1.0, part]);
-        let grey = |look: &Look, x, y| (look.at(x, y, 1.0).0[0] * 100.0).round();
+        let grey = |look: &Look, x, y| (look.at(x, y).0[0] * 100.0).round();
         let css = "a { background: linear-gradient(to right, transparent 50%, #ffffff), linear-gradient(to bottom, #333333, #666666) no-repeat; }";
         let both = look(css, "a");
         assert_eq!(
@@ -1098,7 +1106,7 @@ mod tests {
         );
         // A color that fades to nothing does not turn grey on the way.
         let css = "a { background: linear-gradient(90deg, #ffffff, transparent); }";
-        assert_eq!(look(css, "a").at(0.5, 0.0, 2.0), white(0.5));
+        assert_eq!(look(css, "a").at(0.5, 0.0), white(0.5));
         for css in ["to top left", "315deg", "-45deg", "0.875turn"] {
             let look = look(
                 &format!("a {{ background: linear-gradient({css}, #000, #fff); }}"),

@@ -3,7 +3,7 @@
 //!
 //! Widgets draw rectangles in flat colors as always. Before a frame goes to the screen, the
 //! rectangles in the color of a part get its light: a small gradient texture and thin lines.
-use crate::shell_theme::{EDGE, Look, Part, Parts, Rgba, color32};
+use crate::shell_theme::{EDGE, Look, Part, Parts, Rgba, SIDE, color32};
 use crate::ui::Theme;
 use egui::epaint::{
     Brush, ClippedShape, PathShape, PathStroke, RectShape, shape_transform::adjust_colors,
@@ -15,9 +15,6 @@ use egui::{
 };
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
-
-/// Pixels along each side of a texture. The screen blends between them.
-const SIDE: usize = 12;
 
 /// A raised pane for a group of things, if the theme has any.
 pub fn card(theme: &Theme) -> Option<Frame> {
@@ -36,10 +33,10 @@ pub fn parts(ctx: &egui::Context) -> Option<Arc<Parts>> {
     ctx.plugin_opt::<Glass>()?.lock().made_for.clone()
 }
 
-/// The background of a part that is `aspect` times as wide as high.
-fn texture(look: &Look, aspect: f32) -> ColorImage {
+/// The background of a part. The screen blends between the pixels.
+fn texture(look: &Look) -> ColorImage {
     let part = |i: usize| i as f32 / (SIDE - 1) as f32;
-    let pixels = (0..SIDE * SIDE).map(|i| color32(look.at(part(i % SIDE), part(i / SIDE), aspect)));
+    let pixels = (0..SIDE * SIDE).map(|i| color32(look.at(part(i % SIDE), part(i / SIDE))));
     ColorImage::new([SIDE, SIDE], pixels.collect())
 }
 
@@ -394,10 +391,10 @@ impl Glass {
         let mut textures = Vec::new();
         let whole = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         let whole = Rect::from_min_max(uv(whole.min, whole), uv(whole.max, whole));
-        let mut coat = |look: &Look, aspect| Coat {
+        let mut coat = |look: &Look| Coat {
             color: color32(look.flat()),
             gradient: (!look.is_flat()).then(|| {
-                let image = texture(look, aspect);
+                let image = texture(look);
                 let texture = ctx.load_texture("glass", image, TextureOptions::LINEAR);
                 let fill_texture_id = texture.id();
                 textures.push(texture);
@@ -418,7 +415,7 @@ impl Glass {
         let widgets = &style.visuals.widgets;
         let window = Coat {
             across_window: true,
-            ..coat(&parts.window.look, 1.5)
+            ..coat(&parts.window.look)
         };
         let below = |part: &Part, own: Coat| {
             // The window's own gradient goes on below a see-through part.
@@ -428,10 +425,10 @@ impl Glass {
                 vec![own]
             }
         };
-        let title = below(&parts.title, coat(&parts.title.look, 20.0));
-        let sidebar = below(&parts.sidebar, coat(&parts.sidebar.look, 0.3));
-        let surface = below(&parts.surface, coat(&parts.surface.look, 0.3));
-        let field = vec![coat(&parts.field.look, 8.0)];
+        let title = below(&parts.title, coat(&parts.title.look));
+        let sidebar = below(&parts.sidebar, coat(&parts.sidebar.look));
+        let surface = below(&parts.surface, coat(&parts.surface.look));
+        let field = vec![coat(&parts.field.look)];
         let mut fills = vec![
             // Those with a mark first: the others would take their rectangles.
             Fill {
@@ -443,15 +440,12 @@ impl Glass {
                 marked: Some(widgets.hovered.bg_stroke.color),
                 thinnest: 12.0,
                 border: Some(parts.main_hovered.border),
-                ..Fill::new(
-                    &parts.main_hovered,
-                    vec![coat(&parts.main_hovered.look, 3.0)],
-                )
+                ..Fill::new(&parts.main_hovered, vec![coat(&parts.main_hovered.look)])
             },
             Fill {
                 thinnest: 12.0,
                 border: Some(parts.main.border),
-                ..Fill::new(&parts.main, vec![coat(&parts.main.look, 3.0)])
+                ..Fill::new(&parts.main, vec![coat(&parts.main.look)])
             },
             Fill::new(&parts.window, vec![window.clone()]),
             Fill::new(&parts.title, title),
@@ -465,18 +459,18 @@ impl Glass {
         ];
         fills.push(Fill {
             border: Some(parts.menu.border),
-            ..Fill::new(&parts.menu, vec![coat(&parts.menu.look, 0.7)])
+            ..Fill::new(&parts.menu, vec![coat(&parts.menu.look)])
         });
         fills.extend(
             [
-                (&parts.card, 1.5),
-                (&parts.button, 3.0),
-                (&parts.button_hovered, 3.0),
-                (&parts.button_pressed, 3.0),
-                (&parts.switch, 2.0),
-                (&parts.switch_on, 2.0),
+                &parts.card,
+                &parts.button,
+                &parts.button_hovered,
+                &parts.button_pressed,
+                &parts.switch,
+                &parts.switch_on,
             ]
-            .map(|(part, aspect)| Fill::new(part, vec![coat(&part.look, aspect)])),
+            .map(|part| Fill::new(part, vec![coat(&part.look)])),
         );
         Self {
             fills,
@@ -556,7 +550,7 @@ mod tests {
     #[test]
     fn a_texture_has_the_colors_of_the_theme() {
         let theme = theme(LIT, true, Color32::BLUE);
-        let image = texture(&theme.parts.unwrap().window.look, 1.5);
+        let image = texture(&theme.parts.unwrap().window.look);
         let ends = [0, SIDE * SIDE - 1].map(|i| image.pixels[i]);
         let (start, end) = (
             Color32::from_rgb(0x22, 0x25, 0x2c),
@@ -773,6 +767,7 @@ mod tests {
                     theme.alt_row,
                     theme.selection,
                     theme.separator,
+                    theme.error,
                     theme.text.gamma_multiply(0.08),
                 ] {
                     let part = glass.fills.iter().position(|fill| fill.color == flat);

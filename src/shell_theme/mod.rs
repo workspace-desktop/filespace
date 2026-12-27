@@ -9,7 +9,7 @@ mod contract;
 use crate::ui::Theme;
 use crate::ui::theme::mix;
 use contract::{Contract, Sheet};
-pub use contract::{EDGE, Look, NO_BORDER, Rgba};
+pub use contract::{EDGE, Look, NO_BORDER, Rgba, SIDE};
 use egui::{Color32, Stroke};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -23,6 +23,23 @@ const SIDEBAR: &str = "window.theshell-settings > box.settings-sidebar";
 const CARD: &str = "window.theshell-settings > box.settings-card";
 const MENU: &str = "popover.theshell-menu";
 const LAUNCHER_ROW: &str = "window.theshell-launcher > list > row:hover";
+
+/// How many times as wide as high the gradients of a part are drawn, whatever its size: what is checked here
+/// has to be what is seen.
+fn aspect(part: &str) -> f32 {
+    let (_, last) = part.rsplit_once(" > ").unwrap_or(("", part));
+    let widget = last.split(['.', ':']).next().unwrap_or(last);
+    match (part, widget) {
+        (TITLE, _) => 20.0,
+        (SIDEBAR, _) => 0.3,
+        (MENU, _) => 0.7,
+        (WINDOW | CARD, _) => 1.5,
+        (_, "entry") => 8.0,
+        (_, "button") => 3.0,
+        (_, "switch") => 2.0,
+        _ => 1.0,
+    }
+}
 
 /// Tenths of the usual color for what is chosen. With less it could hardly be seen.
 const FAINTEST: u8 = 2;
@@ -377,24 +394,23 @@ impl ShellTheme {
             let strongest = shares.find(can_be_read);
             strongest.ok_or_else(|| share(color, FAINTEST))
         };
-        // All the colors that something can be on.
-        let mut seen_on = Vec::new();
-        for (look, below) in [
-            (&window, view),
-            (&title, back),
-            (&sidebar, back),
-            (&card, back),
-            (&menu, base),
-            (&card, color32(menu.flat())),
-        ] {
-            let flat = on(look.flat(), below);
-            for (look, below) in [(look, below), (&field, flat)] {
-                seen_on.extend(look.colors().map(|color| on(color, below)));
-            }
-        }
-        seen_on.sort_unstable_by_key(|color| color.to_array());
-        seen_on.dedup();
+        // All the colors that something can be on, wherever a part is on another.
+        let window_colors = colors_on(&window, &[view]);
+        let menu_colors = colors_on(&menu, &[base]);
+        let sidebar_colors = colors_on(&sidebar, &window_colors);
+        let mut seen_on = [
+            colors_on(&title, &window_colors),
+            colors_on(&card, &window_colors),
+            colors_on(&card, &menu_colors),
+            sidebar_colors.clone(),
+            window_colors,
+            menu_colors.clone(),
+        ]
+        .concat();
+        seen_on.extend(colors_on(&field, &seen_on));
         // What is chosen has the color of the accent, unless a part has that too: then it is darker or lighter there.
+        // The text has to be read on it. That it is seen can be too much to ask, such as on a gradient from black to
+        // white.
         let mark = |own: Color32, below: &[Color32], seen_on: &[Color32]| {
             let is_seen = |color: &Color32| {
                 let on_it = |below: &Color32| contrast(on(rgba(*color), *below), *below) >= SEEN;
@@ -402,15 +418,18 @@ impl ShellTheme {
             };
             let away = if dark { Color32::BLACK } else { Color32::WHITE };
             let others = [away, text].map(|color| color.gamma_multiply(0.3));
+            // (these hide what is below them, so they can be told from more than one color)
+            let [r, g, b, _] = own.to_srgba_unmultiplied();
+            let solid = [Color32::from_rgb(r, g, b), text].map(|color| {
+                let steps = (1..10).map(move |step| step as f32 / 10.0);
+                steps.map(move |step| mix(color, away, step))
+            });
             let colors = [own].into_iter().chain(others);
-            let colors: Vec<_> = colors.map(|color| faint(color, below)).collect();
-            let mut readable = colors.iter().flatten();
-            // (at least it can be read)
-            let color = readable
-                .clone()
-                .find(|color| is_seen(color))
-                .or(readable.next());
-            color.copied().unwrap_or_else(|| share(own, FAINTEST))
+            let colors = colors.chain(solid.into_iter().flatten());
+            let mut readable = colors.filter_map(|color| faint(color, below).ok());
+            let first = readable.next();
+            let color = first.into_iter().chain(readable).find(is_seen);
+            color.or(first).unwrap_or_else(|| share(own, FAINTEST))
         };
         // Much is drawn flat in a share of the text color.
         const SHARES: usize = 100;
@@ -452,8 +471,7 @@ impl ShellTheme {
             // The list of pages in the options has it too.
             let below = [sidebar_back, menu_back];
             let own = row(windows, &format!("{SIDEBAR} > list > row:selected"), &below);
-            let sidebar = sidebar.colors().map(|color| on(color, back));
-            mark(own, &below, &sidebar.collect::<Vec<_>>())
+            mark(own, &below, &[sidebar_colors, menu_colors].concat())
         };
         let mut parts = Parts {
             window: part(window, None),
@@ -565,6 +583,30 @@ fn rgba(color: Color32) -> Rgba {
 /// `color` on top of an opaque one.
 fn on(color: Rgba, below: Color32) -> Color32 {
     color32(color.over(rgba(below)))
+}
+
+/// The colors of `look` on each of those `below`.
+fn colors_on(look: &Look, below: &[Color32]) -> Vec<Color32> {
+    // More than this take too long, and differ too little.
+    const MOST: usize = 100;
+    let own = few(look.colors().map(color32).collect(), MOST);
+    let below = few(below.to_vec(), MOST);
+    let all = own
+        .iter()
+        .flat_map(|own| below.iter().map(|below| on(rgba(*own), *below)));
+    few(all.collect(), MOST)
+}
+
+/// All different colors, or as many of them from the darkest to the lightest.
+fn few(mut colors: Vec<Color32>, most: usize) -> Vec<Color32> {
+    colors.sort_unstable_by_key(|color| color.to_array());
+    colors.dedup();
+    if colors.len() > most {
+        colors.sort_by(|a, b| luminance(*a).total_cmp(&luminance(*b)));
+        let last = colors.len() - 1;
+        colors = (0..most).map(|i| colors[i * last / (most - 1)]).collect();
+    }
+    colors
 }
 
 /// `color`, or one close to it that is not taken.
@@ -721,7 +763,7 @@ mod tests {
         assert_eq!(hex(theme.bg), "#181a20");
         assert_eq!(theme.bg, parts.window.flat);
         assert_eq!(
-            color32(parts.window.look.at(0.0, 0.0, 1.5)),
+            color32(parts.window.look.at(0.0, 0.0)),
             parse_hex("#22252c").unwrap()
         );
         assert_eq!(hex(theme.text), "#ededed");
@@ -967,7 +1009,7 @@ mod tests {
             let parts = theme.parts.unwrap();
             for part in [&parts.window, &parts.menu] {
                 for at in [0.0, 0.5, 1.0] {
-                    assert_eq!(part.look.at(at, at, 1.0).0[3], 1.0, "{css}");
+                    assert_eq!(part.look.at(at, at).0[3], 1.0, "{css}");
                 }
                 assert_eq!(part.flat.a(), 255);
             }
@@ -1047,6 +1089,8 @@ mod tests {
         let gradients = [
             ("#00ff00", "#e60000", "#008000"),
             ("#00ffff", "#a818f0", "#007878"),
+            // (dark enough to stay)
+            ("#00ff00", "#600000", "#003000"),
         ];
         let parts = ["entry", ".theshell-menu", ".theshell-settings"];
         for (part, (accent, from, to)) in parts.iter().flat_map(|part| gradients.map(|g| (part, g)))
@@ -1060,6 +1104,13 @@ mod tests {
             );
             let theme = ShellTheme::parse(&css).theme(true, BLUE);
             let parts = theme.parts.as_ref().unwrap();
+            if from == "#600000" {
+                let look = [&parts.field, &parts.menu, &parts.window]
+                    .into_iter()
+                    .zip(["entry", ".theshell-menu", ".theshell-settings"])
+                    .find_map(|(own, name)| (name == *part).then_some(&own.look));
+                assert!(!look.unwrap().is_flat(), "{css}");
+            }
             for part in [&parts.window, &parts.menu, &parts.card] {
                 let backs = part.look.colors().map(|color| on(color, theme.bg));
                 for back in backs.collect::<Vec<_>>() {
@@ -1123,6 +1174,155 @@ mod tests {
             assert_eq!(theme.cursor, theme.accent, "{name}");
             assert_eq!(theme.cursor_label(), theme.on_accent, "{name}");
         }
+    }
+
+    /// The colors of a part as [`crate::ui::glass`] draws it on `below`.
+    fn drawn(part: &Part, below: &[Color32]) -> Vec<Color32> {
+        let at = |i: usize| i as f32 / (SIDE - 1) as f32;
+        let own = (0..SIDE * SIDE).map(|i| part.look.at(at(i % SIDE), at(i / SIDE)));
+        let mut own: Vec<_> = own.map(color32).collect();
+        own.sort_unstable_by_key(|color| color.to_array());
+        own.dedup();
+        let own = own.iter();
+        own.flat_map(|own| below.iter().map(|below| on(rgba(*own), *below)))
+            .collect()
+    }
+
+    /// Everywhere, text can be read, also when it is chosen. Returns where a mark can't be told from what is
+    /// below it.
+    fn hidden_marks(theme: &Theme, css: &str) -> Vec<String> {
+        let parts = theme.parts.as_ref().unwrap();
+        let window = drawn(&parts.window, &[theme.bg]);
+        let menu = drawn(&parts.menu, &[theme.popup]);
+        let sidebar = drawn(&parts.sidebar, &window);
+        let cards = [drawn(&parts.card, &window), drawn(&parts.card, &menu)].concat();
+        let rows = [sidebar.clone(), menu.clone()].concat();
+        let surfaces = [
+            window.clone(),
+            drawn(&parts.title, &window),
+            rows.clone(),
+            cards,
+        ]
+        .concat();
+        let fields = drawn(&parts.field, &surfaces);
+        let mut hidden = Vec::new();
+        for (what, mark, on_all) in [
+            ("files", theme.selection, &surfaces),
+            ("text", theme.chosen_text(), &fields),
+            ("text", theme.chosen_text(), &surfaces),
+            ("row", theme.chosen_row(), &rows),
+            ("cursor", theme.cursor, &surfaces),
+        ] {
+            for below in on_all {
+                assert!(
+                    contrast(theme.text, *below) >= 4.4,
+                    "{what} on {below:?}, {css}"
+                );
+                let mark = on(rgba(mark), *below);
+                let is_read = what == "cursor" || contrast(theme.text, mark) >= 4.4;
+                assert!(is_read, "{what} chosen on {below:?}, {css}");
+                if contrast(mark, *below) < SEEN - 0.01 {
+                    hidden.push(format!("{what} on {below:?}"));
+                }
+            }
+        }
+        hidden.dedup();
+        hidden
+    }
+
+    #[test]
+    fn themes_that_hid_something_do_so_no_more() {
+        for (css, stays) in [
+            // All black if it is as wide as high, but a field is drawn wider, and then its left side was white.
+            (
+                ".theshell-settings entry { background:
+                    linear-gradient(315deg, #000 76%, transparent 77%),
+                    linear-gradient(225deg, #000 76%, #fff 77%); }",
+                "",
+            ),
+            // The field has the color of the accent on the left of the menu only.
+            (
+                ":root { --theshell-accent: #555555; }
+                .theshell-menu { background: linear-gradient(to right, #000 40%, #202020 50%); }
+                .theshell-settings entry { background: #ffffff55; }",
+                "field",
+            ),
+            // The accent is not seen on the field, and black not on the window.
+            (
+                ":root { --theshell-accent: #757575; }
+                .theshell-settings { background: #000; color: #fff; }
+                .theshell-settings entry { background: #757575; }",
+                "",
+            ),
+            // The row is seen on the sidebar, but not in the options.
+            (
+                ".theshell-menu { background: #505050; }
+                .settings-sidebar row:selected { background: alpha(#505050, 0.5); }",
+                "menu",
+            ),
+        ] {
+            let theme = ShellTheme::parse(css).theme(true, BLUE);
+            let parts = theme.parts.as_ref().unwrap();
+            match stays {
+                "field" => assert_eq!(color32(parts.field.look.flat()).a(), 0x55),
+                "menu" => assert_eq!(hex(color32(parts.menu.look.flat())), "#505050"),
+                _ => {}
+            }
+            assert_eq!(hidden_marks(&theme, css), [""; 0], "{css}");
+        }
+    }
+
+    /// Of flat and see-through colors, sharp gradients in two layers, and the accent's own color.
+    #[test]
+    fn random_themes_hide_nothing() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % below
+        };
+        let mut gradients = 0;
+        for _ in 0..120 {
+            let dark = random(2) == 0;
+            let color = |random: &mut dyn FnMut(usize) -> usize| {
+                let level = if dark { random(110) } else { 160 + random(96) };
+                format!("#{level:02x}{level:02x}{level:02x}")
+            };
+            let accent = color(&mut random);
+            let mut css = format!(":root {{ --theshell-accent: {accent}; }}");
+            for part in [
+                ".theshell-settings",
+                ".titlebar",
+                ".settings-sidebar",
+                ".settings-card",
+                ".theshell-menu",
+                "entry",
+                ".settings-sidebar row:selected",
+            ] {
+                let (a, b) = (color(&mut random), color(&mut random));
+                let (kind, angle, at) = (random(5), random(360), 20 + random(60));
+                let back = match kind {
+                    0 => continue,
+                    1 => accent.clone(),
+                    2 => format!("alpha({a}, 0.{})", 1 + random(9)),
+                    3 => a,
+                    _ => format!(
+                        "linear-gradient({angle}deg, {a} {at}%, transparent {at}%),
+                        linear-gradient({}deg, {b} {at}%, {a} {at}%)",
+                        random(360)
+                    ),
+                };
+                css += &format!("{part} {{ background: {back}; }}");
+            }
+            let theme = ShellTheme::parse(&css).theme(dark, BLUE);
+            let parts = theme.parts.as_ref().unwrap();
+            for part in [&parts.window, &parts.menu, &parts.field, &parts.card] {
+                gradients += usize::from(!part.look.is_flat());
+            }
+            assert_eq!(hidden_marks(&theme, &css), [""; 0], "{css}");
+        }
+        assert!(gradients > 50, "{gradients}");
     }
 
     #[test]
