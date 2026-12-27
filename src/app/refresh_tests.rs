@@ -1165,6 +1165,45 @@ fn keys_are_for_the_dialog_in_front() {
     }
     passes.set(1);
 
+    // Tab and Shift+Tab go to the widgets next to the name, as soon as it has the keyboard again.
+    for most in [1, 2] {
+        passes.set(most);
+        let mut next_to_it = Vec::new();
+        for held in [none, egui::Modifiers::SHIFT] {
+            let mut reached = [1, 2, 3].map(|frames| {
+                app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+                    path: first.clone(),
+                    text: "1.txt".into(),
+                    just_started: true,
+                });
+                frame(&mut app, None);
+                open(&mut app);
+                app.popup = None;
+                for _ in 0..frames {
+                    frame(&mut app, None);
+                }
+                let mut tab = press(Key::Tab);
+                if let egui::Event::Key { modifiers, .. } = &mut tab {
+                    *modifiers = held;
+                }
+                let holds = egui::Event::ModifiersChanged;
+                keys(&mut app, vec![holds(held), tab, holds(none)]);
+                for _ in 0..2 {
+                    frame(&mut app, None);
+                }
+                assert!(app.ws.tab_mut().rename.take().is_none());
+                let reached = ctx.memory(|m| m.focused());
+                frame(&mut app, None);
+                reached
+            });
+            assert!(reached[2].is_some(), "{most} {held:?}");
+            assert_eq!(reached, [reached[2]; 3], "{most} {held:?}");
+            next_to_it.push(reached[2].take());
+        }
+        assert_ne!(next_to_it[0], next_to_it[1], "{most}");
+    }
+    passes.set(1);
+
     // Tab on the only button of a dialog lets go of it and looks for another widget, also after the
     // dialog. (In the second pass that is the button again.)
     for most in [1, 2] {

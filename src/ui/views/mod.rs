@@ -729,6 +729,16 @@ pub fn return_keyboard(ctx: &egui::Context) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
     } else {
+        // (with other keys than Shift, egui does nothing about Tab)
+        let is_tab = |event: &egui::Event| match event {
+            egui::Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } => !modifiers.any() || modifiers.shift_only(),
+            _ => false,
+        };
         let waited = typing.state.take().zip(typing.field);
         // (it may be closed by now)
         if let Some((state, id)) = waited.filter(|(_, id)| ctx.read_response(*id).is_some()) {
@@ -743,11 +753,15 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 _ => false,
             };
             if !ctx.input(|i| i.events.iter().any(escape)) {
+                let tab = ctx.input(|i| i.events.iter().any(is_tab));
                 ctx.memory_mut(|m| {
                     m.request_focus(id);
                     // Tab on the last widget of the dialog gives the keyboard to the next one that
-                    // asks for it, which can be the first of the window now.
-                    m.interested_in_focus(id, egui::LayerId::background());
+                    // asks for it, which can be the first of the window now. (Another Tab goes on from
+                    // where the field is drawn.)
+                    if !tab {
+                        m.interested_in_focus(id, egui::LayerId::background());
+                    }
                 });
                 state.store(ctx, id);
             }
@@ -763,16 +777,6 @@ pub fn return_keyboard(ctx: &egui::Context) {
             Key::ArrowLeft,
             Key::ArrowRight,
         ];
-        // (with other keys than Shift, egui does nothing about Tab)
-        let is_tab = |event: &egui::Event| match event {
-            egui::Event::Key {
-                key: Key::Tab,
-                pressed: true,
-                modifiers,
-                ..
-            } => !modifiers.any() || modifiers.shift_only(),
-            _ => false,
-        };
         let only_arrows = |i: &egui::InputState| {
             arrows.iter().any(|key| i.key_pressed(*key)) && !i.events.iter().any(is_tab)
         };
