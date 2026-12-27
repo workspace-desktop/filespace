@@ -117,6 +117,17 @@ impl BrowserColumn {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastClick {
+    /// An item, or `..` for the background.
+    pub target: PathBuf,
+    pub time: f64,
+    /// See [`crate::ui::presses::let_go_count`].
+    pub number: u64,
+    /// How often in a row.
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub struct Tab {
     pub id: TabId,
@@ -155,8 +166,7 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub selection: HashSet<PathBuf>,
     pub anchor: Option<PathBuf>,
-    /// What was clicked last (an item, or `..` for the background), when, and how often in a row.
-    pub last_click: Option<(PathBuf, f64, usize)>,
+    pub last_click: Option<LastClick>,
     /// Ask the view to scroll the cursor into view next frame.
     pub scroll_to_cursor: bool,
     /// After a load completes, put the cursor on this path (e.g. the folder we came up from).

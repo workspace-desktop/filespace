@@ -126,6 +126,7 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     for (time, button) in [
         (353., PointerButton::Middle),
         (356., PointerButton::Secondary),
+        (359., PointerButton::Extra1),
     ] {
         view.click(on_file, &[time]);
         view.time = Some(time + 0.1);
@@ -141,12 +142,26 @@ fn only_the_second_click_on_the_same_item_opens_it() {
         view.opened(&[]);
     }
     // a click elsewhere in the window between two clicks
-    view.click(on_file, &[360.]);
-    view.click(pos2(1000., 10.), &[360.1]);
-    view.click(on_file, &[360.2]);
+    view.click(on_file, &[363.]);
+    view.click(pos2(1000., 10.), &[363.1]);
+    view.click(on_file, &[363.2]);
     view.opened(&[]);
-    view.click(on_file, &[360.3]);
+    view.click(on_file, &[363.3]);
     view.opened(&[&file]);
+    // or at the same place, but in another tab
+    let mut other = Tab::new(view.tab.location.clone(), Default::default());
+    other.prefs.mode = ViewMode::List;
+    view.click(on_file, &[366.]);
+    std::mem::swap(&mut view.tab, &mut other);
+    let above = view.tab.location.clone();
+    view.show(&above, &[&folder, &file]);
+    view.frame(vec![]);
+    assert!(view.row(&file).contains(on_file));
+    view.click(on_file, &[366.1]);
+    std::mem::swap(&mut view.tab, &mut other);
+    view.frame(vec![]);
+    view.click(on_file, &[366.2]);
+    view.opened(&[]);
 
     // Folders open with one click. A click right after that is for what they show there.
     view.cfg.click_mode = ClickMode::SingleFolders;
@@ -239,6 +254,45 @@ fn a_window_that_was_busy_gets_both_clicks_at_once() {
 }
 
 #[test]
+fn a_file_that_comes_under_a_double_click_is_not_opened() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let (folder, file) = (view.folder.clone(), view.file.clone());
+        let new = view.tab.location.join("aa");
+        std::fs::write(&new, "").unwrap();
+        let pos = view.row(&file).center();
+        let click = [press(pos, true), press(pos, false)];
+        view.time = Some(100.);
+        // it is there before the clicks are looked at
+        super::drop_tests::fill(&mut view.tab, &[&folder, &new, &file]);
+        view.frame([&[Event::PointerMoved(pos)], &click[..], &click].concat());
+        view.opened(&[]);
+        assert!(view.row(&new).contains(pos), "{mode:?}");
+    }
+}
+
+#[test]
+fn a_drag_between_two_clicks_is_none_of_them() {
+    for mode in VIEWS {
+        let mut view = DropView::new(mode, SortKey::Name, false);
+        let file = view.file.clone();
+        let pos = view.row(&file).center();
+        let aside = pos + egui::vec2(9., 0.);
+        let click = [press(pos, true), press(pos, false)];
+        let drag = [
+            Event::PointerMoved(aside),
+            press(aside, true),
+            Event::PointerMoved(pos),
+            press(pos, false),
+        ];
+        let all = [&[Event::PointerMoved(pos)], &click[..], &drag, &click].concat();
+        view.time = Some(100.);
+        view.frame(all);
+        view.opened(&[]);
+    }
+}
+
+#[test]
 fn a_click_with_another_button_is_none_for_the_item() {
     for mode in VIEWS {
         let mut view = DropView::new(mode, SortKey::Name, false);
@@ -279,11 +333,8 @@ fn the_pointer_may_go_on_after_a_click() {
         let further = on_file + egui::vec2(20., 0.);
         assert!(row.contains(further), "{mode:?}");
         let click = [press(on_file, true), press(on_file, false)];
-        for (time, end, opened) in [
-            (100., further, &[file.as_path()] as &[&Path]),
-            // (egui gives the click to what is there at the end)
-            (200., on_folder, &[]),
-        ] {
+        // (also to another item: each click has a pass of its own, see `Presses`)
+        for (time, end) in [(100., further), (200., on_folder)] {
             for both in [true, false] {
                 let time = time + if both { 0. } else { 50. };
                 view.time = Some(time);
@@ -297,7 +348,7 @@ fn the_pointer_may_go_on_after_a_click() {
                     view.time = Some(time + 0.1);
                 }
                 view.frame(second);
-                view.opened(opened);
+                view.opened(&[&file]);
             }
         }
     }

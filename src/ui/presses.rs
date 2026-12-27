@@ -32,6 +32,8 @@ pub struct Presses {
     lost: bool,
     /// No events were left for this pass: something else asked for it, such as a new layout.
     again: bool,
+    /// How often any button was let go so far, wherever that was.
+    let_go_count: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -92,6 +94,8 @@ impl egui::Plugin for Presses {
         input.events = self.waiting.drain(..count).map(|(e, _)| e).collect();
         let press = |e: &Event| matches!(e, Event::PointerButton { .. }) || is_press(e);
         self.pressed = input.events.iter().any(press);
+        let released = |e: &&Event| matches!(e, Event::PointerButton { pressed: false, .. });
+        self.let_go_count += input.events.iter().filter(released).count() as u64;
     }
 
     fn on_end_pass(&mut self, ui: &mut egui::Ui) {
@@ -282,6 +286,13 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
 /// menu, where one press can't hit what another one brings up.
 pub fn together(ctx: &Context, together: bool) {
     ctx.with_plugin(|p: &mut Presses| p.together = together);
+}
+
+/// How often any button was let go in this window so far. So two clicks came right after each other
+/// if the second one has the next number.
+pub fn let_go_count(ctx: &Context) -> u64 {
+    ctx.with_plugin(|p: &mut Presses| p.let_go_count)
+        .unwrap_or_default()
 }
 
 /// Whether there is more to come in this frame.

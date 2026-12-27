@@ -1376,7 +1376,12 @@ fn offers_to_delete_wait_and_need_a_click() {
 #[test]
 fn clicks_count_only_in_the_folder_they_were_in() {
     let mut tab = Tab::new("/a".into(), Default::default());
-    tab.last_click = Some(("/a/b".into(), 1., 2));
+    tab.last_click = Some(crate::workspace::LastClick {
+        target: "/a/b".into(),
+        time: 1.,
+        number: 2,
+        count: 2,
+    });
     reset_for_location(&mut tab, Default::default());
     assert_eq!(tab.last_click, None);
 }

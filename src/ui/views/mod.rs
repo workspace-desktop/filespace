@@ -20,7 +20,7 @@ use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
-use crate::workspace::{Destination, PanelId, Tab};
+use crate::workspace::{Destination, LastClick, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -1018,30 +1018,44 @@ pub struct ItemOutcome {
 ///
 /// egui counts the clicks at one place, whatever is there. The first item of a folder that a
 /// double click opened is often at the same place, so the next double click would be the clicks
-/// three and four, and do nothing. So the count starts again with every other target.
+/// three and four, and do nothing. So the count starts again with every other target, and with every
+/// click in between, with any button and wherever it is, such as in another tab.
 fn double_clicked(
     ui: &Ui,
-    last_click: &mut Option<(PathBuf, f64, usize)>,
+    last_click: &mut Option<LastClick>,
     target: &Path,
     resp: &Response,
 ) -> bool {
-    use egui::PointerButton::{Extra1, Extra2, Middle, Primary, Secondary};
-    let others = [Secondary, Middle, Extra1, Extra2];
-    if others.into_iter().any(|button| resp.clicked_by(button)) {
-        *last_click = None;
-    }
+    use egui::PointerButton::Primary;
     if !resp.clicked_by(Primary) {
         return false;
     }
-    // (egui starts again after a click elsewhere in the window)
+    // (egui starts again if the pointer has moved)
     let again = resp.double_clicked() || resp.triple_clicked();
-    let (now, held) = ui.input(|i| (i.time, i.modifiers));
-    let limit = crate::ui::theme::double_click_time(ui.ctx());
-    let before = match last_click.take() {
-        Some((last, at, clicks)) if again && last == target && now - at < limit => clicks,
-        _ => 0,
+    // (as they were at the click: what comes after it can be in the same pass)
+    let held = |e: &egui::Event| match e {
+        egui::Event::PointerButton {
+            button: Primary,
+            pressed: false,
+            modifiers,
+            ..
+        } => Some(*modifiers),
+        _ => None,
     };
-    *last_click = Some((target.into(), now, before + 1));
+    let (now, held) = ui.input(|i| (i.time, i.events.iter().rev().find_map(held)));
+    let held = held.unwrap_or_default();
+    let limit = crate::ui::theme::double_click_time(ui.ctx());
+    let number = crate::ui::presses::let_go_count(ui.ctx());
+    let next = |last: &LastClick| {
+        again && last.target == target && now - last.time < limit && last.number + 1 == number
+    };
+    let before = last_click.take().filter(next).map_or(0, |last| last.count);
+    *last_click = Some(LastClick {
+        target: target.into(),
+        time: now,
+        number,
+        count: before + 1,
+    });
     before == 1 && !held.ctrl && !held.shift && !held.command
 }
 
