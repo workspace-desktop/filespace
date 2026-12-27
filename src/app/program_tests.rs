@@ -54,10 +54,15 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
                  while [ -e ~/held ]; do sleep 0.02; done; \
                  case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
                  text/*) echo vi.desktop ;; esac";
+    // (what it prints if it fails doesn't show in its exit code)
+    let magic =
+        "case $(head -c 3 \"$5\") in PNG|SVG) echo image/png ;; *) echo cannot open a/b ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
         ("xdg-mime", usual),
+        ("file", magic),
+        ("viewer", opened),
         ("editor", opened),
         ("ide", opened),
         ("another", opened),
@@ -328,11 +333,32 @@ fn a_script_is_run_or_opened() {
     };
     app.execute(&ctx, run);
     assert_eq!(has_run(), Some(true));
+    let path = std::env::var_os("PATH").unwrap();
     // SAFETY: this process runs only this test, and nothing in it reads the environment now
     unsafe { std::env::set_var("PATH", dir.as_os_str()) };
     app.open_file(&script, true);
     let (mut file, terminal, _) = asked(&mut app).expect("no question");
     assert_eq!(terminal, None);
+    // (what a template runs a terminal with isn't one)
+    app.cfg.terminal = "/bin/sh -c \"cd {dir} && exec kitty\"".into();
+    app.open_file(&script, true);
+    assert_eq!(asked(&mut app).expect("no question").1, None);
+    // to run it only this time also counts later, when there is one again
+    app.user_dirty = false;
+    let run = Action::RunProgram {
+        file: file.clone(),
+        terminal: false,
+        remember: false,
+    };
+    app.execute(&ctx, run);
+    assert_eq!(has_run(), Some(false));
+    assert!(app.user_dirty);
+    // SAFETY: as above
+    unsafe { std::env::set_var("PATH", path) };
+    app.open_file(&script, true);
+    assert_eq!(asked(&mut app).expect("no question").1, Some(true));
+    // SAFETY: as above
+    unsafe { std::env::set_var("PATH", dir.as_os_str()) };
     // (one that runs without a window still does so from now on)
     let run = Action::RunProgram {
         file: file.clone(),
@@ -392,6 +418,7 @@ fn files_open_in_their_application_on_every_desktop() {
         ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
         // (the user chose it, but its program is no longer there)
         ("removed", "MimeType=text/csv;\n"),
+        ("viewer", "MimeType=image/png;\n"),
     ] {
         let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
         fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
@@ -468,6 +495,11 @@ fn files_open_in_their_application_on_every_desktop() {
         // known by its name or its first line, without `gio`
         (file("notes.txt", ""), "", "editor"),
         (file("update.bin", "#!sh\n\0"), "", "editor"),
+        // or by what `file` says about it
+        (file("photo", "PNG\0"), "", "viewer"),
+        (file("photo.png~", "PNG\0"), "", "viewer"),
+        // (which knows more kinds of text)
+        (file("drawing", "SVG"), "", "viewer"),
     ];
     // (it only begins like a text)
     let model = file("model.xyz", &("a".repeat(2880) + "\0\nx/model"));
@@ -653,7 +685,6 @@ fn a_launcher_starts_its_program() {
         ("hidden.desktop", hidden),
         ("indented.desktop", indented.into_bytes()),
         ("latin.desktop", [&text[..], b"Comment=\xfc\n"].concat()),
-        ("big.desktop", big),
         ("LOUD.DESKTOP", text.clone()),
         (".desktop", text.clone()),
         ("closed.desktop", text),
@@ -667,6 +698,14 @@ fn a_launcher_starts_its_program() {
         assert!(asked(&mut app).is_none(), "{name}");
         assert_eq!(arrives(&edited).as_deref(), path.to_str());
     }
+    // one that is too large to be read says so, and opens if the user doesn't want the question
+    let path = dir.join("big.desktop");
+    fs::write(&path, big).unwrap();
+    app.open_file(&path, true);
+    assert!(asked(&mut app).is_none() && app.toasts.len() == 1);
+    app.toasts.clear();
+    app.open_file(&path, false);
+    assert_eq!(arrives(&edited).as_deref(), path.to_str());
     // a link to a website can't start anything
     let link = dir.join("Site.desktop");
     fs::write(
@@ -714,6 +753,23 @@ fn a_launcher_starts_its_program() {
         assert!(!looks(&path, &mut app), "{name}");
         assert_eq!(arrives(&opened).as_deref(), path.to_str());
     }
+
+    // One that wants a terminal asks again once there is none: it can still be opened.
+    app.open_file(&launcher, true);
+    let (file, ..) = asked(&mut app).expect("no question");
+    app.execute(&ctx, run(file, true));
+    assert!(arrives(&ran).is_some());
+    app.open_file(&launcher, true);
+    assert!(asked(&mut app).is_none() && arrives(&ran).is_some());
+    // SAFETY: this process runs only this test, and nothing in it reads the environment now
+    unsafe {
+        std::env::set_var("PATH", dir.as_os_str());
+        std::env::remove_var("TERMINAL");
+    }
+    app.open_file(&launcher, true);
+    assert!(asked(&mut app).is_some());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!ran.exists() && app.toasts.is_empty());
 }
 
 #[test]

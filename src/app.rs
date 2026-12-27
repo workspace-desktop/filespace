@@ -2005,7 +2005,8 @@ impl CockpitApp {
                         self.user.approved_programs.approve(&file, terminal);
                         self.user_dirty = true;
                     }
-                    Ok(_) => {}
+                    // (it can have been remembered with a terminal that is gone)
+                    Ok(_) => self.user_dirty |= self.user.approved_programs.forget(&path),
                     Err(e) => self.toast_err(format!("Could not run {}: {e}", path.display())),
                 }
             }
