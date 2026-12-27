@@ -141,6 +141,7 @@ impl Fill {
             ring: Stroke::NONE,
             glow: None,
         };
+        let hides_all = part.look.colors().all(|color| color32(color).a() == 255);
         for shadow in &part.look.shadows {
             let color = |part: f32| {
                 let mut color = shadow.color;
@@ -168,8 +169,8 @@ impl Fill {
             } else if shadow.blur == 0.0 {
                 let stroke = Stroke::new(deep.max(0.0), color(1.0));
                 new.lines.extend(Line::new(far, -deep / 2.0, stroke));
-            } else if part.look.flat().0[3] == 1.0 {
-                // CSS has no shadow under a see-through part, and egui would draw it.
+            } else if hides_all {
+                // CSS has no shadow under a part that is see-through somewhere, and egui would draw it.
                 let glow = Shadow {
                     offset: [shadow.x as i8, shadow.y as i8],
                     blur: shadow.blur as u8,
@@ -837,6 +838,32 @@ mod tests {
                 let is_solid = line.stroke.color.a() > 0x80;
                 assert!(end <= if is_solid { EDGE } else { 2.0 * EDGE }, "{line:?}");
             }
+        }
+    }
+
+    /// egui fills it, so it would be seen through the part, and could have the color of the text.
+    #[test]
+    fn no_glow_is_below_a_see_through_part() {
+        for (back, glows) in [
+            ("#000", true),
+            ("linear-gradient(to right, #111, #000)", true),
+            ("#000000fe", false),
+            // (only the middle hides what is below)
+            (
+                "linear-gradient(to right, transparent 10%, #000 40%)",
+                false,
+            ),
+            (
+                "linear-gradient(to right, transparent 30%, #000 40%),
+                linear-gradient(45deg, transparent 54%, #fff 60%)",
+                false,
+            ),
+        ] {
+            let css = format!("entry {{ background: {back}; box-shadow: 0 0 1px #fff; }}");
+            let parts = theme(&css, true, Color32::BLUE).parts.unwrap();
+            assert_eq!(parts.field.look.is_flat(), !back.contains("gradient"));
+            let fill = Fill::new(&parts.field, Vec::new());
+            assert_eq!(fill.glow.is_some(), glows, "{css}");
         }
     }
 

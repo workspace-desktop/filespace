@@ -351,23 +351,25 @@ impl ShellTheme {
             carries_cards(text, hardest(text, look, base))
         });
         let menu = menu.over(rgba(base));
-        let title_back = hardest(text, &title, hard);
         let sidebar_back = hardest(text, &sidebar, hard);
         let menu_back = hardest(text, &menu, base);
         let card = surface(windows, CARD, &|look| {
             on_window(look) && carries(text, hardest(text, look, menu_back))
         });
-        let [card_back, dialog_card_back] =
-            [hard, menu_back].map(|below| hardest(text, &card, below));
-        // All that a button or a field can be on.
-        let surfaces = [
-            hard,
-            title_back,
-            sidebar_back,
-            menu_back,
-            card_back,
-            dialog_card_back,
-        ];
+        // All that a button or a field can be on, where it makes a text of this color the hardest to read.
+        let surfaces_for = |text: Color32| {
+            let hard = hardest(text, &window, view);
+            let menu = hardest(text, &menu, base);
+            [
+                hard,
+                hardest(text, &title, hard),
+                hardest(text, &sidebar, hard),
+                menu,
+                hardest(text, &card, hard),
+                hardest(text, &card, menu),
+            ]
+        };
+        let surfaces = surfaces_for(text);
         let look = |theme: &Contract, part: &str, below: &[Color32], least: f32| {
             let look = theme.look(part);
             let on_it = |below| contrast(text, hardest(text, &look, below)) >= least;
@@ -458,6 +460,7 @@ impl ShellTheme {
                 let label = [own, Color32::WHITE, Color32::BLACK]
                     .into_iter()
                     .find(|&label| {
+                        let surfaces = surfaces_for(label);
                         looks.iter().all(|look| {
                             let on_it = |below| contrast(label, hardest(label, look, below));
                             surfaces.iter().all(|below| on_it(*below) >= 3.0)
@@ -1205,6 +1208,12 @@ mod tests {
         ]
         .concat();
         let fields = drawn(&parts.field, &surfaces);
+        for part in [&parts.main, &parts.main_hovered] {
+            for below in drawn(part, &surfaces) {
+                let is_read = contrast(theme.on_accent, below) >= 2.9;
+                assert!(is_read, "the main button's label on {below:?}, {css}");
+            }
+        }
         let mut hidden = Vec::new();
         for (what, mark, on_all) in [
             ("files", theme.selection, &surfaces),
@@ -1260,6 +1269,21 @@ mod tests {
                 .settings-sidebar row:selected { background: alpha(#505050, 0.5); }",
                 "menu",
             ),
+            // The black label can be read on the upper side of the window only.
+            (
+                ".theshell-settings, .theshell-menu, .titlebar, .settings-sidebar {
+                    background: linear-gradient(#5c5c5c 10%, #000 30%); }
+                button.suggested-action { color: #000; background:
+                    linear-gradient(to right, transparent 83%, #fff 84%),
+                    linear-gradient(45deg, transparent 89%, #000 90%); }",
+                "",
+            ),
+            (
+                ".theshell-settings, .theshell-menu, .titlebar, .settings-sidebar {
+                    background: linear-gradient(#5c5c5c 10%, #000 30%); }
+                button.suggested-action { color: #000; background: transparent; }",
+                "",
+            ),
         ] {
             let theme = ShellTheme::parse(css).theme(true, BLUE);
             let parts = theme.parts.as_ref().unwrap();
@@ -1314,6 +1338,14 @@ mod tests {
                     ),
                 };
                 css += &format!("{part} {{ background: {back}; }}");
+            }
+            if random(2) == 0 {
+                let (label, back) = (random(256), random(256));
+                let see_through = random(100);
+                css += &format!(
+                    "button.suggested-action {{ color: #{label:02x}{label:02x}{label:02x}; background:
+                    alpha(#{back:02x}{back:02x}{back:02x}, 0.{see_through:02}); }}"
+                );
             }
             let theme = ShellTheme::parse(&css).theme(dark, BLUE);
             let parts = theme.parts.as_ref().unwrap();
