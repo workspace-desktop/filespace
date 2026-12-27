@@ -5641,6 +5641,10 @@ pub mod tests {
             ("gone", "No such file or folder"),
         ] {
             chmod(0o000).unwrap();
+            if fs::symlink_metadata(t.p(item)).is_ok() {
+                chmod(0o755).unwrap();
+                continue; // running as root: permissions are not enforced
+            }
             let id = s.undo(UndoRecord::Moves {
                 moves: vec![(t.p(item), t.p("b"))],
                 folders: vec![],
