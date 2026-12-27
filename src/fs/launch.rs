@@ -666,7 +666,9 @@ fn content_type(path: &Path) -> String {
         return found.to_owned();
     }
     let guess = mime_of(path);
-    if guess != "application/octet-stream" {
+    // (without an ending that is known, `text/plain` only says that it is some text)
+    let is_some_text = guess == "text/plain" && mime_guess::from_path(path).is_empty();
+    if guess != "application/octet-stream" && !is_some_text {
         return guess;
     }
     // (`xdg-open` goes by this one. Its errors look like answers.)

@@ -52,7 +52,7 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
                  text/*) echo vi.desktop ;; esac";
     // (what it prints if it fails doesn't show in its exit code)
     let magic =
-        "case $(head -c 3 \"$5\") in PNG) echo image/png ;; *) echo cannot open a/b ;; esac";
+        "case $(head -c 3 \"$5\") in PNG|SVG) echo image/png ;; *) echo cannot open a/b ;; esac";
     for (tool, text) in [
         ("xdg-open", opened),
         ("gio", content),
@@ -453,6 +453,8 @@ fn files_open_in_their_application_on_every_desktop() {
         // or by what `file` says about it
         (file("photo", "PNG\0"), "", "viewer"),
         (file("photo.png~", "PNG\0"), "", "viewer"),
+        // (which knows more kinds of text)
+        (file("drawing", "SVG"), "", "viewer"),
     ];
     let model = file("model.xyz", "\0");
     let content_type = home.join("content-type");
