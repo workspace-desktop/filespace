@@ -249,6 +249,13 @@ fn extract_with(
         return Err(format!("“{}” is not a folder", dest_parent.display()));
     }
     let split = split_set(&archive, chosen)?;
+    // Looking for other parts can take long, and nothing holds an archive that isn't split.
+    if let Some(chosen) = chosen.filter(|_| split.is_none()) {
+        let now = fs::symlink_metadata(&archive).map_err(unreadable)?;
+        if !chosen.same_object(&now) {
+            return Err(CHANGED_MSG.into());
+        }
+    }
     let stem = match (&split, rar_part(&display)) {
         // (it is only called like a volume)
         (None, Some((before, number, _))) => format!("{before}{number}"),
@@ -2302,6 +2309,16 @@ mod tests {
         drop(whole);
         let split = super::split_set(&chosen, was);
         assert_eq!(split.err().as_deref(), Some(CHANGED_MSG));
+        // nor can another file take the place of one that isn't split, while its folder is searched
+        for name in ["c.zip", "c.tar"] {
+            let file = d.join(name);
+            fs::write(&file, "").unwrap();
+            for (chosen, same) in [(Ident::lstat(&file).ok(), true), (was, false)] {
+                let tools = Tools::default();
+                let error = super::extract_with(&tools, &file, chosen, &d, &no).unwrap_err();
+                assert_eq!(error != CHANGED_MSG, same, "{name}: {error}");
+            }
+        }
         // but a folder that is reached through a link is as good as any
         let split = super::split_set(&chosen, Ident::lstat(&chosen).ok());
         assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
