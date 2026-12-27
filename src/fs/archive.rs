@@ -617,8 +617,10 @@ fn is_single(rar: &Path) -> bool {
 
 /// Whether this is a RAR archive, whatever it is called.
 fn is_rar(file: &File) -> bool {
-    let mut start = [0; 6];
-    file.read_exact_at(&mut start, 0).is_ok() && &start == b"Rar!\x1a\x07"
+    // (A tar starts with the name of its first file. That can begin like this, so all of it has to fit.)
+    let marks: [&[u8]; 2] = [b"Rar!\x1a\x07\0", b"Rar!\x1a\x07\x01\0"];
+    let mut start = [0; 8];
+    file.read_exact_at(&mut start, 0).is_ok() && marks.iter().any(|mark| start.starts_with(mark))
 }
 
 /// Whether RAR wrote this file as one of several, if its first header tells. That can be encrypted.
@@ -3044,6 +3046,41 @@ mod tests {
                 let got = extract_with(&others, &other, &out, &no);
                 assert_eq!(got, Ok(out.join("Rar!")));
                 fs::remove_file(got.unwrap()).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tar_that_starts_like_a_rar_is_extracted_whole() {
+        let (d, no) = (tmpdir("tar-like-rar"), AtomicBool::new(false));
+        let (tar, out) = (d.join("photos.tar"), d.join("out"));
+        // unrar looks for a RAR anywhere in the file, so it would only extract the one in there.
+        for first in ["Rar!\x1a\x07notes.rar", "Rar!\x1a\x07", "Rar!\x1a\x07\x01"] {
+            let mut data = tar_member(first, SINGLE_RARS[0]);
+            data.extend(tar_member("separate.txt", b"separate"));
+            data.resize(data.len() + 1024, 0);
+            fs::write(&tar, data).unwrap();
+            for tool in ["", "7z", "unrar"] {
+                let Tools { sevenz, unrar, .. } = only_of(&for_rar(), tool);
+                let tools = Tools {
+                    sevenz,
+                    unrar,
+                    ..available_tools().clone()
+                };
+                fs::create_dir(&out).unwrap();
+                match extract_with(&tools, &tar, &out, &no) {
+                    Ok(at) => {
+                        assert_eq!(names(&at), [first, "separate.txt"], "{first:?}, {tool}");
+                        assert_eq!(fs::read(at.join(first)).unwrap(), SINGLE_RARS[0]);
+                    }
+                    // (if the name is all of the mark, it can't be told from a damaged RAR)
+                    Err(e) => {
+                        assert!(first.len() < 9, "{first:?}, {tool}: {e}");
+                        assert!(names(&out).is_empty());
+                    }
+                }
+                fs::remove_dir_all(&out).unwrap();
             }
         }
         fs::remove_dir_all(&d).unwrap();
