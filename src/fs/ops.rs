@@ -5886,6 +5886,15 @@ mod tests {
             remove_unfinished(&t.p("half"), file, drive);
             assert_eq!(read(&t.p("half")), "theirs", "{drive:?}");
             fs::remove_file(t.p("half")).unwrap();
+            // (where each name has a number of its own, that tells nothing)
+            let file = unfinished();
+            let date = file.metadata().unwrap().modified().unwrap();
+            write(&t.p("other"), "half");
+            let other = File::open(t.p("other")).unwrap();
+            other.set_modified(date).unwrap();
+            let is_there = still_there(&t.p("other"), &file, drive).is_some();
+            assert_eq!(is_there, drive == Drive::ByName);
+            fs::remove_file(t.p("half")).unwrap();
             remove_unfinished(&t.p("half"), unfinished(), drive);
             assert!(!t.p("half").exists(), "{drive:?}");
             fs::remove_file(t.p("ours")).unwrap();
