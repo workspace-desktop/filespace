@@ -542,7 +542,7 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     for (panel, size) in [("inspector-bottom", 250.), ("sidebar", 190.)] {
         crate::ui::chrome::set_panel_size(&ctx, panel, size);
     }
-    let mut slide = |name: &str| {
+    let field = |screen: &mut Screen, name: &str| {
         let bottom = crate::config::InspectorDock::Bottom;
         screen.app.cfg.inspector_dock = bottom;
         let Some(Popup::Options(options)) = &mut screen.app.popup else {
@@ -553,15 +553,21 @@ fn only_its_slider_changes_the_size_of_a_panel() {
         screen.frame(vec![]);
         screen.frame(vec![]);
         let texts = screen.frame(vec![]);
-        let (_, unit) = texts.iter().rfind(|(text, _)| text == " px").unwrap();
-        for step in click(*unit + vec2(60., 0.)) {
-            screen.frame(step);
-        }
+        texts.iter().rfind(|(text, _)| text == " px").unwrap().1
+    };
+    let sizes = |screen: &mut Screen| {
         for _ in 0..3 {
             screen.frame(vec![]);
         }
         let cfg = &screen.app.cfg;
         [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+    };
+    let mut slide = |name: &str| {
+        let unit = field(&mut screen, name);
+        for step in click(unit + vec2(60., 0.)) {
+            screen.frame(step);
+        }
+        sizes(&mut screen)
     };
     let [zoom, sidebar, inspector] = slide("Default icon size");
     assert_ne!(zoom, crate::config::Config::default().default_view.zoom);
@@ -572,4 +578,18 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     let [same, sidebar, still] = slide("Sidebar width");
     assert_eq!([same, still], [zoom, inspector]);
     assert_ne!(sidebar, 190.);
+    // or the number typed there, once it is complete
+    for (name, number) in [("Sidebar width", "240"), ("Inspector size", "280")] {
+        let unit = field(&mut screen, name);
+        for step in click(unit) {
+            screen.frame(step);
+        }
+        for digit in number.chars() {
+            screen.frame(vec![Event::Text(digit.into())]);
+            screen.frame(vec![]);
+        }
+        screen.frame(key(Key::Enter, Modifiers::NONE));
+        sizes(&mut screen);
+    }
+    assert_eq!(sizes(&mut screen), [zoom, 240., 280.]);
 }
