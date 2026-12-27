@@ -1059,32 +1059,45 @@ fn line_breaks(text: &str) -> Vec<(Range<usize>, String)> {
 
 /// What is in front of long words, written in such a way that a new text starts there for the viewer. If a
 /// text starts further right than its next lines and has a word there that is wider than the view, egui
-/// 0.36 moves all that follows out of view, unless that is its first word.
+/// 0.36 moves all that follows out of view, unless that is its first word. From the first long word on,
+/// each is a text of its own: the new ones start further right than the old one.
 fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    // (as many of the widest letters fill the narrowest view)
+    use unicode_segmentation::UnicodeSegmentation;
+    // (with the space after it; at the usual size, as many of the widest letters fill the narrowest view)
     const LONG: usize = 13;
     let mut spaces = vec![];
     // How much is open that is code, or that the viewer puts together again: links and names of pictures.
-    // And how much of what it writes into one line.
+    // And how many footnotes and definitions, which it starts with something else.
     let (mut open, mut lines) = (0, 0);
-    // Whether the next text starts at the left. It is right as it is, and a part of it wouldn't be.
+    // Whether the next text starts at the left. It is right as it is.
     let mut at_left = false;
+    // In a quote, items and cells don't have a place of their own.
+    let (mut quotes, mut is_item) = (0, false);
     for (event, range) in Parser::new_ext(text, SYNTAX).into_offset_iter() {
         let was_at_left = std::mem::take(&mut at_left);
+        let starts_item = std::mem::take(&mut is_item);
         match event {
-            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell)
-            | Event::HardBreak => at_left = lines == 0,
+            Event::Start(Tag::Heading { .. }) | Event::HardBreak => at_left = true,
+            Event::Start(Tag::TableCell) => at_left = quotes == 0,
+            Event::Start(Tag::Item) => (at_left, is_item) = (quotes == 0, true),
+            // (in front of the later ones in an item, there is a line break)
+            Event::Start(Tag::Paragraph) => at_left = was_at_left || lines == 0 && !starts_item,
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => at_left = was_at_left,
-            Event::Start(Tag::List(_) | Tag::FootnoteDefinition(_) | Tag::DefinitionList) => {
-                lines += 1;
-            }
-            Event::End(TagEnd::List(_) | TagEnd::FootnoteDefinition | TagEnd::DefinitionList) => {
-                lines -= 1;
-            }
+            Event::Start(Tag::FootnoteDefinition(_) | Tag::DefinitionList) => lines += 1,
+            Event::End(TagEnd::FootnoteDefinition | TagEnd::DefinitionList) => lines -= 1,
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => open += 1,
             Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => open -= 1,
-            Event::Text(words) if open == 0 && !was_at_left && text[range.clone()] == *words => {
+            // (each text is drawn from left to right after the one before)
+            Event::Text(words)
+                if open == 0
+                    && !was_at_left
+                    && text[range.clone()] == *words
+                    && !super::name_elision::rtl(&words) =>
+            {
+                let known = spaces.len();
                 // The character before the word, where it starts, and how long it is.
                 let (mut before, mut start, mut length) = (None, 0, 0);
                 let mut rest = words.char_indices().peekable();
@@ -1094,8 +1107,9 @@ fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
                     if next.is_some_and(|next| !can_break(c, next)) {
                         continue;
                     }
+                    // (one or two characters are never too wide)
                     if let Some(c) = before
-                        && length > LONG
+                        && (length > LONG || spaces.len() > known && length > 2)
                     {
                         let end = range.start + start;
                         let mut start = end - char::len_utf8(c);
@@ -1111,6 +1125,15 @@ fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
                     }
                     (before, start, length) = (Some(c), at + c.len_utf8(), 0);
                 }
+                // Several characters can be drawn as one, such as a flag. No text may start within them.
+                let mut starts = words.grapheme_indices(true).map(|(at, _)| range.start + at);
+                // (both are in order, and there is a word between two of the places)
+                let mut is_whole = |(place, _): &(Range<usize>, String)| {
+                    starts.any(|at| at == place.start) && starts.any(|at| at == place.end)
+                };
+                if !words.is_ascii() && !spaces[known..].iter().all(&mut is_whole) {
+                    spaces.truncate(known);
+                }
             }
             _ => {}
         }
@@ -1119,7 +1142,8 @@ fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
 }
 
 /// Whether egui 0.36 can start a new line between these (`RowBreakCandidates`), other than within a word
-/// that is wider than the view.
+/// that is wider than the view. It also could after a letter in front of a Chinese or Japanese character,
+/// but what is written out here is that letter, which would be torn from its word.
 fn can_break(c: char, next: char) -> bool {
     const NOT_AT_THE_START: &str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。.";
     let is_cjk = |c: char| {
@@ -1129,7 +1153,8 @@ fn can_break(c: char, next: char) -> bool {
     if c.is_whitespace() {
         return c != '\u{a0}' || is_cjk(next);
     }
-    is_cjk(c) && !NOT_AT_THE_START.contains(next) || !c.is_ascii_punctuation() && is_cjk(next)
+    let is_in_word = c.is_ascii_punctuation() || c.is_alphanumeric();
+    is_cjk(c) && !NOT_AT_THE_START.contains(next) || !is_in_word && is_cjk(next)
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -1642,6 +1667,10 @@ mod tests {
 
     /// The rows of text that a document has, and where they are in a view 400 wide.
     fn rows(text: &str) -> Vec<(String, egui::Rect)> {
+        rows_in(&egui::Context::default(), 400.0, text)
+    }
+
+    fn rows_in(ctx: &egui::Context, width: f32, text: &str) -> Vec<(String, egui::Rect)> {
         fn add(shape: &egui::Shape, rows: &mut Vec<(String, egui::Rect)>) {
             match shape {
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| add(shape, rows)),
@@ -1658,10 +1687,10 @@ mod tests {
                 _ => {}
             }
         }
-        let ctx = egui::Context::default();
-        let loader = Loader::install(&ctx);
-        let mut document = Document::new(&ctx, &loader, text, Origin::Folder(Path::new("/")));
-        let shapes = shapes(&ctx, 3_000.0, 0.0, |ui| {
+        let loader = Loader::install(ctx);
+        let mut document = Document::new(ctx, &loader, text, Origin::Folder(Path::new("/")));
+        let shapes = shapes(ctx, 3_000.0, 0.0, |ui| {
+            ui.set_max_width(width);
             document.lay_out(ui, "x");
         });
         let mut rows = vec![];
@@ -2395,6 +2424,9 @@ mod tests {
             format!(
                 "*Some* words\\\\ {long} and more words after it, some of them in the next line"
             ),
+            // (cells and items are different in a quote)
+            format!("> |a|b|\n> |-|-|\n> |some name|see https://example.test/ {long} and more|"),
+            format!("> - some words https://example.test/ {long} and more words after it"),
             // These start at the left, where it is right as it is.
             format!("Some words https://example.test/ {long} and more words after it"),
             format!("**Some words https://example.test/ {long}** and more words after it"),
@@ -2403,6 +2435,20 @@ mod tests {
             assert!(rows.iter().all(|(_, at)| at.left() >= 0.0), "{rows:?}");
             let shown = rows.into_iter().map(|(text, _)| text).collect::<String>();
             assert!(shown.contains(&long), "{shown}");
+        }
+        // With large letters, shorter words are too wide as well.
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style
+                .text_styles
+                .get_mut(&egui::TextStyle::Body)
+                .unwrap()
+                .size = 24.0;
+        });
+        for before in ["- ", "- one\n\n  ", "1. - ", "**W** ", "- *W* "] {
+            let text = format!("{before}WWWW iiiiiiiiiiiiii WWWWWWWWWWWW iiii WWWWWWWWWWWW");
+            let rows = rows_in(&ctx, 225.0, &text);
+            assert!(rows.iter().all(|(_, at)| at.left() >= 0.0), "{rows:?}");
         }
     }
 
@@ -2486,13 +2532,31 @@ mod tests {
             ("*-* one two-words short-ones", None),
             ("*-* one twelve-chars言葉", None),
             ("*-* one twelve-chars two", None),
+            ("> one\n\n- two a-word-that-is-too-long", None),
+            // (nor within a flag, or a letter with its accent)
+            ("*-* \u{1f1e9}\u{1f1ea}言.a-word-that-is-too-long", None),
+            ("*-* one \u{301}a-word-that-is-too-long two-words", None),
+            ("*-* ❤\u{fe0f}言.a-word-that-is-too-long", None),
+            ("**x**❤\u{fe0f}言.a-word-that-is-too-long", None),
+            // (nor within a word)
+            ("**x**hello言.a-word-that-is-too-long", None),
+            (
+                "*-* one hello言.a-word-that-is-too-long",
+                Some("*-* one&#32;hello言.a-word-that-is-too-long"),
+            ),
+            // The order would be another one.
+            ("*-* one לא a-word-that-is-too-long", None),
             (
                 "*-* one 言.言.言.言.言.言.言.言",
                 Some("*-* one&#32;言.言.言.言.言.言.言.言"),
             ),
             (
                 "*-* one thirteen-char two",
-                Some("*-* one&#32;thirteen-char two"),
+                Some("*-* one&#32;thirteen-char&#32;two"),
+            ),
+            (
+                "*-* one two a-word-that-is-too-long a 言葉 four 言 five",
+                Some("*-* one two&#32;a-word-that-is-too-long a 言葉&#32;four 言&#32;five"),
             ),
             (
                 "*-* one\u{2009}a-word-that-is-too-long言葉a-word-that-is-too-long",
@@ -2517,8 +2581,36 @@ mod tests {
                 Some("one a-word-that-is-too-long\ntwo&#32;a-word-that-is-too-long"),
             ),
             (
-                "- one a-word-that-is-too-long\n\ntwo a-word-that-is-too-long",
-                Some("- one&#32;a-word-that-is-too-long\n\ntwo a-word-that-is-too-long"),
+                "- one a-word-that-is-too-long\n- [ ] two a-word-that-is-too-long\n- - *three a-word-that-is-too-long*",
+                Some(
+                    "- one a-word-that-is-too-long\n- [ ] two&#32;a-word-that-is-too-long\n- - *three a-word-that-is-too-long*",
+                ),
+            ),
+            (
+                "> - one a-word-that-is-too-long\n> - two\n>\n>   three a-word-that-is-too-long",
+                Some(
+                    "> - one&#32;a-word-that-is-too-long\n> - two\n>\n>   #\n>   #\n>   three a-word-that-is-too-long",
+                ),
+            ),
+            (
+                "> - one a-word-that-is-too-long\n>\n> two a-word-that-is-too-long",
+                Some("> - one&#32;a-word-that-is-too-long\n>\n> two a-word-that-is-too-long"),
+            ),
+            (
+                "> - one a-word-that-is-too-long\n>\n> - two a-word-that-is-too-long",
+                Some("> - one&#32;a-word-that-is-too-long\n>\n> - two&#32;a-word-that-is-too-long"),
+            ),
+            (
+                "|one|two|\n|-|-|\n|three|four a-word-that-is-too-long|",
+                None,
+            ),
+            (
+                "> |one|two|\n> |-|-|\n> |three|four a-word-that-is-too-long|",
+                Some("> |one|two|\n> |-|-|\n> |three|four&#32;a-word-that-is-too-long|"),
+            ),
+            (
+                "- one\n\n  two a-word-that-is-too-long",
+                Some("- one\n\n  #\n  #\n  two a-word-that-is-too-long"),
             ),
             (
                 "one[^1]\n\n[^1]: one a-word-that-is-too-long",
@@ -2545,17 +2637,17 @@ mod tests {
             ),
             // Where that would be the start of an emphasis or an address, the rest still helps.
             (
-                "- one * a-word-that-is-too-long* two\n\n  three",
-                Some("- one * a-word-that-is-too-long* two\n\n  #\n  #\n  three"),
+                "- *-* one * a-word-that-is-too-long* two\n\n  three",
+                Some("- *-* one * a-word-that-is-too-long* two\n\n  #\n  #\n  three"),
             ),
             (
-                "- one<two:three, a-word-that-is-too-long>\n\n  four",
-                Some("- one<two:three, a-word-that-is-too-long>\n\n  #\n  #\n  four"),
+                "- *-* one<two:three, a-word-that-is-too-long>\n\n  four",
+                Some("- *-* one<two:three, a-word-that-is-too-long>\n\n  #\n  #\n  four"),
             ),
             // The same where a break would end the list.
             (
-                "- one a-word-that-is-too-long\n\n  [x]: y\n two",
-                Some("- one&#32;a-word-that-is-too-long\n\n  [x]: y\n two"),
+                "- *-* one a-word-that-is-too-long\n\n  [x]: y\n two",
+                Some("- *-* one&#32;a-word-that-is-too-long\n\n  [x]: y\n two"),
             ),
         ] {
             assert_eq!(for_viewer(text).as_deref(), better, "{text:?}");

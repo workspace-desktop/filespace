@@ -78,8 +78,7 @@ First public version (0.1.0), not yet tagged.
 - Media files can no longer make the playback process connect to the web by themselves.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - In a list of a Markdown file, each paragraph starts on a new line, and what comes after a code block
-  can be seen. A long web address no longer moves the text after it out of view, unless it is code or
-  part of the text of a link.
+  can be seen. And in most places, a long web address no longer moves the text after it out of view.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C

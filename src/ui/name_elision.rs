@@ -19,7 +19,7 @@ pub(super) fn stem_end(name: &str) -> usize {
         .map_or(dot, |(i, _)| i)
 }
 
-fn rtl(name: &str) -> bool {
+pub(super) fn rtl(name: &str) -> bool {
     use BidiClass::*;
     !name.is_ascii()
         && name
