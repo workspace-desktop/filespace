@@ -1096,7 +1096,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
         let waits = views::behind_dialog(ui);
-        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // (it can still be open while another field has the keyboard, also one of another panel)
+        let has_keys = !waits && (first || !views::other_field_has_keyboard(ui.ctx(), id));
+        let escape = has_keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         // (before it is drawn, so that it gets what is typed in this frame)
         if first {
             let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
@@ -1109,7 +1111,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .desired_width(area.width() - 20.)
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
-        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = has_keys && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }

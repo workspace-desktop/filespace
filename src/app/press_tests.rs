@@ -1126,6 +1126,80 @@ fn the_menu_of_a_narrow_panel_goes_back() {
     }
 }
 
+/// A path that is still being typed in one panel doesn't take the keys that are for a field in another.
+#[test]
+fn a_path_in_another_panel_takes_no_keys() {
+    let Some(profile) = own_profile("a_path_in_another_panel_takes_no_keys") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::SplitRight);
+    screen.shows(&[&inner]);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let list = |id| ctx.read_response(egui::Id::new(("types", id))).is_some();
+    // (one frame after the other field has opened, and after some more)
+    for (again, frames) in [(false, 0), (false, 3), (true, 0), (true, 3)] {
+        screen.again = again;
+        for (field, pressed) in [
+            (CommandId::TypeFilter, Key::Enter),
+            (CommandId::TypeFilter, Key::Escape),
+            (CommandId::Filter, Key::Enter),
+            (CommandId::Filter, Key::Escape),
+        ] {
+            // once from the right panel to the left one, and once the other way around
+            for _ in 0..2 {
+                let case = format!("{again} {frames} {} {pressed:?}", field.label());
+                screen.frame(key(Key::L, ctrl));
+                screen.frame(vec![Event::Text(inner.display().to_string())]);
+                let typed = screen.app.ws.tab().id;
+                screen.frame(key(Key::F6, Modifiers::NONE));
+                let other = screen.app.ws.tab().id;
+                assert_ne!(typed, other);
+                screen.app.run(&ctx, field);
+                (0..=frames).for_each(|_| drop(screen.frame(vec![])));
+                assert_eq!(list(other), field == CommandId::TypeFilter, "{case}");
+                screen.frame(key(pressed, Modifiers::NONE));
+                (0..3).for_each(|_| drop(screen.frame(vec![])));
+                let tab = screen.app.tab_mut(typed).unwrap();
+                assert_eq!(tab.location, dir, "{case}");
+                let path = tab.location_edit.clone().unwrap_or_default().0;
+                assert_eq!(path, inner.display().to_string(), "{case}");
+                if pressed == Key::Escape {
+                    assert!(!list(other), "{case}");
+                } else {
+                    screen.frame(key(Key::Escape, Modifiers::NONE));
+                    (0..3).for_each(|_| drop(screen.frame(vec![])));
+                }
+                // then they are for the path again, back in its panel
+                screen.frame(key(Key::F6, Modifiers::NONE));
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+                let tab = screen.app.tab_mut(typed).unwrap();
+                assert!(tab.location_edit.is_none(), "{case}");
+                screen.frame(key(Key::F6, Modifiers::NONE));
+            }
+        }
+        // A path that has just opened takes them from the field that had the keyboard until then.
+        for events in [
+            vec![key(Key::L, ctrl), key(Key::Escape, Modifiers::NONE)],
+            vec![[key(Key::L, ctrl), key(Key::Escape, Modifiers::NONE)].concat()],
+        ] {
+            screen.app.run(&ctx, CommandId::Filter);
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            assert!(ctx.text_edit_focused());
+            events
+                .into_iter()
+                .for_each(|events| drop(screen.frame(events)));
+            screen.frame(vec![]);
+            assert!(screen.app.ws.tab().location_edit.is_none(), "{again}");
+        }
+    }
+}
+
 /// The keys right after those that open a text field are for it, not for the files.
 #[test]
 fn a_key_after_those_for_a_field_is_typed_there() {

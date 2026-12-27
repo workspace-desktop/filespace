@@ -685,7 +685,8 @@ pub fn behind_dialog(ui: &Ui) -> bool {
 #[derive(Clone, Default)]
 struct Typing {
     field: Option<Id>,
-    /// The one that had it at the start of the frame, for a dialog that comes in the same one.
+    /// The one that had it at the start of the frame, for a dialog that comes in the same one, and also
+    /// if Escape has just taken it away.
     before: Option<Id>,
     /// Only while a dialog is open.
     state: Option<egui::text_edit::TextEditState>,
@@ -754,6 +755,7 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 state.store(ctx, id);
             }
         } else {
+            typing.before = typing.field;
             typing.field = field_with_keyboard(ctx);
         }
         // The arrow keys are for the text, unlike Tab. egui only knows that once the field had the
@@ -781,6 +783,12 @@ pub fn lost_keyboard(ui: &Ui, field: &Response) -> bool {
     // (`Response::has_focus` also says no while another window has the keyboard)
     let has_it = ui.memory(|m| m.has_focus(field.id));
     !behind_dialog(ui) && (field.lost_focus() || had_it && !has_it)
+}
+
+/// Is another text field the one that gets the keys of this frame, Escape included?
+pub fn other_field_has_keyboard(ctx: &egui::Context, field: Id) -> bool {
+    let typing = typing(ctx);
+    typing.field.or(typing.before).is_some_and(|id| id != field)
 }
 
 /// Remember which text field has the keyboard. Call this after the panels, where a click or a key
