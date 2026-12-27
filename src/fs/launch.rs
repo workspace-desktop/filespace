@@ -2645,6 +2645,14 @@ mod tests {
         lock(&db.xdg_defaults).insert("x/book".into(), Some("z.desktop".into()));
         assert_eq!(ids(&db, "x/book"), "");
         db.mimeapps.removed.clear();
+        // (which also counts for a later look)
+        db.mimeapps
+            .removed
+            .insert("x/zip".into(), ["u.desktop".to_owned()].into());
+        let later = compute_apps_for_mime(&db, "a/b", &["x/book".into()]);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].id, "t.desktop");
+        db.mimeapps.removed.clear();
         // or that other programs take, if it is one of these
         db.names.insert("x/zip".into(), s(&["x/zip"]));
         for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
