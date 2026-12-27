@@ -816,6 +816,10 @@ fn with_metrics(mut t: Theme, cfg: &Config, desktop: &DesktopSettings, fs: f32) 
             Some(shell) if cfg.match_workspace => shell.theme_in(t.dark, accent),
             _ => Theme::system(t.dark, accent),
         };
+        // Signs for folders look like their icons.
+        if let Some([light, deep, ..]) = cfg.folder_icons.colors(t.accent) {
+            t.folder = if t.dark { light } else { deep };
+        }
     }
     if !cfg.rounded_corners {
         (t.corner_radius, t.menu_radius, t.dialog_radius, t.rounding) = (0, 0, 0, 0.0);
@@ -890,6 +894,39 @@ pub fn double_click_time(ctx: &egui::Context) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signs_for_folders_have_the_color_of_the_folder_icons() {
+        use crate::shell_theme::contrast;
+        use crate::ui::folder_icon::FolderIcons;
+
+        let desktop = DesktopSettings {
+            accent: [0xed, 0x5b, 0x00],
+            ..Default::default()
+        };
+        for folder_icons in FolderIcons::ALL {
+            let cfg = Config {
+                folder_icons,
+                ..Default::default()
+            };
+            for dark in [true, false] {
+                let t = with_metrics(find_scheme(SYSTEM_SCHEME, dark), &cfg, &desktop, 13.0);
+                match folder_icons.colors(t.accent) {
+                    Some([light, deep, ..]) => {
+                        assert_eq!(t.folder, if dark { light } else { deep });
+                        let seen = contrast(t.folder, t.surface);
+                        assert!(seen >= 3.0, "{folder_icons:?}, dark {dark}: {seen}");
+                    }
+                    None => assert_eq!(t.folder, Theme::system(dark, t.accent).folder),
+                }
+            }
+            // The others have a color of their own for them.
+            for own in [Theme::midnight(), Theme::paper()] {
+                let folder = own.folder;
+                assert_eq!(with_metrics(own, &cfg, &desktop, 13.0).folder, folder);
+            }
+        }
+    }
 
     #[test]
     fn hex_parsing() {

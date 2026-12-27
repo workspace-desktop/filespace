@@ -16,8 +16,8 @@ use crate::commands::CommandId;
 use crate::ui::{Shared, Theme, menu, presses};
 use egui::viewport::ResizeDirection;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, PanelState, Rect, Response, Sense,
-    Stroke, StrokeKind, Ui, ViewportCommand, pos2, vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, PanelState, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2, vec2,
 };
 use egui_phosphor::regular as ph;
 use std::sync::OnceLock;
@@ -600,6 +600,19 @@ pub enum Dock {
     Bottom,
 }
 
+/// Where a line belongs that is at `line` and is dragged: it keeps its distance to the pointer, so a
+/// press beside it doesn't move it yet.
+pub fn dragged_line(ui: &Ui, resp: &Response, line: Pos2) -> Option<Pos2> {
+    let pointer = resp.interact_pointer_pos().filter(|_| resp.dragged())?;
+    let id = resp.id.with("distance");
+    ui.data_mut(|d| {
+        if resp.drag_started() {
+            d.insert_temp(id, line - pointer);
+        }
+        Some(pointer + d.get_temp::<Vec2>(id)?)
+    })
+}
+
 /// The inner edge of a docked egui panel, to drag from both sides of the line. egui has a
 /// handle of its own, but everything drawn after the panel lies on top of that.
 ///
@@ -638,12 +651,12 @@ pub fn panel_edge(ui: &Ui, theme: &Theme, panel: &str, dock: Dock, reach: [f32; 
     } else {
         ui.painter().vline(line, rect.y_range(), stroke);
     }
-    if let Some(pointer) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+    if let Some(to) = dragged_line(ui, &resp, pos2(line, line)) {
         // The panel keeps this within its limits when it is drawn next.
         match dock {
-            Dock::Left => rect.max.x = pointer.x.max(rect.min.x),
-            Dock::Right => rect.min.x = pointer.x.min(rect.max.x),
-            Dock::Bottom => rect.min.y = pointer.y.min(rect.max.y),
+            Dock::Left => rect.max.x = to.x.max(rect.min.x),
+            Dock::Right => rect.min.x = to.x.min(rect.max.x),
+            Dock::Bottom => rect.min.y = to.y.min(rect.max.y),
         }
         ui.ctx().data_mut(|d| d.insert_persisted(id, state));
         ui.ctx().request_repaint();
@@ -748,8 +761,8 @@ mod tests {
     fn a_panel_edge_can_be_dragged_from_both_sides() {
         let theme = Theme::system(true, Color32::BLUE);
         for (dock, from, by, size, least) in [
-            (Dock::Left, pos2(199.0, 200.0), vec2(50.0, 9.0), 249.0, 0.0),
-            (Dock::Left, pos2(204.0, 200.0), vec2(-50.0, 0.0), 154.0, 0.0),
+            (Dock::Left, pos2(199.0, 200.0), vec2(50.0, 9.0), 250.0, 0.0),
+            (Dock::Left, pos2(204.0, 200.0), vec2(-50.0, 0.0), 150.0, 0.0),
             (
                 Dock::Left,
                 pos2(200.0, 200.0),
@@ -761,7 +774,7 @@ mod tests {
                 Dock::Right,
                 pos2(401.0, 200.0),
                 vec2(-50.0, 0.0),
-                249.0,
+                250.0,
                 0.0,
             ),
             (
@@ -782,14 +795,14 @@ mod tests {
                 Dock::Bottom,
                 pos2(300.0, 197.0),
                 vec2(0.0, -50.0),
-                253.0,
+                250.0,
                 0.0,
             ),
             (
                 Dock::Bottom,
                 pos2(300.0, 203.0),
                 vec2(9.0, 50.0),
-                147.0,
+                150.0,
                 0.0,
             ),
             (

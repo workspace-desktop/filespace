@@ -117,6 +117,15 @@ impl BrowserColumn {
     }
 }
 
+/// A field to type in that a command opens.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Field {
+    Path,
+    Filter,
+    /// The list of file types below the files.
+    Types,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LastClick {
     /// An item, or `..` for the background.
@@ -143,6 +152,8 @@ pub struct Tab {
     pub query: Query,
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
+    /// Open the list of file types below the files.
+    pub open_types: bool,
     pub location_edit: Option<(String, bool)>,
     pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
@@ -206,6 +217,15 @@ pub struct NavNeighbors {
 }
 
 impl Tab {
+    /// Give the keyboard to this field in the next frame. A path that is still being typed ends with
+    /// that, as with a click elsewhere: it must not take the keys that are for the other field.
+    pub fn type_in(&mut self, field: Field) {
+        self.focus_filter = field == Field::Filter;
+        self.open_types = field == Field::Types;
+        let path = || (self.location.display().to_string(), true);
+        self.location_edit = (field == Field::Path).then(path);
+    }
+
     pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
         if crate::fs::recent::is_recent(&location) {
             prefs.mode = crate::model::ViewMode::Grid;
@@ -228,6 +248,7 @@ impl Tab {
             prefs_dirty: false,
             query: Query::default(),
             focus_filter: false,
+            open_types: false,
             location_edit: None,
             new_files: Default::default(),
             listing: Listing::default(),

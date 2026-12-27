@@ -112,6 +112,19 @@ First public version (0.1.0), not yet tagged.
   copy their paths. Before, only the menu did.
 - While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the
   selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
+- A damaged `file://` address on the command line no longer ends Cockpit.
+- On a Workspace desktop whose windows are light, Cockpit is light as well.
+- In a narrow panel, the buttons above and below the files no longer cover each other. Those that
+  don't fit are left out; the view button and the panel menu are always there.
+- In a narrow path bar, Home shrinks to its icon before the names of folders are cut off.
+- In Columns, the chosen file stays in view in a long folder.
+- Previews of texts, bytes and folders in the Inspector use the whole height. The last lines of a
+  short text were only there after scrolling.
+- For a folder, the Inspector counts the files and folders that it lists, and says how many are hidden.
+- Filter By Type (Ctrl+Shift+F) opens the list of file types. It only went to the filter box. The
+  panel menu has it as well.
+- With the System color scheme, the small signs for folders have the color of the folder icons.
+- The usual tracker modules have the music icon, `.mod` as well. `go.mod` has the one for Go.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
 - On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),

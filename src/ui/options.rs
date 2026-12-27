@@ -1412,6 +1412,8 @@ fn setting_row(ui: &mut Ui, d: &SettingDef, cfg: &mut Config, theme: &Theme) {
                             // isn't complete yet must not change)
                             egui::Slider::new(&mut v, *min..=*max)
                                 .step_by(*step)
+                                // (or it already rounds what it shows)
+                                .clamping(egui::SliderClamping::Edits)
                                 .suffix(*suffix)
                                 .update_while_editing(false),
                         );

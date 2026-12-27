@@ -99,7 +99,7 @@ fn show_node(ui: &mut egui::Ui, node: &mut SplitNode, rect: Rect, cx: &mut Ctx, 
             if resp.hovered() || resp.dragged() {
                 ui.ctx().set_cursor_icon(cursor);
             }
-            if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
+            if let Some(p) = crate::ui::chrome::dragged_line(ui, &resp, div.center()) {
                 *ratio = ratio_from_pointer(rect, axis, p, DIVIDER, MIN_PANEL);
             }
             if resp.double_clicked() {
@@ -373,7 +373,7 @@ pub fn split_rects(rect: Rect, axis: Axis, ratio: f32, divider: f32) -> (Rect, R
     }
 }
 
-/// Ratio that puts the divider's center under the pointer, clamped to the minimum sizes.
+/// Ratio that puts the divider's center at `p`, clamped to the minimum sizes.
 pub fn ratio_from_pointer(rect: Rect, axis: Axis, p: Pos2, divider: f32, min: f32) -> f32 {
     let avail = (extent(rect, axis) - divider).max(1.0);
     let offset = match axis {
@@ -584,28 +584,33 @@ mod tests {
         let div_id = Id::new("cockpit-divider")
             .with(first_leaf(&a).0)
             .with(first_leaf(&b).0);
-        let div_rect = ctx
-            .read_response(div_id)
-            .map(|r| r.rect)
-            .expect("divider response");
-        let start = div_rect.center();
-        let end = start + egui::vec2(120.0, 0.0);
+        let center = || ctx.read_response(div_id).unwrap().rect.center();
         let press = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
             pressed,
             modifiers: Default::default(),
         };
-        let steps = vec![
-            vec![Event::PointerMoved(start)],
-            vec![press(start, true)],
-            vec![Event::PointerMoved(start + egui::vec2(40.0, 0.0))],
-            vec![Event::PointerMoved(end)],
-            vec![press(end, false)],
-        ];
-        for ev in steps {
-            t += 0.05;
-            frame(ev, t, &mut ws, &mut insp, &mut actions);
+        for dx in [0.0, 120.0] {
+            let before = center();
+            // (beside its middle)
+            let start = before + egui::vec2(3.0, 0.0);
+            let end = start + egui::vec2(dx, 0.0);
+            let steps = vec![
+                vec![Event::PointerMoved(start)],
+                vec![press(start, true)],
+                vec![Event::PointerMoved(start + egui::vec2(dx / 3.0, 0.0))],
+                vec![Event::PointerMoved(end)],
+                vec![press(end, false)],
+                vec![],
+                vec![],
+            ];
+            for ev in steps {
+                t += 0.05;
+                frame(ev, t, &mut ws, &mut insp, &mut actions);
+            }
+            let moved = center() - before;
+            assert!((moved.x - dx).abs() < 1.0, "{dx}: {moved}");
         }
         let SplitNode::Split { ratio: r1, .. } = ws.root.clone() else {
             panic!()
@@ -747,6 +752,136 @@ mod tests {
             |a| matches!(a, Action::Navigate { path, .. } if path == std::path::Path::new("/tmp"))
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However narrow a panel gets, its buttons stay beside each other and inside it, and the path
+    /// names the folder as long as there is room.
+    #[test]
+    fn what_is_above_and_below_the_files_fits_into_a_narrow_panel() {
+        use crate::config::{Config, UserData};
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::ui::theme::apply(&ctx, &Default::default(), &Default::default());
+        let user = UserData::default();
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let clipboard = crate::fs::clipboard::FileClipboard::default();
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 16);
+        let above = [
+            "hdr_back", "hdr_fwd", "hdr_up", "hdr_hist", "hdr_view", "hdr_star", "hdr_menu",
+        ];
+        let below = ["filter", "f_expand", "f_types", "f_folders", "f_files"];
+        let (no, cut, all) = (None, Some(false), Some(true));
+        // of the path, in ever wider panels
+        let long = [
+            [no, no, no, no],
+            [no, no, no, cut],
+            [no, no, no, all],
+            [no, no, all, all],
+            [no, all, all, all],
+            [all, all, all, all],
+        ];
+        let mut short = long[..5].to_vec();
+        short[4] = [all, no, all, all];
+        let mut whole_from = Vec::new();
+        for (compact_paths, expected) in [(false, long.to_vec()), (true, short)] {
+            let cfg = Config {
+                compact_paths,
+                show_sidebar: false,
+                show_inspector: false,
+                ..Config::default()
+            };
+            let folder = ::dirs::home_dir().unwrap().join("Shared/Pictures/Iceland");
+            let mut ws = crate::workspace::Workspace::new(folder, Default::default());
+            let tab = ws.tab().id;
+            let (mut before, mut paths) = (0, Vec::new());
+            for width in (MIN_PANEL as usize..400).chain((400..700).step_by(4)) {
+                let width = width as f32;
+                let mut shapes = Vec::new();
+                // What was shown a frame ago still counts, so the first one is only for the width.
+                for _ in 0..2 {
+                    let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 500.0));
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let (mut popup, mut actions) = (None, Vec::new());
+                        let mut sh = Shared {
+                            cfg: &cfg,
+                            user: &user,
+                            theme: &theme,
+                            dirs: &dirs,
+                            clipboard: &clipboard,
+                            templates: &[],
+                            mounts: &[],
+                            places: &[],
+                            assets: &mut assets,
+                            actions: &mut actions,
+                            open_popup: &mut popup,
+                            focused_panel: ws.focused,
+                        };
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(ui, |ui| show(ui, &mut ws, &mut sh));
+                    });
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                }
+
+                let mut n = 0;
+                for row in [&above[..], &below] {
+                    let place = |name: &&'static str| {
+                        let shown = ctx.read_response(egui::Id::new((*name, tab)))?;
+                        Some((shown.rect.x_range(), *name))
+                    };
+                    let mut row: Vec<_> = row.iter().filter_map(place).collect();
+                    row.sort_by(|a, b| a.0.min.total_cmp(&b.0.min));
+                    n += row.len();
+                    let mut end = 0.0;
+                    for (at, name) in &row {
+                        assert!(at.min >= end, "{name} covers another at {width}: {row:?}");
+                        end = at.max;
+                    }
+                    assert!(end <= width, "at {width}: {row:?}");
+                    for name in ["hdr_up", "hdr_view", "hdr_menu", "filter"] {
+                        let is_there = row.iter().any(|(_, shown)| *shown == name);
+                        assert_eq!(is_there, above.contains(&name) == (row[0].1 != "filter"));
+                    }
+                }
+                // and nothing of the path can be clicked beyond its end
+                let view = ctx.read_response(egui::Id::new(("hdr_view", tab))).unwrap();
+                let names = (0..9).map(|i| egui::Id::new(("crumb", tab, i)));
+                for id in names.chain([egui::Id::new(("crumb_ell", tab))]) {
+                    let part = ctx.read_response(id).map(|r| r.interact_rect);
+                    let covers = part.is_some_and(|part| part.intersects(view.rect));
+                    assert!(!covers, "{part:?} at {width}");
+                }
+                assert!(n >= before, "a wider panel has room for as much: {width}");
+                before = n;
+
+                let whole = |name: &str| {
+                    shapes.iter().find_map(|shape| match &shape.shape {
+                        // The tab above has the folder's name as well.
+                        egui::Shape::Text(text) if text.pos.y > TAB_STRIP_H => {
+                            (text.galley.text() == name).then_some(!text.galley.elided)
+                        }
+                        _ => None,
+                    })
+                };
+                let path = ["Home", "Shared", "Pictures", "Iceland"].map(whole);
+                if paths.last() != Some(&path) {
+                    paths.push(path);
+                    if path[0] == all {
+                        whole_from.push(width);
+                    }
+                }
+            }
+            assert_eq!(before, above.len() + below.len());
+            assert_eq!(paths, expected, "compact paths: {compact_paths}");
+        }
+        // Names that are never shown need no room.
+        assert!(whole_from[1] < whole_from[0], "{whole_from:?}");
     }
 
     /// The top tab strip is the window header: dragging empty space starts a window move,

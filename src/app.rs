@@ -15,7 +15,7 @@ use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
 use crate::ui::{self, Popup, Shared, Theme};
-use crate::workspace::{Axis, Destination, PanelId, Tab, TabId, Workspace};
+use crate::workspace::{Axis, Destination, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -860,8 +860,7 @@ impl CockpitApp {
             }
             GoTo => {
                 if self.egui_fonts && !self.cfg.breadcrumb_popup {
-                    let t = self.ws.tab_mut();
-                    t.location_edit = Some((t.location.display().to_string(), true));
+                    self.ws.tab_mut().type_in(Field::Path);
                 } else { self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir()))); }
             },
             OpenItem => {
@@ -1178,15 +1177,17 @@ impl CockpitApp {
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
-            Filter => self.ws.tab_mut().focus_filter = true,
+            Filter => self.ws.tab_mut().type_in(Field::Filter),
             ToggleExpand => {
                 let t = self.ws.tab_mut();
                 t.query.flatten = !t.query.flatten;
-                t.focus_filter = t.query.flatten;
+                if t.query.flatten {
+                    t.type_in(Field::Filter);
+                }
                 let id = t.id;
                 self.load_tab(id);
             }
-            TypeFilter => self.ws.tab_mut().focus_filter = true,
+            TypeFilter => self.ws.tab_mut().type_in(Field::Types),
             ClearFilter => {
                 let t = self.ws.tab_mut();
                 let was_flat = t.query.flatten;
@@ -1666,14 +1667,7 @@ impl CockpitApp {
             Action::Reorder { tab, paths, before } => self.reorder(tab, paths, before),
             Action::Run(id) => self.run(ctx, id),
             Action::RunOnFiles(id) => {
-                let tab = self.ws.tab();
-                // (the last two are about to take it)
-                let taken = self.dialog_open(ctx)
-                    || ctx.text_edit_focused()
-                    || tab.rename.is_some()
-                    || tab.focus_filter
-                    || matches!(tab.location_edit, Some((_, true)));
-                if !taken {
+                if !self.dialog_open(ctx) && !self.typing(ctx) {
                     self.run(ctx, id);
                 }
             }
@@ -2579,6 +2573,16 @@ impl CockpitApp {
             || !ctx.memory(|m| m.is_above_modal_layer(egui::LayerId::background()))
     }
 
+    /// Is the keyboard for a text field, or for one that a command has just opened?
+    fn typing(&self, ctx: &egui::Context) -> bool {
+        let tab = self.ws.tab();
+        ctx.text_edit_focused()
+            || tab.rename.is_some()
+            || tab.focus_filter
+            || tab.open_types
+            || matches!(tab.location_edit, Some((_, true)))
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context) {
         ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
@@ -2591,7 +2595,7 @@ impl CockpitApp {
         }
         // While typing (filter box, inline rename, any text field) only a few global
         // commands fire; everything else belongs to the text field (design doc 6.4/6.9).
-        let restricted = ctx.text_edit_focused() || self.ws.tab().rename.is_some();
+        let restricted = self.typing(ctx);
         let trim_widget_focused = self.inspector.trimming() && ctx.egui_wants_keyboard_input();
         // Selected text is copied instead, for example in the Inspector. egui does so for Ctrl+X
         // too.
@@ -2697,7 +2701,7 @@ impl CockpitApp {
             }
             let t = self.ws.tab_mut();
             t.query.text.push_str(&typed);
-            t.focus_filter = true;
+            t.type_in(Field::Filter);
             t.visible_dirty = true;
         }
     }
@@ -3508,7 +3512,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
-        if self.dialog_open(&ctx) {
+        // (what comes after the keys for the list of file types is typed into its search)
+        let types = ui::panel::type_search_id(self.ws.tab().id);
+        if self.dialog_open(&ctx) && !ctx.memory(|m| m.has_focus(types)) {
             ui::presses::forget(&ctx);
         }
 

@@ -99,7 +99,9 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
     let active = tab.column_ancestors.len();
     let row_h = env.row_h;
     let height = ui.available_height();
-    let page = ((height - 30.) / row_h).max(1.) as usize;
+    // The rows have gaps between them.
+    let step = row_h + ui.spacing().item_spacing.y;
+    let page = ((height - 30.) / step).max(1.) as usize;
     if keyboard_allowed(ui, tab, env.focused) {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
             sh.run(CommandId::GoUp);
@@ -152,7 +154,7 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                     .position(|e| tab.cursor.as_ref() == Some(&e.path))
                             {
                                 scroll = scroll.vertical_scroll_offset(
-                                    (row as f32 * row_h - (height - 35.) / 2.).max(0.),
+                                    (row as f32 * step - (height - 35.) / 2.).max(0.),
                                 );
                                 tab.scroll_to_cursor = false;
                             }

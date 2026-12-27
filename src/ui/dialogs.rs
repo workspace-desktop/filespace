@@ -172,6 +172,14 @@ pub(super) fn accent_button(
         .min_size(vec2(84.0, 26.0))
 }
 
+/// The buttons at the end of a dialog, from the right. The row is only as high as they are: if it
+/// took all that is left, the dialog would stay almost as high as the one before it.
+pub(super) fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let size = vec2(ui.available_width(), 26.0);
+    let layout = egui::Layout::right_to_left(egui::Align::Center);
+    ui.allocate_ui_with_layout(size, layout, add);
+}
+
 // ------------------------------------------------------------------ Confirm / Message
 
 fn is_destructive(title: &str, then: &Action) -> bool {
@@ -217,7 +225,7 @@ fn confirm(
                 ui.label(RichText::new("Waiting for the drive to answer…").color(theme.text_dim));
             }
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 let label = title
                     .split_whitespace()
                     .next()
@@ -354,7 +362,7 @@ fn run_or_open(
         }
         ui.checkbox(remember, RUN_UNASKED);
         ui.add_space(14.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             // (it can't get the focus, so no key reaches it)
             let run = accent_button("Run", theme.error, egui::Color32::WHITE);
             if palette::answered(&ui.add(run.sense(egui::Sense::CLICK))) {
@@ -395,7 +403,7 @@ fn message_box(ctx: &egui::Context, sh: &mut Shared, title: &str, message: &str)
             title_row(ui, &theme, ph::INFO, title, theme.accent);
             ui.label(RichText::new(message).color(theme.text));
             ui.add_space(14.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            button_row(ui, |ui| {
                 if ui
                     .add(accent_button("OK", theme.accent, theme.on_accent))
                     .clicked()
@@ -519,7 +527,7 @@ fn prompt(
             }
         }
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             let label = if matches!(kind, PromptKind::SaveLayout) {
                 "Save"
             } else {
@@ -702,7 +710,7 @@ fn compress(
             }
         }
         ui.add_space(8.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             if ui
                 .add_enabled(
                     valid.is_ok(),
@@ -1093,7 +1101,7 @@ fn properties(ctx: &egui::Context, sh: &mut Shared, paths: &[PathBuf]) -> bool {
             ui.colored_label(theme.error, format!("{} {e}", ph::WARNING_CIRCLE));
         }
         ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        button_row(ui, |ui| {
             if ui
                 .add(accent_button("Close", theme.accent, theme.on_accent))
                 .clicked()

@@ -585,6 +585,7 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
         (false, key(egui::Key::L, ctrl)),
         (true, key(egui::Key::L, ctrl)),
         (false, key(egui::Key::F, ctrl)),
+        (false, key(egui::Key::F, ctrl | egui::Modifiers::SHIFT)),
         (false, key(egui::Key::F2, none)),
         (false, key(egui::Key::P, ctrl | egui::Modifiers::SHIFT)),
         (false, egui::Event::Text("h".into())),
@@ -603,14 +604,17 @@ fn clipboard_keys_are_for_the_files_only_while_these_have_the_keyboard() {
                     || tab.location_edit.is_some()
                     || tab.rename.is_some()
                     || tab.focus_filter
+                    || tab.open_types
                     || ctx.text_edit_focused(),
                 "{first:?} opened nothing"
             );
             assert!(app.ops.jobs().is_empty(), "{first:?}, together: {together}");
             // back to the files
             app.popup = None;
+            egui::Popup::close_all(&ctx);
             let tab = app.ws.tab_mut();
-            (tab.location_edit, tab.rename, tab.focus_filter) = (None, None, false);
+            (tab.location_edit, tab.rename) = (None, None);
+            (tab.focus_filter, tab.open_types) = (false, false);
             tab.query.text.clear();
             tab.visible_dirty = true;
             ctx.memory_mut(|m| {
@@ -930,7 +934,8 @@ fn keys_are_for_the_dialog_in_front() {
         let path = tab.location_edit.take().map(|(path, _)| path);
         let expected = match command {
             GoTo => (Some("x"), ""),
-            _ => ((!rename).then_some("ne"), "x"),
+            // (a path that isn't finished ends, so that it can't take the keys for the filter)
+            _ => (None, "x"),
         };
         assert_eq!((path.as_deref(), &*filter), expected, "{rename} {wait}");
         // the name ends as it does when the field is opened without the palette
@@ -1270,6 +1275,56 @@ fn keys_are_for_the_dialog_in_front() {
             .map(|t| t.id)
             .collect();
         assert_eq!(typed_in, [typed]);
+    }
+    for id in tabs {
+        app.tab_mut(id).unwrap().location_edit = None;
+    }
+    frame(&mut app, None);
+
+    // the list of file types opens with its search ready for typing, whoever had the keyboard, and
+    // also if the panel is too narrow for its button
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    let cases =
+        [false, true].map(|narrow| cases.map(|(filter, palette)| (narrow, filter, palette)));
+    for (narrow, filter, palette) in cases.into_iter().flatten() {
+        if narrow && screen.get().width() > 800.0 {
+            screen.set(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 900.0),
+            ));
+            app.run(&ctx, CommandId::SplitRight);
+            app.run(&ctx, CommandId::SplitRight);
+        }
+        frame(&mut app, None);
+        if filter {
+            app.run(&ctx, CommandId::Filter);
+            frame(&mut app, None);
+        }
+        if palette {
+            open(&mut app);
+            app.popup = None;
+        }
+        app.run(&ctx, CommandId::TypeFilter);
+        frame(&mut app, None);
+        frame(&mut app, text("tx"));
+        let case = format!("{narrow} {filter} {palette}");
+        let tab = app.ws.tab();
+        assert_eq!(tab.query.text, "", "{case}");
+        let button = ctx.read_response(egui::Id::new(("f_types", tab.id)));
+        assert_eq!(button.is_some(), !narrow, "{case}");
+        // (this stays in the field, and has to be gone when the list is opened again)
+        let searched = egui::Id::new(("type_search", tab.id));
+        let searched = ctx.data(|d| d.get_temp::<String>(searched));
+        assert_eq!(searched.as_deref(), Some("tx"), "{case}");
+        let list = egui::Id::new(("types", tab.id));
+        let list = || ctx.read_response(list).map(|r| r.rect);
+        let window = screen.get();
+        assert!(list().is_some_and(|r| window.contains_rect(r)), "{case}");
+        frame(&mut app, Some(press(Key::Escape)));
+        // (egui still knows what the frame before had)
+        frame(&mut app, None);
+        frame(&mut app, None);
+        assert_eq!(list(), None, "{case}");
     }
 }
 

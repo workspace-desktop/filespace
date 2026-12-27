@@ -524,12 +524,11 @@ impl Cockpit {
                 }
                 Content::Folder {
                     children,
-                    n_dirs,
-                    n_files,
                     truncated,
                     error,
-                    ..
                 } => {
+                    let n_dirs = children.iter().filter(|e| e.is_dir()).count();
+                    let n_files = children.len() - n_dirs;
                     let children = Arc::new(children.clone());
                     pane = pane.child(div().px_3().py_2().child(format!(
                         "{n_dirs} folders · {n_files} files{}",

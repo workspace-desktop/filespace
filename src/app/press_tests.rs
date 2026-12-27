@@ -216,11 +216,17 @@ fn only_the_file_that_was_selected_is_deleted() {
         }
     }
 
-    // a click on the name of the column turns the files around
+    // a click on the name of the column turns the files around, also through a message
     let texts = screen.frame(vec![]);
     let (_, name) = texts.iter().find(|(text, _)| text == "Name").unwrap();
     let sort = click(*name);
-    for file in [&one, &three] {
+    let message = Toast {
+        text: ("x".repeat(60) + "\n").repeat(40),
+        until: Instant::now() + Duration::from_secs(600),
+        error: false,
+    };
+    for (file, messages) in [(&one, vec![]), (&three, vec![]), (&three, vec![message])] {
+        screen.app.toasts = messages;
         let steps = [sort.concat(), screen.click(file).concat(), delete.concat()];
         for ends in 0..1 << (steps.len() - 1) {
             let pressed = screen.take(&steps, ends);
@@ -233,6 +239,7 @@ fn only_the_file_that_was_selected_is_deleted() {
             refill(&mut screen);
         }
     }
+    screen.app.toasts.clear();
 
     // The last click is for a file that has moved. So it is forgotten, and so is Delete, also if
     // it is held on. Nothing stays selected.
@@ -951,6 +958,17 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
                 pos[axis] = (side - size).abs();
                 click(pos)
             };
+            // It can be grabbed a bit beside the line, and then goes as far as the pointer.
+            for by in [0., 30., -30.] {
+                let before = size(&screen);
+                let [there, press, _] = hand(&screen, before + 1.5);
+                let [to, _, release] = hand(&screen, before + 1.5 + by);
+                for step in [there, press, to, release, vec![], vec![]] {
+                    screen.frame(step);
+                }
+                let moved = size(&screen) - before;
+                assert!((moved - by).abs() < 0.01, "{panel} {by} {glass}: {moved}");
+            }
             for way in ["held", "let go", "in one frame"] {
                 let [there, press, _] = hand(&screen, size(&screen));
                 screen.frame(there);
@@ -1003,6 +1021,362 @@ fn the_line_of_a_panel_stays_where_it_is_dropped() {
             screen.frame(step);
         }
         assert_eq!(lines(&mut screen), [sidebar, properties.translate(by)]);
+        // (so that there is room again to drag it to both sides)
+        crate::ui::chrome::set_panel_size(&screen.ctx, "sidebar", 250.);
+    }
+}
+
+/// The panel menu also has what a narrow panel has no button for.
+#[test]
+fn the_panel_menu_opens_the_list_of_types() {
+    use egui_phosphor::regular::CHECK;
+    let Some(profile) = own_profile("the_panel_menu_opens_the_list_of_types") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&file]);
+    let menu = egui::Id::new(("hdr_menu", screen.app.ws.tab().id));
+    let menu = screen.ctx.read_response(menu).unwrap().rect.center();
+    let choose = |screen: &mut Screen, pos: Pos2| {
+        // (what opens finds its place in the second frame)
+        for step in click(pos).into_iter().chain([vec![], vec![]]) {
+            screen.frame(step);
+        }
+        screen.frame(vec![])
+    };
+    let find = |texts: &[(String, Pos2)], text: &str| {
+        let found = texts.iter().find(|(t, _)| t == text);
+        found.unwrap_or_else(|| panic!("{text}: {texts:?}")).1
+    };
+    for is_filtered in [false, true] {
+        let texts = choose(&mut screen, menu);
+        let row = find(&texts, "Filter By Type");
+        let mut checks = texts.iter().filter(|(t, _)| t == CHECK);
+        let is_checked = checks.any(|(_, pos)| (pos.y - row.y).abs() < 5.);
+        assert_eq!(is_checked, is_filtered);
+        let texts = choose(&mut screen, row);
+        let none = find(&texts, "Select none");
+        choose(&mut screen, none);
+        assert!(screen.app.ws.tab().query.types.is_some());
+        screen.frame(key(Key::Escape, Modifiers::NONE));
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+    }
+}
+
+/// Where a panel is too narrow for the buttons, its menu goes back, forward and up.
+#[test]
+fn the_menu_of_a_narrow_panel_goes_back() {
+    let Some(profile) = own_profile("the_menu_of_a_narrow_panel_goes_back") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[&inner]);
+    let ctx = screen.ctx.clone();
+    for narrow in [false, true] {
+        if narrow {
+            screen
+                .app
+                .navigate(None, dir.clone(), Destination::CurrentTab);
+            for _ in 0..4 {
+                screen.app.run(&ctx, CommandId::SplitRight);
+            }
+            screen.shows(&[&inner]);
+        }
+        screen
+            .app
+            .navigate(None, inner.clone(), Destination::CurrentTab);
+        screen.shows(&[]);
+        let tab = screen.app.ws.tab().id;
+        for (name, button, folder) in [
+            ("Back", "hdr_back", &dir),
+            ("Forward", "hdr_fwd", &inner),
+            ("Up", "hdr_up", &dir),
+        ] {
+            let button = ctx.read_response(egui::Id::new((button, tab)));
+            assert_eq!(button.is_none(), narrow, "{name}");
+            let menu = ctx.read_response(egui::Id::new(("hdr_menu", tab))).unwrap();
+            for step in click(menu.rect.center())
+                .into_iter()
+                .chain([vec![], vec![]])
+            {
+                screen.frame(step);
+            }
+            let texts = screen.frame(vec![]);
+            let row = texts.iter().find(|(text, _)| text == name);
+            assert_eq!(row.is_some(), narrow, "{name}: {texts:?}");
+            let Some((_, row)) = row else {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+                continue;
+            };
+            for step in click(*row).into_iter().chain([vec![], vec![]]) {
+                screen.frame(step);
+            }
+            assert_eq!(&screen.app.ws.tab().location, folder, "{name}");
+            assert_eq!(screen.app.ws.tab().id, tab);
+        }
+    }
+}
+
+/// A path that is still being typed in one panel doesn't take the keys that are for a field in another.
+#[test]
+fn a_path_in_another_panel_takes_no_keys() {
+    let Some(profile) = own_profile("a_path_in_another_panel_takes_no_keys") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    let inner = dir.join("inner");
+    fs::create_dir_all(&inner).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    let ctx = screen.ctx.clone();
+    screen.app.run(&ctx, CommandId::SplitRight);
+    screen.shows(&[&inner]);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    let list = |id| ctx.read_response(egui::Id::new(("types", id))).is_some();
+    // (one frame after the other field has opened, and after some more)
+    for (again, frames) in [(false, 0), (false, 3), (true, 0), (true, 3)] {
+        screen.again = again;
+        for (field, pressed) in [
+            (CommandId::TypeFilter, Key::Enter),
+            (CommandId::TypeFilter, Key::Escape),
+            (CommandId::Filter, Key::Enter),
+            (CommandId::Filter, Key::Escape),
+        ] {
+            // once from the right panel to the left one, and once the other way around
+            for _ in 0..2 {
+                let case = format!("{again} {frames} {} {pressed:?}", field.label());
+                screen.frame(key(Key::L, ctrl));
+                screen.frame(vec![Event::Text(inner.display().to_string())]);
+                let typed = screen.app.ws.tab().id;
+                screen.frame(key(Key::F6, Modifiers::NONE));
+                let other = screen.app.ws.tab().id;
+                assert_ne!(typed, other);
+                screen.app.run(&ctx, field);
+                (0..=frames).for_each(|_| drop(screen.frame(vec![])));
+                assert_eq!(list(other), field == CommandId::TypeFilter, "{case}");
+                screen.frame(key(pressed, Modifiers::NONE));
+                (0..3).for_each(|_| drop(screen.frame(vec![])));
+                let tab = screen.app.tab_mut(typed).unwrap();
+                assert_eq!(tab.location, dir, "{case}");
+                let path = tab.location_edit.clone().unwrap_or_default().0;
+                assert_eq!(path, inner.display().to_string(), "{case}");
+                if pressed == Key::Escape {
+                    assert!(!list(other), "{case}");
+                } else {
+                    screen.frame(key(Key::Escape, Modifiers::NONE));
+                    (0..3).for_each(|_| drop(screen.frame(vec![])));
+                }
+                // then they are for the path again, back in its panel
+                screen.frame(key(Key::F6, Modifiers::NONE));
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+                let tab = screen.app.tab_mut(typed).unwrap();
+                assert!(tab.location_edit.is_none(), "{case}");
+                screen.frame(key(Key::F6, Modifiers::NONE));
+            }
+        }
+        // A path that has just opened takes them from the field that had the keyboard until then.
+        for events in [
+            vec![key(Key::L, ctrl), key(Key::Escape, Modifiers::NONE)],
+            vec![[key(Key::L, ctrl), key(Key::Escape, Modifiers::NONE)].concat()],
+        ] {
+            screen.app.run(&ctx, CommandId::Filter);
+            (0..3).for_each(|_| drop(screen.frame(vec![])));
+            assert!(ctx.text_edit_focused());
+            events
+                .into_iter()
+                .for_each(|events| drop(screen.frame(events)));
+            screen.frame(vec![]);
+            assert!(screen.app.ws.tab().location_edit.is_none(), "{again}");
+        }
+    }
+}
+
+/// The keys right after those that open a text field are for it, not for the files.
+#[test]
+fn a_key_after_those_for_a_field_is_typed_there() {
+    let Some(profile) = own_profile("a_key_after_those_for_a_field_is_typed_there") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    for again in [false, true] {
+        screen.again = again;
+        for (name, open) in [
+            ("types", key(Key::F, ctrl | Modifiers::SHIFT)),
+            ("filter", key(Key::F, ctrl)),
+            ("path", key(Key::L, ctrl)),
+        ] {
+            screen.shows(&[&file]);
+            for step in screen.click(&file) {
+                screen.frame(step);
+            }
+            assert!(screen.app.ws.tab().selection.contains(&file));
+            screen.frame(open);
+            let mut keys = key(Key::Delete, Modifiers::NONE);
+            keys.push(Event::Text("t".into()));
+            keys.extend(key(Key::Delete, Modifiers::NONE));
+            keys.push(Event::Text("y".into()));
+            screen.frame(keys);
+            screen.frame(vec![Event::Text("x".into())]);
+            let tab = screen.app.ws.tab();
+            let searched = egui::Id::new(("type_search", tab.id));
+            let searched = screen.ctx.data(|d| d.get_temp::<String>(searched));
+            let path = tab.location_edit.clone().unwrap_or_default().0;
+            let typed = [
+                ("types", searched.unwrap_or_default()),
+                ("filter", tab.query.text.clone()),
+                ("path", path),
+            ];
+            for (field, text) in typed {
+                let expected = if field == name { "tyx" } else { "" };
+                assert_eq!(text, expected, "{field} after {name}, {again}");
+            }
+            assert!(file.exists() && screen.app.ops.jobs().is_empty(), "{name}");
+            screen.frame(key(Key::Escape, Modifiers::NONE));
+            let tab = screen.app.ws.tab_mut();
+            tab.query.text.clear();
+            tab.visible_dirty = true;
+            let searched = egui::Id::new(("type_search", tab.id));
+            screen.ctx.data_mut(|d| d.remove_temp::<String>(searched));
+            if let Some(id) = screen.ctx.memory(|m| m.focused()) {
+                screen.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            screen.frame(vec![]);
+            screen.frame(vec![]);
+        }
+    }
+}
+
+/// Those that move through the files as well, which are drawn before the field.
+#[test]
+fn an_arrow_after_the_keys_for_a_field_leaves_the_files_alone() {
+    let Some(profile) = own_profile("an_arrow_after_the_keys_for_a_field_leaves_the_files_alone")
+    else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let files = [dir.join("1.txt"), dir.join("2.txt")];
+    files.iter().for_each(|file| fs::write(file, "").unwrap());
+    let mut screen = Screen::new(dir.clone());
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    use crate::model::ViewMode::{Columns, Details};
+    for (mode, pressed) in [
+        (Columns, Key::ArrowLeft),
+        (Columns, Key::Escape),
+        (Details, Key::ArrowDown),
+        (Details, Key::End),
+        (Details, Key::Escape),
+    ] {
+        let types = key(Key::F, ctrl | Modifiers::SHIFT);
+        let filter = key(Key::F, ctrl);
+        for (open, later) in [
+            (&types, false),
+            (&types, true),
+            (&filter, false),
+            (&filter, true),
+        ] {
+            let tab = screen.app.ws.tab_mut();
+            tab.prefs.mode = mode;
+            tab.visible_dirty = true;
+            tab.selection = [files[0].clone()].into_iter().collect();
+            tab.cursor = Some(files[0].clone());
+            screen.shows(&[&files[0], &files[1]]);
+            assert_eq!(screen.app.ws.tab().selection.len(), 1);
+            screen.frame(open.clone());
+            if later {
+                screen.frame(vec![]);
+            }
+            screen.frame(key(pressed, Modifiers::NONE));
+            screen.frame(vec![]);
+            let tab = screen.app.ws.tab();
+            assert_eq!(tab.location, dir, "{mode:?} {pressed:?}");
+            let chosen: Vec<_> = tab.selection.iter().collect();
+            // (Escape in the empty filter is for the selection as well)
+            let stays = pressed != Key::Escape || *open == types;
+            assert_eq!(
+                chosen,
+                [&files[0]][usize::from(!stays)..],
+                "{mode:?} {pressed:?} {later}"
+            );
+            for _ in 0..2 {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+            }
+            if let Some(id) = screen.ctx.memory(|m| m.focused()) {
+                screen.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            screen.frame(vec![]);
+        }
+    }
+}
+
+/// Only the field that was opened last gets the keys.
+#[test]
+fn a_path_that_is_not_finished_ends_with_the_next_field() {
+    let Some(profile) = own_profile("a_path_that_is_not_finished_ends_with_the_next_field") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[]);
+    let ctx = screen.ctx.clone();
+    let path = |screen: &Screen| {
+        screen
+            .app
+            .ws
+            .tab()
+            .location_edit
+            .clone()
+            .map(|(path, _)| path)
+    };
+    for next in [CommandId::Filter, CommandId::TypeFilter] {
+        for at_once in [false, true] {
+            screen.app.run(&ctx, CommandId::GoTo);
+            if !at_once {
+                screen.frame(vec![Event::Text("/".into())]);
+                screen.frame(vec![]);
+                assert_eq!(path(&screen).as_deref(), Some("/"));
+            }
+            screen.app.run(&ctx, next);
+            screen.frame(vec![Event::Text("x".into())]);
+            screen.frame(vec![]);
+            assert_eq!(path(&screen), None, "{next:?} {at_once}");
+            screen.frame(key(Key::Enter, Modifiers::NONE));
+            screen.frame(vec![]);
+            assert_eq!(screen.app.ws.tab().location, dir, "{next:?} {at_once}");
+            for _ in 0..2 {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+            }
+            screen.app.ws.tab_mut().query.text.clear();
+        }
+        // the other way round
+        screen.app.run(&ctx, next);
+        screen.app.run(&ctx, CommandId::GoTo);
+        screen.frame(vec![Event::Text("x".into())]);
+        screen.frame(vec![]);
+        assert_eq!(path(&screen).as_deref(), Some("x"), "{next:?}");
+        let types = egui::Id::new(("types", screen.app.ws.tab().id));
+        assert!(!egui::Popup::is_id_open(&ctx, types), "{next:?}");
+        assert_eq!(screen.app.ws.tab().query.text, "", "{next:?}");
+        screen.frame(key(Key::Escape, Modifiers::NONE));
+        screen.frame(vec![]);
+        assert_eq!(path(&screen), None);
     }
 }
 
@@ -1019,9 +1393,14 @@ fn only_its_slider_changes_the_size_of_a_panel() {
     screen.app.run(&ctx, CommandId::Options);
     screen.frame(vec![]);
     screen.frame(vec![]);
-    for (panel, size) in [("inspector-bottom", 250.), ("sidebar", 190.)] {
+    // (between two steps of the sliders)
+    for (panel, size) in [("inspector-bottom", 253.), ("sidebar", 191.)] {
         crate::ui::chrome::set_panel_size(&ctx, panel, size);
     }
+    let sizes = |screen: &Screen| {
+        let cfg = &screen.app.cfg;
+        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+    };
     let field = |screen: &mut Screen, name: &str| {
         let bottom = crate::config::InspectorDock::Bottom;
         screen.app.cfg.inspector_dock = bottom;
@@ -1029,35 +1408,42 @@ fn only_its_slider_changes_the_size_of_a_panel() {
             panic!("no options");
         };
         options.draft.inspector_dock = bottom;
+        options.search = "nothing has this name".into();
+        screen.frame(vec![]);
+        screen.frame(vec![]);
+        let before = sizes(screen);
+        let Some(Popup::Options(options)) = &mut screen.app.popup else {
+            panic!("no options");
+        };
         options.search = name.into();
         screen.frame(vec![]);
         screen.frame(vec![]);
         let texts = screen.frame(vec![]);
+        assert_eq!(sizes(screen), before, "{name} is only shown");
         texts.iter().rfind(|(text, _)| text == " px").unwrap().1
     };
-    let sizes = |screen: &mut Screen| {
+    let settle = |screen: &mut Screen| {
         for _ in 0..3 {
             screen.frame(vec![]);
         }
-        let cfg = &screen.app.cfg;
-        [cfg.default_view.zoom, cfg.sidebar_width, cfg.inspector_size]
+        sizes(screen)
     };
     let mut slide = |name: &str| {
         let unit = field(&mut screen, name);
         for step in click(unit + vec2(60., 0.)) {
             screen.frame(step);
         }
-        sizes(&mut screen)
+        settle(&mut screen)
     };
     let [zoom, sidebar, inspector] = slide("Default icon size");
     assert_ne!(zoom, crate::config::Config::default().default_view.zoom);
-    assert_eq!([sidebar, inspector], [190., 250.]);
+    assert_eq!([sidebar, inspector], [191., 253.]);
     let [same, sidebar, inspector] = slide("Inspector size");
-    assert_eq!([same, sidebar], [zoom, 190.]);
-    assert_ne!(inspector, 250.);
+    assert_eq!([same, sidebar], [zoom, 191.]);
+    assert_ne!(inspector, 253.);
     let [same, sidebar, still] = slide("Sidebar width");
     assert_eq!([same, still], [zoom, inspector]);
-    assert_ne!(sidebar, 190.);
+    assert_ne!(sidebar, 191.);
     // or the number typed there, once it is complete
     for (name, number) in [("Sidebar width", "240"), ("Inspector size", "280")] {
         let unit = field(&mut screen, name);
@@ -1069,7 +1455,7 @@ fn only_its_slider_changes_the_size_of_a_panel() {
             screen.frame(vec![]);
         }
         screen.frame(key(Key::Enter, Modifiers::NONE));
-        sizes(&mut screen);
+        settle(&mut screen);
     }
-    assert_eq!(sizes(&mut screen), [zoom, 240., 280.]);
+    assert_eq!(sizes(&screen), [zoom, 240., 280.]);
 }

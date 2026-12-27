@@ -667,6 +667,9 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
     focused
         && tab.rename.is_none()
+        // (a command has just opened one that is drawn after the files)
+        && !tab.focus_filter
+        && !tab.open_types
         && !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
         && !behind_dialog(ui)
@@ -682,7 +685,8 @@ pub fn behind_dialog(ui: &Ui) -> bool {
 #[derive(Clone, Default)]
 struct Typing {
     field: Option<Id>,
-    /// The one that had it at the start of the frame, for a dialog that comes in the same one.
+    /// The one that had it at the start of the frame, for a dialog that comes in the same one, and also
+    /// if Escape has just taken it away.
     before: Option<Id>,
     /// Only while a dialog is open.
     state: Option<egui::text_edit::TextEditState>,
@@ -751,6 +755,7 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 state.store(ctx, id);
             }
         } else {
+            typing.before = typing.field;
             typing.field = field_with_keyboard(ctx);
         }
         // The arrow keys are for the text, unlike Tab. egui only knows that once the field had the
@@ -778,6 +783,12 @@ pub fn lost_keyboard(ui: &Ui, field: &Response) -> bool {
     // (`Response::has_focus` also says no while another window has the keyboard)
     let has_it = ui.memory(|m| m.has_focus(field.id));
     !behind_dialog(ui) && (field.lost_focus() || had_it && !has_it)
+}
+
+/// Is another text field the one that gets the keys of this frame, Escape included?
+pub fn other_field_has_keyboard(ctx: &egui::Context, field: Id) -> bool {
+    let typing = typing(ctx);
+    typing.field.or(typing.before).is_some_and(|id| id != field)
 }
 
 /// Remember which text field has the keyboard. Call this after the panels, where a click or a key
@@ -1759,6 +1770,100 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn the_cursor_is_in_view_wherever_it_goes_in_a_long_folder() {
+        use crate::model::ViewMode;
+
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let dirs = crate::fs::dirload::DirService::new(ctx.clone());
+        let mut assets = crate::ui::assets::AssetCache::new(ctx.clone(), 32);
+        let mut sample = Entry::from_path(Path::new("Cargo.toml")).unwrap();
+        let entries = (0..400).map(|i| {
+            sample.name = format!("File {i}.txt");
+            sample.path = Path::new("/demo").join(&sample.name);
+            sample.clone()
+        });
+        let entries: Arc<Vec<Entry>> = Arc::new(entries.collect());
+        let mut now = 0.0;
+        for (mode, density) in [
+            (ViewMode::Details, 1),
+            (ViewMode::List, 1),
+            (ViewMode::Grid, 1),
+            (ViewMode::Tree, 1),
+            (ViewMode::Columns, 0),
+            (ViewMode::Columns, 1),
+            (ViewMode::Columns, 2),
+        ] {
+            let cfg = crate::config::Config {
+                density,
+                ..Default::default()
+            };
+            let theme = crate::ui::theme::apply(&ctx, &cfg, &Default::default());
+            let mut tab = Tab::new("/demo".into(), Default::default());
+            tab.prefs.mode = mode;
+            tab.listing.entries = entries.clone();
+            tab.listing.state = ScanState::Done;
+            tab.visible.order = (0..entries.len()).collect();
+            tab.tree_rows = Arc::new(entries.iter().map(|e| (0, e.clone())).collect());
+            columns::prepare(&mut tab, &cfg, &dirs, true, &Default::default());
+
+            for row in [0, 30, 60, 200, 399, 100] {
+                tab.cursor = Some(entries[row].path.clone());
+                tab.scroll_to_cursor = true;
+                let mut shapes = Vec::new();
+                for _ in 0..5 {
+                    now += 1.0; // scrolling takes a moment
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 600.))),
+                        time: Some(now),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let mut sh = Shared {
+                            cfg: &cfg,
+                            user: &Default::default(),
+                            theme: &theme,
+                            dirs: &dirs,
+                            clipboard: &Default::default(),
+                            templates: &[],
+                            mounts: &[],
+                            places: &[],
+                            assets: &mut assets,
+                            actions: &mut vec![],
+                            open_popup: &mut None,
+                            focused_panel: PanelId(1),
+                        };
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            let env = ViewEnv::new(ui, &sh, &mut tab, true, PanelId(1));
+                            match mode {
+                                ViewMode::Details => {
+                                    details::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::List => list::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Grid => grid::show_with(ui, &mut tab, &mut sh, &env),
+                                ViewMode::Columns => {
+                                    columns::show_with(ui, &mut tab, &mut sh, &env)
+                                }
+                                ViewMode::Tree => tree::show_with(ui, &mut tab, &mut sh, &env),
+                            }
+                        });
+                    });
+                    out.textures_delta.clear();
+                    shapes = out.shapes;
+                }
+                let name = &entries[row].name;
+                let in_view = shapes.iter().any(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => {
+                        shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    }
+                    _ => false,
+                });
+                assert!(in_view, "{mode:?}, density {density}, row {row}");
+            }
+        }
     }
 
     #[test]

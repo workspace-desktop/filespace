@@ -9,7 +9,9 @@
 //! waits until everything is where a click or a command before it has put it. Then nothing stays
 //! selected, either: Delete in the next frame is for the file that the click was meant for.
 
-use egui::{Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput};
+use egui::{
+    AreaState, Context, DragAndDrop, Event, FullOutput, Id, LayerId, PointerButton, RawInput,
+};
 use std::num::NonZeroUsize;
 
 /// What was on the screen where a button was pressed or let go, and which folders were shown.
@@ -313,7 +315,7 @@ impl Presses {
         !is_there && (is_press(event) || is_drop) || is_drop && self.folders != *folders
     }
 
-    /// Forget what was pressed. (A button that is let go still counts.)
+    /// Forget what was pressed. (A button that is let go still counts, and which keys are held.)
     fn forget(&mut self, ctx: &Context) {
         self.waiting.retain_mut(|(event, _)| match event {
             // (it does what egui would do only later, when it would undo what follows)
@@ -370,7 +372,9 @@ fn under(ctx: &Context, event: &Event) -> Option<Id> {
     let Event::PointerButton { pos, .. } = event else {
         return None;
     };
-    let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let mut layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    // (clicks go through messages)
+    layers.retain(|l| AreaState::load(ctx, l.id).is_none_or(|area| area.interactable));
     let (mut far, mut nearest) = (ctx.global_style().interaction.interact_radius, None);
     ctx.viewport(|v| {
         let widgets = |layer: &LayerId| v.prev_pass.widgets.get_layer(*layer);
