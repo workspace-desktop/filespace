@@ -150,6 +150,19 @@ fn exists_nofollow(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok()
 }
 
+/// `stem` + `tag` + `ext`, shortened before the tag if it would be too long for a file name.
+pub fn tagged(stem: &str, tag: &str, ext: &str) -> String {
+    const MAX: usize = 255; // (bytes)
+    // (what follows the first dot of a long title isn't an extension)
+    let (whole, ext) = if tag.len() + ext.len() > MAX / 2 {
+        (format!("{stem}{ext}"), "")
+    } else {
+        (stem.to_string(), ext)
+    };
+    let room = MAX.saturating_sub(tag.len() + ext.len());
+    format!("{}{tag}{ext}", &whole[..whole.floor_char_boundary(room)])
+}
+
 /// `dir/name` if free, else `dir/stem (2).ext`, `(3)`, ... (`.tar.gz`-style double extensions kept together).
 pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
@@ -158,7 +171,7 @@ pub fn unique_name(dir: &Path, name: &str) -> PathBuf {
     }
     let (stem, ext) = split_name(name);
     for n in 2u64.. {
-        let cand = dir.join(format!("{stem} ({n}){ext}"));
+        let cand = dir.join(tagged(stem, &format!(" ({n})"), ext));
         if !exists_nofollow(&cand) {
             return cand;
         }
@@ -212,6 +225,30 @@ mod tests {
         // dangling symlinks count as taken
         std::os::unix::fs::symlink(d.join("nowhere"), d.join("link")).unwrap();
         assert_eq!(unique_name(&d, "link"), d.join("link (2)"));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn long_names_leave_room_for_the_number() {
+        let d = tmpdir("long");
+        for name in [
+            "n".repeat(255),
+            format!("{}.tar.gz", "n".repeat(248)),
+            format!("{}.txt", "\u{fc}".repeat(125)),
+            format!("1. {}", "title ".repeat(42)),
+        ] {
+            assert!((254..=255).contains(&name.len()), "{}", name.len());
+            fs::write(d.join(&name), "").unwrap();
+            let p = unique_name(&d, &name);
+            fs::write(&p, "").unwrap();
+            let got = p.file_name().unwrap().to_str().unwrap();
+            assert!(
+                got.contains(" (2)") && got.starts_with(&name[..100]),
+                "{got}"
+            );
+            assert_eq!(got.ends_with(".tar.gz"), name.ends_with(".tar.gz"));
+        }
+        assert_eq!(tagged(&"n".repeat(300), "", "").len(), 255);
         fs::remove_dir_all(&d).unwrap();
     }
 

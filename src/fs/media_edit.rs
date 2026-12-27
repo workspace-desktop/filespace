@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -805,7 +805,7 @@ pub(super) struct Staged {
     source: File,
 }
 impl Staged {
-    /// `source`: the opened source file, whose access rules a replacement takes over.
+    /// `source`: the opened source file, whose access rules the output takes over.
     fn new(job: &Job, source_id: Ident, source: File) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
@@ -840,17 +840,11 @@ impl Staged {
     pub(super) fn output_identity(&self) -> io::Result<Ident> {
         self.file.metadata().map(|m| Ident::of(&m))
     }
-    /// Give the replacement the access rules of the file it replaces (group, permission bits,
-    /// ACL), directly on the open descriptors and before it is published. Never lets anyone
-    /// in whom the original kept out, even when this fails.
+    /// Give the finished output the access rules of the source (group, permission bits, ACL),
+    /// directly on the open descriptors and before it is published. Never lets anyone in whom
+    /// the source kept out, even when this fails.
     pub(super) fn restore_source_permissions(&self) -> io::Result<()> {
         super::ops_ident::copy_access(&self.source, &self.file)
-    }
-    /// Restore private staging permissions if replacement publication fails and we fall back
-    /// to publishing a new copy.
-    pub(super) fn make_private(&self) -> io::Result<()> {
-        self.file
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
     }
 
     fn owns_path(&self) -> bool {

@@ -9,6 +9,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// What we know about a file-system object at one moment (from `lstat`/`fstat`).
 ///
@@ -54,6 +55,75 @@ impl Ident {
                     && self.mtime_nsec == m.mtime_nsec()
                     && self.size == m.size()))
     }
+}
+
+/// Is another program still writing to the regular file `p`? `Err` if that can't be found out, for
+/// example because its permissions have changed.
+pub fn open_for_writing(p: &Path) -> io::Result<bool> {
+    // (a program that has just closed the file keeps it open for a moment longer if it was
+    // starting another program at that time)
+    for n in 0..5 {
+        std::thread::sleep(Duration::from_millis(10 * n));
+        // (it is closed again before the next look: a network drive only asks its server when it opens a
+        // file that isn't open already)
+        let writer = has_writer(&open_to_look(p)?);
+        match writer {
+            Some(true) => {}
+            Some(false) => return Ok(false),
+            None => return still_changes(p),
+        }
+    }
+    Ok(true)
+}
+
+fn open_to_look(p: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+}
+
+/// Has any program the file `f` open for writing? `None` if the kernel can't tell: the file belongs to
+/// someone else, or it is on a drive without leases or on a network drive.
+fn has_writer(f: &File) -> Option<bool> {
+    let fd = f.as_raw_fd();
+    const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
+    // A read lease is refused while there is a writer. A program that opens the file for writing
+    // while we hold it makes the kernel send us a signal: SIGURG, which has no effect, instead of
+    // SIGIO, which would end Cockpit.
+    // SAFETY: plain fcntl calls on a descriptor we own
+    let refused = unsafe {
+        if libc::fcntl(fd, F_SETSIG, libc::SIGURG) == -1 {
+            return None;
+        }
+        if libc::fcntl(fd, libc::F_SETLEASE, libc::F_RDLCK) != -1 {
+            libc::fcntl(fd, libc::F_SETLEASE, libc::F_UNLCK);
+            return Some(false);
+        }
+        io::Error::last_os_error().raw_os_error()
+    };
+    // NFS and SMB also say EAGAIN when the server hasn't promised us that nobody else writes
+    const NFS: i64 = 0x6969;
+    const SMB: [i64; 2] = [0xFF53_4D42, 0xFE53_4D42];
+    // SAFETY: a descriptor we own and a properly sized, writable struct
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let known = unsafe { libc::fstatfs(fd, &mut st) } == 0;
+    let kind = st.f_type as i64;
+    (refused == Some(libc::EAGAIN) && known && kind != NFS && !SMB.contains(&kind)).then_some(true)
+}
+
+/// Found out by watching: was the file changed just now, and does it change again?
+fn still_changes(p: &Path) -> io::Result<bool> {
+    const QUIET: Duration = Duration::from_secs(2);
+    // (opening the file makes a network drive ask its server for the current state)
+    let modified = || open_to_look(p)?.metadata()?.modified();
+    let before = modified()?;
+    let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    if age >= QUIET {
+        return Ok(false);
+    }
+    std::thread::sleep(QUIET);
+    Ok(modified()? != before)
 }
 
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
@@ -230,8 +300,13 @@ fn pin_dir(p: &Path) -> io::Result<(File, PathBuf)> {
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(p)?;
-    let inside = format!("/proc/self/fd/{}", dir.as_raw_fd()).into();
+    let inside = open_path(&dir);
     Ok((dir, inside))
+}
+
+/// A path that leads to exactly this open folder, whatever has its name by now.
+pub fn open_path(dir: &File) -> std::path::PathBuf {
+    format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
 const TAKEN: &str = "Another item has taken its place";
@@ -245,17 +320,36 @@ pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
 /// Make the open folder `dir` (reached by `path`, see [`pin_dir`]) and the folders below it in the
 /// same place `on` writable. Each is opened first, so nothing that takes its place is changed.
 fn make_dirs_writable(dir: &File, path: &Path, on: Place) {
-    let Ok(m) = dir.metadata() else { return };
-    let _ = fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(m.permissions().mode() | 0o700),
-    );
+    let Ok(mode) = mode_now(dir) else { return };
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
         {
             make_dirs_writable(&sub, &path, on);
         }
+    }
+}
+
+/// The permissions of the open file, asked for anew on a network drive. The kernel goes by the
+/// last answer of an SMB server: a folder that was made read-only a moment ago still counts as
+/// writable, and making it writable again would do nothing.
+fn mode_now(f: &File) -> io::Result<u32> {
+    // SAFETY: all fields of `statx` are plain numbers.
+    let mut now: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the empty path is a C string, and `now` can be written to.
+    let r = unsafe {
+        libc::statx(
+            f.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            &mut now,
+        )
+    };
+    match r {
+        0 => Ok(now.stx_mode.into()),
+        _ => f.metadata().map(|m| m.permissions().mode()),
     }
 }
 
@@ -437,58 +531,114 @@ pub fn copy_xattrs(src: XEnd, dst: XEnd) -> Vec<String> {
     }
 }
 
-/// Give the file `dst` the access rules of the file `src`: its group, permission bits (without
-/// setuid/setgid/sticky) and access ACL. When one of them cannot be kept, `dst` is left with
-/// narrower permissions, never with wider ones, and the reason is returned.
-pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
-    const ACL: &CStr = c"system.posix_acl_access";
-    let no_acl = |e: &io::Error| {
-        matches!(
-            e.raw_os_error(),
-            Some(libc::ENODATA) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS)
-        )
-    };
-    let chmod = |mode| dst.set_permissions(fs::Permissions::from_mode(mode));
-    let meta = src.metadata()?;
-    let mode = meta.mode() & 0o777;
-    // private until all rules are in place (this also masks an ACL inherited from the folder)
-    chmod(0o600)?;
-    let only_owner = |e: io::Error| chmod(mode & 0o700).and(Err(e));
+const ACL: &CStr = c"system.posix_acl_access";
+const DEFAULT_ACL: &CStr = c"system.posix_acl_default";
 
-    let acl = match get(XEnd::Fd(src.as_raw_fd()), ACL) {
-        Ok(acl) => Some(acl),
-        Err(e) if no_acl(&e) => None,
-        Err(e) => return only_owner(e),
-    };
-    let group = if dst.metadata()?.gid() == meta.gid() {
-        Ok(())
-    } else {
-        std::os::unix::fs::fchown(dst, None, Some(meta.gid()))
-    };
-    if let Some(acl) = acl {
-        // (setting the ACL sets the permission bits as well)
-        return group
-            .and_then(|()| set(XEnd::Fd(dst.as_raw_fd()), ACL, &acl))
-            .or_else(only_owner);
+/// Who may do what with a file or folder: permission bits, the group they mean, and access control
+/// lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Access {
+    pub mode: u32,
+    /// `None`: nobody but the owner has access.
+    group: Option<u32>,
+    acl: Option<Vec<u8>>,
+    /// (what new items in a folder get)
+    default_acl: Option<Vec<u8>>,
+}
+
+impl Access {
+    pub fn of(f: &File) -> io::Result<Access> {
+        let read = |name| match get(XEnd::Fd(f.as_raw_fd()), name) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if no_acl(&e) => Ok(None),
+            Err(e) => Err(e),
+        };
+        let meta = f.metadata()?;
+        Ok(Access {
+            mode: meta.mode() & 0o7777,
+            group: Some(meta.gid()),
+            acl: read(ACL)?,
+            default_acl: read(DEFAULT_ACL)?,
+        })
     }
-    // SAFETY: valid open descriptor and NUL-terminated name.
-    if unsafe { libc::fremovexattr(dst.as_raw_fd(), ACL.as_ptr()) } != 0 {
-        let e = io::Error::last_os_error();
-        if !no_acl(&e) {
-            return only_owner(e);
+
+    /// Only the owner.
+    pub fn private() -> Access {
+        Access {
+            mode: 0o700,
+            group: None,
+            acl: None,
+            default_acl: None,
         }
     }
-    match group {
-        Ok(()) => chmod(mode),
-        Err(e) => chmod(without_group(mode)).and(Err(e)),
+
+    /// Give `f` exactly this access, also without the lists it may have got from its folder. When
+    /// a part of it can't be kept, `f` is left with narrower permissions, never with wider ones,
+    /// and the reason is returned.
+    pub fn give_to(&self, f: &File) -> io::Result<()> {
+        let chmod = |mode| f.set_permissions(fs::Permissions::from_mode(mode));
+        // private until everything is in place (this also masks a list from the folder)
+        let owner = self.mode & 0o700;
+        chmod(owner | 0o600)?;
+        let only_owner = |e: io::Error| chmod(owner).and(Err(e));
+
+        let group = match self.group {
+            Some(group) if f.metadata()?.gid() != group => {
+                std::os::unix::fs::fchown(f, None, Some(group))
+            }
+            _ => Ok(()),
+        };
+        let group = match group {
+            // (the lists have rights for the group, too)
+            Err(e) if self.acl.is_some() || self.default_acl.is_some() => return only_owner(e),
+            group => group,
+        };
+        for (name, list) in [(DEFAULT_ACL, &self.default_acl), (ACL, &self.acl)] {
+            let done = match list {
+                Some(list) => set(XEnd::Fd(f.as_raw_fd()), name, list),
+                // SAFETY: valid open descriptor and NUL-terminated name.
+                None => match unsafe { libc::fremovexattr(f.as_raw_fd(), name.as_ptr()) } {
+                    0 => Ok(()),
+                    _ => Err(io::Error::last_os_error()),
+                },
+            };
+            match done {
+                Err(e) if list.is_some() || !no_acl(&e) => return only_owner(e),
+                _ => {}
+            }
+        }
+        match group {
+            Err(e) if without_group(self.mode) != self.mode => {
+                chmod(without_group(self.mode)).and(Err(e))
+            }
+            // (or it could do no more and no less than everyone)
+            _ => chmod(self.mode),
+        }
     }
+}
+
+/// Give the file `dst` the access rules of the file `src`, but not setuid, setgid and sticky.
+pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
+    dst.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut access = Access::of(src)?;
+    access.mode &= 0o777;
+    access.give_to(dst)
 }
 
 /// Permission bits for a file whose group could not be kept. Members of the old group now
 /// count as "others" and members of the new group did before, so both get only what both had.
+/// (In a folder with the sticky bit, they can't remove what isn't theirs.)
 fn without_group(mode: u32) -> u32 {
     let both = (mode >> 3) & mode & 0o7;
-    mode & 0o700 | both << 3 | both
+    mode & 0o1700 | both << 3 | both
+}
+
+/// Neither this file nor (maybe) its file system has access control lists.
+fn no_acl(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENODATA | libc::EOPNOTSUPP | libc::ENOSYS)
+    )
 }
 
 /// Path → C string for the `l*xattr` calls.
@@ -526,11 +676,47 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_keeps_changing_counts_as_being_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let (old, done, download) = (
+            temp.path().join("old"),
+            temp.path().join("done"),
+            temp.path().join("download"),
+        );
+        let hour = Duration::from_secs(3600);
+        for (p, at) in [
+            (&old, std::time::SystemTime::now() - hour),
+            (&done, std::time::SystemTime::now() + hour), // (a camera's clock)
+        ] {
+            File::create(p).unwrap().set_modified(at).unwrap();
+        }
+        let started = std::time::Instant::now();
+        assert!(!still_changes(&old).unwrap() && !still_changes(&done).unwrap());
+        assert!(still_changes(&temp.path().join("gone")).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited for nothing"
+        );
+
+        fs::write(&done, "x").unwrap();
+        let mut f = File::create(&download).unwrap();
+        std::thread::scope(|s| {
+            let watched = s.spawn(|| still_changes(&download).unwrap());
+            let finished = s.spawn(|| still_changes(&done).unwrap());
+            while !watched.is_finished() {
+                std::io::Write::write_all(&mut f, b"more").unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(watched.join().unwrap() && !finished.join().unwrap());
+        });
+    }
+
+    #[test]
     fn access_rules_are_kept_and_never_widened() {
         const ANY: u32 = u32::MAX;
         const ACCESS: &str = "system.posix_acl_access";
-        let dir = std::env::temp_dir().join(format!("cockpit-access-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let (src, dst) = (dir.join("src"), dir.join("dst"));
         let make = |p: &Path, mode| {
             let _ = fs::remove_file(p);
@@ -566,7 +752,7 @@ mod tests {
                 assert_eq!(mode(&d), 0o640);
 
                 // a folder that lets an extra user in by default: not for this file
-                set_xattr_for_test(&dir, "system.posix_acl_default", &named).unwrap();
+                set_xattr_for_test(dir, "system.posix_acl_default", &named).unwrap();
                 let (s, d) = (make(&src, 0o600), make(&dst, 0o600));
                 assert!(get_xattr_for_test(&dst, ACCESS).is_ok());
                 // SAFETY: valid descriptor and name.
@@ -578,12 +764,72 @@ mod tests {
                 assert_eq!(mode(&d), 0o640);
             }
         }
-        fs::remove_dir_all(&dir).unwrap();
 
         // the group could not be kept
         assert_eq!(without_group(0o640), 0o600);
         assert_eq!(without_group(0o644), 0o644);
         assert_eq!(without_group(0o604), 0o600);
         assert_eq!(without_group(0o775), 0o755);
+        assert_eq!(without_group(0o1777), 0o1777);
+        assert_eq!(without_group(0o7770), 0o1700);
+    }
+
+    /// A group that the user is in, but that new files don't get, and one that they are not in.
+    fn other_groups(own: u32) -> (Option<u32>, u32) {
+        // SAFETY: with 0 it only returns how many there are.
+        let n = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+        let mut groups = vec![0; usize::try_from(n).unwrap()];
+        // SAFETY: the list has room for `n`.
+        assert_eq!(unsafe { libc::getgroups(n, groups.as_mut_ptr()) }, n);
+        let member = groups.iter().copied().find(|g| *g != own);
+        // SAFETY: always succeeds.
+        groups.extend([own, unsafe { libc::getegid() }]);
+        (member, (0..).find(|g| !groups.contains(g)).unwrap())
+    }
+
+    #[test]
+    fn a_copy_is_readable_by_the_group_of_the_source_or_by_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = |name: &str| {
+            let mut options = File::options();
+            let options = options.create_new(true).write(true).mode(0o600);
+            options.open(dir.path().join(name)).unwrap()
+        };
+        let now = |f: &File| f.metadata().map(|m| (m.gid(), m.mode() & 0o777)).unwrap();
+        let own = now(&new("own")).0;
+        let (member, foreign) = other_groups(own);
+        if let Some(other) = member {
+            let source = new("source");
+            std::os::unix::fs::fchown(&source, None, Some(other)).unwrap();
+            source
+                .set_permissions(fs::Permissions::from_mode(0o640))
+                .unwrap();
+            let copy = new("copy");
+            copy_access(&source, &copy).unwrap();
+            assert_eq!(now(&copy), (other, 0o640));
+        }
+        // SAFETY: always succeeds.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // may set any group
+        }
+        // One that the user is not in: everyone gets only what both that group and others had.
+        for (mode, is) in [
+            (0o640, 0o600),
+            (0o604, 0o600),
+            (0o775, 0o755),
+            (0o2755, 0o755),
+            (0o644, 0o644),
+            (0o600, 0o600),
+        ] {
+            let access = Access {
+                mode,
+                group: Some(foreign),
+                acl: None,
+                default_acl: None,
+            };
+            let copy = new(&format!("{mode:o}"));
+            assert_eq!(access.give_to(&copy).is_ok(), is == mode, "{mode:o}");
+            assert_eq!(now(&copy), (own, is), "{mode:o}");
+        }
     }
 }
