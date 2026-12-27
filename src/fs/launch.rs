@@ -14,7 +14,7 @@ use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -794,15 +794,15 @@ pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     if let Some((known, _)) = lock(&db.for_mime).get(&mime) {
         return known.clone();
     }
-    let (apps, all_answered) = compute_apps_for_mime(&db, &mime, &[]);
+    let (apps, answers) = compute_apps_for_mime(&db, &mime, &[]);
     let mut lists = lock(&db.for_mime);
-    // (if that took too long, somebody else can have got all the answers by now)
-    if let Some((known, true)) = lists.get(&mime)
-        && !all_answered
+    // (if that took too long, somebody else can have got better answers by now)
+    if let Some((known, theirs)) = lists.get(&mime)
+        && *theirs > answers
     {
         return known.clone();
     }
-    lists.insert(mime, (apps.clone(), all_answered));
+    lists.insert(mime, (apps.clone(), answers));
     apps
 }
 
@@ -815,31 +815,34 @@ pub fn all_apps() -> Vec<DesktopApp> {
 /// example because an application was installed. That takes a moment. If one of these files is on a
 /// drive that is gone, the last list has to do.
 pub fn refresh_apps() {
-    let is_first = lock(&DB).is_none();
-    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    let (done, is_done) = mpsc::channel::<()>();
     std::thread::spawn(move || {
-        read_apps(is_first);
+        read_apps();
         drop(done);
     });
-    let _ = match is_first {
-        true => is_done.recv().is_err(),
-        false => is_done.recv_timeout(READING_TIME).is_err(),
-    };
+    // (nothing is ever sent, it only ends)
+    while is_done.recv_timeout(READING_TIME) == Err(mpsc::RecvTimeoutError::Timeout) {
+        // (at the start there is none, but somebody else can have read one in the meantime)
+        if lock(&DB).is_some() {
+            return;
+        }
+    }
 }
 
 /// (A little longer than a program on a drive that is gone is waited for.)
 const READING_TIME: Duration = Duration::from_millis(ANSWER_TIME.as_millis() as u64 * 3 / 2);
 
-fn read_apps(is_first: bool) {
+fn read_apps() {
     // (one after the other, or a list that was read earlier could replace a newer one)
     static READING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-    let reading = match is_first {
-        true => Some(READING.lock()),
-        false => READING.try_lock_for(READING_TIME),
+    let _reading = loop {
+        if let Some(reading) = READING.try_lock_for(READING_TIME) {
+            break reading;
+        }
+        if lock(&DB).is_some() {
+            return; // (nobody waits for this any more)
+        }
     };
-    if reading.is_none() {
-        return; // (nobody waits for this any more)
-    }
     let known = lock(&DB).clone();
     let current = |db: &Arc<AppDb>| {
         let programs: Vec<_> = db.programs.keys().cloned().collect();
@@ -1803,11 +1806,20 @@ struct AppDb {
     sources: Vec<Source>,
     /// The programs that the entries need, and whether each was there.
     programs: HashMap<Program, bool>,
-    /// The applications for the types that were asked for so far, and whether `xdg-mime` had an
-    /// answer in time each time.
-    for_mime: Mutex<HashMap<String, (Vec<DesktopApp>, bool)>>,
+    /// The applications for the types that were asked for so far.
+    for_mime: Mutex<HashMap<String, (Vec<DesktopApp>, Answers)>>,
     /// Its answers. One that says that there is no default is empty.
     xdg_defaults: Mutex<HashMap<String, Option<String>>>,
+}
+
+/// How far `xdg-mime` had answers in time when the applications for a type were put together.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Answers {
+    /// Not all, and the default is only the first one.
+    Missing,
+    /// Not all, but the default comes from one.
+    Enough,
+    All,
 }
 
 /// A folder or file that an [`AppDb`] comes from, when it was last changed before that, and its
@@ -1944,7 +1956,7 @@ fn parse_list(v: &str) -> Vec<String> {
 }
 
 /// Parse a desktop file into an entry. `None` when not a launchable application;
-/// `Some(Err(()))` when it exists but must hide entries of the same id (Hidden / TryExec fail).
+/// `Some(Err(()))` when it exists but must hide entries of the same id (Hidden).
 fn parse_entry(
     id: &str,
     file: &Path,
@@ -2119,14 +2131,18 @@ fn load_db(before: Option<&AppDb>) -> AppDb {
         }
         if let Ok(t) = read_source(&d.join("mime/aliases"), &mut db.sources) {
             for line in t.lines() {
-                // (two types can each be another name of the other one)
-                if let Some((a, c)) = line.split_once(' ')
-                    && db.aliases.get(c).is_none_or(|real| real != a)
-                {
-                    db.aliases
-                        .entry(a.to_string())
-                        .or_insert_with(|| c.to_string());
+                let Some((name, real)) = line.split_once(' ') else {
+                    continue;
+                };
+                // (the real one can have another name itself, or be another name of this one)
+                let real = real_type(&db.aliases, real);
+                if real == name || db.aliases.contains_key(name) {
+                    continue;
                 }
+                for known in db.aliases.values_mut().filter(|known| *known == name) {
+                    known.clone_from(&real);
+                }
+                db.aliases.insert(name.to_owned(), real);
             }
         }
     }
@@ -2270,11 +2286,11 @@ fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
     known.clone()
 }
 
-/// The applications for a type, the default one first, and whether `xdg-mime` had an answer in time
-/// for all that it was asked. What the user has removed for one of the types `before` isn't among
-/// them, unless the user has chosen it for this one.
-fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> (Vec<DesktopApp>, bool) {
+/// The applications for a type, the default one first. What the user has removed for one of the
+/// types `before` isn't among them, unless the user has chosen it for this one.
+fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> (Vec<DesktopApp>, Answers) {
     let all_answered = std::cell::Cell::new(true);
+    let mut is_known = false;
     let ask = |name: &String| {
         let answer = xdg_mime_default(db, name);
         all_answered.set(all_answered.get() && answer.is_some());
@@ -2322,6 +2338,7 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> (Vec<Desk
                     });
                     let usual = names.find_map(ask);
                     let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
+                    is_known = usual.is_some();
                     usual.or(Some(first))
                 }
             });
@@ -2341,7 +2358,12 @@ fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> (Vec<Desk
         .filter(|(e, _)| seen.insert(&e.id))
         .map(|(e, is_default)| e.to_app(is_default))
         .collect();
-    (apps, all_answered.get())
+    let answers = match all_answered.get() {
+        true => Answers::All,
+        false if is_known => Answers::Enough,
+        false => Answers::Missing,
+    };
+    (apps, answers)
 }
 
 #[cfg(test)]

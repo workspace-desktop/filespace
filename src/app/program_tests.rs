@@ -52,8 +52,8 @@ fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     // (the first one that is asked while `slow-types` is there waits until `held` is gone)
     let usual = "echo $3 >> ~/asked-types; mv ~/slow-types ~/held 2> /dev/null && \
                  while [ -e ~/held ]; do sleep 0.02; done; \
-                 case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
-                 text/*) echo vi.desktop ;; esac";
+                 case $3 in text/csv|x/two|x/last|application/x-log) echo ide.desktop ;; \
+                 text/*) echo vi.desktop ;; x/fails) exit 4 ;; esac";
     // (what it prints if it fails doesn't show in its exit code)
     // (nor does it see what another program has open)
     let magic = "case $5 in /proc/*) ;; *) kind=$(head -c 3 \"$5\") ;; esac; \
@@ -962,9 +962,67 @@ fn only_a_click_runs_a_file() {
     assert!(app.popup.is_some());
 }
 
+fn put_pipe(home: &Path, at: &Path) {
+    let other = home.join("pipe");
+    let name = std::ffi::CString::new(other.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    fs::rename(other, at).unwrap();
+}
+
+/// The other end of a pipe once somebody is there, which lets them go when it is dropped.
+fn somebody_at(pipe: &Path, most: Duration) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let start = Instant::now();
+    loop {
+        let mut end = fs::File::options();
+        let end = end.write(true).custom_flags(libc::O_NONBLOCK).open(pipe);
+        if end.is_ok() || start.elapsed() > most {
+            return end.ok();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Two wait for the first list. Once one has read it, the other one can do with that as well.
+#[test]
+fn the_first_list_of_applications_is_enough_for_all_who_wait() {
+    let Some(home) = own_home("the_first_list_of_applications_is_enough_for_all_who_wait") else {
+        return;
+    };
+    let apps = home.join("data/applications");
+    fs::create_dir_all(&apps).unwrap();
+    let entry = "[Desktop Entry]\nType=Application\nName=Editor\nExec=editor %f\n";
+    fs::write(apps.join("editor.desktop"), entry).unwrap();
+    let pipe = apps.join("pipe.desktop");
+    let long = Duration::from_secs(30);
+    // the drive with one of the entries is gone, and is so again when the second one looks
+    put_pipe(&home, &pipe);
+    let wait = || {
+        std::thread::spawn(|| {
+            launch::refresh_apps();
+            launch::all_apps().len()
+        })
+    };
+    let first = wait();
+    let hold = somebody_at(&pipe, long).unwrap();
+    let second = wait();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!second.is_finished());
+    put_pipe(&home, &pipe);
+    drop(hold);
+    assert_eq!(first.join().unwrap(), 1);
+    let start = Instant::now();
+    let hold = somebody_at(&pipe, long).unwrap();
+    while !second.is_finished() {
+        assert!(start.elapsed() < long);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(second.join().unwrap(), 1);
+    drop(hold);
+}
+
 #[test]
 fn nobody_gets_a_list_of_applications_that_is_too_old() {
-    use std::os::unix::fs::OpenOptionsExt;
     let Some(home) = own_home("nobody_gets_a_list_of_applications_that_is_too_old") else {
         return;
     };
@@ -978,24 +1036,8 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
     let known = |name: &str| launch::all_apps().iter().any(|app| app.name == name);
     // Behind that entry comes a pipe. Whoever reads the entries stays there until it is let go.
     let pipe = apps.join("pipe.desktop");
-    let put_pipe = || {
-        let other = home.join("pipe");
-        let name = std::ffi::CString::new(other.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        fs::rename(other, &pipe).unwrap();
-    };
-    // its other end once somebody is there, which lets them go when it is dropped
-    let somebody = |most: Duration| {
-        let start = Instant::now();
-        loop {
-            let mut end = fs::File::options();
-            let end = end.write(true).custom_flags(libc::O_NONBLOCK).open(&pipe);
-            if end.is_ok() || start.elapsed() > most {
-                return end.ok();
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    };
+    let put_pipe = || put_pipe(&home, &pipe);
+    let somebody = |most: Duration| somebody_at(&pipe, most);
     let (long, moment) = (Duration::from_secs(30), Duration::from_millis(500));
     for (start, in_between) in [(true, true), (false, true), (false, false)] {
         install("Old");
@@ -1177,7 +1219,10 @@ fn a_late_answer_does_not_count_for_less() {
     for folder in [&apps, &types] {
         fs::create_dir_all(folder).unwrap();
     }
-    for (name, mimes) in [("editor", "text/csv;x/one;"), ("ide", "text/csv;x/two;")] {
+    for (name, mimes) in [
+        ("editor", "text/csv;x/one;x/fails;"),
+        ("ide", "text/csv;x/two;x/last;"),
+    ] {
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\nMimeType={mimes}\n"
         );
@@ -1185,15 +1230,16 @@ fn a_late_answer_does_not_count_for_less() {
     }
     fs::write(
         types.join("aliases"),
-        "text/table text/csv\nx/one x/right\nx/two x/right\n",
+        "text/table text/csv\nx/one x/right\nx/two x/right\nx/fails x/left\nx/last x/left\n",
     )
     .unwrap();
     let (slow, held) = (home.join("slow-types"), home.join("held"));
     // (`xdg-mime` only knows an application for the second name of the other type, which isn't asked
-    // for any more by then)
+    // for any more by then. It can also fail for the first one.)
     for (mime, asked, other_name) in [
         ("text/csv", "text/csv", "text/table"),
         ("x/right", "x/two", "x/one"),
+        ("x/left", "x/last", "x/fails"),
     ] {
         fs::write(&slow, "").unwrap();
         let early = std::thread::spawn(move || default_of(mime));
@@ -1209,6 +1255,30 @@ fn a_late_answer_does_not_count_for_less() {
         assert_eq!(default_of(mime), "ide");
         // it goes by the same answers
         assert_eq!(default_of(other_name), "ide");
+    }
+}
+
+/// The other name of a type can have another name itself.
+#[test]
+fn a_type_has_the_same_applications_by_all_its_names() {
+    let Some(home) = own_home("a_type_has_the_same_applications_by_all_its_names") else {
+        return;
+    };
+    let (apps, types) = (home.join("data/applications"), home.join("data/mime"));
+    for folder in [&apps, &types] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    for name in ["editor", "ide"] {
+        let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
+        let entry = entry + "MimeType=x/c;x/d;x/i;\n";
+        fs::write(apps.join(format!("{name}.desktop")), entry).unwrap();
+    }
+    let names = "x/a x/b\nx/b x/c\nx/e x/d\nx/f x/e\nx/g x/h\nx/h x/i\nx/i x/g\n";
+    fs::write(types.join("aliases"), names).unwrap();
+    let chosen = "[Default Applications]\nx/a=ide.desktop\nx/f=ide.desktop\nx/h=ide.desktop\n";
+    fs::write(apps.join("mimeapps.list"), chosen).unwrap();
+    for name in "abcdefghi".chars() {
+        assert_eq!(default_of(&format!("x/{name}")), "ide", "{name}");
     }
 }
 
