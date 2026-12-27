@@ -16,7 +16,7 @@ use crate::ui::{
     glass, icons,
     menu::{self, Row},
 };
-use crate::workspace::{Destination, Panel, Tab};
+use crate::workspace::{Destination, Field, Panel, Tab};
 use egui::text::{CCursor, CCursorRange};
 use egui::{
     Align, Align2, Color32, CursorIcon, FontId, Id, Key, Layout, Modifiers, Pos2, Rect, Response,
@@ -1052,7 +1052,11 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         theme,
     );
     let mb = tip(mb, sh, "Panel options", None);
-    let left_out = [(GoBack, "Back", back), (GoForward, "Forward", forward)];
+    let left_out = [
+        (GoBack, "Back", back),
+        (GoForward, "Forward", forward),
+        (GoUp, "Up", up),
+    ];
     menu::popup(egui::Popup::menu(&mb), |ui| {
         ui.set_min_width(240.0);
         for (command, name, _) in left_out.into_iter().filter(|(.., is_shown)| !is_shown) {
@@ -1082,7 +1086,7 @@ fn edit_location(tab: &mut Tab, sh: &mut Shared) {
     if sh.cfg.breadcrumb_popup {
         sh.run(CommandId::GoTo);
     } else {
-        tab.location_edit = Some((tab.location.display().to_string(), true));
+        tab.type_in(Field::Path);
     }
 }
 

@@ -563,7 +563,7 @@ fn the_panel_menu_opens_the_list_of_types() {
     }
 }
 
-/// Where a panel is too narrow for the buttons, its menu goes back and forward.
+/// Where a panel is too narrow for the buttons, its menu goes back, forward and up.
 #[test]
 fn the_menu_of_a_narrow_panel_goes_back() {
     let Some(profile) = own_profile("the_menu_of_a_narrow_panel_goes_back") else {
@@ -590,7 +590,11 @@ fn the_menu_of_a_narrow_panel_goes_back() {
             .navigate(None, inner.clone(), Destination::CurrentTab);
         screen.shows(&[]);
         let tab = screen.app.ws.tab().id;
-        for (name, button, folder) in [("Back", "hdr_back", &dir), ("Forward", "hdr_fwd", &inner)] {
+        for (name, button, folder) in [
+            ("Back", "hdr_back", &dir),
+            ("Forward", "hdr_fwd", &inner),
+            ("Up", "hdr_up", &dir),
+        ] {
             let button = ctx.read_response(egui::Id::new((button, tab)));
             assert_eq!(button.is_none(), narrow, "{name}");
             let menu = ctx.read_response(egui::Id::new(("hdr_menu", tab))).unwrap();
@@ -672,6 +676,108 @@ fn a_key_after_those_for_a_field_is_typed_there() {
             screen.frame(vec![]);
             screen.frame(vec![]);
         }
+    }
+}
+
+/// Those that move through the files as well, which are drawn before the field.
+#[test]
+fn an_arrow_after_the_keys_for_a_field_leaves_the_files_alone() {
+    let Some(profile) = own_profile("an_arrow_after_the_keys_for_a_field_leaves_the_files_alone")
+    else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let files = [dir.join("1.txt"), dir.join("2.txt")];
+    files.iter().for_each(|file| fs::write(file, "").unwrap());
+    let mut screen = Screen::new(dir.clone());
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    use crate::model::ViewMode::{Columns, Details};
+    for (mode, pressed) in [
+        (Columns, Key::ArrowLeft),
+        (Columns, Key::Escape),
+        (Details, Key::ArrowDown),
+        (Details, Key::End),
+        (Details, Key::Escape),
+    ] {
+        for open in [key(Key::F, ctrl | Modifiers::SHIFT), key(Key::F, ctrl)] {
+            let tab = screen.app.ws.tab_mut();
+            tab.prefs.mode = mode;
+            tab.visible_dirty = true;
+            tab.selection = [files[0].clone()].into_iter().collect();
+            tab.cursor = Some(files[0].clone());
+            screen.shows(&[&files[0], &files[1]]);
+            assert_eq!(screen.app.ws.tab().selection.len(), 1);
+            screen.frame(open);
+            screen.frame(key(pressed, Modifiers::NONE));
+            screen.frame(vec![]);
+            let tab = screen.app.ws.tab();
+            assert_eq!(tab.location, dir, "{mode:?} {pressed:?}");
+            let chosen: Vec<_> = tab.selection.iter().collect();
+            assert_eq!(chosen, [&files[0]], "{mode:?} {pressed:?}");
+            for _ in 0..2 {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+            }
+            if let Some(id) = screen.ctx.memory(|m| m.focused()) {
+                screen.ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            screen.frame(vec![]);
+        }
+    }
+}
+
+/// Only the field that was opened last gets the keys.
+#[test]
+fn a_path_that_is_not_finished_ends_with_the_next_field() {
+    let Some(profile) = own_profile("a_path_that_is_not_finished_ends_with_the_next_field") else {
+        return;
+    };
+    let dir = profile.join("folder");
+    fs::create_dir(&dir).unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.shows(&[]);
+    let ctx = screen.ctx.clone();
+    let path = |screen: &Screen| {
+        screen
+            .app
+            .ws
+            .tab()
+            .location_edit
+            .clone()
+            .map(|(path, _)| path)
+    };
+    for next in [CommandId::Filter, CommandId::TypeFilter] {
+        for at_once in [false, true] {
+            screen.app.run(&ctx, CommandId::GoTo);
+            if !at_once {
+                screen.frame(vec![Event::Text("/".into())]);
+                screen.frame(vec![]);
+                assert_eq!(path(&screen).as_deref(), Some("/"));
+            }
+            screen.app.run(&ctx, next);
+            screen.frame(vec![Event::Text("x".into())]);
+            screen.frame(vec![]);
+            assert_eq!(path(&screen), None, "{next:?} {at_once}");
+            screen.frame(key(Key::Enter, Modifiers::NONE));
+            screen.frame(vec![]);
+            assert_eq!(screen.app.ws.tab().location, dir, "{next:?} {at_once}");
+            for _ in 0..2 {
+                screen.frame(key(Key::Escape, Modifiers::NONE));
+                screen.frame(vec![]);
+            }
+            screen.app.ws.tab_mut().query.text.clear();
+        }
+        // the other way round
+        screen.app.run(&ctx, next);
+        screen.app.run(&ctx, CommandId::GoTo);
+        screen.frame(vec![Event::Text("x".into())]);
+        screen.frame(vec![]);
+        assert_eq!(path(&screen).as_deref(), Some("x"), "{next:?}");
+        assert_eq!(screen.app.ws.tab().query.text, "", "{next:?}");
+        screen.frame(key(Key::Escape, Modifiers::NONE));
+        screen.frame(vec![]);
+        assert_eq!(path(&screen), None);
     }
 }
 

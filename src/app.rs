@@ -15,7 +15,7 @@ use crate::model::{GroupBy, Mount, ScanState, SortKey, ViewMode};
 use crate::ui::dialogs::{Dialog, PromptKind};
 use crate::ui::inspector::InspectorState;
 use crate::ui::{self, Popup, Shared, Theme};
-use crate::workspace::{Axis, Destination, PanelId, Tab, TabId, Workspace};
+use crate::workspace::{Axis, Destination, Field, PanelId, Tab, TabId, Workspace};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -860,8 +860,7 @@ impl CockpitApp {
             }
             GoTo => {
                 if self.egui_fonts && !self.cfg.breadcrumb_popup {
-                    let t = self.ws.tab_mut();
-                    t.location_edit = Some((t.location.display().to_string(), true));
+                    self.ws.tab_mut().type_in(Field::Path);
                 } else { self.popup = Some(Popup::GoTo(ui::goto::GoToState::new(self.current_dir()))); }
             },
             OpenItem => {
@@ -1178,15 +1177,17 @@ impl CockpitApp {
                 t.prefs_dirty = false;
                 t.visible_dirty = true;
             }
-            Filter => self.ws.tab_mut().focus_filter = true,
+            Filter => self.ws.tab_mut().type_in(Field::Filter),
             ToggleExpand => {
                 let t = self.ws.tab_mut();
                 t.query.flatten = !t.query.flatten;
-                t.focus_filter = t.query.flatten;
+                if t.query.flatten {
+                    t.type_in(Field::Filter);
+                }
                 let id = t.id;
                 self.load_tab(id);
             }
-            TypeFilter => self.ws.tab_mut().open_types = true,
+            TypeFilter => self.ws.tab_mut().type_in(Field::Types),
             ClearFilter => {
                 let t = self.ws.tab_mut();
                 let was_flat = t.query.flatten;
@@ -2695,7 +2696,7 @@ impl CockpitApp {
             }
             let t = self.ws.tab_mut();
             t.query.text.push_str(&typed);
-            t.focus_filter = true;
+            t.type_in(Field::Filter);
             t.visible_dirty = true;
         }
     }

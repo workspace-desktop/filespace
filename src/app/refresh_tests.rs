@@ -932,7 +932,8 @@ fn keys_are_for_the_dialog_in_front() {
         let path = tab.location_edit.take().map(|(path, _)| path);
         let expected = match command {
             GoTo => (Some("x"), ""),
-            _ => ((!rename).then_some("ne"), "x"),
+            // (a path that isn't finished ends, so that it can't take the keys for the filter)
+            _ => (None, "x"),
         };
         assert_eq!((path.as_deref(), &*filter), expected, "{rename} {wait}");
         // the name ends as it does when the field is opened without the palette

@@ -667,6 +667,9 @@ pub fn size_info(e: &Entry, sh: &Shared) -> (String, bool, Option<u64>) {
 pub fn keyboard_allowed(ui: &Ui, tab: &Tab, focused: bool) -> bool {
     focused
         && tab.rename.is_none()
+        // (a command has just opened one that is drawn after the files)
+        && !tab.focus_filter
+        && !tab.open_types
         && !ui.ctx().egui_wants_keyboard_input()
         && !egui::Popup::is_any_open(ui.ctx())
         && !behind_dialog(ui)
