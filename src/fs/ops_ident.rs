@@ -58,19 +58,20 @@ impl Ident {
     }
 }
 
-/// Is another program still writing to the regular file `p`?
-pub fn open_for_writing(p: &Path) -> bool {
+/// Is another program still writing to the regular file `p`? `Err` if that can't be found out, for
+/// example because its permissions have changed.
+pub fn open_for_writing(p: &Path) -> io::Result<bool> {
     // (a program that has just closed the file keeps it open for a moment longer if it was
     // starting another program at that time)
     for n in 0..5 {
         std::thread::sleep(Duration::from_millis(10 * n));
-        match has_writer(p) {
+        match has_writer(&open_to_look(p)?) {
             Some(true) => {}
-            Some(false) => return false,
+            Some(false) => return Ok(false),
             None => return still_changes(p),
         }
     }
-    true
+    Ok(true)
 }
 
 fn open_to_look(p: &Path) -> io::Result<File> {
@@ -80,10 +81,9 @@ fn open_to_look(p: &Path) -> io::Result<File> {
         .open(p)
 }
 
-/// Has any program the file open for writing? `None` if the kernel can't tell: the file belongs to
+/// Has any program the file `f` open for writing? `None` if the kernel can't tell: the file belongs to
 /// someone else, or it is on a drive without leases or on a network drive.
-fn has_writer(p: &Path) -> Option<bool> {
-    let f = open_to_look(p).ok()?;
+fn has_writer(f: &File) -> Option<bool> {
     let fd = f.as_raw_fd();
     const F_SETSIG: libc::c_int = 10; // (missing in the libc crate)
     // A read lease is refused while there is a writer. A program that opens the file for writing
@@ -111,20 +111,20 @@ fn has_writer(p: &Path) -> Option<bool> {
 }
 
 /// Found out by watching: was the file changed just now, and does it change again?
-fn still_changes(p: &Path) -> bool {
+fn still_changes(p: &Path) -> io::Result<bool> {
     const QUIET: Duration = Duration::from_secs(2);
     // (opening the file makes a network drive ask its server for the current state)
     let modified = || {
         look_anew(p)?;
         open_to_look(p)?.metadata()?.modified()
     };
-    let Ok(before) = modified() else { return false };
+    let before = modified()?;
     let age = before.elapsed().unwrap_or_else(|ahead| ahead.duration());
     if age >= QUIET {
-        return false;
+        return Ok(false);
     }
     std::thread::sleep(QUIET);
-    modified().is_ok_and(|now| now != before)
+    Ok(modified()? != before)
 }
 
 /// Is the directory identified by `dir` (dev, ino) the folder `dest` itself or one of its
@@ -213,13 +213,33 @@ pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear_dir_tree(p, expected, force)?;
+    clear(p, expected, force, &|_, _| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
 /// [`remove_dir_tree`], but the folder `p` itself is kept.
 pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
+    clear(p, expected, force, &|_, _| true)
+}
+
+/// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
+/// others have added something, that stays, and the folders around it: then this is an error.
+pub fn remove_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)?;
+    fs::remove_dir(p)
+}
+
+fn clear(
+    p: &Path,
+    expected: Option<(u64, u64)>,
+    force: bool,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
     if expected.is_some_and(|e| e != (m.dev(), m.ino())) {
@@ -237,7 +257,7 @@ pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io
         make_dirs_writable(&dir, &inside, on);
         super::ops::refuse_other_fs(p, &inside)?;
     }
-    empty_dir(&inside, on)
+    empty_dir(&inside, on, Path::new(""), is_ours)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -261,10 +281,16 @@ impl Place {
     }
 }
 
-/// Delete everything in the open folder that `inside` leads to (see [`pin_dir`]). Every folder in
+/// Delete everything that `is_ours` in the open folder that `inside` leads to (see [`pin_dir`]), which is
+/// at `rel` in the whole tree. Every folder in
 /// it is opened from the one around it and must be in the same place `on`: whatever names are
 /// exchanged or drives are mounted meanwhile, nothing on another drive is deleted.
-fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
+fn empty_dir(
+    inside: &Path,
+    on: Place,
+    rel: &Path,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         r => r,
@@ -272,13 +298,21 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
     let mut folders = Vec::new();
     for e in fs::read_dir(inside)? {
         let e = e?;
-        if e.file_type()?.is_dir() {
-            folders.push(e.path());
+        let rel = rel.join(e.file_name());
+        let meta = match e.metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            r => r?,
+        };
+        if !is_ours(&rel, &meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            folders.push((e.path(), rel));
         } else {
             unless_gone(fs::remove_file(e.path()))?;
         }
     }
-    for folder in folders {
+    for (folder, rel) in folders {
         let (dir, path) = match pin_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             r => r?,
@@ -288,8 +322,15 @@ fn empty_dir(inside: &Path, on: Place) -> io::Result<()> {
                 "Another drive was mounted in it meanwhile; the rest was not deleted",
             ));
         }
-        empty_dir(&path, on)?;
-        unless_gone(fs::remove_dir(&folder))?;
+        if !is_ours(&rel, &dir.metadata()?) {
+            continue;
+        }
+        empty_dir(&path, on, &rel, is_ours)?;
+        match unless_gone(fs::remove_dir(&folder)) {
+            // (what others have put there, so the rest can still go)
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
+            result => result?,
+        }
     }
     Ok(())
 }
@@ -310,7 +351,7 @@ pub fn open_path(dir: &File) -> std::path::PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-const TAKEN: &str = "Another item has taken its place";
+pub const TAKEN: &str = "Another item has taken its place";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
@@ -896,9 +937,10 @@ pub fn copy_access(src: &File, dst: &File) -> io::Result<()> {
 
 /// Permission bits for a file whose group could not be kept. Members of the old group now
 /// count as "others" and members of the new group did before, so both get only what both had.
+/// (In a folder with the sticky bit, they can't remove what isn't theirs.)
 fn without_group(mode: u32) -> u32 {
     let both = (mode >> 3) & mode & 0o7;
-    mode & 0o700 | both << 3 | both
+    mode & 0o1700 | both << 3 | both
 }
 
 /// Neither this file nor (maybe) its file system has access control lists.
@@ -1157,8 +1199,8 @@ pub mod tests {
             File::create(p).unwrap().set_modified(at).unwrap();
         }
         let started = std::time::Instant::now();
-        assert!(!still_changes(&old) && !still_changes(&done));
-        assert!(!still_changes(&temp.path().join("gone")));
+        assert!(!still_changes(&old).unwrap() && !still_changes(&done).unwrap());
+        assert!(still_changes(&temp.path().join("gone")).is_err());
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "waited for nothing"
@@ -1167,8 +1209,8 @@ pub mod tests {
         fs::write(&done, "x").unwrap();
         let mut f = File::create(&download).unwrap();
         std::thread::scope(|s| {
-            let watched = s.spawn(|| still_changes(&download));
-            let finished = s.spawn(|| still_changes(&done));
+            let watched = s.spawn(|| still_changes(&download).unwrap());
+            let finished = s.spawn(|| still_changes(&done).unwrap());
             while !watched.is_finished() {
                 std::io::Write::write_all(&mut f, b"more").unwrap();
                 std::thread::sleep(Duration::from_millis(50));
@@ -1236,6 +1278,8 @@ pub mod tests {
         assert_eq!(without_group(0o644), 0o644);
         assert_eq!(without_group(0o604), 0o600);
         assert_eq!(without_group(0o775), 0o755);
+        assert_eq!(without_group(0o1777), 0o1777);
+        assert_eq!(without_group(0o7770), 0o1700);
     }
 
     /// A group that the user is in, but that new files don't get, and one that they are not in.
