@@ -282,9 +282,13 @@ pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> i
     fs::remove_dir(p)
 }
 
-/// [`remove_dir_tree`], but the folder `p` itself is kept.
-pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_, _| true)
+/// [`remove_own_tree`], but the folder `p` itself is kept.
+pub fn clear_own_tree(
+    p: &Path,
+    expected: (u64, u64),
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+) -> io::Result<()> {
+    clear(p, Some(expected), true, is_ours)
 }
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
@@ -959,8 +963,11 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     const WRITE: u32 = 0x2 | 0x4; // (0x4: append)
     const RUN: u32 = 0x20;
     const DELETE_IN_IT: u32 = 0x40;
-    const DELETE: u32 = 0x1_0000;
-    const CHANGE_RIGHTS: u32 = 0x4_0000 | 0x8_0000; // (0x8_0000: give it to somebody else)
+    // To read the attributes and the list, which everyone may, and to wait until something is saved.
+    const ALWAYS: u32 = 0x8 | 0x80 | 0x2_0000 | 0x10_0000;
+    // To write the attributes, change the list and give it to somebody else, which its owner may.
+    const OF_THE_OWNER: u32 = 0x10 | 0x100 | 0x4_0000 | 0x8_0000;
+    const BITS: u32 = READ | WRITE | RUN | DELETE_IN_IT;
     let number = |at: usize| Some(u32::from_be_bytes(*list.get(at..)?.first_chunk()?));
     // For the owner, the group and everyone. The first entry about a right counts.
     let (mut decided, mut allowed) = ([0; 3], [0; 3]);
@@ -968,18 +975,15 @@ fn is_only_the_mode(list: &[u8], mode: u32) -> Option<bool> {
     for _ in 0..number(0)? {
         let [kind, flags, rights] = [number(at)?, number(at + 4)?, number(at + 8)?];
         let length = number(at + 12)? as usize;
-        // (No bit is about deleting the item or, for others than its owner, about changing the bits.)
-        let (whose, special) = match list.get(at + 16..)?.get(..length)? {
-            b"OWNER@" => (0..1, DELETE),
-            b"GROUP@" => (1..2, DELETE | CHANGE_RIGHTS),
-            b"EVERYONE@" => (0..3, DELETE | CHANGE_RIGHTS),
+        // (No bit is about anything else, such as deleting the item.)
+        let (whose, usual) = match list.get(at + 16..)?.get(..length)? {
+            b"OWNER@" => (0..1, BITS | ALWAYS | OF_THE_OWNER),
+            b"GROUP@" => (1..2, BITS | ALWAYS),
+            b"EVERYONE@" => (0..3, BITS | ALWAYS),
             _ => return Some(false),
         };
-        let special = match kind {
-            DENY => !(READ | WRITE | RUN | DELETE_IN_IT),
-            _ => special,
-        };
-        if rights & special != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
+        let usual = if kind == DENY { BITS } else { usual };
+        if rights & !usual != 0 || kind > DENY || flags & !(GROUP | INHERITED) != 0 {
             return Some(false);
         }
         for who in whose {
@@ -1300,8 +1304,9 @@ pub mod tests {
             let mut number = |p: &Path| look.at_last(p).map(|m| m.ino());
             let is = |p: &Path| fs::symlink_metadata(p).unwrap().ino();
             // (some don't let us open them)
-            let locked = std::os::unix::fs::PermissionsExt::from_mode(0o0);
-            fs::set_permissions(&old, locked).unwrap();
+            if kind == "cifs" {
+                fs::set_permissions(&old, fs::Permissions::from_mode(0o000)).unwrap();
+            }
             for p in [&a, &old, &link, &folder] {
                 assert_eq!(number(p).unwrap(), is(p), "{kind}");
             }
@@ -1620,6 +1625,13 @@ pub mod tests {
             (&with("A:0:GROUP@:40000"), 0o644, true),
             (&with("A:0:EVERYONE@:80000"), 0o644, true),
             (&with("D:0:EVERYONE@:20000"), 0o644, true),
+            // or change its dates or attributes, which its owner may
+            (&with("A:0:EVERYONE@:100"), 0o644, true),
+            (&with("A:0:GROUP@:10"), 0o644, true),
+            (&with("A:0:OWNER@:110"), 0o644, false),
+            (&with("A:0:EVERYONE@:8"), 0o644, false),
+            // or something that this doesn't know
+            (&with("A:0:OWNER@:200"), 0o644, true),
             // new items in the folder get this
             (&with("A:b:OWNER@:160187"), 0o644, true),
             // the server logs who reads it

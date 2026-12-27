@@ -326,7 +326,7 @@ fn can_put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> bool {
 }
 
 /// May this user create entries in the folder `p`?
-fn writable(p: &Path) -> bool {
+pub(super) fn writable(p: &Path) -> bool {
     let Ok(c) = super::ops_ident::cpath(p) else {
         return false;
     };
@@ -728,8 +728,14 @@ fn read_info(trash_root: &Path, info_path: &Path) -> Option<TrashInfo> {
         return None;
     }
     // (a path takes some kilobytes at most)
+    const MOST: usize = 1 << 16;
     let mut text = Vec::new();
-    file.take(1 << 16).read_to_end(&mut text).ok()?;
+    file.take(MOST as u64 + 1).read_to_end(&mut text).ok()?;
+    if text.len() > MOST {
+        // (the last line can be a part of a path, which would be another one)
+        let end = text.iter().rposition(|c| *c == b'\n');
+        text.truncate(end.unwrap_or(0));
+    }
     parse_trashinfo(&String::from_utf8_lossy(&text), topdir_of(trash_root))
 }
 
@@ -946,12 +952,24 @@ mod tests {
             assert_eq!(read_info(&own, &info), None, "{text:?}");
         }
         let info = own.join("info/good.trashinfo");
-        fs::write(&info, "[Trash Info]\nPath=a\nDeletionDa").unwrap();
-        assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        for rest in ["", "\nDeletionDa"] {
+            fs::write(&info, format!("[Trash Info]\nPath=a{rest}")).unwrap();
+            assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        }
         // nor does something that isn't a file hold anything up, or one that is larger than the memory
         let file = fs::File::options().write(true).open(&info).unwrap();
         file.set_len(1 << 40).unwrap();
         assert_eq!(read_info(&own, &info).unwrap().original_path, usb.join("a"));
+        // the last path of a long one is whole, or it doesn't count
+        for (more, found) in [(0, None), (6, Some("b"))] {
+            let start = "[Trash Info]\n";
+            let path = "Path=b\n";
+            let length = (1 << 16) - start.len() - path.len() + 1;
+            let comment = "#".repeat(length - more) + "\n";
+            fs::write(&info, format!("{start}{comment}Path=b%2Fc\nX=y")).unwrap();
+            let read = read_info(&own, &info).map(|info| info.original_path);
+            assert_eq!(read, found.map(|name| usb.join(name).join("c")), "{more}");
+        }
         let pipe = own.join("info/pipe.trashinfo");
         let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
         // SAFETY: a valid C string.

@@ -190,9 +190,11 @@ pub enum UndoRecord {
     /// (current path, original path) pairs to rename back.
     Renames(Vec<(PathBuf, PathBuf)>),
     /// (current path, original path) pairs to move back, and the folders a merge has emptied, or a part of them.
+    /// `in_part`: which items those are whose originals could not be removed completely.
     Moves {
         moves: Vec<(PathBuf, PathBuf)>,
         folders: Vec<GoneFolder>,
+        in_part: Vec<(PathBuf, Ident)>,
     },
     /// Created paths and their identities after creation; undo trashes unchanged items.
     Created(Vec<(PathBuf, Ident)>),
@@ -205,6 +207,7 @@ pub enum UndoRecord {
     Replaced {
         moves: Vec<(PathBuf, PathBuf)>,
         folders: Vec<GoneFolder>,
+        in_part: Vec<(PathBuf, Ident)>,
         created: Vec<(PathBuf, Ident)>,
         replaced: Vec<TrashRef>,
         remapped: Vec<(PathBuf, PathBuf)>,
@@ -579,7 +582,14 @@ impl OpService {
                     Task::MoveBack(pairs, Vec::new())
                 }
             }
-            UndoRecord::Moves { moves, folders } => Task::MoveBack(moves, folders),
+            UndoRecord::Moves {
+                moves,
+                folders,
+                in_part,
+            } => {
+                pinned = in_part;
+                Task::MoveBack(moves, folders)
+            }
             UndoRecord::Created(items) => {
                 let paths = items.iter().map(|(path, _)| path.clone()).collect();
                 pinned = items;
@@ -589,12 +599,13 @@ impl OpService {
             UndoRecord::Replaced {
                 moves,
                 folders,
+                in_part,
                 created,
                 replaced,
                 remapped,
             } => {
                 let paths = created.iter().map(|(path, _)| path.clone()).collect();
-                pinned = created;
+                pinned = [in_part, created].concat();
                 Task::UndoReplaced {
                     moves,
                     folders,
@@ -985,7 +996,7 @@ struct Runner<'a> {
     undo_created: Vec<(PathBuf, Ident)>,
     undo_moves: Vec<(PathBuf, PathBuf)>,
     /// The old paths of those that are still there in part. What belongs to them stays with that.
-    moved_in_part: HashSet<PathBuf>,
+    moved_in_part: HashMap<PathBuf, Ident>,
     undo_folders: Vec<GoneFolder>,
     undo_renames: Vec<(PathBuf, PathBuf)>,
     /// Non-move path remappings `(new, old)` (e.g. replacement conversions changing extension).
@@ -1028,7 +1039,7 @@ impl<'a> Runner<'a> {
             created: Vec::new(),
             undo_created: Vec::new(),
             undo_moves: Vec::new(),
-            moved_in_part: HashSet::new(),
+            moved_in_part: HashMap::new(),
             undo_folders: Vec::new(),
             undo_renames: Vec::new(),
             remapped: Vec::new(),
@@ -1094,7 +1105,7 @@ impl<'a> Runner<'a> {
             remapped: r
                 .undo_moves
                 .into_iter()
-                .filter(|(_, old)| !r.moved_in_part.contains(old))
+                .filter(|(_, old)| !r.moved_in_part.contains_key(old))
                 .chain(r.undo_renames)
                 .chain(r.remapped)
                 .collect(),
@@ -1296,9 +1307,16 @@ impl<'a> Runner<'a> {
     }
 
     fn undo_record(&self, task: &Task) -> Option<UndoRecord> {
+        let in_part = || {
+            let known = |(now, old): &(PathBuf, PathBuf)| {
+                Some((now.clone(), *self.moved_in_part.get(old)?))
+            };
+            self.undo_moves.iter().filter_map(known).collect()
+        };
         let replaced = || UndoRecord::Replaced {
             moves: self.undo_moves.clone(),
             folders: self.undo_folders.clone(),
+            in_part: in_part(),
             created: self.undo_created.clone(),
             replaced: self.undo_replaced.clone(),
             remapped: self.remapped.clone(),
@@ -1324,6 +1342,7 @@ impl<'a> Runner<'a> {
                     UndoRecord::Moves {
                         moves: self.undo_moves.clone(),
                         folders: self.undo_folders.clone(),
+                        in_part: in_part(),
                     }
                 } else {
                     replaced()
@@ -1341,7 +1360,7 @@ impl<'a> Runner<'a> {
         };
         let empty = match &rec {
             UndoRecord::Renames(v) => v.is_empty(),
-            UndoRecord::Moves { moves, folders } => moves.is_empty() && folders.is_empty(),
+            UndoRecord::Moves { moves, folders, .. } => moves.is_empty() && folders.is_empty(),
             UndoRecord::Created(v) => v.is_empty(),
             UndoRecord::TrashEntries(v) => v.is_empty(),
             UndoRecord::Replaced {
@@ -1931,16 +1950,24 @@ impl<'a> Runner<'a> {
             };
         }
         let complete = self.finish_move(src, &out.man, dst);
-        self.note_move(src, dst, complete);
+        self.note_move(src, dst, &out.man, complete);
         Placed { complete, at }
     }
 
     /// `src` was moved to `dst` by copying it. Both places have a part of it if some of the original could
-    /// not be removed (`!complete`). Undo leaves it as it is then, but has to know about it to say so.
-    fn note_move(&mut self, src: &Path, dst: &Path, complete: bool) {
+    /// not be removed (`!complete`). Undo leaves it as it is then, but has to know about it to say so. If the
+    /// rest of the original is gone by then, it only moves back what the job has put there.
+    fn note_move(&mut self, src: &Path, dst: &Path, man: &Manifest, complete: bool) {
         let old = self.named(src);
         if !complete {
-            self.moved_in_part.insert(old.clone());
+            let is_ours = |now: &fs::Metadata| {
+                let root = man.entries.first();
+                root.is_some_and(|root| man.is_there(root, now))
+            };
+            let Some(now) = ident::look_anew(dst).ok().filter(is_ours) else {
+                return; // (what is there isn't ours any more)
+            };
+            self.moved_in_part.insert(old.clone(), Ident::of(&now));
         }
         self.undo_moves.push((dst.to_path_buf(), old));
     }
@@ -2133,7 +2160,7 @@ impl<'a> Runner<'a> {
         let mut complete = true;
         if mv {
             complete = self.finish_move(src, &out.man, dst);
-            self.note_move(src, dst, complete);
+            self.note_move(src, dst, &out.man, complete);
         } else if swap != Swap::Lost {
             // the incoming copy is ours: undo trashes it (and then restores the old item)
             self.note_copy(dst, &out);
@@ -2594,6 +2621,8 @@ impl<'a> Runner<'a> {
             let why = match written {
                 Ok(false) => None,
                 Ok(true) => Some("Another program is still writing to this file".into()),
+                // (sshfs still knew it)
+                Err(x) if x.kind() == ErrorKind::NotFound => continue,
                 Err(x) => Some(format!(
                     "The original could not be checked ({})",
                     io_msg(&x)
@@ -2684,7 +2713,12 @@ impl<'a> Runner<'a> {
         match (renamed, ident::look_anew(&aside)) {
             (Ok(()), Ok(now)) => Ok((aside, now)),
             (Err(why), Err(e)) if e.kind() == ErrorKind::NotFound && is_refusal(&why) => {
-                Ok((p.to_path_buf(), self.last_look.at(p)?))
+                let now = self.last_look.at(p)?;
+                // (only a file was opened for that: a link could be anything by now)
+                match now.is_file() {
+                    true => Ok((p.to_path_buf(), now)),
+                    false => Err(why),
+                }
             }
             // (It can be done all the same, if only the answer of the server got lost. But sshfs takes it
             // for another item then.)
@@ -2692,6 +2726,10 @@ impl<'a> Runner<'a> {
                 if !self.put_back(&aside, p) {
                     // (it still has its name, or it is gone)
                     self.last_look.at(p)?;
+                } else if e.kind() == ErrorKind::NotFound {
+                    // (nobody must take that for the end of it)
+                    let why = "The drive has no such item, but has just renamed it";
+                    return Err(io::Error::other(why));
                 }
                 Err(e)
             }
@@ -4738,7 +4776,8 @@ pub mod tests {
                     (t.p("b/one.txt"), t.p("a/one.txt")),
                     (t.p("b/dir"), t.p("a/dir"))
                 ],
-                folders: vec![]
+                folders: vec![],
+                in_part: vec![]
             }
         );
         let id = s.undo(undo);
@@ -5457,17 +5496,73 @@ pub mod tests {
                 d.state
             );
             assert_eq!(read(&to.join("a")) + &read(&to.join("locked/b")), "AB");
-            // without the rest of the original, all of it comes back
             for p in [&from, &to] {
                 mode(&p.join("locked"), 0o755).unwrap();
             }
             fs::remove_dir_all(&from).unwrap();
+            // without the rest of the original, something else that has its name stays
+            let aside = t.p("aside");
+            fs::rename(&to, &aside).unwrap();
+            write(&to, "theirs");
+            let id = s.undo(undo.clone());
+            let d = wait_with(&mut s, id, &[]);
+            assert_eq!(d.status.errors[0], (to.clone(), CHANGED_UNDO_MSG.into()));
+            assert!(read(&to) == "theirs" && !from.exists(), "{name}");
+            fs::remove_file(&to).unwrap();
+            fs::rename(&aside, &to).unwrap();
+            // and all of it comes back
             let id = s.undo(undo);
             let d = wait_with(&mut s, id, &[]);
             assert_eq!(d.state, JobState::Completed, "{name} {:?}", d.status.errors);
             assert_eq!(read(&from.join("a")) + &read(&from.join("locked/b")), "AB");
             assert_eq!(d.remapped, [(from.clone(), to.clone())], "{name}");
             assert_eq!(to.exists(), !answers.is_empty());
+        }
+    }
+
+    /// What has taken the place of the part that was moved isn't for Undo.
+    #[test]
+    fn only_the_part_that_was_moved_can_be_undone() {
+        let t = TempDir::new("partof");
+        write(&t.p("a"), "old");
+        let (shared, ctx) = (Shared::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        let copy = r.copy_tree(&t.p("a"), &t.p("b"), false);
+        for text in ["theirs", "old"] {
+            write(&t.p("c"), text);
+            fs::rename(t.p("c"), t.p("d")).unwrap();
+            if text == "old" {
+                fs::rename(t.p("b"), t.p("d")).unwrap();
+            }
+            r.note_move(&t.p("a"), &t.p("d"), &copy.man, false);
+            let count = usize::from(text == "old");
+            assert_eq!((r.undo_moves.len(), r.moved_in_part.len()), (count, count));
+        }
+    }
+
+    /// A link can't be opened for a last look. So it stays if it can't get another name for that.
+    #[test]
+    fn a_link_that_cannot_be_renamed_on_sshfs_is_not_deleted() {
+        let t = TempDir::new("fixedlink");
+        ident::tests::stand_in(t.p("sshfs"), "fuse.sshfs");
+        fs::create_dir(t.p("sshfs")).unwrap();
+        for is_link in [false, true] {
+            let item = t.p("sshfs/notrash");
+            match is_link {
+                true => symlink("x", &item).unwrap(),
+                false => write(&item, "x"),
+            }
+            let (shared, ctx) = (Shared::default(), egui::Context::default());
+            let mut r = test_runner(&shared, &ctx);
+            let was = Ident::lstat(&item).unwrap();
+            r.selected.insert(item.clone(), Some(was));
+            let refused = (item.clone(), libc::EACCES, NOTHING);
+            ANSWERS.lock().unwrap().push(refused);
+            r.delete_all(std::slice::from_ref(&item));
+            assert_eq!(exists_nofollow(&item), is_link);
+            let said: Vec<_> = r.st.errors.iter().map(|(_, why)| &**why).collect();
+            assert_eq!(said.len(), usize::from(is_link), "{said:?}");
+            assert!(said.iter().all(|why| why.contains("Permission denied")));
         }
     }
 
@@ -6755,6 +6850,14 @@ pub mod tests {
             ("done", libc::EIO, RENAMED, Some("old"), &[IO]),
             ("known", libc::EIO, RENAMED, Some("old"), &[IO]),
             ("unseen", libc::EIO, UNSEEN, Some("old"), &[IO]),
+            // the server says something else than what it does
+            (
+                "denied",
+                libc::ENOENT,
+                RENAMED,
+                Some("old"),
+                &["has just renamed it"],
+            ),
             // it is removed by then, by somebody else or without an answer
             ("gone", libc::EIO, GONE, None, &[]),
             // it can't get its name back
@@ -7621,13 +7724,22 @@ pub mod tests {
             dest_dir: t.p("dst"),
         });
         let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
-        let Some(UndoRecord::Moves { moves, mut folders }) = d.undo else {
+        let Some(UndoRecord::Moves {
+            moves,
+            mut folders,
+            in_part,
+        }) = d.undo
+        else {
             panic!("{:?}", d.undo);
         };
         for (folder, mode) in folders.iter_mut().zip([0o570, 0o070]) {
             folder.access.mode = mode;
         }
-        let id = s.undo(UndoRecord::Moves { moves, folders });
+        let id = s.undo(UndoRecord::Moves {
+            moves,
+            folders,
+            in_part,
+        });
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
         assert_eq!(read(&t.p("src/group/sub/f")), "theirs");
