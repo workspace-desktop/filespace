@@ -872,6 +872,8 @@ struct Copied {
     /// Path relative to the copy root ("" = the root itself).
     rel: PathBuf,
     src: Ident,
+    /// What was made there, once it was finished (a folder: once it was there).
+    made: Option<Ident>,
     /// Metadata (permissions/timestamps) could not be preserved: a move must keep the source.
     keep: bool,
 }
@@ -2213,6 +2215,7 @@ impl<'a> Runner<'a> {
             man.entries.push(Copied {
                 rel: rel.to_path_buf(),
                 src: Ident::of(&meta),
+                made: Ident::lstat(dst).ok(),
                 keep: !ok,
             });
             return (true, true);
@@ -2237,6 +2240,7 @@ impl<'a> Runner<'a> {
             man.entries.push(Copied {
                 rel: rel.to_path_buf(),
                 src: Ident::of(&meta),
+                made: Ident::lstat(dst).ok(),
                 keep: false,
             });
             let mut complete = true;
@@ -2279,6 +2283,7 @@ impl<'a> Runner<'a> {
                     man.entries.push(Copied {
                         rel: rel.to_path_buf(),
                         src: id,
+                        made: Ident::lstat(dst).ok(),
                         keep: !meta_ok,
                     });
                     (true, true)
@@ -2325,6 +2330,7 @@ impl<'a> Runner<'a> {
             .create_new(true)
             .mode(0o600)
             .open(dst)?;
+        let made = w.metadata().ok();
         let mut buf = std::mem::take(&mut self.buf);
         if buf.len() < COPY_BUF {
             buf = vec![0; COPY_BUF];
@@ -2357,7 +2363,7 @@ impl<'a> Runner<'a> {
         self.buf = buf;
         if let Err(e) = res {
             drop(w);
-            let _ = fs::remove_file(dst);
+            remove_unfinished(dst, made.as_ref());
             return Err(e);
         }
         let meta_ok = self.finish_meta(src, dst, &before, Some((&r, &w)));
@@ -2365,7 +2371,7 @@ impl<'a> Runner<'a> {
             && let Err(e) = w.sync_all()
         {
             drop(w);
-            let _ = fs::remove_file(dst);
+            remove_unfinished(dst, made.as_ref());
             return Err(io::Error::new(
                 e.kind(),
                 format!("The copy could not be flushed to disk: {}", io_msg(&e)),
@@ -3281,15 +3287,29 @@ fn longest_in(root: &Path) -> usize {
     items.map(|item| longer(&item, root)).max().unwrap_or(0)
 }
 
+/// Remove the file `p`, unless it is another one than was `made`.
+fn remove_unfinished(p: &Path, made: Option<&fs::Metadata>) {
+    let is_ours = |now: fs::Metadata| made.is_some_and(|m| Ident::of(m).same_object(&now));
+    if fs::symlink_metadata(p).is_ok_and(is_ours) {
+        let _ = fs::remove_file(p);
+    }
+}
+
 /// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
-/// already, so its folders may be read-only. What others have put into it stays.
+/// already, so its folders may be read-only. What others have put into it or changed stays.
 fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
+    let made = out.man.entries.iter();
+    let made: HashMap<_, _> = made
+        .filter_map(|e| Some((e.rel.as_path(), e.made?)))
+        .collect();
+    let is_ours = |rel: &Path, m: &fs::Metadata| made.get(rel).is_some_and(|id| id.unchanged(m));
     match out.man.folder {
-        Some(id) => {
-            let made: HashSet<_> = out.man.entries.iter().map(|e| e.rel.as_path()).collect();
-            ident::remove_own_tree(tmp, id, &|rel| made.contains(rel))
-        }
-        None => fs::remove_file(tmp), // (never removes a folder)
+        Some(id) => ident::remove_own_tree(tmp, id, &is_ours),
+        None if is_ours(Path::new(""), &fs::symlink_metadata(tmp)?) => fs::remove_file(tmp),
+        None => Err(io::Error::other(format!(
+            "{}; nothing was deleted",
+            ident::TAKEN
+        ))),
     }
 }
 
@@ -5564,6 +5584,46 @@ mod tests {
         let out = r.copy_tree(&t.p("src/d"), &tmp, false);
         r.discard(&tmp, &out);
         assert!(!exists_nofollow(&tmp) && r.st.errors.len() == 1);
+        // what has taken the place of something that was copied, or was written into it
+        write(&t.p("src/d/h/j"), "j");
+        std::os::unix::fs::symlink("g", t.p("src/d/k")).unwrap();
+        let tmp = temp_name(&t.0, Path::new("d"));
+        let out = r.copy_tree(&t.p("src/d"), &tmp, false);
+        fs::write(t.p("theirs"), "g").unwrap();
+        fs::rename(t.p("theirs"), tmp.join("g")).unwrap();
+        fs::write(tmp.join("h/i"), "theirs").unwrap();
+        fs::rename(tmp.join("e"), t.p("e")).unwrap();
+        write(&tmp.join("e/f"), "f");
+        fs::remove_file(tmp.join("k")).unwrap();
+        std::os::unix::fs::symlink("theirs", tmp.join("k")).unwrap();
+        r.discard(&tmp, &out);
+        for (name, text) in [("g", "g"), ("h/i", "theirs"), ("e/f", "f")] {
+            assert_eq!(read(&tmp.join(name)), text, "{name}");
+        }
+        assert_eq!(fs::read_link(tmp.join("k")).unwrap(), Path::new("theirs"));
+        assert!(!tmp.join("h/j").exists());
+        assert_eq!(r.st.errors.len(), 2, "{:?}", r.st.errors);
+        // the same for a single file
+        for taken in [true, false] {
+            let tmp = temp_name(&t.0, Path::new("g"));
+            let out = r.copy_tree(&t.p("src/d/g"), &tmp, false);
+            if taken {
+                fs::write(t.p("theirs"), "g").unwrap();
+                fs::rename(t.p("theirs"), &tmp).unwrap();
+            }
+            r.discard(&tmp, &out);
+            assert_eq!(tmp.exists(), taken);
+            assert_eq!(r.st.errors.len(), 3, "{:?}", r.st.errors);
+        }
+        // and one that is not even finished
+        write(&t.p("half"), "ha");
+        let made = fs::symlink_metadata(t.p("half")).unwrap();
+        fs::write(t.p("half"), "half").unwrap();
+        fs::rename(t.p("half"), t.p("ours")).unwrap();
+        write(&t.p("half"), "theirs");
+        remove_unfinished(&t.p("half"), Some(&made));
+        remove_unfinished(&t.p("ours"), Some(&made));
+        assert!(t.p("half").exists() && !t.p("ours").exists());
         fs::set_permissions(t.p("src/d/e"), fs::Permissions::from_mode(0o700)).unwrap();
     }
 

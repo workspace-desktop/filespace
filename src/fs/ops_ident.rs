@@ -209,22 +209,22 @@ pub fn made_dir(p: &Path) -> io::Result<(u64, u64)> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_| true)?;
+    clear(p, expected, force, &|_, _| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
 /// [`remove_dir_tree`], but the folder `p` itself is kept.
 pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_| true)
+    clear(p, expected, force, &|_, _| true)
 }
 
-/// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it. If
+/// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
 /// others have added something, that stays, and the folders around it: then this is an error.
 pub fn remove_own_tree(
     p: &Path,
     expected: (u64, u64),
-    is_ours: &dyn Fn(&Path) -> bool,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
     clear(p, Some(expected), true, is_ours)?;
     fs::remove_dir(p)
@@ -234,7 +234,7 @@ fn clear(
     p: &Path,
     expected: Option<(u64, u64)>,
     force: bool,
-    is_ours: &dyn Fn(&Path) -> bool,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
@@ -285,7 +285,7 @@ fn empty_dir(
     inside: &Path,
     on: Place,
     rel: &Path,
-    is_ours: &dyn Fn(&Path) -> bool,
+    is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -295,10 +295,14 @@ fn empty_dir(
     for e in fs::read_dir(inside)? {
         let e = e?;
         let rel = rel.join(e.file_name());
-        if !is_ours(&rel) {
+        let meta = match e.metadata() {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            r => r?,
+        };
+        if !is_ours(&rel, &meta) {
             continue;
         }
-        if e.file_type()?.is_dir() {
+        if meta.is_dir() {
             folders.push((e.path(), rel));
         } else {
             unless_gone(fs::remove_file(e.path()))?;
@@ -313,6 +317,9 @@ fn empty_dir(
             return Err(io::Error::other(
                 "Another drive was mounted in it meanwhile; the rest was not deleted",
             ));
+        }
+        if !is_ours(&rel, &dir.metadata()?) {
+            continue;
         }
         empty_dir(&path, on, &rel, is_ours)?;
         match unless_gone(fs::remove_dir(&folder)) {
@@ -340,7 +347,7 @@ pub fn open_path(dir: &File) -> std::path::PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-const TAKEN: &str = "Another item has taken its place";
+pub const TAKEN: &str = "Another item has taken its place";
 
 /// Set the permissions of the folder `p`, but not of a folder that a symlink in its place leads to.
 pub fn set_dir_mode(p: &Path, mode: u32) -> io::Result<()> {
