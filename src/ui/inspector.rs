@@ -1572,6 +1572,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut InspectorState, sh: &mut Shared, ws: 
                     .resizable(false)
                     .default_size(320.0)
                     .min_size(160.0)
+                    // (so that its line stays away from the one of the sidebar)
+                    .max_size((ui.available_width() - 40.0).max(160.0))
                     .show_separator_line(flat)
                     .frame(frame)
                     .show(ui, |ui| body(ui, sh));
