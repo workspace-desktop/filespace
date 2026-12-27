@@ -1250,7 +1250,7 @@ pub mod tests {
 
     /// Stand in for folders on drives of another kind ("fuse…", or NFS).
     static KINDS: std::sync::Mutex<Vec<(PathBuf, &str)>> = std::sync::Mutex::new(vec![]);
-    pub fn kind(p: &Path) -> Option<&'static str> {
+    pub(super) fn kind(p: &Path) -> Option<&'static str> {
         let kinds = KINDS.lock().unwrap();
         // (the way into an open folder)
         let open = p.parent().filter(|dir| dir.starts_with("/proc/self/fd"));

@@ -1591,49 +1591,26 @@ fn remove_output(out: &Path, file: File, made: FileId) {
         return;
     }
     // (With an option of sshfs, this computer remembers under a name what was written to ours, also after that was
-    // replaced. So this is read past that. It has to be a whole page then, which is as long as a path can be. If the
-    // server can't read it, sshfs says that there is nothing, and what is remembered would be the answer after all.)
+    // replaced, and takes that for the answer if the server gives none. It moves along with a rename, and can come back
+    // as long as another program here has ours open. So the file is read by a second name, of which nothing is known.)
+    let second = super::ops::passing_name(out.parent().unwrap_or(out), out);
     let is_ours = || {
-        #[repr(align(4096))]
-        struct Page([u8; 4096]);
-        let mut page = Box::new(Page([0; 4096]));
-        let mut now = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECT)
-            .open(&aside)?;
-        let is_forgotten = forget(&now);
-        #[cfg(test)]
-        let is_forgotten = tests::is_forgotten(&aside).unwrap_or(is_forgotten);
-        if !is_forgotten {
+        if file_at(&aside).is_none() || fs::hard_link(&aside, &second).is_err() {
             return Ok(false);
         }
-        let length = now.read(&mut page.0)?;
-        io::Result::Ok(page.0[..length].starts_with(mark))
+        let now = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&second);
+        let mut text = Vec::new();
+        let read = now.and_then(|now| now.take(mark.len() as u64).read_to_end(&mut text));
+        fs::remove_file(&second)?;
+        read.map(|_| text == mark)
     };
     if is_ours().unwrap_or(false) {
         let _ = fs::remove_file(&aside);
     } else {
         let _ = super::ops::give_back(&aside, out);
-    }
-}
-
-/// Make this computer forget what it remembers of the content of the open `file`. Returns whether the start of it is
-/// forgotten for sure.
-fn forget(file: &File) -> bool {
-    let fd = file.as_raw_fd();
-    let mut state = 1;
-    // SAFETY: the file is open, and nothing reads the memory, which is only mapped here. It is one page at most, so the
-    // answer is one byte.
-    unsafe {
-        libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
-        let (read, private) = (libc::PROT_READ, libc::MAP_PRIVATE);
-        let start = libc::mmap(std::ptr::null_mut(), 4096, read, private, fd, 0);
-        if start == libc::MAP_FAILED {
-            return false;
-        }
-        let answer = libc::mincore(start, 4096, &mut state);
-        libc::munmap(start, 4096);
-        answer == 0 && state & 1 == 0
     }
 }
 
@@ -1899,7 +1876,6 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::time::Instant;
 
     fn extract(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -1917,39 +1893,6 @@ mod tests {
 
     fn split_set(archive: &Path) -> Result<Option<Split>, String> {
         super::split_set(archive, None)
-    }
-
-    /// Folders where files are never forgotten. On the other stand-ins for a drive they always are. (Local drives forget
-    /// new files after a while, or never if they are in the memory only.)
-    static REMEMBERED: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
-    pub fn is_forgotten(p: &Path) -> Option<bool> {
-        crate::fs::ops_ident::tests::kind(p)?;
-        let all = REMEMBERED.lock().unwrap();
-        Some(!all.iter().any(|dir| p.starts_with(dir)))
-    }
-
-    #[test]
-    fn what_is_in_use_is_not_forgotten() {
-        let d = tmpdir("forget");
-        let file = File::create_new(d.join("a")).unwrap();
-        file.write_all_at(&[b'x'; 5_000], 0).unwrap();
-        file.sync_all().unwrap();
-        let file = File::open(d.join("a")).unwrap();
-        // (not where files are in the memory only)
-        if forget(&file) {
-            // SAFETY: the file is open and longer than a page, and nothing changes it.
-            unsafe {
-                let (read, shared) = (libc::PROT_READ, libc::MAP_SHARED);
-                let null = std::ptr::null_mut();
-                let start = libc::mmap(null, 4096, read, shared, file.as_raw_fd(), 0);
-                assert_ne!(start, libc::MAP_FAILED);
-                assert_eq!(start.cast::<u8>().read_volatile(), b'x');
-                assert!(!forget(&file));
-                libc::munmap(start, 4096);
-            }
-            assert!(forget(&file));
-        }
-        fs::remove_dir_all(&d).unwrap();
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
@@ -3639,15 +3582,6 @@ mod tests {
         assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
         assert_eq!(names(&dir), ["link"]);
         assert_eq!(fs::metadata(&link).unwrap().len(), 5_000);
-        // If this computer still remembers what was written, that can't tell whose file it is now.
-        let dir = d.join("remembered");
-        fs::create_dir(&dir).unwrap();
-        stand_in(dir.clone(), "fuse.sshfs");
-        REMEMBERED.lock().unwrap().push(dir.clone());
-        let mut plan = Plan::new(&program(&d, "tool", "echo half; exit 1").unwrap(), &[]);
-        plan.stdout = Some(dir.join("out"));
-        assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
-        assert_eq!(names(&dir), ["out"]);
         // A finished archive can't get its name, because the folder is read-only by then.
         let file = d.join("file");
         fs::write(&file, "x").unwrap();
