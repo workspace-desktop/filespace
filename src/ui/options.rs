@@ -383,6 +383,13 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         ),
         s(
             Files,
+            "Offer to run scripts",
+            "Opening a script or a launcher (.desktop) asks whether to run or open it. When off, they \
+             open like other files.",
+            Kind::Bool(|c| c.ask_scripts, |c, v| c.ask_scripts = v),
+        ),
+        s(
+            Files,
             "Calculate folder sizes",
             "Compute folder sizes in the background (size column, properties)",
             Kind::Bool(
@@ -773,7 +780,7 @@ pub static SETTINGS: LazyLock<Vec<SettingDef>> = LazyLock::new(|| {
         s(
             Integration,
             "Terminal command",
-            "Command used by Open Terminal Here; {dir} is replaced by the folder. Empty = auto-detect",
+            "Command used by Open Terminal Here; {dir} is replaced by the folder. Scripts run in the same terminal without its options, if Cockpit knows it. Empty = auto-detect",
             Kind::Text {
                 field: terminal_field,
                 hint: "auto-detect (e.g. kitty --directory {dir})",
