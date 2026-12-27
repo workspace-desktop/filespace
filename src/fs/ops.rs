@@ -5590,7 +5590,9 @@ pub mod tests {
         r.delete_all(&[t.p("sshfs/notrash")]);
         assert!(!exists_nofollow(&t.p("sshfs/notrash")), "{:?}", r.st.errors);
         write(&t.p("sshfs/a"), "x");
-        rename_noreplace_fallback(&t.p("sshfs/a"), &t.p("sshfs/b")).unwrap();
+        fs::hard_link(t.p("sshfs/a"), t.p("sshfs/b")).unwrap();
+        assert!(remove_old_name(&t.p("sshfs/a"), &t.p("sshfs/b")).unwrap());
+        assert!(read(&t.p("sshfs/b")) == "x" && !t.p("sshfs/a").exists());
         assert!(made_up_names().iter().all(|p| !p.starts_with(&t.0)));
     }
 
