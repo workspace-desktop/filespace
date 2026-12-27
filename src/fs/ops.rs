@@ -5633,6 +5633,8 @@ mod tests {
         fs::write(t.p("theirs"), "g").unwrap();
         fs::rename(t.p("theirs"), tmp.join("g")).unwrap();
         fs::write(tmp.join("h/i"), "theirs").unwrap();
+        let open = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(tmp.join("e"), open.clone()).unwrap();
         fs::rename(tmp.join("e"), t.p("e")).unwrap();
         write(&tmp.join("e/f"), "f");
         fs::remove_file(tmp.join("k")).unwrap();
@@ -5665,7 +5667,7 @@ mod tests {
         remove_unfinished(&t.p("half"), Some(&made));
         remove_unfinished(&t.p("ours"), Some(&made));
         assert!(t.p("half").exists() && !t.p("ours").exists());
-        fs::set_permissions(t.p("src/d/e"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(t.p("src/d/e"), open).unwrap();
     }
 
     /// Stand in for names that a server doesn't give to anything, with its error and how often.
