@@ -424,17 +424,35 @@ pub fn look_anew(p: &Path) -> io::Result<fs::Metadata> {
 /// goes by what it knows, and that can be out of date. When a file gets another name here, it takes the old
 /// one along, even if that is another file's by now. And Linux 7.1 overlooks a change if the server
 /// promises, along with the folder's state, to tell about those that follow. But it does ask before
-/// something new gets a name. This always fails: a folder can't have a second name, least of all on
-/// another drive.
+/// something new gets a name. This always fails: a folder can't have a second name.
 fn ask_by_name(p: &Path) -> io::Result<()> {
-    let (cwd, proc, c) = (libc::AT_FDCWD, c"/proc", cpath(p)?);
+    let (cwd, folder, c) = (libc::AT_FDCWD, c"/", cpath(p)?);
     // SAFETY: both paths are C strings.
-    unsafe { libc::linkat(cwd, proc.as_ptr(), cwd, c.as_ptr(), 0) };
+    if unsafe { libc::linkat(cwd, folder.as_ptr(), cwd, c.as_ptr(), 0) } != 0 {
+        let e = io::Error::last_os_error();
+        if !has_asked(&e, p) {
+            let why = format!("The server could not be asked whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
+        }
+    }
     #[cfg(test)]
     if tests::kind(p) == Some("nfs") {
         tests::refreshed(p);
     }
     Ok(())
+}
+
+/// Whether the error of the call above comes from after the kernel's look at the name.
+fn has_asked(e: &io::Error, p: &Path) -> bool {
+    match e.raw_os_error() {
+        // (it is taken, or free but on another drive or a read-only one, or its folder is gone)
+        Some(libc::EEXIST | libc::EXDEV | libc::EROFS | libc::ENOENT) => true,
+        // (free, and on the same drive as `/`. A sandbox can forbid the call as well.)
+        Some(libc::EPERM) => {
+            fs::symlink_metadata(p).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        }
+        _ => false,
+    }
 }
 
 /// The last look at files before they are removed for good, or copied for that. Another computer can have
@@ -508,6 +526,19 @@ fn last_change(m: &fs::Metadata) -> (i64, i64) {
     (m.ctime(), m.ctime_nsec())
 }
 
+/// The kind of a drive that has the folder `dir`. If the system doesn't say, it is one that needs all the
+/// care there is.
+fn kind_of(known: Option<String>, dir: &Path) -> String {
+    known.unwrap_or_else(|| {
+        let kind = match fs_kind(dir) {
+            Some(NFS_SUPER_MAGIC) => "nfs4",
+            Some(FUSE_SUPER_MAGIC) => "fuse.sshfs",
+            _ => "",
+        };
+        kind.into()
+    })
+}
+
 impl LastLook {
     pub fn at(&mut self, p: &Path) -> io::Result<fs::Metadata> {
         let drive = self.drive(p)?;
@@ -524,10 +555,14 @@ impl LastLook {
         if !is_sshfs || !now.is_file() {
             return Ok(now);
         }
-        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened
-        match open_to_look(p) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Err(e),
-            _ => {}
+        // sshfs goes by what it knew up to 20 seconds ago, but it asks again for a file that is opened. (The
+        // kernel can refuse that by what it knew, too.)
+        if let Err(e) = open_to_look(p) {
+            if e.kind() == ErrorKind::NotFound {
+                return Err(e);
+            }
+            let why = format!("It can't be opened to find out whether it has changed: {e}");
+            return Err(io::Error::new(e.kind(), why));
         }
         #[cfg(test)]
         tests::refreshed(p);
@@ -535,8 +570,9 @@ impl LastLook {
     }
 
     fn drive(&mut self, p: &Path) -> io::Result<&str> {
-        let number = fs::metadata(p.parent().unwrap_or(p).join("."))?.dev();
-        let kind = || super::mounts::fs_type(number).unwrap_or_default();
+        let dir = p.parent().unwrap_or(p).join(".");
+        let number = fs::metadata(&dir)?.dev();
+        let kind = || kind_of(super::mounts::fs_type(number), &dir);
         Ok(self.drives.entry(number).or_insert_with(kind))
     }
 
@@ -561,19 +597,22 @@ impl LastLook {
             is_right = new.goes_for(name, &now);
             list = Some(new);
         }
-        // (not there: deleted by now, or a server for which A is the same as a)
         let listed = list.as_ref().and_then(|list| list.numbers.get(name));
         let is_listed = listed.is_some();
         self.lists.retain(|_, list| is_new(list));
         if let Some(list) = list {
             self.lists.insert(dir.to_path_buf(), list);
         }
-        if !is_right && is_listed {
-            return Err(io::Error::other(
-                "This item has just changed, maybe on another computer; try again later",
-            ));
+        if is_right {
+            return Ok(now);
         }
-        Ok(now)
+        // (For some servers, A is the same as a. Then the list has only one of them, and doesn't tell.)
+        Err(io::Error::other(match is_listed {
+            true => "This item has just changed, maybe on another computer; try again later",
+            false => {
+                "The server has no item with exactly this name in its list; load the folder again"
+            }
+        }))
     }
 }
 
@@ -1060,10 +1099,58 @@ pub mod tests {
             let outdated = (other.clone(), old.clone(), NEVER);
             OUTDATED.lock().unwrap().push(outdated);
             let kinds = [gone, other].map(|p| number(&p).map_err(|e| e.kind()));
-            let other = (kind != "fuse.sshfs").then(|| is(&old));
-            let other = other.ok_or(ErrorKind::NotFound);
+            let other = match kind {
+                "nfs" => Ok(is(&old)),
+                // (its list has another one)
+                "nfs4" => Err(ErrorKind::Other),
+                _ => Err(ErrorKind::NotFound),
+            };
             assert_eq!(kinds, [Err(ErrorKind::NotFound), other], "{kind}");
+            // or one that can't be opened, which sshfs doesn't ask for again
+            if kind == "fuse.sshfs" {
+                fs::set_permissions(&a, fs::Permissions::from_mode(0o200)).unwrap();
+                let outdated = (a.clone(), old.clone(), 1);
+                OUTDATED.lock().unwrap().push(outdated);
+                let e = number(&a).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::PermissionDenied);
+                assert!(e.to_string().contains("find out whether"), "{e}");
+            }
         }
+    }
+
+    #[test]
+    fn a_name_counts_as_asked_for_only_if_the_kernel_has_looked() {
+        let temp = tempfile::tempdir().unwrap();
+        let [there, gone] = ["there", "gone"].map(|name| temp.path().join(name));
+        fs::write(&there, "").unwrap();
+        for p in [&there, &gone] {
+            ask_by_name(p).unwrap();
+        }
+        assert!(!gone.exists());
+        let e = ask_by_name(&there.join("below")).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotADirectory);
+        for (error, if_there, if_gone) in [
+            (libc::EEXIST, true, true),
+            (libc::EXDEV, true, true),
+            (libc::EROFS, true, true),
+            (libc::ENOENT, true, true),
+            (libc::EPERM, false, true),
+            (libc::EIO, false, false),
+            (libc::EACCES, false, false),
+            (libc::ENOSYS, false, false),
+        ] {
+            let e = io::Error::from_raw_os_error(error);
+            let asked = [&there, &gone].map(|p| has_asked(&e, p));
+            assert_eq!(asked, [if_there, if_gone], "{e}");
+        }
+        // and a drive of an unknown kind is looked at the most careful way
+        for (is, kind) in [("nfs", "nfs4"), ("fuse", "fuse.sshfs")] {
+            let dir = temp.path().join(is);
+            stand_in(dir.clone(), is);
+            assert_eq!(kind_of(None, &dir), kind);
+            assert_eq!(kind_of(Some("nfs".into()), &dir), "nfs");
+        }
+        assert_eq!(kind_of(None, temp.path()), "");
     }
 
     #[test]

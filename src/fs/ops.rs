@@ -3376,7 +3376,7 @@ fn cstr(p: &Path) -> io::Result<CString> {
 
 /// Rename that never replaces an existing destination.
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    let set_aside = is_temp_name(to) && !is_own_temp_name(from);
+    let set_aside = is_temp_name(to) && !made_up_names().contains(from);
     let hidden = set_aside && ident::is_hidden_on_windows(from);
     rename_to_free(from, to)?;
     if set_aside {
@@ -3399,6 +3399,7 @@ fn got_name(from: &Path, to: &Path) {
     if !is_temp_name(from) {
         return;
     }
+    made_up_names().remove(from);
     let mut items = items_set_aside();
     let item = items.iter().position(|(p, _)| p == from);
     let item = item.map(|i| items.swap_remove(i));
@@ -3409,6 +3410,13 @@ fn got_name(from: &Path, to: &Path) {
     if !item.is_some_and(|(_, hidden)| hidden) && !dotted {
         ident::show_on_windows(to);
     }
+}
+
+/// The paths that [`temp_name`] has made up, until what is there gets another name. (Another Cockpit can
+/// use names of the same form, also with the number of this process if it is on another computer.)
+fn made_up_names() -> MutexGuard<'static, HashSet<PathBuf>> {
+    static NAMES: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
+    NAMES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn is_temp_name(p: &Path) -> bool {
@@ -3496,7 +3504,8 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     // would be removed with that name. A rename takes it along. (An item that was given a temporary
     // name can already be such a newer one, and a link would still lead to the old one.)
     // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
-    let is_new_copy = is_own_temp_name(from) && !items_set_aside().iter().any(|(p, _)| p == from);
+    let is_new_copy =
+        made_up_names().contains(from) && !items_set_aside().iter().any(|(p, _)| p == from);
     if !is_new_copy && on(ident::is_nfs) || m.is_symlink() && on(ident::is_fuse) {
         return reserve();
     }
@@ -3541,7 +3550,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
 /// Remove the name `to`, which we have just given to the file `linked`, unless another program has
 /// saved something there in the meantime.
 fn unlink_again(to: &Path, linked: &Ident) {
-    if fs::symlink_metadata(to).is_ok_and(|now| linked.unchanged(&now)) {
+    if ident::look_anew(to).is_ok_and(|now| linked.unchanged(&now)) {
         let _ = fs::remove_file(to);
     }
 }
@@ -3598,9 +3607,12 @@ fn rename_to_reserved(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(test)]
     use tests::rename;
     // (without its number: sshfs has one for each name)
-    let looks = |m: &fs::Metadata| Ident {
-        ino: 0,
-        ..Ident::of(m)
+    let looks = |m: &fs::Metadata| {
+        let ident = Ident {
+            ino: 0,
+            ..Ident::of(m)
+        };
+        (ident, m.file_type())
     };
     let before = ident::look_anew(from).map(|m| looks(&m));
     let reserved = fs::symlink_metadata(to)?;
@@ -3723,6 +3735,7 @@ fn temp_name(dir: &Path, like: &Path) -> PathBuf {
         let n = first_number() + TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let p = dir.join(format!(".{base}.cockpit-{}-{n}", std::process::id()));
         if !exists_nofollow(&p) {
+            made_up_names().insert(p.clone());
             return p;
         }
     }
@@ -5831,7 +5844,10 @@ pub mod tests {
         write(&t.p("file"), "old");
         fs::create_dir(t.p("sshfs")).unwrap();
         let own_name = temp_name(&t.0, Path::new("a"));
-        let tmp = own_name.file_name().unwrap().to_str().unwrap();
+        let tmp = temp_name(&t.p("nfs"), Path::new("a"));
+        let tmp = tmp.file_name().unwrap().to_str().unwrap();
+        // (what this run uses in another folder)
+        let elsewhere = own_name.file_name().unwrap().to_str().unwrap();
         write(&t.p("nfs/a"), "old");
         let aside = temp_name(&t.p("nfs"), Path::new("a"));
         rename_noreplace(&t.p("nfs/a"), &aside).unwrap();
@@ -5843,6 +5859,7 @@ pub mod tests {
         for (from, old, new, seen) in [
             // what is there by then gets the new name
             (&*format!("nfs/{later}"), None, "new", ""),
+            (&format!("nfs/{elsewhere}"), None, "new", ""),
             ("nfs/a", None, "new", ""),
             ("nfs/.a.cockpit-1-2", None, "new", ""),
             (&format!("nfs/{set_aside}"), None, "new", ""),
@@ -5854,8 +5871,8 @@ pub mod tests {
             (&*later, Some("new"), "old", "old"),
             (&*last, Some("new"), "old", "old"),
             ("link", Some("new"), "old", "old"),
-            // (nobody else saves something like that: the new name shows the whole copy at once)
-            (&format!("nfs/{tmp}"), None, "old", "old"),
+            // (a copy that this run has made: the new name shows it as a whole at once)
+            (&format!("nfs/{tmp}"), Some("new"), "old", "old"),
         ] {
             let (from, to) = (t.p(from), t.p(from).with_file_name("b"));
             if from.ends_with("link") {
@@ -5873,7 +5890,7 @@ pub mod tests {
             drop(all);
             fs::remove_file(&to).unwrap();
         }
-        assert_eq!(fs::read_dir(t.p("nfs")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(t.p("nfs")).unwrap().count(), 1);
         assert_eq!(fs::read_dir(t.p("sshfs")).unwrap().count(), 1);
         let is_known = || items_set_aside().iter().any(|(p, _)| *p == aside);
         assert!(is_known());
@@ -6046,6 +6063,21 @@ pub mod tests {
                 assert_eq!((r.is_ok(), now), (is_ok, left), "{error} {is_dir}");
             }
         }
+        // a file isn't the renamed link, even with its size and date
+        let t = TempDir::new("otherkind");
+        let [from, to] = ["a", "b"].map(|name| t.p(name));
+        symlink("ours", &from).unwrap();
+        write(&to, "");
+        let replaced: Deed = |from, to| {
+            let link = fs::symlink_metadata(from).unwrap();
+            fs::remove_file(from).unwrap();
+            write(to, "them");
+            set_times_nofollow(to, &link).unwrap();
+        };
+        let answer = (from.clone(), libc::ENOENT, replaced);
+        ANSWERS.lock().unwrap().push(answer);
+        assert!(rename_to_reserved(&from, &to).is_err());
+        assert_eq!(read(&to), "them");
         // an NFS server can still have the empty file as well, if a program there has opened it
         let t = TempDir::new("opened");
         ident::tests::stand_in(t.0.clone(), "nfs4");
