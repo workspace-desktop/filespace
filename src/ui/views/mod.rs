@@ -568,7 +568,7 @@ fn paint_item(
         Some(if focused {
             theme.selection
         } else {
-            theme.selection.gamma_multiply(0.7)
+            theme.weaker_selection()
         })
     } else {
         look.hovered.then_some(theme.hover)
