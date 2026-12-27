@@ -419,7 +419,7 @@ impl Document {
                 slot.texture = None;
                 continue;
             }
-            let px = wanted_px(slot) >> halvings;
+            let px = longer_side(wanted_px(slot), halvings);
             match sh.assets.image(&file.path, file.modified, px) {
                 Asset::Ready { tex, .. } => {
                     if slot.texture.as_ref().map(|t| t.id()) != Some(tex.id()) {
@@ -454,13 +454,19 @@ fn new_version() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// The pixels to load for the longer side of a picture, if `px` are wanted. The asset cache makes none
+/// larger than 4096.
+fn longer_side(px: u32, halvings: u32) -> u32 {
+    px.min(4096) >> halvings
+}
+
 /// How often the sides of pictures have to be halved to fit in `limit` bytes together. Each has its size and
 /// the pixels wanted for its longer side.
 fn halvings(pictures: &[([u32; 2], u32)], limit: usize) -> u32 {
     let bytes = |halvings: u32| {
         let bytes = |&([w, h], px): &([u32; 2], u32)| {
             // (as the asset cache rounds it)
-            let side = (px >> halvings).clamp(64, 4096).next_power_of_two() as usize;
+            let side = longer_side(px, halvings).max(64).next_power_of_two() as usize;
             let [w, h] = [w, h].map(|n| n.max(1) as usize);
             4 * side * (side * w.min(h) / w.max(h)).max(1)
         };
@@ -919,50 +925,111 @@ fn takes_long(text: &str) -> bool {
 /// How many pieces the parser goes through at most to read the titles of links, as in `[a](b "title")`: at
 /// the end of each line it starts behind the `]` again. A title without an end goes on to that of the text.
 fn title_looks(text: &str) -> usize {
-    let (mut looks, mut pieces) = (0, 0);
-    // The pieces before the first link in this line and in each of the four before it. Between a link and its
-    // title there can be two ends of lines, which have two bytes each in some files.
-    let mut links = [None; 5];
-    for (at, pair) in text.as_bytes().windows(2).enumerate() {
-        match pair {
-            b"](" => links[0] = links[0].or(Some(pieces)),
-            [b'\n' | b'\r', _] => {
-                links.rotate_right(1);
-                links[0] = None;
-            }
-            _ => {}
-        }
-        pieces += pieces_at(pair[0]);
-        let first = links.iter().rev().flatten().next();
-        let starts = pair[0].is_ascii_whitespace() || matches!(pair[0], 0x0b | b'>');
-        if let (Some(first), true, b'"' | b'\'' | b'(') = (first, starts, pair[1]) {
-            looks += looks_in_title(&text.as_bytes()[at + 1..], pieces - first);
+    let text = text.as_bytes();
+    let links = (0..text.len()).filter(|at| text[*at..].starts_with(b"]("));
+    let looks = links.map(|link| {
+        let looks = |start: usize| {
+            let between = text[link..start].iter().map(|byte| pieces_at(*byte));
+            looks_in_title(&text[start..], between.sum())
+        };
+        title_starts(text, link + 2).map(looks).sum::<usize>()
+    });
+    looks.sum()
+}
+
+/// Where the title of a link can start, if what is in its round brackets starts at `from`. There is more
+/// than one place if it isn't clear which `>` belong to quotes that the link is in.
+fn title_starts(text: &[u8], from: usize) -> impl Iterator<Item = usize> {
+    let address = behind_gap(text, from);
+    let start = |end: Option<usize>| {
+        let start = behind_gap(text, end?);
+        matches!(text.get(start), Some(b'"' | b'\'' | b'(')).then_some(start)
+    };
+    let none = start(Some(address));
+    let marked = start(end_of_marked_address(text, address));
+    let plain = start(end_of_address(text, address)).filter(|start| marked != Some(*start));
+    [none, marked, plain].into_iter().flatten()
+}
+
+/// The place behind the blanks at `at`, which can go on in the next line, and there behind the marks of
+/// quotes.
+fn behind_gap(text: &[u8], at: usize) -> usize {
+    let skip = |at: usize, is_gap: fn(&u8) -> bool| {
+        at + text[at..].iter().take_while(|byte| is_gap(byte)).count()
+    };
+    let at = skip(at, |byte| matches!(byte, b' ' | b'\t' | 0x0b | 0x0c));
+    let line = match text[at..] {
+        [b'\r', b'\n', ..] => at + 2,
+        [b'\n' | b'\r', ..] => at + 1,
+        _ => return at,
+    };
+    skip(line, |byte| {
+        matches!(byte, b' ' | b'\t' | 0x0b | 0x0c | b'>')
+    })
+}
+
+/// The end of the address `<…>` that starts at `from`.
+fn end_of_marked_address(text: &[u8], from: usize) -> Option<usize> {
+    let rest = text[from..].strip_prefix(b"<")?;
+    let mut escaped = false;
+    for (n, byte) in rest.iter().enumerate() {
+        match byte {
+            b'\n' | b'\r' => return None,
+            b'<' if !escaped => return None,
+            b'>' if !escaped => return Some(from + n + 2),
+            _ => escaped = *byte == b'\\' && !escaped,
         }
     }
-    looks
+    None
+}
+
+/// The end of the address without marks that starts at `from`: a blank, or a bracket that wasn't opened in
+/// it. The parser takes up to 33 brackets in each other.
+fn end_of_address(text: &[u8], from: usize) -> Option<usize> {
+    let (mut open, mut escaped) = (0, false);
+    for (n, byte) in text[from..].iter().enumerate() {
+        match byte {
+            0..=b' ' => return (open == 0).then_some(from + n),
+            b'(' if !escaped && open > 32 => return None,
+            b'(' if !escaped => open += 1,
+            b')' if !escaped && open == 0 => return Some(from + n),
+            b')' if !escaped => open -= 1,
+            _ => {}
+        }
+        escaped = *byte == b'\\' && !escaped;
+    }
+    None
 }
 
 /// The same for the title at the start of this text, with as many `pieces` between it and its link.
 fn looks_in_title(text: &[u8], pieces: usize) -> usize {
     let mut pieces = pieces + pieces_at(text[0]);
     let mut looks = 0;
-    // Whether the line is empty so far, and the paragraph over.
-    let (mut empty, mut over) = (false, false);
-    let mut escaped = false;
+    // Whether the line is empty so far, and how many blanks it has behind its last mark of a quote. With four
+    // of them, a `>` is a part of the text. And whether the paragraph is over.
+    let (mut empty, mut blanks, mut over) = (false, 0, false);
+    // (In a line that starts with backslashes, the parser goes on behind the first one.)
+    let (mut escaped, mut starts) = (false, false);
     for (last, byte) in text.iter().zip(&text[1..]) {
-        if !escaped && (*byte == text[0] || (text[0], *byte) == (b'(', b')')) {
+        let is_end = *byte == text[0] || (text[0], *byte) == (b'(', b')');
+        if is_end && !escaped && !starts {
             break;
         }
         escaped = *byte == b'\\' && !escaped;
+        starts = *byte == b'\\' && (starts || empty);
         if !over {
             pieces += pieces_at(*byte);
         }
-        if matches!(byte, b'\n' | b'\r') {
-            looks += pieces;
-            over |= empty && [*last, *byte] != *b"\r\n";
-            empty = true;
-        } else if !matches!(byte, b' ' | b'\t' | b'>') {
-            empty = false;
+        match byte {
+            b'\n' | b'\r' => {
+                looks += pieces;
+                over |= empty && [*last, *byte] != *b"\r\n";
+                (empty, blanks) = (true, 0);
+            }
+            b' ' => blanks += 1,
+            b'\t' => blanks += 4,
+            b'>' if blanks < 4 => blanks = 0,
+            _ => empty = false,
         }
     }
     looks
@@ -1643,7 +1710,21 @@ mod tests {
         // It looks for the end of the title behind the paragraph, too.
         let text = format!("[a](u \"{}\n{}", "*a ".repeat(20_000), "\n".repeat(60_000));
         assert!(!shown(&text));
+        // The parser goes on behind the first backslash of a line, and a `>` behind four blanks is a word.
+        let lines = "a\n".repeat(120_000);
+        for title in [
+            format!("a\n\\\\\"{lines}x"),
+            format!("a\n    >\n{lines}z"),
+            format!("a\n\t>\n{lines}z"),
+            format!("a\n    >\n{}\n{lines}x", "*_".repeat(60_000)),
+        ] {
+            assert!(!shown(&format!("[a](u \"{title}\")")));
+        }
         assert!(started.elapsed().as_secs() < 30); // (on a busy computer)
+        // What follows a link in quotation marks isn't its title, also behind a `>`.
+        let entries = (0..1_250).map(|n| format!("- [Entry {n}](docs/{n}.md)\n"));
+        let list = "- [Mail](mail.md) uses \"Name <me@example.org>\"\n".to_owned();
+        assert!(shown(&(list + &entries.collect::<String>())));
         // Many short ones are fine, and so is one without an end in a usual text.
         assert!(shown(&"[a](u \"a\nb\") (a) 'b' \"c\"\n".repeat(9_000)));
         let text = "A [link](u) \"with a line\nor two.\n\n".repeat(7);
@@ -1654,13 +1735,14 @@ mod tests {
         for (text, looks) in [
             // (the ends of the lines, and what is before each: two for all but words and spaces)
             ("[a](u \"b\nc\")", 8),
+            ("[a](<u> \"b\nc\")", 12),
             ("[a](u \"b\nc\nd\")", 8 + 10),
             ("[a](u \"b\r\nc\")", 8 + 10),
             ("[a](u \"b\n\nc\nd\")", 8 + 10 + 10),
             ("[a](u \"b\\\"\nc\")", 12),
             ("[a](\r\nu\r\n'b\nc')", 16),
             ("[a](u (b\nc)\nd", 8),
-            ("[a](u) (b\nc)", 10),
+            ("[a](u) (b\nc)", 0),
             ("[a](u)\n\n\n\n\n(b\nc)", 0),
             ("[a](u\"b\nc)", 0),
             ("a \"b\nc\"", 0),
@@ -1671,7 +1753,16 @@ mod tests {
             ("[a](u\x0b\"b\nc\")", 10),
             ("[a](u\x0c\"b\nc\")", 10),
             ("[a](x](y) \"b\nc\")", 14),
-            ("[a](*\n[b](u \"b\nc\")", 18),
+            ("[a](*\n[b](u \"b\nc\")", 8),
+            ("[a](\n> > \"b\nc\")", 14),
+            ("[a](\n> <u \"b\nc\")", 14),
+            ("[a](u\\) \"b\nc\")", 12),
+            ("[a](u) uses \"b\nc\"", 0),
+            ("[a](<u v\n> \"b\nc\")", 0),
+            // (behind the start of a line with backslashes, and where `>` is no mark)
+            ("[a](u \"b\n\\\\\"\nc\")", 8 + 16),
+            ("[a](u \"b\n    >\nc\nd\")", 8 + 12 + 14),
+            ("[a](u \"b\n >   >\nc\nd\")", 8 + 14 + 14),
         ] {
             assert_eq!(title_looks(text), looks, "{text}");
         }
@@ -1763,9 +1854,11 @@ mod tests {
             (vec![([4000, 1000], 2049); 16], 128 * mb, 1),
             (vec![([0, 0], 0); 500], 256 * mb, 0),
             (vec![([u32::MAX, u32::MAX], u32::MAX); 500], mb, 6),
+            (vec![([512, 512], 20_000); 500], 256 * mb, 4),
         ] {
             assert_eq!(halvings(&pictures, limit), times, "{pictures:?}");
         }
+        assert_eq!([4, 6].map(|times| longer_side(20_000, times)), [256, 64]);
     }
 
     #[test]
