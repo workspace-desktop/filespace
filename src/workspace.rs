@@ -117,6 +117,26 @@ impl BrowserColumn {
     }
 }
 
+/// A field to type in that a command opens.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Field {
+    Path,
+    Filter,
+    /// The list of file types below the files.
+    Types,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LastClick {
+    /// An item, or `..` for the background.
+    pub target: PathBuf,
+    pub time: f64,
+    /// See [`crate::ui::presses::let_go_count`].
+    pub number: u64,
+    /// How often in a row.
+    pub count: usize,
+}
+
 #[derive(Debug)]
 pub struct Tab {
     pub id: TabId,
@@ -132,9 +152,13 @@ pub struct Tab {
     pub query: Query,
     /// Filter bar has keyboard focus request.
     pub focus_filter: bool,
+    /// Open the list of file types below the files.
+    pub open_types: bool,
     pub location_edit: Option<(String, bool)>,
     pub new_files: crate::new_files::NewFiles,
     pub listing: Listing,
+    /// The listing is still that of the folder before, until the new one is read.
+    pub listing_before: bool,
     /// Generation of the most recent load request; results with another generation are dropped.
     pub generation: u64,
     pub visible: VisibleItems,
@@ -155,8 +179,7 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub selection: HashSet<PathBuf>,
     pub anchor: Option<PathBuf>,
-    /// What was clicked last (an item, or `..` for the background), when, and how often in a row.
-    pub last_click: Option<(PathBuf, f64, usize)>,
+    pub last_click: Option<LastClick>,
     /// Ask the view to scroll the cursor into view next frame.
     pub scroll_to_cursor: bool,
     /// After a load completes, put the cursor on this path (e.g. the folder we came up from).
@@ -194,6 +217,15 @@ pub struct NavNeighbors {
 }
 
 impl Tab {
+    /// Give the keyboard to this field in the next frame. A path that is still being typed ends with
+    /// that, as with a click elsewhere: it must not take the keys that are for the other field.
+    pub fn type_in(&mut self, field: Field) {
+        self.focus_filter = field == Field::Filter;
+        self.open_types = field == Field::Types;
+        let path = || (self.location.display().to_string(), true);
+        self.location_edit = (field == Field::Path).then(path);
+    }
+
     pub fn new(location: PathBuf, mut prefs: ViewPrefs) -> Tab {
         if crate::fs::recent::is_recent(&location) {
             prefs.mode = crate::model::ViewMode::Grid;
@@ -216,9 +248,11 @@ impl Tab {
             prefs_dirty: false,
             query: Query::default(),
             focus_filter: false,
+            open_types: false,
             location_edit: None,
             new_files: Default::default(),
             listing: Listing::default(),
+            listing_before: false,
             generation: 0,
             visible: VisibleItems::default(),
             canvas: None,
@@ -317,6 +351,11 @@ impl Tab {
 
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.
     pub fn column_navigate(&mut self, next: &Path) {
+        let shown = self.column_ancestors.iter().chain(&self.column_preview);
+        let shown = shown
+            .into_iter()
+            .find(|column| column.path == next)
+            .cloned();
         if self.columns_active() && next.parent() == Some(self.location.as_path()) {
             if let Some(column) = self.column_current.clone() {
                 self.column_ancestors.push(column);
@@ -330,7 +369,8 @@ impl Tab {
         } else {
             self.column_ancestors.clear();
         }
-        self.column_current = None;
+        // (it stays as it is until the folder is read)
+        self.column_current = shown;
         self.column_preview = None;
     }
 
@@ -379,6 +419,15 @@ impl Tab {
                     .iter()
                     .map(|&i| &self.listing.entries[i].path),
             )
+        }
+    }
+
+    /// Select nothing of what the folder before had, while that is still shown.
+    pub fn deselect_before(&mut self) {
+        if self.listing_before {
+            let is_here = |p: &PathBuf| p.parent() == Some(self.location.as_path());
+            self.selection.retain(is_here);
+            self.cursor = self.cursor.take().filter(is_here);
         }
     }
 

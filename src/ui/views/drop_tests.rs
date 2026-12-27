@@ -134,7 +134,7 @@ impl DropView {
     }
 }
 
-fn fill(tab: &mut Tab, items: &[&PathBuf]) {
+pub(super) fn fill(tab: &mut Tab, items: &[&PathBuf]) {
     let entries: Vec<_> = items.iter().map(|p| Entry::from_path(p).unwrap()).collect();
     tab.visible.order = (0..entries.len()).collect();
     tab.tree_rows = Arc::new(entries.iter().cloned().map(|e| (0, e)).collect());
