@@ -667,7 +667,6 @@ fn split_up(text: &str, number: impl FnMut(&Image) -> Option<usize>) -> Option<V
 fn improved(part: Part) -> Option<Vec<Part>> {
     let is_good = |parts: &Vec<Part>| parts.iter().all(|part| is_readable(&part.text));
     let (heading, better) = (part.heading, for_viewer(&part.text));
-    let better = better.filter(|text| !takes_long(text));
     let better = better.and_then(|text| split(&text, text.len()));
     let as_it_is = || Some(vec![part]).filter(is_good);
     let mut parts = better.filter(is_good).or_else(as_it_is)?;
@@ -961,7 +960,8 @@ fn for_viewer(text: &str) -> Option<String> {
                 copied = place.end;
             }
             out += &text[copied..];
-            (out != text && plain(&out) == as_it_is).then_some(out)
+            // (it can be much more work than the original)
+            (out != text && !takes_long(&out) && plain(&out) == as_it_is).then_some(out)
         })
 }
 
@@ -1058,37 +1058,56 @@ fn line_breaks(text: &str) -> Vec<(Range<usize>, String)> {
 }
 
 /// What is in front of long words, written in such a way that a new text starts there for the viewer. If a
-/// word is wider than the view and comes after a line that started further right, egui 0.36 moves all that
-/// follows out of view.
+/// text starts further right than its next lines and has a word there that is wider than the view, egui
+/// 0.36 moves all that follows out of view, unless that is its first word.
 fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-    const LONG: usize = 20;
+    // (as many of the widest letters fill the narrowest view)
+    const LONG: usize = 13;
     let mut spaces = vec![];
     // How much is open that is code, or that the viewer puts together again: links and names of pictures.
-    let mut open = 0;
+    // And how much of what it writes into one line.
+    let (mut open, mut lines) = (0, 0);
+    // Whether the next text starts at the left. It is right as it is, and a part of it wouldn't be.
+    let mut at_left = false;
     for (event, range) in Parser::new_ext(text, SYNTAX).into_offset_iter() {
+        let was_at_left = std::mem::take(&mut at_left);
         match event {
+            Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::TableCell)
+            | Event::HardBreak => at_left = lines == 0,
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => at_left = was_at_left,
+            Event::Start(Tag::List(_) | Tag::FootnoteDefinition(_) | Tag::DefinitionList) => {
+                lines += 1;
+            }
+            Event::End(TagEnd::List(_) | TagEnd::FootnoteDefinition | TagEnd::DefinitionList) => {
+                lines -= 1;
+            }
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => open += 1,
             Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => open -= 1,
-            Event::Text(words) if open == 0 && text[range.clone()] == *words => {
+            Event::Text(words) if open == 0 && !was_at_left && text[range.clone()] == *words => {
                 // The character before the word, where it starts, and how long it is.
                 let (mut before, mut start, mut length) = (None, 0, 0);
                 let mut rest = words.char_indices().peekable();
                 while let Some((at, c)) = rest.next() {
                     let next = rest.peek().map(|(_, next)| *next);
                     length += 1;
-                    if next.is_some() && !can_break(c, next) {
+                    if next.is_some_and(|next| !can_break(c, next)) {
                         continue;
                     }
                     if let Some(c) = before
                         && length > LONG
                     {
-                        let place = range.start + start;
-                        let place = place - char::len_utf8(c)..place;
-                        // (after a backslash, it would be an escaped "&")
-                        if !text[..place.start].ends_with('\\') {
-                            spaces.push((place, format!("&#{};", u32::from(c))));
+                        let end = range.start + start;
+                        let mut start = end - char::len_utf8(c);
+                        let mut new = format!("&#{};", u32::from(c));
+                        // (A backslash would make it an escaped "&", unless it is one that is escaped.)
+                        let word = &text[range.start..start];
+                        let is_escaped = word.len() == 1 && text[..range.start].ends_with('\\');
+                        if word.ends_with('\\') && !is_escaped {
+                            start -= 1;
+                            new.insert_str(0, "&#92;");
                         }
+                        spaces.push((start..end, new));
                     }
                     (before, start, length) = (Some(c), at + c.len_utf8(), 0);
                 }
@@ -1099,13 +1118,18 @@ fn long_words(text: &str) -> Vec<(Range<usize>, String)> {
     spaces
 }
 
-/// Whether egui 0.36 can start a new line between these.
-fn can_break(c: char, next: Option<char>) -> bool {
+/// Whether egui 0.36 can start a new line between these (`RowBreakCandidates`), other than within a word
+/// that is wider than the view.
+fn can_break(c: char, next: char) -> bool {
+    const NOT_AT_THE_START: &str = ")]｝〕〉》」』】〙〗〟'\"｠»ヽヾーァィゥェォッャュョヮヵヶぁぃぅぇぉっゃゅょゎゕゖㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿ々〻‐゠–〜?!‼⁇⁈⁉・、:;,。.";
     let is_cjk = |c: char| {
         matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{2b740}'..='\u{2b81f}')
             || matches!(c, '\u{3040}'..='\u{30ff}')
     };
-    (c.is_whitespace() && c != '\u{a0}') || is_cjk(c) || next.is_some_and(is_cjk)
+    if c.is_whitespace() {
+        return c != '\u{a0}' || is_cjk(next);
+    }
+    is_cjk(c) && !NOT_AT_THE_START.contains(next) || !c.is_ascii_punctuation() && is_cjk(next)
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -2357,11 +2381,23 @@ mod tests {
             format!("**Some** words {long} and more words after it, some of them in the next line"),
             format!("- *Some* words {long} and more words after it, some of them in the next line"),
             format!(
-                "Some more words\u{2009}{long} and more words after it, some of them in the next line"
+                "*Some* words\u{2009}{long} and more words after it, some of them in the next line"
             ),
             // (a line can end after each of these)
-            format!("Some more 言葉{long} and more words after it, some of them in the next line"),
-            format!("Some more 言葉。{long}言葉 {long} and more words after it"),
+            format!("*Some* 言葉{long} and more words after it, some of them in the next line"),
+            format!("*Some* 言葉。{long}言葉 {long} and more words after it"),
+            // (but not here)
+            format!(
+                "*Some* words https://example.test/ https://{} {long}",
+                "example.言.".repeat(10)
+            ),
+            format!("*Some* words a-word-that-is-too-long\\ {long} and more words after it"),
+            format!(
+                "*Some* words\\\\ {long} and more words after it, some of them in the next line"
+            ),
+            // These start at the left, where it is right as it is.
+            format!("Some words https://example.test/ {long} and more words after it"),
+            format!("**Some words https://example.test/ {long}** and more words after it"),
         ] {
             let rows = rows(&text);
             assert!(rows.iter().all(|(_, at)| at.left() >= 0.0), "{rows:?}");
@@ -2443,16 +2479,50 @@ mod tests {
             ("[one a-word-that-is-too-long](x)", None),
             ("![one a-word-that-is-too-long](x)", None),
             // No line ends at this space, but between these characters.
-            ("one\u{a0}a-word-that-is-too-long", None),
-            ("one two-words short-ones", None),
-            ("one twenty-letters-in-it言", None),
             (
-                "one\u{2009}a-word-that-is-too-long言葉a-word-that-is-too-long",
-                Some("one&#8201;a-word-that-is-too-long言&#33865;a-word-that-is-too-long"),
+                "*-* one\u{a0}a-word-that-is-too-long",
+                Some("*-*&#32;one\u{a0}a-word-that-is-too-long"),
+            ),
+            ("*-* one two-words short-ones", None),
+            ("*-* one twelve-chars言葉", None),
+            ("*-* one twelve-chars two", None),
+            (
+                "*-* one 言.言.言.言.言.言.言.言",
+                Some("*-* one&#32;言.言.言.言.言.言.言.言"),
             ),
             (
-                "    one a-word-that-is-too-long\n\none a-word-that-is-too-long",
-                Some("    one a-word-that-is-too-long\n\none&#32;a-word-that-is-too-long"),
+                "*-* one thirteen-char two",
+                Some("*-* one&#32;thirteen-char two"),
+            ),
+            (
+                "*-* one\u{2009}a-word-that-is-too-long言葉a-word-that-is-too-long",
+                Some("*-* one&#8201;a-word-that-is-too-long言&#33865;a-word-that-is-too-long"),
+            ),
+            (
+                "*-* one\u{a0}言。a-word-that-is-too-long",
+                Some("*-* one&#160;言。a-word-that-is-too-long"),
+            ),
+            (
+                "*-*\n\n    one a-word-that-is-too-long\n\n*-* one a-word-that-is-too-long",
+                Some(
+                    "*-*\n\n    one a-word-that-is-too-long\n\n*-* one&#32;a-word-that-is-too-long",
+                ),
+            ),
+            // What starts at the left needs nothing, but what comes after it does.
+            ("one a-word-that-is-too-long", None),
+            ("# **one a-word-that-is-too-long**", None),
+            ("one  \ntwo a-word-that-is-too-long", None),
+            (
+                "one a-word-that-is-too-long\ntwo a-word-that-is-too-long",
+                Some("one a-word-that-is-too-long\ntwo&#32;a-word-that-is-too-long"),
+            ),
+            (
+                "- one a-word-that-is-too-long\n\ntwo a-word-that-is-too-long",
+                Some("- one&#32;a-word-that-is-too-long\n\ntwo a-word-that-is-too-long"),
+            ),
+            (
+                "one[^1]\n\n[^1]: one a-word-that-is-too-long",
+                Some("one[^1]\n\n[^1]: one&#32;a-word-that-is-too-long"),
             ),
             (
                 "[one a-word-that-is-too-long] a-word-that-is-too-long\n\n[one a-word-that-is-too-long]: x",
@@ -2461,12 +2531,17 @@ mod tests {
                 ),
             ),
             (
-                "one a-word-that-is-too-long\ta-word-that-is-too-long",
-                Some("one&#32;a-word-that-is-too-long&#9;a-word-that-is-too-long"),
+                "*-* one a-word-that-is-too-long\ta-word-that-is-too-long",
+                Some("*-* one&#32;a-word-that-is-too-long&#9;a-word-that-is-too-long"),
+            ),
+            // (one backslash is itself, two are one)
+            (
+                "*-* one\\ a-word-that-is-too-long a-word-that-is-too-long",
+                Some("*-* one&#92;&#32;a-word-that-is-too-long&#32;a-word-that-is-too-long"),
             ),
             (
-                "one\\ a-word-that-is-too-long a-word-that-is-too-long",
-                Some("one\\ a-word-that-is-too-long&#32;a-word-that-is-too-long"),
+                "*-* one\\\\ a-word-that-is-too-long",
+                Some("*-* one\\\\&#32;a-word-that-is-too-long"),
             ),
             // Where that would be the start of an emphasis or an address, the rest still helps.
             (
@@ -2479,8 +2554,8 @@ mod tests {
             ),
             // The same where a break would end the list.
             (
-                "- one\n\n  [x]: y\n two a-word-that-is-too-long",
-                Some("- one\n\n  [x]: y\n two&#32;a-word-that-is-too-long"),
+                "- one a-word-that-is-too-long\n\n  [x]: y\n two",
+                Some("- one&#32;a-word-that-is-too-long\n\n  [x]: y\n two"),
             ),
         ] {
             assert_eq!(for_viewer(text).as_deref(), better, "{text:?}");
@@ -2501,7 +2576,7 @@ mod tests {
         // (each line counts as much as the one with the most space in front)
         let space = " ".repeat(5_000) + &"\n".repeat(1_990);
         let text = format!("- a\n{space}\n  b\n\n  c\n\n  d");
-        assert!(!takes_long(&text) && takes_long(&for_viewer(&text).unwrap()));
+        assert!(!takes_long(&text) && for_viewer(&text).is_none());
         let parts = split_up(&text, |_| None).unwrap();
         assert!(parts.iter().all(|part| !part.text.contains('#')));
     }
