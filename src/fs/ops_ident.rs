@@ -225,6 +225,10 @@ pub fn clear_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
 /// others have added something, that stays, and the folders around it: then this is an error.
+///
+/// (Another program could still replace an item right between the look at it and its removal. No system
+/// call does both, and to move each item aside first would take what others save from its name, for good
+/// if Cockpit ended at that moment.)
 pub fn remove_own_tree(
     p: &Path,
     expected: (u64, u64),
