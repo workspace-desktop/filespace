@@ -1681,9 +1681,12 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
+                let last_click = self.tab_mut(tab).and_then(|t| t.last_click.take());
                 if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
                     && let Some(t) = self.tab_mut(id)
                 {
+                    // (it stays under the pointer, and the next click can be the second one on it)
+                    t.last_click = last_click;
                     t.pending_cursor = Some(path.clone());
                     t.pending_select = vec![path.clone()];
                     if t.listing.entries.iter().any(|entry| entry.path == path) {
@@ -2006,7 +2009,8 @@ impl CockpitApp {
                         self.user.approved_programs.approve(&file, terminal);
                         self.user_dirty = true;
                     }
-                    Ok(_) => {}
+                    // (it can have been remembered with a terminal that is gone)
+                    Ok(_) => self.user_dirty |= self.user.approved_programs.forget(&path),
                     Err(e) => self.toast_err(format!("Could not run {}: {e}", path.display())),
                 }
             }
@@ -2103,6 +2107,7 @@ impl CockpitApp {
                     });
                     t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
+                    t.listing_before = false;
                     t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
@@ -3283,6 +3288,13 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
+        if ui::presses::lost(&ctx) {
+            // (what is pressed next is for what this click was meant for, and not for these)
+            let tab = self.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = None;
+        }
+        self.ws.tab_mut().deselect_before();
         // (This can select another file. What was pressed is for the one that was on the screen.)
         if !ui::presses::aimed(&ctx) {
             self.process_events();
@@ -3448,6 +3460,9 @@ impl eframe::App for CockpitApp {
                 })
             });
         }
+        let folders = self.ws.all_tabs().map(|tab| (tab.id, &tab.location));
+        let folders = egui::Id::new(folders.collect::<Vec<_>>());
+        ui::presses::shows(&ctx, folders.value());
         self.draw(ui);
         if self.cfg.show_diagnostics {
             self.diagnostics.frame();
@@ -3611,6 +3626,7 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.prefs_dirty = false;
     t.query.text.clear();
     t.query.flatten = false;
+    t.listing_before = true;
     t.selection.clear();
     t.cursor = None;
     t.anchor = None;

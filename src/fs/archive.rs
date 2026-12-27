@@ -249,6 +249,13 @@ fn extract_with(
         return Err(format!("“{}” is not a folder", dest_parent.display()));
     }
     let split = split_set(&archive, chosen)?;
+    // Looking for other parts can take long, and nothing holds an archive that isn't split.
+    if let Some(chosen) = chosen.filter(|_| split.is_none()) {
+        let now = fs::symlink_metadata(&archive).map_err(unreadable)?;
+        if !chosen.same_object(&now) {
+            return Err(CHANGED_MSG.into());
+        }
+    }
     let stem = match (&split, rar_part(&display)) {
         // (it is only called like a volume)
         (None, Some((before, number, _))) => format!("{before}{number}"),
@@ -554,29 +561,32 @@ fn is_volume(rar: &File) -> Option<bool> {
 
 /// Only one part of each split archive: any of them stands for all.
 pub fn one_per_set(mut archives: Vec<PathBuf>) -> Vec<PathBuf> {
-    // What all names of a set have, and how many digits the numbers in them have at least.
+    // What all names of a set have, how many digits the numbers in them have at least, and how many
+    // this one has.
     let set = |p: &PathBuf| {
         let name = p.file_name()?.to_str()?;
-        let (all_have, digits) = match (numbered_part(name), rar_part(name)) {
-            (Some((whole, _)), _) => (format!("{whole}/"), Some(3)),
+        let (all_have, digits, length) = match (numbered_part(name), rar_part(name)) {
+            (Some((whole, _)), _) => (format!("{whole}/"), Some(3), 3),
             (_, Some((before, number, after))) if !is_single(p) => {
-                (format!("{before}/{after}"), least_digits(number))
+                let all_have = format!("{before}/{after}");
+                (all_have, least_digits(number), number.len())
             }
             _ => return None,
         };
-        Some((p.with_file_name(all_have), digits))
+        Some(((p.with_file_name(all_have), digits), length))
     };
     let sets: Vec<_> = archives.iter().map(set).collect();
-    let known = |of: &PathBuf| {
+    // ("10" isn't from the set with "001")
+    let known = |of: &PathBuf, length: usize| {
         let mut all = sets.iter().flatten();
-        all.any(|(other, digits)| other == of && digits.is_some())
+        all.any(|((other, digits), _)| other == of && digits.is_some_and(|least| least <= length))
     };
     let mut seen = std::collections::HashSet::new();
     let mut each = sets.iter();
     archives.retain(|_| match each.next().and_then(Option::as_ref) {
         None => true,
-        Some((of, None)) if known(of) => false,
-        Some(set) => seen.insert(set),
+        Some(((of, None), length)) if known(of, *length) => false,
+        Some((set, _)) => seen.insert(set),
     });
     archives
 }
@@ -631,6 +641,7 @@ impl Split {
                 // (the program may open all of them as well)
                 allow_open_files(2 * parts.len() as u64);
                 let mut whole = Whole::new(first)?;
+                let is_rar = first.to_str().and_then(rar_part).is_some();
                 let first = (first.clone(), first.clone());
                 let others = parts.iter().filter(|part| **part != first);
                 // (the first one of Zip isn't among them)
@@ -640,7 +651,7 @@ impl Split {
                     }
                     let (part, private) = open_part(from, file, &mut whole.rules)?;
                     // (a program that starts with it wouldn't miss the others)
-                    if is_volume(&part) == Some(false) {
+                    if is_rar && is_volume(&part) == Some(false) {
                         return Err(format!("“{}” is another archive", file.to_string_lossy()));
                     }
                     whole.private |= private;
@@ -852,6 +863,18 @@ impl Whole {
             .map_err(failed)?;
         whole.add(name.as_ref(), out)?;
         let mut out = &whole.files[0];
+        // (Before anything is copied: the last one can be the one that not everyone may read. They
+        // aren't held open, as there can be very many.)
+        let (mut rules, mut private) = (vec![], false);
+        for name in parts {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(CANCELED.into());
+            }
+            private |= open_part(from, name, &mut rules)?.1;
+        }
+        if private && !only_for_user(out) {
+            return Err(NOT_PRIVATE.into());
+        }
         for name in parts {
             let (part, private) = open_part(from, name, &mut whole.rules)?;
             whole.private |= private;
@@ -970,6 +993,10 @@ const NOT_PRIVATE: &str = "Not everyone may read the parts, but others could rea
 
 /// Whether nobody else can open this new file or folder. Not every drive keeps permissions.
 fn only_for_user(new: &File) -> bool {
+    #[cfg(test)]
+    if tests::is_shared(new) {
+        return false;
+    }
     new.metadata()
         .is_ok_and(|m| m.uid() == me() && m.mode() & 0o077 == 0)
 }
@@ -1755,6 +1782,20 @@ mod tests {
                 "/x/c.Part1.rar",
                 "/x/d.part10.rar",
                 "/x/d.part11.rar",
+                // two sets, whichever comes first
+                "/x/e.part001.rar",
+                "/x/e.part10.rar",
+                "/x/f.part10.rar",
+                "/x/f.part001.rar",
+                // and one
+                "/x/g.part01.rar",
+                "/x/g.part10.rar",
+                "/x/h.part100.rar",
+                "/x/h.part001.rar",
+                "/x/i.part1000.rar",
+                "/x/i.part001.rar",
+                "/x/j.part100.rar",
+                "/x/j.part1000.rar",
             ])),
             paths(&[
                 "/x/a.zip.002",
@@ -1766,6 +1807,14 @@ mod tests {
                 "/x/c.part01.rar",
                 "/x/c.Part1.rar",
                 "/x/d.part10.rar",
+                "/x/e.part001.rar",
+                "/x/e.part10.rar",
+                "/x/f.part10.rar",
+                "/x/f.part001.rar",
+                "/x/g.part01.rar",
+                "/x/h.part001.rar",
+                "/x/i.part001.rar",
+                "/x/j.part100.rar",
             ])
         );
     }
@@ -2260,6 +2309,16 @@ mod tests {
         drop(whole);
         let split = super::split_set(&chosen, was);
         assert_eq!(split.err().as_deref(), Some(CHANGED_MSG));
+        // nor can another file take the place of one that isn't split, while its folder is searched
+        for name in ["c.zip", "c.tar"] {
+            let file = d.join(name);
+            fs::write(&file, "").unwrap();
+            for (chosen, same) in [(Ident::lstat(&file).ok(), true), (was, false)] {
+                let tools = Tools::default();
+                let error = super::extract_with(&tools, &file, chosen, &d, &no).unwrap_err();
+                assert_eq!(error != CHANGED_MSG, same, "{name}: {error}");
+            }
+        }
         // but a folder that is reached through a link is as good as any
         let split = super::split_set(&chosen, Ident::lstat(&chosen).ok());
         assert!(matches!(split, Ok(Some(Split::Pieces(..)))), "{split:?}");
@@ -2453,6 +2512,47 @@ mod tests {
         for (mode, alone) in [(0o700, true), (0o750, false), (0o704, false)] {
             chmod(&out, mode);
             assert_eq!(only_for_user(&File::open(&out).unwrap()), alone, "{mode:o}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    thread_local! {
+        /// Stand in for a drive without permissions: how large the files there were each time when
+        /// somebody asked whether they are only for the user.
+        static SHARED: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn is_shared(new: &File) -> bool {
+        SHARED.with_borrow_mut(|asked| {
+            let asked = asked
+                .as_mut()
+                .map(|asked| asked.push(new.metadata().unwrap().len()));
+            asked.is_some()
+        })
+    }
+
+    #[test]
+    fn nothing_private_is_copied_to_where_others_can_read_it() {
+        let d = tmpdir("private-shared");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        let from = File::open(&d).unwrap();
+        let parts = ["a.tar.001", "a.tar.002", "a.tar.003"].map(OsString::from);
+        // whichever of them tells that it is private
+        for modes in [[0o600, 0o644, 0o646], [0o646, 0o600, 0o644], [0o644; 3]] {
+            for (part, mode) in parts.iter().zip(modes) {
+                fs::write(d.join(part), "x").unwrap();
+                fs::set_permissions(d.join(part), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            SHARED.set(Some(vec![]));
+            let whole = Whole::joined(&from, &parts, &d, &AtomicBool::new(false));
+            let asked = SHARED.take().unwrap();
+            if modes == [0o644; 3] {
+                assert_eq!(fs::read(&whole.unwrap().file).unwrap(), b"xxx");
+                assert!(asked.is_empty());
+            } else {
+                assert_eq!(whole.err().as_deref(), Some(NOT_PRIVATE), "{modes:?}");
+                assert_eq!(asked, [0], "{modes:?}");
+            }
+            assert_eq!(names(&d), ["a.tar.001", "a.tar.002", "a.tar.003"]);
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -2781,6 +2881,11 @@ mod tests {
             assert!(split_set(&p("a.part02.rar")).is_err());
         }
         mode(0o700);
+
+        // What is cut can have any contents, such as a RAR that is in the ZIP.
+        fs::write(p("w.z01"), SINGLE_RARS[0]).unwrap();
+        let whole = super::split_set(&p("w.zip"), None).unwrap().unwrap();
+        assert!(whole.whole(&d, &AtomicBool::new(false)).is_ok());
 
         // written by Info-ZIP: a.z01, a.z02, …, a.zip
         let tools = available_tools();
