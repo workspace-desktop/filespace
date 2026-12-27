@@ -1590,14 +1590,18 @@ fn remove_output(out: &Path, file: File, made: FileId) {
     if marked.is_err() || fs::rename(out, &aside).is_err() {
         return;
     }
+    // (With an option of sshfs, this computer remembers under a name what was written to ours, also after that was
+    // replaced. So this is read past that. It has to be a whole page then, which is as long as a path can be.)
     let is_ours = || {
-        let mut text = Vec::new();
-        let now = File::options()
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Box::new(Page([0; 4096]));
+        let mut now = File::options()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_DIRECT)
             .open(&aside)?;
-        now.take(mark.len() as u64).read_to_end(&mut text)?;
-        io::Result::Ok(text == mark)
+        let length = now.read(&mut page.0)?;
+        io::Result::Ok(page.0[..length].starts_with(mark))
     };
     if is_ours().unwrap_or(false) {
         let _ = fs::remove_file(&aside);
