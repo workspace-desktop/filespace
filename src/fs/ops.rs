@@ -2212,11 +2212,14 @@ impl<'a> Runner<'a> {
                 self.io_err(src, &e);
                 return (false, false);
             }
+            let made = fs::symlink_metadata(dst).ok();
+            #[cfg(test)]
+            tests::meanwhile(dst);
             let ok = self.finish_meta(src, dst, &meta, None);
             man.entries.push(Copied {
                 rel: rel.to_path_buf(),
                 src: Ident::of(&meta),
-                made: Ident::lstat(dst).ok(),
+                made: made.and_then(|made| still_there(dst, &made)),
                 keep: !ok,
             });
             return (true, true);
@@ -2280,11 +2283,11 @@ impl<'a> Runner<'a> {
         }
         if ft.is_file() {
             return match self.copy_file(src, dst, &meta) {
-                Ok((id, meta_ok)) => {
+                Ok((id, made, meta_ok)) => {
                     man.entries.push(Copied {
                         rel: rel.to_path_buf(),
                         src: id,
-                        made: Ident::lstat(dst).ok(),
+                        made,
                         keep: !meta_ok,
                     });
                     (true, true)
@@ -2305,14 +2308,14 @@ impl<'a> Runner<'a> {
     }
 
     /// Copy one regular file to the free path `dst`. Returns the identity of the source as it
-    /// was read and whether its permissions/timestamps were preserved. On error nothing is
-    /// left at `dst`.
+    /// was read, that of the copy (none if another program has replaced it by now), and whether its
+    /// permissions/timestamps were preserved. On error nothing is left at `dst`.
     fn copy_file(
         &mut self,
         src: &Path,
         dst: &Path,
         lmeta: &fs::Metadata,
-    ) -> io::Result<(Ident, bool)> {
+    ) -> io::Result<(Ident, Option<Ident>, bool)> {
         self.set_current(src);
         // O_NOFOLLOW + identity check: read exactly the object that was enumerated
         let mut r = OpenOptions::new()
@@ -2378,7 +2381,11 @@ impl<'a> Runner<'a> {
                 format!("The copy could not be flushed to disk: {}", io_msg(&e)),
             ));
         }
-        Ok((Ident::of(&before), meta_ok))
+        #[cfg(test)]
+        tests::meanwhile(dst);
+        let made = w.metadata().ok();
+        let made = made.and_then(|made| still_there(dst, &made));
+        Ok((Ident::of(&before), made, meta_ok))
     }
 
     /// Copy extended attributes, permissions and timestamps from `meta`/`src` onto the fresh
@@ -3387,12 +3394,11 @@ fn is_temp_name(p: &Path) -> bool {
     name.is_some_and(|name| temp_name_owner(name).is_some())
 }
 
-/// Whether this run of Cockpit has made that name up. Nobody else uses it then.
-fn is_own_temp_name(p: &Path) -> bool {
-    let name = p.file_name().and_then(|name| name.to_str());
-    let owner = name.and_then(temp_name_owner);
-    let made_up = first_number()..first_number() + TEMP_COUNTER.load(Ordering::Relaxed);
-    owner.is_some_and(|(pid, n)| pid == std::process::id() && made_up.contains(&n))
+/// What is at `p`, if that still is `made`.
+fn still_there(p: &Path, made: &fs::Metadata) -> Option<Ident> {
+    let now = fs::symlink_metadata(p).ok()?;
+    let is_same = Ident::of(made).same_object(&now);
+    is_same.then(|| Ident::of(&now))
 }
 
 /// `renameat2(RENAME_NOREPLACE)`, or on file systems without that flag (NFS, sshfs and other FUSE
@@ -3474,17 +3480,11 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     tests::meanwhile(from);
     // remove the old name only if it still is the object we just linked
     let number = |p| fs::symlink_metadata(p).map(|m| (m.dev(), m.ino()));
-    let removed = if is_own_temp_name(from) {
-        fs::remove_file(from)
-    } else {
-        match (number(from), number(to)) {
-            (Ok(a), Ok(b)) if a == b => fs::remove_file(from),
-            (Ok(_), Ok(_)) if from.parent().is_some_and(ident::is_fuse) => {
-                remove_old_name(from, to)
-            }
-            // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
-            _ => Ok(()),
-        }
+    let removed = match (number(from), number(to)) {
+        (Ok(a), Ok(b)) if a == b => fs::remove_file(from),
+        (Ok(_), Ok(_)) if from.parent().is_some_and(ident::is_fuse) => remove_old_name(from, to),
+        // `from` was replaced meanwhile: our object now lives at `to`; leave the newcomer alone
+        _ => Ok(()),
     };
     // Undoing the link loses nothing if that was refused. (After other errors, the old name can be
     // gone all the same: if only the answer of a server got lost.)
@@ -5571,17 +5571,36 @@ mod tests {
     #[test]
     fn what_is_saved_during_a_rename_stays() {
         let t = TempDir::new("saved");
-        // (the second one is what another Cockpit has left behind)
-        let pid = std::process::id();
-        let own = format!("report.cockpit-{pid}-{}", u64::MAX);
-        for from in ["a.txt", ".a.txt.cockpit-1-2", &own].map(|name| t.p(name)) {
+        // (the second one is what another Cockpit has left behind, and the last one what this one uses)
+        let own = temp_name(&t.0, Path::new("a.txt"));
+        for from in [t.p("a.txt"), t.p(".a.txt.cockpit-1-2"), own] {
             write(&from, "old");
             MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
             rename_noreplace_fallback(&from, &t.p("b")).unwrap();
             assert_eq!((read(&from), read(&t.p("b"))), ("new".into(), "old".into()));
             fs::remove_file(t.p("b")).unwrap();
         }
-        assert!(is_own_temp_name(&temp_name(&t.0, Path::new("a"))));
+    }
+
+    #[test]
+    fn what_replaces_an_item_while_it_is_copied_is_not_removed_with_the_copy() {
+        let t = TempDir::new("replacedcopy");
+        write(&t.p("src/file"), "old");
+        write(&t.p("src/other"), "other");
+        symlink("nowhere", t.p("src/link")).unwrap();
+        for name in ["file", "link"] {
+            let saved = (t.p("dst").join(name), "new".into());
+            MEANWHILE.lock().unwrap().push(saved);
+        }
+        let (shared, ctx) = (Arc::default(), egui::Context::default());
+        let mut r = test_runner(&shared, &ctx);
+        let out = r.copy_tree(&t.p("src"), &t.p("dst"), false);
+        r.discard(&t.p("dst"), &out);
+        assert_eq!(
+            (read(&t.p("dst/file")), read(&t.p("dst/link"))),
+            ("new".into(), "new".into())
+        );
+        assert!(!t.p("dst/other").exists());
     }
 
     #[test]
