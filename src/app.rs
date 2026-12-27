@@ -247,6 +247,7 @@ impl CockpitApp {
             started: Instant::now(),
             reported_ready: false,
         };
+        ctx.add_plugin(ui::presses::Presses::default());
         // parse .desktop files off the UI thread so the first "Open With" is instant
         std::thread::spawn(launch::warm_cache);
         if egui_fonts {
@@ -1679,9 +1680,12 @@ impl CockpitApp {
                 self.navigate(tab, path, dest);
             }
             Action::SelectColumnItem { tab, dir, path } => {
+                let last_click = self.tab_mut(tab).and_then(|t| t.last_click.take());
                 if let Some(id) = self.navigate(Some(tab), dir, Destination::CurrentTab)
                     && let Some(t) = self.tab_mut(id)
                 {
+                    // (it stays under the pointer, and the next click can be the second one on it)
+                    t.last_click = last_click;
                     t.pending_cursor = Some(path.clone());
                     t.pending_select = vec![path.clone()];
                     if t.listing.entries.iter().any(|entry| entry.path == path) {
@@ -2102,6 +2106,7 @@ impl CockpitApp {
                     });
                     t.new_files.replacing(&path, &t.listing, &listing);
                     t.listing = listing;
+                    t.listing_before = false;
                     t.arrangement_scan = true;
                     t.visible_dirty = true;
                     if !finished {
@@ -3258,7 +3263,17 @@ impl eframe::App for CockpitApp {
             }
         }
         self.apply_config(&ctx);
-        self.process_events();
+        if ui::presses::lost(&ctx) {
+            // (what is pressed next is for what this click was meant for, and not for these)
+            let tab = self.ws.tab_mut();
+            tab.selection.clear();
+            tab.cursor = None;
+        }
+        self.ws.tab_mut().deselect_before();
+        // (This can select another file. What was pressed is for the one that was on the screen.)
+        if !ui::presses::aimed(&ctx) {
+            self.process_events();
+        }
         self.refresh_mounts();
         self.refresh_templates(false);
         self.refresh_scripts();
@@ -3334,7 +3349,10 @@ impl eframe::App for CockpitApp {
             }
         }
         self.recompute_visible();
-        if let Some(dnd) = &self.native_dnd {
+        // (while more is to come, the button may be down for something else by now)
+        if let Some(dnd) = &self.native_dnd
+            && !ui::presses::waiting(&ctx)
+        {
             dnd.update(&ctx);
         }
 
@@ -3417,6 +3435,9 @@ impl eframe::App for CockpitApp {
                 })
             });
         }
+        let folders = self.ws.all_tabs().map(|tab| (tab.id, &tab.location));
+        let folders = egui::Id::new(folders.collect::<Vec<_>>());
+        ui::presses::shows(&ctx, folders.value());
         self.draw(ui);
         if self.cfg.show_diagnostics {
             self.diagnostics.frame();
@@ -3462,6 +3483,9 @@ impl eframe::App for CockpitApp {
         self.execute_all(&ctx);
         self.recompute_visible();
         self.update_watches();
+        if self.dialog_open(&ctx) {
+            ui::presses::forget(&ctx);
+        }
 
         // only on change: every viewport command also schedules a repaint
         let title = format!("{} — Cockpit", self.ws.tab().location.display());
@@ -3494,6 +3518,7 @@ impl eframe::App for CockpitApp {
         if let Some(a) = self.automation.as_mut() {
             a.inject(raw_input);
         }
+        ui::presses::together(ctx, self.dialog_open(ctx));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -3576,12 +3601,14 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.prefs_dirty = false;
     t.query.text.clear();
     t.query.flatten = false;
+    t.listing_before = true;
     t.selection.clear();
     t.cursor = None;
     t.anchor = None;
     t.rename = None;
     t.location_edit = None;
     t.pending_cursor = None;
+    t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();
     t.collapsed_groups.clear();
@@ -3729,3 +3756,7 @@ mod refresh_tests;
 #[cfg(test)]
 #[path = "app/program_tests.rs"]
 mod program_tests;
+
+#[cfg(test)]
+#[path = "app/press_tests.rs"]
+mod press_tests;

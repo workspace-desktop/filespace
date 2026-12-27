@@ -38,7 +38,14 @@ pub fn prepare(
                 });
             }
         }
-        tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
+        if !tab.listing_before {
+            tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
+        } else if tab.column_current.is_none() {
+            // (the tab still has the items of the folder before, which are in the column beside it)
+            let mut new = Tab::new(tab.location.clone(), tab.prefs.clone());
+            new.listing.state = ScanState::Loading;
+            tab.column_current = Some(BrowserColumn::from_tab(&new, &new.visible));
+        }
     }
     let next = tab
         .cursor_entry()
@@ -156,8 +163,12 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                 .show_rows(ui, row_h, items.len(), |ui, range| {
                                     for k in range {
                                         let entry = items[k];
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            vec2(258., row_h),
+                                        let size = vec2(258., row_h);
+                                        let (rect, _) =
+                                            ui.allocate_exact_size(size, Sense::hover());
+                                        let response = ui.interact(
+                                            rect,
+                                            Id::new(("row", tab.id, &entry.path)),
                                             Sense::click_and_drag(),
                                         );
                                         if index == active {
@@ -187,6 +198,8 @@ pub fn show_with(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv) {
                                                 dir: column.path.clone(),
                                                 path: entry.path.clone(),
                                             });
+                                            // (it can be drawn like this again before the second one)
+                                            open_on_double_click(ui, sh, tab, entry, &response);
                                         }
                                         let selected = if index == active {
                                             tab.selection.contains(&entry.path)

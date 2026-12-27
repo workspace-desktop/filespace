@@ -92,12 +92,16 @@ First public version (0.1.0), not yet tagged.
   backup instead of the defaults.
 - `.m3u8`, `.m3u` and `.pls` playlists play in the Inspector, with picture. They used to fail
   when their parts were local files, and connected without asking when they were not.
+- When the computer is slow for a moment, a quick drag takes the file it began on, and Delete
+  the one that was selected when the key was pressed.
 - Media files can no longer make the playback process connect to the web by themselves.
 - A hostile font can no longer end Cockpit: the preview helper draws its letters, as it does with
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
+- A double click may take as long as the desktop allows, 0.4 seconds or what you set there. It
+  was 0.3 seconds. After opening a folder, the next quick double click works as well.
 - Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste files, and Ctrl+Shift+C and Ctrl+Alt+C
   copy their paths. Before, only the menu did.
 - While a dialog is open, the keys are for the dialog. Escape closes it instead of clearing the

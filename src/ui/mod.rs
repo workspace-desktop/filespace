@@ -28,6 +28,7 @@ pub mod palette;
 pub mod panel;
 pub mod playlist_view;
 pub mod preload;
+pub mod presses;
 pub mod sidebar;
 pub mod source_control;
 pub mod sysicons;

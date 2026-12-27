@@ -20,7 +20,7 @@ use crate::fs::search::Fuzzy;
 use crate::model::{Entry, ScanState};
 use crate::ui::file_labels::{self, Groups, Label, ListingCache, Space};
 use crate::ui::{FileDrag, Shared, Theme};
-use crate::workspace::{Destination, PanelId, Tab};
+use crate::workspace::{Destination, LastClick, PanelId, Tab};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::LabelSelectionState;
 use egui::{
@@ -1012,6 +1012,68 @@ pub struct ItemOutcome {
     pub drop_ok: bool,
 }
 
+/// Was `target` (an item, or `..` in this folder for the background, which goes up) clicked for
+/// the second time in a row, each time within the desktop's double-click time? With Ctrl or Shift,
+/// the second one selects more instead.
+///
+/// egui counts the clicks at one place, whatever is there. The first item of a folder that a
+/// double click opened is often at the same place, so the next double click would be the clicks
+/// three and four, and do nothing. So the count starts again with every other target, and with every
+/// click in between, with any button and wherever it is, such as in another tab.
+fn double_clicked(
+    ui: &Ui,
+    last_click: &mut Option<LastClick>,
+    target: &Path,
+    resp: &Response,
+) -> bool {
+    use egui::PointerButton::Primary;
+    if !resp.clicked_by(Primary) {
+        return false;
+    }
+    // (egui starts again if the pointer has moved)
+    let again = resp.double_clicked() || resp.triple_clicked();
+    // (as they were at the click: what comes after it can be in the same pass)
+    let held = |e: &egui::Event| match e {
+        egui::Event::PointerButton {
+            button: Primary,
+            pressed: false,
+            modifiers,
+            ..
+        } => Some(*modifiers),
+        _ => None,
+    };
+    let (now, held) = ui.input(|i| (i.time, i.events.iter().rev().find_map(held)));
+    let held = held.unwrap_or_default();
+    let limit = crate::ui::theme::double_click_time(ui.ctx());
+    let number = crate::ui::presses::let_go_count(ui.ctx());
+    let next = |last: &LastClick| {
+        again && last.target == target && now - last.time < limit && last.number + 1 == number
+    };
+    let before = last_click.take().filter(next).map_or(0, |last| last.count);
+    *last_click = Some(LastClick {
+        target: target.into(),
+        time: now,
+        number,
+        count: before + 1,
+    });
+    before == 1 && !held.ctrl && !held.shift && !held.command
+}
+
+/// Open `e` if this was the second click on it, unless the first one did.
+fn open_on_double_click(ui: &Ui, sh: &mut Shared, tab: &mut Tab, e: &Entry, resp: &Response) {
+    let open = match sh.cfg.click_mode {
+        ClickMode::Double => true,
+        ClickMode::SingleFolders => !e.is_dir(),
+        ClickMode::Single => false,
+    };
+    if double_clicked(ui, &mut tab.last_click, &e.path, resp) && open {
+        sh.act(Action::Open {
+            path: e.path.clone(),
+            dest: Destination::CurrentTab,
+        });
+    }
+}
+
 /// Handle clicks, double-clicks, middle-clicks, context menu, drag source and folder drop
 /// target for `items[pos]`. `drag_zone` (screen) is where a drag starts a file drag; drags
 /// starting elsewhere in the item start a rubber band instead. `origin` maps content→screen.
@@ -1050,19 +1112,7 @@ pub fn item_interact(
             }
         }
     }
-    if resp.double_clicked() && !mods.ctrl && !mods.shift && !mods.command {
-        let open = match sh.cfg.click_mode {
-            ClickMode::Double => true,
-            ClickMode::SingleFolders => !e.is_dir(),
-            ClickMode::Single => false,
-        };
-        if open {
-            sh.act(Action::Open {
-                path: e.path.clone(),
-                dest: Destination::CurrentTab,
-            });
-        }
-    }
+    open_on_double_click(ui, sh, tab, e, resp);
     if resp.middle_clicked() && e.is_dir() {
         sh.act(Action::Open {
             path: e.path.clone(),
@@ -1154,7 +1204,12 @@ pub fn background_interact(
     if resp.clicked() && !mods.ctrl && !mods.command && !mods.shift {
         tab.selection.clear();
     }
-    if resp.double_clicked() && sh.cfg.background_double_click_up && !tab.query.flatten {
+    // (not the folder itself: a click on that item may just have opened it)
+    let up = tab.location.join("..");
+    if double_clicked(ui, &mut tab.last_click, &up, &resp)
+        && sh.cfg.background_double_click_up
+        && !tab.query.flatten
+    {
         sh.run(CommandId::GoUp);
     }
     if resp.secondary_clicked() {
@@ -1693,6 +1748,8 @@ pub fn rename_housekeeping(ui: &mut Ui, sh: &mut Shared, tab: &mut Tab, items: &
 
 // ============================================================================ tests
 
+#[cfg(test)]
+mod click_tests;
 #[cfg(test)]
 mod drop_tests;
 
