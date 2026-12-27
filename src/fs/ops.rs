@@ -6103,6 +6103,16 @@ pub mod tests {
         assert!(is_known());
         got_name(&aside, &t.p("nfs/b"));
         assert!(!is_known());
+        // so is what a crash has left under such a name, once it is set aside
+        write(&t.p("nfs/.a.cockpit-1-2"), "old");
+        rename_noreplace(&t.p("nfs/.a.cockpit-1-2"), &aside).unwrap();
+        assert!(is_known());
+        // but a name of our own is no longer that once the copy has another one
+        let is_ours = || made_up_names().contains(&own_name);
+        write(&own_name, "copy");
+        assert!(is_ours());
+        rename_noreplace(&own_name, &t.p("copy")).unwrap();
+        assert!(!is_ours());
         // the old name can be gone by then
         fs::rename(t.p("file"), &own_name).unwrap();
         let deleted = (own_name.clone(), String::new());
