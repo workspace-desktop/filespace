@@ -103,7 +103,7 @@ First public version (0.1.0), not yet tagged.
   pictures. Half-transparent parts of previews are no longer too dark.
 - Refresh keeps the previous listing, folder preview and ready thumbnails visible until updated content arrives.
 - In a list of a Markdown file, each paragraph starts on a new line, and what comes after a code block
-  can be seen. A long web address no longer moves the text after it out of view, unless it is code.
+  can be seen.
 - Lazy per-script fallback font loading and glibc malloc arena/trim tuning cut startup and
   steady-state RAM usage.
 - A double click may take as long as the desktop allows, 0.4 seconds or what you set there. It

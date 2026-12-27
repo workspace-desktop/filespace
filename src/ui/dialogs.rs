@@ -278,11 +278,16 @@ pub const RUN_UNASKED: &str = "Next time, run it without asking, unless it has c
 pub fn run_warning(file: &launch::Runnable) -> String {
     let path = &file.file.path;
     let name = path.file_name().unwrap_or(path.as_os_str());
-    // (with line breaks in it, or signs that nobody sees, the question could seem to say something
-    // else)
+    // With line breaks in it, or signs that nobody sees, the question could seem to say something
+    // else. (These are all that Unicode calls ignorable, but for those that choose how the sign
+    // before them looks, as in emojis.)
     let unseen = |c: char| match c {
-        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => true,
         '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => true,
+        '\u{17b4}'..='\u{17b5}' | '\u{fff0}'..='\u{fffb}' | '\u{1bca0}'..='\u{1bca3}' => true,
+        '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e00ff}' => true,
+        // (these look like a space)
+        '\u{115f}'..='\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => true,
         _ => c.is_control(),
     };
     let plain = |text: &str| text.replace(unseen, "\u{fffd}");

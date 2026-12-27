@@ -33,6 +33,15 @@ pub fn look<T: Send + 'static>(
     paths: &[PathBuf],
     at: impl Fn(&Path) -> T + Send + 'static,
 ) -> Result<Vec<T>, String> {
+    look_within(PATIENCE, paths, at)
+}
+
+/// [`look`] with this much patience for each of them.
+pub fn look_within<T: Send + 'static>(
+    patience: Duration,
+    paths: &[PathBuf],
+    at: impl Fn(&Path) -> T + Send + 'static,
+) -> Result<Vec<T>, String> {
     let mut silent = SILENT.lock();
     silent.retain(|s| s.waiting.strong_count() > 0 && s.since.elapsed() < FORGIVEN);
     let known = paths.iter().find(|p| silent.iter().any(|s| s.path == **p));
@@ -51,7 +60,7 @@ pub fn look<T: Send + 'static>(
         asked.all(|(path, _unanswered)| tx.send(at(path)).is_ok())
     });
     let answer = |(path, waiting): (&PathBuf, Weak<()>)| {
-        rx.recv_timeout(PATIENCE).map_err(|_| {
+        rx.recv_timeout(patience).map_err(|_| {
             SILENT.lock().push(Silent {
                 path: path.clone(),
                 since: Instant::now(),
