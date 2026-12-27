@@ -423,7 +423,7 @@ impl ShellTheme {
             // (these hide what is below them, so they can be told from more than one color)
             let [r, g, b, _] = own.to_srgba_unmultiplied();
             let solid = [Color32::from_rgb(r, g, b), text].map(|color| {
-                let steps = (1..10).map(move |step| step as f32 / 10.0);
+                let steps = (1..=10).map(move |step| step as f32 / 10.0);
                 steps.map(move |step| mix(color, away, step))
             });
             let colors = [own].into_iter().chain(others);
@@ -1268,6 +1268,16 @@ mod tests {
                 ".theshell-menu { background: #505050; }
                 .settings-sidebar row:selected { background: alpha(#505050, 0.5); }",
                 "menu",
+            ),
+            // Of all colors for a chosen text, only black is seen everywhere.
+            (
+                ":root { --theshell-accent: #636342; }
+                .theshell-settings { color: #ffffff; background:
+                    linear-gradient(197deg, #2d0a17, #110a08 46%, #1e2f30); }
+                .settings-card { background: linear-gradient(135deg, #ffffff20, #ffffff08); }
+                .theshell-menu { background: #43431b; }
+                entry { background: alpha(#ffffff, 0.17); }",
+                "",
             ),
             // The black label can be read on the upper side of the window only.
             (
