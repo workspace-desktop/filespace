@@ -267,11 +267,32 @@ fn a_script_is_run_or_opened() {
     };
     app.execute(&ctx, run);
     assert_eq!(has_run(), Some(true));
+    let path = std::env::var_os("PATH").unwrap();
     // SAFETY: this process runs only this test, and nothing in it reads the environment now
     unsafe { std::env::set_var("PATH", dir.as_os_str()) };
     app.open_file(&script, true);
     let (mut file, terminal, _) = asked(&mut app).expect("no question");
     assert_eq!(terminal, None);
+    // (what a template runs a terminal with isn't one)
+    app.cfg.terminal = "/bin/sh -c \"cd {dir} && exec kitty\"".into();
+    app.open_file(&script, true);
+    assert_eq!(asked(&mut app).expect("no question").1, None);
+    // to run it only this time also counts later, when there is one again
+    app.user_dirty = false;
+    let run = Action::RunProgram {
+        file: file.clone(),
+        terminal: false,
+        remember: false,
+    };
+    app.execute(&ctx, run);
+    assert_eq!(has_run(), Some(false));
+    assert!(app.user_dirty);
+    // SAFETY: as above
+    unsafe { std::env::set_var("PATH", path) };
+    app.open_file(&script, true);
+    assert_eq!(asked(&mut app).expect("no question").1, Some(true));
+    // SAFETY: as above
+    unsafe { std::env::set_var("PATH", dir.as_os_str()) };
     // (one that runs without a window still does so from now on)
     let run = Action::RunProgram {
         file: file.clone(),
