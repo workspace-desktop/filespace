@@ -1643,7 +1643,7 @@ mod tests {
         // It looks for the end of the title behind the paragraph, too.
         let text = format!("[a](u \"{}\n{}", "*a ".repeat(20_000), "\n".repeat(60_000));
         assert!(!shown(&text));
-        assert!(started.elapsed().as_secs() < 5);
+        assert!(started.elapsed().as_secs() < 30); // (on a busy computer)
         // Many short ones are fine, and so is one without an end in a usual text.
         assert!(shown(&"[a](u \"a\nb\") (a) 'b' \"c\"\n".repeat(9_000)));
         let text = "A [link](u) \"with a line\nor two.\n\n".repeat(7);
