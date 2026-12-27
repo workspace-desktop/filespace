@@ -3044,51 +3044,60 @@ impl<'a> Runner<'a> {
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
-        // When the last item of each folder comes back. (There can be others between them.)
-        let mut needed: HashMap<&Path, usize> = folders
-            .iter()
-            .map(|f| (f.path.as_path(), usize::MAX))
-            .collect();
-        let items = pairs.iter().zip(1..).map(|((_, orig), done)| (orig, done));
-        for (p, done) in items.chain(folders.iter().map(|f| (&f.path, f.after))) {
-            for folder in p.ancestors() {
+        enum Step<'a> {
+            Folder(&'a GoneFolder),
+            Item(&'a (PathBuf, PathBuf)),
+        }
+        let mut steps = Vec::with_capacity(pairs.len() + folders.len());
+        let mut later = folders.iter().rev().peekable();
+        for done in (0..=pairs.len()).rev() {
+            steps.extend(
+                std::iter::from_fn(|| later.next_if(|f| f.after >= done)).map(Step::Folder),
+            );
+            steps.extend(done.checked_sub(1).map(|i| Step::Item(&pairs[i])));
+        }
+        // When the last thing in each folder comes back, or the folder itself if nothing does. (There can be
+        // others between them.) There can be more folders than a program may have open files.
+        let mut needed: HashMap<&Path, usize> =
+            folders.iter().map(|f| (f.path.as_path(), 0)).collect();
+        for (i, step) in steps.iter().enumerate() {
+            let (Step::Folder(GoneFolder { path, .. }) | Step::Item((_, path))) = step;
+            for folder in path.ancestors() {
                 if let Some(last) = needed.get_mut(folder) {
-                    *last = done.min(*last);
+                    *last = i;
                 }
             }
         }
-        let mut folders = folders.iter().rev().peekable();
         // what could not be restored: if it is a folder, everything in it stays as it is
         let mut lost: HashSet<&Path> = HashSet::new();
         let within = |p: &Path, lost: &HashSet<&Path>| p.ancestors().any(|a| lost.contains(a));
-        for done in (0..=pairs.len()).rev() {
-            self.open.retain(|o| {
-                needed
-                    .get(o.path.as_path())
-                    .is_some_and(|last| *last <= done)
-            });
-            while let Some(folder) = folders.next_if(|f| f.after >= done) {
-                if self.canceled() {
-                    return;
-                }
-                if within(&folder.path, &lost) {
-                    continue;
-                }
-                let to = OpenFolder::real(&self.open, &folder.path);
-                match self.bring_back(folder, &to) {
-                    Some(dir) => self.open.push(OpenFolder {
-                        path: folder.path.clone(),
-                        dir,
-                    }),
-                    None => {
-                        lost.insert(&folder.path);
-                    }
-                }
-            }
-            if done == 0 || self.canceled() {
+        for (i, step) in steps.into_iter().enumerate() {
+            if self.canceled() {
                 break;
             }
-            let (cur, orig) = &pairs[done - 1];
+            let is_needed =
+                |o: &OpenFolder| needed.get(o.path.as_path()).is_some_and(|last| *last >= i);
+            self.open.retain(is_needed);
+            let (cur, orig) = match step {
+                Step::Item(pair) => pair,
+                Step::Folder(folder) => {
+                    if within(&folder.path, &lost) {
+                        continue;
+                    }
+                    let to = OpenFolder::real(&self.open, &folder.path);
+                    match self.bring_back(folder, &to) {
+                        // (if nothing belongs into it, it is closed again before the next step)
+                        Some(dir) => self.open.push(OpenFolder {
+                            path: folder.path.clone(),
+                            dir,
+                        }),
+                        None => {
+                            lost.insert(&folder.path);
+                        }
+                    }
+                    continue;
+                }
+            };
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
@@ -8805,6 +8814,68 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert_eq!(read(&t.p("kept/f")), "keep");
         // without the mount the folder is an ordinary one again
         assert!(remove_tree(&t.p("d"), None, false).is_ok());
+    }
+
+    /// Undo of a merge brings back more folders than Cockpit may have open files, in any order: next to each
+    /// other, within each other, and with files between them.
+    #[test]
+    fn many_empty_folders_come_back() {
+        const DIR: &str = "COCKPIT_TEST_MANY_FOLDERS";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let t = TempDir::new("many-folders");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::ops::tests::many_empty_folders_come_back",
+                    "--nocapture",
+                ])
+                .env(DIR, &t.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let empty = |i: usize| match i % 3 {
+            0 => format!("d/{i}"),
+            1 => format!("d/within/{i}/a/b"),
+            _ => format!("d/{i}/last"),
+        };
+        for i in 0..300 {
+            for side in ["src", "dst"] {
+                fs::create_dir_all(dir.join(side).join(empty(i))).unwrap();
+            }
+        }
+        for i in [0, 100, 200] {
+            write(&dir.join(format!("src/d/{i}/f")), "x");
+        }
+        write(&dir.join("src/d/within/f"), "x");
+        let all = || {
+            let mut all: Vec<_> = walkdir::WalkDir::new(dir.join("src"))
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .collect();
+            all.sort();
+            all
+        };
+        let before = all();
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![dir.join("src/d")],
+            dest_dir: dir.join("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert!(!dir.join("src/d").exists());
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(all(), before);
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------
