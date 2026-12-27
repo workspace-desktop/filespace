@@ -13,6 +13,7 @@ use egui::load::{LoadError, SizedTexture, TexturePoll};
 use egui::{TextureHandle, Vec2, vec2};
 use egui_phosphor::regular as ph;
 use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -657,7 +658,20 @@ impl Part {
 /// The text to lay out, in parts. `None` if the viewer must not get it, or if it takes too long: then
 /// its [`source`] is shown.
 fn split_up(text: &str, number: impl FnMut(&Image) -> Option<usize>) -> Option<Vec<Part>> {
-    split(&rewrite(text, number)?, PART_SIZE)
+    let parts = split(&rewrite(text, number)?, PART_SIZE)?;
+    let parts: Option<Vec<_>> = parts.into_iter().map(improved).collect();
+    Some(parts?.into_iter().flatten().collect())
+}
+
+/// This part with what the viewer needs to show all of it. `None` if the viewer can't read it.
+fn improved(part: Part) -> Option<Vec<Part>> {
+    let is_good = |parts: &Vec<Part>| parts.iter().all(|part| is_readable(&part.text));
+    let (heading, better) = (part.heading, for_viewer(&part.text));
+    let better = better.and_then(|text| split(&text, text.len()));
+    let as_it_is = || Some(vec![part]).filter(is_good);
+    let mut parts = better.filter(is_good).or_else(as_it_is)?;
+    parts[0].heading = heading;
+    Some(parts)
 }
 
 /// The text as it is, in a code block.
@@ -669,8 +683,7 @@ fn source(text: &str) -> Vec<Part> {
     }]
 }
 
-/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels, or if the
-/// viewer can't read it.
+/// Whole blocks in parts of at least `size` bytes. `None` if its lists have too many levels.
 fn split(text: &str, size: usize) -> Option<Vec<Part>> {
     use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
     // Where each part starts, and what defines the links in it.
@@ -805,8 +818,7 @@ fn split(text: &str, size: usize) -> Option<Vec<Part>> {
             ..Default::default()
         }];
     }
-    let readable = parts.iter().all(|part| is_readable(&part.text));
-    readable.then_some(parts)
+    Some(parts)
 }
 
 /// Whether the viewer gets all of a part right. This takes the events as it does: for a definition, an
@@ -903,6 +915,136 @@ fn rewrite(text: &str, mut number: impl FnMut(&Image) -> Option<usize>) -> Optio
     }
     // (some are built to get around this)
     (!takes_long(&shown) && !has_other_pictures(&shown)).then_some(shown)
+}
+
+/// The text with what the viewer needs to show all of it, if that is anything.
+fn for_viewer(text: &str) -> Option<String> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    /// What it says without them. Nothing else may be different.
+    fn plain(text: &str) -> Vec<Event<'_>> {
+        let (mut events, mut words) = (vec![], String::new());
+        for event in Parser::new_ext(text, SYNTAX) {
+            match event {
+                Event::Text(more) => words += &more,
+                Event::End(TagEnd::Heading(_))
+                    if words.is_empty()
+                        && matches!(events.last(), Some(Event::Start(Tag::Heading { .. }))) =>
+                {
+                    events.pop();
+                }
+                event => {
+                    if !words.is_empty() {
+                        events.push(Event::Text(std::mem::take(&mut words).into()));
+                    }
+                    events.push(event);
+                }
+            }
+        }
+        events
+    }
+    let breaks = line_breaks(text);
+    let (mut out, mut copied) = (String::new(), 0);
+    for (at, new) in &breaks {
+        out += text.get(copied..*at)?;
+        out += new;
+        copied = *at;
+    }
+    out += &text[copied..];
+    // (it can be much more work than the original)
+    let is_good = !breaks.is_empty() && !takes_long(&out) && plain(&out) == plain(text);
+    is_good.then_some(out)
+}
+
+/// A line break in front of each block in an item of a list or in a footnote, but for the first one. The
+/// viewer puts them all into one line: paragraphs run together, and what comes after a code block is out
+/// of view. An empty heading is nothing but a line break for it, and can stand between any two blocks.
+fn line_breaks(text: &str) -> Vec<(usize, String)> {
+    use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+    let mut breaks = vec![];
+    // Whether the last block in each item, footnote and quote that is open was text, and where it ends.
+    let mut open: Vec<Option<(bool, usize)>> = vec![None];
+    // Whether the viewer is writing into one line. It stops at the end of a list that isn't in another one,
+    // of a footnote and of a definition, even if they are in an item.
+    let (mut in_one_line, mut lists) = (false, 0);
+    let mut inside = 0..0;
+    for (event, range) in Parser::new_ext(text, SYNTAX).into_offset_iter() {
+        let is_text = match &event {
+            // (what a block consists of isn't one)
+            _ if inside.start <= range.start && range.end <= inside.end => continue,
+            Event::Start(Tag::List(_)) => {
+                lists += 1;
+                in_one_line = true;
+                continue;
+            }
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                in_one_line = true;
+                open.push(None);
+                continue;
+            }
+            Event::Start(Tag::Item) => {
+                open.push(None);
+                continue;
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists -= 1;
+                in_one_line &= lists > 0;
+                false
+            }
+            Event::End(end) => {
+                in_one_line &= !matches!(end, TagEnd::FootnoteDefinition);
+                open.pop();
+                continue;
+            }
+            Event::Start(
+                Tag::BlockQuote(_)
+                | Tag::CodeBlock(_)
+                | Tag::Table(_)
+                | Tag::Heading { .. }
+                | Tag::HtmlBlock
+                | Tag::DefinitionList,
+            )
+            | Event::Rule => false,
+            _ => true,
+        };
+        let previous = open
+            .last_mut()
+            .and_then(|last| last.replace((is_text, range.end)));
+        let needs_break = in_one_line
+            && match (&event, previous) {
+                // (the viewer starts a new line for these)
+                (Event::End(_) | Event::Start(Tag::Heading { .. }), _) | (_, None) => false,
+                (Event::Start(Tag::Paragraph), _) => true,
+                (_, Some((was_text, _))) => !(was_text && is_text),
+            };
+        match &event {
+            Event::Start(Tag::BlockQuote(_)) => open.push(None),
+            Event::Start(tag) => {
+                inside = range.clone();
+                in_one_line &= !matches!(tag, Tag::DefinitionList);
+            }
+            _ => {}
+        }
+        let Some((_, end)) = previous.filter(|_| needs_break) else {
+            continue;
+        };
+        let line_end = text[..range.start].rfind(['\n', '\r']);
+        let start = line_end.map_or(0, |at| at + 1);
+        let Some(between) = text.get(text[..end].trim_end().len()..start) else {
+            continue;
+        };
+        // (the first character of a text can be escaped)
+        let mut margin = text[start..range.start].trim_end_matches('\\');
+        if matches!(event, Event::Start(Tag::CodeBlock(CodeBlockKind::Indented))) {
+            // As far right as the code, it would be code. Up to three columns less are fine.
+            margin = margin.strip_suffix([' ', '\t']).unwrap_or(margin);
+        }
+        // An empty line stays one.
+        let line_ends = between.replace("\r\n", "\n");
+        let lines = 1 + usize::from(line_ends.matches(['\n', '\r']).count() > 1);
+        let at = start + margin.len();
+        breaks.push((at, format!("#\n{margin}").repeat(lines)));
+    }
+    breaks
 }
 
 /// Whether the viewer would see a picture that is not one of ours.
@@ -1157,7 +1299,7 @@ fn replace_pictures(text: &str, replace: &mut dyn FnMut(&mut Image) -> String) -
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    let mut picture: Option<(std::ops::Range<usize>, Image)> = None;
+    let mut picture: Option<(Range<usize>, Image)> = None;
     for (event, range) in Parser::new_ext(text, SYNTAX).into_offset_iter() {
         match event {
             Event::Start(Tag::Image { dest_url, .. }) if picture.is_none() => {
@@ -1362,11 +1504,17 @@ mod tests {
         down: f32,
         draw: impl FnMut(&mut egui::Ui),
     ) -> Vec<(String, egui::Pos2)> {
+        let mut texts = vec![];
+        for shape in shapes(ctx, height, down, draw) {
+            add(&shape.shape, shape.clip_rect, &mut texts);
+        }
+        return texts;
+
         fn add(shape: &egui::Shape, view: egui::Rect, texts: &mut Vec<(String, egui::Pos2)>) {
             match shape {
                 egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add(s, view, texts)),
                 egui::Shape::Text(shape) if view.intersects(shape.visual_bounding_rect()) => {
-                    let text = shape.galley.text().trim();
+                    let text = shape.galley.text().trim_matches([' ', '\n', '\u{200b}']);
                     if !text.is_empty() {
                         texts.push((text.to_owned(), shape.pos));
                     }
@@ -1377,6 +1525,15 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// What is drawn in a window of this height after scrolling `down`.
+    fn shapes(
+        ctx: &egui::Context,
+        height: f32,
+        down: f32,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<egui::epaint::ClippedShape> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Default::default(),
@@ -1395,11 +1552,37 @@ mod tests {
         };
         let mut output = ctx.run_ui(input, draw);
         output.textures_delta.clear();
-        let mut texts = Vec::new();
-        for shape in &output.shapes {
-            add(&shape.shape, shape.clip_rect, &mut texts);
+        output.shapes
+    }
+
+    /// The rows of text that a document has, and where they are in a view 400 wide.
+    fn rows(text: &str) -> Vec<(String, egui::Rect)> {
+        fn add(shape: &egui::Shape, rows: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| add(shape, rows)),
+                egui::Shape::Text(shape) => rows.extend(shape.galley.rows.iter().map(|row| {
+                    let rect = row.rect_without_leading_space();
+                    (row.text(), rect.translate(shape.pos.to_vec2()))
+                })),
+                egui::Shape::LineSegment { points, .. } => {
+                    rows.push((
+                        "line".to_owned(),
+                        egui::Rect::from_two_pos(points[0], points[1]),
+                    ));
+                }
+                _ => {}
+            }
         }
-        texts
+        let ctx = egui::Context::default();
+        let loader = Loader::install(&ctx);
+        let mut document = Document::new(&ctx, &loader, text, Origin::Folder(Path::new("/")));
+        let shapes = shapes(&ctx, 3_000.0, 0.0, |ui| {
+            ui.set_max_width(400.0);
+            document.lay_out(ui, "x");
+        });
+        let mut rows = vec![];
+        shapes.iter().for_each(|shape| add(&shape.shape, &mut rows));
+        rows
     }
 
     /// Scrolling a list in a list used to end Cockpit.
@@ -1604,6 +1787,7 @@ mod tests {
             ("> - a\n\n> [!TIP]\n> b", "line a line \u{1f4a1} Tip b", 2),
             ("> - a\n\n|b|\n|-|", "line a b", 2),
             ("- > - a\n\nb", "line a b", 1),
+            // (with a line break in between, it isn't the next)
             ("- > |a|\n  > |-|\n\n  |b|\n  |-|", "line a b", 1),
             // (a list in an item doesn't belong to the quote, and none of the item's either)
             ("- a\n  > - b\n\n  > c", "a line b line c", 1),
@@ -1620,13 +1804,13 @@ mod tests {
         let is_source = |text: &str| split_up(text, |_| None).is_none();
         for text in [
             "- > | a |\n  > |---|\n\n  b\n\n  - c\n- d",
+            "- > t\n  > : d\n\n  > b",
             "> - | a |\n>   |---|\n>\n> > b\n>\n> c\n\n- d",
             "> > | a |\n> > |---|\n\nb",
             "a[^1]\n\n> | b |\n> |---|\n\n[^1]: c",
             "a[^1]\n\n> - b\n\n> c\n\n[^1]: d",
             "> > - a\n>\n> |b|\n> |-|",
             "> > t\n> > : d\n>\n> >\n>\n> - [!NOTE]\n> - b",
-            "- > t\n  > : d\n\n  > b",
             "|a|\n|-|\n\n> > - b\n>\n> > c",
             // the definition ends in the quote, and so does what the item waits for
             "t\n: > |a|\n  > |-|\n  >\n  > t\n  > : d\n\nb",
@@ -2041,5 +2225,162 @@ mod tests {
         assert!(document.laid_out.is_none());
         document.pictures[0].wish = [Some(60.0), None];
         assert_eq!(document.pictures[0].shown_size([30, 20]), vec2(60.0, 40.0));
+    }
+
+    /// The viewer writes all blocks of an item, or of a footnote, into one line. Paragraphs ran together, and
+    /// what comes after a code block was out of view.
+    #[test]
+    fn every_block_in_a_list_starts_a_new_line() {
+        for text in [
+            "- one\n\n  two\n\n  three\n- four",
+            "- one\n\n  ```sh\n  two\n  ```\n\n  three\n- four",
+            "1. one\n   ```sh\n   two\n   ```\n   three\n2. four",
+            "- ```\n  one\n  ```\n  ```\n  two\n  ```\n\n  ```\n  three\n  ```\n- four",
+            "- one\n\n      two\n\n  three\n\n  four",
+            "- one\n\n  # two\n\n  three\n\n  four",
+            "- one\n\n  |two|\n  |-|\n  |three|\n\n  four",
+            "> - one\n>\n>   > two\n>   >\n>   > three\n>\n>   four",
+            "- one\n  - two\n\n    ```\n    three\n    ```\n\n    four",
+            "- one\n  - two\n\n  three\n\n  ```\n  four\n  ```",
+            "- [ ] one\n\n  two *more* [link](x)\n- [x] three\n\n  ```\n  four\n  ```",
+            "- one\n\n  > two\n  ```\n  three\n  ```\n\n  four",
+            "- one\n\n  two\n  : x\n\n  three\n- four",
+            "text[^1]\n\n[^1]: one\n\n    ```\n    two\n    ```\n\n    three\n\n    four",
+            "- one\r\n\r\n  two\r\n\r\n  three\r\n- four",
+            "- one\r\r  two\r\r  three\r- four",
+        ] {
+            let rows = rows(text);
+            let mut last = 0.0;
+            for word in ["one", "two", "three", "four"] {
+                let found = rows.iter().filter(|(text, _)| text.starts_with(word));
+                let [(_, at)] = *found.collect::<Vec<_>>() else {
+                    panic!("{word} in {text:?}: {rows:?}");
+                };
+                let in_view = at.left() >= 0.0 && at.right() <= 400.0;
+                assert!(at.top() >= last && in_view, "{word} in {text:?}: {rows:?}");
+                last = at.bottom();
+            }
+        }
+        // (a rule goes through the whole view)
+        let mut rows = rows("- one\n\n  ---\n\n  two");
+        rows.retain(|(text, _)| ["one", "line", "two"].contains(&text.as_str()));
+        let [(_, one), (_, line), (_, two)] = rows[..] else {
+            panic!("{rows:?}");
+        };
+        assert!(line.width() > 350.0 && two.right() < 400.0, "{rows:?}");
+        assert!(
+            one.bottom() <= line.top() && line.bottom() <= two.top(),
+            "{rows:?}"
+        );
+    }
+
+    /// An empty line stays one, also in a list.
+    #[test]
+    fn blocks_in_a_list_are_as_far_apart_as_in_the_file() {
+        let gap = |text| {
+            let rows = rows(text);
+            let top = |word| rows.iter().find(|(text, _)| text == word).unwrap().1.top();
+            top("two") - top("one")
+        };
+        let line = gap("- one\n- two");
+        assert!((gap("- one\n\n  two") - 2.0 * line).abs() < 6.0);
+        let code = gap("- one\n  ```\n  two\n  ```");
+        assert!((gap("- one\n\n  ```\n  two\n  ```") - code - line).abs() < 6.0);
+        assert!(code < 2.0 * line);
+    }
+
+    /// egui 0.36 moves all that follows a word like that to the left, out of view.
+    #[test]
+    fn what_the_viewer_gets_says_the_same() {
+        for (text, better) in [
+            // Nothing is missing in these.
+            (
+                "one\n\ntwo\n\n```\nthree\n```\n\n> four\n>\n> five\n\n---",
+                None,
+            ),
+            (
+                "- one\n  - two\n- three\n  four\n\n1. five  \n   six\\\n   seven",
+                None,
+            ),
+            ("- # one\n- > two\n- ---\n- one\n  # two\n  - three", None),
+            ("- one\n  *two*\n  [three](x)\n  `four`", None),
+            (
+                "- one\n  *two*\n  ```\n  three\n  ```",
+                Some("- one\n  *two*\n  #\n  ```\n  three\n  ```"),
+            ),
+            (
+                "- one\n  - two\n  ```\n  three\n  ```\n  four",
+                Some("- one\n  - two\n  #\n  ```\n  three\n  ```\n  #\n  four"),
+            ),
+            (
+                "- one\n  > two\n  ```\n  three\n  ```\n  |four|\n  |-|\n  ---",
+                Some(
+                    "- one\n  #\n  > two\n  #\n  ```\n  three\n  ```\n  #\n  |four|\n  |-|\n  #\n  ---",
+                ),
+            ),
+            (
+                "- ```\n  one\n  ```\n\n      two\n\n  three",
+                Some("- ```\n  one\n  ```\n\n     #\n     #\n      two\n\n  #\n  #\n  three"),
+            ),
+            (
+                "- one\n\n\t\ttwo\n\n\tthree",
+                Some("- one\n\n\t#\n\t#\n\t\ttwo\n\n\t#\n\t#\n\tthree"),
+            ),
+            // (this is code, too)
+            ("- one\n\n\t  two", Some("- one\n\n\t #\n\t #\n\t  two")),
+            (
+                "- ```\n  one\n  ```\n  \\* two",
+                Some("- ```\n  one\n  ```\n  #\n  \\* two"),
+            ),
+            (
+                "- one\\\n\n  ```\n  two\n  ```",
+                Some("- one\\\n\n  #\n  #\n  ```\n  two\n  ```"),
+            ),
+            ("- one\n\n  two", Some("- one\n\n  #\n  #\n  two")),
+            (
+                "- one\r\n  ***\r\n\r\n  two",
+                Some("- one\r\n  #\n  ***\r\n\r\n  #\n  #\n  two"),
+            ),
+            (
+                "- one\r  ***\r\r  two",
+                Some("- one\r  #\n  ***\r\r  #\n  #\n  two"),
+            ),
+            ("- one\n  ***\n  two", Some("- one\n  #\n  ***\n  #\n  two")),
+            // After these, the viewer starts new lines by itself.
+            ("[^1]: one\n\ntwo[^1]\n\nthree", None),
+            (
+                "[^1]: one\n\n    - two\n\n    three\n\n    four\n\nfive[^1]",
+                None,
+            ),
+            (
+                "- one\n\n  two\n  : three\n\n  four\n- five\n  - six\n\n    seven",
+                Some(
+                    "- one\n\n  #\n  #\n  two\n  : three\n\n  four\n- five\n  - six\n\n    #\n    #\n    seven",
+                ),
+            ),
+            // Nor is there one where it would end the list.
+            ("- one\n\n  [x]: y\n two", None),
+        ] {
+            assert_eq!(for_viewer(text).as_deref(), better, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_heading_that_starts_a_part_stays_one() {
+        let text = "word ".repeat(1_000) + "\n\n# head\n\n- one\n\n  two";
+        let parts = split_up(&text, |_| None).unwrap();
+        let headings: Vec<_> = parts.iter().map(|part| part.heading).collect();
+        assert_eq!(headings, [false, true]);
+        assert!(parts[1].text.contains("  #\n  two"));
+    }
+
+    #[test]
+    fn what_takes_too_long_with_line_breaks_goes_without() {
+        // (each line counts as much as the one with the most space in front)
+        let space = " ".repeat(5_000) + &"\n".repeat(1_990);
+        let text = format!("- a\n{space}\n  b\n\n  c\n\n  d");
+        assert!(!takes_long(&text) && for_viewer(&text).is_none());
+        let parts = split_up(&text, |_| None).unwrap();
+        assert!(parts.iter().all(|part| !part.text.contains('#')));
     }
 }
