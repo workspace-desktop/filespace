@@ -104,3 +104,7 @@ First public version (0.1.0), not yet tagged.
   selection behind it, and a question that comes up by itself no longer finishes a half-typed name.
 - `packaging/install.sh` writes the installed binary's absolute path into user-local
   `.desktop` files so desktop launchers do not pick up an older system-wide binary.
+- On desktops that `xdg-open` doesn't know (Workspace, Hyprland, Sway, niri, COSMIC and others),
+  files open in the application for their type, or you choose one. Some used to open in the web
+  browser, or in an editor for the terminal without a terminal, where nobody saw it. "Open With"
+  goes by the same rule for the default.

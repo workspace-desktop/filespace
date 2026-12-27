@@ -8,13 +8,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DesktopApp {
@@ -502,12 +503,14 @@ impl Runnable {
 
 /// Open a file. Programs run if `approved` holds them, and are returned to ask about if not; nothing
 /// runs then. The same goes for scripts and launchers, with `scripts`. The rest goes to the default
-/// application. Never waits for the child. `terminal` is the user's (see [`open_terminal`]).
+/// application ([`open_in_app`]), or `not_opened` gets the reason. Never waits for the child.
+/// `terminal` is the user's (see [`open_terminal`]).
 pub fn open_default(
     path: &Path,
     approved: &ApprovedPrograms,
     scripts: bool,
     terminal: &str,
+    not_opened: impl FnOnce(String) + Send + 'static,
 ) -> Result<Option<Runnable>, String> {
     // Keep the original OS path intact (including spaces and non-UTF-8 bytes).
     // An absolute program path is essential when also setting its working directory.
@@ -525,7 +528,8 @@ pub fn open_default(
         in_terminal = launcher.entry.terminal;
         Kind::Launcher(launcher.command)
     } else {
-        return open_with_desktop(&path.to_string_lossy()).map(|()| None);
+        open_in_app(&path, not_opened);
+        return Ok(None);
     };
     let failed = |e: std::io::Error| format!("{}: {e}", path.display());
     let m = open_regular_file(&path).map_err(failed)?.metadata();
@@ -616,6 +620,120 @@ pub fn run(asked: &Runnable, terminal: Option<&str>) -> Result<ProgramStamp, Str
     Ok(stamp)
 }
 
+/// Why a file could not be opened: it would have to know the application first.
+pub const NO_APP: &str = "no application is set up for files like this";
+
+/// Open a file in its default application, on a thread: other programs are asked about it, which
+/// takes a moment. If it can't be opened, `failed` gets the reason there.
+pub fn open_in_app(path: &Path, failed: impl FnOnce(String) + Send + 'static) {
+    let path = path.to_owned();
+    std::thread::spawn(move || find_and_open(&path).unwrap_or_else(failed));
+}
+
+/// `xdg-open` has the desktop open a file, but only the desktops it knows. On others it tries just
+/// the applications for the very type, without a terminal if they need one, and then the web
+/// browser. So Cockpit looks for the application there.
+fn find_and_open(path: &Path) -> Result<(), String> {
+    if desktop_opens_files() {
+        return open_with_desktop(&path.to_string_lossy());
+    }
+    refresh_apps();
+    // (The default comes first. What the user has removed for one of its types stays out for the next.)
+    let mut before = Vec::new();
+    let mut first = |mime: String| {
+        let apps = match before[..] {
+            [] => apps_for_mime(&mime),
+            _ => compute_apps_for_mime(&db(), &mime, &before),
+        };
+        before.push(mime);
+        apps.into_iter().next()
+    };
+    let mut app = first(content_type(path, path));
+    if app.is_none()
+        && let Ok(file) = open_regular_file(path)
+    {
+        // (The name can be that of a copy, such as `notes.bak`. Without it, the content counts.)
+        let unnamed = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+        app = first(content_type(Path::new(&unnamed), path));
+    }
+    // Any text can be edited: some have a type of their own without an application, such as scenes
+    // of Godot. (A script can have an archive behind it, which only `gio` takes for a script.)
+    if app.is_none() && (is_script(path) || sniff_text(path)) {
+        app = first("text/plain".into());
+    }
+    launch_app(&app.ok_or(NO_APP)?.id, &[path.to_path_buf()])
+}
+
+fn desktop_opens_files() -> bool {
+    use crate::desktop::{Desktop, detect_desktop};
+    let name = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    // (looks like GNOME, but has nothing of its own that opens files)
+    let cosmic = name.split(':').any(|n| n.eq_ignore_ascii_case("COSMIC"));
+    let known = matches!(
+        detect_desktop(),
+        Desktop::Gnome
+            | Desktop::Kde
+            | Desktop::Xfce
+            | Desktop::Cinnamon
+            | Desktop::Mate
+            | Desktop::Lxqt
+    );
+    known && !cosmic
+}
+
+/// The type of a file as the applications know it: by its name and what is in it. `path` can also be
+/// that of the open file, which has no name. `real` has one.
+fn content_type(path: &Path, real: &Path) -> String {
+    const KEY: &str = "standard::content-type";
+    if is_other_text(path) {
+        return "text/plain".into();
+    }
+    let args = ["info", "-a", KEY, "--"].map(OsStr::new);
+    let args = args.into_iter().chain([path.as_os_str()]);
+    let info = run_capture("gio", args, ANSWER_TIME);
+    let mut lines = info.iter().flat_map(|text| text.lines());
+    let found = lines.find_map(|l| l.trim().strip_prefix(KEY)?.strip_prefix(": "));
+    if let Some(found) = found {
+        return found.to_owned();
+    }
+    let guess = mime_of(path);
+    // (without an ending that is known, `text/plain` only says that it is some text)
+    let is_some_text = guess == "text/plain" && mime_guess::from_path(path).is_empty();
+    if guess != "application/octet-stream" && !is_some_text {
+        return guess;
+    }
+    // (`xdg-open` goes by this one. Its errors look like answers. It never looks at the name, and its
+    // sandbox keeps it from what another program has open.)
+    let args = ["--brief", "--dereference", "--mime-type", "--"].map(OsStr::new);
+    let args = args.into_iter().chain([real.as_os_str()]);
+    let is_type = |text: &String| text.contains('/') && !text.contains(char::is_whitespace);
+    let found = run_capture("file", args, ANSWER_TIME).filter(is_type);
+    found.unwrap_or(guess)
+}
+
+/// Whether the file is a text whose name the desktops only know for something else: TypeScript for
+/// translations and maps (which are XML) or videos, `go.mod` for music, `.mdx` pages for games, keys
+/// (`.key`, `.pub`) for presentations and publications, `.ks` settings for a store of keys,
+/// `COPYING.LIB` for an archive, snapshots of tests (`.snap`) for packages, resources of Windows
+/// (`.rc`) for menus of KDE and Standard ML (`.sml`) for presentations (both XML, too).
+fn is_other_text(path: &Path) -> bool {
+    const NAMES: &[&str] = &[
+        "key", "ks", "lib", "mdx", "mod", "mts", "pub", "rc", "sml", "snap", "ts", "tsx",
+    ];
+    const XML: &[&[u8]] = &[b"<?xml", b"<!DOCTYPE", b"<TS", b"<smil", b"<tileset"];
+    let ending = path.extension().unwrap_or_default().to_ascii_lowercase();
+    if !NAMES.iter().any(|name| ending == *name) || !sniff_text(path) {
+        return false;
+    }
+    let mut start = Vec::new();
+    let file = open_regular_file(path);
+    let read = file.and_then(|f| f.take(SNIFF_BYTES).read_to_end(&mut start));
+    // (it may have a mark for the order of bytes)
+    let start = start.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&start);
+    let start = start.trim_ascii_start();
+    read.is_ok() && !XML.iter().any(|xml| start.starts_with(xml))
+}
+
 /// Open a file or web address with the desktop's default application.
 pub fn open_with_desktop(target: &str) -> Result<(), String> {
     let p = target.to_owned();
@@ -629,12 +747,12 @@ pub fn open_with_desktop(target: &str) -> Result<(), String> {
 /// Applications that declare support for `mime` (default first), from XDG_DATA_DIRS/applications.
 /// Parent types (shared-mime-info subclasses, and text/* → text/plain) are included.
 pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
-    if let Some(v) = lock(&FOR_MIME).get(mime) {
+    let db = db();
+    if let Some(v) = lock(&db.for_mime).get(mime) {
         return v.clone();
     }
-    let db = db();
-    let v = compute_apps_for_mime(&db, mime);
-    lock(&FOR_MIME).insert(mime.to_string(), v.clone());
+    let v = compute_apps_for_mime(&db, mime, &[]);
+    lock(&db.for_mime).insert(mime.to_string(), v.clone());
     v
 }
 
@@ -643,12 +761,14 @@ pub fn all_apps() -> Vec<DesktopApp> {
     db().all.clone()
 }
 
-/// Drop the cached desktop entries / associations (e.g. after installing an app).
-#[allow(dead_code)] // public helper; not wired into the UI yet
-pub fn refresh_apps() {
-    *lock(&DB) = None;
-    lock(&FOR_MIME).clear();
-    lock(&XDG_DEFAULTS).clear();
+/// Drop the cached desktop entries / associations if they changed (e.g. after installing an app).
+fn refresh_apps() {
+    let known = lock(&DB).clone();
+    // (without the lock: the window needs it for menus, and these files can be on a slow drive)
+    let changed = |db: &Arc<AppDb>| db.sources.iter().any(|was| source(&was.0) != *was);
+    if let Some(old) = known.filter(changed) {
+        lock(&DB).take_if(|db| Arc::ptr_eq(db, &old));
+    }
 }
 
 /// Parse desktop entries on a background thread so the first "Open With" is instant.
@@ -777,6 +897,9 @@ fn find_from(folder: &Path, name: &OsStr) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
+/// How long another program can take for an answer. (Tests start many at once.)
+const ANSWER_TIME: Duration = Duration::from_millis(if cfg!(test) { 5000 } else { 500 });
+
 /// What [`find_from`] finds. `Err` if that needs a drive that is gone, which must not hold up the
 /// window.
 fn find_at_once(folder: &Path, name: &OsStr) -> Result<Option<PathBuf>, String> {
@@ -787,7 +910,11 @@ fn find_at_once(folder: &Path, name: &OsStr) -> Result<Option<PathBuf>, String> 
 }
 
 /// Run a command with a timeout, returning trimmed stdout on success.
-fn run_capture(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+fn run_capture(
+    program: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    timeout: Duration,
+) -> Option<String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -1566,15 +1693,30 @@ struct AppDb {
     mimeapps: MimeApps,
     subclasses: HashMap<String, Vec<String>>,
     aliases: HashMap<String, String>,
+    /// What the applications call each type, its real name first.
+    names: HashMap<String, Vec<String>>,
     /// Visible apps sorted by name.
     all: Vec<DesktopApp>,
+    sources: Vec<Source>,
+    /// What was asked so far: the applications for a type, and the default of `xdg-mime`.
+    for_mime: Mutex<HashMap<String, Vec<DesktopApp>>>,
+    xdg_defaults: Mutex<HashMap<String, Option<String>>>,
+}
+
+/// A folder or file that an [`AppDb`] comes from, and when it was last changed before that.
+type Source = (PathBuf, Option<SystemTime>);
+
+fn source(path: &Path) -> Source {
+    let changed = path.metadata().and_then(|m| m.modified());
+    (path.to_owned(), changed.ok())
+}
+
+fn read_source(file: &Path, sources: &mut Vec<Source>) -> std::io::Result<String> {
+    sources.push(source(file));
+    std::fs::read_to_string(file)
 }
 
 static DB: Mutex<Option<Arc<AppDb>>> = Mutex::new(None);
-static FOR_MIME: std::sync::LazyLock<Mutex<HashMap<String, Vec<DesktopApp>>>> =
-    std::sync::LazyLock::new(Default::default);
-static XDG_DEFAULTS: std::sync::LazyLock<Mutex<HashMap<String, Option<String>>>> =
-    std::sync::LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1769,10 +1911,17 @@ fn parse_entry(
     }))
 }
 
-fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+fn collect_desktop_files(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+    sources: &mut Vec<Source>,
+) {
     if depth > 6 {
         return;
     }
+    sources.push(source(dir));
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1780,7 +1929,7 @@ fn collect_desktop_files(base: &Path, dir: &Path, depth: usize, out: &mut Vec<(S
     items.sort();
     for p in items {
         if p.is_dir() {
-            collect_desktop_files(base, &p, depth + 1, out);
+            collect_desktop_files(base, &p, depth + 1, out, sources);
         } else if p.extension().is_some_and(|e| e == "desktop")
             && let Ok(rel) = p.strip_prefix(base)
         {
@@ -1796,15 +1945,17 @@ fn load_db() -> AppDb {
     let mut db = AppDb::default();
     let mut seen: HashSet<String> = HashSet::new();
     let dirs = data_dirs();
+    let lists = mimeapps_lists(&dirs, &desktops);
+    db.sources = lists.iter().map(|list| source(list)).collect();
     for d in &dirs {
         let apps = d.join("applications");
         let mut files = Vec::new();
-        collect_desktop_files(&apps, &apps, 0, &mut files);
+        collect_desktop_files(&apps, &apps, 0, &mut files, &mut db.sources);
         for (id, file) in files {
             if !seen.insert(id.clone()) {
                 continue; // shadowed by a higher-precedence dir
             }
-            let Ok(text) = std::fs::read_to_string(&file) else {
+            let Ok(text) = read_source(&file, &mut db.sources) else {
                 continue;
             };
             if let Some(Ok(e)) = parse_entry(&id, &file, &text, &locales, &desktops) {
@@ -1815,7 +1966,7 @@ fn load_db() -> AppDb {
     }
     // shared-mime-info: subclasses and aliases (higher precedence dirs first)
     for d in &dirs {
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/subclasses")) {
+        if let Ok(t) = read_source(&d.join("mime/subclasses"), &mut db.sources) {
             for line in t.lines() {
                 if let Some((c, p)) = line.split_once(' ') {
                     let v = db.subclasses.entry(c.to_string()).or_default();
@@ -1825,9 +1976,12 @@ fn load_db() -> AppDb {
                 }
             }
         }
-        if let Ok(t) = std::fs::read_to_string(d.join("mime/aliases")) {
+        if let Ok(t) = read_source(&d.join("mime/aliases"), &mut db.sources) {
             for line in t.lines() {
-                if let Some((a, c)) = line.split_once(' ') {
+                // (two types can each be another name of the other one)
+                if let Some((a, c)) = line.split_once(' ')
+                    && db.aliases.get(c).is_none_or(|real| real != a)
+                {
                     db.aliases
                         .entry(a.to_string())
                         .or_insert_with(|| c.to_string());
@@ -1835,7 +1989,18 @@ fn load_db() -> AppDb {
             }
         }
     }
-    db.mimeapps = load_mimeapps(&dirs, &desktops);
+    for mime in db.entries.iter_mut().flat_map(|e| &mut e.mime_types) {
+        let real = real_type(&db.aliases, mime);
+        let name = std::mem::replace(mime, real.clone());
+        let names = db.names.entry(real).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for (real, names) in &mut db.names {
+        names.sort_by_key(|name| name != real);
+    }
+    db.mimeapps = load_mimeapps(&lists, &db.aliases);
     let mut all: Vec<DesktopApp> = db
         .entries
         .iter()
@@ -1852,7 +2017,8 @@ fn load_db() -> AppDb {
     db
 }
 
-fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
+/// Where defaults and associations can be, highest precedence first.
+fn mimeapps_lists(data_dirs: &[PathBuf], desktops: &[String]) -> Vec<PathBuf> {
     let config_home = env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"));
     let mut cfg_dirs = vec![config_home];
     cfg_dirs.extend(env_paths("XDG_CONFIG_DIRS", "/etc/xdg"));
@@ -1872,30 +2038,37 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
     for d in data_dirs {
         files.push(d.join("applications/defaults.list"));
     }
+    files
+}
+
+fn load_mimeapps(files: &[PathBuf], aliases: &HashMap<String, String>) -> MimeApps {
     let mut ma = MimeApps::default();
     for f in files {
-        let Ok(text) = std::fs::read_to_string(&f) else {
+        let Ok(text) = std::fs::read_to_string(f) else {
             continue;
         };
-        for (mime, v) in parse_group(&text, "Default Applications") {
+        let group = |title| {
+            let mut found: Vec<_> = parse_group(&text, title).into_iter().collect();
+            // (a type can be there by several names: its real one goes first)
+            found.sort_by_key(|(name, _)| (real_type(aliases, name) != *name, name.clone()));
+            let found = found.into_iter();
+            found.map(|(name, ids)| (real_type(aliases, &name), parse_list(&ids)))
+        };
+        for (mime, ids) in group("Default Applications") {
             let list = ma.defaults.entry(mime).or_default();
-            for id in parse_list(&v) {
+            for id in ids {
                 if !list.contains(&id) {
                     list.push(id);
                 }
             }
         }
-        let removed_here = parse_group(&text, "Removed Associations");
-        for (mime, v) in &removed_here {
-            ma.removed
-                .entry(mime.clone())
-                .or_default()
-                .extend(parse_list(v));
+        for (mime, ids) in group("Removed Associations") {
+            ma.removed.entry(mime).or_default().extend(ids);
         }
-        for (mime, v) in parse_group(&text, "Added Associations") {
+        for (mime, ids) in group("Added Associations") {
             let removed = ma.removed.get(&mime).cloned().unwrap_or_default();
             let list = ma.added.entry(mime).or_default();
-            for id in parse_list(&v) {
+            for id in ids {
                 if !removed.contains(&id) && !list.contains(&id) {
                     list.push(id);
                 }
@@ -1905,23 +2078,27 @@ fn load_mimeapps(data_dirs: &[PathBuf], desktops: &[String]) -> MimeApps {
     ma
 }
 
-/// MIME type plus its ancestors (aliases resolved; text/* → text/plain).
+/// Many types have several names. Like the desktops, Cockpit takes them all for the same.
+fn real_type(aliases: &HashMap<String, String>, mime: &str) -> String {
+    // (desktops know the type that [`mime_of`] gives shell scripts only by its other names)
+    let known = match mime {
+        "application/x-sh" => "text/x-sh",
+        _ => mime,
+    };
+    let real = aliases.get(known).map_or(known, |name| name);
+    real.to_owned()
+}
+
+/// MIME type plus its ancestors, by their real names (text/* → text/plain).
 fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
-    let canon = db
-        .aliases
-        .get(mime)
-        .cloned()
-        .unwrap_or_else(|| mime.to_string());
+    let canon = real_type(&db.aliases, mime);
     let mut out = vec![canon.clone()];
-    if canon != mime {
-        out.push(mime.to_string());
-    }
     let mut i = 0;
     while i < out.len() && out.len() < 32 {
         let m = out[i].clone();
         if let Some(ps) = db.subclasses.get(&m) {
             for p in ps {
-                let p = db.aliases.get(p).cloned().unwrap_or_else(|| p.clone());
+                let p = real_type(&db.aliases, p);
                 if !out.contains(&p) {
                     out.push(p);
                 }
@@ -1929,77 +2106,84 @@ fn mime_chain(db: &AppDb, mime: &str) -> Vec<String> {
         }
         i += 1;
     }
-    if canon.starts_with("text/") && !out.iter().any(|m| m == "text/plain") {
+    // (an empty file can become anything, most likely a text)
+    let text = canon.starts_with("text/") || canon == "application/x-zerosize";
+    if text && !out.iter().any(|m| m == "text/plain") {
         out.push("text/plain".into());
     }
     out
 }
 
-fn xdg_mime_default(mime: &str) -> Option<String> {
-    if let Some(v) = lock(&XDG_DEFAULTS).get(mime) {
+fn xdg_mime_default(db: &AppDb, mime: &str) -> Option<String> {
+    if let Some(v) = lock(&db.xdg_defaults).get(mime) {
         return v.clone();
     }
-    let v = run_capture(
-        "xdg-mime",
-        &["query", "default", mime],
-        Duration::from_millis(500),
-    )
-    .filter(|s| s.ends_with(".desktop"));
-    lock(&XDG_DEFAULTS).insert(mime.to_string(), v.clone());
+    let v = run_capture("xdg-mime", ["query", "default", mime], ANSWER_TIME)
+        .filter(|s| s.ends_with(".desktop"));
+    lock(&db.xdg_defaults).insert(mime.to_string(), v.clone());
     v
 }
 
-fn compute_apps_for_mime(db: &AppDb, mime: &str) -> Vec<DesktopApp> {
-    let chain = mime_chain(db, mime);
-    let installed = |id: &str| db.by_id.get(id).map(|&i| &db.entries[i]);
-    let removed = |m: &str, id: &str| db.mimeapps.removed.get(m).is_some_and(|s| s.contains(id));
+/// The applications for a type, the default one first. What the user has removed for one of the types
+/// `before` isn't among them, unless the user has chosen it for this one.
+fn compute_apps_for_mime(db: &AppDb, mime: &str, before: &[String]) -> Vec<DesktopApp> {
+    let installed = |id: &String| db.by_id.get(id).map(|&i| &db.entries[i]);
+    let listed = |lists: &HashMap<String, Vec<String>>, m: &String| -> Vec<&AppEntry> {
+        let ids = lists.get(m).into_iter().flatten();
+        ids.filter_map(installed).collect()
+    };
+    let removed_for = |m: &String| db.mimeapps.removed.get(m).into_iter().flatten();
+    let before = before.iter().flat_map(|mime| mime_chain(db, mime));
+    let mut removed: HashSet<&String> = before.flat_map(|m| removed_for(&m)).collect();
 
     let mut default: Option<&AppEntry> = None;
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.defaults.get(m)
-            && let Some(e) = ids.iter().find_map(|id| installed(id))
-        {
-            default = Some(e);
-            break;
-        }
-    }
-    if default.is_none() {
-        default = xdg_mime_default(mime).and_then(|id| installed(&id));
-    }
-
-    let mut out: Vec<DesktopApp> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(e) = default {
-        seen.insert(e.id.clone());
-        out.push(e.to_app(true));
-    }
-    for m in &chain {
-        if let Some(ids) = db.mimeapps.added.get(m) {
-            for id in ids {
-                if let Some(e) = installed(id)
-                    && seen.insert(e.id.clone())
-                {
-                    out.push(e.to_app(false));
+    let mut all: Vec<&AppEntry> = Vec::new();
+    let types = mime_chain(db, mime);
+    for m in &types {
+        let chosen = listed(&db.mimeapps.defaults, m);
+        // (Like the desktops: what was removed for a type doesn't come back for a more general one.)
+        let mut added = listed(&db.mimeapps.added, m);
+        added.retain(|e| !removed.contains(&e.id));
+        removed.extend(removed_for(m));
+        let declared = |e: &&AppEntry| e.mime_types.contains(m) && !removed.contains(&e.id);
+        let mut declared: Vec<_> = db.entries.iter().filter(declared).collect();
+        declared.sort_by_key(|e| (e.no_display, e.name.to_lowercase()));
+        // Like the desktops: an application for the very type goes before the user's choice for a
+        // more general one. Except for those in a terminal, which claim nearly every kind of text.
+        if default.is_none() {
+            // (Some have an entry for each type, which is in no menu.)
+            let windows = added.iter().chain(&declared).filter(|e| !e.terminal);
+            let windows: Vec<_> = windows.copied().collect();
+            default = chosen.first().copied().or_else(|| match windows[..] {
+                [] | [_] => windows.first().copied(),
+                // the one that other programs take
+                [first, ..] => {
+                    // (`xdg-mime` knows a type only by the names that they use. If it has no
+                    // answer in time for one, it isn't asked for the others.)
+                    let start = Instant::now();
+                    let names = db.names.get(m).into_iter().flatten();
+                    let mut names = names.take_while(|_| start.elapsed() < ANSWER_TIME);
+                    let usual = names.find_map(|name| xdg_mime_default(db, name));
+                    let usual = windows.into_iter().find(|e| usual.as_ref() == Some(&e.id));
+                    usual.or(Some(first))
                 }
-            }
+            });
         }
-        let mut group: Vec<&AppEntry> = db
-            .entries
-            .iter()
-            .filter(|e| {
-                !e.no_display
-                    && e.mime_types.iter().any(|t| t == m)
-                    && !removed(m, &e.id)
-                    && !seen.contains(&e.id)
-            })
-            .collect();
-        group.sort_by_key(|a| a.name.to_lowercase());
-        for e in group {
-            seen.insert(e.id.clone());
-            out.push(e.to_app(false));
-        }
+        all.extend(chosen);
+        all.extend(added);
+        all.extend(declared.into_iter().filter(|e| !e.no_display));
     }
-    out
+    // (`xdg-mime` doesn't know what the user has removed)
+    let usual = || xdg_mime_default(db, &types[0]).filter(|id| !removed.contains(id));
+    let default = default.or_else(|| installed(&usual()?));
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let default = default.into_iter().map(|e| (e, true));
+    default
+        .chain(all.into_iter().map(|e| (e, false)))
+        .filter(|(e, _)| seen.insert(&e.id))
+        .map(|(e, is_default)| e.to_app(is_default))
+        .collect()
 }
 
 #[cfg(test)]
@@ -2322,46 +2506,226 @@ mod tests {
             ])
         );
         let c = mime_chain(&db, "text/x-markdown");
-        assert_eq!(c, s(&["text/markdown", "text/x-markdown", "text/plain"]));
+        assert_eq!(c, s(&["text/markdown", "text/plain"]));
+        // shell scripts, with older and newer type tables
+        let types = ["application/x-executable", "text/plain"];
+        for known in ["application/x-shellscript", "text/x-shellscript"] {
+            db.aliases.insert("text/x-sh".into(), known.into());
+            db.subclasses.insert(known.into(), s(&types));
+            let all = [known, types[0], types[1]];
+            assert_eq!(mime_chain(&db, &mime_of(Path::new("a.sh"))), s(&all));
+        }
+    }
+
+    #[test]
+    fn choices_hold_for_all_names_of_a_type() {
+        let tmp = tempfile::tempdir().unwrap();
+        let aliases = HashMap::from([("x/old", "x/real"), ("x/older", "x/real")]);
+        let aliases = aliases.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+        let lists = [
+            "[Default Applications]\nx/older=c;\nx/old=b;a\nx/real=a\n\
+             [Removed Associations]\nx/old=r;\n",
+            "[Default Applications]\nx/real=d;b\n[Added Associations]\nx/old=r;e;\nx/real=f;\n",
+        ];
+        let files = [tmp.path().join("own"), tmp.path().join("system")];
+        for (file, list) in files.iter().zip(lists) {
+            std::fs::write(file, list).unwrap();
+        }
+        let found = load_mimeapps(&files, &aliases.collect());
+        // its real name goes first, but the user's list before others
+        assert_eq!(found.defaults["x/real"], s(&["a", "b", "c", "d"]));
+        assert_eq!(found.added["x/real"], s(&["f", "e"]));
+        assert_eq!(found.removed["x/real"].len(), 1);
+        assert_eq!((found.defaults.len(), found.added.len()), (1, 1));
     }
 
     #[test]
     fn apps_order_default_first() {
-        let mk = |id: &str, name: &str, mimes: &[&str]| AppEntry {
+        let mk = |id: &str, name: &str, terminal, mimes: &[&str]| AppEntry {
             id: id.into(),
             name: name.into(),
             exec: "x %f".into(),
             icon: None,
-            terminal: false,
-            no_display: false,
+            terminal,
+            no_display: name.starts_with('.'),
             mime_types: s(mimes),
             file: PathBuf::new(),
             path: None,
         };
         let mut db = AppDb {
             entries: vec![
-                mk("b.desktop", "Bravo", &["text/plain"]),
-                mk("a.desktop", "Alpha", &["text/plain"]),
-                mk("r.desktop", "Rusty", &["text/x-rust"]),
+                mk("b.desktop", "Bravo", false, &["text/plain"]),
+                mk("a.desktop", "Alpha", false, &["text/plain"]),
+                mk("r.desktop", "Rusty", false, &["text/x-rust"]),
+                mk(
+                    "t.desktop",
+                    "Terminal",
+                    true,
+                    &["text/x-rust", "text/x-c", "a/b"],
+                ),
+                mk("u.desktop", "Under", true, &["a/b"]),
+                mk("z.desktop", "Zip", false, &["x/zip"]),
+                mk("h.desktop", ".Hidden", false, &["x/book", "x/zip"]),
             ],
             ..Default::default()
         };
+        db.subclasses.insert("x/book".into(), s(&["x/zip"]));
         for (i, e) in db.entries.iter().enumerate() {
             db.by_id.insert(e.id.clone(), i);
         }
         db.mimeapps
             .defaults
             .insert("text/plain".into(), s(&["missing.desktop", "b.desktop"]));
-        let apps = compute_apps_for_mime(&db, "text/x-rust");
-        let ids: Vec<_> = apps.iter().map(|a| (a.id.as_str(), a.is_default)).collect();
-        assert_eq!(
-            ids,
-            vec![
-                ("b.desktop", true),
-                ("r.desktop", false),
-                ("a.desktop", false)
-            ]
-        );
+        // each application once, and the default is marked
+        let ids = |db: &AppDb, mime| -> String {
+            let apps = compute_apps_for_mime(db, mime, &[]);
+            let one = |a: &DesktopApp| match a.is_default {
+                true => format!("[{}]", &a.id[..1]),
+                false => a.id[..1].to_owned(),
+            };
+            apps.iter().map(one).collect::<Vec<_>>().join(" ")
+        };
+        // the one for the very type, then the user's choice for any text, if no window has it
+        assert_eq!(ids(&db, "text/x-rust"), "[r] t b a");
+        assert_eq!(ids(&db, "text/x-c"), "[b] t a");
+        // in a terminal only if there is nothing else, or by choice
+        assert_eq!(ids(&db, "a/b"), "t u");
+        let mut choose = |mime: &str, id| db.mimeapps.defaults.insert(mime.into(), s(&[id]));
+        choose("text/x-c", "t.desktop");
+        choose("a/b", "u.desktop");
+        assert_eq!(ids(&db, "text/x-c"), "[t] b a");
+        assert_eq!(ids(&db, "a/b"), "[u] t");
+        // the first one, if the user has made no choice
+        db.mimeapps.defaults.clear();
+        assert_eq!(ids(&db, "text/plain"), "[a] b");
+        // which can take an application from the list, or add one
+        let removed = HashSet::from(["a.desktop".to_owned()]);
+        db.mimeapps.removed.insert("text/plain".into(), removed);
+        db.mimeapps
+            .added
+            .insert("text/plain".into(), s(&["u.desktop"]));
+        assert_eq!(ids(&db, "text/plain"), "[b] u");
+        assert_eq!(ids(&db, "application/x-zerosize"), "[b] u");
+        assert_eq!(ids(&db, "c/d"), "");
+        // one that is in no menu, but for this very type
+        assert_eq!(ids(&db, "x/book"), "[h] z");
+        assert_eq!(ids(&db, "x/zip"), "[z]");
+        // one that other programs take, unless the user has removed it, which they don't know
+        for (removed, listed) in [("u.desktop", "[t]"), ("t.desktop", "u")] {
+            let removed = HashSet::from([removed.to_owned()]);
+            db.mimeapps.removed.insert("a/b".into(), removed);
+            lock(&db.xdg_defaults).insert("a/b".into(), Some("t.desktop".into()));
+            assert_eq!(ids(&db, "a/b"), listed);
+        }
+        db.mimeapps.removed.remove("a/b");
+        // one that was removed for a type doesn't come back for a more general one, or a later look
+        let removed = ["h.desktop", "z.desktop"].map(str::to_owned).into();
+        db.mimeapps.removed.insert("x/book".into(), removed);
+        let later = |db: &AppDb| compute_apps_for_mime(db, "x/zip", &["x/book".into()]);
+        for added in ["z.desktop", "u.desktop"] {
+            db.mimeapps.added.insert("x/zip".into(), s(&[added]));
+            let listed = if added == "z.desktop" { "" } else { "u" };
+            assert_eq!(ids(&db, "x/book"), listed);
+            assert_eq!(later(&db).len(), listed.len());
+        }
+        db.mimeapps.added.remove("x/zip");
+        // unless the user has chosen it for that one
+        db.mimeapps
+            .defaults
+            .insert("x/zip".into(), s(&["z.desktop"]));
+        assert_eq!(ids(&db, "x/book"), "[z]");
+        assert_eq!(later(&db)[0].id, "z.desktop");
+        db.mimeapps.defaults.remove("x/zip");
+        // nor what was removed for the more general one
+        let of_parent = db.mimeapps.removed.remove("x/book").unwrap();
+        db.mimeapps.removed.insert("x/zip".into(), of_parent);
+        db.mimeapps
+            .removed
+            .insert("x/book".into(), ["h.desktop".to_owned()].into());
+        lock(&db.xdg_defaults).insert("x/book".into(), Some("z.desktop".into()));
+        assert_eq!(ids(&db, "x/book"), "");
+        db.mimeapps.removed.clear();
+        // (which also counts for a later look)
+        db.mimeapps
+            .removed
+            .insert("x/zip".into(), ["u.desktop".to_owned()].into());
+        let later = compute_apps_for_mime(&db, "a/b", &["x/book".into()]);
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].id, "t.desktop");
+        db.mimeapps.removed.clear();
+        // or that other programs take, if it is one of these
+        db.names.insert("x/zip".into(), s(&["x/zip"]));
+        for (program, listed) in [("h.desktop", "[h] z"), ("a.desktop", "[z]")] {
+            lock(&db.xdg_defaults).insert("x/zip".into(), Some(program.into()));
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
+        // which can know the type only by one of its other names
+        let names = ["x/zip", "x/pack", "x/zipped"];
+        db.names.insert("x/zip".into(), s(&names));
+        for (known, listed) in [
+            ([None, None, Some("h.desktop")], "[h] z"),
+            ([None, Some("z.desktop"), Some("h.desktop")], "[z]"),
+            ([Some("z.desktop"), Some("h.desktop"), None], "[z]"),
+            ([None, None, None], "[z]"),
+        ] {
+            for (name, program) in names.into_iter().zip(known) {
+                let program = program.map(str::to_owned);
+                lock(&db.xdg_defaults).insert(name.into(), program);
+            }
+            assert_eq!(ids(&db, "x/zip"), listed);
+        }
+        // one that the user added goes before those that name the type themselves
+        db.mimeapps.added.insert("x/zip".into(), s(&["r.desktop"]));
+        assert_eq!(ids(&db, "x/zip"), "[r] z");
+        // and if there is none with a window, the one that other programs take
+        lock(&db.xdg_defaults).insert("a/b".into(), Some("u.desktop".into()));
+        assert_eq!(ids(&db, "a/b"), "[u] t");
+    }
+
+    #[test]
+    fn texts_are_told_from_other_files_with_their_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, content, text) in [
+            ("app.ts", &b"import { a } from \"b\";"[..], true),
+            ("APP.TS", b"const x = 1;", true),
+            ("new.ts", b"", true),
+            ("de.ts", b"<?xml version=\"1.0\"?>\n<!DOCTYPE TS>", false),
+            ("old.ts", b"<!DOCTYPE TS><TS>", false),
+            ("short.ts", b"\n<TS version=\"2.1\">", false),
+            ("film.ts", b"G@\0\x10\0\0\xb0\r", false),
+            ("app.mts", b"export {}", true),
+            ("film.mts", b"\0\0\0\0G@", false),
+            ("app.tsx", b"import", true),
+            ("box.tsx", b"<T,>(x: T) => x", true),
+            ("tiles.tsx", b"\n<tileset", false),
+            ("more.tsx", b"\xef\xbb\xbf<?xml", false),
+            ("go.mod", b"module example.org/a", true),
+            ("song.mod", b"title\0", false),
+            ("page.mdx", b"# Title", true),
+            ("game.mdx", b"\0", false),
+            ("id_ed25519.pub", b"ssh-ed25519 AAAA", true),
+            ("paper.pub", b"\xd0\xcf\x11\xe0", false),
+            ("server.key", b"-----BEGIN PRIVATE KEY-----", true),
+            ("talk.key", b"PK\x03\x04\0", false),
+            ("setup.ks", b"lang en_US", true),
+            ("store.ks", b"\xfe\xed\xfe\xed", false),
+            ("COPYING.LIB", b"GNU LIBRARY", true),
+            ("math.lib", b"!<arch>\n/ 0 `\n\0", false),
+            ("app.snap", b"// Jest Snapshot v1", true),
+            ("game.snap", b"hsqs\x07\0", false),
+            ("app.rc", b"#include <windows.h>", true),
+            ("menu.rc", b"<!DOCTYPE gui>", false),
+            ("list.sml", b"fun f x = x", true),
+            ("show.sml", b"<smil>", false),
+            // the desktops know what these are
+            ("table.csv", b"a,b", false),
+            ("ts", b"text", false),
+        ] {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(is_other_text(&path), text, "{name}");
+        }
+        assert!(!is_other_text(&tmp.path().join("gone.ts")));
     }
 
     #[test]
@@ -2379,7 +2743,8 @@ mod tests {
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o6644)).unwrap();
         let mut approved = ApprovedPrograms::default();
         // the confirmed file runs through its descriptor, with its own path and folder
-        let ask = |approved: &ApprovedPrograms| open_default(&app, approved, false, "").unwrap();
+        let ask =
+            |approved: &ApprovedPrograms| open_default(&app, approved, false, "", drop).unwrap();
         let asked = ask(&approved).expect("not asked");
         assert_eq!((&asked.kind, asked.enable), (&Kind::Program, true));
         run(&asked, None).unwrap();
@@ -2765,7 +3130,8 @@ mod tests {
             let text = format!("[Desktop Entry]\nType=Application\nName=Game\n{rest}");
             let path = tmp.path().join(format!("{name}.desktop"));
             std::fs::write(&path, &text).unwrap();
-            let error = open_default(&path, &ApprovedPrograms::default(), true, "").unwrap_err();
+            let error =
+                open_default(&path, &ApprovedPrograms::default(), true, "", drop).unwrap_err();
             assert!(error.contains("not responding"), "{name}: {error}");
             // It has gone since the question. (A path that didn't answer isn't asked again.)
             let path = tmp.path().join(format!("{name}-later.desktop"));
@@ -2858,8 +3224,13 @@ mod tests {
                 ("Game.desktop", None),
                 ("program", Some("./tools/kitty")),
             ] {
-                let asked =
-                    open_default(&folder.join(name), &ApprovedPrograms::default(), true, "");
+                let asked = open_default(
+                    &folder.join(name),
+                    &ApprovedPrograms::default(),
+                    true,
+                    "",
+                    drop,
+                );
                 run(&asked.unwrap().expect("not asked"), terminal).unwrap();
                 if name != "program" {
                     assert_eq!(ran().as_ref(), Some(&expected), "{name}");
@@ -2921,13 +3292,13 @@ mod tests {
             "x".repeat((1 << 20) - start.len() - end.len())
         );
         std::fs::write(&path, &text).unwrap();
-        let asked = open_default(&path, &ApprovedPrograms::default(), true, "");
+        let asked = open_default(&path, &ApprovedPrograms::default(), true, "", drop);
         assert_eq!(
             asked.unwrap().unwrap().kind,
             Kind::Launcher("touch ran".into())
         );
         std::fs::write(&path, format!("{text} and more")).unwrap();
-        let error = open_default(&path, &ApprovedPrograms::default(), true, "").unwrap_err();
+        let error = open_default(&path, &ApprovedPrograms::default(), true, "", drop).unwrap_err();
         assert!(error.contains("too large"), "{error}");
     }
 
@@ -2992,7 +3363,7 @@ mod tests {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran\n";
         std::fs::write(&path, format!("{text}Path={}\n", tmp.path().display())).unwrap();
         // it needs no mark as executable, and doesn't get one
-        let asked = open_default(&path, &ApprovedPrograms::default(), true, "");
+        let asked = open_default(&path, &ApprovedPrograms::default(), true, "", drop);
         let asked = asked.unwrap().expect("not asked");
         let command = format!("cd {} && touch ran", tmp.path().display());
         let kind = Kind::Launcher(command);
@@ -3010,7 +3381,7 @@ mod tests {
         for (agreed, asks) in [(other, true), (asked, false)] {
             let mut approved = ApprovedPrograms::default();
             approved.approve(&agreed, false);
-            let found = open_default(&path, &approved, true, "").unwrap();
+            let found = open_default(&path, &approved, true, "", drop).unwrap();
             assert_eq!(found.is_some(), asks);
         }
         assert!(written(&tmp.path().join("ran")).is_some());
@@ -3033,7 +3404,7 @@ mod tests {
             let script = dir.join(name);
             std::fs::write(&script, format!("{line}{NOTES}")).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(mode)).unwrap();
-            let asked = open_default(&script, &approved, true, "").unwrap();
+            let asked = open_default(&script, &approved, true, "", drop).unwrap();
             let asked = asked.expect(name);
             assert_eq!((&asked.kind, asked.enable), (&Kind::Script, false));
             std::thread::sleep(Duration::from_millis(100));
@@ -3050,7 +3421,7 @@ mod tests {
             // from then on without a question, if the user says so, until it changes
             let mut approved = ApprovedPrograms::default();
             approved.approve(&asked, false);
-            assert_eq!(open_default(&script, &approved, true, ""), Ok(None));
+            assert_eq!(open_default(&script, &approved, true, "", drop), Ok(None));
             assert_eq!(
                 written(&dir.join("notes")),
                 Some(expected(&script)),
@@ -3059,7 +3430,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             std::fs::write(&script, format!("{line}touch changed\n")).unwrap();
             assert!(
-                open_default(&script, &approved, true, "")
+                open_default(&script, &approved, true, "", drop)
                     .unwrap()
                     .is_some()
             );
@@ -3069,7 +3440,9 @@ mod tests {
         let script = dir.join("gone");
         std::fs::write(&script, "#!/nowhere/python9\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let asked = open_default(&script, &approved, true, "").unwrap().unwrap();
+        let asked = open_default(&script, &approved, true, "", drop)
+            .unwrap()
+            .unwrap();
         assert!(
             run(&asked, None)
                 .unwrap_err()

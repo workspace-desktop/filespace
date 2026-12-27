@@ -26,9 +26,13 @@ fn program() -> Vec<u8> {
     v
 }
 
-/// Runs the test `name` again in a process of its own, with a home folder, a terminal and an
-/// `xdg-open` for it alone. That process gets the folder.
+/// Runs the test `name` again in a process of its own, with a home folder, terminals, an `xdg-open`
+/// and applications for it alone. That process gets the folder.
 fn own_home(name: &str) -> Option<PathBuf> {
+    own_home_on("GNOME", name)
+}
+
+fn own_home_on(desktop: &str, name: &str) -> Option<PathBuf> {
     const PROFILE: &str = "COCKPIT_TEST_PROGRAMS";
     if let Some(profile) = std::env::var_os(PROFILE) {
         return Some(profile.into());
@@ -37,12 +41,28 @@ fn own_home(name: &str) -> Option<PathBuf> {
     let home = tmp.path();
     let bin = home.join("bin");
     fs::create_dir(&bin).unwrap();
+    let opened = "me=${0##*/}; printf %s \"$1\" > ~/$me.tmp; mv ~/$me.tmp ~/opened-by-$me";
     let window = "touch ~/window-of-${0##*/}; shift; echo | \"$@\"";
+    // (it takes the last line of a file without a name for its type)
+    let content = "[ -e ~/slow ] && exec sleep 9; [ \"$1\" = info ] && [ -e ~/content-type ] && \
+                   case $5 in /proc/*) echo \"standard::content-type: $(tail -n 1 $5)\" ;; \
+                   *) cat ~/content-type ;; esac";
+    let usual = "echo $3 >> ~/asked-types; [ -e ~/slow-types ] && exec sleep 9; \
+                 case $3 in text/csv|x/two|application/x-log) echo ide.desktop ;; \
+                 text/*) echo vi.desktop ;; esac";
+    // (what it prints if it fails doesn't show in its exit code)
+    // (nor does it see what another program has open)
+    let magic = "case $5 in /proc/*) ;; *) kind=$(head -c 3 \"$5\") ;; esac; \
+                 case $kind in PNG|SVG) echo image/png ;; *) echo cannot open a/b ;; esac";
     for (tool, text) in [
-        (
-            "xdg-open",
-            "printf %s \"$1\" > ~/opened.tmp; mv ~/opened.tmp ~/opened",
-        ),
+        ("xdg-open", opened),
+        ("gio", content),
+        ("xdg-mime", usual),
+        ("file", magic),
+        ("viewer", opened),
+        ("editor", opened),
+        ("ide", opened),
+        ("another", opened),
         ("terminal", window),
         ("kitty", window),
         ("unknown", window),
@@ -62,10 +82,15 @@ fn own_home(name: &str) -> Option<PathBuf> {
         .env("HOME", home)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("TERMINAL", "terminal")
+        .env("XDG_CURRENT_DESKTOP", desktop)
+        .env_remove("DESKTOP_SESSION")
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("XDG_STATE_HOME", home.join("state"))
+        // (no applications but those of a test)
+        .env("XDG_DATA_DIRS", home.join("none"))
+        .env("XDG_CONFIG_DIRS", home.join("none"))
         .env("COCKPIT_CONFIG_DIR", home.join("config/cockpit"))
         .status()
         .unwrap();
@@ -174,13 +199,14 @@ fn a_compiled_program_runs_once_the_user_agrees() {
 
 #[test]
 fn a_script_is_run_or_opened() {
-    let Some(home) = own_home("a_script_is_run_or_opened") else {
+    // (Cockpit looks for the application itself there)
+    let Some(home) = own_home_on("sway", "a_script_is_run_or_opened") else {
         return;
     };
     let dir = home.join("Scripts");
     fs::create_dir(&dir).unwrap();
     let (script, ran) = (dir.join("backup.sh"), dir.join("ran"));
-    let opened = home.join("opened");
+    let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
     // (the window comes first)
     let has_run =
         || arrives(&ran).map(|_| fs::remove_file(home.join("window-of-terminal")).is_ok());
@@ -190,14 +216,41 @@ fn a_script_is_run_or_opened() {
     let ctx = egui::Context::default();
     let mut app = CockpitApp::new_with_context(ctx.clone(), Some(dir.clone()), false);
 
-    // a click on “Open” leaves it to the desktop
     app.open_file(&script, true);
     let (file, terminal, remember) = asked(&mut app).expect("no question");
     assert_eq!((terminal, remember), (Some(true), false));
     std::thread::sleep(Duration::from_millis(100));
-    assert!(!ran.exists() && !opened.exists(), "before the answer");
-    app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
-    assert_eq!(arrives(&opened), name);
+    assert!(!ran.exists(), "ran before the answer");
+
+    // “Open” opens it in what the user has for scripts, or else in the text editor, and notices
+    // each change of that
+    let (apps, mime) = (home.join("data/applications"), home.join("data/mime"));
+    fs::create_dir_all(apps.join("own")).unwrap();
+    fs::create_dir(&mime).unwrap();
+    let list =
+        |defaults: &str| format!("[Default Applications]\n{defaults}text/plain=editor.desktop\n");
+    let entry = |by: &str| format!("[Desktop Entry]\nType=Application\nName={by}\nExec={by} %f\n");
+    let choice = home.join("config/mimeapps.list");
+    let (editor, ide) = (apps.join("editor.desktop"), apps.join("ide.desktop"));
+    let chosen = "text/x-shellscript=own-new.desktop;ide.desktop\n";
+    fs::write(&choice, list(chosen)).unwrap();
+    for (changed, text, by) in [
+        (&editor, entry("editor"), "editor"),
+        // (the type has another name)
+        (&ide, entry("ide"), "editor"),
+        (
+            &mime.join("aliases"),
+            "text/x-sh text/x-shellscript\n".into(),
+            "ide",
+        ),
+        (&ide, entry("editor"), "editor"),
+        (&apps.join("own/new.desktop"), entry("ide"), "ide"),
+        (&choice, list(""), "editor"),
+    ] {
+        fs::write(changed, text).unwrap();
+        app.execute(&ctx, crate::ui::dialogs::open_instead(&file));
+        assert_eq!(opened(by), name, "{by}, {}", changed.display());
+    }
 
     // “Run” runs it, in a window or without, and only this time
     for terminal in [true, false] {
@@ -231,13 +284,17 @@ fn a_script_is_run_or_opened() {
     }
 
     // several files are opened to look at them, and all are if the user doesn't want the question
-    app.open_file(&script, false);
-    assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    let other = dir.join("tool.tcl"); // (its type is not one of text)
+    fs::copy(&script, &other).unwrap();
+    for script in [&script, &other] {
+        app.open_file(script, false);
+        assert!(asked(&mut app).is_none());
+        assert_eq!(opened("editor").as_deref(), script.to_str());
+    }
     app.cfg.ask_scripts = false;
     app.open_file(&script, true);
     assert!(asked(&mut app).is_none());
-    assert_eq!(arrives(&opened), name);
+    assert_eq!(opened("editor"), name);
     assert!(!ran.exists() && app.toasts.is_empty());
     app.cfg.ask_scripts = true;
 
@@ -315,6 +372,195 @@ fn a_script_is_run_or_opened() {
 }
 
 #[test]
+fn files_open_in_their_application_on_every_desktop() {
+    // (Cockpit looks for the application itself where `xdg-open` can't)
+    let desktops = [
+        ("Workspace", true),
+        ("sway", true),
+        ("COSMIC", true),
+        ("COSMIC:GNOME", true),
+        ("", true),
+        ("GNOME", false),
+        ("ubuntu:GNOME", false),
+        ("KDE", false),
+        ("XFCE", false),
+        ("X-Cinnamon", false),
+        ("MATE", false),
+        ("LXQt", false),
+    ];
+    let name = "files_open_in_their_application_on_every_desktop";
+    let Some(home) = desktops.iter().find_map(|(on, _)| own_home_on(on, name)) else {
+        return;
+    };
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap();
+    let own = desktops.contains(&(&*desktop, true));
+    let apps = home.join("data/applications");
+    fs::create_dir_all(&apps).unwrap();
+    for (name, more) in [
+        ("editor", ""),
+        (
+            "ide",
+            "MimeType=text/csv;text/x-log;text/vnd.trolltech.linguist;x/two;\n",
+        ),
+        (
+            "another",
+            "MimeType=text/csv;application/x-log;text/x-diary;x/note;x/one;x/right;image/x-old;\n",
+        ),
+        ("vi", "MimeType=text/rust;text/x-log;\nTerminal=true\n"),
+        ("viewer", "MimeType=image/png;image/x-old;\n"),
+    ] {
+        let entry = format!("[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\n");
+        fs::write(apps.join(format!("{name}.desktop")), entry + more).unwrap();
+    }
+    let list = "[Default Applications]\ntext/plain=editor.desktop\nx/diary=ide.desktop\n\
+                text/x-python3=ide.desktop\n[Removed Associations]\nx/old=another.desktop\n";
+    fs::write(apps.join("mimeapps.list"), list).unwrap();
+    let (mime, names) = (
+        home.join("data/mime"),
+        "x/diary text/x-diary\nx/note text/x-note\napplication/x-log text/x-log\n\
+         x/one x/real\nx/two x/real\nx/left x/right\nx/right x/left\n",
+    );
+    fs::create_dir(&mime).unwrap();
+    fs::write(mime.join("aliases"), names).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx, Some(home.clone()), false);
+
+    // (scripts open, too, without the question)
+    app.cfg.ask_scripts = false;
+    let file = |name: &str, content: &str| {
+        let path = home.join(name);
+        fs::write(&path, content).unwrap();
+        if content.starts_with("#!") {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    };
+    let pair = file("pair", "one");
+    let files = [
+        // the usual editor instead of the one for the terminal, which says that it is for this
+        (file("main.rs", "fn"), "text/rust", "editor"),
+        // of several, the one that other programs take, or else the first
+        (file("table", "a,b"), "text/csv", "ide"),
+        (file("log", "one"), "text/x-log", "another"),
+        // TypeScript, and the translation that the desktops take it for
+        (
+            file("app.ts", "import"),
+            "text/vnd.trolltech.linguist",
+            "editor",
+        ),
+        (file("de.ts", "<?xml"), "text/vnd.trolltech.linguist", "ide"),
+        // the user or the application calls the type by its other name
+        (file("diary", "one"), "text/x-diary", "ide"),
+        (file("note", "one"), "text/x-note", "another"),
+        (pair.clone(), "x/real", "ide"),
+        (file("key", "one"), "x/left", "another"),
+        (file("tool", "#!python3"), "text/x-python3", "ide"),
+        // copies and scripts with a name for which there is no application: by what is in them
+        (
+            file("notes.bak", "text/plain"),
+            "application/x-trash",
+            "editor",
+        ),
+        (file("table~", "text/csv"), "application/x-trash", "ide"),
+        (
+            file("setup.bin", "#!sh\ntext/x-sh"),
+            "application/octet-stream",
+            "editor",
+        ),
+        // (not with one that the user has removed for the first type)
+        (file("photo.old", "image/x-old"), "x/old", "viewer"),
+        // a text with a type of its own, for which there is no application
+        (file("level", "[gd_scene]\nx/scene"), "x/scene", "editor"),
+        // known by its name or its first line, without `gio`
+        (file("notes.txt", ""), "", "editor"),
+        (file("update.bin", "#!sh\n\0"), "", "editor"),
+        // or by what `file` says about it
+        (file("photo", "PNG\0"), "", "viewer"),
+        (file("photo.png~", "PNG\0"), "", "viewer"),
+        // (also if there is no application for its name)
+        (file("photo.tgz", "PNG\0"), "", "viewer"),
+        // (which knows more kinds of text)
+        (file("drawing", "SVG"), "", "viewer"),
+    ];
+    let model = file("model.xyz", "\0");
+    let content_type = home.join("content-type");
+    let opened = |by: &str| arrives(&home.join(format!("opened-by-{by}")));
+    for (path, content, by) in &files {
+        let info = format!("uri: file:///\n  standard::content-type: {content}\n");
+        let _ = fs::remove_file(&content_type);
+        if !content.is_empty() {
+            fs::write(&content_type, info).unwrap();
+        }
+        app.open_file(path, true);
+        let by = if own { by } else { "xdg-open" };
+        assert_eq!(opened(by).as_deref(), path.to_str(), "{by}, {desktop}");
+    }
+    // (`xdg-mime` takes its time. If there are several, it only gets the names that they use.)
+    let asked = fs::read_to_string(home.join("asked-types")).unwrap_or_default();
+    let several = ["text/csv", "text/x-log", "x/one", "x/two"];
+    let none = [
+        "application/x-trash",
+        "application/octet-stream",
+        "x/old",
+        "x/scene",
+        "application/x-compressed",
+    ];
+    let expected = [several.as_slice(), &none].concat();
+    let expected = if own { expected } else { vec![] };
+    assert_eq!(asked.lines().collect::<Vec<_>>(), expected, "{desktop}");
+    // If it has no answer in time for one name, it isn't asked for the others. (One of the desktops
+    // is enough for what takes its time.)
+    if desktop == "Workspace" {
+        fs::write(home.join("slow-types"), "").unwrap();
+        fs::write(&content_type, "standard::content-type: x/real\n").unwrap();
+        // (what is known is read again)
+        fs::write(mime.join("aliases"), names).unwrap();
+        app.open_file(&pair, true);
+        assert_eq!(opened("another").as_deref(), pair.to_str());
+        let more = fs::read_to_string(home.join("asked-types")).unwrap();
+        assert_eq!(more.strip_prefix(&asked), Some("x/one\n"));
+        fs::remove_file(&content_type).unwrap();
+    }
+    // Without an application for it, the user chooses one. Several files at once just say so.
+    for alone in [true, false] {
+        app.open_file(&model, alone);
+        if !own {
+            assert_eq!(opened("xdg-open").as_deref(), model.to_str());
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            app.next_prompt();
+            if !own || app.popup.is_some() || !app.toasts.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let chooses = match app.popup.take() {
+            Some(Popup::Dialog(Dialog::OpenWith {
+                paths, show_all, ..
+            })) => paths == [model.clone()] && show_all,
+            _ => false,
+        };
+        assert_eq!(chooses, own && alone, "{desktop}");
+        assert_eq!(app.toasts.len(), usize::from(own && !alone), "{desktop}");
+        app.toasts.clear();
+    }
+    // The window doesn't wait for the programs that are asked.
+    if own && desktop != "Workspace" {
+        return;
+    }
+    fs::write(home.join("slow"), "").unwrap();
+    let quick = (0..3).any(|_| {
+        let start = Instant::now();
+        app.open_file(&files[0].0, true);
+        let took = start.elapsed();
+        assert!(opened(if own { "editor" } else { "xdg-open" }).is_some());
+        took < Duration::from_millis(500)
+    });
+    assert!(quick, "{desktop}");
+}
+
+#[test]
 fn a_launcher_starts_its_program() {
     let Some(home) = own_home("a_launcher_starts_its_program") else {
         return;
@@ -322,7 +568,10 @@ fn a_launcher_starts_its_program() {
     let dir = home.join("Desktop");
     fs::create_dir(&dir).unwrap();
     let (launcher, ran) = (dir.join("Game.desktop"), dir.join("ran"));
-    let (opened, window) = (home.join("opened"), home.join("window-of-terminal"));
+    let (opened, window) = (
+        home.join("opened-by-xdg-open"),
+        home.join("window-of-terminal"),
+    );
     let write = |more: &str| {
         let text = "[Desktop Entry]\nType=Application\nName=Game\nExec=touch ran %U\n";
         fs::write(&launcher, format!("{text}Path={}\n{more}", dir.display())).unwrap();
