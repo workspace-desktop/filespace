@@ -14,6 +14,7 @@ pub mod file_icon;
 pub(crate) mod file_labels;
 pub mod folder_icon;
 pub mod folder_preview;
+pub mod glass;
 pub mod goto;
 pub mod icons;
 pub mod inspector;

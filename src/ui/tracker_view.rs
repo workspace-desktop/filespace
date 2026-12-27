@@ -475,7 +475,7 @@ pub fn pattern(
             // Channel headers: number, level meter, click to mute.
             let head =
                 Rect::from_min_size(pos2(clip.left(), rect.top()), vec2(clip.width(), header_h));
-            painter.rect_filled(head, 0.0, t.surface);
+            painter.rect_filled(head, 0.0, crate::ui::chrome::header_bg(t));
             painter.hline(
                 head.x_range(),
                 head.bottom() - 0.5,
@@ -592,14 +592,16 @@ pub fn pattern(
                 actions.seek = Some(target);
             }
         }
-        ui.painter().rect_filled(rect, 4.0, fill);
+        ui.painter().rect_filled(rect, t.round(4.0), fill);
         let text = match pattern {
             Some(pattern) => format!("{pattern:0width$}"),
             None => "--".into(),
         };
         let color = if playing {
             // The accent is a mid-tone in every built-in theme: pick the readable ink.
-            if t.accent.intensity() > 0.55 {
+            if t.parts.is_some() {
+                t.on_accent
+            } else if t.accent.intensity() > 0.55 {
                 Color32::from_rgb(0x1c, 0x0f, 0x06)
             } else {
                 Color32::WHITE

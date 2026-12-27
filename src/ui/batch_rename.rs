@@ -874,7 +874,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
             ui.push_id(("step", i), |ui| {
                 egui::Frame::new()
                     .fill(theme.surface)
-                    .corner_radius(4)
+                    .corner_radius(theme.round(4.0))
                     .inner_margin(egui::Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -1061,7 +1061,7 @@ pub fn show(ctx: &egui::Context, state: &mut BatchRenameState, sh: &mut Shared) 
                         "Rename {changed} item{}",
                         if changed == 1 { "" } else { "s" }
                     ))
-                    .color(egui::Color32::WHITE),
+                    .color(theme.on_accent),
                 )
                 .fill(theme.accent)
                 .min_size(vec2(110.0, 26.0));

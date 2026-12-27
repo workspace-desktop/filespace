@@ -11,7 +11,9 @@ use crate::model::{GroupBy, ScanState, SortKey, ViewMode};
 use crate::ui::chrome::{self, BUTTON};
 use crate::ui::views::{self, ViewEnv};
 use crate::ui::{
-    FileDrag, Shared, TabDrag, Theme, context_menu, icons,
+    FileDrag, Shared, TabDrag, Theme, context_menu,
+    dialogs::accent_button,
+    glass, icons,
     menu::{self, Row},
 };
 use crate::workspace::{Destination, Panel, Tab};
@@ -98,11 +100,11 @@ pub fn show(
     base.set_clip_rect(rect.intersect(base.clip_rect()));
     let ctx = base.ctx().clone();
     let painter = base.painter().clone();
-    let hdr_bg = chrome::header_bg(theme);
-    painter.rect_filled(strip, chrome::corners(&ctx, strip), hdr_bg);
-    painter.rect_filled(header, 0.0, hdr_bg);
+    let title_bg = chrome::title_bg(theme);
+    painter.rect_filled(strip, chrome::corners(&ctx, strip), title_bg);
+    painter.rect_filled(header, 0.0, chrome::header_bg(theme));
     painter.rect_filled(content, chrome::corners(&ctx, content), theme.bg);
-    painter.rect_filled(footer, chrome::corners(&ctx, footer), theme.surface);
+    painter.rect_filled(footer, chrome::corners(&ctx, footer), title_bg);
     painter.hline(
         header.x_range(),
         header.bottom() - 0.5,
@@ -116,9 +118,10 @@ pub fn show(
     let tabs_area = header_edges(&mut base, sh, role, strip);
 
     let mut ui = base.new_child(UiBuilder::new().max_rect(rect).id_salt(("panel", pid)));
-    if !focused {
-        ui.multiply_opacity(sh.cfg.inactive_panel_opacity.clamp(0.25, 1.0));
-    }
+    let dimmed = (!focused).then(|| {
+        let opacity = sh.cfg.inactive_panel_opacity.clamp(0.25, 1.0);
+        glass::Dimmed::start(&mut ui, opacity)
+    });
 
     tab_strip(&mut ui, panel, sh, focused, role, strip, tabs_area);
 
@@ -182,6 +185,9 @@ pub fn show(
         );
     }
     footer_bar(&mut ui, tab, sh, controls, focused);
+    if let Some(dimmed) = dimmed {
+        dimmed.finish(&ui);
+    }
     views::paint_drag_preview(ui.ctx(), theme, sh.cfg.drop_action, pid);
     drop(ui);
     drop(base);
@@ -242,11 +248,11 @@ fn icon_btn(
     let p = ui.painter();
     let pressed = resp.is_pointer_button_down_on();
     if active {
-        p.rect_filled(rect, 6.0, theme.accent.gamma_multiply(0.18));
+        p.rect_filled(rect, theme.round(6.0), theme.accent.gamma_multiply(0.18));
     } else if let Some(c) =
         chrome::button_fill(theme, enabled && resp.hovered(), enabled && pressed)
     {
-        p.rect_filled(rect, 6.0, c);
+        p.rect_filled(rect, theme.round(6.0), c);
     }
     let color = if !enabled {
         theme.text_dim.gamma_multiply(0.45)
@@ -472,7 +478,7 @@ fn tab_strip(
         }
         let p = ui.painter();
         if focused && !role.window {
-            p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.06));
+            p.rect_filled(r, theme.round(8.0), theme.text.gamma_multiply(0.06));
         }
         tab_drop_target(ui, sh, pid, t, r, file_drag.as_deref(), &mods);
         let p = ui.painter();
@@ -576,13 +582,10 @@ fn tab_strip(
                     }
                     let p = ui.painter();
                     if is_active {
-                        p.rect_filled(
-                            r,
-                            8.0,
-                            theme.text.gamma_multiply(if focused { 0.12 } else { 0.08 }),
-                        );
+                        let strength = if focused { 0.12 } else { 0.08 };
+                        chrome::paint_button(ui, theme, r, 8.0, strength, &resp);
                     } else if tab_hovered {
-                        p.rect_filled(r, 8.0, theme.text.gamma_multiply(0.05));
+                        p.rect_filled(r, theme.round(8.0), theme.text.gamma_multiply(0.05));
                     } else if i + 1 != active && i + 1 < n {
                         p.vline(
                             r.right() + 2.0,
@@ -784,7 +787,7 @@ fn tab_strip(
             let r = Rect::from_min_size(p + vec2(12.0, 8.0), g.size() + vec2(20.0, 12.0));
             painter.rect(
                 r,
-                8.0,
+                theme.round(8.0),
                 theme.popup,
                 Stroke::new(1.0, theme.accent),
                 StrokeKind::Inside,
@@ -974,7 +977,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
         } else {
             0.09
         };
-        p.rect_filled(view_r, 8.0, theme.text.gamma_multiply(k));
+        chrome::paint_button(ui, theme, view_r, 8.0, k, &vb);
         p.text(
             pos2(view_r.left() + 20.0, cy),
             Align2::CENTER_CENTER,
@@ -1005,7 +1008,7 @@ fn header_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect) {
     {
         let p = ui.painter();
         if let Some(c) = chrome::button_fill(theme, sb.hovered(), sb.is_pointer_button_down_on()) {
-            p.rect_filled(star_r, 6.0, c);
+            p.rect_filled(star_r, theme.round(6.0), c);
         }
         let (font, color) = if bookmarked {
             (FontId::new(16.0, icons::fill_family()), theme.accent)
@@ -1083,8 +1086,9 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     let tid = tab.id;
     if let Some((mut text, first)) = tab.location_edit.take() {
         let id = Id::new(("location-text", tid));
-        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut response = egui::TextEdit::singleline(&mut text)
+        let waits = views::behind_dialog(ui);
+        let escape = !waits && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let response = egui::TextEdit::singleline(&mut text)
             .id(id)
             .vertical_align(Align::Center)
             .margin(vec2(10., 0.))
@@ -1092,21 +1096,17 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
             .min_size(area.size())
             .show(&mut ui.new_child(UiBuilder::new().max_rect(area)));
         if first {
-            response.response.request_focus();
-            response.state.cursor.set_char_range(Some(CCursorRange::two(
-                CCursor::new(0),
-                CCursor::new(text.chars().count()),
-            )));
-            response.state.store(ui.ctx(), id);
+            let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+            views::give_keyboard(ui, id, all);
         }
-        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = !waits && ui.input(|i| i.key_pressed(Key::Enter));
         if enter {
             response.response.request_focus();
         }
         if escape {
             response.response.surrender_focus();
         }
-        if !escape && (first || !response.response.clicked_elsewhere()) {
+        if !escape && (first || waits || !response.response.clicked_elsewhere()) {
             tab.location_edit = Some((text.clone(), false));
             if enter && let Some(address) = crate::fs::web::Address::parse(&text) {
                 tab.location_edit = None;
@@ -1139,13 +1139,11 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
     }
     // Empty field background starts inline editing by default.
     let bg = ui.interact(area, Id::new(("crumbs_bg", tid)), Sense::click());
-    ui.painter().rect_filled(
-        area,
-        8.0,
-        theme
-            .text
-            .gamma_multiply(if bg.hovered() { 0.08 } else { 0.06 }),
-    );
+    let strength = if bg.hovered() { 0.08 } else { 0.06 };
+    let fill = theme.text.gamma_multiply(strength);
+    let (fill, border) = chrome::field(theme, fill, Stroke::NONE);
+    ui.painter()
+        .rect(area, theme.round(8.0), fill, border, StrokeKind::Inside);
     if bg.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
     }
@@ -1235,7 +1233,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
                 let er = Rect::from_min_size(pos2(x, inner.top()), vec2(30.0, inner.height()));
                 let resp = ui.interact(er, Id::new(("crumb_ell", tid)), Sense::click());
                 if resp.hovered() {
-                    painter.rect_filled(er, 6.0, theme.text.gamma_multiply(0.10));
+                    painter.rect_filled(er, theme.round(6.0), theme.text.gamma_multiply(0.10));
                 }
                 painter.text(
                     er.center(),
@@ -1273,7 +1271,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         if drop_ok {
             painter.rect(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme.accent.gamma_multiply(0.25),
                 Stroke::new(1.0, theme.accent),
                 StrokeKind::Inside,
@@ -1284,7 +1282,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         } else if last {
             painter.rect_filled(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme
                     .text
                     .gamma_multiply(if resp.hovered() { 0.12 } else { 0.08 }),
@@ -1292,7 +1290,7 @@ fn breadcrumbs(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, area: Rect) {
         } else if resp.hovered() {
             painter.rect_filled(
                 r,
-                6.0,
+                theme.round(6.0),
                 theme
                     .text
                     .gamma_multiply(if resp.is_pointer_button_down_on() {
@@ -1485,7 +1483,11 @@ pub(crate) fn segmented(
     let radius = if compact { 6. } else { 7. };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter().clone();
-    p.rect_filled(rect, radius + 2., theme.text.gamma_multiply(0.07));
+    p.rect_filled(
+        rect,
+        theme.round(radius + 2.0),
+        theme.text.gamma_multiply(0.07),
+    );
     let n = items.len().max(1) as f32;
     let w = ((rect.width() - 6.0) / n).max(1.0);
     let font = body_font(ui);
@@ -1516,14 +1518,14 @@ pub(crate) fn segmented(
             resp
         };
         if sel && enabled {
-            p.rect_filled(r, radius, theme.accent);
+            p.rect_filled(r, theme.round(radius), theme.accent);
         } else if enabled && resp.hovered() {
-            p.rect_filled(r, radius, theme.text.gamma_multiply(0.08));
+            p.rect_filled(r, theme.round(radius), theme.text.gamma_multiply(0.08));
         }
         if enabled && resp.has_focus() {
             p.rect_stroke(
                 r,
-                6.0,
+                theme.round(6.0),
                 Stroke::new(1.5, theme.cursor),
                 egui::StrokeKind::Inside,
             );
@@ -1532,12 +1534,10 @@ pub(crate) fn segmented(
             theme
                 .text_dim
                 .gamma_multiply(if compact { 0.55 } else { 0.7 })
+        } else if sel && compact {
+            theme.accent_label()
         } else if sel {
-            if compact {
-                theme.selection_text
-            } else {
-                Color32::WHITE
-            }
+            theme.on_accent
         } else {
             theme.text
         };
@@ -1586,7 +1586,7 @@ fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool
     let resp = ui.interact(r, id, Sense::click());
     let p = ui.painter();
     if resp.hovered() {
-        p.rect_filled(r, 6.0, theme.text.gamma_multiply(0.07));
+        p.rect_filled(r, theme.round(6.0), theme.text.gamma_multiply(0.07));
     }
     p.text(
         pos2(r.left() + 8.0, r.center().y),
@@ -1598,14 +1598,8 @@ fn switch_row(ui: &mut Ui, theme: &Theme, id: Id, on: bool, label: &str) -> bool
     let track =
         Rect::from_center_size(pos2(r.right() - 8.0 - 21.0, r.center().y), vec2(42.0, 24.0));
     let t = ui.ctx().animate_bool(id.with("anim"), on);
-    let bg = if on {
-        theme.accent
-    } else {
-        theme.text.gamma_multiply(0.18)
-    };
-    p.rect_filled(track, 12.0, bg);
-    let knob_x = egui::lerp(track.left() + 12.0..=track.right() - 12.0, t);
-    p.circle_filled(pos2(knob_x, track.center().y), 9.0, Color32::WHITE);
+    let off = theme.text.gamma_multiply(0.18);
+    chrome::paint_switch(ui, theme, track, (on, t), off, 3.0);
     resp.clicked()
 }
 
@@ -1618,8 +1612,7 @@ fn small_button(ui: &mut Ui, theme: &Theme, rect: Rect, id: Id, glyph: &str) -> 
     } else {
         0.07
     };
-    ui.painter()
-        .rect_filled(rect, 6.0, theme.text.gamma_multiply(k));
+    chrome::paint_button(ui, theme, rect, 6.0, k, &resp);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1851,6 +1844,8 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().slider_width = slider_r.width();
+                // (not that of the rows)
+                ui.visuals_mut().selection.bg_fill = theme.chosen_text();
                 ui.add(
                     egui::Slider::new(&mut z, 16.0..=256.0)
                         .logarithmic(true)
@@ -1919,8 +1914,7 @@ fn view_popover(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared) {
         } else {
             0.07
         };
-        ui.painter()
-            .rect_filled(r, 6.0, theme.text.gamma_multiply(k));
+        chrome::paint_button(ui, theme, r, 6.0, k, &resp);
         let g = ui.painter().layout_job(views::details::plain_job(
             label,
             theme.text,
@@ -2086,21 +2080,8 @@ fn empty_state(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEnv, rect:
             || !tab.query.show_folders)
     {
         let br = Rect::from_center_size(center + vec2(0.0, 90.0), vec2(120.0, 26.0));
-        let resp = ui.interact(br, Id::new(("clear_filters", tab.id)), Sense::click());
-        let fill = if resp.hovered() {
-            theme.accent
-        } else {
-            theme.accent.gamma_multiply(0.8)
-        };
-        ui.painter().rect_filled(br, 5.0, fill);
-        ui.painter().text(
-            br.center(),
-            Align2::CENTER_CENTER,
-            "Clear filters",
-            FontId::proportional(12.5),
-            Color32::WHITE,
-        );
-        if resp.clicked() {
+        let button = accent_button("Clear filters", theme.accent, theme.on_accent);
+        if ui.place(br, button).clicked() {
             sh.run(CommandId::ClearFilter);
         }
     }
@@ -2120,20 +2101,15 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     let fbox = Rect::from_min_size(pos2(rect.left() + 8.0, cy - 14.0), vec2(box_w, 28.0));
     let fid = Id::new(("filter", tid));
     let has_focus = ui.ctx().memory(|m| m.has_focus(fid));
-    ui.painter().rect(
-        fbox,
-        8.0,
-        theme.bg,
-        Stroke::new(
-            1.0,
-            if has_focus {
-                theme.accent
-            } else {
-                theme.separator
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    let (fill, border) = chrome::field(theme, theme.bg, Stroke::new(1.0, theme.separator));
+    let border = match &theme.parts {
+        _ if !has_focus => border,
+        // that of egui's own fields, which the theme has a look for
+        Some(_) => ui.visuals().selection.stroke,
+        None => Stroke::new(1.0, theme.accent),
+    };
+    ui.painter()
+        .rect(fbox, theme.round(8.0), fill, border, StrokeKind::Inside);
     let active_filter = !tab.query.text.is_empty();
     ui.painter().text(
         pos2(fbox.left() + 15.0, cy),
@@ -2148,12 +2124,8 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
     );
     if tab.focus_filter {
         tab.focus_filter = false;
-        let end = tab.query.text.chars().count();
-        let mut st = egui::TextEdit::load_state(ui.ctx(), fid).unwrap_or_default();
-        st.cursor
-            .set_char_range(Some(CCursorRange::one(CCursor::new(end))));
-        egui::TextEdit::store_state(ui.ctx(), fid, st);
-        ui.ctx().memory_mut(|m| m.request_focus(fid));
+        let end = CCursor::new(tab.query.text.chars().count());
+        views::give_keyboard(ui, fid, CCursorRange::one(end));
     }
     // Down arrow leaves the filter for the list
     let mut to_list = false;
@@ -2196,7 +2168,7 @@ fn footer_bar(ui: &mut Ui, tab: &mut Tab, sh: &mut Shared, rect: Rect, focused: 
         tab.visible_dirty = true;
         tab.scroll_to_cursor = true;
     }
-    if resp.lost_focus() {
+    if views::lost_keyboard(ui, &resp) {
         let (esc, enter) = ui.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
         if esc && !tab.query.text.is_empty() {
             tab.query.text.clear();
@@ -2569,6 +2541,7 @@ fn type_popup(ui: &mut Ui, tab: &mut Tab, sh: &Shared) {
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
+            menu::flat_rows(ui);
             if tab.visible.type_counts.is_empty() {
                 ui.label(RichText::new("No types in this folder").color(theme.text_dim));
             }

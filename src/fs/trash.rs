@@ -86,16 +86,19 @@ fn record_paths(
     let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
     let mut out = Vec::new();
     for folder in trash_folders(home_trash(), &mounts, uid(), all_paths, unknown) {
-        for ent in fs::read_dir(folder.join("info")).into_iter().flatten() {
-            let Ok(info) = ent.map(|e| e.path()) else {
-                continue;
-            };
-            if info.extension().is_some_and(|e| e == "trashinfo") {
-                out.push((folder.clone(), info));
-            }
-        }
+        out.extend(records_in(&folder).map(|info| (folder.clone(), info)));
     }
     Ok(out)
+}
+
+/// The `.trashinfo` files in the trash folder `trash`.
+fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> {
+    let all = fs::read_dir(trash.join("info")).into_iter().flatten();
+    all.filter_map(|e| Some(e.ok()?.path())).filter(|info| {
+        // (the item of one called `...trashinfo` would be the trash folder itself)
+        info.extension().is_some_and(|e| e == "trashinfo")
+            && info.file_stem().is_some_and(|s| s != "." && s != "..")
+    })
 }
 
 /// Restore `items` to their original locations. Nothing is ever overwritten: an item whose
@@ -396,18 +399,29 @@ fn volume_trash(topdir: &Path, uid: u32) -> Result<PathBuf, String> {
     if let Some(t) = existing_volume_trash(topdir, uid)? {
         return Ok(t);
     }
+    // What is put into it can be what fills the drive: so it is found out before that whether it is
+    // the user's ([`is_ours`]).
+    let create = |new: &Path| -> io::Result<()> {
+        fs::DirBuilder::new().mode(0o700).create(new)?;
+        let ours = is_ours(new, uid);
+        if !matches!(ours, Ok(true)) {
+            let _ = fs::remove_dir(new);
+        }
+        ours?
+            .then_some(())
+            .ok_or_else(|| ErrorKind::PermissionDenied.into())
+    };
     let is_there =
         |t: &Path| existing_volume_trash(topdir, uid).is_ok_and(|now| now.as_deref() == Some(t));
     if let Some(mine) = shared_trash(topdir).map(|admin| admin.join(uid.to_string())) {
-        let created = fs::DirBuilder::new().mode(0o700).create(&mine);
         // (or another program created it in the meantime)
-        if created.is_ok() || is_there(&mine) {
+        if create(&mine).is_ok() || is_there(&mine) {
             return Ok(mine);
         }
     }
     let own = topdir.join(format!(".Trash-{uid}"));
     let unusable = |why: String| Err(format!("{NO_TRASH_ON_DRIVE} ({why})"));
-    match fs::DirBuilder::new().mode(0o700).create(&own) {
+    match create(&own) {
         Ok(()) => Ok(own),
         // (another program created it in the meantime)
         Err(e) if e.kind() == ErrorKind::AlreadyExists && is_there(&own) => Ok(own),
@@ -964,6 +978,21 @@ mod tests {
                 vol.join(format!(".Trash-{me}"))
             };
             let mounts = [vol.clone(), PathBuf::from("/")];
+            let folders =
+                |unknown: &mut Vec<String>| trash_folders(None, &mounts, me, false, unknown);
+            let full = |now: bool| {
+                let mut all = super::super::ops::FULL.lock();
+                all.retain(|dir| *dir != trash);
+                all.extend(now.then(|| trash.clone()));
+            };
+            // nothing is put into a new one that would not be found again
+            if !shared {
+                fs::write(vol.join("a"), "a").unwrap();
+                full(true);
+                put_with(&vol.join("a"), &home, &mounts, me).unwrap_err();
+                assert!(vol.join("a").exists() && !trash.exists());
+                full(false);
+            }
             // the second one finds the folder that the first one has made
             for name in ["a", "b"] {
                 fs::write(vol.join(name), name).unwrap();
@@ -973,10 +1002,12 @@ mod tests {
                     fs::read_to_string(trash.join("files").join(name)).unwrap(),
                     name
                 );
+                // (also if that has filled the drive)
+                full(true);
+                assert_eq!(folders(&mut vec![]), std::slice::from_ref(&trash));
+                full(false);
             }
             // so do Undo and Empty Trash
-            let folders =
-                |unknown: &mut Vec<String>| trash_folders(None, &mounts, me, false, unknown);
             assert_eq!(folders(&mut vec![]), std::slice::from_ref(&trash));
             // and what tells who the owner is doesn't stay there
             assert_eq!(fs::read_dir(&trash).unwrap().count(), 2);
@@ -986,7 +1017,7 @@ mod tests {
             fs::set_permissions(&trash, fs::Permissions::from_mode(0o700)).unwrap();
             // On a full drive it can't be told either: this one is known to be the user's.
             let mut unknown = vec![];
-            super::super::ops::FULL.lock().push(trash.clone());
+            full(true);
             assert_eq!(folders(&mut unknown), std::slice::from_ref(&trash));
             assert!(unknown.is_empty());
             // (one that isn't known is told, and not used)
@@ -1017,6 +1048,13 @@ mod tests {
             "[Trash Info]\nPath=docs/a%20b.txt\nDeletionDate=2023-12-31T23:59:58\n",
         )
         .unwrap();
+        // (these are not about an item in there, but about the folders)
+        for odd in ["..", "."] {
+            let info = root.join(format!("info/{odd}.trashinfo"));
+            fs::write(info, "[Trash Info]\nPath=x\n").unwrap();
+        }
+        let infos: Vec<PathBuf> = records_in(&root).collect();
+        assert_eq!(infos, [root.join("info/a b.txt.trashinfo")]);
         fs::create_dir_all(root.join("files/dir/inner/locked")).unwrap();
         fs::set_permissions(
             root.join("files/dir/inner/locked"),

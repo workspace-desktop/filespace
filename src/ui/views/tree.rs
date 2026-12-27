@@ -167,7 +167,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
                     ui,
                     tab,
                     e,
-                    (rect.shrink2(vec2(4.0, 1.0)), 6.0),
+                    (rect.shrink2(vec2(4.0, 1.0)), theme.round(6.0)),
                     look,
                     env.focused,
                     theme,

@@ -108,6 +108,8 @@ pub struct Config {
     /// Name of the color scheme (see theme.rs).
     pub dark_scheme: String,
     pub light_scheme: String,
+    /// On the Workspace desktop, the System scheme takes its theme.
+    pub match_workspace: bool,
     /// Which folder icon the file views draw.
     #[serde(deserialize_with = "known_or_default")]
     pub folder_icons: crate::ui::folder_icon::FolderIcons,
@@ -225,6 +227,7 @@ impl Default for Config {
             theme: ThemeChoice::FollowSystem,
             dark_scheme: "System".into(),
             light_scheme: "System".into(),
+            match_workspace: true,
             folder_icons: Default::default(),
             own_file_icons: true,
             ui_font_size: 13.0,
@@ -367,6 +370,9 @@ pub struct UserData {
     pub recent_changes: RecentChanges,
     pub layouts: BTreeMap<String, Layout>,
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
+    /// Programs the user confirmed running from Cockpit (asked once per file).
+    #[serde(default)]
+    pub approved_programs: crate::fs::launch::ApprovedPrograms,
 }
 
 impl Default for UserData {
@@ -379,6 +385,7 @@ impl Default for UserData {
             recent_changes: RecentChanges::default(),
             layouts: BTreeMap::new(),
             folder_rules: BTreeMap::new(),
+            approved_programs: Default::default(),
         }
     }
 }
@@ -474,6 +481,11 @@ impl Merge for UserData {
             recent_changes: ours.recent_changes.clone(),
             layouts: merge_map(&base.layouts, &ours.layouts, &theirs.layouts),
             folder_rules: merge_map(&base.folder_rules, &ours.folder_rules, &theirs.folder_rules),
+            approved_programs: crate::fs::launch::ApprovedPrograms::merge(
+                &base.approved_programs,
+                &ours.approved_programs,
+                &theirs.approved_programs,
+            ),
         }
     }
 }
