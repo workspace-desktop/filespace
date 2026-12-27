@@ -886,7 +886,8 @@ impl Terminal {
         let stays = ["kgx", "gnome-console"].contains(&base_name(&self.base[0]));
         let name = if stays { STAYS } else { "sh" };
         // (the `sh` of Debian and Ubuntu has no `exec -a`)
-        let shell = find_in_path("bash").map_or("sh", |_| "bash");
+        let has_bash = find_at_once(folder, OsStr::new("bash")) == Ok(true);
+        let shell = if has_bash { "bash" } else { "sh" };
         let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(String::from));
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).arg(&file.path);
@@ -2766,6 +2767,37 @@ mod tests {
         assert!(error.contains("not responding"), "{error}");
         has_terminal("/gone-drive/kitty --directory {dir}");
         assert!(start.elapsed() < Duration::from_secs(8));
+    }
+
+    #[test]
+    fn a_terminal_never_waits_for_a_drive_that_is_gone() {
+        const DIR: &str = "COCKPIT_TEST_TERMINAL";
+        if let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) {
+            let start = std::time::Instant::now();
+            let terminal = Terminal {
+                base: vec!["kitty".into()],
+                kind: TermKind::Kitty,
+            };
+            let file = dir.join("bin/kitty");
+            let stamp = ProgramStamp::new(&file, &file.metadata().unwrap());
+            terminal.run(&["true".into()], &dir, &stamp).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(8));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink("/bin/true", bin.join("kitty")).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let before = [bin, "/gone-drive".into()].into_iter();
+        let path = std::env::join_paths(before.chain(std::env::split_paths(&path))).unwrap();
+        let name = "fs::launch::tests::a_terminal_never_waits_for_a_drive_that_is_gone";
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(DIR, tmp.path())
+            .env("PATH", path)
+            .status();
+        assert!(status.unwrap().success());
     }
 
     /// Stand in for another program: right before they would run, these files get another line, or
