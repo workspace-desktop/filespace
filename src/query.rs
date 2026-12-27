@@ -518,10 +518,12 @@ pub fn type_key(e: &Entry) -> String {
 }
 
 fn hidden_in_tree(e: &Entry) -> bool {
+    // (what is in a folder that a crash left behind is only listed if the folder is)
+    let hides = |c: &str| c.starts_with('.') && crate::fs::ops::temp_name_owner(c).is_none();
     e.hidden
         || e.rel_parent
             .as_deref()
-            .is_some_and(|rp| rp.split('/').any(|c| c.starts_with('.')))
+            .is_some_and(|rp| rp.split('/').any(hides))
 }
 
 fn base_visible(e: &Entry, show_hidden: bool, q: &Query) -> bool {
@@ -1052,11 +1054,13 @@ mod tests {
         let mut c = file("config", 0);
         c.rel_parent = Some(".cache/x".into());
         c.path = "/r/.cache/x/config".into();
-        let mut t = tab_with(vec![a, b, c]);
+        let mut left_behind = file("photo", 0);
+        left_behind.rel_parent = Some("x/.photos.cockpit-12-3".into());
+        let mut t = tab_with(vec![a, b, c, left_behind]);
         t.query.flatten = true;
         let mut cfg = Config::default();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
-        assert_eq!(v.order.len(), 2);
+        assert_eq!(v.order.len(), 3);
         t.query.text = "cockpit notes".into();
         let v = compute_visible(&t, &cfg, &no_stats, &Default::default());
         assert_eq!(v.order.len(), 1);
