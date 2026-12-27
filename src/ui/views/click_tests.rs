@@ -107,6 +107,11 @@ fn only_the_second_click_on_the_same_item_opens_it() {
     view.click(on_file, &[100.1]);
     view.opened(&[]);
     assert_eq!(view.tab.selection, [file.clone()].into());
+    // two places on the same one
+    let (left, right) = (on_file - egui::vec2(9., 0.), on_file + egui::vec2(9., 0.));
+    view.click(left, &[150.]);
+    view.click(right, &[150.1]);
+    view.opened(&[]);
     // more than two clicks
     view.click(on_file, &[200., 200.1, 200.2, 200.3, 200.4]);
     view.opened(&[&file]);
