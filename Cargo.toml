@@ -95,3 +95,5 @@ strip = true
 # deprecated ENOATTR alias; retain the upstream implementation with that alias fixed.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# pulldown-cmark 0.13.6 with a two-line fix: it could take minutes for the title of a link with many lines.
+pulldown-cmark = { path = "vendor/pulldown-cmark" }

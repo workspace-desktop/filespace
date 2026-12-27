@@ -238,7 +238,9 @@ not minimal toolkit demos. See [comparison notes](docs/gpui-comparison.md).
 GPUI is pinned to 0.2.2 and gpui-component to the compatible 0.5.1 release.
 `vendor/xattr` contains upstream xattr 0.2.3 with Linux/Android's obsolete
 `ENOATTR` alias replaced by `ENODATA`, for compatibility with current libc.
-Its upstream licenses are included.
+Its upstream licenses are included. `vendor/pulldown-cmark` contains upstream
+pulldown-cmark 0.13.6 without its tests and examples. A fix of two lines keeps the
+title of a link with very many lines from taking minutes.
 
 ## Build and install
 
@@ -532,7 +534,7 @@ This does not delete folders or change bookmarks.
 ## License
 
 Cockpit is released under the [Apache License 2.0](LICENSE). `vendor/xattr` keeps its
-upstream MIT/Apache-2.0 licenses.
+upstream MIT/Apache-2.0 licenses, and `vendor/pulldown-cmark` its MIT license.
 
 ## Contributing and security
 
