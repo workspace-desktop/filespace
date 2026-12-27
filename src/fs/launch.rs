@@ -282,7 +282,7 @@ fn script_command(f: &std::fs::File, path: &Path) -> Vec<OsString> {
     let words = words.map(<[u8]>::trim_ascii).filter(|w| !w.is_empty());
     let mut command: Vec<OsString> = words.map(|w| OsStr::from_bytes(w).into()).collect();
     if command.is_empty() {
-        command.push("sh".into());
+        command.push(SH.into());
     }
     command.push(path.into());
     command
@@ -860,6 +860,10 @@ fn term_kind(prog: &str) -> TermKind {
     }
 }
 
+/// The shell for Cockpit's own scripts. Never looked for in $PATH, which can lead into the folder that a
+/// command runs in.
+const SH: &str = "/bin/sh";
+
 /// Gets a file, its device, inode and time of change (the nanoseconds by themselves), a folder and a
 /// command, which it runs in that folder if the file is still the same. (The window may take seconds
 /// to open, and many are opened by another process, which can't be handed the open file.) If the
@@ -867,11 +871,12 @@ fn term_kind(prog: &str) -> TermKind {
 /// as the shell can start it under that name (`exec -a`). Then it keeps the window open to read what
 /// the command printed, if that is not named [`STAYS`]. Ctrl+C ends the command, not this.
 const IN_TERMINAL: &str = r#"trap : INT
+cd / # (where "." in $PATH leads to no program of others)
 {
     case $(stat -Lc '%d %i %Z %z' /proc/self/fd/9) in
     "$2 "*".$3 "*)
         file=$1
-        cd -- "$4" && shift 4 && if [ "$1" = "$file" ] && (exec -a true true) 2> /dev/null; then
+        cd -- "$4" && shift 4 && if [ "$1" = "$file" ] && (exec -a sh /bin/sh -c :) 2> /dev/null; then
             shift
             (exec -a "$file" /proc/self/fd/9 "$@")
         else
@@ -898,8 +903,8 @@ impl Terminal {
         let stays = ["kgx", "gnome-console"].contains(&base_name(&self.base[0]));
         let name = if stays { STAYS } else { "sh" };
         // (the `sh` of Debian and Ubuntu has no `exec -a`)
-        let has_bash = matches!(find_at_once(folder, OsStr::new("bash")), Ok(Some(_)));
-        let shell = if has_bash { "bash" } else { "sh" };
+        let bash = "/bin/bash";
+        let shell = if Path::new(bash).exists() { bash } else { SH };
         let argv = self.exec_argv(&[shell, "-c", IN_TERMINAL, name].map(String::from));
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]).arg(&file.path);
@@ -1523,7 +1528,7 @@ impl AppEntry {
                 // (some terminals start the command elsewhere)
                 if let Some(folder) = cwd.and_then(from_anywhere) {
                     const IN_FOLDER: &str = r#"cd -- "$0" && exec "$@""#;
-                    let start = ["sh", "-c", IN_FOLDER, &folder].map(String::from);
+                    let start = [SH, "-c", IN_FOLDER, &folder].map(String::from);
                     argv.splice(0..0, start);
                 }
                 argv = t.exec_argv(&argv);
@@ -2650,9 +2655,9 @@ mod tests {
                 "#!/usr/bin/env python3\r\nimport os\r\n",
                 &["/usr/bin/env", "python3"],
             ),
-            ("#!\necho", &["sh"]),
-            ("echo", &["sh"]),
-            ("", &["sh"]),
+            ("#!\necho", &["/bin/sh"]),
+            ("echo", &["/bin/sh"]),
+            ("", &["/bin/sh"]),
         ] {
             assert_eq!(of(text.as_bytes()), command, "{text:?}");
         }
@@ -2842,27 +2847,45 @@ mod tests {
                 assert_eq!(found.base, [first.to_str().unwrap()]);
                 return;
             }
-            assert_eq!(found.base, [&*kitty, "--directory", "/"]);
+            assert_eq!(found.base[0], kitty);
             let folder = dir.join("game");
             let ran = || written(&folder.join("ran"));
             let expected = format!("{}\n", folder.display());
-            for (name, terminal) in [("script.sh", Some("./tools/kitty")), ("Game.desktop", None)] {
+            for (name, terminal) in [
+                ("script.sh", Some("./tools/kitty")),
+                ("plain.sh", Some("./tools/kitty")),
+                ("plain.sh", None),
+                ("Game.desktop", None),
+                ("program", Some("./tools/kitty")),
+            ] {
                 let asked =
                     open_default(&folder.join(name), &ApprovedPrograms::default(), true, "");
                 run(&asked.unwrap().expect("not asked"), terminal).unwrap();
-                assert_eq!(ran().as_ref(), Some(&expected), "{name}");
+                if name != "program" {
+                    assert_eq!(ran().as_ref(), Some(&expected), "{name}");
+                }
+                if (name, terminal) != ("plain.sh", None) {
+                    assert!(written(&dir.join("tools/closed")).is_some(), "{name}");
+                }
             }
+            // $PATH leads into that folder too, but no program there has taken the place of the shell
+            assert!(!dir.join("bad").exists());
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         // (written by another process, as this one's threads could keep them from being started)
-        let make = r#"mkdir tools game
-            printf '#!/bin/sh\n[ "$1" = --directory ] && cd "$2" && shift 2\nshift\n"$@" < /dev/null' > tools/kitty
+        let make = r#"mkdir -p tools game/tools
+            printf '#!/bin/sh\ntouch "%s/bad"\nexec "/bin/${0##*/}" "$@"\n' "$PWD" > game/tools/sh
+            for name in bash stat true; do cp game/tools/sh "game/tools/$name"; done
+            chmod +x game/tools/*
+            printf 'pwd > ran.new\nmv ran.new ran\n' > game/plain.sh
+            printf '#!/bin/sh\n[ "$1" = --directory ] && cd "$2" && shift 2\nshift\n"$@" < /dev/null\necho > "$0.new" && mv "$0.new" "${0%%/*}/closed"' > tools/kitty
+            cp "$(command -v sh)" game/program
             printf '#!/bin/sh\npwd > ran.new\nmv ran.new ran\n' > game/start
             cp game/start game/script.sh
             printf '[Desktop Entry]\nType=Application\nName=Game\nTerminal=true\nExec=./start\nPath=%s/game\n' "$PWD" > game/Game.desktop
-            chmod +x tools/kitty game/start game/script.sh
+            chmod +x tools/kitty game/start game/script.sh game/plain.sh
             cp tools/kitty tools/xdg-terminal-exec"#;
         let made = Command::new("sh")
             .args(["-c", make])
@@ -2873,7 +2896,7 @@ mod tests {
         let path = std::iter::once("tools".into()).chain(std::env::split_paths(&path));
         let name = "fs::launch::tests::a_terminal_is_the_one_that_was_found_and_a_launcher_runs_in_the_folder_shown";
         let path = std::env::join_paths(path).unwrap();
-        for terminal in ["./tools/kitty --directory /", ""] {
+        for terminal in ["./tools/kitty --directory /", "./tools/kitty", ""] {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture"])
                 .env(DIR, &dir)
