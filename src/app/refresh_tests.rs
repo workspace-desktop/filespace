@@ -1135,7 +1135,24 @@ fn keys_are_for_the_dialog_in_front() {
         let holds = egui::Event::ModifiersChanged;
         assert!(keys(&mut app, vec![holds(shift), escape, holds(none)]).is_empty());
         frame(&mut app, text("w"));
-        let mut actions = keys(&mut app, vec![press(Key::ArrowLeft), press(Key::Tab)]);
+        let tab = |held| {
+            let mut tab = press(Key::Tab);
+            if let egui::Event::Key { modifiers, .. } = &mut tab {
+                *modifiers = held;
+            }
+            tab
+        };
+        // (Ctrl+Tab doesn't)
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        open(&mut app);
+        app.popup = None;
+        frame(&mut app, None);
+        let both = vec![press(Key::ArrowDown), holds(ctrl), tab(ctrl), holds(none)];
+        assert!(keys(&mut app, both).is_empty());
+        assert!(frame(&mut app, None).is_empty());
+        let held = if most == 1 { shift } else { none };
+        let both = vec![press(Key::ArrowLeft), holds(held), tab(held), holds(none)];
+        let mut actions = keys(&mut app, both);
         // (each of them has a pass of its own, so Tab can come with the next frame)
         for _ in 0..2 {
             actions.extend(frame(&mut app, None));
@@ -1171,6 +1188,61 @@ fn keys_are_for_the_dialog_in_front() {
         }
         let name = app.ws.tab_mut().rename.take().map(|name| name.text);
         assert_eq!(name.as_deref(), Some("new.txt"), "{most}");
+        frame(&mut app, None);
+    }
+    passes.set(1);
+
+    // Tab on the last button also gives the keyboard to the next widget that wants it. If the dialog is
+    // closed then, that is the field with the name, also if Ctrl+Tab is pressed just now: it doesn't go
+    // to another widget.
+    let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+    let held = [ctrl, egui::Modifiers::ALT, ctrl | egui::Modifiers::SHIFT];
+    let cases = [1, 2]
+        .into_iter()
+        .flat_map(|most| [false, true].map(|click| (most, click)));
+    for ((most, click), held) in cases.flat_map(|case| held.map(|held| (case, held))) {
+        passes.set(most);
+        app.ws.tab_mut().rename = Some(crate::workspace::InlineRename {
+            path: first.clone(),
+            text: "1.txt".into(),
+            just_started: true,
+        });
+        frame(&mut app, None);
+        frame(&mut app, text("ne"));
+        open(&mut app);
+        frame(&mut app, None);
+        frame(&mut app, Some(press(Key::Tab)));
+        let button = ctx.memory(|m| m.focused()).unwrap();
+        let pos = ctx.read_response(button).unwrap().rect.center();
+        let mouse = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: none,
+        };
+        if click {
+            frame(&mut app, Some(egui::Event::PointerMoved(pos)));
+            keys(&mut app, vec![press(Key::Tab), mouse(true), mouse(false)]);
+        } else {
+            frame(&mut app, Some(press(Key::Tab)));
+            frame(&mut app, Some(press(Key::Escape)));
+        }
+        assert!(app.popup.is_none(), "{most} {click}");
+        let mut tab = press(Key::Tab);
+        if let egui::Event::Key { modifiers, .. } = &mut tab {
+            *modifiers = held;
+        }
+        let holds = egui::Event::ModifiersChanged;
+        let case = format!("{most} {click} {held:?}");
+        assert!(
+            keys(&mut app, vec![holds(held), tab, holds(none)]).is_empty(),
+            "{case}"
+        );
+        for event in [None, text("w"), None] {
+            assert!(frame(&mut app, event).is_empty(), "{case}");
+        }
+        let name = app.ws.tab_mut().rename.take().map(|name| name.text);
+        assert_eq!(name.as_deref(), Some("new.txt"), "{case}");
         frame(&mut app, None);
     }
     passes.set(1);

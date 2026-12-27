@@ -743,14 +743,11 @@ pub fn return_keyboard(ctx: &egui::Context) {
                 _ => false,
             };
             if !ctx.input(|i| i.events.iter().any(escape)) {
-                let tab = ctx.input(|i| i.key_pressed(Key::Tab));
                 ctx.memory_mut(|m| {
                     m.request_focus(id);
                     // Tab on the last widget of the dialog gives the keyboard to the next one that
                     // asks for it, which can be the first of the window now.
-                    if !tab {
-                        m.interested_in_focus(id, egui::LayerId::background());
-                    }
+                    m.interested_in_focus(id, egui::LayerId::background());
                 });
                 state.store(ctx, id);
             }
@@ -766,8 +763,18 @@ pub fn return_keyboard(ctx: &egui::Context) {
             Key::ArrowLeft,
             Key::ArrowRight,
         ];
+        // (with other keys than Shift, egui does nothing about Tab)
+        let is_tab = |event: &egui::Event| match event {
+            egui::Event::Key {
+                key: Key::Tab,
+                pressed: true,
+                modifiers,
+                ..
+            } => !modifiers.any() || modifiers.shift_only(),
+            _ => false,
+        };
         let only_arrows = |i: &egui::InputState| {
-            arrows.iter().any(|key| i.key_pressed(*key)) && !i.key_pressed(Key::Tab)
+            arrows.iter().any(|key| i.key_pressed(*key)) && !i.events.iter().any(is_tab)
         };
         if typing.field.is_some() && ctx.input(only_arrows) {
             ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
