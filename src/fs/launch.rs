@@ -789,18 +789,20 @@ pub fn open_with_desktop(target: &str) -> Result<(), String> {
 /// Parent types (shared-mime-info subclasses, and text/* → text/plain) are included.
 pub fn apps_for_mime(mime: &str) -> Vec<DesktopApp> {
     let db = db();
-    if let Some((known, _)) = lock(&db.for_mime).get(mime) {
+    // (somebody else can ask for it by another name)
+    let mime = real_type(&db.aliases, mime);
+    if let Some((known, _)) = lock(&db.for_mime).get(&mime) {
         return known.clone();
     }
-    let (apps, all_answered) = compute_apps_for_mime(&db, mime, &[]);
+    let (apps, all_answered) = compute_apps_for_mime(&db, &mime, &[]);
     let mut lists = lock(&db.for_mime);
     // (if that took too long, somebody else can have got all the answers by now)
-    if let Some((known, true)) = lists.get(mime)
+    if let Some((known, true)) = lists.get(&mime)
         && !all_answered
     {
         return known.clone();
     }
-    lists.insert(mime.to_string(), (apps.clone(), all_answered));
+    lists.insert(mime, (apps.clone(), all_answered));
     apps
 }
 
@@ -810,11 +812,34 @@ pub fn all_apps() -> Vec<DesktopApp> {
 }
 
 /// Read the desktop entries and associations, unless they are known and haven't changed since, for
-/// example because an application was installed. That takes a moment.
+/// example because an application was installed. That takes a moment. If one of these files is on a
+/// drive that is gone, the last list has to do.
 pub fn refresh_apps() {
+    let is_first = lock(&DB).is_none();
+    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        read_apps(is_first);
+        drop(done);
+    });
+    let _ = match is_first {
+        true => is_done.recv().is_err(),
+        false => is_done.recv_timeout(READING_TIME).is_err(),
+    };
+}
+
+/// (A little longer than a program on a drive that is gone is waited for.)
+const READING_TIME: Duration = Duration::from_millis(ANSWER_TIME.as_millis() as u64 * 3 / 2);
+
+fn read_apps(is_first: bool) {
     // (one after the other, or a list that was read earlier could replace a newer one)
-    static READING: Mutex<()> = Mutex::new(());
-    let _reading = lock(&READING);
+    static READING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let reading = match is_first {
+        true => Some(READING.lock()),
+        false => READING.try_lock_for(READING_TIME),
+    };
+    if reading.is_none() {
+        return; // (nobody waits for this any more)
+    }
     let known = lock(&DB).clone();
     let current = |db: &Arc<AppDb>| {
         let programs: Vec<_> = db.programs.keys().cloned().collect();

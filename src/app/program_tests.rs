@@ -1040,6 +1040,21 @@ fn nobody_gets_a_list_of_applications_that_is_too_old() {
     entry.set_modified(time).unwrap();
     launch::refresh_apps();
     assert!(known("Newest"));
+    // The drive with one of them is gone. The last list has to do, until it is back.
+    put_pipe();
+    let start = Instant::now();
+    for _ in 0..2 {
+        launch::refresh_apps();
+        assert!(known("Newest") && start.elapsed() < long);
+    }
+    install("Last");
+    let end = somebody(long).unwrap();
+    fs::remove_file(&pipe).unwrap();
+    drop(end);
+    while !known("Last") {
+        assert!(start.elapsed() < long * 2);
+        launch::refresh_apps();
+    }
 }
 
 #[test]
@@ -1176,7 +1191,10 @@ fn a_late_answer_does_not_count_for_less() {
     let (slow, held) = (home.join("slow-types"), home.join("held"));
     // (`xdg-mime` only knows an application for the second name of the other type, which isn't asked
     // for any more by then)
-    for (mime, other_name) in [("text/csv", "text/table"), ("x/right", "x/two")] {
+    for (mime, asked, other_name) in [
+        ("text/csv", "text/csv", "text/table"),
+        ("x/right", "x/two", "x/one"),
+    ] {
         fs::write(&slow, "").unwrap();
         let early = std::thread::spawn(move || default_of(mime));
         let start = Instant::now();
@@ -1184,8 +1202,8 @@ fn a_late_answer_does_not_count_for_less() {
             assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(5));
         }
-        // the first question hangs, and the next one has an answer
-        assert_eq!(default_of(mime), "ide");
+        // the first question hangs, and the next one has an answer, also by another name
+        assert_eq!(default_of(asked), "ide");
         assert_eq!(early.join().unwrap(), "ide");
         fs::remove_file(&held).unwrap();
         assert_eq!(default_of(mime), "ide");
