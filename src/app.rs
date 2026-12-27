@@ -3401,6 +3401,9 @@ impl eframe::App for CockpitApp {
                 })
             });
         }
+        let folders = self.ws.all_tabs().map(|tab| (tab.id, &tab.location));
+        let folders = egui::Id::new(folders.collect::<Vec<_>>());
+        ui::presses::shows(&ctx, folders.value());
         self.draw(ui);
         if self.cfg.show_diagnostics {
             self.diagnostics.frame();

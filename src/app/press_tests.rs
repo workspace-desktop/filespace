@@ -551,7 +551,7 @@ fn files_are_not_dropped_in_a_tab_that_was_not_seen() {
     fs::create_dir(&dir).unwrap();
     let file = dir.join("1.txt");
     fs::write(&file, "").unwrap();
-    let mut screen = Screen::new(dir);
+    let mut screen = Screen::new(dir.clone());
     screen.shows(&[&file]);
     let trash = profile.join("data/Trash/files");
     fs::create_dir_all(&trash).unwrap();
@@ -565,8 +565,19 @@ fn files_are_not_dropped_in_a_tab_that_was_not_seen() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    for (seen, ends) in [(false, 0), (false, 1), (false, 2), (true, 7)] {
+    // (the last ones go back in the same tab, where the free space of the view stays the same)
+    let other_tab =
+        [(false, 0), (false, 1), (false, 2), (true, 7)].map(|(seen, ends)| (seen, ends, false));
+    let same_tab = [(false, 0), (false, 1), (false, 2)].map(|(seen, ends)| (seen, ends, true));
+    for (seen, ends, back) in same_tab.into_iter().chain(other_tab) {
         screen.app.ws.panel_mut(focused).unwrap().active = 0;
+        if back {
+            for folder in [&trash, &dir] {
+                screen
+                    .app
+                    .navigate(None, folder.clone(), Destination::CurrentTab);
+            }
+        }
         screen.shows(&[&file]);
         let row = screen.row(&file).unwrap();
         let start = row.left_center() + vec2(16., 0.);
@@ -575,20 +586,125 @@ fn files_are_not_dropped_in_a_tab_that_was_not_seen() {
         screen.frame(vec![Event::PointerMoved(start + vec2(20., 20.))]);
         screen.frame(vec![Event::PointerMoved(to)]);
         assert!(egui::DragAndDrop::has_any_payload(&screen.ctx));
-        let next = key(Key::PageDown, Modifiers::CTRL).to_vec();
+        let next = match back {
+            true => key(Key::Backspace, Modifiers::NONE),
+            false => key(Key::PageDown, Modifiers::CTRL),
+        };
         let empty = if seen {
             vec![Event::PointerMoved(to)]
         } else {
             vec![]
         };
         screen.take(&[next, empty, vec![button(to, false)]], ends);
-        assert_eq!(screen.app.ws.tab().location, trash);
+        assert_eq!(screen.app.ws.tab().location, trash, "{ends:b} {back}");
         let wait = Instant::now();
         while wait.elapsed() < Duration::from_millis(300) {
             screen.frame(vec![]);
         }
-        assert_eq!(file.exists(), !seen, "{ends:b}");
+        assert_eq!(file.exists(), !seen, "{ends:b} {back}");
+        if back {
+            let there = dir.clone();
+            screen.app.navigate(None, there, Destination::CurrentTab);
+        }
     }
+}
+
+/// The field for a path gets the keyboard only when it is drawn. A key that comes before that, in the
+/// same frame or in the next one, isn't for the files.
+#[test]
+fn delete_right_after_the_key_for_the_path_deletes_nothing() {
+    let Some(profile) = own_profile("delete_right_after_the_key_for_the_path_deletes_nothing")
+    else {
+        return;
+    };
+    let dir = profile.join("files");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("1.txt");
+    fs::write(&file, "").unwrap();
+    let mut screen = Screen::new(dir);
+    screen.shows(&[&file]);
+    let (path, delete) = (
+        key(Key::L, Modifiers::CTRL),
+        key(Key::Delete, Modifiers::NONE),
+    );
+    for ends in 0..8 {
+        screen.frame(screen.click(&file).concat());
+        assert_eq!(screen.app.ws.tab().targets(), std::slice::from_ref(&file));
+        let steps = [
+            path[..1].to_vec(),
+            path[1..].to_vec(),
+            delete[..1].to_vec(),
+            delete[1..].to_vec(),
+        ];
+        screen.take(&steps, ends);
+        screen.frame(vec![]);
+        assert!(screen.app.ws.tab().location_edit.is_some());
+        assert!(
+            file.exists() && screen.app.ops.jobs().is_empty(),
+            "{ends:b}"
+        );
+        screen.frame(key(Key::Escape, Modifiers::NONE).to_vec());
+        screen.frame(vec![]);
+        assert!(screen.app.ws.tab().location_edit.is_none());
+    }
+}
+
+/// The columns show no file twice while a folder is read, and none that isn't in it.
+#[test]
+fn columns_show_what_is_in_their_folder() {
+    let Some(profile) = own_profile("columns_show_what_is_in_their_folder") else {
+        return;
+    };
+    let dir = profile.join("files");
+    let [a, b] = ["a", "b"].map(|name| dir.join(name));
+    let (inside, deep) = (a.join("deep"), a.join("deep/1.txt"));
+    fs::create_dir_all(&inside).unwrap();
+    fs::create_dir(&b).unwrap();
+    fs::write(&deep, "").unwrap();
+    let mut screen = Screen::new(dir.clone());
+    screen.app.ws.tab_mut().prefs.mode = ViewMode::Columns;
+    screen.shows(&[&a, &b]);
+    let columns = |screen: &Screen| -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let columns = crate::ui::views::columns::frames(screen.app.ws.tab()).into_iter();
+        let paths = |c: &crate::workspace::BrowserColumn| {
+            c.entries.iter().map(|e| e.path.clone()).collect()
+        };
+        columns.map(|c| (c.path.clone(), paths(&c))).collect()
+    };
+    let top = (dir.clone(), vec![a.clone(), b.clone()]);
+    // one whose files aren't known yet
+    screen
+        .app
+        .navigate(None, a.clone(), Destination::CurrentTab);
+    screen.app.recompute_visible();
+    assert_eq!(columns(&screen), [top.clone(), (a.clone(), vec![])]);
+    screen.shows(&[&inside]);
+    let middle = (a.clone(), vec![inside.clone()]);
+    assert_eq!(columns(&screen), [top.clone(), middle.clone()]);
+    // one that the last column has shown already
+    screen.app.ws.tab_mut().cursor = Some(inside.clone());
+    let start = Instant::now();
+    while columns(&screen).last().unwrap().1 != [deep.clone()] {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        screen.app.ws.tab_mut().visible_dirty = true;
+        screen.frame(vec![]);
+    }
+    screen
+        .app
+        .navigate(None, inside.clone(), Destination::CurrentTab);
+    screen.app.recompute_visible();
+    let last = (inside.clone(), vec![deep.clone()]);
+    assert_eq!(columns(&screen), [top.clone(), middle, last]);
+    screen.shows(&[&deep]);
+    // and back to the first one, with both clicks on a folder there in one frame
+    let id = |screen: &Screen, path: &PathBuf| egui::Id::new(("row", screen.app.ws.tab().id, path));
+    screen.frame(vec![]);
+    let row = screen.ctx.read_response(id(&screen, &b)).unwrap().rect;
+    let clicks = [click(row.center()), click(row.center())].concat().concat();
+    screen.frame(clicks);
+    assert_eq!(screen.app.ws.tab().location, b);
+    screen.shows(&[]);
+    assert_eq!(columns(&screen), [top, (b, vec![])]);
 }
 
 #[test]

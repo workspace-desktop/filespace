@@ -330,6 +330,11 @@ impl Tab {
 
     /// Preserve ancestors only for a direct descent; a jump starts a new browser chain.
     pub fn column_navigate(&mut self, next: &Path) {
+        let shown = self.column_ancestors.iter().chain(&self.column_preview);
+        let shown = shown
+            .into_iter()
+            .find(|column| column.path == next)
+            .cloned();
         if self.columns_active() && next.parent() == Some(self.location.as_path()) {
             if let Some(column) = self.column_current.clone() {
                 self.column_ancestors.push(column);
@@ -343,7 +348,8 @@ impl Tab {
         } else {
             self.column_ancestors.clear();
         }
-        self.column_current = None;
+        // (it stays as it is until the folder is read)
+        self.column_current = shown;
         self.column_preview = None;
     }
 

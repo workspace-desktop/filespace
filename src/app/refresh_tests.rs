@@ -754,6 +754,8 @@ fn keys_are_for_the_dialog_in_front() {
             events: released(events),
             ..Default::default()
         };
+        // (a key can wait for the next pass, which these frames don't have; see `press_tests`)
+        crate::ui::presses::together(&ctx, true);
         ctx.options_mut(|o| o.max_passes = std::num::NonZero::new(passes.get()).unwrap());
         let mut output = ctx.run_ui(input, |ui| {
             app.handle_keys(ui.ctx());

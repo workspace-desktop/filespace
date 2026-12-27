@@ -38,7 +38,14 @@ pub fn prepare(
                 });
             }
         }
-        tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
+        if !tab.listing_before {
+            tab.column_current = Some(BrowserColumn::from_tab(tab, &tab.visible));
+        } else if tab.column_current.is_none() {
+            // (the tab still has the items of the folder before, which are in the column beside it)
+            let mut new = Tab::new(tab.location.clone(), tab.prefs.clone());
+            new.listing.state = ScanState::Loading;
+            tab.column_current = Some(BrowserColumn::from_tab(&new, &new.visible));
+        }
     }
     let next = tab
         .cursor_entry()
