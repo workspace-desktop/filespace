@@ -5918,6 +5918,13 @@ pub mod tests {
         fs::rename(t.p("new"), t.p("b")).unwrap();
         unlink_again(&t.p("b"), &linked);
         assert_eq!(read(&t.p("b")), "saved");
+        // or if a server doesn't answer
+        fs::remove_file(t.p("b")).unwrap();
+        fs::hard_link(t.p("closed/a"), t.p("b")).unwrap();
+        let outdated = (t.p("b"), t.p("gone"), 1);
+        ident::tests::OUTDATED.lock().unwrap().push(outdated);
+        unlink_again(&t.p("b"), &linked);
+        assert_eq!(read(&t.p("b")), "old");
     }
 
     /// Another program saves something in a copy that isn't whole yet, which then gets no name.
