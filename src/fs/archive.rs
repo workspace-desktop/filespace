@@ -539,14 +539,18 @@ fn compress_with(
     }
     // On a drive without permissions, others can put something into that folder, too. All that 7-Zip makes there are
     // files with the name of the archive, or with that and “.tmp”. The other programs make nothing by themselves, and
-    // `run_tool` removes their output, if it is still that one.
-    let running = std::cell::Cell::new(0);
+    // `run_tool` removes their output, if it is still that one. A finished archive only goes below, where that is
+    // checked.
+    let (running, is_finished) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
     let is_ours = |p: &Path, now: &fs::Metadata| {
         let plan = &plans[running.get()];
         let by_itself = plan.stdout.is_none() && plan.started.get();
         let name = archive.file_name().unwrap_or_default().as_bytes();
         let more = p.as_os_str().as_bytes().strip_prefix(name);
-        let is_named = more.is_some_and(|more| more.is_empty() || more.starts_with(b".tmp"));
+        let is_named = more.is_some_and(|more| match more.is_empty() {
+            true => !is_finished.get(),
+            false => more.starts_with(b".tmp"),
+        });
         by_itself && now.is_file() && is_named
     };
     let clear = || {
@@ -569,6 +573,7 @@ fn compress_with(
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
     let result = check.and_then(|check| {
         let made = run_plans(&plans, cancel, clear, true)?;
+        is_finished.set(true);
         let taken = || {
             let name = dest_name.to_string_lossy();
             format!("{name}: {}", super::ops_ident::TAKEN)
@@ -1887,8 +1892,9 @@ fn is_still(p: &Path, made: FileId) -> bool {
 }
 
 /// Remove the open `file`, which was `made` and seems to be the one at `out`. sshfs has a number for each name, and
-/// remembers for a while which file had it. But it has to ask the server what has a new name, and if that has what was
-/// just written to ours, it is ours.
+/// remembers for a while which file had it. But it has to ask the server what has a new name, and if that starts with
+/// what was just written to ours, it is ours. (Ours isn't emptied before: with an option of sshfs, that would empty
+/// what has the name by now.)
 fn remove_output(out: &Path, file: File, made: FileId) {
     if !is_on_sshfs(out) {
         // (a server only forgets a file that is closed)
@@ -1900,19 +1906,27 @@ fn remove_output(out: &Path, file: File, made: FileId) {
     }
     let aside = super::ops::passing_name(out.parent().unwrap_or(out), out);
     let mark = aside.as_os_str().as_bytes();
-    let marked = file.set_len(0).and_then(|()| file.write_all_at(mark, 0));
+    let marked = file.write_all_at(mark, 0);
     drop(file);
     if marked.is_err() || fs::rename(out, &aside).is_err() {
         return;
     }
+    // (With an option of sshfs, this computer remembers under a name what was written to ours, also after that was
+    // replaced, and takes that for the answer if the server gives none. It moves along with a rename, and can come back
+    // as long as another program here has ours open. So the file is read by a second name, of which nothing is known.)
+    let second = super::ops::passing_name(out.parent().unwrap_or(out), out);
     let is_ours = || {
-        let mut text = Vec::new();
+        if file_at(&aside).is_none() || fs::hard_link(&aside, &second).is_err() {
+            return Ok(false);
+        }
         let now = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&aside)?;
-        now.take(mark.len() as u64 + 1).read_to_end(&mut text)?;
-        io::Result::Ok(text == mark)
+            .open(&second);
+        let mut text = Vec::new();
+        let read = now.and_then(|now| now.take(mark.len() as u64).read_to_end(&mut text));
+        fs::remove_file(&second)?;
+        read.map(|_| text == mark)
     };
     if is_ours().unwrap_or(false) {
         let _ = fs::remove_file(&aside);
@@ -4385,7 +4399,9 @@ mod tests {
         let tar = tar.current_dir(&d).args(["-cf", "in.tar", "-C", "in", "."]);
         assert!(tar.status().unwrap().success());
         // (bsdtar leaves the permissions of that folder alone)
+        let sevenz = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done; echo new > \"$to\"";
         let tools = &Tools {
+            sevenz: program(&d, "7z", sevenz),
             tar: tools.tar.clone(),
             ..Default::default()
         };
@@ -4401,10 +4417,11 @@ mod tests {
             let out = d.join(kind);
             fs::create_dir(&out).unwrap();
             stand_in(out.clone(), kind);
-            let make = |name: &str| {
+            let make_as = |name: &str, format| {
                 let sources = [d.join("in/a"), d.join("in/b")];
-                compress_with(tools, &sources, &out.join(name), ArchiveFormat::Tar, &no)
+                compress_with(tools, &sources, &out.join(name), format, &no)
             };
+            let make = |name: &str| make_as(name, ArchiveFormat::Tar);
             let extract = || super::extract_with(tools, &d.join("in.tar"), None, &out, &no);
             // with room, all is well, and nothing stays of looking
             assert_eq!(make("one.tar"), Ok(out.join("one.tar")));
@@ -4422,20 +4439,25 @@ mod tests {
                 continue;
             }
             let why = "No space left on device";
-            let (made, error) = (
-                made.unwrap_err(),
-                format!("“two.tar” could not be made: {why}"),
-            );
-            if kind == "fuse.sshfs" {
-                // (nothing tells there whether it still is that archive, so it stays)
-                let left = names(&out).swap_remove(0);
-                let place = format!("Something is left in the hidden folder “{left}”");
-                assert_eq!(made, format!("{error}. {place}"));
-                assert_eq!(names(&out.join(&left)), ["archive.tar"]);
-                fs::remove_dir_all(out.join(left)).unwrap();
-            } else {
-                assert_eq!(made, error);
-            }
+            let is_left = |made: Result<_, String>, ending: &str| {
+                let (made, error) = (
+                    made.unwrap_err(),
+                    format!("“two.{ending}” could not be made: {why}"),
+                );
+                if kind == "fuse.sshfs" {
+                    // (nothing tells there whether it still is that archive, so it stays)
+                    let left = names(&out).swap_remove(0);
+                    let place = format!("Something is left in the hidden folder “{left}”");
+                    assert_eq!(made, format!("{error}. {place}"));
+                    assert_eq!(names(&out.join(&left)), [format!("archive.{ending}")]);
+                    fs::remove_dir_all(out.join(left)).unwrap();
+                } else {
+                    assert_eq!(made, error);
+                }
+            };
+            is_left(made, "tar");
+            // (7-Zip makes its archive by itself)
+            is_left(make_as("two.7z", ArchiveFormat::SevenZ), "7z");
             let error = format!("“in.tar” could not be extracted: {why}");
             assert_eq!(extracted, Err(error), "{kind}");
             assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
@@ -4915,6 +4937,18 @@ mod tests {
                 assert_eq!(left, [""; 0], "{kind}");
             }
         }
+        // Nothing is emptied: sshfs can do that by the name, and somebody else's file can have that by now.
+        let dir = d.join("whole");
+        fs::create_dir(&dir).unwrap();
+        stand_in(dir.clone(), "fuse.sshfs");
+        let [out, link] = ["out", "link"].map(|name| dir.join(name));
+        let [this, second] = [&out, &link].map(|p| p.display());
+        let script = format!("printf '%05000d' 1; ln '{this}' '{second}'; exit 1");
+        let mut plan = Plan::new(&program(&d, "tool", &script).unwrap(), &[]);
+        plan.stdout = Some(out);
+        assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
+        assert_eq!(names(&dir), ["link"]);
+        assert_eq!(fs::metadata(&link).unwrap().len(), 5_000);
         // A finished archive can't get its name, because the folder is read-only by then.
         let file = d.join("file");
         fs::write(&file, "x").unwrap();

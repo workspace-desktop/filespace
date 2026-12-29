@@ -98,6 +98,11 @@ impl Theme {
         parts.map_or(self.selection, |parts| parts.sidebar_row_chosen)
     }
 
+    /// Behind the chosen files of a panel without the keyboard.
+    pub fn weaker_selection(&self) -> Color32 {
+        self.selection.gamma_multiply(0.7)
+    }
+
     /// Behind text that is chosen, and in the part of a slider before its thumb.
     pub fn chosen_text(&self) -> Color32 {
         let parts = self.parts.as_ref();

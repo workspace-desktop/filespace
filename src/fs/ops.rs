@@ -3046,57 +3046,66 @@ impl<'a> Runner<'a> {
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
-        // When the last item of each folder comes back. (There can be others between them.)
-        let mut needed: HashMap<&Path, usize> = folders
-            .iter()
-            .map(|f| (f.path.as_path(), usize::MAX))
-            .collect();
-        let items = pairs.iter().zip(1..).map(|((_, orig), done)| (orig, done));
-        for (p, done) in items.chain(folders.iter().map(|f| (&f.path, f.after))) {
-            for folder in p.ancestors() {
+        enum Step<'a> {
+            Folder(&'a GoneFolder),
+            Item(&'a (PathBuf, PathBuf)),
+        }
+        let mut steps = Vec::with_capacity(pairs.len() + folders.len());
+        let mut later = folders.iter().rev().peekable();
+        for done in (0..=pairs.len()).rev() {
+            steps.extend(
+                std::iter::from_fn(|| later.next_if(|f| f.after >= done)).map(Step::Folder),
+            );
+            steps.extend(done.checked_sub(1).map(|i| Step::Item(&pairs[i])));
+        }
+        // When the last thing in each folder comes back, or the folder itself if nothing does. (There can be
+        // others between them.) There can be more folders than a program may have open files.
+        let mut needed: HashMap<&Path, usize> =
+            folders.iter().map(|f| (f.path.as_path(), 0)).collect();
+        for (i, step) in steps.iter().enumerate() {
+            let (Step::Folder(GoneFolder { path, .. }) | Step::Item((_, path))) = step;
+            for folder in path.ancestors() {
                 if let Some(last) = needed.get_mut(folder) {
-                    *last = done.min(*last);
+                    *last = i;
                 }
             }
         }
-        let mut folders = folders.iter().rev().peekable();
         // what could not be restored: if it is a folder, everything in it stays as it is
         let mut lost: HashSet<&Path> = HashSet::new();
         let within = |p: &Path, lost: &HashSet<&Path>| p.ancestors().any(|a| lost.contains(a));
-        for done in (0..=pairs.len()).rev() {
-            self.open.retain(|o| {
-                needed
-                    .get(o.path.as_path())
-                    .is_some_and(|last| *last <= done)
-            });
-            while let Some(folder) = folders.next_if(|f| f.after >= done) {
-                if self.canceled() {
-                    return;
-                }
-                if within(&folder.path, &lost) {
-                    continue;
-                }
-                let to = OpenFolder::real(&self.open, &folder.path);
-                match self.bring_back(folder, &to) {
-                    Some(dir) => self.open.push(OpenFolder {
-                        path: folder.path.clone(),
-                        dir,
-                    }),
-                    None => {
-                        lost.insert(&folder.path);
-                    }
-                }
-            }
-            if done == 0 || self.canceled() {
+        for (i, step) in steps.into_iter().enumerate() {
+            if self.canceled() {
                 break;
             }
-            let (cur, orig) = &pairs[done - 1];
+            let is_needed =
+                |o: &OpenFolder| needed.get(o.path.as_path()).is_some_and(|last| *last >= i);
+            self.open.retain(is_needed);
+            let (cur, orig) = match step {
+                Step::Item(pair) => pair,
+                Step::Folder(folder) => {
+                    if within(&folder.path, &lost) {
+                        continue;
+                    }
+                    let to = OpenFolder::real(&self.open, &folder.path);
+                    match self.bring_back(folder, &to) {
+                        // (if nothing belongs into it, it is closed again before the next step)
+                        Some(dir) => self.open.push(OpenFolder {
+                            path: folder.path.clone(),
+                            dir,
+                        }),
+                        None => {
+                            lost.insert(&folder.path);
+                        }
+                    }
+                    continue;
+                }
+            };
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
             let to = OpenFolder::real(&self.open, orig);
             // (one look for all: the drive can fail to answer the next one)
-            let now = fs::symlink_metadata(cur).ok();
+            let now = fs::symlink_metadata(cur);
             let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
@@ -3106,9 +3115,9 @@ impl<'a> Runner<'a> {
                     cur,
                     format!("Left here, because “{folder}” has an item with its name"),
                 );
-            } else if now.is_none() {
-                self.err(cur, "No such file or folder");
-            } else if self.verify_as(cur, now, true, None) {
+            } else if let Err(e) = &now {
+                self.err(cur, io_msg(e));
+            } else if self.verify_as(cur, now.ok(), true, None) {
                 if let Some(par) = to.parent() {
                     let _ = fs::create_dir_all(par);
                 }
@@ -5649,6 +5658,33 @@ pub mod tests {
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.status.errors[0], (t.p("d"), CHANGED_UNDO_MSG.into()));
         assert!(t.p("d").exists() && !t.p("a").exists());
+    }
+
+    #[test]
+    fn undo_says_why_an_item_cannot_be_looked_at() {
+        let t = TempDir::new("undolook");
+        write(&t.p("closed/a"), "a");
+        let chmod = |mode| fs::set_permissions(t.p("closed"), fs::Permissions::from_mode(mode));
+        let mut s = svc();
+        for (item, why) in [
+            ("closed/a", "Permission denied"),
+            ("gone", "No such file or folder"),
+        ] {
+            chmod(0o000).unwrap();
+            if fs::symlink_metadata(t.p(item)).is_ok() {
+                chmod(0o755).unwrap();
+                continue; // running as root: permissions are not enforced
+            }
+            let id = s.undo(UndoRecord::Moves {
+                moves: vec![(t.p(item), t.p("b"))],
+                folders: vec![],
+                in_part: vec![],
+            });
+            let d = wait_with(&mut s, id, &[]);
+            chmod(0o755).unwrap();
+            assert_eq!(d.status.errors, [(t.p(item), why.into())]);
+        }
+        assert!(t.p("closed/a").exists() && !t.p("b").exists());
     }
 
     /// Only a new name shows what is there by now. So an item stays if it can't get one.
@@ -8835,6 +8871,68 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert_eq!(read(&t.p("kept/f")), "keep");
         // without the mount the folder is an ordinary one again
         assert!(remove_tree(&t.p("d"), None, false).is_ok());
+    }
+
+    /// Undo of a merge brings back more folders than Cockpit may have open files, in any order: next to each
+    /// other, within each other, and with files between them.
+    #[test]
+    fn many_empty_folders_come_back() {
+        const DIR: &str = "COCKPIT_TEST_MANY_FOLDERS";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let t = TempDir::new("many-folders");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::ops::tests::many_empty_folders_come_back",
+                    "--nocapture",
+                ])
+                .env(DIR, &t.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let empty = |i: usize| match i % 3 {
+            0 => format!("d/{i}"),
+            1 => format!("d/within/{i}/a/b"),
+            _ => format!("d/{i}/last"),
+        };
+        for i in 0..300 {
+            for side in ["src", "dst"] {
+                fs::create_dir_all(dir.join(side).join(empty(i))).unwrap();
+            }
+        }
+        for i in [0, 100, 200] {
+            write(&dir.join(format!("src/d/{i}/f")), "x");
+        }
+        write(&dir.join("src/d/within/f"), "x");
+        let all = || {
+            let mut all: Vec<_> = walkdir::WalkDir::new(dir.join("src"))
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .collect();
+            all.sort();
+            all
+        };
+        let before = all();
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![dir.join("src/d")],
+            dest_dir: dir.join("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert!(!dir.join("src/d").exists());
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(all(), before);
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------
