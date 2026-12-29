@@ -3103,7 +3103,7 @@ impl<'a> Runner<'a> {
             self.touch(orig.parent());
             let to = OpenFolder::real(&self.open, orig);
             // (one look for all: the drive can fail to answer the next one)
-            let now = fs::symlink_metadata(cur).ok();
+            let now = fs::symlink_metadata(cur);
             let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
@@ -3113,9 +3113,9 @@ impl<'a> Runner<'a> {
                     cur,
                     format!("Left here, because “{folder}” has an item with its name"),
                 );
-            } else if now.is_none() {
-                self.err(cur, "No such file or folder");
-            } else if self.verify_as(cur, now, true, None) {
+            } else if let Err(e) = &now {
+                self.err(cur, io_msg(e));
+            } else if self.verify_as(cur, now.ok(), true, None) {
                 if let Some(par) = to.parent() {
                     let _ = fs::create_dir_all(par);
                 }
@@ -5628,6 +5628,33 @@ pub mod tests {
         let d = wait_with(&mut s, id, &[]);
         assert_eq!(d.status.errors[0], (t.p("d"), CHANGED_UNDO_MSG.into()));
         assert!(t.p("d").exists() && !t.p("a").exists());
+    }
+
+    #[test]
+    fn undo_says_why_an_item_cannot_be_looked_at() {
+        let t = TempDir::new("undolook");
+        write(&t.p("closed/a"), "a");
+        let chmod = |mode| fs::set_permissions(t.p("closed"), fs::Permissions::from_mode(mode));
+        let mut s = svc();
+        for (item, why) in [
+            ("closed/a", "Permission denied"),
+            ("gone", "No such file or folder"),
+        ] {
+            chmod(0o000).unwrap();
+            if fs::symlink_metadata(t.p(item)).is_ok() {
+                chmod(0o755).unwrap();
+                continue; // running as root: permissions are not enforced
+            }
+            let id = s.undo(UndoRecord::Moves {
+                moves: vec![(t.p(item), t.p("b"))],
+                folders: vec![],
+                in_part: vec![],
+            });
+            let d = wait_with(&mut s, id, &[]);
+            chmod(0o755).unwrap();
+            assert_eq!(d.status.errors, [(t.p(item), why.into())]);
+        }
+        assert!(t.p("closed/a").exists() && !t.p("b").exists());
     }
 
     /// Only a new name shows what is there by now. So an item stays if it can't get one.

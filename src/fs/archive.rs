@@ -1571,8 +1571,9 @@ fn is_still(p: &Path, made: FileId) -> bool {
 }
 
 /// Remove the open `file`, which was `made` and seems to be the one at `out`. sshfs has a number for each name, and
-/// remembers for a while which file had it. But it has to ask the server what has a new name, and if that has what was
-/// just written to ours, it is ours.
+/// remembers for a while which file had it. But it has to ask the server what has a new name, and if that starts with
+/// what was just written to ours, it is ours. (Ours isn't emptied before: with an option of sshfs, that would empty
+/// what has the name by now.)
 fn remove_output(out: &Path, file: File, made: FileId) {
     if !is_on_sshfs(out) {
         // (a server only forgets a file that is closed)
@@ -1584,19 +1585,27 @@ fn remove_output(out: &Path, file: File, made: FileId) {
     }
     let aside = super::ops::passing_name(out.parent().unwrap_or(out), out);
     let mark = aside.as_os_str().as_bytes();
-    let marked = file.set_len(0).and_then(|()| file.write_all_at(mark, 0));
+    let marked = file.write_all_at(mark, 0);
     drop(file);
     if marked.is_err() || fs::rename(out, &aside).is_err() {
         return;
     }
+    // (With an option of sshfs, this computer remembers under a name what was written to ours, also after that was
+    // replaced, and takes that for the answer if the server gives none. It moves along with a rename, and can come back
+    // as long as another program here has ours open. So the file is read by a second name, of which nothing is known.)
+    let second = super::ops::passing_name(out.parent().unwrap_or(out), out);
     let is_ours = || {
-        let mut text = Vec::new();
+        if file_at(&aside).is_none() || fs::hard_link(&aside, &second).is_err() {
+            return Ok(false);
+        }
         let now = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&aside)?;
-        now.take(mark.len() as u64 + 1).read_to_end(&mut text)?;
-        io::Result::Ok(text == mark)
+            .open(&second);
+        let mut text = Vec::new();
+        let read = now.and_then(|now| now.take(mark.len() as u64).read_to_end(&mut text));
+        fs::remove_file(&second)?;
+        read.map(|_| text == mark)
     };
     if is_ours().unwrap_or(false) {
         let _ = fs::remove_file(&aside);
@@ -3561,6 +3570,18 @@ mod tests {
                 assert_eq!(left, [""; 0], "{kind}");
             }
         }
+        // Nothing is emptied: sshfs can do that by the name, and somebody else's file can have that by now.
+        let dir = d.join("whole");
+        fs::create_dir(&dir).unwrap();
+        stand_in(dir.clone(), "fuse.sshfs");
+        let [out, link] = ["out", "link"].map(|name| dir.join(name));
+        let [this, second] = [&out, &link].map(|p| p.display());
+        let script = format!("printf '%05000d' 1; ln '{this}' '{second}'; exit 1");
+        let mut plan = Plan::new(&program(&d, "tool", &script).unwrap(), &[]);
+        plan.stdout = Some(out);
+        assert!(run_tool(&plan, &AtomicBool::new(false)).is_err());
+        assert_eq!(names(&dir), ["link"]);
+        assert_eq!(fs::metadata(&link).unwrap().len(), 5_000);
         // A finished archive can't get its name, because the folder is read-only by then.
         let file = d.join("file");
         fs::write(&file, "x").unwrap();
