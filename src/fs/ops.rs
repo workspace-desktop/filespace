@@ -3932,8 +3932,9 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
         },
         Err(e) => {
             // (also if only the answer of a server got lost)
-            let now = fs::symlink_metadata(&hidden);
-            if is_own || now.is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            let isnt_there =
+                |e: io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename);
+            if is_own || fs::symlink_metadata(&hidden).is_err_and(isnt_there) {
                 return Err(e);
             }
             let where_now = match give_back(&hidden, from) {
@@ -6979,6 +6980,10 @@ pub mod tests {
             }
             fs::create_dir_all(&deep).unwrap();
             write(&deep.join("a"), "A");
+            write(&deep.join("b"), "B");
+            let e = rename_noreplace_fallback(&deep.join("a"), &deep.join("b")).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}: {e}");
+            fs::remove_file(deep.join("b")).unwrap();
             rename_noreplace_fallback(&deep.join("a"), &deep.join("b")).unwrap();
             assert_eq!(read(&deep.join("b")), "A", "{server}");
             assert_eq!(fs::read_dir(&deep).unwrap().count(), 1, "{server}");
