@@ -180,7 +180,7 @@ fn files_are_selected_at_the_start() {
         let error = format!("Cannot open {}: {why}", profile.join(folder).display());
         assert!(said.starts_with(&error), "{said}");
     }
-    // (nobody visited these, and the bookmarks can't be saved with a name like the last one in there)
+    // (nobody visited these)
     assert!(app.user.recents.is_empty());
 
     // a slow folder doesn't change what the user has selected meanwhile, there or in another folder
@@ -208,37 +208,114 @@ fn files_are_selected_at_the_start() {
     let tab = app.ws.tab();
     assert!(tab.pending_select.is_empty() && !tab.pending_rename && !tab.reveal);
 
-    // sizes that arrive later change the order. It stays in view until the user does something
-    let folders = ["a", "b", "c"].map(|name| profile.join("sizes").join(name));
-    for folder in &folders {
-        fs::create_dir_all(folder).unwrap();
-    }
-    let id = ask_for(&mut app, &folders[1]);
-    app.ws.tab_mut().prefs.sort.key = SortKey::Size;
-    until(&mut app, |a| a.ws.tab().pending_select.is_empty());
-    fs::create_dir(profile.join("sizes/later")).unwrap();
-    app.refresh_tab(id);
-    until(&mut app, |a| a.ws.tab().visible.order.len() == 4);
-    let measure = |app: &mut CockpitApp, folder: &Path| {
-        app.ws.tab_mut().scroll_to_cursor = false;
-        let gen_before = app.ws.tab().visible_gen;
-        app.dirs.request_stats(folder);
-        until(app, |a| a.ws.tab().visible_gen != gen_before);
-        app.ws.tab().scroll_to_cursor
-    };
-    assert!(measure(&mut app, &folders[0]));
+    // it stays in view until the user does something, whatever changes its place, such as sizes that arrive later
     crate::ui::install_fonts(&ctx);
-    let frame = |app: &mut CockpitApp, events| {
-        let input = egui::RawInput {
-            events,
-            ..Default::default()
-        };
-        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
-        output.textures_delta.clear();
-        app.ws.tab().reveal
+    app.cfg.show_inspector = false;
+    let mut time = 0.;
+    // whether it is on the screen after these events, and as long as the order still changes for so many frames
+    let mut frames = |app: &mut CockpitApp, count, height, mut events| {
+        let (mut last_gen, mut same, mut is_there) = (0, 0, false);
+        while same < count {
+            time += 0.02;
+            let size = egui::vec2(900., height);
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: released(std::mem::take(&mut events)),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            let tab = app.ws.tab();
+            let row = egui::Id::new(("row", tab.id, &tab.location.join("n199")));
+            let row = ctx.read_response(row);
+            is_there = row.is_some_and(|r| r.interact_rect.contains(r.rect.center()));
+            same = if tab.visible_gen == last_gen || count == 1 {
+                same + 1
+            } else {
+                0
+            };
+            last_gen = tab.visible_gen;
+        }
+        is_there
     };
-    let pos = egui::pos2(1., 1.);
-    assert!(frame(&mut app, vec![egui::Event::PointerMoved(pos)]));
+    let sort = |app: &mut CockpitApp, key, ascending| {
+        let tab = app.ws.tab_mut();
+        tab.prefs.sort = crate::model::SortSpec { key, ascending };
+        tab.visible_dirty = true;
+    };
+    let place = |app: &CockpitApp| {
+        let tab = app.ws.tab();
+        let is_it = |i: &usize| tab.listing.entries[*i].name == "n199";
+        tab.visible.order.iter().position(is_it).unwrap()
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let (mut id, mut dir) = (id, other);
+    for view in [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Tree,
+        ViewMode::Columns,
+    ] {
+        dir = profile.join(format!("{view:?}"));
+        for n in 0..200 {
+            fs::create_dir_all(dir.join(format!("n{n:03}"))).unwrap();
+        }
+        let last = dir.join("n199");
+        id = ask_for(&mut app, &last);
+        app.set_view(|prefs| prefs.mode = view);
+        sort(&mut app, SortKey::Name, true);
+        // (what is pressed before the folder is read doesn't change what is to be shown)
+        frames(
+            &mut app,
+            1,
+            600.,
+            vec![key(egui::Key::F24, Default::default())],
+        );
+        until(&mut app, |a| a.ws.tab().pending_select.is_empty());
+        assert_eq!(place(&app), 199);
+        // (the order changes when the list has just begun to scroll to it)
+        frames(&mut app, 1, 600., vec![]);
+        sort(&mut app, SortKey::Name, false);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, first");
+        sort(&mut app, SortKey::Size, true);
+        app.dirs.request_stats(&last);
+        until(&mut app, |a| place(a) < 100);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, size");
+        sort(&mut app, SortKey::Name, true);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, last");
+        assert!(frames(&mut app, 30, 330., vec![]), "{view:?}, window");
+        assert!(app.ws.tab().reveal);
+        // (Invert Selection: a shortcut is gone before anything is drawn)
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let invert = key(egui::Key::I, ctrl);
+        frames(&mut app, 1, 330., vec![invert]);
+        assert_eq!(app.ws.tab().selection.len(), 199);
+        assert!(!app.ws.tab().reveal);
+        sort(&mut app, SortKey::Name, false);
+        assert!(!frames(&mut app, 30, 330., vec![]), "{view:?}, user");
+    }
+
+    // what the user makes is selected as ever
+    app.ws.tab_mut().reveal = true;
+    let path = dir.join("new");
+    let selection = [path.clone()].into();
+    let job = app.ops.submit(OpRequest::CreateDir { path });
+    app.result_tabs.insert(job, (id, false));
+    until(&mut app, |a| a.ws.tab().selection == selection);
+
+    // any of these is for one of the panels
+    let tab = Tab::new(dir, Default::default());
+    app.ws.split(app.ws.focused, tab, Axis::Horizontal, false);
+    let pos = egui::pos2(450., 200.);
     let wheel = egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Line,
         delta: egui::vec2(0., -1.),
@@ -251,26 +328,20 @@ fn files_are_selected_at_the_start() {
         pressed: true,
         modifiers: Default::default(),
     };
-    let key = egui::Event::Key {
-        key: egui::Key::F24,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Default::default(),
-    };
-    for event in [wheel, button, key] {
-        app.ws.tab_mut().reveal = true;
-        assert!(!frame(&mut app, vec![event.clone()]), "{event:?}");
+    for (event, stays) in [
+        (egui::Event::PointerMoved(pos), true),
+        (wheel, false),
+        (button, false),
+        (key(egui::Key::F24, Default::default()), false),
+    ] {
+        for panel in &mut app.ws.panels {
+            panel.tab_mut().reveal = true;
+        }
+        frames(&mut app, 1, 330., vec![event.clone()]);
+        for panel in &app.ws.panels {
+            assert_eq!(panel.tab().reveal, stays, "{event:?}");
+        }
     }
-    assert!(!measure(&mut app, &folders[2]));
-
-    // what the user makes is selected as ever
-    app.ws.tab_mut().reveal = true;
-    let path = profile.join("sizes/new");
-    let selection = [path.clone()].into();
-    let job = app.ops.submit(OpRequest::CreateDir { path });
-    app.result_tabs.insert(job, (id, false));
-    until(&mut app, |a| a.ws.tab().selection == selection);
 }
 
 /// Themes of the Workspace desktop in the whole window.

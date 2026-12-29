@@ -2304,7 +2304,6 @@ impl CockpitApp {
                             && dir.parent() == Some(t.location.as_path())
                         {
                             t.visible_dirty = true;
-                            t.scroll_to_cursor |= t.reveal;
                         }
                     }
                 }
@@ -2647,6 +2646,18 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        let acts = |event: &egui::Event| {
+            use egui::Event::{Key, MouseWheel, PointerButton};
+            matches!(
+                event,
+                MouseWheel { .. } | PointerButton { pressed: true, .. } | Key { pressed: true, .. }
+            )
+        };
+        if ctx.input(|i| i.events.iter().any(acts)) {
+            for tab in self.ws.panels.iter_mut().map(|panel| panel.tab_mut()) {
+                tab.reveal &= !tab.pending_select.is_empty();
+            }
+        }
         ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
@@ -2877,17 +2888,6 @@ impl CockpitApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.next_prompt();
         let ctx = ui.ctx().clone();
-        let tab = self.ws.tab_mut();
-        let acts = |event: &egui::Event| {
-            use egui::Event::{Key, MouseWheel, PointerButton};
-            matches!(
-                event,
-                MouseWheel { .. } | PointerButton { pressed: true, .. } | Key { pressed: true, .. }
-            )
-        };
-        if tab.pending_select.is_empty() && ctx.input(|i| i.events.iter().any(acts)) {
-            tab.reveal = false;
-        }
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
             ctx.content_rect(),

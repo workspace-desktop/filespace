@@ -195,8 +195,10 @@ pub struct Tab {
     /// Start an inline rename on the single `pending_select` item (new from template).
     pub pending_rename: bool,
     /// Another program asked to show what is selected, and the user hasn't done anything here since. It stays in
-    /// view when the sizes of folders change the order.
+    /// view when something changes its place, such as the sizes of folders.
     pub reveal: bool,
+    /// Where that was in the view when it last scrolled there, and how large the view was.
+    pub revealed_at: Option<(egui::Rect, egui::Vec2)>,
     /// Visible index the cursor had before its item vanished; the cursor moves to the
     /// nearest surviving neighbor (design doc 6.4).
     pub cursor_hint: Option<usize>,
@@ -279,6 +281,7 @@ impl Tab {
             locked: false,
             pending_select: Vec::new(),
             reveal: false,
+            revealed_at: None,
             pending_rename: false,
             cursor_hint: None,
             remembered_cursor: Default::default(),
