@@ -3999,12 +3999,18 @@ fn can_have(from: &Path, hidden: &Path) -> io::Result<bool> {
     match &linked {
         // (or the path would get too long)
         Err(e) if has_no_links(e) || e.kind() == ErrorKind::InvalidFilename => return Ok(false),
+        // (nothing was made, so what has the name by now is somebody else's)
+        Err(e) if is_refusal(e) => return linked.map(|()| true),
         _ => {}
     }
-    // (also if only the answer to the link got lost)
+    // After any other error, only the answer to the link can have got lost. Then the name is removed as well, but this
+    // computer can still remember that nothing had it.
     match remove_name(hidden) {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            let (why, hidden) = (io_msg(&e), display_name(hidden));
+        Err(e) if linked.is_err() || e.kind() != ErrorKind::NotFound => {
+            let (why, hidden) = (
+                io_msg(linked.as_ref().err().unwrap_or(&e)),
+                display_name(hidden),
+            );
             let has = format!("{why}. It can also have the hidden name “{hidden}” now");
             Err(io::Error::other(has))
         }
@@ -7136,6 +7142,27 @@ pub mod tests {
         assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
         assert_eq!(read(&from), "A");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // If that name isn't seen, the error says it. After a refusal, it is somebody else's.
+        for (error, kind) in [
+            (libc::EIO, ErrorKind::Other),
+            (libc::EEXIST, ErrorKind::AlreadyExists),
+        ] {
+            let hidden = temp_name(&dir, Path::new("a"));
+            if error == libc::EEXIST {
+                write(&hidden, "theirs");
+            }
+            ODD_LINKS.lock().unwrap().retain(|(p, _)| *p != dir);
+            ANSWERS
+                .lock()
+                .unwrap()
+                .push((hidden.clone(), error, NOTHING));
+            let e = can_have(&from, &hidden).unwrap_err();
+            assert_eq!(e.kind(), kind, "{e}");
+            let says_name = e.to_string().contains(&display_name(&hidden));
+            assert_eq!(says_name, error == libc::EIO, "{e}");
+            assert_eq!(hidden.exists(), error == libc::EEXIST);
+            assert_eq!(read(&from), "A");
+        }
         // If the answer to the first step gets lost, the file gets its old name back. If nothing has the hidden name, as
         // far as this computer knows, the error says that name.
         let [from, to] = ["mac/m", "mac/n"].map(|name| t.p(name));
