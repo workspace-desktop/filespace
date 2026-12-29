@@ -98,6 +98,66 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// Paths in the saved files. JSON only has Unicode, so one with a name that isn't UTF-8 is saved as a `file://`
+/// address. With only a `PathBuf`, nothing at all would be saved then.
+pub mod path_text {
+    use crate::fs::clipboard::{path_to_uri, uri_to_path};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::borrow::Cow;
+    use std::path::{Path, PathBuf};
+
+    fn text(path: &Path) -> Cow<'_, str> {
+        let text = path.to_str().map(Cow::from);
+        text.unwrap_or_else(|| path_to_uri(path).into())
+    }
+
+    fn path(text: String) -> PathBuf {
+        let address = uri_to_path(&text).filter(|path| path.to_str().is_none());
+        address.unwrap_or_else(|| text.into())
+    }
+
+    pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(&text(path))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<PathBuf, D::Error> {
+        String::deserialize(from).map(path)
+    }
+
+    pub mod list {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(paths: &[PathBuf], to: S) -> Result<S::Ok, S::Error> {
+            to.collect_seq(paths.iter().map(|path| text(path)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<PathBuf>, D::Error> {
+            let texts = Vec::<String>::deserialize(from)?;
+            Ok(texts.into_iter().map(path).collect())
+        }
+    }
+
+    pub mod keys {
+        use super::*;
+        use serde::Serialize;
+        use std::collections::BTreeMap;
+
+        pub fn serialize<S: Serializer, V: Serialize>(
+            map: &BTreeMap<PathBuf, V>,
+            to: S,
+        ) -> Result<S::Ok, S::Error> {
+            to.collect_map(map.iter().map(|(path, value)| (text(path), value)))
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
+            from: D,
+        ) -> Result<BTreeMap<PathBuf, V>, D::Error> {
+            let map = BTreeMap::<String, V>::deserialize(from)?;
+            Ok(map.into_iter().map(|(text, v)| (path(text), v)).collect())
+        }
+    }
+}
+
 /// User options. Every field has a serde default so old/partial files keep loading.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -195,6 +255,7 @@ pub struct Config {
     // layout
     pub show_sidebar: bool,
     /// Places hidden by the user; paths also identify virtual Recent/Starred entries.
+    #[serde(with = "path_text::list")]
     pub hidden_places: Vec<PathBuf>,
     pub sidebar_width: f32,
     pub show_inspector: bool,
@@ -343,6 +404,7 @@ impl Config {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
+    #[serde(with = "path_text")]
     pub path: PathBuf,
     /// Optional display label (defaults to the folder name).
     #[serde(default)]
@@ -366,12 +428,15 @@ const MAX_RECENTS: usize = 50;
 pub struct UserData {
     pub schema_version: u32,
     pub bookmarks: Vec<Bookmark>,
+    #[serde(with = "path_text::list")]
     pub starred: Vec<PathBuf>,
     /// Most recent first.
+    #[serde(with = "path_text::list")]
     pub recents: Vec<PathBuf>,
     #[serde(skip)]
     pub recent_changes: RecentChanges,
     pub layouts: BTreeMap<String, Layout>,
+    #[serde(with = "path_text::keys")]
     pub folder_rules: BTreeMap<PathBuf, FolderRule>,
     /// Programs the user confirmed running from Cockpit (asked once per file).
     #[serde(default)]
@@ -1090,6 +1155,51 @@ fn write_json<T: Serialize>(path: &Path, value: &T, back_up: bool) -> std::io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// They were an error, and then nothing else in the file was saved either.
+    #[test]
+    fn paths_that_are_not_utf8_are_saved() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/50%25 \xff\xe9/f"));
+        // (this is a name like any other)
+        let paths = [odd.clone(), "/50%25 \u{e9}".into(), "file:///x".into()];
+        let bookmark = |path: &PathBuf| Bookmark {
+            path: path.clone(),
+            label: None,
+        };
+        let user = UserData {
+            bookmarks: paths.iter().map(bookmark).collect(),
+            starred: paths.to_vec(),
+            recents: paths.to_vec(),
+            folder_rules: paths.clone().map(|p| (p, FolderRule::default())).into(),
+            ..Default::default()
+        };
+        let config = Config {
+            hidden_places: paths.to_vec(),
+            ..Default::default()
+        };
+        let session = Session {
+            layout: Some(crate::workspace::Workspace::new(odd, ViewPrefs::default()).layout()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name| dir.path().join(name);
+        save_json(&file("user"), &user).unwrap();
+        save_json(&file("config"), &config).unwrap();
+        save_json(&file("session"), &session).unwrap();
+        let read = |name| std::fs::read(file(name)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<UserData>(&read("user")).unwrap(),
+            user
+        );
+        assert_eq!(
+            serde_json::from_slice::<Config>(&read("config")).unwrap(),
+            config
+        );
+        assert_eq!(
+            serde_json::from_slice::<Session>(&read("session")).unwrap(),
+            session
+        );
+    }
 
     #[test]
     fn partial_config_loads_with_defaults() {

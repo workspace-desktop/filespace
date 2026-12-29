@@ -507,6 +507,7 @@ impl Tab {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TabSnapshot {
+    #[serde(with = "crate::config::path_text")]
     pub location: PathBuf,
     #[serde(default)]
     pub prefs: ViewPrefs,
