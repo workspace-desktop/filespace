@@ -108,18 +108,32 @@ First public version (0.1.0), not yet tagged.
   `gzip`, `xz`, `bzip2` or `zstd` reads all of it first. If something else is behind the compressed
   data, that is an error as well: it can be a damaged part of the archive.
 - A tar archive is an error if `bsdtar` can't read what it says about one of the files. That file was
-  just missing.
+  just missing. The same goes for one that is cut off in the middle of what it says about a file: GNU
+  tar took that for the end.
 - An archive that another program replaces or changes while it is being extracted is an error.
 - A ZIP without its end is an error, for example after a download that broke off. `bsdtar` extracted
   it, but made small text files of the links, and that counted as done. If `bsdtar` doesn't find
   the list of files in a ZIP that is whole, or doesn't know what kind of file one of them is,
-  `unzip` extracts it.
+  `unzip` extracts it. The same goes for a ZIP whose list wrongly says that a file is empty:
+  `bsdtar` believed that.
+- A ZIP is an error if its list has two files in the same place, or a file where another one is,
+  because a number in it is damaged. `bsdtar` left out one of them, and `unzip` could make an empty
+  file of it.
 - A RAR archive that is cut off exactly between two files is an error. `unrar` extracted the first
   ones and said that all was well. (Not in the older format, RAR 4, which doesn't always say where
   it ends.)
 - A RAR archive in that older format is an error if what it says about one of its files is damaged.
   `unrar` could leave out that file, and 7-Zip that one and all behind it, and both said that all
   was well.
+- Both checks look at every volume of a RAR archive, also if they are called `x.rar`, `x.r00` and so
+  on.
+- A RAR archive behind a program that extracts it only goes to `unrar` or 7-Zip now, like the others.
+  `bsdtar` doesn't compare its checksums.
+- One wrong bit can make the name of a file in a ZIP that of another one. The programs then replaced
+  one of them with the other and didn't mention it. Cockpit compares the two places that have the
+  name, and takes the program for which no file is lost, or says that the ZIP is damaged.
+- A ZIP is an error if `unzip` made an empty file because it doesn't know how that one is compressed,
+  or made a path shorter because it was too long. It only calls that a warning.
 - A disc image (`.iso`) is extracted with all of its files and links, or there is an error. `bsdtar`
   doesn't read UDF: from most images of Windows, only a note came out, and from some others a file of
   more than 4 GB without its end. 7-Zip makes empty files of the links in many. Nothing said so.
