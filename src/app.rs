@@ -154,22 +154,28 @@ impl CockpitApp {
             }
         }
         let paths: Vec<_> = folders.iter().map(|(folder, _)| folder.clone()).collect();
-        let mut last = self.ws.tab().id;
         for ((folder, files), is_dir) in folders.into_iter().zip(probe_dirs(&paths)) {
-            let is_open = self.ws.tab().location == folder;
-            let tab = match is_dir {
-                _ if is_open => Some(last),
-                Ok(true) => self.navigate(Some(last), folder, Destination::BackgroundTab),
-                not => {
-                    let why = not.err().unwrap_or("it is not a folder".into());
-                    self.toast_err(format!("Cannot open {}: {why}", folder.display()));
-                    None
-                }
-            };
-            if let Some(tab) = tab.and_then(|tab| self.tab_mut(tab)) {
-                last = tab.id;
-                tab.pending_select = files;
+            if self.ws.tab().location == folder {
+                self.ws.tab_mut().pending_select = files;
+                continue;
             }
+            let why = match is_dir {
+                // (it didn't when it was looked for, so it isn't known which folder this is)
+                Ok(true) if crate::launch_args::has_parent_dir(&folder) => NOT_RESPONDING.into(),
+                Ok(true) => {
+                    // (not with `navigate`: if this is a file by now, it is an error in the tab)
+                    let prefs = self.prefs_for_new_location(&folder, Some(self.ws.tab().id));
+                    let mut tab = Tab::new(folder, prefs);
+                    tab.pending_select = files;
+                    let id = tab.id;
+                    self.ws.focused_panel_mut().tabs.push(tab);
+                    self.load_tab(id);
+                    continue;
+                }
+                Ok(false) => "it is not a folder".into(),
+                Err(why) => why,
+            };
+            self.toast_err(format!("Cannot open {}: {why}", folder.display()));
         }
     }
 

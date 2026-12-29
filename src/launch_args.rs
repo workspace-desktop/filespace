@@ -1,6 +1,7 @@
 use crate::app::normalize;
 use crate::fs::clipboard::percent_decode;
 use crate::fs::mounts::look_each;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 #[derive(Debug, Default, PartialEq)]
 pub struct Start {
     pub folder: Option<PathBuf>,
-    /// These are selected, each in the folder that it is in.
+    /// These are selected, each in the folder that it is in. If there is a ".." in one, that folder wasn't found.
     pub select: Vec<PathBuf>,
 }
 
@@ -22,8 +23,8 @@ impl Start {
         };
         let first = args.next();
         if first.as_ref().is_some_and(|arg| arg == "--select") {
-            let select: Vec<_> = args.map(|arg| without_dots(&path(arg))).collect();
-            let first = select.first();
+            let select = without_dots(args.map(path).collect());
+            let first = select.iter().find(|file| !has_parent_dir(file));
             let folder = first.map(|file| file.parent().unwrap_or(file).to_path_buf());
             return Start { folder, select };
         }
@@ -34,19 +35,39 @@ impl Start {
     }
 }
 
-/// The path without "." and "..". Behind a link to a folder, ".." is not the folder that the link is in, but the one
-/// above the other folder. A link that is the last part of the path stays.
-fn without_dots(path: &Path) -> PathBuf {
-    if !path.components().any(|part| part == Component::ParentDir) {
-        return normalize(path);
-    }
+/// Whether there is a ".." in the path.
+pub fn has_parent_dir(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
+}
+
+/// The part of a path up to its last "..", and the rest.
+fn split_after_dots(path: &Path) -> Option<[PathBuf; 2]> {
+    let parts: Vec<_> = path.components().collect();
+    let last = parts
+        .iter()
+        .rposition(|part| *part == Component::ParentDir)?;
+    let (front, rest) = parts.split_at(last + 1);
+    Some([front, rest].map(|parts| parts.iter().collect()))
+}
+
+/// The paths without "." and "..". Behind a link to a folder, ".." is not the folder that the link is in, but the one
+/// above the other folder. Links behind that stay. A path whose ".." leads nowhere stays as it is.
+fn without_dots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let fronts = paths.iter().filter_map(|path| split_after_dots(path));
+    let mut fronts: Vec<_> = fronts.map(|[front, _]| front).collect();
+    fronts.sort();
+    fronts.dedup();
     // (a drive that doesn't answer can't hold this up)
-    let real = |path: &Path| look_each(&[path.into()], |path| path.canonicalize().ok()).pop()??;
-    let found = match (path.parent(), path.file_name()) {
-        (Some(folder), Some(name)) => real(folder).map(|folder| folder.join(name)),
-        _ => real(path),
+    let real = look_each(&fronts, |front| front.canonicalize().ok());
+    let real: HashMap<_, _> = fronts.into_iter().zip(real).collect();
+    let without = |path: PathBuf| match split_after_dots(&path) {
+        None => normalize(&path),
+        Some([front, rest]) => match &real[&front] {
+            Some(Some(real)) => normalize(&real.join(rest)),
+            _ => path,
+        },
     };
-    found.unwrap_or_else(|| normalize(path))
+    paths.into_iter().map(without).collect()
 }
 
 /// Accept plain paths and `file://` URIs (desktop launchers pass `%U`).
@@ -75,7 +96,7 @@ mod tests {
             (&["--select"], None, &[]),
             (&["--select", "/a/b"], Some("/a"), &["/a/b"]),
             (
-                &["--select", "file:///a/b%20c", "/a/../d/e/"],
+                &["--select", "file:///a/b%20c", "/usr/../d/e/"],
                 Some("/a"),
                 &["/a/b c", "/d/e"],
             ),
@@ -102,19 +123,33 @@ mod tests {
         for link in ["work/link", "data/x"] {
             std::os::unix::fs::symlink(d.join("data/sub"), d.join(link)).unwrap();
         }
-        for (arg, file) in [
+        let files = [
+            // (it isn't guessed what is meant by these)
+            ("work/gone/../x", "work/gone/../x"),
+            ("work/link/../gone/../x", "work/link/../gone/../x"),
             ("work/link/x", "work/link/x"),
             ("work/link/../x", "data/x"),
+            ("work/link/../x/y", "data/x/y"),
             ("work/link/../gone", "data/gone"),
+            ("work/link/../work/x", "data/work/x"),
             ("work/link/..", "data"),
-            ("work/gone/../x", "work/x"),
-            ("work/../data/x", "data/x"),
-        ] {
-            let args = ["--select".into(), d.join(arg).into_os_string()];
-            let start = Start::new(args.into_iter());
+            ("work/../data/./x", "data/x"),
+        ];
+        let start = |files: &[(&str, &str)]| {
+            let files = files.iter().map(|(arg, _)| d.join(arg).into_os_string());
+            Start::new(std::iter::once("--select".into()).chain(files))
+        };
+        for (arg, file) in files {
+            let start = start(&[(arg, file)]);
             assert_eq!(start.select, [d.join(file)], "{arg}");
-            assert_eq!(start.folder.as_deref(), d.join(file).parent(), "{arg}");
+            let folder = d.join(file).parent().map(PathBuf::from);
+            let folder = folder.filter(|_| !file.contains(".."));
+            assert_eq!(start.folder, folder, "{arg}");
         }
+        // all of them at once
+        let start = start(&files);
+        assert_eq!(start.select, files.map(|(_, file)| d.join(file)));
+        assert_eq!(start.folder, Some(d.join("work/link")));
     }
 
     #[test]

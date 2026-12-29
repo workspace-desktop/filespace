@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 use std::{fs, process::Command};
 
 fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
@@ -120,8 +121,9 @@ fn files_are_selected_at_the_start() {
         return;
     };
 
-    let [one, two] = ["one", "two"].map(|name| profile.join(name));
-    for dir in [&one, &two] {
+    let names = [&b"one"[..], b"two", b"\xff"].map(std::ffi::OsStr::from_bytes);
+    let [one, two, three] = names.map(|name| profile.join(name));
+    for dir in [&one, &two, &three] {
         fs::create_dir(dir).unwrap();
         for name in ["a", "b", "c", ".hidden"] {
             fs::write(dir.join(name), "x").unwrap();
@@ -137,6 +139,8 @@ fn files_are_selected_at_the_start() {
         two.join("a/b"),
         profile.join("gone/b"),
         profile.join("gone/c"),
+        profile.join("gone/../one/a"),
+        three.join("a"),
     ];
     let args = [
         &["--select".into()],
@@ -150,9 +154,13 @@ fn files_are_selected_at_the_start() {
         a.ws.all_tabs().all(|t| t.pending_select.is_empty())
     });
     let tabs: Vec<_> = app.ws.all_tabs().collect();
-    assert_eq!(tabs.len(), 2);
+    assert_eq!(tabs.len(), 3);
     assert_eq!(app.ws.tab().location, one, "the folder of the first one");
-    for (tab, dir, selected) in [(tabs[0], &one, &[0, 3][..]), (tabs[1], &two, &[2, 1])] {
+    for (tab, dir, selected) in [
+        (tabs[0], &one, &[0, 3][..]),
+        (tabs[1], &two, &[2, 1]),
+        (tabs[2], &three, &[9]),
+    ] {
         assert_eq!(&tab.location, dir);
         let selected: Vec<_> = selected.iter().map(|n| files[*n].clone()).collect();
         // (it is on one that is shown)
@@ -161,12 +169,18 @@ fn files_are_selected_at_the_start() {
         assert!(tab.scroll_to_cursor);
     }
     let said: Vec<_> = app.toasts.iter().map(|t| t.text.clone()).collect();
-    assert_eq!(said.len(), 2, "{said:?}");
+    assert_eq!(said.len(), 3, "{said:?}");
+    for (said, folder) in said[1..].iter().zip(["gone", "gone/../one"]) {
+        let error = format!("Cannot open {}: ", profile.join(folder).display());
+        assert!(said.starts_with(&error), "{said}");
+    }
     let error = format!(
         "Cannot open {}: it is not a folder",
         two.join("a").display()
     );
     assert_eq!(said[0], error);
+    // (nobody visited these, and the bookmarks can't be saved with a name like the last one in there)
+    assert!(app.user.recents.is_empty());
 }
 
 /// Themes of the Workspace desktop in the whole window.
