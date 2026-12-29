@@ -533,35 +533,31 @@ fn percent_encode_path(p: &Path) -> String {
     if out.is_empty() { "/".into() } else { out }
 }
 
-/// Permanently delete every item in every trash folder. Returns how many items were removed.
-pub fn empty() -> Result<usize, String> {
+/// All that Empty Trash deletes, with a message for each folder that may be another one.
+pub type Contents = Result<(Vec<TrashItem>, Vec<String>), String>;
+
+pub fn contents() -> Contents {
     let mut unknown = Vec::new();
-    let items = list_with(&mut unknown)?;
-    let done = purge(&items)?;
-    summarize(unknown).map(|()| done)
+    list_with(&mut unknown).map(|items| (items, unknown))
 }
 
-/// Permanently delete `items` (their files and their `.trashinfo` records). Returns how many
-/// were removed; on partial failure the error describes what was left.
-pub fn purge(items: &[TrashItem]) -> Result<usize, String> {
-    let mut done = 0;
-    let mut errors = Vec::new();
-    for it in items {
-        match remove_tree_force(&it.trashed_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                errors.push(format!("Cannot delete “{}”: {e}", it.name));
-                continue;
-            }
+/// Permanently delete `item` (its file or folder and its `.trashinfo` record). `go_on` is asked before everything in a
+/// folder. Once it says no, the rest stays, and it is an error.
+pub fn purge(item: &TrashItem, go_on: &dyn Fn(&fs::Metadata) -> bool) -> io::Result<()> {
+    let unless_gone = |result: io::Result<()>| match result {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    let path = &item.trashed_path;
+    unless_gone(fs::symlink_metadata(path).and_then(|found| {
+        if found.is_dir() {
+            let folder = (found.dev(), found.ino());
+            super::ops_ident::remove_own_tree(path, folder, &|_, found| go_on(found))
+        } else {
+            fs::remove_file(path)
         }
-        match fs::remove_file(&it.info_path) {
-            Ok(()) => done += 1,
-            Err(e) if e.kind() == ErrorKind::NotFound => done += 1,
-            Err(e) => errors.push(format!("Cannot delete the record of “{}”: {e}", it.name)),
-        }
-    }
-    summarize(errors).map(|()| done)
+    }))?;
+    unless_gone(fs::remove_file(&item.info_path))
 }
 
 /// Is `path` the `files` folder of a trash: `$XDG_DATA_HOME/Trash/files`,
@@ -802,15 +798,6 @@ fn summarize(errors: Vec<String>) -> Result<(), String> {
         1 => Err(errors.into_iter().next().unwrap()),
         n => Err(format!("{} (and {} more)", errors[0], n - 1)),
     }
-}
-
-/// Remove a file, symlink or folder tree (never following symlinks), making read-only
-/// folders writable when needed (they are common in trashed trees).
-pub(super) fn remove_tree_force(p: &Path) -> io::Result<()> {
-    if !fs::symlink_metadata(p)?.is_dir() {
-        return fs::remove_file(p);
-    }
-    super::ops_ident::remove_dir_tree(p, None, true)
 }
 
 #[cfg(test)]
@@ -1134,7 +1121,7 @@ mod tests {
         );
         assert!(!a.info_path.exists() && !a.trashed_path.exists());
 
-        assert_eq!(purge(std::slice::from_ref(&d)).unwrap(), 1);
+        purge(&d, &|_| true).unwrap();
         assert!(!d.trashed_path.exists() && !d.info_path.exists());
 
         // a readable but read-only folder (nothing unreadable inside) is purged too
@@ -1148,7 +1135,7 @@ mod tests {
         )
         .unwrap();
         let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
-        assert_eq!(purge(std::slice::from_ref(&ro)).unwrap(), 1);
+        purge(&ro, &|_| true).unwrap();
         assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
         fs::remove_dir_all(&vol).unwrap();
     }
