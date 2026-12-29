@@ -871,8 +871,7 @@ impl WriteCheck {
                 Err((_, e)) => return Err(e),
             };
             let fits = file.write_all(&data).and_then(|()| written(&file));
-            drop(file);
-            fs::remove_file(&p)?;
+            super::ops::remove_unfinished(&p, file, Drive::ByName)?;
             return fits;
         }
         result
@@ -1691,6 +1690,21 @@ pub mod tests {
         let full = check(&[&dir, &inner]).map_err(|e| e.raw_os_error());
         assert!(is_root || full == Err(Some(libc::ENOSPC)), "{full:?}");
         assert!(fs::read_dir(&inner).unwrap().next().is_none());
+        // (what another program puts in its place stays)
+        let deed = (inner.clone(), "theirs".to_string());
+        super::super::ops::tests::MEANWHILE
+            .lock()
+            .unwrap()
+            .push(deed);
+        assert!(check(&[&inner]).is_err());
+        let left = fs::read_dir(&inner)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&left).unwrap(), b"theirs");
+        fs::remove_file(left).unwrap();
         // (unless the archive has closed that, too)
         fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
         not_checked(&[&dir, &inner]);
