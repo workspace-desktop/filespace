@@ -3919,7 +3919,8 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
     };
     let _forget = Forget((!is_own).then(|| hidden.clone()));
     let result = match rename_through(from, &hidden, to, links) {
-        Ok(()) => match remove_name(&hidden) {
+        Ok(false) => Ok(()),
+        Ok(true) => match remove_name(&hidden) {
             Err(e) if e.kind() != ErrorKind::NotFound => {
                 let (name, hidden) = (display_name(to), display_name(&hidden));
                 Err(format!(
@@ -3960,14 +3961,14 @@ impl Drop for Forget {
     }
 }
 
-/// The steps of [`rename_in_steps`] without the last one: `hidden` can be there as well. After an error, the file isn't
-/// at `to`, but can be at `hidden`.
-fn rename_through(from: &Path, hidden: &Path, to: &Path, links: Links) -> io::Result<()> {
+/// The steps of [`rename_in_steps`] without the last one. Returns whether the file still has the name `hidden` as well.
+/// After an error, the file isn't at `to`, but can be at `hidden`.
+fn rename_through(from: &Path, hidden: &Path, to: &Path, links: Links) -> io::Result<bool> {
     if from != hidden {
         match fs::rename(from, hidden) {
             // (the path would get too long)
             Err(e) if e.kind() == ErrorKind::InvalidFilename => {
-                return rename_to_empty_file(from, to);
+                return rename_to_empty_file(from, to).map(|()| false);
             }
             done => done?,
         }
@@ -3977,12 +3978,12 @@ fn rename_through(from: &Path, hidden: &Path, to: &Path, links: Links) -> io::Re
     // (Another program can just have replaced it. Windows removes no name of a file that is only read.)
     let file = ident::look_anew(hidden)?;
     if !file.is_file() || links == Links::Windows && file.permissions().readonly() {
-        return rename_to_empty_file(hidden, to);
+        return rename_to_empty_file(hidden, to).map(|()| false);
     }
     match link(hidden, to) {
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Err(e),
         // (this one can't get a second name, for example because it is another user's)
-        Err(_) => return rename_to_empty_file(hidden, to),
+        Err(_) => return rename_to_empty_file(hidden, to).map(|()| false),
         Ok(()) => {}
     }
     #[cfg(test)]
@@ -3992,7 +3993,7 @@ fn rename_through(from: &Path, hidden: &Path, to: &Path, links: Links) -> io::Re
     match ident::look_anew(to) {
         Ok(now) if !now.is_file() => Err(ErrorKind::AlreadyExists.into()),
         Err(e) if e.kind() == ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        _ => Ok(true),
     }
 }
 
@@ -6970,6 +6971,17 @@ pub mod tests {
             }
             assert_eq!(read(&to), "C", "{server}");
             MEANWHILE.lock().unwrap().retain(|(p, _)| *p != from);
+            // There can be no room in the path for a hidden name. (4,095 bytes are the most.)
+            let mut deep = dir.join("deep");
+            while deep.as_os_str().len() < 4_090 {
+                let room = 4_092 - deep.as_os_str().len();
+                deep.push("x".repeat(if room > 220 { 200 } else { room - 1 }));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            write(&deep.join("a"), "A");
+            rename_noreplace_fallback(&deep.join("a"), &deep.join("b")).unwrap();
+            assert_eq!(read(&deep.join("b")), "A", "{server}");
+            assert_eq!(fs::read_dir(&deep).unwrap().count(), 1, "{server}");
         }
         // The path of an open folder can be that of another one later.
         let [linux, mac] = ["linux", "mac"].map(|server| File::open(t.p(server)).unwrap());
