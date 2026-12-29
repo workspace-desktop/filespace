@@ -292,24 +292,20 @@ pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_, _| true, &|| true)?;
+    clear(p, expected, force, &|_, _| true, &|_| (), &|| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
 }
 
 /// [`remove_dir_tree`] with `force`, but asked `go_on` before each look at an item: if not, nothing more is done, and this
-/// is an [`ErrorKind::Interrupted`]. `before` is told of what is deleted next.
+/// is an [`ErrorKind::Interrupted`]. `gone` is told of what has been deleted in it.
 pub fn remove_dir_tree_while(
     p: &Path,
     expected: (u64, u64),
-    before: &dyn Fn(&fs::Metadata),
+    gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
-    let all = |_: &Path, found: &fs::Metadata| {
-        before(found);
-        true
-    };
-    clear(p, Some(expected), true, &all, go_on)?;
+    clear(p, Some(expected), true, &|_, _| true, gone, go_on)?;
     fs::remove_dir(p)
 }
 
@@ -327,7 +323,7 @@ pub fn clear_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours, &|| true)
+    clear(p, Some(expected), true, is_ours, &|_| (), &|| true)
 }
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
@@ -341,7 +337,7 @@ pub fn remove_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours, &|| true)?;
+    clear(p, Some(expected), true, is_ours, &|_| (), &|| true)?;
     fs::remove_dir(p)
 }
 
@@ -350,6 +346,7 @@ fn clear(
     expected: Option<(u64, u64)>,
     force: bool,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+    gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
@@ -369,7 +366,7 @@ fn clear(
         make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours, go_on);
         super::ops::refuse_other_fs(p, &inside, go_on)?;
     }
-    empty_dir(&inside, on, Path::new(""), is_ours, go_on)
+    empty_dir(&inside, on, Path::new(""), is_ours, gone, go_on)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -402,6 +399,7 @@ fn empty_dir(
     on: Place,
     rel: &Path,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+    gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
@@ -424,6 +422,7 @@ fn empty_dir(
             folders.push((e.path(), rel));
         } else {
             unless_gone(fs::remove_file(e.path()))?;
+            gone(&meta);
         }
     }
     for (folder, rel) in folders {
@@ -437,14 +436,18 @@ fn empty_dir(
                 "Another drive was mounted in it meanwhile; the rest was not deleted",
             ));
         }
-        if !is_ours(&rel, &dir.metadata()?) {
+        let meta = dir.metadata()?;
+        if !is_ours(&rel, &meta) {
             continue;
         }
-        empty_dir(&path, on, &rel, is_ours, go_on)?;
+        empty_dir(&path, on, &rel, is_ours, gone, go_on)?;
         match unless_gone(fs::remove_dir(&folder)) {
             // (what others have put there, so the rest can still go)
             Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
-            result => result?,
+            result => {
+                result?;
+                gone(&meta);
+            }
         }
     }
     Ok(())
@@ -1430,23 +1433,31 @@ pub mod tests {
             let count = || walkdir::WalkDir::new(&dir).into_iter().count();
             let made = count();
             let (asked, told, left) = (Cell::new(0), Cell::new(0), Cell::new(made));
+            let said = |found: &fs::Metadata| (found.is_dir(), found.ino());
+            let inside = walkdir::WalkDir::new(&dir).min_depth(1).into_iter();
+            let all: std::collections::HashSet<_> = inside
+                .map(|e| said(&e.unwrap().metadata().unwrap()))
+                .collect();
+            let deleted = std::cell::RefCell::new(all.clone());
+            deleted.borrow_mut().clear();
             let go_on = || {
                 asked.set(asked.get() + 1);
                 // (the last thing in a folder, and the folder)
                 assert!(left.replace(count()) <= count() + 2);
                 asked.get() < stop_at
             };
-            let before = |_: &fs::Metadata| {
-                assert!(asked.get() < stop_at);
+            let gone = |found: &fs::Metadata| {
+                assert!(deleted.borrow_mut().insert(said(found)));
                 told.set(told.get() + 1);
+                assert_eq!(count(), made - told.get());
             };
             let found = fs::metadata(&dir).unwrap();
             let id = (found.dev(), found.ino());
-            let result = remove_dir_tree_while(&dir, id, &before, &go_on);
+            let result = remove_dir_tree_while(&dir, id, &gone, &go_on);
             if asked.get() < stop_at {
                 result.unwrap();
                 assert!(!dir.exists());
-                assert!(told.get() >= made - 1);
+                assert_eq!(*deleted.borrow(), all);
                 // It looks at everything in it for another drive, for closed folders, for another drive in those, and
                 // to delete it, and then at the folders again.
                 let inside = made - 1;

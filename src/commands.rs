@@ -220,7 +220,7 @@ pub enum Action {
     /// Run a user script with the current targets (Nautilus-compatible environment).
     RunScript(PathBuf),
     /// Empty the trash (after confirmation).
-    EmptyTrashNow,
+    EmptyTrashNow(crate::fs::ops::InTrash),
     /// Show media from the web in the Inspector, which asks before it connects.
     OpenWeb(crate::fs::web::Address),
     /// Hand a web address to the default browser.

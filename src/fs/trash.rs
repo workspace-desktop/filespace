@@ -8,6 +8,7 @@
 //! and a failure leaves the item where it was.
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
@@ -18,6 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::ops::{is_own, open_dir};
+use super::ops_ident::{Ident, TAKEN, remove_dir_tree_while};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use parking_lot::Mutex;
 
@@ -38,6 +40,8 @@ pub struct TrashItem {
     /// Size in bytes for files and symlinks; `None` for folders and missing items.
     pub size: Option<u64>,
     pub is_dir: bool,
+    /// What was there when it was listed.
+    pub found: Option<Ident>,
 }
 
 /// Parsed content of a `.trashinfo` file.
@@ -54,9 +58,9 @@ pub fn list() -> Result<Vec<TrashItem>, String> {
 
 /// [`list`], with a message in `unknown` for each folder that may be another one.
 fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
-    let mut out: Vec<TrashItem> = record_paths(false, unknown)?
-        .iter()
-        .filter_map(|(folder, info)| item_from_info(folder, info))
+    let mounts = drives()?;
+    let mut out: Vec<TrashItem> = record_paths(&mounts, false, unknown)
+        .filter_map(|(folder, info)| item_from_info(&folder, &info))
         .collect();
     out.sort_by(|a, b| {
         b.deleted_at
@@ -69,8 +73,7 @@ fn list_with(unknown: &mut Vec<String>) -> Result<Vec<TrashItem>, String> {
 /// The path of every record in the user's trash folders, and where its item came from. On a drive
 /// that is mounted in several places, for each of them.
 pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    Ok(record_paths(true, &mut Vec::new())?
-        .into_iter()
+    Ok(record_paths(&drives()?, true, &mut Vec::new())
         .filter_map(|(folder, info)| {
             let original = read_info(&folder, &info)?.original_path;
             Some((info, original))
@@ -78,21 +81,23 @@ pub fn records() -> Result<Vec<(PathBuf, PathBuf)>, String> {
         .collect())
 }
 
-/// Every trash folder with each of its `.trashinfo` files. For the rest see [`trash_folders`].
+fn drives() -> Result<Vec<PathBuf>, String> {
+    mount_points().map_err(|e| format!("Could not read the Trash: {e}"))
+}
+
+/// Every trash folder with each of its `.trashinfo` files. For the rest see [`trash_folders`]. (A drive that takes long
+/// doesn't hold up those before it.)
 fn record_paths(
+    mounts: &[PathBuf],
     all_paths: bool,
     unknown: &mut Vec<String>,
-) -> Result<Vec<(PathBuf, PathBuf)>, String> {
-    let mounts = mount_points().map_err(|e| format!("Could not read the Trash: {e}"))?;
-    let mut out = Vec::new();
-    for folder in trash_folders(home_trash(), &mounts, uid(), all_paths, unknown) {
-        out.extend(records_in(&folder).map(|info| (folder.clone(), info)));
-    }
-    Ok(out)
+) -> impl Iterator<Item = (PathBuf, PathBuf)> {
+    trash_folders(home_trash(), mounts, uid(), all_paths, unknown)
+        .flat_map(|folder| records_in(&folder).map(move |info| (folder.clone(), info)))
 }
 
 /// The `.trashinfo` files in the trash folder `trash`.
-fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> {
+fn records_in(trash: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     let all = fs::read_dir(trash.join("info")).into_iter().flatten();
     all.filter_map(|e| Some(e.ok()?.path())).filter(|info| {
         // (the item of one called `...trashinfo` would be the trash folder itself)
@@ -137,7 +142,7 @@ pub fn restore_entry(trashed: &Path, info: &Path, original: &Path) -> io::Result
             "invalid original location",
         ));
     };
-    fs::symlink_metadata(trashed)?;
+    let _busy = Busy::with(&fs::symlink_metadata(trashed)?)?;
     fs::create_dir_all(parent)?;
     match super::ops::rename_noreplace(trashed, original) {
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
@@ -541,27 +546,91 @@ pub fn contents() -> Contents {
     list_with(&mut unknown).map(|items| (items, unknown))
 }
 
-/// Permanently delete `item` (its file or folder and its `.trashinfo` record). `before` is told of everything in a folder
-/// that is deleted next. Once `go_on` says no, the rest of a folder stays, and it is an error.
+/// An item that is deleted or restored right now. If a folder went back to its old place meanwhile, whoever deletes it
+/// would go on there: an open folder stays the same one.
+struct Busy((u64, u64));
+
+static BUSY: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+impl Busy {
+    fn with(item: &fs::Metadata) -> io::Result<Busy> {
+        let this = (item.dev(), item.ino());
+        let mut all = BUSY.lock();
+        if all.contains(&this) {
+            return Err(io::Error::other(
+                "it is being deleted or restored right now",
+            ));
+        }
+        all.push(this);
+        Ok(Busy(this))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.lock().retain(|other| *other != self.0);
+    }
+}
+
+/// Permanently delete `item` (its file or folder and its `.trashinfo` record), if it is still what was listed. `gone` is
+/// told of everything in a folder that has been deleted. Once `go_on` says no, the rest of a folder stays, and it is an
+/// error.
 pub fn purge(
     item: &TrashItem,
-    before: &dyn Fn(&fs::Metadata),
+    gone: &dyn Fn(&fs::Metadata),
     go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
-    let unless_gone = |result: io::Result<()>| match result {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
+    let look = |path: &Path| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        found => found.map(Some),
     };
     let path = &item.trashed_path;
-    unless_gone(fs::symlink_metadata(path).and_then(|found| {
-        if found.is_dir() {
-            let folder = (found.dev(), found.ino());
-            super::ops_ident::remove_dir_tree_while(path, folder, before, go_on)
+    let is_it = |now: &fs::Metadata| item.found.is_some_and(|listed| listed.unchanged(now));
+    if let Some(now) = look(path)? {
+        let _busy = Busy::with(&now)?;
+        if !is_it(&now) {
+            return Err(io::Error::other(TAKEN));
+        }
+        // (other programs can restore it, too)
+        let lost = Cell::new(None);
+        let go_on = || {
+            let is_there = || match look(path) {
+                Ok(Some(now)) if is_it(&now) => true,
+                now => {
+                    const MOVED: &str = "Another program has moved or deleted it meanwhile; a part of it can be gone";
+                    lost.set(Some(now.err().unwrap_or_else(|| io::Error::other(MOVED))));
+                    false
+                }
+            };
+            go_on() && is_there()
+        };
+        let deleted = if now.is_dir() {
+            remove_dir_tree_while(path, (now.dev(), now.ino()), gone, &go_on)
         } else {
             fs::remove_file(path)
+        };
+        match lost.take().map_or(deleted, Err) {
+            // (it can also be something in it that was not found)
+            Err(e) if e.kind() == ErrorKind::NotFound && look(path)?.is_none() => {}
+            result => result?,
         }
-    }))?;
-    unless_gone(fs::remove_file(&item.info_path))
+    }
+    // (once an item is gone, another one can get its name)
+    let info = &item.info_path;
+    let folder = info.parent().and_then(Path::parent);
+    let is_its = |now: TrashInfo| {
+        (now.original_path, now.deleted_at) == (item.original_path.clone(), item.deleted_at)
+    };
+    if !folder.is_some_and(|folder| read_info(folder, info).is_some_and(is_its)) {
+        return Ok(());
+    }
+    match fs::remove_file(info) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(io::Error::other(format!(
+            "It is deleted, but its record in the Trash is not: {}",
+            super::ops::io_msg(&e)
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Is `path` the `files` folder of a trash: `$XDG_DATA_HOME/Trash/files`,
@@ -760,6 +829,7 @@ fn item_from_info(trash_root: &Path, info_path: &Path) -> Option<TrashItem> {
         deleted_at: info.deleted_at,
         size,
         is_dir,
+        found: meta.as_ref().map(Ident::of),
     })
 }
 
@@ -772,20 +842,19 @@ fn trash_folders(
     uid: u32,
     all_paths: bool,
     unknown: &mut Vec<String>,
-) -> Vec<PathBuf> {
+) -> impl Iterator<Item = PathBuf> {
     let (mut paths, mut folders) = (HashSet::new(), HashSet::new());
     home.into_iter()
         .map(Ok)
-        .chain(mounts.iter().flat_map(|top| volume_trashes(top, uid)))
+        .chain(mounts.iter().flat_map(move |top| volume_trashes(top, uid)))
         .filter_map(|t| t.map_err(|why| unknown.push(why)).ok())
-        .filter(|t| {
+        .filter(move |t| {
             fs::metadata(t).is_ok_and(|m| {
                 let new = folders.insert((m.dev(), m.ino()));
                 // (mounts can also be stacked in one place)
                 m.is_dir() && paths.insert(t.clone()) && (new || all_paths)
             })
         })
-        .collect()
 }
 
 fn conflict_msg(it: &TrashItem, blocking: &Path) -> String {
@@ -915,7 +984,9 @@ mod tests {
         let alias = t.join("the same drive");
         std::os::unix::fs::symlink(&usb, &alias).unwrap();
         let mounts = [usb.clone(), t.join("gone"), alias.clone(), usb.clone()];
-        let folders = || trash_folders(Some(home.clone()), &mounts, uid(), false, &mut vec![]);
+        let folders = || -> Vec<_> {
+            trash_folders(Some(home.clone()), &mounts, uid(), false, &mut vec![]).collect()
+        };
         // a shared folder without the sticky bit is not trusted
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::set_permissions(usb.join(".Trash"), fs::Permissions::from_mode(0o1777)).unwrap();
@@ -925,7 +996,7 @@ mod tests {
         assert_eq!(folders(), [home.clone(), own.clone()]);
         fs::remove_file(shared.join("files")).unwrap();
         // Undo looks for the path that an item was moved from, which can be any of them.
-        let all = trash_folders(None, &mounts, uid(), true, &mut vec![]);
+        let all: Vec<_> = trash_folders(None, &mounts, uid(), true, &mut vec![]).collect();
         let tops: Vec<_> = all.iter().map(|trash| topdir_of(trash).unwrap()).collect();
         assert_eq!(tops, [&usb, &usb, &alias, &alias]);
 
@@ -994,8 +1065,9 @@ mod tests {
                 vol.join(format!(".Trash-{me}"))
             };
             let mounts = [vol.clone(), PathBuf::from("/")];
-            let folders =
-                |unknown: &mut Vec<String>| trash_folders(None, &mounts, me, false, unknown);
+            let folders = |unknown: &mut Vec<String>| -> Vec<_> {
+                trash_folders(None, &mounts, me, false, unknown).collect()
+            };
             let full = |now: bool| {
                 let mut all = super::super::ops::FULL.lock();
                 all.retain(|dir| *dir != trash);
@@ -1141,6 +1213,37 @@ mod tests {
         let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
         purge(&ro, &|_| (), &|| true).unwrap();
         assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
+
+        // but not what others have put there since
+        for folder in [false, true] {
+            let (path, info) = (root.join("files/x"), root.join("info/x.trashinfo"));
+            let put = || match folder {
+                true => fs::create_dir(&path).unwrap(),
+                false => fs::write(&path, "x").unwrap(),
+            };
+            put();
+            fs::write(&info, "[Trash Info]\nPath=old\n").unwrap();
+            let old = item_for_trashed_path(&path).unwrap();
+            fs::rename(&path, vol.join("restored")).unwrap();
+            put();
+            let e = purge(&old, &|_| (), &|| true).unwrap_err();
+            assert_eq!(e.to_string(), TAKEN);
+            assert!(path.exists() && info.exists());
+            // (a record that belongs to something else)
+            fs::rename(&path, vol.join("elsewhere")).unwrap();
+            fs::write(&info, "[Trash Info]\nPath=new\n").unwrap();
+            purge(&old, &|_| (), &|| true).unwrap();
+            assert!(info.exists());
+            fs::write(&info, "[Trash Info]\nPath=old\n").unwrap();
+            purge(&old, &|_| (), &|| true).unwrap();
+            assert!(!info.exists());
+            for path in ["restored", "elsewhere"].map(|name| vol.join(name)) {
+                match folder {
+                    true => fs::remove_dir(path).unwrap(),
+                    false => fs::remove_file(path).unwrap(),
+                }
+            }
+        }
         fs::remove_dir_all(&vol).unwrap();
     }
 

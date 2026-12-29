@@ -1550,7 +1550,7 @@ impl CockpitApp {
                 self.actions.push(Action::Confirm {
                     title: "Empty Trash".into(),
                     message: "Permanently delete all items in the trash? This cannot be undone.".into(),
-                    then: Box::new(Action::EmptyTrashNow),
+                    then: Box::new(Action::EmptyTrashNow(crate::fs::ops::InTrash::read(crate::fs::trash::contents))),
                 });
             }
             ClearRecents => {
@@ -1789,8 +1789,8 @@ impl CockpitApp {
                 }
                 self.cfg_dirty = true;
             }
-            Action::EmptyTrashNow => {
-                self.ops.empty_trash(crate::fs::trash::contents);
+            Action::EmptyTrashNow(what) => {
+                self.ops.empty_trash(what);
             }
             Action::RunScript(script) => {
                 let targets = self.targets();
