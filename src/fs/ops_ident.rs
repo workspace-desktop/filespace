@@ -427,6 +427,7 @@ fn empty_dir(
         }
     }
     for (folder, rel) in folders {
+        may_go_on(go_on)?;
         let (dir, path) = match pin_dir(&folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             r => r?,
@@ -1416,41 +1417,48 @@ pub mod tests {
     /// On a slow drive, even a look at the rest of a large folder can take minutes.
     #[test]
     fn a_folder_is_not_looked_at_any_further_once_the_user_cancels() {
+        use std::cell::Cell;
         let dir = std::env::temp_dir().join(format!("cockpit-stop-{}", std::process::id()));
-        let all = |dir: &Path| walkdir::WalkDir::new(dir).into_iter().count();
-        let made = 3 * 21;
         for stop_at in 1.. {
             let _ = fs::remove_dir_all(&dir);
             for folder in ["", "a", "a/b"].map(|f| dir.join(f)) {
-                fs::create_dir_all(&folder).unwrap();
-                for n in 0..20 {
+                for n in 0..5 {
+                    fs::create_dir_all(folder.join(format!("empty {n}"))).unwrap();
                     fs::write(folder.join(n.to_string()), "").unwrap();
                 }
             }
-            let asked = std::cell::Cell::new(0);
-            let deleted = std::cell::Cell::new(0);
+            let count = || walkdir::WalkDir::new(&dir).into_iter().count();
+            let made = count();
+            let (asked, told, left) = (Cell::new(0), Cell::new(0), Cell::new(made));
             let go_on = || {
                 asked.set(asked.get() + 1);
+                // (the last thing in a folder, and the folder)
+                assert!(left.replace(count()) <= count() + 2);
                 asked.get() < stop_at
             };
-            let before = |found: &fs::Metadata| {
+            let before = |_: &fs::Metadata| {
                 assert!(asked.get() < stop_at);
-                deleted.set(deleted.get() + u32::from(found.is_file()));
+                told.set(told.get() + 1);
             };
-            let made_at = fs::metadata(&dir).unwrap();
-            let id = (made_at.dev(), made_at.ino());
+            let found = fs::metadata(&dir).unwrap();
+            let id = (found.dev(), found.ino());
             let result = remove_dir_tree_while(&dir, id, &before, &go_on);
             if asked.get() < stop_at {
                 result.unwrap();
                 assert!(!dir.exists());
-                // (three looks at everything in the folder, but at the folders only once more)
-                assert!(stop_at > 3 * 62, "asked {} times", asked.get());
+                assert!(told.get() >= made - 1);
+                // It looks at everything in it for another drive, for closed folders, for another drive in those, and
+                // to delete it, and then at the folders again.
+                let inside = made - 1;
+                let folders = inside - 3 * 5;
+                assert_eq!(asked.get(), 4 * inside + folders);
                 return;
             }
             assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+            assert_eq!(count(), left.get());
             // (it can be in a folder of a folder of the folder)
-            assert!(asked.get() < stop_at + 4, "{} after {stop_at}", asked.get());
-            assert!(all(&dir) >= made - deleted.get() as usize);
+            let more = asked.get() - stop_at;
+            assert!(more < 4, "{more} more after {stop_at}");
         }
     }
 
