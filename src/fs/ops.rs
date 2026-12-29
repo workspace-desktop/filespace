@@ -3927,24 +3927,12 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
         temp_name(from.parent().unwrap_or(Path::new("/")), from)
     };
     let _forget = Forget((!is_own).then(|| hidden.clone()));
-    if links == Links::Unknown && !is_own {
-        // This file tells, and better as long as it has its name: maybe nothing new can be made here. (Windows removes no
-        // name of one that is only read.)
-        let is_read_only = fs::symlink_metadata(from)?.permissions().readonly();
-        let linked = match is_read_only {
-            true => Err(ErrorKind::InvalidFilename.into()),
-            false => link(from, &hidden).and_then(|()| remove_name(&hidden)),
-        };
-        match linked {
-            Err(e) if e.kind() == ErrorKind::InvalidFilename || has_no_links(&e) => {
-                return rename_to_empty_file(from, to);
-            }
-            done => done?,
-        }
+    if links == Links::Unknown && !is_own && !can_have(from, &hidden)? {
+        return rename_to_empty_file(from, to);
     }
     let first_step = match is_own {
         true => Ok(()),
-        false => fs::rename(from, &hidden),
+        false => rename_aside(from, &hidden),
     };
     if let Err(e) = &first_step
         && e.kind() == ErrorKind::InvalidFilename
@@ -3952,6 +3940,7 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
         return rename_to_empty_file(from, to); // (the path would get too long)
     }
     let was_renamed = !is_own && first_step.is_ok();
+    let was_refused = first_step.as_ref().is_err_and(is_refusal);
     #[cfg(test)]
     if was_renamed {
         tests::meanwhile(from, &hidden);
@@ -3971,14 +3960,18 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
         Err(e) => {
             let now = fs::symlink_metadata(&hidden);
             let isnt_there = now.is_err_and(|e| e.kind() == ErrorKind::NotFound);
-            // (An error of the first step can also be a lost answer of a server.)
-            if is_own || isnt_there && !was_renamed {
+            // (Another error of the first step can also be a lost answer of a server, and then this computer can still
+            // remember that nothing had the hidden name.)
+            if is_own || isnt_there && was_refused {
                 return Err(e);
             }
-            // (somebody has renamed the folder around it, for example)
-            let last = format!("It had the hidden name “{}” last", display_name(&hidden));
             let where_now = match (!isnt_there).then(|| give_back(&hidden, from)) {
-                None => last,
+                // (somebody has renamed the folder around it, for example)
+                None => {
+                    let has = if was_renamed { "had" } else { "may have" };
+                    let hidden = display_name(&hidden);
+                    format!("It {has} the hidden name “{hidden}” after that")
+                }
                 Some(Ok(at)) if at == from => return Err(e),
                 Some(Ok(at)) => format!(
                     "Another item has its old name, so it is called “{}” now",
@@ -3994,6 +3987,36 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
     };
     // (Whoever gets a usual error may go on with `from`. So this says something else if that isn't this file any more.)
     result.map_err(io::Error::other)
+}
+
+/// Whether this file can have a second name, `hidden`, where that couldn't be tried with another one. Better as long as it
+/// has its own name: maybe nothing new can be made there.
+fn can_have(from: &Path, hidden: &Path) -> io::Result<bool> {
+    if fs::symlink_metadata(from)?.permissions().readonly() {
+        return Ok(false); // (Windows wouldn't remove that name again)
+    }
+    let linked = link(from, hidden);
+    match &linked {
+        // (or the path would get too long)
+        Err(e) if has_no_links(e) || e.kind() == ErrorKind::InvalidFilename => return Ok(false),
+        _ => {}
+    }
+    // (also if only the answer to the link got lost)
+    match remove_name(hidden) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            let (why, hidden) = (io_msg(&e), display_name(hidden));
+            let has = format!("{why}. It can also have the hidden name “{hidden}” now");
+            Err(io::Error::other(has))
+        }
+        _ => linked.map(|()| true),
+    }
+}
+
+fn rename_aside(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    return tests::rename(from, to);
+    #[cfg(not(test))]
+    fs::rename(from, to)
 }
 
 /// Take a name out of [`made_up_names`] in the end.
@@ -6916,6 +6939,10 @@ pub mod tests {
         if let Some((_, e)) = answer.filter(|_| is_others()) {
             return Some(Err(io::Error::from_raw_os_error(*e)));
         }
+        if is_odd(from, "lost") {
+            fs::hard_link(from, to).unwrap();
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
         if is_odd(from, "full") {
             return Some(Err(io::Error::from_raw_os_error(libc::EPERM)));
         }
@@ -7098,6 +7125,44 @@ pub mod tests {
                 fs::remove_file(dir.join(name)).unwrap();
             }
         }
+        // If the answer to the link gets lost there, no second name stays.
+        let dir = t.p("lost");
+        fs::create_dir(&dir).unwrap();
+        ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+        ODD_LINKS.lock().unwrap().push((dir.clone(), "lost"));
+        let [from, to] = ["a", "b"].map(|name| dir.join(name));
+        write(&from, "A");
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(read(&from), "A");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // If the answer to the first step gets lost, the file gets its old name back. If nothing has the hidden name, as
+        // far as this computer knows, the error says that name.
+        let [from, to] = ["mac/m", "mac/n"].map(|name| t.p(name));
+        write(&from, "M");
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EIO, RENAMED));
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(read(&from), "M");
+        const UNSEEN: Deed = |from, _| fs::rename(from, from.with_extension("unseen")).unwrap();
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EIO, UNSEEN));
+        let e = io_msg(&rename_noreplace_fallback(&from, &to).unwrap_err());
+        assert!(e.contains("may have the hidden name “.m.cockpit-"), "{e}");
+        // (a refusal says that nothing was renamed)
+        write(&from, "M");
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EACCES, NOTHING));
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(read(&from), "M");
         // The path of an open folder can be that of another one later.
         let [linux, mac] = ["linux", "mac"].map(|server| File::open(t.p(server)).unwrap());
         let open = ident::open_path(&linux).join("a");
