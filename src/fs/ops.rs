@@ -3797,7 +3797,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         }
         match links_at(to) {
             Links::Usual => {}
-            links @ (Links::Odd | Links::Windows) if m.is_file() => {
+            links @ (Links::Odd | Links::Windows | Links::Unknown) if m.is_file() => {
                 return rename_in_steps(from, to, links);
             }
             _ => return reserve(),
@@ -3885,6 +3885,10 @@ fn has_no_links(e: &io::Error) -> bool {
 fn rename_to_empty_file(from: &Path, to: &Path) -> io::Result<()> {
     // (Here the race could cost another process the file that it puts in the place of our
     // reservation right before the rename. No system call prevents that.)
+    #[cfg(test)]
+    if tests::is_odd(to, "full") {
+        return Err(ErrorKind::StorageFull.into());
+    }
     File::create_new(to)?;
     #[cfg(test)]
     tests::meanwhile(from, to);
@@ -3923,6 +3927,21 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
         temp_name(from.parent().unwrap_or(Path::new("/")), from)
     };
     let _forget = Forget((!is_own).then(|| hidden.clone()));
+    if links == Links::Unknown && !is_own {
+        // This file tells, and better as long as it has its name: maybe nothing new can be made here. (Windows removes no
+        // name of one that is only read.)
+        let is_read_only = fs::symlink_metadata(from)?.permissions().readonly();
+        let linked = match is_read_only {
+            true => Err(ErrorKind::InvalidFilename.into()),
+            false => link(from, &hidden).and_then(|()| remove_name(&hidden)),
+        };
+        match linked {
+            Err(e) if e.kind() == ErrorKind::InvalidFilename || has_no_links(&e) => {
+                return rename_to_empty_file(from, to);
+            }
+            done => done?,
+        }
+    }
     let first_step = match is_own {
         true => Ok(()),
         false => fs::rename(from, &hidden),
@@ -3965,7 +3984,10 @@ fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
                     "Another item has its old name, so it is called “{}” now",
                     display_name(&at)
                 ),
-                Some(Err(_)) => format!("It has the hidden name “{}” now", display_name(&hidden)),
+                Some(Err(_)) => {
+                    let has = if was_renamed { "has" } else { "may have" };
+                    format!("It {has} the hidden name “{}” now", display_name(&hidden))
+                }
             };
             Err(format!("{}. {where_now}", io_msg(&e)))
         }
@@ -3989,7 +4011,7 @@ impl Drop for Forget {
 fn rename_through(hidden: &Path, to: &Path, links: Links) -> io::Result<bool> {
     // (Another program can just have replaced it. Windows removes no name of a file that is only read.)
     let file = ident::look_anew(hidden)?;
-    if !file.is_file() || links == Links::Windows && file.permissions().readonly() {
+    if !file.is_file() || links != Links::Odd && file.permissions().readonly() {
         return rename_to_empty_file(hidden, to).map(|()| false);
     }
     match link(hidden, to) {
@@ -4023,12 +4045,14 @@ fn remove_name(p: &Path) -> io::Result<()> {
 enum Links {
     /// What POSIX says, so that [`remove_old_name`] can go by them.
     Usual,
-    /// A file can get a second name, but not all is as usual, or it couldn't be tried.
+    /// A file can get a second name, but not all is as usual.
     Odd,
     /// A rename to another name of the same file removes the first one.
     Windows,
     /// There are none.
     None,
+    /// It couldn't be tried.
+    Unknown,
 }
 
 /// What hard links do on the FUSE drive with the folder of `file`. With sshfs, that is up to the server: on Windows, a
@@ -4051,8 +4075,12 @@ fn links_at(file: &Path) -> Links {
     }
     let start = Instant::now();
     let own = passing_name(dir, Path::new("links"));
+    #[cfg(test)]
+    if tests::is_odd(dir, "full") {
+        return Links::Unknown;
+    }
     if fs::DirBuilder::new().mode(0o700).create(&own).is_err() {
-        return Links::Odd;
+        return Links::Unknown;
     }
     // (In the order in which they are removed: with an option of sshfs, a link without its file can't be. Nothing else has
     // these names, even if somebody puts another folder in the place of this one.)
@@ -4091,10 +4119,10 @@ fn links_at(file: &Path) -> Links {
         match link(first, second) {
             Ok(()) => try_out().unwrap_or(Links::Odd),
             Err(e) if has_no_links(&e) => Links::None,
-            Err(_) => Links::Odd,
+            Err(_) => Links::Unknown,
         }
     } else {
-        Links::Odd
+        Links::Unknown
     };
     for name in &names {
         // (one can be there although the drive said no when it was made)
@@ -6888,6 +6916,9 @@ pub mod tests {
         if let Some((_, e)) = answer.filter(|_| is_others()) {
             return Some(Err(io::Error::from_raw_os_error(*e)));
         }
+        if is_odd(from, "full") {
+            return Some(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        }
         if !is_odd(from, "mac") {
             return None;
         }
@@ -7048,8 +7079,25 @@ pub mod tests {
         // A trial that can't make its files says nothing about links.
         fs::create_dir(t.p("rules")).unwrap();
         ODD_LINKS.lock().unwrap().push((t.p("rules"), "closed"));
-        assert_eq!(links_at(&t.p("rules/a")), Links::Odd);
+        assert_eq!(links_at(&t.p("rules/a")), Links::Unknown);
         assert_eq!(fs::read_dir(t.p("rules")).unwrap().count(), 0);
+        // The files there have links all the same, or the drive is full: then they keep their names.
+        fs::create_dir(t.p("full")).unwrap();
+        ODD_LINKS.lock().unwrap().push((t.p("full"), "full"));
+        for (dir, name) in [("rules", "b"), ("full", "a")] {
+            let dir = t.p(dir);
+            ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+            for mode in [0o644, 0o444] {
+                write(&dir.join("a"), "A");
+                let made = fs::set_permissions(dir.join("a"), fs::Permissions::from_mode(mode));
+                made.unwrap();
+                let done = rename_noreplace_fallback(&dir.join("a"), &dir.join("b"));
+                assert_eq!(done.is_ok(), name == "b", "{dir:?}: {done:?}");
+                assert_eq!(read(&dir.join(name)), "A");
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{dir:?}");
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
         // The path of an open folder can be that of another one later.
         let [linux, mac] = ["linux", "mac"].map(|server| File::open(t.p(server)).unwrap());
         let open = ident::open_path(&linux).join("a");
@@ -7060,9 +7108,9 @@ pub mod tests {
         // Where nothing can be tried, nothing is known, and it is tried again later.
         let dir = t.p("closed");
         write(&dir.join("a"), "A");
-        for (mode, links) in [(0o555, Links::Odd), (0o755, Links::Usual)] {
+        for (mode, links) in [(0o555, Links::Unknown), (0o755, Links::Usual)] {
             fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
-            if links == Links::Odd && File::create(dir.join("probe")).is_ok() {
+            if links == Links::Unknown && File::create(dir.join("probe")).is_ok() {
                 continue; // running as root: permissions are not enforced
             }
             assert_eq!(links_at(&dir.join("a")), links);
