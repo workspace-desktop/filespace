@@ -3046,57 +3046,66 @@ impl<'a> Runner<'a> {
     fn move_back(&mut self, pairs: &[(PathBuf, PathBuf)], folders: &[GoneFolder]) {
         self.st.total_items += pairs.len() as u64;
         self.set_state(JobState::Running);
-        // When the last item of each folder comes back. (There can be others between them.)
-        let mut needed: HashMap<&Path, usize> = folders
-            .iter()
-            .map(|f| (f.path.as_path(), usize::MAX))
-            .collect();
-        let items = pairs.iter().zip(1..).map(|((_, orig), done)| (orig, done));
-        for (p, done) in items.chain(folders.iter().map(|f| (&f.path, f.after))) {
-            for folder in p.ancestors() {
+        enum Step<'a> {
+            Folder(&'a GoneFolder),
+            Item(&'a (PathBuf, PathBuf)),
+        }
+        let mut steps = Vec::with_capacity(pairs.len() + folders.len());
+        let mut later = folders.iter().rev().peekable();
+        for done in (0..=pairs.len()).rev() {
+            steps.extend(
+                std::iter::from_fn(|| later.next_if(|f| f.after >= done)).map(Step::Folder),
+            );
+            steps.extend(done.checked_sub(1).map(|i| Step::Item(&pairs[i])));
+        }
+        // When the last thing in each folder comes back, or the folder itself if nothing does. (There can be
+        // others between them.) There can be more folders than a program may have open files.
+        let mut needed: HashMap<&Path, usize> =
+            folders.iter().map(|f| (f.path.as_path(), 0)).collect();
+        for (i, step) in steps.iter().enumerate() {
+            let (Step::Folder(GoneFolder { path, .. }) | Step::Item((_, path))) = step;
+            for folder in path.ancestors() {
                 if let Some(last) = needed.get_mut(folder) {
-                    *last = done.min(*last);
+                    *last = i;
                 }
             }
         }
-        let mut folders = folders.iter().rev().peekable();
         // what could not be restored: if it is a folder, everything in it stays as it is
         let mut lost: HashSet<&Path> = HashSet::new();
         let within = |p: &Path, lost: &HashSet<&Path>| p.ancestors().any(|a| lost.contains(a));
-        for done in (0..=pairs.len()).rev() {
-            self.open.retain(|o| {
-                needed
-                    .get(o.path.as_path())
-                    .is_some_and(|last| *last <= done)
-            });
-            while let Some(folder) = folders.next_if(|f| f.after >= done) {
-                if self.canceled() {
-                    return;
-                }
-                if within(&folder.path, &lost) {
-                    continue;
-                }
-                let to = OpenFolder::real(&self.open, &folder.path);
-                match self.bring_back(folder, &to) {
-                    Some(dir) => self.open.push(OpenFolder {
-                        path: folder.path.clone(),
-                        dir,
-                    }),
-                    None => {
-                        lost.insert(&folder.path);
-                    }
-                }
-            }
-            if done == 0 || self.canceled() {
+        for (i, step) in steps.into_iter().enumerate() {
+            if self.canceled() {
                 break;
             }
-            let (cur, orig) = &pairs[done - 1];
+            let is_needed =
+                |o: &OpenFolder| needed.get(o.path.as_path()).is_some_and(|last| *last >= i);
+            self.open.retain(is_needed);
+            let (cur, orig) = match step {
+                Step::Item(pair) => pair,
+                Step::Folder(folder) => {
+                    if within(&folder.path, &lost) {
+                        continue;
+                    }
+                    let to = OpenFolder::real(&self.open, &folder.path);
+                    match self.bring_back(folder, &to) {
+                        // (if nothing belongs into it, it is closed again before the next step)
+                        Some(dir) => self.open.push(OpenFolder {
+                            path: folder.path.clone(),
+                            dir,
+                        }),
+                        None => {
+                            lost.insert(&folder.path);
+                        }
+                    }
+                    continue;
+                }
+            };
             self.set_current(cur);
             self.touch(cur.parent());
             self.touch(orig.parent());
             let to = OpenFolder::real(&self.open, orig);
             // (one look for all: the drive can fail to answer the next one)
-            let now = fs::symlink_metadata(cur).ok();
+            let now = fs::symlink_metadata(cur);
             let mut back = None;
             if within(orig, &lost) {
                 self.err(cur, "Left here, because its folder could not be restored");
@@ -3106,9 +3115,9 @@ impl<'a> Runner<'a> {
                     cur,
                     format!("Left here, because “{folder}” has an item with its name"),
                 );
-            } else if now.is_none() {
-                self.err(cur, "No such file or folder");
-            } else if self.verify_as(cur, now, true, None) {
+            } else if let Err(e) = &now {
+                self.err(cur, io_msg(e));
+            } else if self.verify_as(cur, now.ok(), true, None) {
                 if let Some(par) = to.parent() {
                     let _ = fs::create_dir_all(par);
                 }
@@ -3749,8 +3758,9 @@ fn rename_to_free(from: &Path, to: &Path) -> io::Result<()> {
 /// an item created between the check and the rename, so instead:
 /// - non-directories are hard-linked at the new name (`link` fails atomically with EEXIST if
 ///   the name is taken), then the old name is unlinked;
-/// - directories, everything on drives without hard links, links on FUSE file systems, and on NFS all
-///   but new copies get the new name reserved by creating an empty item there, which `rename` then
+/// - files on FUSE file systems with odd hard links get a hidden name in between: [`rename_in_steps`];
+/// - directories, everything on drives without hard links, on FUSE file systems links, and special files if
+///   hard links are odd, and on NFS all but new copies get the new name reserved by creating an empty item there, which `rename` then
 ///   replaces.
 fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(from)?;
@@ -3772,14 +3782,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         fs::create_dir(to)?;
         return rename_to_reserved(from, to);
     }
-    let reserve = || {
-        // (Here the race could cost another process the file that it puts in the place of our
-        // reservation right before the rename. No system call prevents that.)
-        File::create_new(to)?;
-        #[cfg(test)]
-        tests::meanwhile(from, to);
-        rename_to_reserved(from, to)
-    };
+    let reserve = || rename_to_empty_file(from, to);
     let on = |kind: fn(&Path) -> bool| from.parent().is_some_and(kind);
     // On NFS, it takes a while until we know what another computer has saved under the old name, and it
     // would be removed with that name. A rename takes it along. (An item that was given a temporary
@@ -3787,19 +3790,23 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     // On sshfs, some servers (Macs) would give the new name to the file that a link leads to.
     let is_new_copy =
         made_up_names().contains(from) && !items_set_aside().iter().any(|(p, _)| p == from);
-    if !is_new_copy && on(ident::can_be_nfs) || m.is_symlink() && on(ident::can_be_fuse) {
+    if !is_new_copy && on(ident::can_be_nfs) {
         return reserve();
     }
-    let cf = cstr(from)?;
-    let ct = cstr(to)?;
-    // SAFETY: valid C strings. Flags 0: a symlink is linked itself, not its target.
-    if unsafe { libc::linkat(libc::AT_FDCWD, cf.as_ptr(), libc::AT_FDCWD, ct.as_ptr(), 0) } != 0 {
-        const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
-        let e = io::Error::last_os_error();
-        return match e.raw_os_error() {
-            Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | ENOTSUPP) => reserve(),
-            _ => Err(e),
-        };
+    if on(ident::can_be_fuse) {
+        if m.is_symlink() {
+            return reserve();
+        }
+        match links_at(to) {
+            Links::Usual => {}
+            links @ (Links::Odd | Links::Windows | Links::Unknown) if m.is_file() => {
+                return rename_in_steps(from, to, links);
+            }
+            _ => return reserve(),
+        }
+    }
+    if let Err(e) = link(from, to) {
+        return if has_no_links(&e) { reserve() } else { Err(e) };
     }
     #[cfg(test)]
     tests::meanwhile(to, to);
@@ -3818,7 +3825,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     };
     let removed = match (number(from), number(to)) {
         (Ok(a), Ok(b)) if a == b => remove(),
-        (Ok(_), Ok(_)) if on(ident::is_fuse) => match remove_old_name(from, to) {
+        (Ok(_), Ok(_)) if on(ident::can_be_fuse) => match remove_old_name(from, to) {
             // One of them was replaced. Its size and date tell which one, unless they are the same, or both
             // were replaced, or the server doesn't answer. Then nothing here may count as ours any more.
             Ok(false) => {
@@ -3851,7 +3858,7 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
     if let Err(e) = &removed
         && e.kind() == ErrorKind::PermissionDenied
     {
-        if on(ident::is_fuse) {
+        if on(ident::can_be_fuse) {
             // (there, only this can tell whether it still is what we have linked)
             let _ = remove_old_name(to, from);
         } else if let Some(linked) = linked {
@@ -3859,6 +3866,306 @@ fn rename_noreplace_fallback(from: &Path, to: &Path) -> io::Result<()> {
         }
     }
     removed
+}
+
+/// Whether this error of [`link`] means that a file can't get a second name.
+fn has_no_links(e: &io::Error) -> bool {
+    const ENOTSUPP: i32 = 524; // (what the kernel makes of an NFS server's answer)
+    // (EACCES is what sshfs makes of a server's EPERM. If the folder can't be written to, nothing else can be done either.)
+    let no = [
+        libc::EPERM,
+        libc::EACCES,
+        libc::EMLINK,
+        libc::EOPNOTSUPP,
+        libc::ENOSYS,
+        ENOTSUPP,
+    ];
+    e.raw_os_error().is_some_and(|e| no.contains(&e))
+}
+
+/// Rename an item that isn't a folder, and reserve its new name with an empty file first.
+fn rename_to_empty_file(from: &Path, to: &Path) -> io::Result<()> {
+    // (Here the race could cost another process the file that it puts in the place of our
+    // reservation right before the rename. No system call prevents that.)
+    #[cfg(test)]
+    if tests::is_odd(to, "full") {
+        return Err(ErrorKind::StorageFull.into());
+    }
+    File::create_new(to)?;
+    #[cfg(test)]
+    tests::meanwhile(from, to);
+    rename_to_reserved(from, to)
+}
+
+/// Give a file, or a link itself, a second name.
+fn link(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(done) = tests::odd_link(from, to) {
+        return done;
+    }
+    #[cfg(test)]
+    if let Some(error) = tests::answer(to, from) {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    fs::hard_link(from, to)
+}
+
+/// Rename a file, also to another name of the same file.
+fn rename_over(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    tests::before_odd_rename(from, to);
+    fs::rename(from, to)
+}
+
+/// Rename a file where a second name can be given to it, but not be checked as in [`remove_old_name`]. It gets a hidden
+/// name first, where nothing else replaces it. Then a link takes the name `to`, unless something has that. If this is
+/// interrupted, the file can still have the hidden name.
+fn rename_in_steps(from: &Path, to: &Path, links: Links) -> io::Result<()> {
+    // (A new copy has one already. What only looks like one can be anybody's.)
+    let is_own = made_up_names().contains(from);
+    let hidden = if is_own {
+        from.to_path_buf()
+    } else {
+        temp_name(from.parent().unwrap_or(Path::new("/")), from)
+    };
+    let _forget = Forget((!is_own).then(|| hidden.clone()));
+    if links == Links::Unknown && !is_own && !can_have(from, &hidden)? {
+        return rename_to_empty_file(from, to);
+    }
+    let first_step = match is_own {
+        true => Ok(()),
+        false => rename_aside(from, &hidden),
+    };
+    if let Err(e) = &first_step
+        && e.kind() == ErrorKind::InvalidFilename
+    {
+        return rename_to_empty_file(from, to); // (the path would get too long)
+    }
+    let was_renamed = !is_own && first_step.is_ok();
+    let was_refused = first_step.as_ref().is_err_and(is_refusal);
+    #[cfg(test)]
+    if was_renamed {
+        tests::meanwhile(from, &hidden);
+    }
+    let result = match first_step.and_then(|()| rename_through(&hidden, to, links)) {
+        Ok(false) => Ok(()),
+        Ok(true) => match remove_name(&hidden) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                let (name, hidden) = (display_name(to), display_name(&hidden));
+                Err(format!(
+                    "{}. It is called “{name}” now, but also has the hidden name “{hidden}”",
+                    io_msg(&e)
+                ))
+            }
+            _ => Ok(()),
+        },
+        Err(e) => {
+            let now = fs::symlink_metadata(&hidden);
+            let isnt_there = now.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+            // (Another error of the first step can also be a lost answer of a server, and then this computer can still
+            // remember that nothing had the hidden name.)
+            if is_own || isnt_there && was_refused {
+                return Err(e);
+            }
+            let where_now = match (!isnt_there).then(|| give_back(&hidden, from)) {
+                // (somebody has renamed the folder around it, for example)
+                None => {
+                    let has = if was_renamed { "had" } else { "may have" };
+                    let hidden = display_name(&hidden);
+                    format!("It {has} the hidden name “{hidden}” after that")
+                }
+                Some(Ok(at)) if at == from => return Err(e),
+                Some(Ok(at)) => format!(
+                    "Another item has its old name, so it is called “{}” now",
+                    display_name(&at)
+                ),
+                Some(Err(_)) => {
+                    let has = if was_renamed { "has" } else { "may have" };
+                    format!("It {has} the hidden name “{}” now", display_name(&hidden))
+                }
+            };
+            Err(format!("{}. {where_now}", io_msg(&e)))
+        }
+    };
+    // (Whoever gets a usual error may go on with `from`. So this says something else if that isn't this file any more.)
+    result.map_err(io::Error::other)
+}
+
+/// Whether this file can have a second name, `hidden`, where that couldn't be tried with another one. Better as long as it
+/// has its own name: maybe nothing new can be made there.
+fn can_have(from: &Path, hidden: &Path) -> io::Result<bool> {
+    if fs::symlink_metadata(from)?.permissions().readonly() {
+        return Ok(false); // (Windows wouldn't remove that name again)
+    }
+    let linked = link(from, hidden);
+    match &linked {
+        // (or the path would get too long)
+        Err(e) if has_no_links(e) || e.kind() == ErrorKind::InvalidFilename => return Ok(false),
+        // (nothing was made, so what has the name by now is somebody else's)
+        Err(e) if is_refusal(e) => return linked.map(|()| true),
+        _ => {}
+    }
+    // After any other error, only the answer to the link can have got lost. Then the name is removed as well, but this
+    // computer can still remember that nothing had it.
+    match remove_name(hidden) {
+        Err(e) if linked.is_err() || e.kind() != ErrorKind::NotFound => {
+            let (why, hidden) = (
+                io_msg(linked.as_ref().err().unwrap_or(&e)),
+                display_name(hidden),
+            );
+            let has = format!("{why}. It can also have the hidden name “{hidden}” now");
+            Err(io::Error::other(has))
+        }
+        _ => linked.map(|()| true),
+    }
+}
+
+fn rename_aside(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    return tests::rename(from, to);
+    #[cfg(not(test))]
+    fs::rename(from, to)
+}
+
+/// Take a name out of [`made_up_names`] in the end.
+struct Forget(Option<PathBuf>);
+impl Drop for Forget {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            made_up_names().remove(p);
+        }
+    }
+}
+
+/// The steps of [`rename_in_steps`] between the first and the last one. Returns whether the file still has the name `hidden`
+/// as well. After an error, the file isn't at `to`, or an answer of a server got lost.
+fn rename_through(hidden: &Path, to: &Path, links: Links) -> io::Result<bool> {
+    // (Another program can just have replaced it. Windows removes no name of a file that is only read.)
+    let file = ident::look_anew(hidden)?;
+    if !file.is_file() || links != Links::Odd && file.permissions().readonly() {
+        return rename_to_empty_file(hidden, to).map(|()| false);
+    }
+    match link(hidden, to) {
+        // (this one can't get a second name, for example because it is another user's)
+        Err(e) if has_no_links(&e) => return rename_to_empty_file(hidden, to).map(|()| false),
+        // (after other errors, it can be there all the same)
+        done => done?,
+    }
+    #[cfg(test)]
+    tests::meanwhile(to, to);
+    // The file has its new name now. Who writes to it, replaces or removes it from here on would do so after any other
+    // rename, too. But its last name must not go if a link has taken the new one: that can lead to an old name.
+    match ident::look_anew(to) {
+        Ok(now) if !now.is_file() => Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(e),
+        _ => Ok(true),
+    }
+}
+
+/// Remove a name of a file that has another one.
+fn remove_name(p: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if tests::keeps_name(p) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    fs::remove_file(p)
+}
+
+/// What hard links do on a drive.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Links {
+    /// What POSIX says, so that [`remove_old_name`] can go by them.
+    Usual,
+    /// A file can get a second name, but not all is as usual.
+    Odd,
+    /// A rename to another name of the same file removes the first one.
+    Windows,
+    /// There are none.
+    None,
+    /// It couldn't be tried.
+    Unknown,
+}
+
+/// What hard links do on the FUSE drive with the folder of `file`. With sshfs, that is up to the server: on Windows, a
+/// rename to another name of the same file removes the first name, and Macs make a second name of the file that a link
+/// leads to, not of the link. This is tried in a hidden folder of our own.
+fn links_at(file: &Path) -> Links {
+    /// When it was tried, how long that took, and what came out.
+    type Known = (Instant, Duration, Links);
+    static KNOWN: LazyLock<Mutex<HashMap<(u64, PathBuf), Known>>> = LazyLock::new(Mutex::default);
+    let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = file.parent().unwrap_or(Path::new("/"));
+    // (A server can have a drive of another kind in any folder, and the path can lead through a folder that is only open
+    // now. Without a number for the mount, which can be another one by the next time, it is tried each time.)
+    let key = ident::mount_number(dir).zip(fs::canonicalize(dir).ok());
+    let is_new = |(at, took, _): &Known| at.elapsed() < (*took * 20).max(Duration::from_secs(10));
+    if let Some(key) = &key
+        && let Some((.., links)) = known().get(key).filter(|known| is_new(known))
+    {
+        return *links;
+    }
+    let start = Instant::now();
+    let own = passing_name(dir, Path::new("links"));
+    #[cfg(test)]
+    if tests::is_odd(dir, "full") {
+        return Links::Unknown;
+    }
+    if fs::DirBuilder::new().mode(0o700).create(&own).is_err() {
+        return Links::Unknown;
+    }
+    // (In the order in which they are removed: with an option of sshfs, a link without its file can't be. Nothing else has
+    // these names, even if somebody puts another folder in the place of this one.)
+    let number = own.file_name().unwrap_or_default().to_string_lossy();
+    let names = ["link again", "link", "second", "first"].map(|name| format!("{name} of {number}"));
+    let names = names.map(|name| own.join(name));
+    let [link_again, link_to_it, second, first] = &names;
+    // (what has something in it isn't from here)
+    let is_ours = |m: &fs::Metadata| m.is_symlink() || m.is_file() && m.len() == 0;
+    let remove = |name: &PathBuf| match fs::symlink_metadata(name)? {
+        now if is_ours(&now) => fs::remove_file(name),
+        _ => Err(ErrorKind::AlreadyExists.into()),
+    };
+    let is_made = || {
+        #[cfg(test)]
+        if tests::is_odd(first, "closed") {
+            return false;
+        }
+        File::create_new(first).is_ok()
+    };
+    let try_out = || -> io::Result<Links> {
+        rename_over(first, second)?;
+        // (nothing should have happened, so both names are still there)
+        match remove(first) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Links::Windows),
+            done => done?,
+        }
+        std::os::unix::fs::symlink(second.file_name().unwrap_or_default(), link_to_it)?;
+        link(link_to_it, link_again)?;
+        let is_link = fs::symlink_metadata(link_again)?.is_symlink();
+        Ok(if is_link { Links::Usual } else { Links::Odd })
+    };
+    let links = if is_made() {
+        #[cfg(test)]
+        tests::meanwhile(first, first);
+        match link(first, second) {
+            Ok(()) => try_out().unwrap_or(Links::Odd),
+            Err(e) if has_no_links(&e) => Links::None,
+            Err(_) => Links::Unknown,
+        }
+    } else {
+        Links::Unknown
+    };
+    for name in &names {
+        // (one can be there although the drive said no when it was made)
+        let _ = remove(name);
+    }
+    let _ = fs::remove_dir(&own);
+    if let Some(key) = key {
+        let mut known = known();
+        known.retain(|_, known| is_new(known));
+        known.insert(key, (Instant::now(), start.elapsed(), links));
+    }
+    links
 }
 
 /// Remove the name `to`, which we have just given to the file `linked`, unless another program has
@@ -3877,13 +4184,13 @@ fn unlink_again(to: &Path, linked: &Ident) {
 fn remove_old_name(from: &Path, to: &Path) -> io::Result<bool> {
     let dir = from.parent().unwrap_or(Path::new("/"));
     let [old, new] = [(); 2].map(|()| passing_name(dir, from));
-    fs::hard_link(to, &new)?;
+    link(to, &new)?;
     if let Err(e) = fs::rename(from, &old) {
         let _ = fs::remove_file(&new);
         let is_gone = e.kind() == ErrorKind::NotFound;
         return if is_gone { Ok(true) } else { Err(e) };
     }
-    if fs::rename(&old, &new).is_err() {
+    if rename_over(&old, &new).is_err() {
         // (such as a folder, which has replaced the file)
         if give_back(&old, from).is_ok() {
             let _ = fs::remove_file(&new);
@@ -5651,6 +5958,33 @@ pub mod tests {
         assert!(t.p("d").exists() && !t.p("a").exists());
     }
 
+    #[test]
+    fn undo_says_why_an_item_cannot_be_looked_at() {
+        let t = TempDir::new("undolook");
+        write(&t.p("closed/a"), "a");
+        let chmod = |mode| fs::set_permissions(t.p("closed"), fs::Permissions::from_mode(mode));
+        let mut s = svc();
+        for (item, why) in [
+            ("closed/a", "Permission denied"),
+            ("gone", "No such file or folder"),
+        ] {
+            chmod(0o000).unwrap();
+            if fs::symlink_metadata(t.p(item)).is_ok() {
+                chmod(0o755).unwrap();
+                continue; // running as root: permissions are not enforced
+            }
+            let id = s.undo(UndoRecord::Moves {
+                moves: vec![(t.p(item), t.p("b"))],
+                folders: vec![],
+                in_part: vec![],
+            });
+            let d = wait_with(&mut s, id, &[]);
+            chmod(0o755).unwrap();
+            assert_eq!(d.status.errors, [(t.p(item), why.into())]);
+        }
+        assert!(t.p("closed/a").exists() && !t.p("b").exists());
+    }
+
     /// Only a new name shows what is there by now. So an item stays if it can't get one.
     #[test]
     fn what_cannot_be_renamed_on_sshfs_is_not_deleted() {
@@ -6226,7 +6560,7 @@ pub mod tests {
             ("C".into(), "b c c2 ro".into())
         );
         fs::rename(t.p("c2"), t.p("c")).unwrap();
-        assert!(!ident::is_fuse(&t.0));
+        assert!(!ident::can_be_fuse(&t.0));
         symlink("nowhere", t.p("ln")).unwrap();
         rename_noreplace_fallback(&t.p("ln"), &t.p("ln2")).unwrap();
         assert_eq!(fs::read_link(t.p("ln2")).unwrap(), PathBuf::from("nowhere"));
@@ -6621,10 +6955,21 @@ pub mod tests {
     /// Stand in for another program: what it saves under these names as soon as the new one is
     /// taken ("" if it deletes the file), and what the new one shows it then.
     pub(in crate::fs) static MEANWHILE: Mutex<Vec<(PathBuf, String)>> = Mutex::new(vec![]);
+    /// It renames the folder around it instead.
+    const MOVES_FOLDER: &str = "(the folder)";
     pub(super) fn meanwhile(from: &Path, to: &Path) {
         let mut all = MEANWHILE.lock().unwrap();
-        // (or in a folder, whatever the name there)
-        let is_there = |p: &PathBuf| p == from || Some(&**p) == from.parent();
+        let moves_folder = |(p, text): &(PathBuf, String)| p == from && text == MOVES_FOLDER;
+        if let Some(i) = all.iter().position(moves_folder) {
+            all.swap_remove(i);
+            let dir = from.parent().unwrap();
+            return fs::rename(dir, dir.with_extension("moved")).unwrap();
+        }
+        // (or in a folder, whatever the name there, or in the one for a trial of links in it)
+        let is_there = |p: &PathBuf| {
+            let trial = from.parent().filter(|dir| is_temp_name(dir));
+            p == from || [from.parent(), trial.and_then(Path::parent)].contains(&Some(&**p))
+        };
         if let Some((_, text)) = all.iter_mut().find(|(p, _)| is_there(p)) {
             if text.is_empty() {
                 fs::remove_file(from).unwrap();
@@ -6634,6 +6979,306 @@ pub mod tests {
             }
             *text = read(to);
         }
+    }
+
+    /// Stand in for servers with hard links of their own kind: a "mac" or "windows".
+    static ODD_LINKS: Mutex<Vec<(PathBuf, &str)>> = Mutex::new(vec![]);
+    pub(super) fn is_odd(p: &Path, kind: &str) -> bool {
+        let all = ODD_LINKS.lock().unwrap();
+        let real = |dir: &Path| fs::canonicalize(dir).ok();
+        let is_in = |dir| {
+            real(p.parent().unwrap())
+                .zip(real(dir))
+                .is_some_and(|(p, dir)| p.starts_with(dir))
+        };
+        all.iter().any(|(dir, k)| *k == kind && is_in(dir))
+    }
+    /// A Mac follows links. Also, somebody there puts a link to the old name in the place of each new one that
+    /// isn't hidden. There and on Linux, a file that is only read can't get one: that stands in for one of another user.
+    pub(super) fn odd_link(from: &Path, to: &Path) -> Option<io::Result<()>> {
+        let is_others = || fs::metadata(from).is_ok_and(|m| m.mode() & 0o777 == 0o400);
+        let answers = [("linux", libc::EACCES), ("mac", libc::EPERM)];
+        let answer = answers.iter().find(|(server, _)| is_odd(from, server));
+        if let Some((_, e)) = answer.filter(|_| is_others()) {
+            return Some(Err(io::Error::from_raw_os_error(*e)));
+        }
+        if is_odd(from, "lost") {
+            fs::hard_link(from, to).unwrap();
+            return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
+        }
+        if is_odd(from, "full") {
+            return Some(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        }
+        if !is_odd(from, "mac") {
+            return None;
+        }
+        let done = fs::canonicalize(from).and_then(|file| fs::hard_link(file, to));
+        let is_hidden = |p: &Path| is_temp_name(p) || p.parent().is_some_and(is_temp_name);
+        if done.is_ok() && !is_hidden(from) && !is_hidden(to) {
+            fs::remove_file(to).unwrap();
+            symlink(from, to).unwrap();
+        }
+        Some(done)
+    }
+    /// Windows removes no name of a file that is only read.
+    pub(super) fn keeps_name(p: &Path) -> bool {
+        let is_read_only = || fs::metadata(p).is_ok_and(|m| m.permissions().readonly());
+        is_odd(p, "windows") && is_read_only()
+    }
+    /// Windows removes the first of two names of the same file.
+    pub(super) fn before_odd_rename(from: &Path, to: &Path) {
+        let number = |p| fs::symlink_metadata(p).ok().map(|m| m.ino());
+        if is_odd(from, "windows") && number(from) == number(to) {
+            let aside = from.with_extension("aside");
+            fs::rename(to, &aside).unwrap();
+            fs::remove_file(aside).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_server_with_odd_hard_links_loses_nothing() {
+        let t = TempDir::new("oddlinks");
+        for (server, links) in [
+            ("linux", Links::Usual),
+            ("mac", Links::Odd),
+            ("windows", Links::Windows),
+        ] {
+            let dir = t.p(server);
+            fs::create_dir(&dir).unwrap();
+            ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+            ODD_LINKS.lock().unwrap().push((dir.clone(), server));
+            let names = || {
+                let names = fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+                let mut names: Vec<_> = names.map(|n| n.into_string().unwrap()).collect();
+                names.sort();
+                names.join(" ")
+            };
+            write(&dir.join("a"), "A");
+            assert_eq!(links_at(&dir.join("a")), links, "{server}");
+            assert_eq!(names(), "a", "{server}");
+            rename_noreplace_fallback(&dir.join("a"), &dir.join("b")).unwrap();
+            assert_eq!(names(), "b", "{server}");
+            let is_link = fs::symlink_metadata(dir.join("b")).unwrap().is_symlink();
+            assert!(!is_link && read(&dir.join("b")) == "A", "{server}");
+            // a name that is taken stays that
+            write(&dir.join("c"), "C");
+            let e = rename_noreplace_fallback(&dir.join("b"), &dir.join("c")).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}");
+            assert_eq!(read(&dir.join("b")) + &read(&dir.join("c")), "AC");
+            assert_eq!(names(), "b c", "{server}");
+            // What somebody else saves under the new name as soon as that is taken stays. (Where hard links are odd,
+            // the file already has that name then, as after any rename.)
+            let saved = (dir.join("d"), "saved".into());
+            MEANWHILE.lock().unwrap().push(saved);
+            let done = rename_noreplace_fallback(&dir.join("b"), &dir.join("d"));
+            assert_eq!(done.is_err(), links == Links::Usual, "{server}: {done:?}");
+            assert_eq!(read(&dir.join("d")), "saved", "{server}");
+            if done.is_ok() {
+                assert_eq!(names(), "c d", "{server}");
+                write(&dir.join("b"), "A");
+            }
+            assert_eq!(read(&dir.join("b")), "A", "{server}");
+            assert_eq!(names(), "b c d", "{server}");
+            // a copy has a hidden name from the start
+            let copy = temp_name(&dir, Path::new("e"));
+            write(&copy, "E");
+            rename_noreplace_fallback(&copy, &dir.join("e")).unwrap();
+            assert_eq!(
+                (names(), read(&dir.join("e"))),
+                ("b c d e".into(), "E".into())
+            );
+            // what can't get a second name is renamed all the same, also a special file
+            fs::set_permissions(dir.join("e"), fs::Permissions::from_mode(0o400)).unwrap();
+            let _socket = std::os::unix::net::UnixListener::bind(dir.join("f")).unwrap();
+            for (from, to, all) in [("e", "g", "b c d f g"), ("f", "h", "b c d g h")] {
+                let [from, to] = [from, to].map(|name| dir.join(name));
+                let e = rename_noreplace_fallback(&from, &dir.join("c")).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}");
+                assert!(exists_nofollow(&from), "{server}: {}", names());
+                rename_noreplace_fallback(&from, &to).unwrap();
+                assert_eq!(names(), all, "{server}");
+            }
+            assert_eq!(read(&dir.join("g")) + &read(&dir.join("c")), "EC");
+            // What somebody else saves under the old name meanwhile stays, also if that only looks like a hidden one.
+            let old = dir.join("i.cockpit-1-2");
+            write(&old, "I");
+            MEANWHILE.lock().unwrap().push((old.clone(), "new".into()));
+            rename_noreplace_fallback(&old, &dir.join("i")).unwrap();
+            assert_eq!(read(&old) + &read(&dir.join("i")), "newI", "{server}");
+            // Then the file can't get the old name back. That isn't an error after which `from` can be tried again.
+            let from = dir.join("k");
+            write(&from, "K");
+            MEANWHILE.lock().unwrap().push((from.clone(), "new".into()));
+            let to = dir.join("c");
+            let done = rename_noreplace_fallback(&from, &to);
+            if links != Links::Usual {
+                let e = done.unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Other, "{server}: {e}");
+                assert!(io_msg(&e).contains("k (copy)"), "{server}: {e}");
+                assert_eq!(read(&from) + &read(&dir.join("k (copy)")), "newK");
+            }
+            assert_eq!(read(&to), "C", "{server}");
+            MEANWHILE.lock().unwrap().retain(|(p, _)| *p != from);
+            // There can be no room in the path for a hidden name. (4,095 bytes are the most.)
+            let mut deep = dir.join("deep");
+            while deep.as_os_str().len() < 4_090 {
+                let room = 4_092 - deep.as_os_str().len();
+                deep.push("x".repeat(if room > 220 { 200 } else { room - 1 }));
+            }
+            fs::create_dir_all(&deep).unwrap();
+            write(&deep.join("a"), "A");
+            write(&deep.join("b"), "B");
+            let e = rename_noreplace_fallback(&deep.join("a"), &deep.join("b")).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::AlreadyExists, "{server}: {e}");
+            fs::remove_file(deep.join("b")).unwrap();
+            rename_noreplace_fallback(&deep.join("a"), &deep.join("b")).unwrap();
+            assert_eq!(read(&deep.join("b")), "A", "{server}");
+            assert_eq!(fs::read_dir(&deep).unwrap().count(), 1, "{server}");
+            // If the answer to the link gets lost, that isn't a taken name: the file can have it by then.
+            let sub = dir.join("sub");
+            fs::create_dir(&sub).unwrap();
+            let [from, to] = ["a", "b"].map(|name| sub.join(name));
+            write(&from, "A");
+            if server == "windows" {
+                const LINKED: Deed = |to, from| fs::hard_link(from, to).unwrap();
+                ANSWERS
+                    .lock()
+                    .unwrap()
+                    .push((to.clone(), libc::EIO, LINKED));
+                let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+                assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+                assert_eq!(read(&from) + &read(&to), "AA");
+                assert_eq!(fs::read_dir(&sub).unwrap().count(), 2);
+                fs::remove_file(&to).unwrap();
+            }
+            // If the folder gets another name meanwhile, the error says how the file is called in there.
+            let moves = (from.clone(), MOVES_FOLDER.into());
+            if links != Links::Usual {
+                MEANWHILE.lock().unwrap().push(moves);
+                let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+                let left: Vec<_> = fs::read_dir(dir.join("sub.moved")).unwrap().collect();
+                let [Ok(left)] = &left[..] else {
+                    panic!("{left:?}")
+                };
+                assert_eq!(read(&left.path()), "A", "{server}");
+                let name = left.file_name().into_string().unwrap();
+                assert!(io_msg(&e).contains(&name), "{server}: {e}");
+                assert_eq!(e.kind(), ErrorKind::Other, "{server}: {e}");
+            }
+        }
+        // A trial that can't make its files says nothing about links.
+        fs::create_dir(t.p("rules")).unwrap();
+        ODD_LINKS.lock().unwrap().push((t.p("rules"), "closed"));
+        assert_eq!(links_at(&t.p("rules/a")), Links::Unknown);
+        assert_eq!(fs::read_dir(t.p("rules")).unwrap().count(), 0);
+        // The files there have links all the same, or the drive is full: then they keep their names.
+        fs::create_dir(t.p("full")).unwrap();
+        ODD_LINKS.lock().unwrap().push((t.p("full"), "full"));
+        for (dir, name) in [("rules", "b"), ("full", "a")] {
+            let dir = t.p(dir);
+            ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+            for mode in [0o644, 0o444] {
+                write(&dir.join("a"), "A");
+                let made = fs::set_permissions(dir.join("a"), fs::Permissions::from_mode(mode));
+                made.unwrap();
+                let done = rename_noreplace_fallback(&dir.join("a"), &dir.join("b"));
+                assert_eq!(done.is_ok(), name == "b", "{dir:?}: {done:?}");
+                assert_eq!(read(&dir.join(name)), "A");
+                assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{dir:?}");
+                fs::remove_file(dir.join(name)).unwrap();
+            }
+        }
+        // If the answer to the link gets lost there, no second name stays.
+        let dir = t.p("lost");
+        fs::create_dir(&dir).unwrap();
+        ident::tests::stand_in(dir.clone(), "fuse.sshfs");
+        ODD_LINKS.lock().unwrap().push((dir.clone(), "lost"));
+        let [from, to] = ["a", "b"].map(|name| dir.join(name));
+        write(&from, "A");
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(read(&from), "A");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // If that name isn't seen, the error says it. After a refusal, it is somebody else's.
+        for (error, kind) in [
+            (libc::EIO, ErrorKind::Other),
+            (libc::EEXIST, ErrorKind::AlreadyExists),
+        ] {
+            let hidden = temp_name(&dir, Path::new("a"));
+            if error == libc::EEXIST {
+                write(&hidden, "theirs");
+            }
+            ODD_LINKS.lock().unwrap().retain(|(p, _)| *p != dir);
+            ANSWERS
+                .lock()
+                .unwrap()
+                .push((hidden.clone(), error, NOTHING));
+            let e = can_have(&from, &hidden).unwrap_err();
+            assert_eq!(e.kind(), kind, "{e}");
+            let says_name = e.to_string().contains(&display_name(&hidden));
+            assert_eq!(says_name, error == libc::EIO, "{e}");
+            assert_eq!(hidden.exists(), error == libc::EEXIST);
+            assert_eq!(read(&from), "A");
+        }
+        // If the answer to the first step gets lost, the file gets its old name back. If nothing has the hidden name, as
+        // far as this computer knows, the error says that name.
+        let [from, to] = ["mac/m", "mac/n"].map(|name| t.p(name));
+        write(&from, "M");
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EIO, RENAMED));
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(read(&from), "M");
+        const UNSEEN: Deed = |from, _| fs::rename(from, from.with_extension("unseen")).unwrap();
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EIO, UNSEEN));
+        let e = io_msg(&rename_noreplace_fallback(&from, &to).unwrap_err());
+        assert!(e.contains("may have the hidden name “.m.cockpit-"), "{e}");
+        // (a refusal says that nothing was renamed)
+        write(&from, "M");
+        ANSWERS
+            .lock()
+            .unwrap()
+            .push((from.clone(), libc::EACCES, NOTHING));
+        let e = rename_noreplace_fallback(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(read(&from), "M");
+        // The path of an open folder can be that of another one later.
+        let [linux, mac] = ["linux", "mac"].map(|server| File::open(t.p(server)).unwrap());
+        let open = ident::open_path(&linux).join("a");
+        assert_eq!(links_at(&open), Links::Usual);
+        // SAFETY: both are open, and the first one's number stays its own.
+        assert!(unsafe { libc::dup2(mac.as_raw_fd(), linux.as_raw_fd()) } >= 0);
+        assert_eq!(links_at(&open), Links::Odd);
+        // Where nothing can be tried, nothing is known, and it is tried again later.
+        let dir = t.p("closed");
+        write(&dir.join("a"), "A");
+        for (mode, links) in [(0o555, Links::Unknown), (0o755, Links::Usual)] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            if links == Links::Unknown && File::create(dir.join("probe")).is_ok() {
+                continue; // running as root: permissions are not enforced
+            }
+            assert_eq!(links_at(&dir.join("a")), links);
+        }
+        // What another program saves in the place of a file for that stays.
+        let dir = t.p("busy");
+        fs::create_dir(&dir).unwrap();
+        MEANWHILE.lock().unwrap().push((dir.clone(), "new".into()));
+        assert_eq!(links_at(&dir.join("a")), Links::Odd);
+        let in_dir = |dir: &Path| -> Vec<_> {
+            let all = fs::read_dir(dir).unwrap();
+            all.map(|e| e.unwrap().path()).collect()
+        };
+        let [own] = &in_dir(&dir)[..] else { panic!() };
+        let left: Vec<_> = in_dir(own).iter().map(|p| read(p)).collect();
+        assert!(
+            !left.is_empty() && left.iter().all(|text| text == "new"),
+            "{left:?}"
+        );
     }
 
     #[test]
@@ -6881,13 +7526,13 @@ pub mod tests {
         }
     }
 
-    /// Stand in for servers: the error that they answer the next rename of this with, and what they have
-    /// done by then.
+    /// Stand in for servers: the error that they answer the next rename of this with, or the next hard link with
+    /// this name, and what they have done by then.
     pub static ANSWERS: Mutex<Vec<(PathBuf, i32, Deed)>> = Mutex::new(vec![]);
     type Deed = fn(&Path, &Path);
     pub const NOTHING: Deed = |_, _| {};
     pub const RENAMED: Deed = |from, to| fs::rename(from, to).unwrap();
-    fn answer(from: &Path, to: &Path) -> Option<i32> {
+    pub(super) fn answer(from: &Path, to: &Path) -> Option<i32> {
         let mut answers = ANSWERS.lock().unwrap();
         let i = answers.iter().position(|(p, ..)| p == from)?;
         let (_, error, done) = answers.swap_remove(i);
@@ -8835,6 +9480,68 @@ exec "$2" --exact fs::ops::tests::delete_refuses_bind_mounts_of_the_same_drive"#
         assert_eq!(read(&t.p("kept/f")), "keep");
         // without the mount the folder is an ordinary one again
         assert!(remove_tree(&t.p("d"), None, false).is_ok());
+    }
+
+    /// Undo of a merge brings back more folders than Cockpit may have open files, in any order: next to each
+    /// other, within each other, and with files between them.
+    #[test]
+    fn many_empty_folders_come_back() {
+        const DIR: &str = "COCKPIT_TEST_MANY_FOLDERS";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let t = TempDir::new("many-folders");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fs::ops::tests::many_empty_folders_come_back",
+                    "--nocapture",
+                ])
+                .env(DIR, &t.0)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let empty = |i: usize| match i % 3 {
+            0 => format!("d/{i}"),
+            1 => format!("d/within/{i}/a/b"),
+            _ => format!("d/{i}/last"),
+        };
+        for i in 0..300 {
+            for side in ["src", "dst"] {
+                fs::create_dir_all(dir.join(side).join(empty(i))).unwrap();
+            }
+        }
+        for i in [0, 100, 200] {
+            write(&dir.join(format!("src/d/{i}/f")), "x");
+        }
+        write(&dir.join("src/d/within/f"), "x");
+        let all = || {
+            let mut all: Vec<_> = walkdir::WalkDir::new(dir.join("src"))
+                .into_iter()
+                .map(|e| e.unwrap().into_path())
+                .collect();
+            all.sort();
+            all
+        };
+        let before = all();
+        let mut s = svc();
+        let id = s.submit(OpRequest::Move {
+            sources: vec![dir.join("src/d")],
+            dest_dir: dir.join("dst"),
+        });
+        let d = wait_with(&mut s, id, &[(ConflictChoice::Merge, true)]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert!(!dir.join("src/d").exists());
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let id = s.undo(d.undo.unwrap());
+        let d = wait_with(&mut s, id, &[]);
+        assert_eq!(d.state, JobState::Completed, "{:?}", d.status.errors);
+        assert_eq!(all(), before);
     }
 
     // ----- 16. archives ----------------------------------------------------------------------------

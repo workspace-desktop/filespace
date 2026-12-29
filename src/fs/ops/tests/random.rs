@@ -442,7 +442,9 @@ fn disturb(
         }
         if rng.chance(50) {
             let to = rng.pick(&dirs).join(format!("moved {}", rng.below(5)));
-            let new = written.iter().find(|(_, at)| **at == p).map(|(n, _)| *n);
+            // (the newest one: an earlier one with that name may have been deleted with its folder)
+            let mut there = written.iter().rev().filter(|(_, at)| **at == p);
+            let new = there.next().map(|(n, _)| *n);
             let number = new.or_else(|| match read_item(&p) {
                 Some(Item::File(n)) if !only_new => Some(n),
                 _ => None,
@@ -717,10 +719,21 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             let (name, own) = (p.to_string_lossy(), format!("-{}-", std::process::id()));
             let temporary = name.contains(".cockpit-") && name.contains(&own);
             // (On sshfs, the other program's renames take several steps as well. If the folder gets
-            // another name in between, a second name of its file stays there. That one can be moved
-            // along later.)
-            let was_there = || before.keys().any(|old| old.file_name() == p.file_name());
-            let others = name.contains("/.other program ") && (disturbed || was_there());
+            // another name in between, a second name of its file stays there, or the folder in which links
+            // were tried. That can be moved along or copied later, also as "… (copy)".)
+            let name_of = |p: &Path| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let was_there = || {
+                before
+                    .keys()
+                    .any(|old| name_of(p).starts_with(&name_of(old)))
+            };
+            let names = ["/.other program ", "/.links.cockpit-"];
+            let others = names.iter().any(|own| name.contains(own)) && (disturbed || was_there());
             assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
             if is_archive(p) {
                 continue;

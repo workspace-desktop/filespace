@@ -30,7 +30,6 @@ const PART_PICTURES: usize = 8;
 const PICTURES_LIMIT: usize = 256 * 1024 * 1024;
 /// How often the parser may look at an open list or quote: in each line it goes through all of them.
 /// With more, a file is shown as source, too.
-/// And how many pieces of a paragraph it may go through to read the titles of links.
 const LOOKS_LIMIT: usize = 10_000_000;
 /// The same for the levels of all list items: the viewer lays out spaces for each.
 const LEVELS_LIMIT: usize = 100_000;
@@ -1061,127 +1060,7 @@ fn has_other_pictures(text: &str) -> bool {
 fn takes_long(text: &str) -> bool {
     let depths = text.split(['\n', '\r']).map(depth);
     let (lines, most) = depths.fold((0, 0), |(n, most), depth| (n + 1, most.max(depth)));
-    lines * most > LOOKS_LIMIT || cells(text) > CELLS_LIMIT || title_looks(text) > LOOKS_LIMIT
-}
-
-/// How many pieces the parser goes through at most to read the titles of links, as in `[a](b "title")`: at
-/// the end of each line it starts behind the `]` again. A title without an end goes on to that of the text.
-fn title_looks(text: &str) -> usize {
-    let text = text.as_bytes();
-    let links = (0..text.len()).filter(|at| text[*at..].starts_with(b"]("));
-    let looks = links.map(|link| {
-        let looks = |start: usize| {
-            let between = text[link..start].iter().map(|byte| pieces_at(*byte));
-            looks_in_title(&text[start..], between.sum())
-        };
-        title_starts(text, link + 2).map(looks).sum::<usize>()
-    });
-    looks.sum()
-}
-
-/// Where the title of a link can start, if what is in its round brackets starts at `from`. There is more
-/// than one place if it isn't clear which `>` belong to quotes that the link is in.
-fn title_starts(text: &[u8], from: usize) -> impl Iterator<Item = usize> {
-    let address = behind_gap(text, from);
-    let start = |end: Option<usize>| {
-        let start = behind_gap(text, end?);
-        matches!(text.get(start), Some(b'"' | b'\'' | b'(')).then_some(start)
-    };
-    let none = start(Some(address));
-    let marked = start(end_of_marked_address(text, address));
-    let plain = start(end_of_address(text, address)).filter(|start| marked != Some(*start));
-    [none, marked, plain].into_iter().flatten()
-}
-
-/// The place behind the blanks at `at`, which can go on in the next line, and there behind the marks of
-/// quotes.
-fn behind_gap(text: &[u8], at: usize) -> usize {
-    let skip = |at: usize, is_gap: fn(&u8) -> bool| {
-        at + text[at..].iter().take_while(|byte| is_gap(byte)).count()
-    };
-    let at = skip(at, |byte| matches!(byte, b' ' | b'\t' | 0x0b | 0x0c));
-    let line = match text[at..] {
-        [b'\r', b'\n', ..] => at + 2,
-        [b'\n' | b'\r', ..] => at + 1,
-        _ => return at,
-    };
-    skip(line, |byte| {
-        matches!(byte, b' ' | b'\t' | 0x0b | 0x0c | b'>')
-    })
-}
-
-/// The end of the address `<…>` that starts at `from`.
-fn end_of_marked_address(text: &[u8], from: usize) -> Option<usize> {
-    let rest = text[from..].strip_prefix(b"<")?;
-    let mut escaped = false;
-    for (n, byte) in rest.iter().enumerate() {
-        match byte {
-            b'\n' | b'\r' => return None,
-            b'<' if !escaped => return None,
-            b'>' if !escaped => return Some(from + n + 2),
-            _ => escaped = *byte == b'\\' && !escaped,
-        }
-    }
-    None
-}
-
-/// The end of the address without marks that starts at `from`: a blank, or a bracket that wasn't opened in
-/// it. The parser takes up to 33 brackets in each other.
-fn end_of_address(text: &[u8], from: usize) -> Option<usize> {
-    let (mut open, mut escaped) = (0, false);
-    for (n, byte) in text[from..].iter().enumerate() {
-        match byte {
-            0..=b' ' => return (open == 0).then_some(from + n),
-            b'(' if !escaped && open > 32 => return None,
-            b'(' if !escaped => open += 1,
-            b')' if !escaped && open == 0 => return Some(from + n),
-            b')' if !escaped => open -= 1,
-            _ => {}
-        }
-        escaped = *byte == b'\\' && !escaped;
-    }
-    None
-}
-
-/// The same for the title at the start of this text, with as many `pieces` between it and its link.
-fn looks_in_title(text: &[u8], pieces: usize) -> usize {
-    let mut pieces = pieces + pieces_at(text[0]);
-    let mut looks = 0;
-    // Whether the line is empty so far, and how many blanks it has behind its last mark of a quote. With four
-    // of them, a `>` is a part of the text. And whether the paragraph is over.
-    let (mut empty, mut blanks, mut over) = (false, 0, false);
-    // (In a line that starts with backslashes, the parser goes on behind the first one.)
-    let (mut escaped, mut starts) = (false, false);
-    for (last, byte) in text.iter().zip(&text[1..]) {
-        let is_end = *byte == text[0] || (text[0], *byte) == (b'(', b')');
-        if is_end && !escaped && !starts {
-            break;
-        }
-        escaped = *byte == b'\\' && !escaped;
-        starts = *byte == b'\\' && (starts || empty);
-        if !over {
-            pieces += pieces_at(*byte);
-        }
-        match byte {
-            b'\n' | b'\r' => {
-                looks += pieces;
-                over |= empty && [*last, *byte] != *b"\r\n";
-                (empty, blanks) = (true, 0);
-            }
-            b' ' => blanks += 1,
-            b'\t' => blanks += 4,
-            b'>' if blanks < 4 => blanks = 0,
-            _ => empty = false,
-        }
-    }
-    looks
-}
-
-/// How many pieces the parser makes at most of this byte and the words behind it. A long address is one.
-fn pieces_at(byte: u8) -> usize {
-    let is_in_word =
-        byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'\t' | b'+' | b'/' | b'=');
-    if is_in_word || !byte.is_ascii() { 0 } else { 2 }
+    lines * most > LOOKS_LIMIT || cells(text) > CELLS_LIMIT
 }
 
 /// How many cells the tables can have at most.
@@ -1868,87 +1747,57 @@ mod tests {
     }
 
     #[test]
-    fn long_titles_of_links_are_shown_as_source() {
-        let shown = |text: &str| split_up(text, |_| None).is_some();
-        // The parser needed minutes for these.
-        let started = Instant::now();
+    fn long_titles_of_links_are_read_quickly() {
+        let shown = |text: &str| {
+            let started = Instant::now();
+            let is_shown = split_up(text, |_| None).is_some();
+            assert!(started.elapsed().as_secs() < 5, "{}", &text[..20]); // (on a busy computer)
+            is_shown
+        };
+        // The parser needed minutes for these, before `vendor/pulldown-cmark` went on from where it was.
         for start in ["[a](u \"", "[a](u '", "[a](u (", "[a](\nu\n\"", "[a](<u>\""] {
             for line in ["a\n", "a\r\n", "\\\"\\'\\)\n", "> a\n"] {
                 let lines = line.repeat(200_000 / line.len());
-                assert!(!shown(&format!("{start}{lines}x\")")), "{start}{line}");
+                assert!(shown(&format!("{start}{lines}x\")")), "{start}{line}");
             }
         }
-        // Each time, it goes through what is between the link and its title as well.
-        for title in ["\"", "'", "("] {
-            let lines = "a\n".repeat(3_000);
-            for address in [
-                "*_".repeat(100_000) + " ",
-                format!("<{}>", "*_".repeat(100_000)),
-                "\n> ".to_owned() + &"*_".repeat(100_000) + "\n> ",
-                "*_".repeat(100_000) + "\x0c",
-                "*_".repeat(100_000) + "\x0b",
-            ] {
-                assert!(!shown(&format!("> [a]({address}{title}{lines}x{title})")));
-            }
-        }
-        // It looks for the end of the title behind the paragraph, too.
-        let text = format!("[a](u \"{}\n{}", "*a ".repeat(20_000), "\n".repeat(60_000));
-        assert!(!shown(&text));
-        // The parser goes on behind the first backslash of a line, and a `>` behind four blanks is a word.
-        let lines = "a\n".repeat(120_000);
-        for title in [
-            format!("a\n\\\\\"{lines}x"),
-            format!("a\n    >\n{lines}z"),
-            format!("a\n\t>\n{lines}z"),
-            format!("a\n    >\n{}\n{lines}x", "*_".repeat(60_000)),
+        // It went through what is between the link and its title as well, and on behind the paragraph.
+        let (words, lines) = ("*_".repeat(60_000), "a\n".repeat(60_000));
+        for text in [
+            format!("[a]({words} \"{lines}x\")"),
+            format!("> [a](<{words}>'{lines}x')"),
+            format!("> [a](\n> {words}\n> ({lines}x)"),
+            format!("[a](u \"{}\n{}", "*a ".repeat(20_000), "\n".repeat(60_000)),
+            format!("[a](u \"a\n\\\\\"{lines}x\")"),
+            format!("[a](u \"a\n    >\n{words}\n{lines}x\")"),
+            format!("|a|\n|-|\n|[a](u \"\\\\|\" {}|", "*a".repeat(60_000)),
         ] {
-            assert!(!shown(&format!("[a](u \"{title}\")")));
+            assert!(shown(&text), "{}", &text[..20]);
         }
-        assert!(started.elapsed().as_secs() < 30); // (on a busy computer)
-        // What follows a link in quotation marks isn't its title, also behind a `>`.
-        let entries = (0..1_250).map(|n| format!("- [Entry {n}](docs/{n}.md)\n"));
-        let list = "- [Mail](mail.md) uses \"Name <me@example.org>\"\n".to_owned();
-        assert!(shown(&(list + &entries.collect::<String>())));
-        // Many short ones are fine, and so is one without an end in a usual text.
-        assert!(shown(&"[a](u \"a\nb\") (a) 'b' \"c\"\n".repeat(9_000)));
-        let text = "A [link](u) \"with a line\nor two.\n\n".repeat(7);
-        assert!(shown(&(text + &"Some words.\n\n".repeat(15_000))));
-        let picture = "AB+/12".repeat(20_000);
-        let text = format!("![x](data:image/png;base64,{picture}==)\n\n'Tis a picture.\n");
-        assert!(shown(&(text + &"Some words.\n\n".repeat(9_000))));
-        for (text, looks) in [
-            // (the ends of the lines, and what is before each: two for all but words and spaces)
-            ("[a](u \"b\nc\")", 8),
-            ("[a](<u> \"b\nc\")", 12),
-            ("[a](u \"b\nc\nd\")", 8 + 10),
-            ("[a](u \"b\r\nc\")", 8 + 10),
-            ("[a](u \"b\n\nc\nd\")", 8 + 10 + 10),
-            ("[a](u \"b\\\"\nc\")", 12),
-            ("[a](\r\nu\r\n'b\nc')", 16),
-            ("[a](u (b\nc)\nd", 8),
-            ("[a](u) (b\nc)", 0),
-            ("[a](u)\n\n\n\n\n(b\nc)", 0),
-            ("[a](u\"b\nc)", 0),
-            ("a \"b\nc\"", 0),
-            ("[a](u \"", 0),
-            ("[a](u*v \"b\nc\")", 10),
-            ("[a](u/+=v \"b\nc\")", 8),
-            ("[a](<u v>\"b\nc\")", 12),
-            ("[a](u\x0b\"b\nc\")", 10),
-            ("[a](u\x0c\"b\nc\")", 10),
-            ("[a](x](y) \"b\nc\")", 14),
-            ("[a](*\n[b](u \"b\nc\")", 8),
-            ("[a](\n> > \"b\nc\")", 14),
-            ("[a](\n> <u \"b\nc\")", 14),
-            ("[a](u\\) \"b\nc\")", 12),
-            ("[a](u) uses \"b\nc\"", 0),
-            ("[a](<u v\n> \"b\nc\")", 0),
-            // (behind the start of a line with backslashes, and where `>` is no mark)
-            ("[a](u \"b\n\\\\\"\nc\")", 8 + 16),
-            ("[a](u \"b\n    >\nc\nd\")", 8 + 12 + 14),
-            ("[a](u \"b\n >   >\nc\nd\")", 8 + 14 + 14),
+    }
+
+    /// The patched parser reads the titles as the one it is made from.
+    #[test]
+    fn titles_with_many_lines_are_read_whole() {
+        use pulldown_cmark::{Event, Parser, Tag};
+        let title = |text: &str| {
+            Parser::new_ext(text, SYNTAX).find_map(|event| match event {
+                Event::Start(Tag::Link { title, .. }) => Some(title.to_string()),
+                _ => None,
+            })
+        };
+        for (text, wanted) in [
+            ("[a](u \"b\nc *d*\ne\")", Some("b\nc *d*\ne")),
+            ("> [a](u 'b\n> c\n>    d')", Some("b\nc\nd")),
+            ("- [a](u (b\n  *c*\n  d\n  e))", Some("b\n*c*\nd\ne")),
+            (
+                "> - [a](u \"b `c`\n>   d\n> e\nf\")",
+                Some("b `c`\nd\ne\nf"),
+            ),
+            ("[a](u \"b &amp; \\\"c\\\"\r\nd\")", Some("b & \"c\"\r\nd")),
+            ("[a](u \"b\n\nc\")", None),
         ] {
-            assert_eq!(title_looks(text), looks, "{text}");
+            assert_eq!(title(text).as_deref(), wanted, "{text}");
         }
     }
 
