@@ -488,6 +488,18 @@ fn ask_anew(dir: RawFd, path: &CStr) -> io::Result<u32> {
     }
 }
 
+/// The number of the mount with the folder `dir`, which no other one gets until the computer starts again. Linux has
+/// that since 6.8.
+pub fn mount_number(dir: &Path) -> Option<u64> {
+    let dir = cpath(&dir.join(".")).ok()?;
+    let what = libc::STATX_MNT_ID_UNIQUE;
+    // SAFETY: all fields of `statx` are plain numbers.
+    let mut now: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a C string, and `now` can be written to.
+    let r = unsafe { libc::statx(libc::AT_FDCWD, dir.as_ptr(), 0, what, &mut now) };
+    (r == 0 && now.stx_mask & what != 0).then_some(now.stx_mnt_id)
+}
+
 /// The state of the item at `p`, asked for anew on a network drive. For some seconds, the kernel goes
 /// by a server's last answer, about what is in a folder as well, or by the time at which a file was closed.
 /// That isn't good enough before something is removed, so it is an error if there is no answer now.
