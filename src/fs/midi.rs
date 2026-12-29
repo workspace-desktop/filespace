@@ -568,6 +568,7 @@ impl Stream {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_time::Work;
     use rustysynth::SoundFont;
     use std::io::Write;
 
@@ -769,7 +770,7 @@ pub(crate) mod tests {
         let mut track = [0, 0xb0, 7, 100].repeat(1_000_000);
         track.extend([0, 0xff, 0x2f, 0]);
         let data = smf(0, 96, &[&track]);
-        let start = std::time::Instant::now();
+        let start = Work::now();
         assert_eq!(parse(&data).err().as_deref(), Some(DENSE));
         eprintln!("Dense score rejected in {:?}", start.elapsed());
         assert!(start.elapsed() < std::time::Duration::from_millis(500));

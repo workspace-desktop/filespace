@@ -347,6 +347,7 @@ fn parse_part(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
     use std::io::Write;
 
     const CUBE_ISH: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -473,7 +474,7 @@ mod tests {
         let fan = format!(
             r#"<model><resources>{levels}</resources><build><item objectid="10"/></build></model>"#
         );
-        let t = std::time::Instant::now();
+        let t = Work::now();
         let err = parse(&package(&[("3D/3dmodel.model", &fan)]), &cancel).unwrap_err();
         assert!(err.contains("exceed"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(5));

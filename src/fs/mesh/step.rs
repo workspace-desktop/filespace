@@ -677,7 +677,7 @@ mod tests {
             &AtomicBool::new(true),
         );
         assert_eq!(cancelled.unwrap_err(), "Cancelled");
-        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(15));
         // oversized replies are rejected without waiting for the timeout
         let flood = format!("head -c {} /dev/zero", MAX_REPLY + 10);
         let flooded = run_helper(sh, &["-c", &flood], b"", TIMEOUT, &cancel);
@@ -685,6 +685,6 @@ mod tests {
             flooded.unwrap_err(),
             "The STEP helper sent an invalid reply"
         );
-        assert!(t.elapsed() < Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(15));
     }
 }

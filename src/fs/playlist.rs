@@ -607,6 +607,7 @@ fn authority(rest: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
     use std::time::Duration;
 
     fn hosts(text: &str) -> Vec<String> {
@@ -989,7 +990,7 @@ mod tests {
             stream.to_owned() + &"http:".repeat(SIZE_LIMIT / 6),
             stream.to_owned() + &"http://a.test,".repeat(SIZE_LIMIT / 15),
         ] {
-            let started = std::time::Instant::now();
+            let started = Work::now();
             match parse(&text.as_bytes()[..text.len().min(SIZE_LIMIT)], here) {
                 Some(Playlist::Stream(hosts)) => assert!(hosts.len() <= HOST_LIMIT + 1),
                 Some(Playlist::List(list)) => {
