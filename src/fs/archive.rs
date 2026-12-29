@@ -364,11 +364,8 @@ fn extract_with(
             // Someone else who may write to `dest_parent` could give its name to a link, so the
             // programs and the result only go through the open folder.
             let out = inside(folder);
-            let clear = || {
-                // (everything in this hidden folder is Cockpit's own, whoever has put it there)
-                let _ = super::ops_ident::clear_own_tree(at, made, &|_, _| true);
-                true
-            };
+            // (everything in this hidden folder is Cockpit's own, whoever has put it there)
+            let clear = || super::ops_ident::clear_own_tree(at, made, &|_, _| true);
             let run = |kind| {
                 let mut plans = extract_plans(&tools, kind, archive, &out, &out.join(&stem));
                 let mut cannot = None;
@@ -386,8 +383,21 @@ fn extract_with(
                 {
                     return Err(failed(e));
                 }
-                run_plans(&plans, cancel, clear, false)
+                let reset = || {
+                    let _ = clear();
+                    true
+                };
+                run_plans(&plans, cancel, reset, false)
             };
+            // How many files ISO 9660 has, and whether one of them is without its end there.
+            let (listed, has_more) = match kind {
+                Kind::Disc(_) => iso_files(file, cancel).map_err(failed)?,
+                _ => (0, false),
+            };
+            if has_more && matches!(kind, Kind::Disc(Image::Iso | Image::Links)) {
+                let why = "it doesn't have the size of a file of more than 4 GB";
+                return Err(format!("“{display}” could not be extracted: {why}"));
+            }
             let check = WriteCheck::start(&out).map_err(failed)?;
             run(kind)?;
             // If a RAR ends where another file could start, unrar doesn't mention that.
@@ -397,10 +407,9 @@ fn extract_with(
                 }
             }
             // The lists of files in an image don't all have to have the same ones.
-            let in_iso = |image| iso_files(image, cancel).map_err(failed);
             let least = match kind {
-                Kind::Disc(Image::Udf) => in_iso(file)?.0,
-                Kind::Disc(Image::UdfAndLinks) if in_iso(file)?.1 => {
+                Kind::Disc(Image::Udf) => listed,
+                Kind::Disc(Image::UdfAndLinks) if has_more => {
                     let (files, has_links) = files_in(&out, cancel).map_err(failed)?;
                     // (it extracts nothing if the beginning is damaged)
                     if has_links || files == 0 {
@@ -410,7 +419,10 @@ fn extract_with(
                     if tools.sevenz.is_none() {
                         return Err(no_program("7-Zip"));
                     }
-                    clear();
+                    if clear().is_err() {
+                        let why = "what bsdtar has extracted can't be deleted";
+                        return Err(format!("“{display}” could not be extracted: {why}"));
+                    }
                     run(Kind::Disc(Image::Udf))?;
                     files
                 }
@@ -6805,6 +6817,44 @@ mod tests {
                 assert_eq!(asked.starts_with("x -tudf "), asks, "{name}: {asked}");
             }
         }
+        // Without UDF, nothing knows how large it is.
+        let why = "it doesn't have the size of a file of more than 4 GB";
+        let no_size = format!("“size.iso” could not be extracted: {why}");
+        for image in [&unix, &windows, &simple, &linked] {
+            for (less, is_right) in [(0, false), (1, true)] {
+                fs::write(d.join("size.iso"), with_room(image.clone(), less)).unwrap();
+                let (got, _) = extract(&tools(true, true), "size.iso");
+                assert_eq!(got == no_size, !is_right, "{got}");
+                assert!(!is_right || got.starts_with("a.txt empty"), "{got}");
+            }
+        }
+        // 7-Zip gets an empty folder, or doesn't run. (Here, the folder isn't found at its name.)
+        let moves = format!(
+            "'{}' \"$@\" && p=$(pwd -P) && mv \"$p\" \"$d/moved\" && mkdir \"$p\"",
+            tools(true, false).bsdtar.unwrap().display()
+        );
+        let moving = Tools {
+            bsdtar: program(&d, "bsdtar", &moves),
+            ..tools(false, true)
+        };
+        let _ = fs::remove_file(d.join("asked"));
+        let e = extract_with(&moving, &d.join("none.iso"), &out, &no).unwrap_err();
+        assert!(
+            e.ends_with("what bsdtar has extracted can't be deleted"),
+            "{e}"
+        );
+        assert!(!d.join("asked").exists());
+        for name in names(&out) {
+            fs::remove_dir(out.join(name)).unwrap();
+        }
+        // It can be canceled while Cockpit looks at the lists of files.
+        let e = extract_with(
+            &tools(true, true),
+            &d.join("none.iso"),
+            &out,
+            &AtomicBool::new(true),
+        );
+        assert_eq!(e, Err(CANCELED.into()));
         for (name, want) in [
             ("links.iso", no_way("links.iso")),
             ("none.iso", install("none.iso", "7-Zip")),
