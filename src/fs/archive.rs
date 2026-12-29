@@ -269,6 +269,10 @@ fn extract_with(
         format!("“{}” is not complete", name.to_string_lossy())
     };
     let failed = |e: io::Error| {
+        // (only the functions in here say this)
+        if e.kind() == ErrorKind::Interrupted {
+            return CANCELED.into();
+        }
         let why = super::ops::io_msg(&e);
         format!("“{display}” could not be extracted: {why}")
     };
@@ -316,6 +320,12 @@ fn extract_with(
             let finds_list = || bsdtar_finds_list(file, cancel).unwrap_or(false);
             match zip_end(file).map_err(failed)? {
                 None if is_zip => return Err(incomplete(archive)),
+                // (if it is cut behind a zip that is in it, it ends like that one)
+                Some(ZipEnd { disk: 0, front, .. })
+                    if has_files_before(file, front, cancel).map_err(failed)? =>
+                {
+                    return Err(incomplete(archive));
+                }
                 // (7-Zip only gets a zip if there is no bsdtar, see below)
                 Some(_) if tools.bsdtar.is_some() && !finds_list() => {
                     (tools.bsdtar, tools.sevenz) = (None, None);
@@ -331,17 +341,21 @@ fn extract_with(
         let compressed = compression(file).map_err(failed)?;
         if let Some((name, comp)) = compressed.filter(|_| !matches!(kind, Kind::Single(_))) {
             let program = comp_tool(&tools, comp).ok_or_else(|| no_program(name))?;
-            let mut args = vec![s("-t"), s("-q")];
+            let mut args = vec![s("-t")];
             if comp == Comp::Zst {
                 // (a window that is too large for the others is no damage)
-                args.push(s("--long=31"));
+                args.extend([s("-q"), s("--long=31")]);
             }
-            let test = Plan::new(program, &args).stdin(archive);
+            let test = Plan::new(program, &args).stdin(&inside(file));
             run_tool(&test, cancel).map_err(|e| match e {
                 ToolErr::Canceled => CANCELED.into(),
                 ToolErr::NotRun(e) => e,
                 ToolErr::Unsupported(e) | ToolErr::Failed(e) => {
-                    format!("“{display}” is damaged ({e})")
+                    let or = match e.contains(BEHIND) {
+                        true => ", or something else is behind it",
+                        false => "",
+                    };
+                    format!("“{display}” is damaged{or} ({e})")
                 }
             })?;
         }
@@ -351,20 +365,21 @@ fn extract_with(
             // programs and the result only go through the open folder.
             let out = inside(folder);
             let clear = || {
+                // (everything in this hidden folder is Cockpit's own, whoever has put it there)
                 let _ = super::ops_ident::clear_own_tree(at, made, &|_, _| true);
                 true
             };
             let run = |kind| {
                 let mut plans = extract_plans(&tools, kind, archive, &out, &out.join(&stem));
-                let (mut opened, mut cannot) = (Vec::new(), None);
+                let mut cannot = None;
                 plans.retain_mut(|plan| {
                     plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
                     // (the parts of a split one are alone in their folder)
-                    if !files.is_empty() {
-                        return true;
-                    }
-                    let input = plan.open_input(archive).map_err(|e| cannot = Some(e));
-                    input.map(|file| opened.extend(file)).is_ok()
+                    let input = match files {
+                        [] => plan.open_input(archive, file, compressed.map(|(_, comp)| comp)),
+                        _ => Ok(()),
+                    };
+                    input.map_err(|e| cannot = Some(e)).is_ok()
                 });
                 if plans.is_empty()
                     && let Some(e) = cannot
@@ -377,7 +392,7 @@ fn extract_with(
             run(kind)?;
             // If a RAR ends where another file could start, unrar doesn't mention that.
             for rar in files.iter().chain(files.is_empty().then_some(file)) {
-                if rar_is_cut(rar, cancel).map_err(failed)? {
+                if kind == Kind::Rar && rar_is_cut(rar, cancel).map_err(failed)? {
                     return Err(incomplete(archive));
                 }
             }
@@ -404,10 +419,17 @@ fn extract_with(
             if least > 0 && files_in(&out, cancel).map_err(failed)?.0 < least {
                 return Err(format!("7-Zip doesn't find all files in “{display}”"));
             }
-            // The programs open it by its name, which another file could have by now.
-            let is_other = |now| !checked.unchanged(&now);
-            if files.is_empty() && fs::metadata(archive).is_ok_and(is_other) {
-                return Err(format!("“{display}” changed while it was being extracted"));
+            if files.is_empty() {
+                let is_other = |now| !checked.unchanged(&now);
+                // Some programs open it by its name, which another file could have by now. (Or none: all of it has
+                // been read.)
+                let by_name = match fs::metadata(archive) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => false,
+                    now => is_other(now.map_err(failed)?),
+                };
+                if by_name || file.metadata().is_ok_and(is_other) {
+                    return Err(format!("“{display}” changed while it was being extracted"));
+                }
             }
             // (`out` may be read-only by now)
             let beside = at.parent().unwrap_or(&dest_parent);
@@ -777,7 +799,7 @@ fn kind_inside(file: &File) -> io::Result<Option<Kind>> {
     Ok(if is_one_of(&[b"Rar!\x1a\x07\0", b"Rar!\x1a\x07\x01\0"]) {
         Some(Kind::Rar)
     // (Volumes start with one of the other two, which stays there if somebody puts them together.)
-    } else if is_one_of(&[b"PK\x03\x04", b"PK\x07\x08PK", b"PK00PK"]) {
+    } else if is_one_of(&[b"PK\x03\x04", b"PK\x07\x08PK\x03\x04", b"PK00PK\x03\x04"]) {
         Some(Kind::Zip)
     } else {
         disc_image(file)?.map(Kind::Disc)
@@ -925,9 +947,13 @@ fn compression(file: &File) -> io::Result<Option<(&'static str, Comp)>> {
     // (a plain tar starts with the name of its first file, which can look like something from bzip2)
     let is_tar = start_of::<262>(file)?.ends_with(b"ustar");
     Ok(match &start_of::<10>(file)? {
-        [0x1f, 0x8b, ..] => Some(("gzip", Comp::Gz)),
+        [0x1f, 0x8b, 8, ..] => Some(("gzip", Comp::Gz)),
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => Some(("xz", Comp::Xz)),
-        [b'B', b'Z', b'h', _, b'1', b'A', b'Y', b'&', b'S', b'Y'] if !is_tar => {
+        // (the second one if it begins with an empty file, which others can follow)
+        [b'B', b'Z', b'h', _, b'1', b'A', b'Y', b'&', b'S', b'Y']
+        | [b'B', b'Z', b'h', _, 0x17, b'r', b'E', b'8', b'P', 0x90]
+            if !is_tar =>
+        {
             Some(("bzip2", Comp::Bz2))
         }
         // (it can start with something to skip)
@@ -972,11 +998,11 @@ fn rar_number(header: &mut &[u8]) -> Option<u64> {
 
 /// Whether the header that ends every RAR 5 is missing. The older ones don't all have one, so they are never cut.
 fn rar_is_cut(rar: &File, cancel: &AtomicBool) -> io::Result<bool> {
-    if &start_of(rar)? != b"Rar!\x1a\x07\x01\0" {
+    let Some(start) = start_of_rar5(rar)? else {
         return Ok(false);
-    }
+    };
     // One header follows the other, each with its data.
-    let mut at = 8;
+    let mut at = start + 8;
     while !cancel.load(Ordering::Relaxed) {
         let mut header = [0; 64];
         let len = rar.read_at(&mut header, at)?;
@@ -988,6 +1014,24 @@ fn rar_is_cut(rar: &File, cancel: &AtomicBool) -> io::Result<bool> {
         }
     }
     Err(ErrorKind::Interrupted.into())
+}
+
+/// Where a RAR 5 begins in this file, if that is the first RAR in there. Something can be in front of it, for example a
+/// program that extracts it, and unrar looks for it as far as this.
+fn start_of_rar5(rar: &File) -> io::Result<Option<u64>> {
+    let len = rar.metadata()?.len();
+    for most in [8, 4 << 20] {
+        let mut start = vec![0; len.min(most) as usize];
+        rar.read_exact_at(&mut start, 0)?;
+        let mut marks = start.windows(8).enumerate();
+        if let Some((at, mark)) = marks.find(|(_, mark)| {
+            // (the second one is from the older ones)
+            mark == b"Rar!\x1a\x07\x01\0" || mark.starts_with(b"Rar!\x1a\x07\0")
+        }) {
+            return Ok((mark[6] == 1).then_some(at as u64));
+        }
+    }
+    Ok(None)
 }
 
 /// The kind of this header of RAR 5, and how long it is with its data.
@@ -1202,7 +1246,9 @@ fn split_set(archive: &Path, chosen: Option<Ident>) -> Result<Option<Split>, Str
             // (an old .z01 can be beside it)
             Some(ZipEnd { disk: 0, .. }) => return Ok(None),
             // It says how many are before it, unless they were put together to this one.
-            Some(ZipEnd { disk, own: true }) if disk != u16::MAX => {
+            Some(ZipEnd {
+                disk, own: true, ..
+            }) if disk != u16::MAX => {
                 let count = u32::from(disk);
                 if let Some(n) = (1..=count).find(|n| !parts.contains_key(n)) {
                     return missing(n);
@@ -1455,6 +1501,14 @@ struct ZipEnd {
     disk: u16,
     /// Its list of files is where the record says. It isn't after volumes were put together.
     own: bool,
+    /// How much further back it is, so that much is in front of the zip.
+    front: u64,
+}
+
+/// A number in a zip.
+fn zip_number(bytes: &[u8]) -> u64 {
+    let bytes = bytes.iter().rev();
+    bytes.fold(0, |n, b| n << 8 | u64::from(*b))
 }
 
 /// How a zip ends. If it doesn't, bsdtar doesn't miss the list of files, which also says which of them
@@ -1465,23 +1519,74 @@ fn zip_end(zip: &File) -> io::Result<Option<ZipEnd>> {
     let mut end = vec![0; len.min(22 + u64::from(u16::MAX)) as usize];
     let start = len - end.len() as u64;
     zip.read_exact_at(&mut end, start)?;
-    let mut records = end.array_windows().enumerate().rev();
-    Ok(records.find_map(|(at, record): (usize, &[u8; 22])| {
-        let short = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
-        let long = |at: usize| u64::from(short(at)) | u64::from(short(at + 2)) << 16;
-        let own = long(12) + long(16) == start + at as u64;
+    // Larger numbers are in another record in front of it, and between the two is one that says where that is. (If
+    // something is in front of the zip, it is further back.)
+    let large = |end: u64| {
+        let (behind, mut place) = (end.checked_sub(20)?, [0; 20]);
+        zip.read_exact_at(&mut place, behind).ok()?;
+        if !place.starts_with(b"PK\x06\x07") {
+            return None;
+        }
+        let places = [zip_number(&place[8..16]), behind.saturating_sub(56)];
+        places.into_iter().find_map(|at| {
+            let mut large = [0; 56];
+            zip.read_exact_at(&mut large, at).ok()?;
+            let ends = zip_number(&large[4..12]).checked_add(at + 12);
+            (large.starts_with(b"PK\x06\x06") && ends == Some(behind)).then_some((at, large))
+        })
+    };
+    let records = end.windows(22).enumerate().rev();
+    let mut records = records.filter(|(_, record)| record.starts_with(b"PK\x05\x06"));
+    Ok(records.find_map(|(at, record)| {
+        let large = large(start + at as u64);
+        // where the list ends, and where it should
+        let (list_end, sizes) = match &large {
+            Some((at, large)) => (*at, [&large[40..48], &large[48..56]]),
+            None => (start + at as u64, [&record[12..16], &record[16..20]]),
+        };
+        let expected = zip_number(sizes[0]).saturating_add(zip_number(sizes[1]));
+        let own = expected == list_end;
+        let mut front = list_end.saturating_sub(expected);
+        if large.is_none() {
+            // (some programs only write the last digits of a large number)
+            front &= u64::from(u32::MAX);
+        }
         // One in the middle is from another zip in this one, unless its list ends right before it.
-        let ends = own || at + 22 + usize::from(short(20)) == end.len();
-        let disk = short(4);
-        (record.starts_with(b"PK\x05\x06") && ends).then_some(ZipEnd { disk, own })
+        let comment = zip_number(&record[20..22]) as usize;
+        let ends = own || at + 22 + comment == end.len();
+        let disk = zip_number(&record[4..6]) as u16;
+        ends.then_some(ZipEnd { disk, own, front })
     }))
+}
+
+/// Whether there are files of a zip in the first bytes of this file, so many of them.
+fn has_files_before(zip: &File, end: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    const HEADER: u64 = 30;
+    let (mut at, mut bytes) = (0, Vec::new());
+    while at + HEADER <= end && !cancel.load(Ordering::Relaxed) {
+        bytes.resize((end - at).min(1 << 20) as usize, 0);
+        zip.read_exact_at(&mut bytes, at)?;
+        // (A program that extracts a zip can also have the mark in it, so this looks at more: the version that is
+        // needed, how the file is compressed, and the length of its name.)
+        let is_file = |header: &[u8]| {
+            header.starts_with(b"PK\x03\x04")
+                && matches!(header[4..6], [0..=63, 0])
+                && zip_number(&header[8..10]) < 100
+                && (1..=4096).contains(&zip_number(&header[26..28]))
+        };
+        if bytes.windows(HEADER as usize).any(is_file) {
+            return Ok(true);
+        }
+        at += bytes.len() as u64 - (HEADER - 1);
+    }
+    Ok(false)
 }
 
 /// Whether bsdtar finds the list of files of a zip, and all of it, and knows each kind of file in it. Otherwise it goes
 /// through the file without the list, or begins somewhere in the middle of it, or fills a file with zeros, and
 /// doesn't mention that.
 fn bsdtar_finds_list(zip: &File, cancel: &AtomicBool) -> io::Result<bool> {
-    let number = |bytes: &[u8]| bytes.iter().rev().fold(0, |n, b| n << 8 | u64::from(*b));
+    let number = zip_number;
     let numbers = |mut bytes: &[u8], sizes: [usize; 6]| {
         sizes.map(|size| number(bytes.split_off(..size).unwrap_or_default()))
     };
@@ -1656,6 +1761,8 @@ struct Plan {
     stdout: Option<PathBuf>,
     /// Open files that stay open in the program.
     files: Vec<RawFd>,
+    /// What it opens instead of the archive, and how that is called.
+    input: Option<(PathBuf, PathBuf)>,
     /// How many files, folders and links there are for the archive. zip has to name that many.
     items: usize,
     /// Whether the program has run, or still does.
@@ -1672,6 +1779,7 @@ impl Plan {
             stdin: None,
             stdout: None,
             files: Vec::new(),
+            input: None,
             items: 0,
             started: Default::default(),
         }
@@ -1709,30 +1817,38 @@ impl Plan {
         self.stdout = Some(out.to_path_buf());
         true
     }
-    /// Let the program have the open file, not the name of the `archive`, if it would take that for a pattern:
-    /// for unzip, "a[1].zip" is "a1.zip", if there is one. The file has to stay open until the program is done.
-    /// After an error, the program can't be used.
-    fn open_input(&mut self, archive: &Path) -> io::Result<Option<File>> {
-        let special = match self.tool().as_str() {
-            "unzip" => &b"*?["[..],
-            "unrar" => b"*?",
-            _ => return Ok(None),
-        };
-        let Some(arg) = self.argv.iter_mut().find(|arg| **arg == *archive) else {
-            return Ok(None);
-        };
-        if !arg.as_encoded_bytes().iter().any(|c| special.contains(c)) {
-            return Ok(None);
+    /// Let the program have the open `file`, which was looked at, and not the name of the `archive`. Another file could
+    /// get that, and some take it for a pattern: for unzip, "a[1].zip" is "a1.zip", if there is one. The file has to
+    /// stay open until the program is done. After an error, the program can't be used.
+    fn open_input(&mut self, archive: &Path, file: &File, comp: Option<Comp>) -> io::Result<()> {
+        match self.tool().as_str() {
+            "bsdtar" | "unzip" => {}
+            "tar" => {
+                // (If it starts with something to skip, GNU tar only knows this from its name.)
+                if comp == Some(Comp::Zst) {
+                    self.argv.insert(1, "--zstd".into());
+                }
+            }
+            // Beside the first volume, "x.rar", it looks for "x.r00".
+            "unrar" if is_volume(file) == Some(true) => {
+                let special = |c: &u8| b"*?".contains(c);
+                if archive.as_os_str().as_encoded_bytes().iter().any(special) {
+                    let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
+                    return Err(io::Error::other(why));
+                }
+                return Ok(());
+            }
+            "unrar" => {}
+            // (7-Zip calls some files after the archive)
+            _ => return Ok(()),
         }
-        let file = super::launch::open_regular_file(archive)?;
-        // Beside the first volume, "x.rar", it looks for "x.r00".
-        if is_volume(&file) == Some(true) {
-            let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
-            return Err(io::Error::other(why));
+        if let Some(arg) = self.argv.iter_mut().find(|arg| **arg == *archive) {
+            let open = inside(file);
+            *arg = open.clone().into();
+            self.files.push(file.as_raw_fd());
+            self.input = Some((open, archive.to_path_buf()));
         }
-        *arg = inside(&file).into();
-        self.files.push(file.as_raw_fd());
-        Ok(Some(file))
+        Ok(())
     }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
@@ -1828,7 +1944,8 @@ fn extract_plans(
         Kind::Zip => {
             bsdtar(&mut out);
             if let Some(u) = &tools.unzip {
-                out.push(Plan::new(u, &[s("-qq"), s("-n"), a]));
+                // (-o: if two files have the same name, the last one counts, as for the others)
+                out.push(Plan::new(u, &[s("-qq"), s("-o"), a]));
             }
             // 7-Zip's path hardening is the weakest: only when bsdtar can't have looked first
             if tools.bsdtar.is_none() {
@@ -2039,6 +2156,11 @@ const NOT_AN_ARCHIVE: &[&str] = &[
     "End-of-central-directory signature not found.  Either this file is not",
 ];
 
+/// What gzip and bzip2 say if they stop before the end of a file. Such a file can have several parts, one after the
+/// other, and if the beginning of one is damaged, they take it for something else. The programs that extract a tar don't
+/// always miss the rest.
+const BEHIND: &str = "trailing garbage";
+
 /// Did the tool fail only because it cannot open the archive's format? For bsdtar (which
 /// refuses unsafe members where its fallbacks would not) only the archive-open failure counts,
 /// as the sole output: then no member was read, let alone refused. Member-level errors are
@@ -2209,12 +2331,13 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let mut stderr = child.stderr.take().map(io::BufReader::new);
     let is_zip = tool == "zip";
     // What these only mention, as if nothing was missing: zip couldn't read a file to its end (or it was changed
-    // meanwhile), unzip couldn't make a link, and bsdtar (which some systems call tar) couldn't read what the
-    // archive says about a file, and went on with the next one.
+    // meanwhile), unzip couldn't make a link, bsdtar (which some systems call tar) couldn't read what the
+    // archive says about a file, and went on with the next one, and bzip2 has left out the rest.
     let losses: &[&str] = match tool.as_str() {
         "zip" => &["file size changed while zipping"],
         "unzip" => &["symlink error", "symbolic link (", "deferred symlink ("],
         "bsdtar" | "tar" => &["Damaged tar archive"],
+        "bzip2" => &[BEHIND],
         _ => &[],
     };
     let reader = std::thread::spawn(move || {
@@ -2282,8 +2405,6 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         // unzip and 7-Zip use exit code 1 for non-fatal warnings. (But if 7-Zip makes an archive, that is about
         // files that it couldn't read and has left out.)
         ("unzip" | "7z" | "7zz" | "7za", Some(1)) => does != Some("a"),
-        // Something else follows, which no other program mentions either.
-        ("gzip", Some(2)) => does == Some("-t"),
         _ => false,
     };
     let text = match lost {
@@ -2299,11 +2420,11 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         .filter(|l| !l.is_empty())
         .collect();
     let tail = lines[lines.len().saturating_sub(3)..].join("; ");
-    let tail: String = tail
-        .replace(&*plan.argv[0].to_string_lossy(), &tool)
-        .chars()
-        .take(400)
-        .collect();
+    let mut tail = tail.replace(&*plan.argv[0].to_string_lossy(), &tool);
+    if let Some((open, archive)) = &plan.input {
+        tail = tail.replace(&*open.to_string_lossy(), &archive.to_string_lossy());
+    }
+    let tail: String = tail.chars().take(400).collect();
     let msg = match (tail.is_empty(), code) {
         (false, _) if tail.starts_with(&format!("{tool}:")) => tail,
         (false, _) => format!("{tool}: {tail}"),
@@ -3453,6 +3574,21 @@ mod tests {
             let is_cut = e.is_some_and(|e| e.starts_with(expected));
             assert_eq!(is_cut, cut.is_some(), "{cut:?}");
         }
+        // Something can be in front of it. unrar takes the first one that it finds.
+        for front in [&[0; 8][..], &[b'x'; 100_000]] {
+            let behind = |rar| [front, rar].concat();
+            assert_eq!(is_cut(&behind(REAL_RAR), false).ok(), Some(false));
+            assert_eq!(is_cut(&behind(&REAL_RAR[..68]), false).ok(), Some(true));
+            let older = [RAR_OF_TWO[1], &REAL_RAR[..68]].concat();
+            assert_eq!(is_cut(&behind(&older), false).ok(), Some(false));
+            for tools in [Some(&unrar), real.last()].into_iter().flatten() {
+                if tools.can_extract(&x) {
+                    assert_eq!(extract(tools, &x, &behind(REAL_RAR)), Ok(()));
+                    let e = extract(tools, &x, &behind(&REAL_RAR[..68]));
+                    assert_eq!(e, Err("“x.rar” is not complete".into()));
+                }
+            }
+        }
         // A RAR 4 can end like this and be whole.
         assert!(!is_cut(&RAR_OF_TWO[1][..62], false).unwrap());
         // the next headers are encrypted
@@ -3723,7 +3859,9 @@ mod tests {
             "Rar!\x1a\x07a.rar",
             "Rar!\x1a\x07\x01a.rar",
             "PK001.jpg",
+            "PK00PK001.jpg",
             "PK\x07\x08",
+            "PK\x07\x08PK",
         ] {
             fs::write(d.join("name.tar"), tar_of(name)).unwrap();
             for tools in readers()
@@ -3742,6 +3880,17 @@ mod tests {
                 assert!(extract_with(&tools, &d.join("name.tar"), &out, &no).is_err());
                 assert!(names(&out).is_empty());
             }
+        }
+        // What is wrong with one in there is no matter of the tar.
+        let cut = tar_member("cut.rar", &REAL_RAR[..68]);
+        fs::write(d.join("name.tar"), [&cut[..], &more, &end].concat()).unwrap();
+        for tools in readers()
+            .iter()
+            .filter(|t| t.bsdtar.is_some() || t.tar.is_some())
+        {
+            let got = extract_with(tools, &d.join("name.tar"), &out, &no).unwrap();
+            assert_eq!(names(&got), ["cut.rar", "more.txt"]);
+            fs::remove_dir_all(got).unwrap();
         }
         // The second piece of this one starts with the RAR.
         let tar = tar_of("whole.rar");
@@ -4822,8 +4971,19 @@ mod tests {
                 fs::remove_file(got).unwrap();
                 let asked = fs::read_to_string(d.join("asked")).unwrap();
                 let by_name = asked.ends_with(rar.file_name().unwrap().to_str().unwrap());
-                assert_eq!(by_name, rar != &single || !is_pattern, "{asked}");
+                assert_eq!(by_name, rar != &single, "{asked}");
             }
+            // (what a program says is about the archive, not about how it got it)
+            let unrar = Tools {
+                unrar: program(
+                    &d,
+                    "unrar",
+                    &format!("{UNRAR}for a; do :; done; echo \"Bad: $a\" >&2; exit 3"),
+                ),
+                ..Default::default()
+            };
+            let e = extract_with(&unrar, &single, &out, &no).unwrap_err();
+            assert_eq!(e, format!("unrar: Bad: {}", single.display()));
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -5619,7 +5779,11 @@ mod tests {
             ("", "more", 100),
             ("a comment", "more", 100_000),
         ] {
-            let end = |own| Some(ZipEnd { disk: 0x102, own });
+            let end = |own: bool| {
+                let front = u64::from(!own);
+                let disk = 0x102;
+                Some(ZipEnd { disk, own, front })
+            };
             let record = end_of_zip(0x102, before, comment);
             let zip = [&vec![b'x'; before as usize][..], &record, behind.as_bytes()].concat();
             assert_eq!(found(&zip), end(true));
@@ -5632,6 +5796,93 @@ mod tests {
         }
         for nothing in [&b""[..], b"PK\x05\x06", &[b'x'; 100]] {
             assert_eq!(found(nothing), None);
+        }
+        // The same if larger numbers are in another record.
+        let small = [&[b'x'; 100][..], &end_of_zip(0, 100, "")].concat();
+        let large = with_large_records(&small, 0);
+        let end = |front| {
+            let own = front == 0;
+            let disk = 0;
+            Some(ZipEnd { disk, own, front })
+        };
+        assert_eq!(found(&large), end(0));
+        assert_eq!(found(&[&large[..], b"\0"].concat()), end(0));
+        assert_eq!(found(&[b"program", &large[..]].concat()), end(7));
+        assert_eq!(found(&[b"program", &large[..], b"\0"].concat()), None);
+        let more = with_large_records(&small, 9);
+        assert_eq!(found(&[&more[..], b"\0"].concat()), end(0));
+        // (if its length is wrong, nothing says where the list is)
+        let mut odd = large.clone();
+        odd[100 + 4] += 1;
+        let (disk, own, front) = (0, false, 0);
+        assert_eq!(found(&odd), Some(ZipEnd { disk, own, front }));
+        // Of one that is larger than 4 GB, some programs only write the last digits.
+        let many = File::create(d.join("zip")).unwrap();
+        many.write_all_at(&small, 1 << 32).unwrap();
+        let found = zip_end(&File::open(d.join("zip")).unwrap()).unwrap();
+        assert_eq!(found.map(|end| (end.own, end.front)), Some((false, 0)));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// If a zip is cut right behind another one that is in it, it ends like that one. The programs take everything
+    /// before that for a program that extracts it.
+    #[test]
+    fn a_zip_that_ends_with_another_one_in_it_is_not_extracted() {
+        let (d, no) = (tmpdir("zip-in-zip"), AtomicBool::new(false));
+        let (out, a, one) = (d.join("out"), d.join("a.zip"), d.join("one"));
+        fs::create_dir(&out).unwrap();
+        fs::write(&one, "one").unwrap();
+        if !available_tools().can_compress(ArchiveFormat::Zip) {
+            return;
+        }
+        let made = compress(&[one], &d.join("made"), ArchiveFormat::Zip, &no).unwrap();
+        let inner = fs::read(made).unwrap();
+        // (stored as it is)
+        let file = |name: &str, bytes: &[u8]| {
+            let size = (bytes.len() as u32).to_le_bytes();
+            let mut file = b"PK\x03\x04\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+            file.extend([size, size, [name.len() as u8, 0, 0, 0]].concat());
+            [&file, name.as_bytes(), bytes].concat()
+        };
+        // It has the mark of a file in it, but none of a file. (The version, how it is compressed, or the length of the
+        // name is none.)
+        let mut program = b"#!/bin/sh\n".to_vec();
+        for (at, wrong) in [(4, 64), (5, 1), (8, 100), (9, 1), (26, 0), (27, 0x10)] {
+            let mut mark = file("n", b"");
+            mark[at] = wrong;
+            program.extend(mark);
+        }
+        program.resize(3 << 19, 0xff);
+        for tool in ["bsdtar", "unzip", "7z"] {
+            let tools = only(tool);
+            if !tools.can_extract(&a) {
+                continue;
+            }
+            for (front, at_all) in [(&b""[..], true), (&program, tool != "7z")] {
+                fs::write(&a, [front, &inner].concat()).unwrap();
+                let got = extract_with(&tools, &a, &out, &no);
+                assert!(got.is_ok() || !at_all, "{tool}: {got:?}");
+                if let Ok(got) = got {
+                    assert_eq!(fs::read(&got).unwrap(), b"one");
+                    fs::remove_file(got).unwrap();
+                }
+                for inner in [
+                    &inner,
+                    &with_large_records(&inner, 0),
+                    &[&program[..], &inner].concat(),
+                ] {
+                    let cut = [front, &file("early", b"early"), &file("in.zip", inner)].concat();
+                    let (first, second) = cut.split_at(cut.len() / 2);
+                    fs::write(d.join("b.zip.001"), first).unwrap();
+                    fs::write(d.join("b.zip.002"), second).unwrap();
+                    fs::write(&a, cut).unwrap();
+                    let e = extract_with(&tools, &a, &out, &no);
+                    assert_eq!(e, Err("“a.zip” is not complete".into()), "{tool}");
+                    let e = extract_with(&tools, &d.join("b.zip.001"), &out, &no).unwrap_err();
+                    assert!(e.starts_with("“b.zip” is not complete. "), "{tool}: {e}");
+                    assert!(names(&out).is_empty());
+                }
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -5767,6 +6018,12 @@ mod tests {
                 ),
                 ("large", large.clone(), true, both),
                 (
+                    "large, before something",
+                    [&large[..], b"\0"].concat(),
+                    true,
+                    both,
+                ),
+                (
                     "large, in a program",
                     [program, &large[..]].concat(),
                     false,
@@ -5799,6 +6056,9 @@ mod tests {
                     let got = extract(tools, &zip, &what);
                     if others.contains(reader) || *reader == "bsdtar" && bsdtar_can {
                         assert_eq!(got, Ok(()), "{what}");
+                    } else if what.contains("without the first one") {
+                        // (it looks like the end of another zip, behind that file)
+                        assert_eq!(got, Err("“a.zip” is not complete".into()), "{what}");
                     } else if *reader == "bsdtar" {
                         let why = "No program to extract “a.zip” was found (install unzip)";
                         assert_eq!(got, Err(why.into()), "{what}");
@@ -5839,6 +6099,7 @@ mod tests {
                     zip[at] ^= bit;
                     for (reader, tools) in readers {
                         let what = format!("bit {bit} at {at} of {}, {reader}", zip.len());
+                        // (that is all of it, or an error: either is right)
                         let _ = extract(tools, &zip, &what);
                     }
                     zip[at] ^= bit;
@@ -5866,6 +6127,34 @@ mod tests {
             // (going through a long one can be canceled)
             assert!(!bsdtar_finds_list(&zip, &AtomicBool::new(true)).unwrap());
             many.truncate(many.len() - end.len());
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Some programs only add the new version of a file to a zip, and the old one stays in it.
+    #[test]
+    fn the_last_file_with_a_name_in_a_zip_counts() {
+        let (d, no) = (tmpdir("zip-twice"), AtomicBool::new(false));
+        let (out, a) = (d.join("out"), d.join("a.zip"));
+        fs::create_dir(&out).unwrap();
+        let Some(bsdtar) = &available_tools().bsdtar else {
+            return;
+        };
+        let mut make = Command::new(bsdtar);
+        make.args(["--format", "zip", "-cf"]).arg(&a);
+        for (dir, text) in [("1", "old"), ("2", "new")] {
+            fs::create_dir(d.join(dir)).unwrap();
+            fs::write(d.join(dir).join("file"), text).unwrap();
+            make.arg("-C").arg(d.join(dir)).arg("file");
+        }
+        assert!(make.status().unwrap().success());
+        for tool in ["bsdtar", "unzip", "7z"] {
+            let tools = only(tool);
+            if tools.can_extract(&a) {
+                let got = extract_with(&tools, &a, &out, &no).unwrap();
+                assert_eq!(fs::read_to_string(&got).unwrap(), "new", "{tool}");
+                fs::remove_file(got).unwrap();
+            }
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -5918,6 +6207,13 @@ mod tests {
                 ("gz", "gzip", &all.gzip, &b""[..]),
                 ("xz", "xz", &all.xz, b""),
                 ("bz2", "bzip2", &all.bzip2, b""),
+                // (an empty file, which others can follow)
+                (
+                    "bz2",
+                    "bzip2",
+                    &all.bzip2,
+                    b"BZh9\x17\x72\x45\x38\x50\x90\0\0\0\0",
+                ),
                 ("zst", "zstd", &all.zstd, b""),
                 // (something that zstd skips)
                 ("zst", "zstd", &all.zstd, b"\x5f\x2a\x4d\x18\x04\0\0\0more"),
@@ -5964,6 +6260,53 @@ mod tests {
                     assert!(e.starts_with("gone: "), "{e}");
                 }
             }
+            // It can be in several parts, and if the first byte of one is wrong, the rest looks like something else. It
+            // starts with a file here, so only that one would be missing.
+            let one = tar_member("one", &noise);
+            write("one", &one);
+            let parts = [&one[..], &files, &[0; 1 << 20]];
+            for (end, program) in [
+                ("gz", &all.gzip),
+                ("bz2", &all.bzip2),
+                ("xz", &all.xz),
+                ("zst", &all.zstd),
+            ] {
+                let Some(program) = program else { continue };
+                let packed = parts.map(|part| {
+                    write("plain.tar", part);
+                    pack(program)
+                });
+                let a = format!("parts.tar.{end}");
+                for (damaged, behind) in [
+                    (None, &b""[..]),
+                    (Some(1), b""),
+                    (Some(2), b""),
+                    (None, b"more"),
+                ] {
+                    let mut packed = packed.clone();
+                    if let Some(part) = damaged {
+                        packed[part][0] ^= 1;
+                    }
+                    write(&a, &[&packed.concat()[..], behind].concat());
+                    let got = extract_with(&tools, &d.join(&a), &out, &no);
+                    let what = format!("{tool}, {a}, {damaged:?}, {behind:?}");
+                    if damaged.is_none() && behind.is_empty() {
+                        let got = got.unwrap();
+                        assert_eq!(names(&got), ["BZh91", "one"], "{what}");
+                        fs::remove_dir_all(got).unwrap();
+                        continue;
+                    }
+                    let e = got.unwrap_err();
+                    let or = match end {
+                        "gz" | "bz2" => ", or something else is behind it",
+                        _ => "",
+                    };
+                    let start = format!("“{a}” is damaged{or} (");
+                    assert!(e.starts_with(&start), "{what}: {e}");
+                    assert!(names(&out).is_empty(), "{what}");
+                }
+            }
+            write("plain.tar", &[&files[..], &[0; 1 << 20]].concat());
             // The name in a file from gzip can have the mark of a tar in the place where a tar has it.
             if let Some(gzip) = &all.gzip {
                 let mut named = pack(gzip);
@@ -5983,6 +6326,27 @@ mod tests {
             if tools.zstd.is_some() {
                 let e = extract(&tools, "large.tar.zst", &no).unwrap_err();
                 assert!(e.contains("memory") && !e.contains("damaged"), "{e}");
+            }
+        }
+        // (the first two bytes from gzip can also start the name of a file)
+        for (start, is_gzip) in [
+            (b"\x1f\x8b\x08\0 a name", true),
+            (b"\x1f\x8bphoto.jpg", false),
+        ] {
+            write("start", start);
+            let found = compression(&File::open(d.join("start")).unwrap()).unwrap();
+            assert_eq!(found.is_some(), is_gzip);
+        }
+        // A single file can be in several parts, too.
+        if let Some(bzip2) = &all.bzip2 {
+            let mut parts = [pack(bzip2), pack(bzip2)];
+            for is_right in [true, false] {
+                write("two.bz2", &parts.concat());
+                let got = extract_with(all, &d.join("two.bz2"), &out, &no);
+                assert_eq!(got.is_ok(), is_right, "{got:?}");
+                got.map(|got| fs::remove_file(got).unwrap()).ok();
+                assert!(names(&out).is_empty());
+                parts[1][0] ^= 1;
             }
         }
         // All of a name can look like it. (bsdtar takes that for bzip2, too.)
@@ -6011,10 +6375,10 @@ mod tests {
             let single = extract_with(&tools, &d.join("noise.gz"), &out, &no).unwrap();
             fs::remove_file(single).unwrap();
             assert_eq!(asked(), "-d -c\n");
-            // Something else may follow. (No other program misses that.)
-            write("a.tar.gz", &[&pack(gzip)[..], b"more"].concat());
+            // Zeros may follow.
+            write("a.tar.gz", &[&pack(gzip)[..], &[0; 512]].concat());
             assert_eq!(extract(&tools, "a.tar.gz", &no), Ok(()));
-            assert_eq!(asked(), "-d -c\n-t -q\n");
+            assert_eq!(asked(), "-d -c\n-t\n");
             // All of this can be canceled.
             write("slow", b"");
             let start = Instant::now();
@@ -6027,7 +6391,7 @@ mod tests {
                 });
                 assert_eq!(extract(&tools, "a.tar.gz", &no), Err(CANCELED.into()));
             });
-            assert_eq!(asked(), "-d -c\n-t -q\n-t -q\n");
+            assert_eq!(asked(), "-d -c\n-t\n-t\n");
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -6040,17 +6404,24 @@ mod tests {
         fs::create_dir(&out).unwrap();
         let whole = Ok(out.join("one"));
         let changed = Err("“a.tar.gz” changed while it was being extracted".to_string());
-        for (tool, then, want) in [
-            ("gzip", ":", &whole),
-            ("gzip", "mv \"$d/other\" \"$d/a.tar.gz\"", &changed),
-            // (another date in there)
-            (
-                "gzip",
-                "printf new | dd of=\"$d/a.tar.gz\" bs=1 seek=4 conv=notrunc",
-                &changed,
-            ),
+        let (keep, replace) = (
+            "mv \"$d/a.tar.gz\" \"$d/gone\"",
+            "mv \"$d/other\" \"$d/a.tar.gz\"",
+        );
+        let keep_and_replace = format!("{keep} && {replace}");
+        // (another date in there)
+        let write = "printf new | dd of=\"$d/a.tar.gz\" bs=1 seek=4 conv=notrunc";
+        // what happens after the checksums were compared, and after everything was extracted
+        for (first, then, want) in [
+            (":", ":", &whole),
+            (replace, ":", &changed),
+            (write, ":", &changed),
+            (write, keep, &changed),
             // (by then, all of it has been read)
-            ("bsdtar", "mv \"$d/a.tar.gz\" \"$d/gone\"", &whole),
+            (":", keep, &whole),
+            // Another one is only there while it is extracted.
+            (&keep_and_replace, "mv \"$d/gone\" \"$d/a.tar.gz\"", &whole),
+            (&keep_and_replace, "mv \"$d/a.tar.gz\" \"$d/other\"", &whole),
         ] {
             let mut tools = Tools {
                 gzip: all.gzip.clone(),
@@ -6067,15 +6438,17 @@ mod tests {
             }
             let file = File::options().write(true).open(&a).unwrap();
             file.set_modified(std::time::UNIX_EPOCH).unwrap();
-            let program_of = if tool == "gzip" { gzip } else { bsdtar };
-            let script = format!("'{}' \"$@\" && {then}", program_of.display());
-            *program_of = program(&d, tool, &script).unwrap();
+            for (name, of, then) in [("gzip", gzip, first), ("bsdtar", bsdtar, then)] {
+                let script = format!("'{}' \"$@\" && {then}", of.display());
+                *of = program(&d, name, &script).unwrap();
+            }
             let got = extract_with(&tools, &a, &out, &no);
-            assert_eq!(&got, want, "{tool}, {then}");
+            assert_eq!(&got, want, "{first}, {then}");
             if let Ok(got) = got {
+                assert_eq!(fs::read(&got).unwrap(), b"one", "{first}, {then}");
                 fs::remove_file(got).unwrap();
             }
-            assert!(names(&out).is_empty(), "{tool}, {then}");
+            assert!(names(&out).is_empty(), "{first}, {then}");
         }
         fs::remove_dir_all(&d).unwrap();
     }
