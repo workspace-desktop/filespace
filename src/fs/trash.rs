@@ -234,9 +234,10 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("The Trash could not be written: {}", io_msg(&e))),
         };
-        if let Err(e) = f.write_all(record.as_bytes()) {
-            drop(f);
-            let _ = fs::remove_file(&info_path);
+        let done = f.write_all(record.as_bytes());
+        if let Err(e) = done.and_then(|()| super::ops_ident::written(&f)) {
+            let drive = super::ops_ident::Drive::of(&info);
+            let _ = super::ops::remove_unfinished(&info_path, f, drive);
             return Err(format!("The Trash could not be written: {}", io_msg(&e)));
         }
         drop(f);
@@ -1235,6 +1236,34 @@ mod tests {
         assert_eq!(names("info"), "a.trashinfo b.2.trashinfo c.2.trashinfo");
         assert_eq!(fs::read(home.join("files/c.2")).unwrap(), b"c");
         assert!(!base.join("c").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn nothing_goes_to_the_trash_if_its_record_does_not_fit() {
+        let base = fs::canonicalize(tmpdir("full")).unwrap();
+        let home = base.join("home/.local/share/Trash");
+        fs::create_dir_all(home.join("info")).unwrap();
+        super::super::ops_ident::tests::fill(&home.join("info"));
+        fs::write(base.join("a"), "a").unwrap();
+        let error = put_with(&base.join("a"), &home, &["/".into()], uid()).unwrap_err();
+        assert_eq!(
+            error,
+            "The Trash could not be written: No space left on device"
+        );
+        assert_eq!(fs::read_to_string(base.join("a")).unwrap(), "a");
+        for dir in ["files", "info"] {
+            assert!(fs::read_dir(home.join(dir)).unwrap().next().is_none());
+        }
+        // (what another program has put in the place of the record stays)
+        let record = home.join("info/a.trashinfo");
+        let deed = (record.clone(), "theirs".to_string());
+        super::super::ops::tests::MEANWHILE
+            .lock()
+            .unwrap()
+            .push(deed);
+        assert!(put_with(&base.join("a"), &home, &["/".into()], uid()).is_err());
+        assert_eq!(fs::read_to_string(record).unwrap(), "theirs");
         fs::remove_dir_all(&base).unwrap();
     }
 

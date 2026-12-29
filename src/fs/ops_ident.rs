@@ -5,8 +5,8 @@
 use std::collections::{HashMap, hash_map::Entry};
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, RawFd};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -776,6 +776,108 @@ pub fn sync_dir(p: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether everything was written that went into this file. A network drive can still run out of space after it
+/// took the data; that it did is only said when the file is closed.
+pub fn written(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::has_room(&open_path(file))?;
+    let again = file.try_clone()?.into_raw_fd();
+    // SAFETY: it was just made, and nothing else has it
+    match unsafe { libc::close(again) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+const NOT_CHECKED: &str = "It can't be checked whether the drive took everything";
+
+/// The same for what other programs write to a drive. Some of them (bsdtar, unzip) don't look whether a file
+/// could be closed, and say that all went well.
+pub struct WriteCheck {
+    is_fuse: bool,
+    /// The folder, open since before they started, if it is on a network drive.
+    open: Option<File>,
+}
+
+impl WriteCheck {
+    /// For what they write into this folder from now on.
+    pub fn start(folder: &Path) -> io::Result<WriteCheck> {
+        let kind = super::mounts::fs_type(fs::metadata(folder)?.dev());
+        #[cfg(test)]
+        let kind = tests::kind(&fs::canonicalize(folder).unwrap())
+            .map(str::to_owned)
+            .or(kind);
+        let kind = kind.unwrap_or_default();
+        // (Not on local drives, which are "fuseblk" with FUSE: they say at once what doesn't fit, and would have to
+        // write out everything that other programs have saved there.)
+        // (virtiofs: a folder of the computer that this one runs in)
+        let is_remote = [
+            "nfs", "nfs4", "cifs", "smb3", "ceph", "9p", "afs", "virtiofs",
+        ]
+        .contains(&&*kind);
+        let check = WriteCheck {
+            is_fuse: kind == "fuse" || kind.starts_with("fuse."),
+            open: is_remote.then(|| File::open(folder)).transpose()?,
+        };
+        // (an error from before that nobody has asked for would come now)
+        let _ = check.errors();
+        Ok(check)
+    }
+
+    /// The error of a write to the network drive since this was last asked, if there was one. The kernel keeps
+    /// it for everyone who had something open there.
+    fn errors(&self) -> io::Result<()> {
+        let Some(open) = &self.open else {
+            return Ok(());
+        };
+        // SAFETY: the file is open.
+        match unsafe { libc::syncfs(open.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    /// Whether the drive took everything. `folders`: files can be made in one of these there.
+    pub fn finish(self, folders: &[&Path]) -> io::Result<()> {
+        self.errors()?;
+        #[cfg(test)]
+        if self.open.is_some() {
+            tests::has_room(folders[0])?;
+        }
+        if !self.is_fuse {
+            return Ok(());
+        }
+        // With sshfs, the error is gone. But where something didn't fit, this doesn't either.
+        let mut data = vec![0; 256 << 10];
+        File::open("/dev/urandom")?.read_exact(&mut data)?;
+        let mut result = Err(io::Error::other(NOT_CHECKED));
+        for folder in folders {
+            let p = super::ops::temp_name(folder, "room".as_ref());
+            #[cfg(not(test))]
+            let file = File::create_new(&p);
+            #[cfg(test)]
+            let file = tests::create_new(&p);
+            let mut file = match file.map_err(|e| (e.raw_os_error(), e)) {
+                Ok(file) => file,
+                // (folders may be made there, but no files)
+                Err((Some(libc::EACCES), _)) => continue,
+                // (that is what sshfs makes of all other errors of the server. Some drives are so full that
+                // not even an empty file fits.)
+                Err((Some(libc::EPERM), _)) => {
+                    let full = "The drive takes no more files, so it may be full";
+                    result = Err(io::Error::other(full));
+                    continue;
+                }
+                Err((_, e)) => return Err(e),
+            };
+            let fits = file.write_all(&data).and_then(|()| written(&file));
+            super::ops::remove_unfinished(&p, file, Drive::ByName)?;
+            return fits;
+        }
+        result
+    }
+}
+
 const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
 const NFS_SUPER_MAGIC: i64 = 0x6969;
 
@@ -1275,6 +1377,29 @@ pub mod tests {
         KINDS.lock().unwrap().push((dir, kind));
     }
 
+    /// Stand in for folders on network drives that are full.
+    static FULL: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    pub fn fill(dir: &Path) {
+        FULL.lock().unwrap().push(fs::canonicalize(dir).unwrap());
+    }
+    pub(super) fn has_room(p: &Path) -> io::Result<()> {
+        let p = fs::canonicalize(p)?;
+        match FULL.lock().unwrap().iter().any(|dir| p.starts_with(dir)) {
+            true => Err(io::Error::from_raw_os_error(libc::ENOSPC)),
+            false => Ok(()),
+        }
+    }
+
+    /// Stand in for folders in which a server makes no more files, without the right reason.
+    static NO_FILES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+    pub(super) fn create_new(p: &Path) -> io::Result<File> {
+        let dir = fs::canonicalize(p.parent().unwrap())?;
+        match NO_FILES.lock().unwrap().contains(&dir) {
+            true => Err(io::Error::from_raw_os_error(libc::EPERM)),
+            false => File::create_new(p),
+        }
+    }
+
     /// Stand in for names that this computer takes for those of other files, until it has opened them,
     /// asked an NFS 3 server for them or listed their folder that often.
     pub static OUTDATED: std::sync::Mutex<Vec<(PathBuf, PathBuf, usize)>> =
@@ -1542,6 +1667,90 @@ pub mod tests {
             let is = matters(name.as_bytes(), None, || None);
             assert_eq!(is, is_reported, "{name}");
         }
+    }
+
+    /// Whether it is full can't be seen where the user may only make folders.
+    #[test]
+    fn a_drive_that_takes_no_test_file_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("cockpit-no-files-{}", std::process::id()));
+        let inner = dir.join("extracted");
+        fs::create_dir_all(&inner).unwrap();
+        stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
+        fill(&inner);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let check = |folders: &[&Path]| WriteCheck::start(&dir).unwrap().finish(folders);
+        // (root may make files everywhere)
+        let is_root = File::create_new(dir.join("file")).is_ok();
+        let not_checked = |folders: &[&Path]| {
+            let error = check(folders).map_err(|e| e.to_string());
+            assert!(is_root || error == Err(NOT_CHECKED.into()), "{error:?}");
+        };
+        not_checked(&[&dir]);
+        // it can be seen in the folder that was made
+        let full = check(&[&dir, &inner]).map_err(|e| e.raw_os_error());
+        assert!(is_root || full == Err(Some(libc::ENOSPC)), "{full:?}");
+        assert!(fs::read_dir(&inner).unwrap().next().is_none());
+        // (what another program puts in its place stays)
+        let deed = (inner.clone(), "theirs".to_string());
+        super::super::ops::tests::MEANWHILE
+            .lock()
+            .unwrap()
+            .push(deed);
+        assert!(check(&[&inner]).is_err());
+        let left = fs::read_dir(&inner)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&left).unwrap(), b"theirs");
+        fs::remove_file(left).unwrap();
+        // (unless the archive has closed that, too)
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+        not_checked(&[&dir, &inner]);
+        for folder in [&dir, &inner] {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With sshfs, that is only "Operation not permitted".
+    #[test]
+    fn a_drive_on_which_not_even_an_empty_file_fits_is_full() {
+        let dir = std::env::temp_dir().join(format!("cockpit-no-room-{}", std::process::id()));
+        let [refuses, also, full, takes] =
+            ["refuses", "also", "full", "takes"].map(|name| dir.join(name));
+        for folder in [&refuses, &also, &full, &takes] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        stand_in(fs::canonicalize(&dir).unwrap(), "fuse.sshfs");
+        fill(&full);
+        let refusing = [&refuses, &also].map(|folder| fs::canonicalize(folder).unwrap());
+        NO_FILES.lock().unwrap().extend(refusing);
+        let check = |folders: &[&Path]| {
+            let result = WriteCheck::start(&dir).unwrap().finish(folders);
+            result.map_err(|e| super::super::ops::io_msg(&e))
+        };
+        let no_files = Err("The drive takes no more files, so it may be full".to_string());
+        assert_eq!(check(&[&refuses]), no_files);
+        assert_eq!(check(&[&refuses, &also]), no_files);
+        assert_eq!(check(&[&refuses, &takes]), Ok(()));
+        let no_space = Err("No space left on device".to_string());
+        assert_eq!(check(&[&refuses, &full]), no_space);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn where_nobody_can_ask_the_drive_that_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("cockpit-not-asked-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        stand_in(fs::canonicalize(&dir).unwrap(), "nfs4");
+        assert!(WriteCheck::start(&dir).is_ok());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        // (root can open everything)
+        assert_eq!(WriteCheck::start(&dir).is_ok(), File::open(&dir).is_ok());
+        fs::remove_dir(&dir).unwrap();
+        assert!(WriteCheck::start(&dir).is_err());
     }
 
     /// What a Linux server lists for a file with the mode 0644.

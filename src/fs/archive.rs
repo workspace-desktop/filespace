@@ -28,8 +28,8 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Read};
-use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+use std::io::{self, BufRead, ErrorKind, Read};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use crate::fs::launch::find_in_path;
 use crate::fs::ops::{CHANGED_MSG, rename_noreplace, temp_name};
-use crate::fs::ops_ident::{Ident, access_acl};
+use crate::fs::ops_ident::{Ident, WriteCheck, access_acl, written};
 use crate::fs::templates;
 
 /// Error string returned by [`extract`] / [`compress`] when `cancel` was set.
@@ -262,40 +262,69 @@ fn extract_with(
         (None, Some((before, number, _))) => format!("{before}{number}"),
         _ => archive_stem(&archive),
     };
-    let volumes = Tools {
-        sevenz: tools.sevenz.clone(),
-        unrar: tools.unrar.clone(),
-        ..Default::default()
+    // The programs that notice if something is missing, and what they find in there, whatever its name says.
+    let choose = |file: Option<&File>| {
+        let is_rar = file.is_some_and(is_rar);
+        let kind = if is_rar { Kind::Rar } else { kind };
+        let is_volumes = matches!(split, Some(Split::Volumes(..)));
+        let mut tools = tools.clone();
+        // bsdtar and unzip read only one volume, and don't mention the others if it ends between two files. And
+        // bsdtar doesn't mention that what is in a RAR archive is damaged.
+        if is_rar || is_volumes {
+            (tools.bsdtar, tools.unzip) = (None, None);
+        }
+        if kind == Kind::Rar {
+            tools.unrar = tools.unrar.filter(|unrar| is_unrar(unrar));
+        }
+        let install = match kind {
+            Kind::Rar => "unrar from RARLAB, or a 7-Zip that can read RAR",
+            _ if is_volumes => "7-Zip",
+            _ => "bsdtar/libarchive or 7-Zip",
+        };
+        match extract_plans(&tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
+            true => Err(format!(
+                "No program to extract “{display}” was found (install {install})"
+            )),
+            false => Ok((tools, kind)),
+        }
     };
-    let (tools, install) = match &split {
-        // (bsdtar and unzip read only one volume)
-        Some(Split::Volumes(..)) => (&volumes, "7-Zip"),
-        _ => (tools, "bsdtar/libarchive or 7-Zip"),
-    };
-    if extract_plans(tools, kind, &archive, Path::new(""), Path::new("")).is_empty() {
-        return Err(format!(
-            "No program to extract “{display}” was found (install {install})"
-        ));
-    }
+    let file = super::launch::open_regular_file(&archive).ok();
+    let (tools, kind) = choose(file.as_ref())?;
     let failed = |e: io::Error| {
         let why = super::ops::io_msg(&e);
         format!("“{display}” could not be extracted: {why}")
     };
-    let extract = |archive: &Path, files: &[File], private: bool| {
+    let extract = |tools: &Tools, kind, archive: &Path, files: &[File], private: bool| {
         // `at` is the name of the folder, which is `made` and held open.
         let extract_into = |at: &Path, folder: &File, made| {
             // Someone else who may write to `dest_parent` could give its name to a link, so the
             // programs and the result only go through the open folder.
             let out = inside(folder);
             let mut plans = extract_plans(tools, kind, archive, &out, &out.join(&stem));
-            for plan in &mut plans {
+            let (mut opened, mut cannot) = (Vec::new(), None);
+            plans.retain_mut(|plan| {
                 plan.files = files.iter().map(AsRawFd::as_raw_fd).collect();
+                // (the parts of a split one are alone in their folder)
+                if !files.is_empty() {
+                    return true;
+                }
+                let input = plan.open_input(archive).map_err(|e| cannot = Some(e));
+                input.map(|file| opened.extend(file)).is_ok()
+            });
+            if plans.is_empty()
+                && let Some(e) = cannot
+            {
+                return Err(failed(e));
             }
             let clear = || {
                 let _ = super::ops_ident::clear_own_tree(at, made, &|_, _| true);
                 true
             };
+            let check = WriteCheck::start(&out).map_err(failed)?;
             run_plans(&plans, cancel, clear, false)?;
+            // (`out` may be read-only by now)
+            let beside = at.parent().unwrap_or(&dest_parent);
+            check.finish(&[beside, &out]).map_err(failed)?;
             if private {
                 // (if root runs it, a program also gives the folder the owner that the archive says)
                 if folder.metadata().map_err(failed)?.uid() != me() {
@@ -332,12 +361,14 @@ fn extract_with(
         }
         result
     };
-    let Some(split) = split else {
-        return extract(&archive, &[], false);
+    let Some(split) = &split else {
+        return extract(&tools, kind, &archive, &[], false);
     };
     let whole = split.whole(&dest_parent, cancel)?;
+    // (any piece can have been chosen, and most of them don't tell)
+    let (tools, kind) = choose(whole.files.first())?;
     // (with some of the last parts missing, the programs only see fewer files)
-    let cut = match (kind, &split) {
+    let cut = match (kind, split) {
         (Kind::Tar(Comp::None), _) => tar_is_cut(&whole.files[0], cancel),
         (Kind::Zip, Split::Pieces(..)) => zip_end(&whole.files[0]).map(|end| end.is_none()),
         _ => Ok(false),
@@ -346,7 +377,7 @@ fn extract_with(
         let name = whole.file.file_name().unwrap_or_default();
         Err(format!("“{}” is not complete", name.to_string_lossy()))
     } else {
-        extract(&whole.file, &whole.files, whole.private)
+        extract(&tools, kind, &whole.file, &whole.files, whole.private)
     };
     // (that the last part is missing can't be seen from the names)
     result.map_err(|e| match e.as_str() {
@@ -402,7 +433,7 @@ fn compress_with(
             Some(q) if q == p => {}
             Some(_) => return Err("All items to compress must be in the same folder".into()),
         }
-        names.push(n.to_os_string());
+        names.push(as_argument(n));
     }
     let parent = parent.unwrap();
     if !tools.can_compress(format) {
@@ -410,6 +441,10 @@ fn compress_with(
             "No program to create {} archives was found",
             format.extension()
         ));
+    }
+    let mut items = 0;
+    for source in sources {
+        items += look_at_all(source, cancel)?;
     }
     // The archive is made in a folder of its own, which on most drives only the user can change, because 7-Zip
     // opens it by its name. Where the user can't make or use such a folder, the archive has the hidden name.
@@ -439,7 +474,7 @@ fn compress_with(
     });
     let mut plans = compress_plans(tools, format, &archive, &names);
     plans.retain_mut(|plan| {
-        plan.cwd = Some(parent.clone());
+        (plan.cwd, plan.items) = (Some(parent.clone()), items);
         let is_open = plan.open_output(&archive);
         if let (false, Ok((folder, _))) = (is_open, &own) {
             plan.files = vec![folder.as_raw_fd()];
@@ -455,14 +490,18 @@ fn compress_with(
     }
     // On a drive without permissions, others can put something into that folder, too. All that 7-Zip makes there are
     // files with the name of the archive, or with that and “.tmp”. The other programs make nothing by themselves, and
-    // `run_tool` removes their output, if it is still that one.
-    let running = std::cell::Cell::new(0);
+    // `run_tool` removes their output, if it is still that one. A finished archive only goes below, where that is
+    // checked.
+    let (running, is_finished) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
     let is_ours = |p: &Path, now: &fs::Metadata| {
         let plan = &plans[running.get()];
         let by_itself = plan.stdout.is_none() && plan.started.get();
         let name = archive.file_name().unwrap_or_default().as_bytes();
         let more = p.as_os_str().as_bytes().strip_prefix(name);
-        let is_named = more.is_some_and(|more| more.is_empty() || more.starts_with(b".tmp"));
+        let is_named = more.is_some_and(|more| match more.is_empty() {
+            true => !is_finished.get(),
+            false => more.starts_with(b".tmp"),
+        });
         by_itself && now.is_file() && is_named
     };
     let clear = || {
@@ -480,15 +519,20 @@ fn compress_with(
         let why = super::ops::io_msg(&e);
         format!("“{}” could not be made: {why}", dest_name.to_string_lossy())
     };
+    let folder = archive.parent().unwrap_or(dest_dir);
+    let check = WriteCheck::start(folder).map_err(failed);
     // a failed attempt only ever wrote what is ours: any failure may try the next tool
-    let result = run_plans(&plans, cancel, clear, true).and_then(|made| {
+    let result = check.and_then(|check| {
+        let made = run_plans(&plans, cancel, clear, true)?;
+        is_finished.set(true);
         let taken = || {
             let name = dest_name.to_string_lossy();
             format!("{name}: {}", super::ops_ident::TAKEN)
         };
         // (7-Zip has made it by itself)
         let made = made.or_else(|| file_at(&archive)).ok_or_else(taken)?;
-        let placed = place_unique(&archive, dest_dir, dest_name, false);
+        let whole = check.finish(&[folder]).map_err(failed);
+        let placed = whole.and_then(|()| place_unique(&archive, dest_dir, dest_name, false));
         // (on sshfs, nothing tells whether it still is that one)
         if placed.is_err() && !is_on_sshfs(&archive) && is_still(&archive, made) {
             let _ = fs::remove_file(&archive);
@@ -630,6 +674,14 @@ fn least_digits(number: &str) -> Option<usize> {
 fn is_single(rar: &Path) -> bool {
     let file = super::launch::open_regular_file(rar);
     file.is_ok_and(|file| is_volume(&file) == Some(false))
+}
+
+/// Whether this is a RAR archive, whatever it is called.
+fn is_rar(file: &File) -> bool {
+    // (A tar starts with the name of its first file. That can begin like this, so all of it has to fit.)
+    let marks: [&[u8]; 2] = [b"Rar!\x1a\x07\0", b"Rar!\x1a\x07\x01\0"];
+    let mut start = [0; 8];
+    file.read_exact_at(&mut start, 0).is_ok() && marks.iter().any(|mark| start.starts_with(mark))
 }
 
 /// Whether RAR wrote this file as one of several, if its first header tells. That can be encrypted.
@@ -997,17 +1049,6 @@ impl Whole {
     }
 }
 
-/// Whether everything was written. A network drive can still run out of space after it took the
-/// data; that it did is only said when the file is closed.
-fn written(file: &File) -> io::Result<()> {
-    let again = file.try_clone()?.into_raw_fd();
-    // SAFETY: it was just made, and nothing else has it
-    match unsafe { libc::close(again) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
-}
-
 /// Allow Cockpit, and the programs it starts, this many open files beside the 1024 that are usual.
 /// Without that, a set of some 1000 volumes could not be read.
 fn allow_open_files(more: u64) {
@@ -1260,6 +1301,8 @@ struct Plan {
     stdout: Option<PathBuf>,
     /// Open files that stay open in the program.
     files: Vec<RawFd>,
+    /// How many files, folders and links there are for the archive. zip has to name that many.
+    items: usize,
     /// Whether the program has run, or still does.
     started: std::cell::Cell<bool>,
 }
@@ -1274,6 +1317,7 @@ impl Plan {
             stdin: None,
             stdout: None,
             files: Vec::new(),
+            items: 0,
             started: Default::default(),
         }
     }
@@ -1310,6 +1354,31 @@ impl Plan {
         self.stdout = Some(out.to_path_buf());
         true
     }
+    /// Let the program have the open file, not the name of the `archive`, if it would take that for a pattern:
+    /// for unzip, "a[1].zip" is "a1.zip", if there is one. The file has to stay open until the program is done.
+    /// After an error, the program can't be used.
+    fn open_input(&mut self, archive: &Path) -> io::Result<Option<File>> {
+        let special = match self.tool().as_str() {
+            "unzip" => &b"*?["[..],
+            "unrar" => b"*?",
+            _ => return Ok(None),
+        };
+        let Some(arg) = self.argv.iter_mut().find(|arg| **arg == *archive) else {
+            return Ok(None);
+        };
+        if !arg.as_encoded_bytes().iter().any(|c| special.contains(c)) {
+            return Ok(None);
+        }
+        let file = super::launch::open_regular_file(archive)?;
+        // Beside the first volume, "x.rar", it looks for "x.r00".
+        if is_volume(&file) == Some(true) {
+            let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
+            return Err(io::Error::other(why));
+        }
+        *arg = inside(&file).into();
+        self.files.push(file.as_raw_fd());
+        Ok(Some(file))
+    }
     fn tool(&self) -> String {
         Path::new(&self.argv[0])
             .file_name()
@@ -1324,8 +1393,33 @@ fn is_gnu_tar(tar: &OsStr) -> bool {
     said.is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("GNU tar"))
 }
 
+/// Fedora and Debian also have another program by that name, unrar-free: it reads only one volume, and doesn't
+/// mention that there are more, or that the end of the archive is missing.
+fn is_unrar(unrar: &Path) -> bool {
+    let mut ask = Command::new(unrar);
+    // (without -cfg-, ~/.rarrc can keep it from saying who made it)
+    let said = ask.arg("-cfg-").stdin(Stdio::null()).output();
+    said.is_ok_and(|said| String::from_utf8_lossy(&said.stdout).contains("Alexander Roshal"))
+}
+
 fn s(x: &str) -> &OsStr {
     OsStr::new(x)
+}
+
+/// This item of the folder that a program runs in, as its argument. Without the "./", "-" is what zip reads
+/// from its input, and for bsdtar "@x" is what is in the archive x, "-Cx" a change to the folder x, "c:x" and
+/// "\x" the item x, and "x\y" in a ZIP that it extracts the item y in the folder x.
+fn as_argument(name: &OsStr) -> OsString {
+    let has_meaning = matches!(name.as_encoded_bytes(), [b'-' | b'@', ..] | [_, b':', ..]);
+    if has_meaning || has_backslash(name) {
+        Path::new(".").join(name).into()
+    } else {
+        name.into()
+    }
+}
+
+fn has_backslash(name: &OsStr) -> bool {
+    name.as_encoded_bytes().contains(&b'\\')
 }
 
 fn comp_tool(t: &Tools, c: Comp) -> Option<&PathBuf> {
@@ -1358,7 +1452,8 @@ fn extract_plans(
         if let Some(z) = &tools.sevenz {
             out.push(Plan::new(
                 z,
-                &[s("x"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
+                // (-spd: "*" and "?" in the name are no pattern)
+                &[s("x"), s("-spd"), s("-y"), s("-bd"), s("-bb0"), s("--"), a],
             ));
         }
     };
@@ -1387,12 +1482,21 @@ fn extract_plans(
         }
         Kind::Rar => {
             if let Some(u) = &tools.unrar {
-                out.push(Plan::new(
-                    u,
-                    &[s("x"), s("-idq"), s("-p-"), s("-o-"), s("-y"), s("--"), a],
-                ));
+                // (-cfg-: ~/.rarrc can say to leave files out)
+                let args = [
+                    s("x"),
+                    s("-cfg-"),
+                    s("-idq"),
+                    s("-p-"),
+                    s("-o-"),
+                    s("-y"),
+                    s("--"),
+                    a,
+                ];
+                out.push(Plan::new(u, &args));
             }
             sevenz(&mut out);
+            // (for something else that has this name)
             bsdtar(&mut out);
         }
         Kind::Single(c) => {
@@ -1412,6 +1516,34 @@ fn extract_plans(
     out.into_iter().map(|plan| plan.cwd(t)).collect()
 }
 
+/// Whether everything in there can be found, for zip: it leaves out an item that is gone, and what it can't get
+/// at in a folder, and doesn't say so. Returns how many files, folders and links there are.
+fn look_at_all(source: &Path, cancel: &AtomicBool) -> Result<usize, String> {
+    let mut items = 0;
+    for entry in walkdir::WalkDir::new(source).follow_root_links(false) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELED.into());
+        }
+        let e = match entry.and_then(|e| e.metadata()) {
+            Ok(meta) => {
+                items += usize::from(meta.is_dir() || meta.is_file() || meta.is_symlink());
+                continue;
+            }
+            Err(e) => e,
+        };
+        let why = e.io_error();
+        // (Another program is at work in there.)
+        if e.depth() > 0 && why.is_some_and(|e| e.kind() == ErrorKind::NotFound) {
+            continue;
+        }
+        let name = e.path().and_then(Path::file_name).unwrap_or_default();
+        let why = why.map_or(e.to_string(), super::ops::io_msg);
+        let name = name.to_string_lossy();
+        return Err(format!("“{name}” could not be read: {why}"));
+    }
+    Ok(items)
+}
+
 /// Candidate commands to write archive `out` from `names` (relative to the plan's cwd).
 fn compress_plans(
     tools: &Tools,
@@ -1426,8 +1558,13 @@ fn compress_plans(
         p
     };
     let mut v = Vec::new();
-    // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there.
-    let fresh = s("-up0q0");
+    // 7-Zip opens the archive by its name, and would copy what is in one that someone else has put there
+    // (-up0q0). It would also follow links (-snl), and take "*" and "?" in names for anything (-spd).
+    let sevenz = |z: &Path, kind: &str| {
+        let args = ["a", kind, "-up0q0", "-snl", "-spd", "-y", "-bd", "-bb0"];
+        let args: Vec<_> = args.into_iter().map(s).chain([o]).collect();
+        with_names(Plan::new(z, &args))
+    };
     let tar_flag = |f: ArchiveFormat| match f {
         ArchiveFormat::TarGz => Some((s("-z"), Comp::Gz)),
         ArchiveFormat::TarXz => Some((s("-J"), Comp::Xz)),
@@ -1443,21 +1580,16 @@ fn compress_plans(
                 )));
             }
             if let Some(z) = &tools.zip {
-                v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), s("-q"), o])));
+                // (with -q, it wouldn't say that it couldn't read a file to its end)
+                v.push(with_names(Plan::new(z, &[s("-r"), s("-y"), o])));
             }
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(
-                    z,
-                    &[s("a"), s("-tzip"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
-                )));
+                v.push(sevenz(z, "-tzip"));
             }
         }
         ArchiveFormat::SevenZ => {
             if let Some(z) = &tools.sevenz {
-                v.push(with_names(Plan::new(
-                    z,
-                    &[s("a"), s("-t7z"), fresh, s("-y"), s("-bd"), s("-bb0"), o],
-                )));
+                v.push(sevenz(z, "-t7z"));
             }
             if let Some(b) = &tools.bsdtar {
                 v.push(with_names(Plan::new(
@@ -1477,6 +1609,11 @@ fn compress_plans(
             if let Some(t) = &tools.tar
                 && flag.is_none_or(|(_, c)| comp_tool(tools, c).is_some())
             {
+                let mut args = args.clone();
+                // (for GNU tar, "\101" is an "A"; others that are called tar don't know this option)
+                if names.iter().any(|name| has_backslash(name)) {
+                    args.push(s("--no-unquote"));
+                }
                 v.push(with_names(Plan::new(t, &args)));
             }
             if let Some(b) = &tools.bsdtar {
@@ -1654,6 +1791,25 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
     let tool = plan.tool();
     let mut cmd = Command::new(&plan.argv[0]);
     cmd.args(&plan.argv[1..]).stderr(Stdio::piped());
+    // Somebody can have set options for their own commands there, which leave something out or keep quiet about it.
+    for options in [
+        "ZIP",
+        "ZIPOPT",
+        "UNZIP",
+        "UNZIPOPT",
+        "TAR_OPTIONS",
+        "TAR_READER_OPTIONS", // (bsdtar)
+        "TAR_WRITER_OPTIONS",
+        "RARINISWITCHES",
+    ] {
+        cmd.env_remove(options);
+    }
+    // (Their options for how small an archive gets, and how fast, are fine.)
+    if plan.argv.get(1).is_none_or(|arg| arg != "-c") {
+        for options in ["XZ_OPT", "XZ_DEFAULTS", "GZIP", "BZIP", "BZIP2"] {
+            cmd.env_remove(options);
+        }
+    }
     cmd.stdin(match &plan.stdin {
         // (a pipe that took its place by now would never open)
         Some(f) => super::launch::open_regular_file(f)
@@ -1688,24 +1844,45 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         .spawn()
         .map_err(|e| ToolErr::NotRun(format!("{tool}: {e}")))?;
     plan.started.set(true);
-    let mut stderr = child.stderr.take();
+    let mut stderr = child.stderr.take().map(io::BufReader::new);
+    let is_zip = tool == "zip";
+    // What these only mention, as if nothing was missing: zip couldn't read a file to its end (or it was changed
+    // meanwhile), and unzip couldn't make a link.
+    let losses: &[&str] = match tool.as_str() {
+        "zip" => &["file size changed while zipping"],
+        "unzip" => &["symlink error", "symbolic link (", "deferred symlink ("],
+        _ => &[],
+    };
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut truncated = false;
+        let (mut lost, mut named) = (None, 0);
         if let Some(e) = stderr.as_mut() {
-            let mut chunk = [0u8; 4096];
-            while let Ok(n) = e.read(&mut chunk) {
-                if n == 0 {
+            loop {
+                let start = buf.len();
+                // a line, or a part of a long one
+                let line = e.by_ref().take(4096).read_until(b'\n', &mut buf);
+                if !matches!(line, Ok(1..)) {
                     break;
                 }
-                buf.extend_from_slice(&chunk[..n]);
+                // (It also names every item: "  adding: …". If a name has the character 127, most programs can't
+                // read the archive.)
+                if is_zip && !buf[start..].trim_ascii_start().starts_with(b"zip ") {
+                    let line = &buf[start..];
+                    named += usize::from(line.starts_with(b"  adding: ") && !line.contains(&0x7f));
+                    buf.truncate(start);
+                }
+                let said = String::from_utf8_lossy(&buf[start..]);
+                if losses.iter().any(|loss| said.contains(loss)) {
+                    lost.get_or_insert(said.into_owned());
+                }
                 if buf.len() > 16 * 1024 {
                     buf.drain(..buf.len() - 8 * 1024);
                     truncated = true;
                 }
             }
         }
-        (buf, truncated)
+        (buf, truncated, lost, named)
     });
     let pid = child.id() as libc::pid_t;
     let mut delay = Duration::from_millis(5);
@@ -1727,16 +1904,29 @@ fn run_with(plan: &Plan, stdout: Option<&File>, cancel: &AtomicBool) -> Result<(
         std::thread::sleep(delay);
         delay = (delay * 2).min(Duration::from_millis(50));
     };
-    let (err, truncated) = reader.join().unwrap_or_default();
-    let code = status.code();
-    // unzip and 7-Zip use exit code 1 for non-fatal warnings
-    let warning_ok = code == Some(1) && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
-    if status.success() || warning_ok {
-        return Ok(());
+    let (err, truncated, mut lost, named) = reader.join().unwrap_or_default();
+    // What can't be read any more since Cockpit has looked at it, zip leaves out.
+    if is_zip && named < plan.items {
+        let (missing, items) = (plan.items - named, plan.items);
+        lost.get_or_insert(format!(
+            "zip: {missing} of {items} items could not be packed"
+        ));
     }
-    let text = String::from_utf8_lossy(&err);
+    let code = status.code();
+    // unzip and 7-Zip use exit code 1 for non-fatal warnings. (But if 7-Zip makes an archive, that is about
+    // files that it couldn't read and has left out.)
+    let warning_ok = code == Some(1)
+        && plan.argv.get(1).is_none_or(|arg| arg != "a")
+        && matches!(tool.as_str(), "unzip" | "7z" | "7zz" | "7za");
+    let text = match lost {
+        None if status.success() || warning_ok => return Ok(()),
+        Some(line) if status.success() => line,
+        _ => String::from_utf8_lossy(&err).into_owned(),
+    };
     let lines: Vec<&str> = text
         .lines()
+        // ("zip warning: …")
+        .map(|l| l.split_once(':').filter(|_| is_zip).map_or(l, |(_, l)| l))
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
@@ -1809,10 +1999,8 @@ fn place_extracted(
     stem: &str,
     private: bool,
 ) -> Result<PathBuf, String> {
-    let entries: Vec<_> = fs::read_dir(out)
-        .map_err(|e| e.to_string())?
-        .flatten()
-        .collect();
+    let entries = fs::read_dir(out).and_then(Iterator::collect::<io::Result<Vec<_>>>);
+    let entries = entries.map_err(|e| e.to_string())?;
     match entries.as_slice() {
         [] => Err("The archive is empty".into()),
         [one] if !private => {
@@ -2806,6 +2994,22 @@ mod tests {
           \x02\xd7\xd3%x\0\x01\x08trip.txto three\x19\xb2:5\x03\x05\0\0",
     ];
 
+    /// The same of RAR 4, which calls them "x.rar" and "x.r00".
+    const OLD_RAR: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\0\xb2\xefs\x01\x01\x0d\0\0\0\0\0\0\0\x01\0t\x02\x80(\0\x06\0\0\0\x0d\0\0\
+          \0\x03\xbc\xcc\xe5\xdf\0\0\0]\x1d0\x08\0\xa4\x81\0\0trip.txtone tw\xa1Z{\x01@\x07\0",
+        b"Rar!\x1a\x07\0\xf1\xfbs\x01\0\x0d\0\0\0\0\0\0\0$?t\x01\x80(\0\x07\0\0\0\x0d\0\0\0\
+          \x03\xd7\xd3%x\0\0\0]\x1d0\x08\0\xa4\x81\0\0trip.txto three\xc4={\0@\x07\0",
+    ];
+
+    /// "one.txt" and "two.txt" in two volumes of RAR 4. The first one ends between them.
+    const RAR_OF_TWO: [&[u8]; 2] = [
+        b"Rar!\x1a\x07\0\xb2\xefs\x01\x01\x0d\0\0\0\0\0\0\0\x9d\x06t\0\x80'\0\x03\0\0\0\x03\0\0\0\
+          \x03\xf1\x86lz\0\0\0]\x1d0\x07\0\xa4\x81\0\0one.txtone\xa1Z{\x01@\x07\0",
+        b"Rar!\x1a\x07\0\xf1\xfbs\x01\0\x0d\0\0\0\0\0\0\0\x01\xcat\0\x80'\0\x03\0\0\0\x03\0\0\0\
+          \x03f\x8a\xca\x11\0\0\0]\x1d0\x07\0\xa4\x81\0\0two.txttwo\xc4={\0@\x07\0",
+    ];
+
     /// Two that are no volumes: "one.txt", and "two.txt" with "three.txt".
     const SINGLE_RARS: [&[u8]; 2] = [
         b"Rar!\x1a\x07\x01\0\xc5\x1a32\x03\x01\0\0q6\xe1\xa7\x16\x02\x02\x03\x04\x03\xa4\x83\
@@ -2826,7 +3030,7 @@ mod tests {
             fs::write(path, rar).unwrap();
         }
         assert_eq!(one_per_set(both.to_vec()), both);
-        let all = available_tools();
+        let all = for_rar();
         for (sevenz, unrar) in [(all.sevenz.clone(), None), (None, all.unrar.clone())] {
             let tools = Tools {
                 sevenz,
@@ -2927,7 +3131,7 @@ mod tests {
         fs::create_dir(&out).unwrap();
         fs::write(&one, RAR[0]).unwrap();
         fs::write(&two, RAR[1]).unwrap();
-        let all = available_tools();
+        let all = for_rar();
         for (sevenz, unrar) in [(all.sevenz.clone(), None), (None, all.unrar.clone())] {
             let tools = Tools {
                 sevenz,
@@ -2962,6 +3166,195 @@ mod tests {
         drop(whole);
         assert!(!folder.exists());
         assert!(split.whole(&out, &no).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// bsdtar reads only one, and doesn't mention that there are more.
+    #[test]
+    fn one_volume_is_not_taken_for_the_archive() {
+        let (d, no) = (tmpdir("one-volume"), AtomicBool::new(false));
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        for (name, error) in [("two", FOR_RAR), ("t*o", "for a pattern")] {
+            let [first, second] = ["rar", "r00"].map(|end| d.join(format!("{name}.{end}")));
+            fs::write(&first, RAR_OF_TWO[0]).unwrap();
+            fs::write(&second, RAR_OF_TWO[1]).unwrap();
+            let mut tools = only("bsdtar");
+            if name == "t*o" {
+                tools.unrar = program(&d, "unrar", &format!("{UNRAR}touch file"));
+            }
+            if tools.can_extract(&first) {
+                let e = extract_with(&tools, &first, &out, &no).unwrap_err();
+                assert!(e.contains(error), "{e}");
+                assert!(names(&out).is_empty());
+            }
+            let tools = for_rar();
+            if tools.sevenz.is_some() || tools.unrar.is_some() && name == "two" {
+                let got = extract_with(&tools, &first, &out, &no).unwrap();
+                assert_eq!(names(&got), ["one.txt", "two.txt"]);
+                fs::remove_dir_all(got).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// bsdtar doesn't compare what it extracts with the checksums in there, so it gets none of them.
+    #[test]
+    fn a_damaged_rar_is_not_extracted() {
+        let (d, no) = (tmpdir("damaged-rar"), AtomicBool::new(false));
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        let whole = SINGLE_RARS[0];
+        let mut damaged = whole.to_vec();
+        let text = whole.windows(3).rposition(|text| text == b"one");
+        damaged[text.unwrap()] = b'0';
+        // It can have another name, or be in pieces.
+        let (first, second) = whole.split_at(20);
+        let rars = [
+            ("whole.rar", whole),
+            ("whole.zip", whole),
+            ("whole.tar.gz", whole),
+            ("pieces.rar.001", first),
+            ("pieces.rar.002", second),
+            ("pieces.zip.001", first),
+            ("pieces.zip.002", second),
+        ];
+        for (name, rar) in rars.iter().chain(&[("damaged.rar", &*damaged)]) {
+            fs::write(d.join(name), rar).unwrap();
+        }
+        let others = Tools {
+            sevenz: None,
+            unrar: None,
+            ..available_tools().clone()
+        };
+        for (name, _) in rars {
+            let e = extract_with(&others, &d.join(name), &out, &no).unwrap_err();
+            assert!(e.ends_with(FOR_RAR), "{e}");
+            assert!(names(&out).is_empty());
+        }
+        for tool in ["7z", "unrar"] {
+            let Tools { sevenz, unrar, .. } = only_of(&for_rar(), tool);
+            if sevenz.is_none() && unrar.is_none() {
+                continue;
+            }
+            let tools = Tools {
+                sevenz,
+                unrar,
+                ..others.clone()
+            };
+            for (name, _) in rars {
+                let got = extract_with(&tools, &d.join(name), &out, &no);
+                assert_eq!(got, Ok(out.join("one.txt")), "{tool}, {name}");
+                fs::remove_file(got.unwrap()).unwrap();
+            }
+            let damaged = extract_with(&tools, &d.join("damaged.rar"), &out, &no);
+            assert!(damaged.is_err(), "{tool}");
+            assert!(names(&out).is_empty());
+        }
+
+        // Something else can have that name, or start in a similar way.
+        let (text, other) = (d.join("Rar!"), d.join("other.rar"));
+        fs::write(&text, "text").unwrap();
+        for format in [ArchiveFormat::Zip, ArchiveFormat::Tar] {
+            if others.bsdtar.is_some() {
+                let sources = std::slice::from_ref(&text);
+                let made = compress_with(&others, sources, &d.join("made"), format, &no).unwrap();
+                fs::rename(made, &other).unwrap();
+                let got = extract_with(&others, &other, &out, &no);
+                assert_eq!(got, Ok(out.join("Rar!")));
+                fs::remove_file(got.unwrap()).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tar_that_starts_like_a_rar_is_extracted_whole() {
+        let (d, no) = (tmpdir("tar-like-rar"), AtomicBool::new(false));
+        let (tar, out) = (d.join("photos.tar"), d.join("out"));
+        // unrar looks for a RAR anywhere in the file, so it would only extract the one in there.
+        for first in ["Rar!\x1a\x07notes.rar", "Rar!\x1a\x07", "Rar!\x1a\x07\x01"] {
+            let mut data = tar_member(first, SINGLE_RARS[0]);
+            data.extend(tar_member("separate.txt", b"separate"));
+            data.resize(data.len() + 1024, 0);
+            fs::write(&tar, data).unwrap();
+            for tool in ["", "7z", "unrar"] {
+                let Tools { sevenz, unrar, .. } = only_of(&for_rar(), tool);
+                let tools = Tools {
+                    sevenz,
+                    unrar,
+                    ..available_tools().clone()
+                };
+                fs::create_dir(&out).unwrap();
+                match extract_with(&tools, &tar, &out, &no) {
+                    Ok(at) => {
+                        assert_eq!(names(&at), [first, "separate.txt"], "{first:?}, {tool}");
+                        assert_eq!(fs::read(at.join(first)).unwrap(), SINGLE_RARS[0]);
+                    }
+                    // (if the name is all of the mark, it can't be told from a damaged RAR)
+                    Err(e) => {
+                        assert!(first.len() < 9, "{first:?}, {tool}: {e}");
+                        assert!(names(&out).is_empty());
+                    }
+                }
+                fs::remove_dir_all(&out).unwrap();
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// What is asked for if there is only bsdtar.
+    const FOR_RAR: &str = " was found (install unrar from RARLAB, or a 7-Zip that can read RAR)";
+
+    /// The installed programs that read RAR archives: unrar-free doesn't count, and many a 7-Zip can't.
+    fn for_rar() -> Tools {
+        let all = available_tools();
+        let can_read = |sevenz: &PathBuf| {
+            let said = Command::new(sevenz).arg("i").output().unwrap();
+            String::from_utf8_lossy(&said.stdout).contains(" Rar5 ")
+        };
+        Tools {
+            sevenz: all.sevenz.clone().filter(can_read),
+            unrar: all.unrar.clone().filter(|unrar| is_unrar(unrar)),
+            ..Default::default()
+        }
+    }
+
+    /// The beginning of a stand-in for unrar: it says who made it, as the real one does.
+    const UNRAR: &str =
+        "[ \"$1\" = -cfg- ] && exec echo 'UNRAR 7.20  Copyright (c) Alexander Roshal'; ";
+
+    /// It extracts one volume, or nothing at all, and that is no error for it.
+    #[test]
+    fn unrar_free_is_not_taken_for_unrar() {
+        let (d, no) = (tmpdir("unrar-free"), AtomicBool::new(false));
+        let out = d.join("out");
+        fs::create_dir(&out).unwrap();
+        let (first, second) = SINGLE_RARS[0].split_at(20);
+        for (name, rar) in [
+            ("two.rar", RAR_OF_TWO[0]),
+            ("two.r00", RAR_OF_TWO[1]),
+            ("one.rar", SINGLE_RARS[0]),
+            ("pieces.rar.001", first),
+            ("pieces.rar.002", second),
+        ] {
+            fs::write(d.join(name), rar).unwrap();
+        }
+        let free =
+            "[ \"$1\" = -cfg- ] && echo 'unrar-free: invalid option' >&2 && exit 64; echo > part";
+        for name in ["two.rar", "one.rar", "pieces.rar.002"] {
+            let mut tools = Tools {
+                unrar: program(&d, "unrar", free),
+                ..Default::default()
+            };
+            let e = extract_with(&tools, &d.join(name), &out, &no).unwrap_err();
+            assert_eq!(e, format!("No program to extract “{name}”{FOR_RAR}"));
+            assert!(names(&out).is_empty());
+            tools.sevenz = program(&d, "7z", "echo > all");
+            let all = extract_with(&tools, &d.join(name), &out, &no);
+            assert_eq!(all, Ok(out.join("all")));
+            fs::remove_file(out.join("all")).unwrap();
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -3160,7 +3553,7 @@ mod tests {
             ..Default::default()
         };
         let zip = Tools {
-            zip: program(&d, "zip", "echo new"),
+            zip: program(&d, "zip", "echo '  adding: x' >&2; echo new"),
             ..Default::default()
         };
         for (name, tools) in [("7z", sevenz), ("zip", zip)] {
@@ -3326,6 +3719,637 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    /// Everything at `p`, with what is in the files and where the links lead to.
+    fn all_of(p: &Path) -> Vec<(PathBuf, String)> {
+        let all = walkdir::WalkDir::new(p).follow_root_links(false);
+        let all = all.sort_by_file_name().into_iter().map(|e| {
+            let e = e.unwrap();
+            let what = match e.file_type() {
+                kind if kind.is_symlink() => {
+                    format!("-> {}", e.path().read_link().unwrap().display())
+                }
+                kind if kind.is_dir() => "folder".into(),
+                _ => fs::read_to_string(e.path()).unwrap(),
+            };
+            (e.path().strip_prefix(p).unwrap().into(), what)
+        });
+        all.collect()
+    }
+
+    /// No program may leave anything out, or put something else into the archive.
+    #[test]
+    fn an_archive_has_everything_or_is_not_there() {
+        use std::os::unix::fs::symlink;
+        let d = tmpdir("everything");
+        let [from, to] = ["from", "to"].map(|name| d.join(name));
+        let mut items = vec![];
+        // names that mean something else to one of the programs
+        for name in [
+            "@a", "-Ca", "-", "--", "-x", "c:a", "\\a", "\\141", "a\\\\b", "a\\b", "a*b", "aXb",
+            "a",
+        ] {
+            let [file, folder] = ["files", "folders"].map(|dir| from.join(dir).join(name));
+            fs::create_dir_all(folder.join("sub")).unwrap();
+            fs::write(folder.join("sub/file"), name).unwrap();
+            symlink("sub", folder.join("to a folder")).unwrap();
+            symlink("nowhere", folder.join("to nowhere")).unwrap();
+            fs::create_dir_all(from.join("files")).unwrap();
+            fs::write(&file, name).unwrap();
+            items.extend([file, folder]);
+        }
+        // what can't be read, or of which only the names can
+        let closed = [("file", 0), ("folder", 0), ("names", 0o400)];
+        let mode = |kind: &str, mode| {
+            let p = from.join(kind).join("closed");
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for (kind, bits) in closed {
+            let mut file = from.join(kind).join("closed");
+            if kind != "file" {
+                file.push("inside");
+            }
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "not empty (nobody opens an empty file)").unwrap();
+            mode(kind, bits);
+        }
+        // (root can read everything)
+        if File::open(from.join("file/closed")).is_err() {
+            items.extend(closed.map(|(kind, _)| from.join(kind)));
+        }
+        // (nobody needs to look into what a link leads to)
+        items.push(from.join("folder/link"));
+        symlink("closed", items.last().unwrap()).unwrap();
+        let (no, all) = (AtomicBool::new(false), available_tools());
+        let together = [("all", all.clone())];
+        for (program, tools) in each_alone(all).into_iter().chain(together) {
+            for format in ArchiveFormat::ALL {
+                for item in items.iter().filter(|_| tools.can_compress(format)) {
+                    let what = format!("{program}, {format:?}, {item:?}");
+                    fs::create_dir(&to).unwrap();
+                    let archive = to.join(format!("a{}", format.extension()));
+                    let item = std::slice::from_ref(item);
+                    let made = compress_with(&tools, item, &archive, format, &no);
+                    let is_closed = |(kind, _): &&(&str, u32)| item[0] == from.join(kind);
+                    if let Some((kind, _)) = closed.iter().find(is_closed) {
+                        let error = made.expect_err(&what);
+                        let all_say =
+                            |name| format!("“{name}” could not be read: Permission denied");
+                        match *kind {
+                            "folder" => assert_eq!(error, all_say("closed"), "{what}"),
+                            "names" => assert_eq!(error, all_say("inside"), "{what}"),
+                            _ => assert!(error.contains("ermission denied"), "{what}: {error}"),
+                        }
+                        assert!(names(&to).is_empty(), "{what}");
+                    } else {
+                        assert_eq!(made, Ok(archive.clone()), "{what}");
+                        // (In a 7z archive, the names have no "./". Then "c:" is a drive for bsdtar again.)
+                        let ours = program == "all" && format != ArchiveFormat::SevenZ;
+                        let readers = match ours {
+                            true => vec![("all", all.clone())],
+                            false => each_alone(all).into(),
+                        };
+                        let is_whole = readers.iter().any(|(name, tools)| {
+                            let into = to.join(name);
+                            fs::create_dir(&into).unwrap();
+                            let back = super::extract_with(tools, &archive, None, &into, &no);
+                            back.is_ok_and(|back| {
+                                back.file_name() == item[0].file_name()
+                                    && all_of(&back) == all_of(&item[0])
+                            })
+                        });
+                        assert!(is_whole, "{what}");
+                    }
+                    fs::remove_dir_all(&to).unwrap();
+                }
+            }
+        }
+        for (kind, _) in closed {
+            mode(kind, 0o700);
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A disk can be damaged, and a network drive can be gone in the middle of a file.
+    #[test]
+    fn half_a_file_is_an_error() {
+        let d = tmpdir("half");
+        let (no, all) = (AtomicBool::new(false), available_tools());
+        let compress = |tools: &Tools, file: &Path, format: ArchiveFormat| {
+            let archive = d.join("out").join(format!("a{}", format.extension()));
+            compress_with(tools, &[file.to_path_buf()], &archive, format, &no)
+        };
+        fs::create_dir(d.join("out")).unwrap();
+        // It says that it has 4096 bytes, but nobody can read them.
+        let speed = Path::new("/sys/class/net/lo/speed");
+        if fs::metadata(speed).is_ok_and(|m| m.len() > 0) && fs::read(speed).is_err() {
+            for (program, tools) in each_alone(all).into_iter().chain([("all", all.clone())]) {
+                for format in ArchiveFormat::ALL {
+                    if tools.can_compress(format) {
+                        let made = compress(&tools, speed, format);
+                        assert!(made.is_err(), "{program}, {format:?}");
+                    }
+                }
+            }
+        }
+        // zip only warns, among the names of all files and other warnings.
+        let says = |line: &str, end: &str| {
+            let script = format!(
+                "for n in $(seq 3000); do echo \"  adding: $n (stored 0%)\"; echo \"zip warning: ignoring FIFO: $n\"; \
+                 [ $n != 9 ] || {line}; done >&2; {end}"
+            );
+            let zip = program(&d, "zip", &script);
+            let tools = Tools {
+                zip,
+                ..Default::default()
+            };
+            compress(&tools, &d.join("zip"), ArchiveFormat::Zip)
+        };
+        let warning =
+            "printf '\\tzip warning:  file size changed while zipping zip\\n (stored 0%%)\\n'";
+        let error = "zip: file size changed while zipping zip";
+        assert_eq!(says(warning, ""), Err(error.into()));
+        let full = "echo 'zip I/O error: No space left on device' >&2; exit 14";
+        let error = says(warning, full).unwrap_err();
+        assert!(error.ends_with("; No space left on device"), "{error}");
+        assert!(names(&d.join("out")).is_empty());
+        assert_eq!(says("echo", ""), Ok(d.join("out/a.zip")));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// If a folder can't be read any more after Cockpit has looked into it, zip leaves out what is in there, and
+    /// doesn't mention it.
+    #[test]
+    fn what_zip_leaves_out_is_an_error() {
+        let d = tmpdir("left-out");
+        let [photos, closed, out] = ["photos", "photos/closed", "out"].map(|name| d.join(name));
+        for dir in [&photos, &closed, &out] {
+            fs::create_dir(dir).unwrap();
+        }
+        for file in ["note", "photos/line\nbreak", "photos/closed/a"] {
+            fs::write(d.join(file), "x").unwrap();
+        }
+        std::os::unix::fs::symlink("closed", photos.join("link")).unwrap();
+        // (not in a zip)
+        let made = Command::new("mkfifo").arg(photos.join("pipe")).status();
+        assert!(made.unwrap().success());
+        let compress = |zip: Option<PathBuf>| {
+            let (sources, no) = ([d.join("note"), photos.clone()], AtomicBool::new(false));
+            let tools = Tools {
+                zip,
+                ..Default::default()
+            };
+            compress_with(
+                &tools,
+                &sources,
+                &out.join("a.zip"),
+                ArchiveFormat::Zip,
+                &no,
+            )
+            .map(|zip| {
+                fs::remove_file(zip).unwrap();
+            })
+        };
+        let missing = |n| Err(format!("zip: {n} of 6 items could not be packed"));
+        let says = |lines: String| {
+            let script = format!("cat >&2 << 'END'\n{lines}\nEND");
+            compress(program(&d, "zip", &script))
+        };
+        // (a warning can come in the middle of such a line)
+        let item = "  adding: photos\n (stored 0%)\n";
+        assert_eq!(says(item.repeat(6)), Ok(()));
+        for n in [1, 6] {
+            let warning = "\tzip warning: ignoring FIFO: photos/pipe";
+            assert_eq!(says(item.repeat(6 - n) + warning), missing(n));
+        }
+        // (with the name of the file, this helps more)
+        let changed = "file size changed while zipping note";
+        let got = says(format!("{item}\tzip warning:  {changed}"));
+        assert_eq!(got, Err(format!("zip: {changed}")));
+        assert_eq!(says(item.repeat(5) + "  adding: \x7f"), missing(1));
+        if let Some(zip) = &available_tools().zip {
+            assert_eq!(compress(Some(zip.clone())), Ok(()));
+            let closes = format!("chmod 0 photos/closed; exec '{}' \"$@\"", zip.display());
+            let got = compress(program(&d, "zip", &closes));
+            // (root can read everything)
+            if fs::read_dir(&closed).is_err() {
+                assert_eq!(got, missing(1));
+            }
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+            // It says that this one is fine.
+            fs::rename(d.join("note"), photos.join("a\x7f")).unwrap();
+            fs::write(d.join("note"), "x").unwrap();
+            let got = compress(Some(zip.clone()));
+            assert_eq!(got, Err("zip: 1 of 7 items could not be packed".into()));
+        }
+        assert!(names(&out).is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn options_from_the_environment_are_not_used() {
+        let options = [
+            "ZIP",
+            "ZIPOPT",
+            "UNZIP",
+            "UNZIPOPT",
+            "TAR_OPTIONS",
+            "TAR_READER_OPTIONS",
+            "TAR_WRITER_OPTIONS",
+            "RARINISWITCHES",
+        ];
+        let of_others = ["XZ_OPT", "XZ_DEFAULTS", "GZIP", "BZIP", "BZIP2"];
+        if options.iter().any(|name| std::env::var_os(name).is_none()) {
+            // (they are only set for a process of its own)
+            let test = "fs::archive::tests::options_from_the_environment_are_not_used";
+            let mut again = Command::new(std::env::current_exe().unwrap());
+            again
+                .args(["--exact", test])
+                .envs(options.map(|name| (name, "-q")))
+                .envs(of_others.map(|name| (name, "-9")));
+            let said = String::from_utf8(again.output().unwrap().stdout).unwrap();
+            assert!(said.contains("test result: ok. 1 passed"), "{said}");
+            return;
+        }
+        let d = tmpdir("options");
+        let is_free = format!(
+            "[ -z \"{}\" ]",
+            options.map(|name| format!("${name}")).concat()
+        );
+        let tar = program(&d, "tar", &is_free).unwrap();
+        let which = of_others.map(|name| format!("${{{name}+is}}")).concat();
+        let which = format!("[ \"{which}\" = \"$2\" ]");
+        let others = program(&d, "xz", &which).unwrap();
+        for plan in [
+            Plan::new(&tar, &[]),
+            Plan::new(&others, &[s("-x"), s("")]),
+            Plan::new(&others, &[s("-d"), s("")]),
+            Plan::new(&others, &[s("-c"), s("isisisisis")]),
+        ] {
+            let result = run_with(&plan, None, &AtomicBool::new(false));
+            assert_eq!(result, Ok(()), "{plan:?}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// unzip and 7-Zip have extracted everything if they end with 1. The others have not, and an archive that
+    /// 7-Zip has made lacks something then.
+    #[test]
+    fn a_warning_is_an_error_if_something_is_missing() {
+        let d = tmpdir("warning");
+        for (tool, option, is_whole) in [
+            ("unzip", "-q", true),
+            ("7z", "x", true),
+            ("7z", "a", false),
+            ("bsdtar", "-x", false),
+            ("tar", "-x", false),
+            ("zip", "-r", false),
+        ] {
+            let program = program(&d, tool, "exit 1").unwrap();
+            let plan = Plan::new(&program, &[s(option)]);
+            let result = run_with(&plan, None, &AtomicBool::new(false));
+            assert_eq!(result.is_ok(), is_whole, "{tool} {option}");
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn only_what_was_chosen_has_to_be_there() {
+        let d = tmpdir("gone");
+        let (busy, no) = (d.join("busy"), AtomicBool::new(false));
+        fs::create_dir(&busy).unwrap();
+        let looks = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                while !no.load(Ordering::Relaxed) {
+                    fs::write(busy.join("a"), "").unwrap();
+                    fs::remove_file(busy.join("a")).unwrap();
+                }
+            });
+            let never = AtomicBool::new(false);
+            let looks: Vec<_> = (0..5000).map(|_| look_at_all(&busy, &never)).collect();
+            no.store(true, Ordering::Relaxed);
+            other.join().unwrap();
+            looks
+        });
+        assert!(looks.iter().all(Result::is_ok), "{looks:?}");
+        // (it has been canceled)
+        assert_eq!(look_at_all(&busy, &no), Err(CANCELED.into()));
+        let gone = look_at_all(&busy.join("a"), &AtomicBool::new(false));
+        let error = "“a” could not be read: No such file or folder";
+        assert_eq!(gone, Err(error.into()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A network drive that is full takes the data, and only says so when a file is closed. bsdtar and unzip
+    /// don't look.
+    #[test]
+    fn what_a_full_drive_did_not_take_is_an_error() {
+        use crate::fs::ops_ident::tests::{fill, stand_in};
+        let d = fs::canonicalize(tmpdir("full")).unwrap();
+        let (no, tools) = (AtomicBool::new(false), available_tools());
+        fs::create_dir(d.join("in")).unwrap();
+        for name in ["a", "b"] {
+            fs::write(d.join("in").join(name), name).unwrap();
+        }
+        // (the folder that everything is extracted into gets the permissions of the one in here)
+        fs::set_permissions(d.join("in"), fs::Permissions::from_mode(0o500)).unwrap();
+        let mut tar = Command::new("tar");
+        let tar = tar.current_dir(&d).args(["-cf", "in.tar", "-C", "in", "."]);
+        assert!(tar.status().unwrap().success());
+        // (bsdtar leaves the permissions of that folder alone)
+        let sevenz = "for arg; do [ \"$arg\" = -- ] && break; to=$arg; done; echo new > \"$to\"";
+        let tools = &Tools {
+            sevenz: program(&d, "7z", sevenz),
+            tar: tools.tar.clone(),
+            ..Default::default()
+        };
+        for (kind, forgets) in [
+            ("ext4", true),
+            ("fuseblk", true),
+            ("nfs4", false),
+            ("cifs", false),
+            ("virtiofs", false),
+            ("fuse", false),
+            ("fuse.sshfs", false),
+        ] {
+            let out = d.join(kind);
+            fs::create_dir(&out).unwrap();
+            stand_in(out.clone(), kind);
+            let make_as = |name: &str, format| {
+                let sources = [d.join("in/a"), d.join("in/b")];
+                compress_with(tools, &sources, &out.join(name), format, &no)
+            };
+            let make = |name: &str| make_as(name, ArchiveFormat::Tar);
+            let extract = || super::extract_with(tools, &d.join("in.tar"), None, &out, &no);
+            // with room, all is well, and nothing stays of looking
+            assert_eq!(make("one.tar"), Ok(out.join("one.tar")));
+            assert_eq!(extract(), Ok(out.join("in")));
+            assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
+            assert_eq!(names(&out.join("in")), ["a", "b"], "{kind}");
+            fill(&out);
+            // (nobody has to be able to read the folder)
+            let mode = |mode| fs::set_permissions(&out, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o300);
+            let (made, extracted) = (make("two.tar"), extract());
+            mode(0o700);
+            if forgets {
+                assert!(made.is_ok() && extracted.is_ok());
+                continue;
+            }
+            let why = "No space left on device";
+            let is_left = |made: Result<_, String>, ending: &str| {
+                let (made, error) = (
+                    made.unwrap_err(),
+                    format!("“two.{ending}” could not be made: {why}"),
+                );
+                if kind == "fuse.sshfs" {
+                    // (nothing tells there whether it still is that archive, so it stays)
+                    let left = names(&out).swap_remove(0);
+                    let place = format!("Something is left in the hidden folder “{left}”");
+                    assert_eq!(made, format!("{error}. {place}"));
+                    assert_eq!(names(&out.join(&left)), [format!("archive.{ending}")]);
+                    fs::remove_dir_all(out.join(left)).unwrap();
+                } else {
+                    assert_eq!(made, error);
+                }
+            };
+            is_left(made, "tar");
+            // (7-Zip makes its archive by itself)
+            is_left(make_as("two.7z", ArchiveFormat::SevenZ), "7z");
+            let error = format!("“in.tar” could not be extracted: {why}");
+            assert_eq!(extracted, Err(error), "{kind}");
+            assert_eq!(names(&out), ["in", "one.tar"], "{kind}");
+        }
+        for dir in [
+            "in",
+            "ext4/in",
+            "ext4/in (2)",
+            "fuseblk/in",
+            "fuseblk/in (2)",
+            "nfs4/in",
+            "cifs/in",
+            "virtiofs/in",
+            "fuse/in",
+            "fuse.sshfs/in",
+        ] {
+            fs::set_permissions(d.join(dir), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Sometimes the user may only make folders in the destination. (Here, that is so after the program has run.)
+    #[test]
+    fn where_no_files_can_be_made_the_extracted_folder_shows_whether_the_drive_is_full() {
+        use crate::fs::ops_ident::tests::{fill, stand_in};
+        let d = fs::canonicalize(tmpdir("only-folders")).unwrap();
+        let (archive, out) = (d.join("a.tar"), d.join("out"));
+        fs::write(&archive, "").unwrap();
+        fs::create_dir(&out).unwrap();
+        stand_in(out.clone(), "fuse.sshfs");
+        fill(&out);
+        let tools = Tools {
+            bsdtar: program(&d, "bsdtar", "echo x > file; chmod 500 \"$d/out\""),
+            ..Default::default()
+        };
+        let extracted = extract_with(&tools, &archive, &out, &AtomicBool::new(false));
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = "“a.tar” could not be extracted: No space left on device";
+        assert_eq!(extracted, Err(error.into()));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    const MAKE_DIR: u64 = 1 << 7;
+    const MAKE_SYM: u64 = 1 << 12;
+
+    /// Landlock takes a right from this thread, and from what it starts.
+    fn give_up(right: u64) -> bool {
+        let rules = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &right, 8, 0) };
+        rules >= 0
+            && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0
+            && unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) } == 0
+    }
+
+    const EXTRACTORS: [&str; 5] = ["bsdtar", "unzip", "7z", "tar", "unrar"];
+
+    /// One of them, without the others.
+    fn only(name: &str) -> Tools {
+        only_of(available_tools(), name)
+    }
+
+    fn only_of(all: &Tools, name: &str) -> Tools {
+        let its = |tool: &Option<PathBuf>, called| tool.clone().filter(|_| name == called);
+        Tools {
+            bsdtar: its(&all.bsdtar, "bsdtar"),
+            unzip: its(&all.unzip, "unzip"),
+            sevenz: its(&all.sevenz, "7z"),
+            tar: its(&all.tar, "tar"),
+            unrar: its(&all.unrar, "unrar"),
+            ..Default::default()
+        }
+    }
+
+    /// Some programs take "*", "?" or "[" in the name of an archive for a pattern.
+    #[test]
+    fn an_archive_is_not_mistaken_for_another_one() {
+        let (d, no, all) = (tmpdir("pattern"), AtomicBool::new(false), available_tools());
+        let (out, for_rar) = (d.join("out"), for_rar());
+        fs::create_dir(&out).unwrap();
+        for name in ["chosen", "other"] {
+            fs::write(d.join(name), name).unwrap();
+        }
+        let formats = [
+            ArchiveFormat::Zip,
+            ArchiveFormat::SevenZ,
+            ArchiveFormat::Tar,
+        ];
+        for (chosen, other) in [
+            ("a[1]", "a1"),
+            ("b*c", "bXc"),
+            ("d?e", "dXe"),
+            ("f\\101", "fA"),
+        ] {
+            let mut archives = vec![];
+            for format in formats
+                .into_iter()
+                .filter(|format| all.can_compress(*format))
+            {
+                let make = |archive: &str, item: &str| {
+                    let to = d.join(format!("{archive}{}", format.extension()));
+                    compress_with(all, &[d.join(item)], &to, format, &no).unwrap()
+                };
+                make(other, "other");
+                archives.push((make(chosen, "chosen"), "chosen"));
+            }
+            for (name, rar) in [chosen, other].into_iter().zip(SINGLE_RARS) {
+                fs::write(d.join(format!("{name}.rar")), rar).unwrap();
+            }
+            for tool in EXTRACTORS {
+                let tools = only(tool);
+                for (archive, item) in archives.iter().filter(|(a, _)| tools.can_extract(a)) {
+                    let got = extract_with(&tools, archive, &out, &no);
+                    assert_eq!(got, Ok(out.join(item)), "{tool}, {archive:?}");
+                    fs::remove_file(out.join(item)).unwrap();
+                }
+            }
+            // (here, the program has to find the second part by its name)
+            let parts = [1, 2].map(|n| d.join(format!("{chosen}.part{n}.rar")));
+            let old_parts = ["rar", "r00"].map(|end| d.join(format!("{chosen} old.{end}")));
+            for (part, rar) in parts.iter().zip(RAR).chain(old_parts.iter().zip(OLD_RAR)) {
+                fs::write(part, rar).unwrap();
+            }
+            for end in ["part1", "old"] {
+                fs::write(d.join(format!("{other} {end}.rar")), SINGLE_RARS[1]).unwrap();
+            }
+            let is_pattern = chosen.contains(['*', '?']);
+            let single = d.join(format!("{chosen}.rar"));
+            for (tool, first) in [
+                ("7z", &single),
+                ("7z", &parts[0]),
+                ("7z", &old_parts[0]),
+                ("unrar", &single),
+                ("unrar", &parts[0]),
+                ("unrar", &old_parts[0]),
+            ] {
+                let tools = only_of(&for_rar, tool);
+                if tools.can_extract(first) {
+                    let got = extract_with(&tools, first, &out, &no);
+                    if is_pattern && (tool, first) == ("unrar", &old_parts[0]) {
+                        assert!(got.unwrap_err().contains("for a pattern"));
+                        assert!(names(&out).is_empty());
+                        continue;
+                    }
+                    let (item, text) = match first == &single {
+                        true => ("one.txt", "one"),
+                        false => ("trip.txt", "one two three"),
+                    };
+                    assert_eq!(got, Ok(out.join(item)), "{tool}, {first:?}");
+                    let found = fs::read_to_string(out.join(item)).unwrap();
+                    assert_eq!(found, text, "{tool}, {first:?}");
+                    fs::remove_file(out.join(item)).unwrap();
+                }
+            }
+            // (unrar is often not there)
+            let unrar = "[ \"$2\" = -cfg- ] || exit 7; for a; do :; done
+                printf %s \"$a\" > \"$d/asked\"; cp \"$a\" copy";
+            let unrar = Tools {
+                unrar: program(&d, "unrar", &format!("{UNRAR}{unrar}")),
+                ..Default::default()
+            };
+            for (rar, content) in [
+                (&single, SINGLE_RARS[0]),
+                (&parts[0], RAR[0]),
+                (&old_parts[0], OLD_RAR[0]),
+            ] {
+                let _ = fs::remove_file(d.join("asked"));
+                let got = extract_with(&unrar, rar, &out, &no);
+                if is_pattern && rar == &old_parts[0] {
+                    // (another program can extract these)
+                    let other = Tools {
+                        sevenz: program(&d, "7z", "printf %s \"$*\" > other"),
+                        ..unrar.clone()
+                    };
+                    let made = extract_with(&other, rar, &out, &no).unwrap();
+                    let asked = fs::read_to_string(&made).unwrap();
+                    assert!(asked.contains(rar.to_str().unwrap()), "{asked}");
+                    fs::remove_file(made).unwrap();
+                    assert!(got.unwrap_err().contains("for a pattern"));
+                    assert!(!d.join("asked").exists());
+                    continue;
+                }
+                let got = got.unwrap();
+                assert_eq!(fs::read(&got).unwrap(), content);
+                fs::remove_file(got).unwrap();
+                let asked = fs::read_to_string(d.join("asked")).unwrap();
+                let by_name = asked.ends_with(rar.file_name().unwrap().to_str().unwrap());
+                assert_eq!(by_name, rar != &single || !is_pattern, "{asked}");
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Some drives can't hold links (exFAT, for example). unzip only mentions that.
+    #[test]
+    fn without_its_links_an_archive_is_not_extracted() {
+        let (d, no, all) = (tmpdir("links"), AtomicBool::new(false), available_tools());
+        let [from, out] = ["in", "out"].map(|name| d.join(name));
+        for folder in [&from, &out] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(from.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink("file", from.join("link")).unwrap();
+        let sources = std::slice::from_ref(&from);
+        let archives: Vec<_> = ArchiveFormat::ALL
+            .into_iter()
+            .filter(|format| all.can_compress(*format))
+            .map(|format| {
+                let to = d.join(format!("a{}", format.extension()));
+                compress_with(all, sources, &to, format, &no).unwrap()
+            })
+            .collect();
+        let is_done = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                if !give_up(MAKE_SYM) {
+                    return false;
+                }
+                for name in EXTRACTORS {
+                    let tools = only(name);
+                    for archive in archives.iter().filter(|a| tools.can_extract(a)) {
+                        let error = extract_with(&tools, archive, &out, &no).unwrap_err();
+                        // (what is there couldn't get its place either)
+                        let is_noticed = !error.contains("Cannot create “");
+                        assert!(is_noticed, "{name}, {archive:?}: {error}");
+                    }
+                }
+                true
+            });
+            thread.join().unwrap()
+        });
+        if !is_done {
+            eprintln!("skipped: no Landlock");
+        }
+        assert!(names(&out).is_empty());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     /// What a folder says about new ones can close them to the user.
     #[test]
     fn an_archive_is_made_where_new_folders_are_closed() {
@@ -3341,7 +4365,7 @@ mod tests {
             return;
         }
         // new files get the group of the folder, if it says so
-        let zip = "stat -c %a \"$d\"/out/.a.* > \"$d/mode\"; echo new";
+        let zip = "stat -c %a \"$d\"/out/.a.* > \"$d/mode\"; echo new; echo '  adding: file' >&2";
         let tools = Tools {
             zip: program(&d, "zip", zip),
             ..Default::default()
@@ -3637,7 +4661,7 @@ mod tests {
                       echo new; [ ! -e \"$d/fail\" ]";
         let links = Tools {
             bsdtar: program(&d, "bsdtar", script),
-            zip: program(&d, "zip", script),
+            zip: program(&d, "zip", &format!("echo '  adding: x' >&2; {script}")),
             tar: program(&d, "tar", script),
             sevenz: program(&d, "7z", "touch \"$d/started\""),
             ..available_tools().clone()
@@ -3699,14 +4723,7 @@ mod tests {
         with_links(true);
         let made = std::thread::scope(|scope| {
             let thread = scope.spawn(|| {
-                // Landlock takes the right to make folders from this thread, and from what it starts.
-                let make_dir: u64 = 1 << 7;
-                let rules =
-                    unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, &make_dir, 8, 0) };
-                let done = rules >= 0
-                    && unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0
-                    && unsafe { libc::syscall(libc::SYS_landlock_restrict_self, rules, 0) } == 0;
-                if !done {
+                if !give_up(MAKE_DIR) {
                     return None;
                 }
                 assert!(fs::create_dir(d.join("no")).is_err());
@@ -3870,6 +4887,13 @@ mod tests {
         assert_eq!(split_set(&p("z.zip")), Err("“z.z02” is missing".into()));
         fs::write(p("z.z02"), "x").unwrap();
         assert_eq!(split_set(&p("z.zip")), set("z.zip", "z.z03"));
+        // (the others only read one of them)
+        let others = Tools {
+            sevenz: None,
+            ..available_tools().clone()
+        };
+        let e = extract_with(&others, &p("z.zip"), &d, &AtomicBool::new(false)).unwrap_err();
+        assert_eq!(e, "No program to extract “z.zip” was found (install 7-Zip)");
         // the last volume says how many are before it
         let missing = |name| Err(format!("“{name}” is missing"));
         for (disk, list_end, alone, beside_one) in [
