@@ -144,7 +144,21 @@ impl CockpitApp {
 
     /// Select these files, each in a tab with the folder that it is in. The one of the first file is open already, and
     /// still being read.
-    pub fn select_at_start(&mut self, files: Vec<PathBuf>) {
+    pub fn select_at_start(&mut self, mut files: Vec<PathBuf>) {
+        // (which folder a ".." means isn't known if the one before it isn't there)
+        let mut unknown = Vec::new();
+        files.retain(|file| match crate::launch_args::split_after_dots(file) {
+            Some([folder, _]) if unknown.contains(&folder) => false,
+            Some([folder, _]) => {
+                unknown.push(folder);
+                false
+            }
+            None => true,
+        });
+        for folder in unknown {
+            let why = "it isn't there, or doesn't respond";
+            self.toast_err(format!("Cannot open {}: {why}", folder.display()));
+        }
         let mut folders: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
         for file in files {
             let folder = file.parent().unwrap_or(&file);
@@ -156,17 +170,16 @@ impl CockpitApp {
         let paths: Vec<_> = folders.iter().map(|(folder, _)| folder.clone()).collect();
         for ((folder, files), is_dir) in folders.into_iter().zip(probe_dirs(&paths)) {
             if self.ws.tab().location == folder {
-                self.ws.tab_mut().pending_select = files;
+                let tab = self.ws.tab_mut();
+                (tab.pending_select, tab.reveal) = (files, true);
                 continue;
             }
             let why = match is_dir {
-                // (it didn't when it was looked for, so it isn't known which folder this is)
-                Ok(true) if crate::launch_args::has_parent_dir(&folder) => NOT_RESPONDING.into(),
                 Ok(true) => {
                     // (not with `navigate`: if this is a file by now, it is an error in the tab)
                     let prefs = self.prefs_for_new_location(&folder, Some(self.ws.tab().id));
                     let mut tab = Tab::new(folder, prefs);
-                    tab.pending_select = files;
+                    (tab.pending_select, tab.reveal) = (files, true);
                     let id = tab.id;
                     self.ws.focused_panel_mut().tabs.push(tab);
                     self.load_tab(id);
@@ -2171,6 +2184,11 @@ impl CockpitApp {
                         t.cursor = None;
                         t.cursor_hint = old_cursor_index;
                     }
+                    if t.reveal && !t.pending_select.is_empty() && !t.selection.is_empty() {
+                        // (the user has selected something else meanwhile)
+                        t.pending_select.clear();
+                        t.reveal = false;
+                    }
                     if !t.pending_select.is_empty() {
                         let mut found: Vec<PathBuf> = t
                             .pending_select
@@ -2286,6 +2304,7 @@ impl CockpitApp {
                             && dir.parent() == Some(t.location.as_path())
                         {
                             t.visible_dirty = true;
+                            t.scroll_to_cursor |= t.reveal;
                         }
                     }
                 }
@@ -2364,6 +2383,7 @@ impl CockpitApp {
             {
                 t.pending_select = created;
                 t.pending_rename = rename;
+                t.reveal = false;
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
@@ -2857,6 +2877,17 @@ impl CockpitApp {
     fn draw(&mut self, ui: &mut egui::Ui) {
         self.next_prompt();
         let ctx = ui.ctx().clone();
+        let tab = self.ws.tab_mut();
+        let acts = |event: &egui::Event| {
+            use egui::Event::{Key, MouseWheel, PointerButton};
+            matches!(
+                event,
+                MouseWheel { .. } | PointerButton { pressed: true, .. } | Key { pressed: true, .. }
+            )
+        };
+        if tab.pending_select.is_empty() && ctx.input(|i| i.events.iter().any(acts)) {
+            tab.reveal = false;
+        }
         // One continuous backing surface covers fractional-pixel dock/split seams.
         ui.painter().rect_filled(
             ctx.content_rect(),
@@ -3682,6 +3713,9 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.rename = None;
     t.location_edit = None;
     t.pending_cursor = None;
+    t.pending_select.clear();
+    t.pending_rename = false;
+    t.reveal = false;
     t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();

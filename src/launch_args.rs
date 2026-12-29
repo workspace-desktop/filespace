@@ -36,12 +36,12 @@ impl Start {
 }
 
 /// Whether there is a ".." in the path.
-pub fn has_parent_dir(path: &Path) -> bool {
+fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|part| part == Component::ParentDir)
 }
 
 /// The part of a path up to its last "..", and the rest.
-fn split_after_dots(path: &Path) -> Option<[PathBuf; 2]> {
+pub fn split_after_dots(path: &Path) -> Option<[PathBuf; 2]> {
     let parts: Vec<_> = path.components().collect();
     let last = parts
         .iter()

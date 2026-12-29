@@ -141,6 +141,7 @@ fn files_are_selected_at_the_start() {
         profile.join("gone/c"),
         profile.join("gone/../one/a"),
         three.join("a"),
+        profile.join("gone/.."),
     ];
     let args = [
         &["--select".into()],
@@ -148,7 +149,8 @@ fn files_are_selected_at_the_start() {
     ];
     let start = crate::launch_args::Start::new(args.concat().into_iter());
     assert_eq!(start.folder.as_ref(), Some(&one));
-    let mut app = CockpitApp::new_with_context(egui::Context::default(), start.folder, false);
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), start.folder, false);
     app.select_at_start(start.select);
     until(&mut app, |a| {
         a.ws.all_tabs().all(|t| t.pending_select.is_empty())
@@ -166,21 +168,109 @@ fn files_are_selected_at_the_start() {
         // (it is on one that is shown)
         assert_eq!(tab.cursor.as_ref(), Some(&selected[0]));
         assert_eq!(tab.selection, selected.into_iter().collect());
-        assert!(tab.scroll_to_cursor);
+        assert!(tab.scroll_to_cursor && tab.reveal);
     }
     let said: Vec<_> = app.toasts.iter().map(|t| t.text.clone()).collect();
     assert_eq!(said.len(), 3, "{said:?}");
-    for (said, folder) in said[1..].iter().zip(["gone", "gone/../one"]) {
-        let error = format!("Cannot open {}: ", profile.join(folder).display());
+    for (said, folder, why) in [
+        (&said[0], "gone/..", "it isn't there, or doesn't respond"),
+        (&said[1], "two/a", "it is not a folder"),
+        (&said[2], "gone", ""),
+    ] {
+        let error = format!("Cannot open {}: {why}", profile.join(folder).display());
         assert!(said.starts_with(&error), "{said}");
     }
-    let error = format!(
-        "Cannot open {}: it is not a folder",
-        two.join("a").display()
-    );
-    assert_eq!(said[0], error);
     // (nobody visited these, and the bookmarks can't be saved with a name like the last one in there)
     assert!(app.user.recents.is_empty());
+
+    // a slow folder doesn't change what the user has selected meanwhile, there or in another folder
+    let ask_for = |app: &mut CockpitApp, file: &Path| {
+        app.select_at_start(vec![file.into()]);
+        let panel = app.ws.focused_panel_mut();
+        panel.active = panel.tabs.len() - 1;
+        let tab = app.ws.tab_mut();
+        assert!(tab.reveal && tab.pending_select == [file]);
+        tab.id
+    };
+    let other = profile.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("a"), "x").unwrap();
+    fs::write(other.join("b"), "x").unwrap();
+    let id = ask_for(&mut app, &other.join("a"));
+    app.ws.tab_mut().selection = [other.join("b")].into();
+    until(&mut app, |a| a.ws.tab().pending_select.is_empty());
+    assert_eq!(app.ws.tab().selection, [other.join("b")].into());
+    assert!(!app.ws.tab().reveal);
+    app.navigate(Some(id), one.clone(), Destination::CurrentTab);
+    let id = ask_for(&mut app, &other.join("a"));
+    app.ws.tab_mut().pending_rename = true;
+    app.navigate(Some(id), one.clone(), Destination::CurrentTab);
+    let tab = app.ws.tab();
+    assert!(tab.pending_select.is_empty() && !tab.pending_rename && !tab.reveal);
+
+    // sizes that arrive later change the order. It stays in view until the user does something
+    let folders = ["a", "b", "c"].map(|name| profile.join("sizes").join(name));
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+    }
+    let id = ask_for(&mut app, &folders[1]);
+    app.ws.tab_mut().prefs.sort.key = SortKey::Size;
+    until(&mut app, |a| a.ws.tab().pending_select.is_empty());
+    fs::create_dir(profile.join("sizes/later")).unwrap();
+    app.refresh_tab(id);
+    until(&mut app, |a| a.ws.tab().visible.order.len() == 4);
+    let measure = |app: &mut CockpitApp, folder: &Path| {
+        app.ws.tab_mut().scroll_to_cursor = false;
+        let gen_before = app.ws.tab().visible_gen;
+        app.dirs.request_stats(folder);
+        until(app, |a| a.ws.tab().visible_gen != gen_before);
+        app.ws.tab().scroll_to_cursor
+    };
+    assert!(measure(&mut app, &folders[0]));
+    crate::ui::install_fonts(&ctx);
+    let frame = |app: &mut CockpitApp, events| {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+        output.textures_delta.clear();
+        app.ws.tab().reveal
+    };
+    let pos = egui::pos2(1., 1.);
+    assert!(frame(&mut app, vec![egui::Event::PointerMoved(pos)]));
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -1.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    };
+    let button = egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    };
+    let key = egui::Event::Key {
+        key: egui::Key::F24,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Default::default(),
+    };
+    for event in [wheel, button, key] {
+        app.ws.tab_mut().reveal = true;
+        assert!(!frame(&mut app, vec![event.clone()]), "{event:?}");
+    }
+    assert!(!measure(&mut app, &folders[2]));
+
+    // what the user makes is selected as ever
+    app.ws.tab_mut().reveal = true;
+    let path = profile.join("sizes/new");
+    let selection = [path.clone()].into();
+    let job = app.ops.submit(OpRequest::CreateDir { path });
+    app.result_tabs.insert(job, (id, false));
+    until(&mut app, |a| a.ws.tab().selection == selection);
 }
 
 /// Themes of the Workspace desktop in the whole window.
