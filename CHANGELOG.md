@@ -105,7 +105,8 @@ First public version (0.1.0), not yet tagged.
 - A compressed tar archive (`.tar.gz`, `.tar.xz` and so on) that is damaged is an error. `bsdtar`
   doesn't compare what it extracts with the checksum in a `.tar.gz`, and sometimes stops before it
   gets to the one in the others. So something wrong could come out, and that counted as done. Now
-  `gzip`, `xz`, `bzip2` or `zstd` reads all of it first.
+  `gzip`, `xz`, `bzip2` or `zstd` reads all of it first. If something else is behind the compressed
+  data, that is an error as well: it can be a damaged part of the archive.
 - A tar archive is an error if `bsdtar` can't read what it says about one of the files. That file was
   just missing.
 - An archive that another program replaces or changes while it is being extracted is an error.
