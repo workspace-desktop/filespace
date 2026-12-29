@@ -720,8 +720,18 @@ fn one_operation(w: &mut World, s: &mut OpService, at: &str, killed: bool, count
             let temporary = name.contains(".cockpit-") && name.contains(&own);
             // (On sshfs, the other program's renames take several steps as well. If the folder gets
             // another name in between, a second name of its file stays there, or the folder in which links
-            // were tried. That can be moved along later.)
-            let was_there = || before.keys().any(|old| old.file_name() == p.file_name());
+            // were tried. That can be moved along or copied later, also as "… (copy)".)
+            let name_of = |p: &Path| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let was_there = || {
+                before
+                    .keys()
+                    .any(|old| name_of(p).starts_with(&name_of(old)))
+            };
             let names = ["/.other program ", "/.links.cockpit-"];
             let others = names.iter().any(|own| name.contains(own)) && (disturbed || was_there());
             assert!(!temporary || others, "{log}\n  LEFT BEHIND {p:?}");
