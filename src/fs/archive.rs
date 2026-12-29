@@ -4965,7 +4965,19 @@ mod tests {
                     ..available_tools().clone()
                 };
                 fs::create_dir(&out).unwrap();
-                let at = extract_with(&tools, &tar, &out, &no).unwrap();
+                let at = extract_with(&tools, &tar, &out, &no);
+                // (bsdtar 3.7 takes this one for the start of something by zstd)
+                if first.starts_with("P*M") && at.is_err() {
+                    let list = Command::new(tools.bsdtar.unwrap())
+                        .arg("-tf")
+                        .arg(&tar)
+                        .output();
+                    assert!(!list.unwrap().status.success());
+                    assert!(names(&out).is_empty());
+                    fs::remove_dir(&out).unwrap();
+                    continue;
+                }
+                let at = at.unwrap();
                 assert_eq!(names(&at), [first, "separate.txt"], "{first:?}, {tool}");
                 assert_eq!(fs::read(at.join(first)).unwrap(), SINGLE_RARS[0]);
                 fs::remove_dir_all(&out).unwrap();
