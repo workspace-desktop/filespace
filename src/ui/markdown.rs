@@ -1245,6 +1245,7 @@ fn without_tags(html: &str, replace: &mut dyn FnMut(&mut Image) -> String) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
     use std::collections::{HashMap, HashSet};
     use std::time::Instant;
 
@@ -1321,13 +1322,13 @@ mod tests {
             ("[^a]:\x0c", "> "),
             ("", "<b></b>- "),
         ] {
-            let started = Instant::now();
+            let started = Work::now();
             let text = start.to_owned() + &mark.repeat(5_000) + &"a\n".repeat(100_000);
             assert!(shown(&text).is_none());
             assert!(started.elapsed().as_secs() < 5);
         }
         // (many blocks in one line)
-        let started = Instant::now();
+        let started = Work::now();
         assert!(shown(&"[^a]: ".repeat(40_000)).is_some());
         assert!(started.elapsed().as_secs() < 5);
         for (line, most) in [
@@ -1715,7 +1716,7 @@ mod tests {
         // Three thousand bytes that took half a gigabyte.
         let (head, line) = ("|a".repeat(362), "|-".repeat(362));
         let table = format!("{head}\n{line}\n{}\n", "b\n".repeat(724));
-        let started = Instant::now();
+        let started = Work::now();
         for text in [
             table.clone(),
             table.replace('\n', "\r\n"),
@@ -1749,7 +1750,7 @@ mod tests {
     #[test]
     fn long_titles_of_links_are_read_quickly() {
         let shown = |text: &str| {
-            let started = Instant::now();
+            let started = Work::now();
             let is_shown = split_up(text, |_| None).is_some();
             assert!(started.elapsed().as_secs() < 5, "{}", &text[..20]); // (on a busy computer)
             is_shown

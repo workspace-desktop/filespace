@@ -87,6 +87,9 @@ jobs:
           hg --version
           jj --version
           brz --version
+          # (without these, their tests would be skipped)
+          for tool in bsdtar tar zip unzip 7z gzip bzip2 xz zstd; do command -v "$tool"; done
+          python3 -c 'import ctypes; ctypes.CDLL("libopenmpt.so.0")'
           cargo test --locked
           python3 scripts/test-benchmark-media.py
           python3 scripts/accent-icons.py --check

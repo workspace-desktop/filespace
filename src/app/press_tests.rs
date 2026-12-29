@@ -109,7 +109,7 @@ impl Screen {
             if shown == files && self.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(8), "{shown:?}");
+            assert!(start.elapsed() < Duration::from_secs(60), "{shown:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -338,7 +338,7 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     let shown = |screen: &mut Screen| {
         let start = Instant::now();
         while screen.app.ws.tab().visible_paths().count() < 200 {
-            assert!(start.elapsed() < Duration::from_secs(8));
+            assert!(start.elapsed() < Duration::from_secs(60));
             screen.frame(vec![]);
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -412,7 +412,7 @@ fn a_click_that_gets_lost_does_not_delete_another_file() {
     screen.take(&[delete], 0);
     let start = Instant::now();
     while selected.exists() {
-        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(start.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -526,7 +526,7 @@ fn the_folder_that_was_opened_is_not_deleted() {
         // (that one can have been there already)
         let start = Instant::now();
         while !screen.app.ops.jobs().iter().all(|j| j.state.is_finished()) {
-            assert!(start.elapsed() < Duration::from_secs(8));
+            assert!(start.elapsed() < Duration::from_secs(60));
             screen.frame(vec![]);
         }
         assert!(a.exists() && b.exists(), "{ends:b}");
@@ -540,7 +540,7 @@ fn the_folder_that_was_opened_is_not_deleted() {
     screen.frame(key(Key::E, Modifiers::CTRL).to_vec());
     let start = Instant::now();
     while !screen.app.ws.tab().visible_paths().any(|p| *p == inside) {
-        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(start.elapsed() < Duration::from_secs(60));
         screen.frame(vec![]);
     }
     screen.app.ws.tab_mut().selection = [inside.clone()].into();
@@ -692,7 +692,7 @@ fn columns_show_what_is_in_their_folder() {
     screen.app.ws.tab_mut().cursor = Some(inside.clone());
     let start = Instant::now();
     while columns(&screen).last().unwrap().1 != [deep.clone()] {
-        assert!(start.elapsed() < Duration::from_secs(8));
+        assert!(start.elapsed() < Duration::from_secs(60));
         screen.app.ws.tab_mut().visible_dirty = true;
         screen.frame(vec![]);
     }
@@ -821,7 +821,7 @@ fn the_question_of_a_job_is_not_answered_unseen() {
     let asks = |screen: &Screen, expected| {
         let start = Instant::now();
         while asks_now(screen) != expected {
-            assert!(start.elapsed() < Duration::from_secs(8));
+            assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
         }
     };

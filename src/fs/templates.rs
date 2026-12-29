@@ -112,8 +112,9 @@ pub fn instantiate(template: &Path, dest_dir: &Path) -> io::Result<PathBuf> {
             .and_then(|_| out.set_permissions(meta.permissions()))
             .and_then(|()| super::ops_ident::written(&out));
         if let Err(e) = res {
-            drop(out);
-            let _ = fs::remove_file(&dest);
+            // (another program can have saved something under that name by now)
+            let drive = super::ops_ident::Drive::of(dest_dir);
+            let _ = super::ops::remove_unfinished(&dest, out, drive);
             return Err(e);
         }
         return Ok(dest);
@@ -222,6 +223,15 @@ mod tests {
         let made = instantiate(&d.join("template"), &d.join("out"));
         assert_eq!(made.unwrap_err().kind(), ErrorKind::StorageFull);
         assert!(fs::read_dir(d.join("out")).unwrap().next().is_none());
+        // (what another program has saved there in the meantime stays)
+        let theirs = d.join("out/template");
+        let deed = (theirs.clone(), "theirs".to_string());
+        super::super::ops::tests::MEANWHILE
+            .lock()
+            .unwrap()
+            .push(deed);
+        assert!(instantiate(&d.join("template"), &d.join("out")).is_err());
+        assert_eq!(fs::read_to_string(theirs).unwrap(), "theirs");
         fs::remove_dir_all(&d).unwrap();
     }
 

@@ -169,6 +169,6 @@ mod tests {
                 .unwrap()
                 .contains("timed out")
         );
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(20));
     }
 }

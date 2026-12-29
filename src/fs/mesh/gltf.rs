@@ -429,6 +429,7 @@ fn base64(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
 
     /// One quad (two triangles) as 4 positions + 6 u16 indices.
     fn quad_buffer() -> Vec<u8> {
@@ -644,7 +645,7 @@ mod tests {
                 r#""scenes":[{"nodes":[0]}]"#,
                 r#""scenes":[{"nodes":[40]}]"#,
             );
-        let t = std::time::Instant::now();
+        let t = Work::now();
         let err = parse(&glb(&fan, &quad_buffer()), None, &cancel).unwrap_err();
         assert!(err.contains("exceed"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(5));
@@ -707,7 +708,7 @@ mod tests {
             );
         assert!(long_bounds.contains(&"0,".repeat(1000)));
         assert_eq!(long_bounds.matches("POSITION").count(), 300);
-        let t = std::time::Instant::now();
+        let t = Work::now();
         let err = parse(&glb(&long_bounds, &quad_buffer()), None, &cancel).unwrap_err();
         assert!(err.contains("accessor bounds"), "{err}");
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
@@ -721,7 +722,7 @@ mod tests {
                 &format!(r#""min":[{inner},0,0],"max":[2,2,0]"#),
             );
             assert!(nested.contains(&inner));
-            let t = std::time::Instant::now();
+            let t = Work::now();
             let err = parse(&glb(&nested, &quad_buffer()), None, &cancel).unwrap_err();
             assert!(err.contains("accessor bounds"), "{err}");
             assert!(t.elapsed() < std::time::Duration::from_secs(1));

@@ -236,8 +236,8 @@ fn put_with(p: &Path, home: &Path, mounts: &[PathBuf], uid: u32) -> Result<(), S
         };
         let done = f.write_all(record.as_bytes());
         if let Err(e) = done.and_then(|()| super::ops_ident::written(&f)) {
-            drop(f);
-            let _ = fs::remove_file(&info_path);
+            let drive = super::ops_ident::Drive::of(&info);
+            let _ = super::ops::remove_unfinished(&info_path, f, drive);
             return Err(format!("The Trash could not be written: {}", io_msg(&e)));
         }
         drop(f);
@@ -1255,6 +1255,15 @@ mod tests {
         for dir in ["files", "info"] {
             assert!(fs::read_dir(home.join(dir)).unwrap().next().is_none());
         }
+        // (what another program has put in the place of the record stays)
+        let record = home.join("info/a.trashinfo");
+        let deed = (record.clone(), "theirs".to_string());
+        super::super::ops::tests::MEANWHILE
+            .lock()
+            .unwrap()
+            .push(deed);
+        assert!(put_with(&base.join("a"), &home, &["/".into()], uid()).is_err());
+        assert_eq!(fs::read_to_string(record).unwrap(), "theirs");
         fs::remove_dir_all(&base).unwrap();
     }
 
