@@ -2298,7 +2298,7 @@ impl<'a> Runner<'a> {
                     got_name(tmp, dst);
                 } else {
                     if dmeta.is_dir() {
-                        refuse_other_fs(dst, dst)?;
+                        refuse_other_fs(dst, dst, &|| true)?;
                     }
                     if backup == dst {
                         backup = temp_name(dst.parent().unwrap_or(Path::new("/")), dst);
@@ -3072,17 +3072,19 @@ impl<'a> Runner<'a> {
             self.touch(path.parent());
             if self.verify(path, true) {
                 let job = RefCell::new((&mut *self, 0_u64));
-                let purged = trash::purge(item, &|found| {
+                let before = |found: &fs::Metadata| {
                     let (this, files) = &mut *job.borrow_mut();
-                    #[cfg(test)]
-                    tests::before_purge(path, &this.st.current, &this.cancel);
-                    let go_on = !this.canceled();
-                    if go_on && !found.is_dir() {
+                    if !found.is_dir() {
                         *files += 1;
                         this.st.current = format!("{} · {files} deleted", item.name);
                         this.flush(false);
                     }
-                    go_on
+                };
+                let purged = trash::purge(item, &before, &|| {
+                    let (this, _) = &*job.borrow();
+                    #[cfg(test)]
+                    tests::before_purge(path, &this.st.current, &this.cancel);
+                    !this.canceled()
                 });
                 let files = job.into_inner().1;
                 match purged {
@@ -3721,9 +3723,9 @@ fn remove_staging(tmp: &Path, out: &CopyOut) -> io::Result<()> {
     }
 }
 
-/// Error if the folder `p` is or contains a mount point (`inside`: see `ops_ident::other_fs_inside`).
-pub(crate) fn refuse_other_fs(p: &Path, inside: &Path) -> io::Result<()> {
-    match ident::other_fs_inside(p, inside)? {
+/// Error if the folder `p` is or contains a mount point (`inside` and `go_on`: see `ops_ident::other_fs_inside`).
+pub(crate) fn refuse_other_fs(p: &Path, inside: &Path, go_on: &dyn Fn() -> bool) -> io::Result<()> {
+    match ident::other_fs_inside(p, inside, go_on)? {
         None => Ok(()),
         Some(m) => Err(io::Error::other(format!(
             "“{}” is another mounted file system (or subvolume); nothing was deleted. Unmount it first",
@@ -9501,13 +9503,13 @@ pub mod tests {
     fn delete_refuses_mount_points() {
         let t = TempDir::new("mnt");
         write(&t.p("d/sub/f"), "f");
-        let inside = |p: &Path| ident::other_fs_inside(p, p).unwrap();
+        let inside = |p: &Path| ident::other_fs_inside(p, p, &|| true).unwrap();
         assert_eq!(inside(&t.p("d")), None);
         // /dev/shm is normally its own mount below /dev: it is reported (and not walked)
         let shm = Path::new("/dev/shm");
         if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata("/dev").unwrap().dev() {
             assert_eq!(inside(shm), Some(shm.to_path_buf()));
-            let e = refuse_other_fs(shm, shm).unwrap_err();
+            let e = refuse_other_fs(shm, shm, &|| true).unwrap_err();
             assert!(e.to_string().contains("mounted file system"), "{e}");
         }
         assert!(remove_tree(&t.p("d"), None, false).is_ok() && !t.p("d").exists());
@@ -9666,7 +9668,7 @@ pub mod tests {
             let dev = |p: &Path| fs::metadata(p).unwrap().dev();
             assert_eq!(dev(&d), dev(&d.join("sub/mnt")));
             assert_eq!(
-                ident::other_fs_inside(&d, &d).unwrap(),
+                ident::other_fs_inside(&d, &d, &|| true).unwrap(),
                 Some(d.join("sub/mnt"))
             );
             assert!(

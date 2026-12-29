@@ -541,9 +541,13 @@ pub fn contents() -> Contents {
     list_with(&mut unknown).map(|items| (items, unknown))
 }
 
-/// Permanently delete `item` (its file or folder and its `.trashinfo` record). `go_on` is asked before everything in a
-/// folder. Once it says no, the rest stays, and it is an error.
-pub fn purge(item: &TrashItem, go_on: &dyn Fn(&fs::Metadata) -> bool) -> io::Result<()> {
+/// Permanently delete `item` (its file or folder and its `.trashinfo` record). `before` is told of everything in a folder
+/// that is deleted next. Once `go_on` says no, the rest of a folder stays, and it is an error.
+pub fn purge(
+    item: &TrashItem,
+    before: &dyn Fn(&fs::Metadata),
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let unless_gone = |result: io::Result<()>| match result {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         result => result,
@@ -552,7 +556,7 @@ pub fn purge(item: &TrashItem, go_on: &dyn Fn(&fs::Metadata) -> bool) -> io::Res
     unless_gone(fs::symlink_metadata(path).and_then(|found| {
         if found.is_dir() {
             let folder = (found.dev(), found.ino());
-            super::ops_ident::remove_own_tree(path, folder, &|_, found| go_on(found))
+            super::ops_ident::remove_dir_tree_while(path, folder, before, go_on)
         } else {
             fs::remove_file(path)
         }
@@ -1121,7 +1125,7 @@ mod tests {
         );
         assert!(!a.info_path.exists() && !a.trashed_path.exists());
 
-        purge(&d, &|_| true).unwrap();
+        purge(&d, &|_| (), &|| true).unwrap();
         assert!(!d.trashed_path.exists() && !d.info_path.exists());
 
         // a readable but read-only folder (nothing unreadable inside) is purged too
@@ -1135,7 +1139,7 @@ mod tests {
         )
         .unwrap();
         let ro = item_for_trashed_path(&root.join("files/ro")).unwrap();
-        purge(&ro, &|_| true).unwrap();
+        purge(&ro, &|_| (), &|| true).unwrap();
         assert!(!ro.trashed_path.exists() && !ro.info_path.exists());
         fs::remove_dir_all(&vol).unwrap();
     }

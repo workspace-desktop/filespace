@@ -216,8 +216,12 @@ pub fn dir_is_ancestor_of(dir: (u64, u64), dest: &Path) -> io::Result<bool> {
 /// same file system share its device number, so the mount table is checked as well. A folder
 /// that cannot be read is an error: it could hide a mount point, and nothing may be deleted
 /// before the whole tree has been checked. `inside`: a path to the same folder, which can be one
-/// from [`pin_dir`]; the result is named as seen from `p`.
-pub fn other_fs_inside(p: &Path, inside: &Path) -> io::Result<Option<PathBuf>> {
+/// from [`pin_dir`]; the result is named as seen from `p`. `go_on`: see [`remove_dir_tree_while`].
+pub fn other_fs_inside(
+    p: &Path,
+    inside: &Path,
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<Option<PathBuf>> {
     let dev = fs::metadata(inside)?.dev();
     if fs::metadata(inside.join("..")).is_ok_and(|m| m.dev() != dev) {
         return Ok(Some(p.to_path_buf()));
@@ -240,6 +244,7 @@ pub fn other_fs_inside(p: &Path, inside: &Path) -> io::Result<Option<PathBuf>> {
         .min_depth(1)
         .follow_links(false)
     {
+        may_go_on(go_on)?;
         let e = e.map_err(|e| {
             let path = named(e.path().unwrap_or(inside));
             let kind = e.io_error().map_or(ErrorKind::Other, |x| x.kind());
@@ -287,9 +292,33 @@ pub fn made_dir(p: &Path) -> io::Result<(File, (u64, u64))> {
 /// moment: the folder is opened once, and checked and deleted through the open folder. Refused
 /// if another file system is mounted in it. `force`: read-only folders in it don't prevent it.
 pub fn remove_dir_tree(p: &Path, expected: Option<(u64, u64)>, force: bool) -> io::Result<()> {
-    clear(p, expected, force, &|_, _| true)?;
+    clear(p, expected, force, &|_, _| true, &|| true)?;
     // (never removes a folder that has something in it)
     fs::remove_dir(p)
+}
+
+/// [`remove_dir_tree`] with `force`, but asked `go_on` before each look at an item: if not, nothing more is done, and this
+/// is an [`ErrorKind::Interrupted`]. `before` is told of what is deleted next.
+pub fn remove_dir_tree_while(
+    p: &Path,
+    expected: (u64, u64),
+    before: &dyn Fn(&fs::Metadata),
+    go_on: &dyn Fn() -> bool,
+) -> io::Result<()> {
+    let all = |_: &Path, found: &fs::Metadata| {
+        before(found);
+        true
+    };
+    clear(p, Some(expected), true, &all, go_on)?;
+    fs::remove_dir(p)
+}
+
+fn may_go_on(go_on: &dyn Fn() -> bool) -> io::Result<()> {
+    if go_on() {
+        Ok(())
+    } else {
+        Err(ErrorKind::Interrupted.into())
+    }
 }
 
 /// [`remove_own_tree`], but the folder `p` itself is kept.
@@ -298,7 +327,7 @@ pub fn clear_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours)
+    clear(p, Some(expected), true, is_ours, &|| true)
 }
 
 /// Remove the folder `p`, which this job has made, with all that `is_ours`, which gets the path in it and what is there. If
@@ -312,7 +341,7 @@ pub fn remove_own_tree(
     expected: (u64, u64),
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
 ) -> io::Result<()> {
-    clear(p, Some(expected), true, is_ours)?;
+    clear(p, Some(expected), true, is_ours, &|| true)?;
     fs::remove_dir(p)
 }
 
@@ -321,6 +350,7 @@ fn clear(
     expected: Option<(u64, u64)>,
     force: bool,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+    go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let (dir, inside) = pin_dir(p)?;
     let m = dir.metadata()?;
@@ -331,15 +361,15 @@ fn clear(
     // The whole tree is checked for mounts before anything goes. With `force`, folders are then
     // made writable (on the item's own file system only) unless a mount (or another error) was
     // found, and the check is repeated over the folders that were unreadable before.
-    match super::ops::refuse_other_fs(p, &inside) {
+    match super::ops::refuse_other_fs(p, &inside, go_on) {
         Err(e) if force && e.kind() == ErrorKind::PermissionDenied => {}
         r => r?,
     }
     if force {
-        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours);
-        super::ops::refuse_other_fs(p, &inside)?;
+        make_dirs_writable(&dir, &inside, on, Path::new(""), is_ours, go_on);
+        super::ops::refuse_other_fs(p, &inside, go_on)?;
     }
-    empty_dir(&inside, on, Path::new(""), is_ours)
+    empty_dir(&inside, on, Path::new(""), is_ours, go_on)
 }
 
 /// Where a folder is: on which file system, and in which mount. A bind mount has the device
@@ -372,6 +402,7 @@ fn empty_dir(
     on: Place,
     rel: &Path,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+    go_on: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     let unless_gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -379,6 +410,7 @@ fn empty_dir(
     };
     let mut folders = Vec::new();
     for e in fs::read_dir(inside)? {
+        may_go_on(go_on)?;
         let e = e?;
         let rel = rel.join(e.file_name());
         let meta = match e.metadata() {
@@ -407,7 +439,7 @@ fn empty_dir(
         if !is_ours(&rel, &dir.metadata()?) {
             continue;
         }
-        empty_dir(&path, on, &rel, is_ours)?;
+        empty_dir(&path, on, &rel, is_ours, go_on)?;
         match unless_gone(fs::remove_dir(&folder)) {
             // (what others have put there, so the rest can still go)
             Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
@@ -450,16 +482,20 @@ fn make_dirs_writable(
     on: Place,
     rel: &Path,
     is_ours: &dyn Fn(&Path, &fs::Metadata) -> bool,
+    go_on: &dyn Fn() -> bool,
 ) {
     let Ok(mode) = mode_now(dir) else { return };
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
     for e in fs::read_dir(path).into_iter().flatten().flatten() {
+        if !go_on() {
+            return;
+        }
         let rel = rel.join(e.file_name());
         if let Ok((sub, path)) = pin_dir(&e.path())
             && Place::of(&sub).is_ok_and(|place| place == on)
             && sub.metadata().is_ok_and(|m| is_ours(&rel, &m))
         {
-            make_dirs_writable(&sub, &path, on, &rel, is_ours);
+            make_dirs_writable(&sub, &path, on, &rel, is_ours, go_on);
         }
     }
 }
@@ -1375,6 +1411,47 @@ pub mod tests {
     }
     pub fn stand_in(dir: PathBuf, kind: &'static str) {
         KINDS.lock().unwrap().push((dir, kind));
+    }
+
+    /// On a slow drive, even a look at the rest of a large folder can take minutes.
+    #[test]
+    fn a_folder_is_not_looked_at_any_further_once_the_user_cancels() {
+        let dir = std::env::temp_dir().join(format!("cockpit-stop-{}", std::process::id()));
+        let all = |dir: &Path| walkdir::WalkDir::new(dir).into_iter().count();
+        let made = 3 * 21;
+        for stop_at in 1.. {
+            let _ = fs::remove_dir_all(&dir);
+            for folder in ["", "a", "a/b"].map(|f| dir.join(f)) {
+                fs::create_dir_all(&folder).unwrap();
+                for n in 0..20 {
+                    fs::write(folder.join(n.to_string()), "").unwrap();
+                }
+            }
+            let asked = std::cell::Cell::new(0);
+            let deleted = std::cell::Cell::new(0);
+            let go_on = || {
+                asked.set(asked.get() + 1);
+                asked.get() < stop_at
+            };
+            let before = |found: &fs::Metadata| {
+                assert!(asked.get() < stop_at);
+                deleted.set(deleted.get() + u32::from(found.is_file()));
+            };
+            let made_at = fs::metadata(&dir).unwrap();
+            let id = (made_at.dev(), made_at.ino());
+            let result = remove_dir_tree_while(&dir, id, &before, &go_on);
+            if asked.get() < stop_at {
+                result.unwrap();
+                assert!(!dir.exists());
+                // (three looks at everything in the folder, but at the folders only once more)
+                assert!(stop_at > 3 * 62, "asked {} times", asked.get());
+                return;
+            }
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+            // (it can be in a folder of a folder of the folder)
+            assert!(asked.get() < stop_at + 4, "{} after {stop_at}", asked.get());
+            assert!(all(&dir) >= made - deleted.get() as usize);
+        }
     }
 
     /// Stand in for folders on network drives that are full.
