@@ -440,7 +440,7 @@ pub struct ApprovedPrograms(#[serde(serialize_with = "savable")] Vec<Approved>);
 
 const MAX_APPROVED: usize = 256;
 
-/// JSON can't hold a path that is not UTF-8: such a program is asked about again next time.
+/// Without those whose path is not UTF-8: such a program is asked about again next time.
 fn savable<S: serde::Serializer>(programs: &[Approved], to: S) -> Result<S::Ok, S::Error> {
     to.collect_seq(programs.iter().filter(|p| p.file.path.to_str().is_some()))
 }

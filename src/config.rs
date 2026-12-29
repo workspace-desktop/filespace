@@ -98,22 +98,26 @@ where
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
-/// Paths in the saved files. JSON only has Unicode, so one with a name that isn't UTF-8 is saved as a `file://`
-/// address. With only a `PathBuf`, nothing at all would be saved then.
+/// Paths in the saved files. JSON only has Unicode, and serde makes an error of a path that isn't UTF-8, so that nothing
+/// at all is saved. Such a path is saved with `%FF` for its bytes, behind a zero, which no path can have.
 pub mod path_text {
-    use crate::fs::clipboard::{path_to_uri, uri_to_path};
+    use crate::fs::clipboard::{percent_decode, percent_encode};
     use serde::{Deserialize, Deserializer, Serializer};
     use std::borrow::Cow;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
     fn text(path: &Path) -> Cow<'_, str> {
         let text = path.to_str().map(Cow::from);
-        text.unwrap_or_else(|| path_to_uri(path).into())
+        text.unwrap_or_else(|| format!("\0{}", percent_encode(path.as_os_str().as_bytes())).into())
     }
 
     fn path(text: String) -> PathBuf {
-        let address = uri_to_path(&text).filter(|path| path.to_str().is_none());
-        address.unwrap_or_else(|| text.into())
+        match text.strip_prefix('\0') {
+            Some(bytes) => OsString::from_vec(percent_decode(bytes)).into(),
+            None => text.into(),
+        }
     }
 
     pub fn serialize<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
@@ -1160,9 +1164,19 @@ mod tests {
     #[test]
     fn paths_that_are_not_utf8_are_saved() {
         use std::os::unix::ffi::OsStrExt;
-        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/50%25 \xff\xe9/f"));
-        // (this is a name like any other)
-        let paths = [odd.clone(), "/50%25 \u{e9}".into(), "file:///x".into()];
+        let names = [
+            &b"/50%25 \xff\xe9/f"[..],
+            "/50%25 \u{e9}".as_bytes(),
+            b"a//\xff/./",
+            b"/a/\xff",
+            // (and this is a folder called `file:`)
+            b"file:///a/%FF",
+            b"file:///a/\xff",
+            b"recent://",
+            b"",
+        ];
+        let paths = names.map(|name| PathBuf::from(std::ffi::OsStr::from_bytes(name)));
+        let odd = paths[0].clone();
         let bookmark = |path: &PathBuf| Bookmark {
             path: path.clone(),
             label: None,
@@ -1187,18 +1201,36 @@ mod tests {
         save_json(&file("config"), &config).unwrap();
         save_json(&file("session"), &session).unwrap();
         let read = |name| std::fs::read(file(name)).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<UserData>(&read("user")).unwrap(),
-            user
-        );
-        assert_eq!(
-            serde_json::from_slice::<Config>(&read("config")).unwrap(),
-            config
-        );
+        let read_user: UserData = serde_json::from_slice(&read("user")).unwrap();
+        assert_eq!(read_user, user);
+        let read_config: Config = serde_json::from_slice(&read("config")).unwrap();
+        assert_eq!(read_config, config);
+        // (`==` for paths doesn't mind another "/")
+        let bookmarks = read_user.bookmarks.into_iter().map(|b| b.path).collect();
+        let rules = read_user.folder_rules.into_keys().collect();
+        let mut sorted = paths.to_vec();
+        sorted.sort();
+        for (read, saved) in [
+            (bookmarks, &paths[..]),
+            (read_user.starred, &paths),
+            (read_user.recents, &paths),
+            (read_config.hidden_places, &paths),
+            (rules, &sorted),
+        ] {
+            let read: Vec<_> = read.iter().map(|path| path.as_os_str()).collect();
+            let saved: Vec<_> = saved.iter().map(|path| path.as_os_str()).collect();
+            assert_eq!(read, saved);
+        }
         assert_eq!(
             serde_json::from_slice::<Session>(&read("session")).unwrap(),
             session
         );
+        // others are saved as before
+        let text = serde_json::to_string(&Bookmark {
+            path: "file:///a/%FF".into(),
+            label: None,
+        });
+        assert!(text.unwrap().contains(r#""file:///a/%FF""#));
     }
 
     #[test]
