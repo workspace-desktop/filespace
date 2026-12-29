@@ -279,6 +279,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
 
     const ASCII: &str = "ply\nformat ascii 1.0\ncomment made by hand\nelement vertex 4\n\
         property float x\nproperty float y\nproperty float z\nproperty uchar red\n\
@@ -357,7 +358,7 @@ mod tests {
             "element face 1",
             "element nothing 4000000000\nelement face 1",
         );
-        let t = std::time::Instant::now();
+        let t = Work::now();
         assert_eq!(parse(empty.as_bytes(), &cancel).unwrap().triangles.len(), 2);
         assert!(t.elapsed() < std::time::Duration::from_secs(1));
         assert!(parse(ASCII.as_bytes(), &AtomicBool::new(true)).is_err());

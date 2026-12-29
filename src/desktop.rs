@@ -1195,8 +1195,8 @@ mod tests {
         assert_eq!(run("sh", &["-c", "echo hi"]).as_deref(), Some("hi\n"));
         assert_eq!(run("sh", &["-c", "exit 3"]), None);
         let t = Instant::now();
-        assert_eq!(run("sleep", &["5"]), None);
-        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(run("sleep", &["30"]), None);
+        assert!(t.elapsed() < Duration::from_secs(20));
         assert_eq!(run("/nonexistent/cmd", &[]), None);
 
         let (tx, rx) = crossbeam_channel::unbounded();

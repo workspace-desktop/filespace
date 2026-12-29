@@ -349,8 +349,9 @@ pub(super) fn fit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
     use LongNames::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     fn index(names: &[&str], n: usize, minimum: usize) -> Prefixes {
         prefixes(
@@ -534,7 +535,7 @@ mod tests {
                 )
             })
             .collect();
-        let start = Instant::now();
+        let start = Work::now();
         let groups = index(&names.iter().map(String::as_str).collect::<Vec<_>>(), 3, 8);
         let elapsed = start.elapsed();
         assert_eq!(groups.len(), names.len());
