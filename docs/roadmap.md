@@ -34,4 +34,4 @@ The glass of the Workspace theme with a real blur of what is behind the window.
 
 ## Windows
 
-A version for Windows. About a third of the source files use things that only exist on Linux and other Unix systems.
+A version for Windows. More than a third of the source files use things that only exist on Linux and other Unix systems.
