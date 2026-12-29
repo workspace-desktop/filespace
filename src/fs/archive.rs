@@ -264,10 +264,12 @@ fn extract_with(
     };
     let no_program =
         |install| format!("No program to extract “{display}” was found (install {install})");
-    let incomplete = |archive: &Path| {
+    let name = |archive: &Path| {
         let name = archive.file_name().unwrap_or_default();
-        format!("“{}” is not complete", name.to_string_lossy())
+        name.to_string_lossy().into_owned()
     };
+    let incomplete = |archive: &Path| format!("“{}” is not complete", name(archive));
+    let damaged = |archive: &Path| format!("“{}” is damaged", name(archive));
     let failed = |e: io::Error| {
         // (only the functions in here say this)
         if e.kind() == ErrorKind::Interrupted {
@@ -343,13 +345,16 @@ fn extract_with(
             let program = comp_tool(&tools, comp).ok_or_else(|| no_program(name))?;
             let mut args = vec![s("-t")];
             if comp == Comp::Zst {
-                // (a window that is too large for the others is no damage)
-                args.extend([s("-q"), s("--long=31")]);
+                args.push(s("-q"));
             }
             let test = Plan::new(program, &args).stdin(&inside(file));
             run_tool(&test, cancel).map_err(|e| match e {
                 ToolErr::Canceled => CANCELED.into(),
                 ToolErr::NotRun(e) => e,
+                // (none of them unpacks one of zstd that needs more than 128 MB)
+                ToolErr::Unsupported(e) | ToolErr::Failed(e) if e.contains(TOO_MUCH) => {
+                    format!("“{display}” could not be extracted: {e}")
+                }
                 ToolErr::Unsupported(e) | ToolErr::Failed(e) => {
                     let or = match e.contains(BEHIND) {
                         true => ", or something else is behind it",
@@ -400,10 +405,12 @@ fn extract_with(
             }
             let check = WriteCheck::start(&out).map_err(failed)?;
             run(kind)?;
-            // If a RAR ends where another file could start, unrar doesn't mention that.
             for rar in files.iter().chain(files.is_empty().then_some(file)) {
-                if kind == Kind::Rar && rar_is_cut(rar, cancel).map_err(failed)? {
-                    return Err(incomplete(archive));
+                match (kind == Kind::Rar).then(|| rar_fault(rar, cancel)) {
+                    None | Some(Ok(None)) => {}
+                    Some(Ok(Some(RarFault::Cut))) => return Err(incomplete(archive)),
+                    Some(Ok(Some(RarFault::Damaged))) => return Err(damaged(archive)),
+                    Some(Err(e)) => return Err(failed(e)),
                 }
             }
             // The lists of files in an image don't all have to have the same ones.
@@ -1008,11 +1015,28 @@ fn rar_number(header: &mut &[u8]) -> Option<u64> {
     Some(bits.fold(0, |n, bits| n << 7 | bits))
 }
 
-/// Whether the header that ends every RAR 5 is missing. The older ones don't all have one, so they are never cut.
-fn rar_is_cut(rar: &File, cancel: &AtomicBool) -> io::Result<bool> {
-    let Some(start) = start_of_rar5(rar)? else {
-        return Ok(false);
-    };
+/// What the programs don't mention about a RAR.
+#[derive(Debug, PartialEq)]
+enum RarFault {
+    Cut,
+    /// A file is left out, or all that follow.
+    Damaged,
+}
+
+/// What is wrong with a RAR that a program could extract.
+fn rar_fault(rar: &File, cancel: &AtomicBool) -> io::Result<Option<RarFault>> {
+    Ok(match start_of_rar(rar)? {
+        Some((start, true)) => rar_is_cut(rar, start, cancel)?.then_some(RarFault::Cut),
+        Some((start, false)) => match old_rar_is_whole(rar, start, cancel) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Some(RarFault::Cut),
+            whole => (!whole?).then_some(RarFault::Damaged),
+        },
+        None => None,
+    })
+}
+
+/// Whether the header that ends every RAR 5 is missing. This one starts at `start`.
+fn rar_is_cut(rar: &File, start: u64, cancel: &AtomicBool) -> io::Result<bool> {
     // One header follows the other, each with its data.
     let mut at = start + 8;
     while !cancel.load(Ordering::Relaxed) {
@@ -1028,22 +1052,113 @@ fn rar_is_cut(rar: &File, cancel: &AtomicBool) -> io::Result<bool> {
     Err(ErrorKind::Interrupted.into())
 }
 
-/// Where a RAR 5 begins in this file, if that is the first RAR in there. Something can be in front of it, for example a
+/// Whether the headers of the older RAR at `start` are as they were written, or [`ErrorKind::UnexpectedEof`] if it ends
+/// too early. If the kind of one is damaged, unrar can take it for one that has no checksum, and 7-Zip can take a damaged
+/// one for the end. (They don't all have a header at the end, so nobody can tell if one is cut between two files.)
+fn old_rar_is_whole(rar: &File, start: u64, cancel: &AtomicBool) -> io::Result<bool> {
+    const MAIN: u8 = 0x73;
+    const FILE: u8 = 0x74;
+    const END: u8 = 0x7b;
+    let len = rar.metadata()?.len();
+    let mut at = start + 7;
+    while at < len {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        let mut header = vec![0; 7];
+        rar.read_exact_at(&mut header, at)?;
+        let size = u16::from_le_bytes([header[5], header[6]]);
+        if size < 7 {
+            return Ok(false);
+        }
+        header.resize(size.into(), 0);
+        rar.read_exact_at(&mut header, at)?;
+        let (kind, flags) = (header[2], u16::from_le_bytes([header[3], header[4]]));
+        let has_sum_of = |kind: u8, flags: u16| {
+            let mut crc = flate2::Crc::new();
+            for part in [&[kind][..], &flags.to_le_bytes(), &header[5..]] {
+                crc.update(part);
+            }
+            crc.sum().to_le_bytes()[..2] == header[..2]
+        };
+        // The sum leaves out a comment that is in a header. unrar doesn't compare that of some old kinds either, and
+        // the last header can be empty.
+        let may_differ = match kind {
+            MAIN | 0x75..=0x77 | 0x79 => true,
+            FILE => flags & 8 != 0,
+            END => flags & 4 != 0,
+            _ => false,
+        };
+        let was_file = || has_sum_of(FILE, flags & !8);
+        if !has_sum_of(kind, flags) && (!may_differ || was_file()) {
+            return Ok(false);
+        }
+        // (0x80: the others are encrypted)
+        if kind == END || kind == MAIN && flags & 0x80 != 0 {
+            return Ok(true);
+        }
+        let number = |at: usize| {
+            let bytes = header.get(at..).and_then(|bytes| bytes.first_chunk());
+            bytes.map(|bytes| u64::from(u32::from_le_bytes(*bytes)))
+        };
+        let data = match kind {
+            FILE | 0x7a if flags & 0x100 != 0 => number(7)
+                .zip(number(32))
+                .map(|(low, high)| high << 32 | low),
+            FILE | 0x77 | 0x78 | 0x7a => number(7),
+            MAIN | 0x75 | 0x76 | 0x79 => Some(0),
+            _ if flags & 0x8000 != 0 => number(7),
+            _ => Some(0),
+        };
+        let Some(data) = data else {
+            return Ok(false);
+        };
+        at = at.saturating_add(u64::from(size)).saturating_add(data);
+    }
+    match at > len {
+        true => Err(ErrorKind::UnexpectedEof.into()),
+        false => Ok(true),
+    }
+}
+
+/// Where the first RAR in this file begins, and whether it is a RAR 5. Something can be in front of it, for example a
 /// program that extracts it, and unrar looks for it as far as this.
-fn start_of_rar5(rar: &File) -> io::Result<Option<u64>> {
+fn start_of_rar(rar: &File) -> io::Result<Option<(u64, bool)>> {
     let len = rar.metadata()?.len();
     for most in [8, 4 << 20] {
         let mut start = vec![0; len.min(most) as usize];
         rar.read_exact_at(&mut start, 0)?;
-        let mut marks = start.windows(8).enumerate();
-        if let Some((at, mark)) = marks.find(|(_, mark)| {
-            // (the second one is from the older ones)
-            mark == b"Rar!\x1a\x07\x01\0" || mark.starts_with(b"Rar!\x1a\x07\0")
-        }) {
-            return Ok((mark[6] == 1).then_some(at as u64));
+        for at in 0..start.len() {
+            let rest = &start[at..];
+            // (That program can have the mark in it, too. Then it isn't followed by what an archive starts with.)
+            if let Some(header) = rest.strip_prefix(b"Rar!\x1a\x07\x01\0")
+                && (at == 0 || is_rar5_header(header))
+            {
+                return Ok(Some((at as u64, true)));
+            }
+            if let Some(header) = rest.strip_prefix(b"Rar!\x1a\x07\0")
+                && (at == 0 || header.get(2) == Some(&0x73))
+            {
+                return Ok(Some((at as u64, false)));
+            }
         }
     }
     Ok(None)
+}
+
+/// Whether a header of RAR 5 with the right checksum is here.
+fn is_rar5_header(bytes: &[u8]) -> bool {
+    let Some((sum, header)) = bytes.split_first_chunk() else {
+        return false;
+    };
+    let mut rest = header;
+    let size = rar_number(&mut rest).and_then(|size| usize::try_from(size).ok());
+    let end = size.and_then(|size| size.checked_add(header.len() - rest.len()));
+    let mut crc = flate2::Crc::new();
+    end.and_then(|end| header.get(..end)).is_some_and(|header| {
+        crc.update(header);
+        crc.sum() == u32::from_le_bytes(*sum)
+    })
 }
 
 /// The kind of this header of RAR 5, and how long it is with its data.
@@ -2172,6 +2287,9 @@ const NOT_AN_ARCHIVE: &[&str] = &[
 /// other, and if the beginning of one is damaged, they take it for something else. The programs that extract a tar don't
 /// always miss the rest.
 const BEHIND: &str = "trailing garbage";
+
+/// What zstd says about a file for which it would need too much memory. That is no damage.
+const TOO_MUCH: &str = "too much memory";
 
 /// Did the tool fail only because it cannot open the archive's format? For bsdtar (which
 /// refuses unsafe members where its fallbacks would not) only the archive-open failure counts,
@@ -3554,7 +3672,8 @@ mod tests {
         };
         let is_cut = |rar: &[u8], cancel| {
             fs::write(&x, rar).unwrap();
-            rar_is_cut(&File::open(&x).unwrap(), &AtomicBool::new(cancel))
+            let fault = rar_fault(&File::open(&x).unwrap(), &AtomicBool::new(cancel));
+            fault.map(|fault| fault == Some(RarFault::Cut))
         };
         for rar in [REAL_RAR, SINGLE_RARS[0], SINGLE_RARS[1]] {
             // (unrar notices if only the last byte is missing)
@@ -3586,14 +3705,23 @@ mod tests {
             let is_cut = e.is_some_and(|e| e.starts_with(expected));
             assert_eq!(is_cut, cut.is_some(), "{cut:?}");
         }
-        // Something can be in front of it. unrar takes the first one that it finds.
-        for front in [&[0; 8][..], &[b'x'; 100_000]] {
+        // Something can be in front of it. unrar takes the first one that it finds. (Only the newer ones go on if that
+        // is none.)
+        let no_rar = |mark: &str, more| [mark.as_bytes(), &[more; 50]].concat();
+        for (front, for_all) in [
+            (&[0; 8][..], true),
+            (&[b'x'; 100_000], true),
+            (&no_rar("xRar!\x1a\x07\x01\0", 0xff), false),
+            (&no_rar("xRar!\x1a\x07\x01\0", 0), false),
+            (&no_rar("xRar!\x1a\x07\0", 0), false),
+        ] {
             let behind = |rar| [front, rar].concat();
             assert_eq!(is_cut(&behind(REAL_RAR), false).ok(), Some(false));
             assert_eq!(is_cut(&behind(&REAL_RAR[..68]), false).ok(), Some(true));
             let older = [RAR_OF_TWO[1], &REAL_RAR[..68]].concat();
             assert_eq!(is_cut(&behind(&older), false).ok(), Some(false));
-            for tools in [Some(&unrar), real.last()].into_iter().flatten() {
+            let real = real.last().filter(|_| for_all);
+            for tools in [Some(&unrar), real].into_iter().flatten() {
                 if tools.can_extract(&x) {
                     assert_eq!(extract(tools, &x, &behind(REAL_RAR)), Ok(()));
                     let e = extract(tools, &x, &behind(&REAL_RAR[..68]));
@@ -3601,11 +3729,144 @@ mod tests {
                 }
             }
         }
-        // A RAR 4 can end like this and be whole.
-        assert!(!is_cut(&RAR_OF_TWO[1][..62], false).unwrap());
         // the next headers are encrypted
         assert!(!is_cut(&[&REAL_RAR[..8], b"\0\0\0\0\x21\x04\0"].concat(), false).unwrap());
         assert!(is_cut(REAL_RAR, true).is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// If one bit of the kind of a header is wrong in the older format, unrar leaves out that file and says "All OK".
+    #[test]
+    fn a_damaged_header_in_an_older_rar_is_an_error() {
+        let (d, no) = (tmpdir("old-rar"), AtomicBool::new(false));
+        let [out, x] = ["out", "x.rar"].map(|name| d.join(name));
+        fs::create_dir(&out).unwrap();
+        // (`wrong`: what is wrong about its checksum)
+        let block = |kind: u8, flags: u16, more: &[u8], wrong: u8| {
+            let size = 7 + more.len() as u16;
+            let [flags, size] = [flags, size].map(u16::to_le_bytes);
+            let header = [&[kind][..], &flags, &size, more].concat();
+            let mut crc = flate2::Crc::new();
+            crc.update(&header);
+            let sum = crc.sum().to_le_bytes();
+            [&[sum[0] ^ wrong, sum[1]], &header[..]].concat()
+        };
+        let main = |flags| [b"Rar!\x1a\x07\0", &block(0x73, flags, &[0; 6], 0)[..]].concat();
+        // (that it is by Unix, its checksum, date, version, that it is stored, and its mode)
+        let about = |name: &str, high: &[u8]| {
+            let mut crc = flate2::Crc::new();
+            crc.update(name.as_bytes());
+            let (size, sum) = ((name.len() as u32).to_le_bytes(), crc.sum().to_le_bytes());
+            let more = b"\0\0\x30\x5d\x14\x30";
+            let (len, mode) = ([name.len() as u8, 0], [0xa4, 0x81, 0, 0]);
+            let parts = [&size, &size, &[3][..], &sum, more, &len, &mode, high];
+            [&parts.concat(), name.as_bytes()].concat()
+        };
+        let file =
+            |name: &str| [&block(0x74, 0x8000, &about(name, b""), 0), name.as_bytes()].concat();
+        let (one, two, end) = (file("one"), file("two"), block(0x7b, 0x4000, b"", 0));
+        let whole = [&main(0), &one, &two, &end[..]].concat();
+        let fault = |rar: &[u8]| {
+            fs::write(&x, rar).unwrap();
+            rar_fault(&File::open(&x).unwrap(), &no).unwrap()
+        };
+
+        let old_with = |more: &[&[u8]]| [&main(0), &one, &more.concat(), &two, &end[..]].concat();
+        // Some kinds have a sum of only the beginning, or of more than is there.
+        let odd = [0x75, 0x76, 0x79].map(|kind| block(kind, 0x8000, b"comment", 1));
+        let owner = [&block(0x77, 0, b"\x03\0\0\0\x01\x01", 1), &b"own"[..]].concat();
+        let comment = [&block(0x74, 0x8008, &about("three", b""), 1), &b"three"[..]].concat();
+        let unknown = [&block(0x99, 0xc000, b"\x04\0\0\0", 0), &b"what"[..]].concat();
+        let is_large = [
+            &block(0x74, 0x8100, &about("four", &[0; 8]), 0),
+            &b"four"[..],
+        ]
+        .concat();
+        for rar in [
+            &whole,
+            &old_with(&[&odd.concat(), &owner, &comment, &unknown, &is_large]),
+            // Not all have an end, or it is one of a volume that was made from the others.
+            &whole[..whole.len() - 7],
+            &[&whole[..whole.len() - 7], b"\0\0\x7b\x04\x40\x07\0"].concat(),
+            &[&whole, &b"something else"[..]].concat(),
+            // (with a comment)
+            &[b"Rar!\x1a\x07\0", &block(0x73, 2, b"comment", 1)[..], &one].concat(),
+            // (the next headers are encrypted)
+            &[&main(0x80)[..], b"something else"].concat(),
+            // (unrar can't notice either that a file is missing at the end)
+            &whole[..whole.len() - 7 - two.len()],
+        ] {
+            assert_eq!(fault(rar), None, "{rar:?}");
+        }
+        let headers = [0, one.len()].map(|at| main(0).len() + at);
+        for at in headers.iter().flat_map(|at| *at..at + one.len() - 3) {
+            for bit in 0..8 {
+                let mut rar = whole.clone();
+                rar[at] ^= 1 << bit;
+                // (if its size is wrong, it can seem to be longer than the rest)
+                let is_size = headers
+                    .iter()
+                    .any(|start| [5, 6].contains(&(at - start.min(&at))));
+                let found = fault(&rar);
+                let is_right = found == Some(RarFault::Damaged) || is_size && found.is_some();
+                assert!(is_right, "{bit} at {at}: {found:?}");
+            }
+        }
+        for rar in [
+            old_with(&[&block(0x7a, 0x8000, &about("CMT", b""), 1), b"CMT"]),
+            old_with(&[&block(0x78, 0x8000, b"", 0)]),
+            old_with(&[b"\0\0\x76\0\0\0\0"]),
+        ] {
+            assert_eq!(fault(&rar), Some(RarFault::Damaged), "{rar:?}");
+        }
+        // Only at the end of a file nobody can tell that something is missing.
+        for there in 8..whole.len() {
+            let ends = [main(0).len(), headers[1], headers[1] + two.len()];
+            let cut = (!ends.contains(&there)).then_some(RarFault::Cut);
+            assert_eq!(fault(&whole[..there]), cut, "{there}");
+        }
+        // behind a file of more than 4 GB
+        let mut large = about("one", b"\x01\0\0\0\x01\0\0\0");
+        large[..8].fill(0);
+        let large = [main(0), block(0x74, 0x8100, &large, 0)].concat();
+        for (wrong, expected) in [(0, None), (1, Some(RarFault::Damaged))] {
+            fs::write(&x, &large).unwrap();
+            let rar = File::options().read(true).write(true).open(&x).unwrap();
+            let next = block(0x7b, 0x4000, b"", wrong);
+            rar.write_all_at(&next, large.len() as u64 + (1 << 32))
+                .unwrap();
+            assert_eq!(rar_fault(&rar, &no).unwrap(), expected);
+            assert!(rar_fault(&rar, &AtomicBool::new(true)).is_err());
+        }
+
+        let mut damaged = whole.clone();
+        damaged[headers[1] + 2] ^= 2;
+        let unrar = Tools {
+            unrar: program(&d, "unrar", &format!("{UNRAR}touch file")),
+            ..Default::default()
+        };
+        for tools in [
+            unrar,
+            only_of(&for_rar(), "unrar"),
+            only_of(&for_rar(), "7z"),
+        ] {
+            if !tools.can_extract(&x) {
+                continue;
+            }
+            for (rar, is_whole) in [(&whole, true), (&damaged, false)] {
+                fs::write(&x, rar).unwrap();
+                let got = extract_with(&tools, &x, &out, &no);
+                if is_whole {
+                    let got = got.unwrap();
+                    assert!(got.is_file() || names(&got) == ["one", "two"]);
+                    let removed = fs::remove_dir_all(&got).or_else(|_| fs::remove_file(&got));
+                    removed.unwrap();
+                } else {
+                    assert_eq!(got, Err("“x.rar” is damaged".into()));
+                }
+                assert!(names(&out).is_empty());
+            }
+        }
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -6337,7 +6598,8 @@ mod tests {
             write("large.tar.zst", &large);
             if tools.zstd.is_some() {
                 let e = extract(&tools, "large.tar.zst", &no).unwrap_err();
-                assert!(e.contains("memory") && !e.contains("damaged"), "{e}");
+                let start = "“large.tar.zst” could not be extracted: zstd: ";
+                assert!(e.starts_with(start) && e.contains("memory"), "{e}");
             }
         }
         // (the first two bytes from gzip can also start the name of a file)

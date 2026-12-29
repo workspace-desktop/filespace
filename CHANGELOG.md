@@ -117,6 +117,9 @@ First public version (0.1.0), not yet tagged.
 - A RAR archive that is cut off exactly between two files is an error. `unrar` extracted the first
   ones and said that all was well. (Not in the older format, RAR 4, which doesn't always say where
   it ends.)
+- A RAR archive in that older format is an error if what it says about one of its files is damaged.
+  `unrar` could leave out that file, and 7-Zip that one and all behind it, and both said that all
+  was well.
 - A disc image (`.iso`) is extracted with all of its files and links, or there is an error. `bsdtar`
   doesn't read UDF: from most images of Windows, only a note came out, and from some others a file of
   more than 4 GB without its end. 7-Zip makes empty files of the links in many. Nothing said so.
