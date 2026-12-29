@@ -891,23 +891,29 @@ fn old_rar_is_whole(rar: &File, start: u64, cancel: &AtomicBool) -> io::Result<b
         header.resize(size.into(), 0);
         rar.read_exact_at(&mut header, at)?;
         let (kind, flags) = (header[2], u16::from_le_bytes([header[3], header[4]]));
-        let has_sum_of = |kind: u8, flags: u16| {
-            let mut crc = flate2::Crc::new();
-            for part in [&[kind][..], &flags.to_le_bytes(), &header[5..]] {
-                crc.update(part);
-            }
-            crc.sum().to_le_bytes()[..2] == header[..2]
+        let has_sum_of = |kind: u8| {
+            // (that of a file only goes to the end of its name if a comment follows, as in RAR 2)
+            let end = match kind == FILE && flags & 8 != 0 {
+                true => {
+                    let name = header.get(26..28).map_or(0, zip_number);
+                    32 + u64::from(flags & 0x100 != 0) * 8 + name
+                }
+                false => size.into(),
+            };
+            header.get(3..end as usize).is_some_and(|rest| {
+                let mut crc = flate2::Crc::new();
+                crc.update(&[kind]);
+                crc.update(rest);
+                crc.sum().to_le_bytes()[..2] == header[..2]
+            })
         };
-        // The sum leaves out a comment that is in a header. unrar doesn't compare that of some old kinds either, and
-        // the last header can be empty.
+        // unrar doesn't compare that of some old kinds, or not all of it, and the last header can be empty.
         let may_differ = match kind {
             MAIN | 0x75..=0x77 | 0x79 => true,
-            FILE => flags & 8 != 0,
             END => flags & 4 != 0,
             _ => false,
         };
-        let was_file = || has_sum_of(FILE, flags & !8);
-        if !has_sum_of(kind, flags) && (!may_differ || was_file()) {
+        if !has_sum_of(kind) && (!may_differ || has_sum_of(FILE)) {
             return Ok(false);
         }
         // (0x80: the others are encrypted)
@@ -3551,16 +3557,17 @@ mod tests {
         let (d, no) = (tmpdir("old-rar"), AtomicBool::new(false));
         let [out, x] = ["out", "x.rar"].map(|name| d.join(name));
         fs::create_dir(&out).unwrap();
-        // (`wrong`: what is wrong about its checksum)
-        let block = |kind: u8, flags: u16, more: &[u8], wrong: u8| {
-            let size = 7 + more.len() as u16;
+        // (`note` isn't in the checksum, and `wrong` is what is wrong about that)
+        let block_with = |kind: u8, flags: u16, more: &[u8], note: &[u8], wrong: u8| {
+            let size = (7 + more.len() + note.len()) as u16;
             let [flags, size] = [flags, size].map(u16::to_le_bytes);
             let header = [&[kind][..], &flags, &size, more].concat();
             let mut crc = flate2::Crc::new();
             crc.update(&header);
             let sum = crc.sum().to_le_bytes();
-            [&[sum[0] ^ wrong, sum[1]], &header[..]].concat()
+            [&[sum[0] ^ wrong, sum[1]], &header[..], note].concat()
         };
+        let block = |kind, flags, more: &[u8], wrong| block_with(kind, flags, more, b"", wrong);
         let main = |flags| [b"Rar!\x1a\x07\0", &block(0x73, flags, &[0; 6], 0)[..]].concat();
         // (that it is by Unix, its checksum, date, version, that it is stored, and its mode)
         let about = |name: &str, high: &[u8]| {
@@ -3585,7 +3592,11 @@ mod tests {
         // Some kinds have a sum of only the beginning, or of more than is there.
         let odd = [0x75, 0x76, 0x79].map(|kind| block(kind, 0x8000, b"comment", 1));
         let owner = [&block(0x77, 0, b"\x03\0\0\0\x01\x01", 1), &b"own"[..]].concat();
-        let comment = [&block(0x74, 0x8008, &about("three", b""), 1), &b"three"[..]].concat();
+        let with_note = |name: &str, flags: u16, high: &[u8]| {
+            let header = block_with(0x74, 0x8008 | flags, &about(name, high), b"a note", 0);
+            [&header, name.as_bytes()].concat()
+        };
+        let notes = [with_note("five", 0, b""), with_note("six", 0x100, &[0; 8])].concat();
         let unknown = [&block(0x99, 0xc000, b"\x04\0\0\0", 0), &b"what"[..]].concat();
         let is_large = [
             &block(0x74, 0x8100, &about("four", &[0; 8]), 0),
@@ -3594,7 +3605,7 @@ mod tests {
         .concat();
         for rar in [
             &whole,
-            &old_with(&[&odd.concat(), &owner, &comment, &unknown, &is_large]),
+            &old_with(&[&odd.concat(), &owner, &notes, &unknown, &is_large]),
             // Not all have an end, or it is one of a volume that was made from the others.
             &whole[..whole.len() - 7],
             &[&whole[..whole.len() - 7], b"\0\0\x7b\x04\x40\x07\0"].concat(),
@@ -3609,23 +3620,27 @@ mod tests {
             assert_eq!(fault(rar), None, "{rar:?}");
         }
         let headers = [0, one.len()].map(|at| main(0).len() + at);
-        for at in headers.iter().flat_map(|at| *at..at + one.len() - 3) {
-            for bit in 0..8 {
-                let mut rar = whole.clone();
-                rar[at] ^= 1 << bit;
-                // (if its size is wrong, it can seem to be longer than the rest)
-                let is_size = headers
-                    .iter()
-                    .any(|start| [5, 6].contains(&(at - start.min(&at))));
-                let found = fault(&rar);
-                let is_right = found == Some(RarFault::Damaged) || is_size && found.is_some();
-                assert!(is_right, "{bit} at {at}: {found:?}");
+        let noted = with_note("three", 0, b"");
+        let has_note = [&main(0), &one, &noted, &end[..]].concat();
+        for (rar, last) in [(&whole, two.len() - 3), (&has_note, noted.len() - 5 - 6)] {
+            for (start, len) in [(headers[0], one.len() - 3), (headers[1], last)] {
+                for (at, bit) in (0..len * 8).map(|bit| (bit / 8, bit % 8)) {
+                    let mut rar = rar.clone();
+                    rar[start + at] ^= 1 << bit;
+                    let found = fault(&rar);
+                    // (if its size is wrong, it can seem to be longer than the rest)
+                    let is_longer = found == Some(RarFault::Cut) && [5, 6].contains(&at);
+                    let is_right = found == Some(RarFault::Damaged) || is_longer;
+                    assert!(is_right, "{bit} at {at} of {start}: {found:?}");
+                }
             }
         }
         for rar in [
             old_with(&[&block(0x7a, 0x8000, &about("CMT", b""), 1), b"CMT"]),
             old_with(&[&block(0x78, 0x8000, b"", 0)]),
             old_with(&[b"\0\0\x76\0\0\0\0"]),
+            // (too short for a name)
+            old_with(&[&block(0x74, 0x8008, b"\0\0\0\0", 0)]),
         ] {
             assert_eq!(fault(&rar), Some(RarFault::Damaged), "{rar:?}");
         }
