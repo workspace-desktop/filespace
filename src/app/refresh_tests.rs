@@ -95,6 +95,67 @@ fn typing_while_a_free_placement_folder_shrinks() {
     }
 }
 
+/// `cockpit --select FILE…`: each file is selected in the folder that it is in.
+#[test]
+fn files_are_selected_at_the_start() {
+    const PROFILE: &str = "COCKPIT_TEST_SELECT_AT_START";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::files_are_selected_at_the_start",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let [one, two] = ["one", "two"].map(|name| profile.join(name));
+    for dir in [&one, &two] {
+        fs::create_dir(dir).unwrap();
+        for name in ["a", "b", "c"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+    }
+    let files = [
+        one.join("c"),
+        two.join("b"),
+        one.join("b"),
+        one.join("gone"),
+    ];
+    let args = [
+        &["--select".into()],
+        &files.clone().map(PathBuf::into_os_string)[..],
+    ];
+    let start = crate::launch_args::Start::new(args.concat().into_iter());
+    assert_eq!(start.folder.as_ref(), Some(&one));
+    let mut app = CockpitApp::new_with_context(egui::Context::default(), start.folder, false);
+    app.select_at_start(start.select);
+    until(&mut app, |a| {
+        a.ws.all_tabs().all(|t| t.pending_select.is_empty())
+    });
+    let tabs: Vec<_> = app.ws.all_tabs().collect();
+    assert_eq!(tabs.len(), 2);
+    assert_eq!(app.ws.tab().location, one, "the folder of the first one");
+    for (tab, dir, selected) in [(tabs[0], &one, &[0, 2][..]), (tabs[1], &two, &[1])] {
+        assert_eq!(&tab.location, dir);
+        let selected: Vec<_> = selected.iter().map(|n| files[*n].clone()).collect();
+        assert_eq!(tab.cursor.as_ref(), Some(&selected[0]));
+        assert_eq!(tab.selection, selected.into_iter().collect());
+        assert!(tab.scroll_to_cursor);
+    }
+}
+
 /// Themes of the Workspace desktop in the whole window.
 #[test]
 fn borders_are_where_a_theme_has_them() {

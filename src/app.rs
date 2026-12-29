@@ -142,6 +142,26 @@ impl CockpitApp {
         self.actions.push(Action::OpenWeb(address));
     }
 
+    /// Select these files, each in a tab with the folder that it is in. The one of the first file is open already, and
+    /// still being read.
+    pub fn select_at_start(&mut self, files: Vec<PathBuf>) {
+        let mut last = self.ws.tab().id;
+        for file in files {
+            let Some(folder) = file.parent() else {
+                continue;
+            };
+            let open = self.ws.all_tabs().find(|t| t.location == folder);
+            let tab = match open.map(|t| t.id) {
+                Some(tab) => Some(tab),
+                None => self.navigate(Some(last), folder.into(), Destination::BackgroundTab),
+            };
+            if let Some(tab) = tab.and_then(|tab| self.tab_mut(tab)) {
+                last = tab.id;
+                tab.pending_select.push(file);
+            }
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
         let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
         app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
