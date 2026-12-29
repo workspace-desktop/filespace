@@ -123,15 +123,20 @@ fn files_are_selected_at_the_start() {
     let [one, two] = ["one", "two"].map(|name| profile.join(name));
     for dir in [&one, &two] {
         fs::create_dir(dir).unwrap();
-        for name in ["a", "b", "c"] {
+        for name in ["a", "b", "c", ".hidden"] {
             fs::write(dir.join(name), "x").unwrap();
         }
     }
     let files = [
         one.join("c"),
+        two.join(".hidden"),
         two.join("b"),
         one.join("b"),
         one.join("gone"),
+        // (these aren't folders)
+        two.join("a/b"),
+        profile.join("gone/b"),
+        profile.join("gone/c"),
     ];
     let args = [
         &["--select".into()],
@@ -147,13 +152,21 @@ fn files_are_selected_at_the_start() {
     let tabs: Vec<_> = app.ws.all_tabs().collect();
     assert_eq!(tabs.len(), 2);
     assert_eq!(app.ws.tab().location, one, "the folder of the first one");
-    for (tab, dir, selected) in [(tabs[0], &one, &[0, 2][..]), (tabs[1], &two, &[1])] {
+    for (tab, dir, selected) in [(tabs[0], &one, &[0, 3][..]), (tabs[1], &two, &[2, 1])] {
         assert_eq!(&tab.location, dir);
         let selected: Vec<_> = selected.iter().map(|n| files[*n].clone()).collect();
+        // (it is on one that is shown)
         assert_eq!(tab.cursor.as_ref(), Some(&selected[0]));
         assert_eq!(tab.selection, selected.into_iter().collect());
         assert!(tab.scroll_to_cursor);
     }
+    let said: Vec<_> = app.toasts.iter().map(|t| t.text.clone()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    let error = format!(
+        "Cannot open {}: it is not a folder",
+        two.join("a").display()
+    );
+    assert_eq!(said[0], error);
 }
 
 /// Themes of the Workspace desktop in the whole window.

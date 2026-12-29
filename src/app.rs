@@ -145,19 +145,30 @@ impl CockpitApp {
     /// Select these files, each in a tab with the folder that it is in. The one of the first file is open already, and
     /// still being read.
     pub fn select_at_start(&mut self, files: Vec<PathBuf>) {
-        let mut last = self.ws.tab().id;
+        let mut folders: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
         for file in files {
-            let Some(folder) = file.parent() else {
-                continue;
-            };
-            let open = self.ws.all_tabs().find(|t| t.location == folder);
-            let tab = match open.map(|t| t.id) {
-                Some(tab) => Some(tab),
-                None => self.navigate(Some(last), folder.into(), Destination::BackgroundTab),
+            let folder = file.parent().unwrap_or(&file);
+            match folders.iter_mut().find(|(known, _)| known == folder) {
+                Some((_, files)) => files.push(file),
+                None => folders.push((folder.into(), vec![file])),
+            }
+        }
+        let paths: Vec<_> = folders.iter().map(|(folder, _)| folder.clone()).collect();
+        let mut last = self.ws.tab().id;
+        for ((folder, files), is_dir) in folders.into_iter().zip(probe_dirs(&paths)) {
+            let is_open = self.ws.tab().location == folder;
+            let tab = match is_dir {
+                _ if is_open => Some(last),
+                Ok(true) => self.navigate(Some(last), folder, Destination::BackgroundTab),
+                not => {
+                    let why = not.err().unwrap_or("it is not a folder".into());
+                    self.toast_err(format!("Cannot open {}: {why}", folder.display()));
+                    None
+                }
             };
             if let Some(tab) = tab.and_then(|tab| self.tab_mut(tab)) {
                 last = tab.id;
-                tab.pending_select.push(file);
+                tab.pending_select = files;
             }
         }
     }
@@ -2155,12 +2166,18 @@ impl CockpitApp {
                         t.cursor_hint = old_cursor_index;
                     }
                     if !t.pending_select.is_empty() {
-                        let found: Vec<PathBuf> = t
+                        let mut found: Vec<PathBuf> = t
                             .pending_select
                             .iter()
                             .filter(|p| present.contains(p.as_path()))
                             .cloned()
                             .collect();
+                        // the cursor goes to the first one, and has to be on one that is shown
+                        if !self.cfg.show_hidden {
+                            let hidden = t.listing.entries.iter().filter(|e| e.hidden);
+                            let hidden: HashSet<_> = hidden.map(|e| &e.path).collect();
+                            found.sort_by_key(|p| hidden.contains(p));
+                        }
                         if !found.is_empty() {
                             t.selection = found.iter().cloned().collect();
                             t.cursor = Some(found[0].clone());
