@@ -142,6 +142,56 @@ impl CockpitApp {
         self.actions.push(Action::OpenWeb(address));
     }
 
+    /// Select these files, each in a tab with the folder that it is in. The one of the first file is open already, and
+    /// still being read.
+    pub fn select_at_start(&mut self, mut files: Vec<PathBuf>) {
+        // (which folder a ".." means isn't known if the one before it isn't there)
+        let mut unknown = Vec::new();
+        files.retain(|file| match crate::launch_args::split_after_dots(file) {
+            Some([folder, _]) if unknown.contains(&folder) => false,
+            Some([folder, _]) => {
+                unknown.push(folder);
+                false
+            }
+            None => true,
+        });
+        for folder in unknown {
+            let why = "it isn't there, or doesn't respond";
+            self.toast_err(format!("Cannot open {}: {why}", folder.display()));
+        }
+        let mut folders: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+        for file in files {
+            let folder = file.parent().unwrap_or(&file);
+            match folders.iter_mut().find(|(known, _)| known == folder) {
+                Some((_, files)) => files.push(file),
+                None => folders.push((folder.into(), vec![file])),
+            }
+        }
+        let paths: Vec<_> = folders.iter().map(|(folder, _)| folder.clone()).collect();
+        for ((folder, files), is_dir) in folders.into_iter().zip(probe_dirs(&paths)) {
+            if self.ws.tab().location == folder {
+                let tab = self.ws.tab_mut();
+                (tab.pending_select, tab.reveal) = (files, true);
+                continue;
+            }
+            let why = match is_dir {
+                Ok(true) => {
+                    // (not with `navigate`: if this is a file by now, it is an error in the tab)
+                    let prefs = self.prefs_for_new_location(&folder, Some(self.ws.tab().id));
+                    let mut tab = Tab::new(folder, prefs);
+                    (tab.pending_select, tab.reveal) = (files, true);
+                    let id = tab.id;
+                    self.ws.focused_panel_mut().tabs.push(tab);
+                    self.load_tab(id);
+                    continue;
+                }
+                Ok(false) => "it is not a folder".into(),
+                Err(why) => why,
+            };
+            self.toast_err(format!("Cannot open {}: {why}", folder.display()));
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> CockpitApp {
         let mut app = Self::new_with_context(cc.egui_ctx.clone(), start, true);
         app.native_dnd = crate::native_dnd::NativeDnd::new(cc);
@@ -2134,13 +2184,24 @@ impl CockpitApp {
                         t.cursor = None;
                         t.cursor_hint = old_cursor_index;
                     }
+                    if t.reveal && !t.pending_select.is_empty() && !t.selection.is_empty() {
+                        // (the user has selected something else meanwhile)
+                        t.pending_select.clear();
+                        t.reveal = false;
+                    }
                     if !t.pending_select.is_empty() {
-                        let found: Vec<PathBuf> = t
+                        let mut found: Vec<PathBuf> = t
                             .pending_select
                             .iter()
                             .filter(|p| present.contains(p.as_path()))
                             .cloned()
                             .collect();
+                        // the cursor goes to the first one, and has to be on one that is shown
+                        if !self.cfg.show_hidden {
+                            let hidden = t.listing.entries.iter().filter(|e| e.hidden);
+                            let hidden: HashSet<_> = hidden.map(|e| &e.path).collect();
+                            found.sort_by_key(|p| hidden.contains(p));
+                        }
                         if !found.is_empty() {
                             t.selection = found.iter().cloned().collect();
                             t.cursor = Some(found[0].clone());
@@ -2321,6 +2382,7 @@ impl CockpitApp {
             {
                 t.pending_select = created;
                 t.pending_rename = rename;
+                t.reveal = false;
             }
             for d in &touched_dirs {
                 self.dirs.invalidate_stats(d);
@@ -2584,6 +2646,18 @@ impl CockpitApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        let acts = |event: &egui::Event| {
+            use egui::Event::{Key, MouseWheel, PointerButton};
+            matches!(
+                event,
+                MouseWheel { .. } | PointerButton { pressed: true, .. } | Key { pressed: true, .. }
+            )
+        };
+        if ctx.input(|i| i.events.iter().any(acts)) {
+            for tab in self.ws.panels.iter_mut().map(|panel| panel.tab_mut()) {
+                tab.reveal &= !tab.pending_select.is_empty();
+            }
+        }
         ui::views::return_keyboard(ctx);
         if self.dialog_open(ctx) {
             return;
@@ -3639,6 +3713,9 @@ fn reset_for_location(t: &mut Tab, prefs: crate::model::ViewPrefs) {
     t.rename = None;
     t.location_edit = None;
     t.pending_cursor = None;
+    t.pending_select.clear();
+    t.pending_rename = false;
+    t.reveal = false;
     t.last_click = None;
     t.tree_expanded.clear();
     t.tree_children.clear();

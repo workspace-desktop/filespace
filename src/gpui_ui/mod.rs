@@ -101,7 +101,7 @@ pub(super) struct Cockpit {
     wheel_motions: HashMap<PanelId, scroll::WheelMotion>,
 }
 impl Cockpit {
-    fn new(window: &mut Window, cx: &mut Context<Self>, start: Option<PathBuf>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, start: crate::launch_args::Start) -> Self {
         let (background_tx, background_rx) = std::sync::mpsc::channel();
         let bridge = egui::Context::default();
         let dirty = Arc::new(AtomicBool::new(true));
@@ -110,7 +110,8 @@ impl Cockpit {
             wake.store(true, Ordering::Relaxed);
         });
         let native_wake = crate::ui::wake::NativeWake::install(&bridge, dirty.clone());
-        let core = CockpitApp::new_with_context(bridge.clone(), start, false);
+        let mut core = CockpitApp::new_with_context(bridge.clone(), start.folder, false);
+        core.select_at_start(start.select);
 
         let input = cx.new(|cx| InputState::new(window, cx));
         let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1000.).step(1.));
@@ -1644,17 +1645,7 @@ pub fn run() {
             std::env::set_var("COCKPIT_CONFIG_DIR", alternate);
         }
     }
-    let start = std::env::args_os()
-        .nth(1)
-        .map(crate::launch_args::arg_to_path)
-        .map(|path| {
-            let path = if path.is_relative() {
-                std::env::current_dir().unwrap_or_default().join(path)
-            } else {
-                path
-            };
-            crate::app::normalize(&path)
-        });
+    let start = crate::launch_args::Start::new(std::env::args_os().skip(1));
     Application::new()
         .with_assets(component_assets::Assets)
         .run(move |cx| {

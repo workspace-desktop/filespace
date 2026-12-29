@@ -42,6 +42,7 @@ pub fn show_with(ui: &mut egui::Ui, tab: &mut Tab, sh: &mut Shared, env: &ViewEn
         egui::ScrollArea::horizontal()
             .id_salt(("list", tab.id))
             .auto_shrink([false, false])
+            .animated(!tab.reveal)
             .show_viewport(ui, |ui, vp| {
                 let origin = ui.max_rect().min;
                 let content_w = PAD * 2.0 + n_cols as f32 * col_w + col_w * 0.5;

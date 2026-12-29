@@ -1,4 +1,5 @@
 use super::*;
+use std::os::unix::ffi::OsStrExt;
 use std::{fs, process::Command};
 
 fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
@@ -91,6 +92,254 @@ fn typing_while_a_free_placement_folder_shrinks() {
         assert_eq!(app.ws.tab().visible.order.len(), left);
         if left == 1 {
             assert_eq!(app.ws.tab().cursor, Some(dir.join("keep.txt")));
+        }
+    }
+}
+
+/// `cockpit --select FILE…`: each file is selected in the folder that it is in.
+#[test]
+fn files_are_selected_at_the_start() {
+    const PROFILE: &str = "COCKPIT_TEST_SELECT_AT_START";
+    let Some(profile) = std::env::var_os(PROFILE).map(PathBuf::from) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "app::refresh_tests::files_are_selected_at_the_start",
+                "--nocapture",
+            ])
+            .env(PROFILE, tmp.path())
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path().join("config"))
+            .env("XDG_DATA_HOME", tmp.path().join("data"))
+            .env("XDG_CACHE_HOME", tmp.path().join("cache"))
+            .env("XDG_STATE_HOME", tmp.path().join("state"))
+            .env("COCKPIT_CONFIG_DIR", tmp.path().join("config/cockpit"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let names = [&b"one"[..], b"two", b"\xff"].map(std::ffi::OsStr::from_bytes);
+    let [one, two, three] = names.map(|name| profile.join(name));
+    for dir in [&one, &two, &three] {
+        fs::create_dir(dir).unwrap();
+        for name in ["a", "b", "c", ".hidden"] {
+            fs::write(dir.join(name), "x").unwrap();
+        }
+    }
+    let files = [
+        one.join("c"),
+        two.join(".hidden"),
+        two.join("b"),
+        one.join("b"),
+        one.join("gone"),
+        // (these aren't folders)
+        two.join("a/b"),
+        profile.join("gone/b"),
+        profile.join("gone/c"),
+        profile.join("gone/../one/a"),
+        three.join("a"),
+        profile.join("gone/.."),
+    ];
+    let args = [
+        &["--select".into()],
+        &files.clone().map(PathBuf::into_os_string)[..],
+    ];
+    let start = crate::launch_args::Start::new(args.concat().into_iter());
+    assert_eq!(start.folder.as_ref(), Some(&one));
+    let ctx = egui::Context::default();
+    let mut app = CockpitApp::new_with_context(ctx.clone(), start.folder, false);
+    app.select_at_start(start.select);
+    until(&mut app, |a| {
+        a.ws.all_tabs().all(|t| t.pending_select.is_empty())
+    });
+    let tabs: Vec<_> = app.ws.all_tabs().collect();
+    assert_eq!(tabs.len(), 3);
+    assert_eq!(app.ws.tab().location, one, "the folder of the first one");
+    for (tab, dir, selected) in [
+        (tabs[0], &one, &[0, 3][..]),
+        (tabs[1], &two, &[2, 1]),
+        (tabs[2], &three, &[9]),
+    ] {
+        assert_eq!(&tab.location, dir);
+        let selected: Vec<_> = selected.iter().map(|n| files[*n].clone()).collect();
+        // (it is on one that is shown)
+        assert_eq!(tab.cursor.as_ref(), Some(&selected[0]));
+        assert_eq!(tab.selection, selected.into_iter().collect());
+        assert!(tab.scroll_to_cursor && tab.reveal);
+    }
+    let said: Vec<_> = app.toasts.iter().map(|t| t.text.clone()).collect();
+    assert_eq!(said.len(), 3, "{said:?}");
+    for (said, folder, why) in [
+        (&said[0], "gone/..", "it isn't there, or doesn't respond"),
+        (&said[1], "two/a", "it is not a folder"),
+        (&said[2], "gone", ""),
+    ] {
+        let error = format!("Cannot open {}: {why}", profile.join(folder).display());
+        assert!(said.starts_with(&error), "{said}");
+    }
+    // (nobody visited these)
+    assert!(app.user.recents.is_empty());
+
+    // a slow folder doesn't change what the user has selected meanwhile, there or in another folder
+    let ask_for = |app: &mut CockpitApp, file: &Path| {
+        app.select_at_start(vec![file.into()]);
+        let panel = app.ws.focused_panel_mut();
+        panel.active = panel.tabs.len() - 1;
+        let tab = app.ws.tab_mut();
+        assert!(tab.reveal && tab.pending_select == [file]);
+        tab.id
+    };
+    let other = profile.join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("a"), "x").unwrap();
+    fs::write(other.join("b"), "x").unwrap();
+    let id = ask_for(&mut app, &other.join("a"));
+    app.ws.tab_mut().selection = [other.join("b")].into();
+    until(&mut app, |a| a.ws.tab().pending_select.is_empty());
+    assert_eq!(app.ws.tab().selection, [other.join("b")].into());
+    assert!(!app.ws.tab().reveal);
+    app.navigate(Some(id), one.clone(), Destination::CurrentTab);
+    let id = ask_for(&mut app, &other.join("a"));
+    app.ws.tab_mut().pending_rename = true;
+    app.navigate(Some(id), one.clone(), Destination::CurrentTab);
+    let tab = app.ws.tab();
+    assert!(tab.pending_select.is_empty() && !tab.pending_rename && !tab.reveal);
+
+    // it stays in view until the user does something, whatever changes its place, such as sizes that arrive later
+    crate::ui::install_fonts(&ctx);
+    app.cfg.show_inspector = false;
+    let mut time = 0.;
+    // whether it is on the screen after these events, and as long as the order still changes for so many frames
+    let mut frames = |app: &mut CockpitApp, count, height, mut events| {
+        let (mut last_gen, mut same, mut is_there) = (0, 0, false);
+        while same < count {
+            time += 0.02;
+            let size = egui::vec2(900., height);
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events: released(std::mem::take(&mut events)),
+                ..Default::default()
+            };
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            let tab = app.ws.tab();
+            let row = egui::Id::new(("row", tab.id, &tab.location.join("n199")));
+            let row = ctx.read_response(row);
+            is_there = row.is_some_and(|r| r.interact_rect.contains(r.rect.center()));
+            same = if tab.visible_gen == last_gen || count == 1 {
+                same + 1
+            } else {
+                0
+            };
+            last_gen = tab.visible_gen;
+        }
+        is_there
+    };
+    let sort = |app: &mut CockpitApp, key, ascending| {
+        let tab = app.ws.tab_mut();
+        tab.prefs.sort = crate::model::SortSpec { key, ascending };
+        tab.visible_dirty = true;
+    };
+    let place = |app: &CockpitApp| {
+        let tab = app.ws.tab();
+        let is_it = |i: &usize| tab.listing.entries[*i].name == "n199";
+        tab.visible.order.iter().position(is_it).unwrap()
+    };
+    let key = |key, modifiers| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let (mut id, mut dir) = (id, other);
+    for view in [
+        ViewMode::Details,
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Tree,
+        ViewMode::Columns,
+    ] {
+        dir = profile.join(format!("{view:?}"));
+        for n in 0..200 {
+            fs::create_dir_all(dir.join(format!("n{n:03}"))).unwrap();
+        }
+        let last = dir.join("n199");
+        id = ask_for(&mut app, &last);
+        app.set_view(|prefs| prefs.mode = view);
+        sort(&mut app, SortKey::Name, true);
+        // (what is pressed before the folder is read doesn't change what is to be shown)
+        frames(
+            &mut app,
+            1,
+            600.,
+            vec![key(egui::Key::F24, Default::default())],
+        );
+        until(&mut app, |a| a.ws.tab().pending_select.is_empty());
+        assert_eq!(place(&app), 199);
+        // (the order changes when the list has just begun to scroll to it)
+        frames(&mut app, 1, 600., vec![]);
+        sort(&mut app, SortKey::Name, false);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, first");
+        sort(&mut app, SortKey::Size, true);
+        app.dirs.request_stats(&last);
+        until(&mut app, |a| place(a) < 100);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, size");
+        sort(&mut app, SortKey::Name, true);
+        assert!(frames(&mut app, 30, 600., vec![]), "{view:?}, last");
+        assert!(frames(&mut app, 30, 330., vec![]), "{view:?}, window");
+        assert!(app.ws.tab().reveal);
+        // (Invert Selection: a shortcut is gone before anything is drawn)
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let invert = key(egui::Key::I, ctrl);
+        frames(&mut app, 1, 330., vec![invert]);
+        assert_eq!(app.ws.tab().selection.len(), 199);
+        assert!(!app.ws.tab().reveal);
+        sort(&mut app, SortKey::Name, false);
+        assert!(!frames(&mut app, 30, 330., vec![]), "{view:?}, user");
+    }
+
+    // what the user makes is selected as ever
+    app.ws.tab_mut().reveal = true;
+    let path = dir.join("new");
+    let selection = [path.clone()].into();
+    let job = app.ops.submit(OpRequest::CreateDir { path });
+    app.result_tabs.insert(job, (id, false));
+    until(&mut app, |a| a.ws.tab().selection == selection);
+
+    // any of these is for one of the panels
+    let tab = Tab::new(dir, Default::default());
+    app.ws.split(app.ws.focused, tab, Axis::Horizontal, false);
+    let pos = egui::pos2(450., 200.);
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0., -1.),
+        phase: egui::TouchPhase::Move,
+        modifiers: Default::default(),
+    };
+    let button = egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    };
+    for (event, stays) in [
+        (egui::Event::PointerMoved(pos), true),
+        (wheel, false),
+        (button, false),
+        (key(egui::Key::F24, Default::default()), false),
+    ] {
+        for panel in &mut app.ws.panels {
+            panel.tab_mut().reveal = true;
+        }
+        frames(&mut app, 1, 330., vec![event.clone()]);
+        for panel in &app.ws.panels {
+            assert_eq!(panel.tab().reveal, stays, "{event:?}");
         }
     }
 }
