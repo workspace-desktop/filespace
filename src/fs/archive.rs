@@ -785,7 +785,7 @@ fn least_digits(number: &str) -> Option<usize> {
 /// Whether this is an archive by itself that is only called like a volume.
 fn is_single(rar: &Path) -> bool {
     let file = super::launch::open_regular_file(rar);
-    file.is_ok_and(|file| is_volume(&file) == Some(false))
+    file.is_ok_and(|file| is_volume(&file, 0) == Some(false))
 }
 
 /// The first bytes of this file, or zeros if it is shorter.
@@ -842,10 +842,11 @@ fn compression(file: &File) -> io::Result<Option<(&'static str, Comp)>> {
     })
 }
 
-/// Whether RAR wrote this file as one of several, if its first header tells. That can be encrypted.
-fn is_volume(rar: &File) -> Option<bool> {
+/// Whether RAR wrote the archive that starts here as one of several files, if its first header tells. That can be
+/// encrypted.
+fn is_volume(rar: &File, at: u64) -> Option<bool> {
     let mut start = [0; 100];
-    let len = rar.read_at(&mut start, 0).ok()?;
+    let len = rar.read_at(&mut start, at).ok()?;
     let start = &start[..len];
     // up to RAR 4: a checksum, the type of the header, and what it says about the archive
     if let Some(header) = start.strip_prefix(b"Rar!\x1a\x07\0") {
@@ -1216,7 +1217,7 @@ impl Split {
                     }
                     let (part, private) = open_part(from, file, &mut whole.rules)?;
                     // (a program that starts with it wouldn't miss the others)
-                    if is_rar && is_volume(&part) == Some(false) {
+                    if is_rar && is_volume(&part, 0) == Some(false) {
                         return Err(format!("“{}” is another archive", file.to_string_lossy()));
                     }
                     whole.private |= private;
@@ -2063,16 +2064,18 @@ impl Plan {
                     self.argv.insert(1, "--zstd".into());
                 }
             }
-            // Beside the first volume, "x.rar", it looks for "x.r00".
-            "unrar" if is_volume(file) == Some(true) => {
-                let special = |c: &u8| b"*?".contains(c);
-                if archive.as_os_str().as_encoded_bytes().iter().any(special) {
-                    let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
-                    return Err(io::Error::other(why));
+            "unrar" => {
+                let start = start_of_rar(file)?.map_or(0, |(at, _)| at);
+                // Beside the first volume, "x.rar", it looks for "x.r00".
+                if is_volume(file, start) == Some(true) {
+                    let special = |c: &u8| b"*?".contains(c);
+                    if archive.as_os_str().as_encoded_bytes().iter().any(special) {
+                        let why = "unrar takes “*” and “?” for a pattern. Rename the parts, or the folder, without them";
+                        return Err(io::Error::other(why));
+                    }
+                    return Ok(());
                 }
-                return Ok(());
             }
-            "unrar" => {}
             // (7-Zip calls some files after the archive)
             _ => return Ok(()),
         }
@@ -4367,7 +4370,7 @@ mod tests {
             (b"", None),
         ] {
             fs::write(one, start).unwrap();
-            assert_eq!(is_volume(&File::open(one).unwrap()), volume, "{start:?}");
+            assert_eq!(is_volume(&File::open(one).unwrap(), 0), volume, "{start:?}");
         }
         fs::remove_dir_all(&d).unwrap();
     }
@@ -5813,7 +5816,13 @@ mod tests {
             for (part, rar) in parts.iter().zip(RAR).chain(old_parts.iter().zip(OLD_RAR)) {
                 fs::write(part, rar).unwrap();
             }
-            for end in ["part1", "old"] {
+            // (the first one of these is a program that extracts them)
+            let own_parts = ["rar", "r00"].map(|end| d.join(format!("{chosen} own.{end}")));
+            let program_and_rar = [b"MZ, and what else a program has", OLD_RAR[0]].concat();
+            fs::write(&own_parts[0], &program_and_rar).unwrap();
+            fs::write(&own_parts[1], OLD_RAR[1]).unwrap();
+            let has_old_name = |rar: &Path| old_parts[0] == *rar || own_parts[0] == *rar;
+            for end in ["part1", "old", "own"] {
                 fs::write(d.join(format!("{other} {end}.rar")), SINGLE_RARS[1]).unwrap();
             }
             let is_pattern = chosen.contains(['*', '?']);
@@ -5825,11 +5834,12 @@ mod tests {
                 ("unrar", &single),
                 ("unrar", &parts[0]),
                 ("unrar", &old_parts[0]),
+                ("unrar", &own_parts[0]),
             ] {
                 let tools = only_of(&for_rar, tool);
                 if tools.can_extract(first) {
                     let got = extract_with(&tools, first, &out, &no);
-                    if is_pattern && (tool, first) == ("unrar", &old_parts[0]) {
+                    if is_pattern && tool == "unrar" && has_old_name(first) {
                         assert!(got.unwrap_err().contains("for a pattern"));
                         assert!(names(&out).is_empty());
                         continue;
@@ -5855,10 +5865,11 @@ mod tests {
                 (&single, SINGLE_RARS[0]),
                 (&parts[0], RAR[0]),
                 (&old_parts[0], OLD_RAR[0]),
+                (&own_parts[0], &program_and_rar),
             ] {
                 let _ = fs::remove_file(d.join("asked"));
                 let got = extract_with(&unrar, rar, &out, &no);
-                if is_pattern && rar == &old_parts[0] {
+                if is_pattern && has_old_name(rar) {
                     // (another program can extract these)
                     let other = Tools {
                         sevenz: program(&d, "7z", "printf %s \"$*\" > other"),
