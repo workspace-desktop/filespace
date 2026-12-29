@@ -427,6 +427,7 @@ fn draw(mut data: Vec<u8>, cancel: &AtomicBool) -> Result<egui::ColorImage, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_time::Work;
     use std::io::Write;
     fn fixture() -> Vec<u8> {
         egui::FontDefinitions::default()
@@ -536,7 +537,7 @@ mod tests {
     fn hostile_cmaps_finish_quickly() {
         let cancel = AtomicBool::new(false);
         // One format 12 group covering almost all of u32: walking it would take billions of steps.
-        let start = std::time::Instant::now();
+        let start = Work::now();
         let _ = draw(
             with_cmap(1, &groups(12, &[(0x100, 0xFFFF_FFF0, 1)])),
             &cancel,
@@ -698,7 +699,7 @@ mod tests {
             (endless_names(17), ["Font preview", &*long]),
             (endless_names(9), ["Font preview", ""]),
         ] {
-            let start = std::time::Instant::now();
+            let start = Work::now();
             let found = describe(&font).unwrap();
             assert!(start.elapsed() < std::time::Duration::from_secs(2));
             assert_eq!((names, glyphs), ([&*found.0, &*found.1], found.2));

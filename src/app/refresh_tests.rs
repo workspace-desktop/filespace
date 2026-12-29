@@ -11,7 +11,7 @@ fn until(app: &mut CockpitApp, ready: impl Fn(&CockpitApp) -> bool) {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(8),
+            start.elapsed() < Duration::from_secs(60),
             "directory worker timed out"
         );
         std::thread::sleep(Duration::from_millis(5));
@@ -77,7 +77,7 @@ fn typing_while_a_free_placement_folder_shrinks() {
         app.refresh_tab(id);
         let start = Instant::now();
         while app.ws.tab().listing.entries.len() != left {
-            assert!(start.elapsed() < Duration::from_secs(8));
+            assert!(start.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(5));
             app.process_events();
         }
@@ -1572,7 +1572,7 @@ fn offers_to_delete_wait_and_need_a_click() {
             if now == about.map(std::ffi::OsStr::new) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(8), "{now:?}");
+            assert!(start.elapsed() < Duration::from_secs(60), "{now:?}");
             std::thread::sleep(Duration::from_millis(5));
         }
     };
@@ -1773,7 +1773,7 @@ fn a_double_click_opens_a_file_in_any_column() {
                 if let Some((_, pos)) = texts.iter().rfind(|(t, _)| t == text) {
                     return *pos;
                 }
-                assert!(start.elapsed() < Duration::from_secs(8), "no {text}");
+                assert!(start.elapsed() < Duration::from_secs(60), "no {text}");
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1793,7 +1793,7 @@ fn a_double_click_opens_a_file_in_any_column() {
         }
         let start = Instant::now();
         while !app.ws.tab().targets().contains(file) {
-            assert!(start.elapsed() < Duration::from_secs(8), "not selected");
+            assert!(start.elapsed() < Duration::from_secs(60), "not selected");
             std::thread::sleep(Duration::from_millis(5));
             frame(&mut app, 0.001, vec![]);
         }

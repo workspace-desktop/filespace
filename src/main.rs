@@ -12,6 +12,8 @@ mod native_dnd;
 mod new_files;
 mod query;
 mod shell_theme;
+#[cfg(test)]
+mod test_time;
 mod ui;
 mod window;
 mod workspace;
