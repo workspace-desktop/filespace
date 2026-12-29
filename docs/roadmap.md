@@ -28,6 +28,15 @@ Worth a look: [Hyperplane](https://codeberg.org/kramo/hyperplane), a file manage
 categories instead of folders. It stores them as real folders (`Pictures/Art/Animals/`), so tagging a file moves it.
 Here the files should stay where they are.
 
+## Show what is happening in the folder itself
+
+Copying, moving, deleting and emptying the trash show their progress in a small window in the corner. Nicer would be to
+see it where it happens as well, in the folder:
+
+- A file that is being deleted fades out, and one that is being copied fills up.
+- A slim bar in the folder says what is going on, with the time that is left and a button to cancel.
+- It has to stay calm with thousands of files, and follow the desktop's setting for less motion.
+
 ## Blur behind the window
 
 The glass of the Workspace theme with a real blur of what is behind the window.
