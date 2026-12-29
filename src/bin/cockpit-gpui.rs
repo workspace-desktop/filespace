@@ -24,6 +24,9 @@ mod new_files;
 mod query;
 #[path = "../shell_theme/mod.rs"]
 mod shell_theme;
+#[cfg(test)]
+#[path = "../test_time.rs"]
+mod test_time;
 #[path = "../ui/mod.rs"]
 mod ui;
 #[path = "../window.rs"]
