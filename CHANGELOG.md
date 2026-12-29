@@ -117,6 +117,9 @@ First public version (0.1.0), not yet tagged.
 - A RAR archive that is cut off exactly between two files is an error. `unrar` extracted the first
   ones and said that all was well. (Not in the older format, RAR 4, which doesn't always say where
   it ends.)
+- A RAR archive in that older format is an error if what it says about one of its files is damaged.
+  `unrar` could leave out that file, and 7-Zip that one and all behind it, and both said that all
+  was well.
 - A ZIP with links that is extracted to a drive that can't hold them (many USB sticks) is an error if
   `unzip` does it, as with the other programs. The links were just missing.
 - A copy, a new file, an archive or an extracted file that doesn't fit on a network drive is an
