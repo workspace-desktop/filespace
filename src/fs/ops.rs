@@ -2516,7 +2516,7 @@ impl<'a> Runner<'a> {
         })();
         self.buf = buf;
         if let Err(e) = res {
-            remove_unfinished(dst, w, drive);
+            let _ = remove_unfinished(dst, w, drive);
             return Err(e);
         }
         let meta_ok = self.finish_meta(src, dst, &before, Some((&r, &w)));
@@ -2528,7 +2528,7 @@ impl<'a> Runner<'a> {
             false => ident::written(&w),
         };
         if let Err(e) = whole {
-            remove_unfinished(dst, w, drive);
+            let _ = remove_unfinished(dst, w, drive);
             return Err(e);
         }
         #[cfg(test)]
@@ -3602,11 +3602,14 @@ fn longer(item: &walkdir::DirEntry, root: &Path) -> usize {
 }
 
 /// Remove the file `p`, unless it is another one than the unfinished copy `w`.
-fn remove_unfinished(p: &Path, w: File, drive: Drive) {
-    if still_there(p, &w, drive).is_some() {
-        drop(w);
-        let _ = fs::remove_file(p);
+pub(crate) fn remove_unfinished(p: &Path, w: File, drive: Drive) -> io::Result<()> {
+    #[cfg(test)]
+    tests::meanwhile(p, p);
+    if still_there(p, &w, drive).is_none() {
+        return Ok(());
     }
+    drop(w);
+    fs::remove_file(p)
 }
 
 /// Remove our own unfinished copy `out` at `tmp`. It has the permissions of the original
@@ -6588,7 +6591,7 @@ pub mod tests {
             let file = unfinished();
             fs::rename(t.p("half"), t.p("ours")).unwrap();
             write(&t.p("half"), "theirs");
-            remove_unfinished(&t.p("half"), file, drive);
+            remove_unfinished(&t.p("half"), file, drive).unwrap();
             assert_eq!(read(&t.p("half")), "theirs", "{drive:?}");
             fs::remove_file(t.p("half")).unwrap();
             // (where each name has a number of its own, that tells nothing)
@@ -6600,7 +6603,7 @@ pub mod tests {
             let is_there = still_there(&t.p("other"), &file, drive).is_some();
             assert_eq!(is_there, drive == Drive::ByName);
             fs::remove_file(t.p("half")).unwrap();
-            remove_unfinished(&t.p("half"), unfinished(), drive);
+            remove_unfinished(&t.p("half"), unfinished(), drive).unwrap();
             assert!(!t.p("half").exists(), "{drive:?}");
             fs::remove_file(t.p("ours")).unwrap();
         }
