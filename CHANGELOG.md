@@ -5,7 +5,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-First public version (0.1.0), not yet tagged.
+Filespace 1 Alpha, the first version for everybody. Not yet released.
 
 ### Added
 
@@ -23,6 +23,7 @@ First public version (0.1.0), not yet tagged.
 - Details, List, Icons, Tree and Columns views with per-folder view preferences.
 - `filespace --select FILE…` opens the folder of a file with the file selected, for other programs that
   show where something is. If the files are in several folders, each folder gets a tab.
+- `filespace --version` and `filespace --help`.
 - Optional accent highlight for new and renamed entries in open folders, with a command-palette toggle.
 - Per-folder Manual sort with drag or keyboard reordering in Details, List and Icons.
 - Free placement in Icons, with optional snapping, spatial keyboard navigation and cleanup.

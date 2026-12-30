@@ -246,7 +246,73 @@ Its upstream licenses are included. `vendor/pulldown-cmark` contains upstream
 pulldown-cmark 0.13.6 without its tests and examples. A fix of two lines keeps the
 title of a link with very many lines from taking minutes.
 
-## Build and install
+## Install
+
+Filespace is an early preview, so keep a backup of files that matter to you.
+
+It is in the package repository of [Workspace](https://github.com/workspace-desktop/workspace),
+so new versions come with the updates of your system. Run the commands for your system once.
+If you already have Workspace from there, only the last line is needed.
+
+Fedora 44:
+
+```sh
+sudo dnf config-manager addrepo --from-repofile=https://workspacedesktop.org/packages/workspace-fedora.repo
+sudo dnf install filespace
+```
+
+openSUSE Tumbleweed, or Leap 16.1 with `workspace-leap.repo` in the first line:
+
+```sh
+sudo zypper addrepo https://workspacedesktop.org/packages/workspace-tumbleweed.repo
+sudo zypper install filespace
+```
+
+Ubuntu 26.04 and Linux Mint 27:
+
+```sh
+sudo wget -O /etc/apt/sources.list.d/workspace-desktop.sources https://workspacedesktop.org/packages/workspace-ubuntu.sources
+sudo apt update
+sudo apt install filespace
+```
+
+Arch and CachyOS:
+
+```sh
+curl -fsS https://workspacedesktop.org/packages/workspace.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 640851E3AA19FBF54DA4DFDF39A4B71B221B4E0B
+printf "\n[workspace-desktop]\nServer = https://workspacedesktop.org/packages/arch\n" | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu filespace
+```
+
+dnf and zypper show the key that signs the packages and ask if you trust it. It is
+`6408 51E3 AA19 FBF5 4DA4 DFDF 39A4 B71B 221B 4E0B`.
+
+NixOS 26.11 or newer, with flakes:
+
+```sh
+nix run github:workspace-desktop/filespace        # try it
+nix profile add github:workspace-desktop/filespace
+```
+
+Any other system for x86_64 with glibc 2.35 or newer, such as Debian 12 and 13, Ubuntu 22.04 and
+24.04 or Linux Mint 22: download the AppImage from the
+[releases page](https://github.com/workspace-desktop/filespace/releases), make it executable and
+open it. It doesn't update itself. `sha256sum --ignore-missing -c SHA256SUMS.txt` checks a
+download.
+
+To have other programs open folders with Filespace (with a package only, as the AppImage doesn't add
+it to the menu):
+
+```sh
+xdg-mime default filespace.desktop inode/directory
+```
+
+`sudo dnf remove filespace`, `sudo zypper remove filespace`, `sudo apt remove filespace` or
+`sudo pacman -Rs filespace` removes it again. Your settings stay in `~/.config/filespace` and
+`~/.local/share/filespace`.
+
+## Build from source
 
 ### Requirements
 

@@ -18,6 +18,8 @@ mod ui;
 mod window;
 mod workspace;
 
+use std::io::Write;
+
 fn main() -> eframe::Result {
     ui::configure_allocator();
     // The Inspector meshes STEP files and plays media in child processes running this binary.
@@ -32,6 +34,14 @@ fn main() -> eframe::Result {
             std::process::exit(ui::preload::helper_main());
         }
         _ => {}
+    }
+    if let Some(text) = std::env::args_os()
+        .nth(1)
+        .and_then(|arg| launch_args::answer(&arg))
+    {
+        // (nobody has to read it to the end)
+        let _ = writeln!(std::io::stdout(), "{text}");
+        return Ok(());
     }
     let address = std::env::args_os()
         .nth(1)

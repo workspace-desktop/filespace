@@ -2,11 +2,11 @@
 # Build a portable AppImage from a compiled release binary.
 # Requires `appimagetool` on PATH (or APPIMAGETOOL=/path/to/appimagetool). It downloads the current
 # AppImage runtime without checking it, unless APPIMAGE_RUNTIME=/path/to/runtime is given.
-# Usage: ./packaging/appimage/build-appimage.sh <version> <binary> <output-dir> [arch]
+# Usage: ./packaging/appimage/build-appimage.sh <version> <folder with the binary> <output-dir> [arch]
 set -eu
 
-VERSION="${1:?usage: build-appimage.sh <version> <binary> <output-dir> [arch]}"
-BIN="${2:?binary path required}"
+VERSION="${1:?usage: build-appimage.sh <version> <folder with the binary> <output-dir> [arch]}"
+BIN_DIR="${2:?folder with the binary required}"
 OUT_DIR="${3:?output directory required}"
 ARCH="${4:-$(uname -m)}"
 TOOL="${APPIMAGETOOL:-appimagetool}"
@@ -16,20 +16,10 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
 APPDIR="$STAGE/Filespace.AppDir"
-mkdir -p "$APPDIR/usr/bin" \
-    "$APPDIR/usr/share/applications" \
-    "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
-    "$APPDIR/usr/share/metainfo"
-
-install -m755 "$BIN" "$APPDIR/usr/bin/filespace"
-install -m644 "$REPO/packaging/filespace.desktop" "$APPDIR/filespace.desktop"
-install -m644 "$REPO/packaging/filespace.desktop" "$APPDIR/usr/share/applications/filespace.desktop"
-install -m644 "$REPO/packaging/filespace.svg" "$APPDIR/filespace.svg"
-install -m644 "$REPO/packaging/filespace.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/filespace.svg"
-install -m644 "$REPO"/packaging/icons/*.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
-ln -sf filespace.svg "$APPDIR/.DirIcon"
-install -m644 "$REPO/packaging/filespace.metainfo.xml" \
-    "$APPDIR/usr/share/metainfo/org.workspacedesktop.Filespace.metainfo.xml"
+"$REPO/packaging/stage.sh" "$APPDIR" --bin "$BIN_DIR"
+install -m644 "$REPO/packaging/appimage/runtime-license.txt" "$APPDIR/usr/share/licenses/filespace/APPIMAGE-RUNTIME.txt"
+install -m644 "$REPO/packaging/filespace.desktop" "$REPO/packaging/filespace.svg" "$APPDIR"
+ln -s filespace.svg "$APPDIR/.DirIcon"
 
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh

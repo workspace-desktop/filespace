@@ -1560,7 +1560,7 @@ impl FilespaceApp {
             }
             About => {
                 self.popup = Some(Popup::Dialog(Dialog::Message {
-                    title: format!("Filespace {}", env!("CARGO_PKG_VERSION")),
+                    title: format!("Filespace {}", crate::launch_args::version()),
                     message: "A fast, keyboard- and mouse-friendly file manager for Linux.\n\n\
                               Ctrl+L  GoTo a path · Ctrl+Shift+P  command palette · Ctrl+E  expand (search all subfolders)\n\
                               Space  Inspector · F2  rename (batch rename for several) · Ctrl+S / Ctrl+Shift+S  split\n\
