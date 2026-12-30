@@ -1411,7 +1411,11 @@ fn is_moved_folder(image: &File, entry: &[u8], checks: &mut Checks) -> io::Resul
                     }
                 }
                 b"CL" => is_moved = true,
-                b"SL" => has_target = true,
+                b"SL" => {
+                    has_target = true;
+                    // (whether there is more of it. With anything else there, bsdtar ignores it, and makes an empty file.)
+                    checks.add(field.get(4).is_some_and(|flags| *flags < 2));
+                }
                 b"NM" | b"PL" | b"RE" | b"RR" | b"SP" | b"TF" => {}
                 other => {
                     // (bsdtar takes anything else for the end of them)
@@ -10097,6 +10101,7 @@ mod tests {
             // Each place of a byte that is checked, and up to which value more makes no difference there: only zeros are behind
             // the last entry.
             let (mut places, mut marks, mut kinds) = (vec![], vec![], vec![]);
+            let mut links = vec![];
             let joliet = image.windows(6).position(|mark| mark == b"\x02CD001");
             // (where the list is that is read, and the one of ISO 9660, which says that there are links)
             let read = joliet.filter(|_| options == "!rockridge");
@@ -10119,6 +10124,7 @@ mod tests {
                     let field = fields.split_off(..usize::from(*len)).unwrap();
                     // (a mark can also become another one that exists)
                     marks.extend([start, start + 1]);
+                    links.extend(field.starts_with(b"SL").then_some(start + 4));
                     // (a wrong length can also hide only the next field, such as a name)
                     let checked = match &field[..2] {
                         b"SP" => 0..6,
@@ -10149,7 +10155,9 @@ mod tests {
                 .into_iter()
                 .flat_map(|at| [(at, 0, 1..2), (at, 0, 7..8)]);
             let places = places.into_iter().map(|(at, up_to)| (at, up_to, 0..8));
-            for (at, up_to, bits) in places.chain(marks).chain(kinds) {
+            assert_eq!(links.len(), usize::from(options == "rockridge=strict"));
+            let links = links.into_iter().map(|at| (at, 0, 1..8));
+            for (at, up_to, bits) in places.chain(marks).chain(kinds).chain(links) {
                 for bit in bits {
                     let byte = image[at] ^ 1 << bit;
                     file.write_all_at(&[byte], at as u64).unwrap();
